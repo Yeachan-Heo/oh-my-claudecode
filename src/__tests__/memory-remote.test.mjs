@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { flushRemoteSpool, loadRemoteIngestConfig } from '../lib/memory-provider/remote-ingest.ts';
 
 const PACKAGE_ROOT = process.cwd();
 const NODE = process.execPath;
@@ -745,5 +746,59 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(hook.stdout.trim()).toBe('');
     expect(server.requests.length).toBe(0);
     expect(existsSync(bridge.remoteSpoolPath(cwd))).toBe(false);
+  });
+
+  // disableExternalLLM for one project, through the project file's security section (it can only tighten).
+  function disableExternalLLMFor(cwd) {
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+    writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+  }
+
+  // Files waiting in the inbox: a captured envelope is queued there until the lock holder merges it into the spool.
+  function inboxFiles(cwd) {
+    const dir = join(dirname(bridge.remoteSpoolPath(cwd)), 'inbox');
+    return existsSync(dir) ? readdirSync(dir) : [];
+  }
+
+  it('a capture with disableExternalLLM sends nothing to a remote address, queues nothing, and keeps the spool line', async () => {
+    const cwd = tempDir('remote-disabled-capture-');
+    disableExternalLLMFor(cwd);
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    writeFileSync(spool, `${preEnvelope(cwd, 'pre-off')}\n`);
+    const sent = [];
+    const fetchImpl = async (url) => {
+      sent.push(url);
+      return new Response('{"accepted":1}', { status: 202 });
+    };
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-off', 'tu-off', 'echo off'),
+      root: cwd,
+      env: ingestEnv('https://ingest.example.com'),
+      fetchImpl,
+    });
+    expect(sent).toEqual([]);
+    expect(spoolLines(cwd)).toEqual([preEnvelope(cwd, 'pre-off')]);
+    expect(inboxFiles(cwd)).toEqual([]);
+  });
+
+  it('a flush with disableExternalLLM sends nothing to a remote address and leaves the spool as it was', async () => {
+    const cwd = tempDir('remote-disabled-flush-');
+    disableExternalLLMFor(cwd);
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    writeFileSync(spool, `${preEnvelope(cwd, 'pre-off')}\n`);
+    const before = readFileSync(spool, 'utf-8');
+    const env = ingestEnv('https://ingest.example.com');
+    const config = loadRemoteIngestConfig(env);
+    expect(config).not.toBeNull();
+    const sent = [];
+    const fetchImpl = async (url) => {
+      sent.push(url);
+      return new Response('{"accepted":1}', { status: 202 });
+    };
+    await flushRemoteSpool(cwd, config, Date.now(), fetchImpl, Date.now() + 2000, env);
+    expect(sent).toEqual([]);
+    expect(readFileSync(spool, 'utf-8')).toBe(before);
   });
 });

@@ -6,6 +6,7 @@ import { Readable } from 'stream';
 import { main, runPersistentRecoveryOwnerLoop } from '../runtime-cli.js';
 import { monitorTeamV2, shutdownTeamV2, startTeamV2, type TeamSnapshotV2 } from '../runtime-v2.js';
 import { waitForSentinelReadiness } from '../sentinel-gate.js';
+import { readTeamEventsByType } from '../events.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { publishOwnerEpoch } from '../team-owner-epoch.js';
 import { requestOwnerShutdown } from '../runtime-owner-shutdown.js';
@@ -64,6 +65,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
   rmSync(cwd, { recursive: true, force: true });
@@ -92,15 +94,24 @@ async function writeTeam(): Promise<void> {
   writeFileSync(configPath, ownerConfig(1));
 }
 
+/** A worker whose pane is still open while its provider has exited. */
+function deadProviderWorker(): unknown {
+  return {
+    name: 'worker-1', alive: true, liveness: 'alive', providerLiveness: 'dead', status: { state: 'working' },
+    heartbeat: null, assignedTasks: [], turnsWithoutProgress: 0,
+  };
+}
+
 function snapshot(
   counts: { pending: number; blocked: number; in_progress: number; completed: number; failed: number },
   phase: string,
+  workers: unknown[] = [],
 ): TeamSnapshotV2 {
   const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
   return {
     teamName: TEAM,
     phase,
-    workers: [],
+    workers,
     tasks: { total, ...counts, items: [] },
     allTasksTerminal: counts.pending === 0 && counts.blocked === 0 && counts.in_progress === 0,
     deadWorkers: [],
@@ -151,6 +162,38 @@ describe('runtime-cli v2 terminal decision', () => {
 
     expect(await runMain()).toBe(0);
     expect(stderr).not.toContain('Sentinel gate blocked');
+  });
+
+  it('writes one leader nudge for an unchanged reason when a dead provider does not count as alive', async () => {
+    vi.stubEnv('OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS', '1');
+    await writeTeam();
+    const stalled = snapshot({ pending: 2, blocked: 0, in_progress: 0, completed: 0, failed: 0 }, 'executing', [deadProviderWorker()]);
+    vi.mocked(monitorTeamV2)
+      .mockResolvedValueOnce(stalled)
+      .mockResolvedValueOnce(stalled)
+      .mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
+
+    expect(await runMain()).toBe(0);
+    expect(stderr).toContain('leader_next_action=launch-new-team');
+    const nudges = await readTeamEventsByType(TEAM, 'team_leader_nudge', cwd);
+    expect(nudges.filter((event) => event.reason?.startsWith('no_alive_workers'))).toHaveLength(1);
+  });
+
+  it('keeps checking status without the switch when a dead provider still has a live pane', async () => {
+    vi.stubEnv('OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS', undefined);
+    await writeTeam();
+    const stalled = snapshot({ pending: 2, blocked: 0, in_progress: 0, completed: 0, failed: 0 }, 'executing', [deadProviderWorker()]);
+    vi.mocked(monitorTeamV2)
+      .mockResolvedValueOnce(stalled)
+      .mockResolvedValueOnce(stalled)
+      .mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
+
+    expect(await runMain()).toBe(0);
+    expect(stderr).toContain('leader_next_action=keep-checking-status');
+    const nudges = await readTeamEventsByType(TEAM, 'team_leader_nudge', cwd);
+    expect(nudges.filter((event) => event.reason?.startsWith('no_alive_workers'))).toHaveLength(0);
   });
 
   it('counts blocked tasks as outstanding instead of failing fast on a task-count mismatch', async () => {

@@ -5,7 +5,8 @@
 // (written when write permission is granted), --log FILE (one line per event),
 // --delay-ms N (first prompt waits N ms, then answers), --mode silent (never answers initialize),
 // --mode crash (writes to stderr and exits during the prompt), --mode refuse (answers with stopReason refusal),
-// --log-keys (with --log: one `keys` line with the *_API_KEY variables of its environment).
+// --log-keys (with --log: one `keys` line with the *_API_KEY variables of its environment),
+// --model-option (offers a model config option), --set-model (answers session/set_model). Both reject the model "nope".
 import { appendFileSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
@@ -20,6 +21,7 @@ const outFile = opt('--out', null);
 const logFile = opt('--log', null);
 const delayMs = Number(opt('--delay-ms', '0'));
 const capabilities = proto >= 2 ? { loadSession: false } : { loadSession: !args.includes('--no-load') };
+const configOptions = args.includes('--model-option') ? [{ id: 'model', category: 'model', type: 'select' }] : undefined;
 
 const record = (line) => {
   if (logFile) appendFileSync(logFile, `${line}\n`);
@@ -96,6 +98,7 @@ async function prompt(params) {
 function handleRequest(message) {
   const { id, method, params } = message;
   const reply = (result) => send({ jsonrpc: '2.0', id, result });
+  const fail = (code, text) => send({ jsonrpc: '2.0', id, error: { code, message: text } });
   switch (method) {
     case 'initialize':
       if (mode === 'silent') return;
@@ -103,17 +106,29 @@ function handleRequest(message) {
       return;
     case 'session/new':
       record(`session cwd ${params.cwd}`);
-      reply({ sessionId: 'agent-s1' });
+      reply({ sessionId: 'agent-s1', configOptions });
       return;
     case 'session/load':
       if (!capabilities.loadSession) break;
       record(`load ${params.sessionId}`);
-      reply({});
+      reply({ configOptions });
       return;
     case 'session/resume':
       if (proto < 2) break;
       record(`resume ${params.sessionId}`);
+      reply({ configOptions });
+      return;
+    case 'session/set_model':
+      if (!args.includes('--set-model')) break;
+      record(`set_model ${params.modelId}`);
+      if (params.modelId === 'nope') return fail(-32602, 'unknown model');
       reply({});
+      return;
+    case 'session/set_config_option':
+      if (!configOptions) break;
+      record(`config ${params.configId} ${params.value}`);
+      if (params.value === 'nope') return fail(-32602, 'unknown model');
+      reply({ configOptions });
       return;
     case 'session/prompt':
       prompt(params).then((result) => reply(result));
@@ -121,7 +136,7 @@ function handleRequest(message) {
     default:
       break;
   }
-  send({ jsonrpc: '2.0', id, error: { code: -32601, message: `method not found: ${method}` } });
+  fail(-32601, `method not found: ${method}`);
 }
 
 function handleMessage(message) {

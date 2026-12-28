@@ -18,9 +18,11 @@ export type {
 export { ledgerPath, readLedger, writeLedger } from './ledger.js';
 export {
   readUserSettingsEnv,
+  revisionOf,
   SwitchConflictError,
   writeSwitchToUserSettings,
-  writeUserSettingsEnv,
+  writeUserSettingsChanges,
 } from './record.js';
+export type { EnvChange, EnvChangeResult, EnvChangeStatus } from './record.js';
 export { buildWhatsNewReport, defaultRequirementMet } from './report.js';
 export { whatsNewNotice } from './notice.js';

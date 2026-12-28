@@ -17,6 +17,8 @@ import {
   enqueueDelivery,
   flushChildArgs,
   outboxRoot,
+  SIGNATURE_HEADER,
+  signBody,
   type DrainReport,
   type OutboxInput,
 } from "../outbox.js";
@@ -500,6 +502,82 @@ describe("notification outbox", () => {
     const queued = readFileSync(join(outboxRoot(), file), "utf8");
     expect(queued).toContain("\"event\":\"session-idle\"");
     expect(queued).not.toContain("sk-stored-secret-7f3a9c");
+  });
+
+  it("sends a queued body with exactBody exactly as written, with no created_at or sent_at", async () => {
+    receiver.status = 200;
+    enqueueDelivery("exact-1", { ...queuedInput(receiver.url), exactBody: true, body: { text: "x" } });
+
+    expect(await drainOutbox()).toMatchObject({ sent: 1 });
+    expect(receiver.received[0].body).toBe('{"text":"x"}');
+  });
+
+  it("adds created_at and sent_at to a queued body without exactBody", async () => {
+    receiver.status = 200;
+    enqueueDelivery("plain-1", { ...queuedInput(receiver.url), body: { text: "x" } });
+
+    expect(await drainOutbox()).toMatchObject({ sent: 1 });
+    expect(JSON.parse(receiver.received[0].body)).toMatchObject({
+      text: "x",
+      created_at: expect.any(String),
+      sent_at: expect.any(String),
+    });
+  });
+
+  it("signs a queued exact body over its exact bytes", async () => {
+    process.env.OMC_OUTBOX_TEST_SIGNING_KEY = "test-signing-key";
+    try {
+      enqueueDelivery("signed-1", {
+        ...queuedInput(receiver.url),
+        secretEnv: "OMC_OUTBOX_TEST_SIGNING_KEY",
+        exactBody: true,
+        body: { text: "x" },
+      });
+      const fetchImpl = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => new Response(null, { status: 200 }));
+
+      expect(await drainOutbox({ fetchImpl })).toMatchObject({ sent: 1 });
+      const init = fetchImpl.mock.calls[0][1] as RequestInit;
+      expect(init.body).toBe('{"text":"x"}');
+      expect((init.headers as Record<string, string>)[SIGNATURE_HEADER]).toBe(
+        signBody("test-signing-key", '{"text":"x"}'),
+      );
+    } finally {
+      delete process.env.OMC_OUTBOX_TEST_SIGNING_KEY;
+    }
+  });
+
+  it("resends a webhook body template exactly as the first attempt sent it", async () => {
+    notificationConfig.current = {
+      enabled: true,
+      webhook: { enabled: true, url: receiver.url, bodyTemplate: { chat_id: 42, text: "{{message}}" } },
+    };
+    receiver.status = 503;
+    await notify("session-idle", { sessionId: "s1" });
+    expect(queuedFiles()).toHaveLength(1);
+
+    receiver.status = 200;
+    expect(await drainOutbox()).toMatchObject({ sent: 1, pending: 0 });
+    expect(receiver.received).toHaveLength(2);
+    expect(receiver.received[1].body).toBe(receiver.received[0].body);
+    expect(receiver.received[1].body).not.toContain("created_at");
+    expect(JSON.parse(receiver.received[1].body)).toMatchObject({ chat_id: 42 });
+  });
+
+  it("does not resend a webhook body template whose session became off-record, though the body has no session_id", async () => {
+    process.env.OMC_OFF_RECORD = "1";
+    notificationConfig.current = {
+      enabled: true,
+      webhook: { enabled: true, url: receiver.url, bodyTemplate: { text: "{{projectName}}" } },
+    };
+    receiver.status = 503;
+    await notify("session-idle", { sessionId: "s-off" });
+    expect(queuedFiles()).toHaveLength(1);
+
+    setOffRecord({ sessionId: "s-off", offRecord: true });
+    receiver.status = 200;
+    expect(await drainOutbox()).toMatchObject({ sent: 0, offRecord: 1 });
+    expect(receiver.received).toHaveLength(1);
+    expect(queuedFiles()).toHaveLength(0);
   });
 
   it("writes no queue file when the secret store cannot be read", async () => {

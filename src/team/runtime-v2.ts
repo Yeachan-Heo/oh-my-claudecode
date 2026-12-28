@@ -91,7 +91,7 @@ import {
   DEFAULT_TEAM_TRANSPORT_POLICY,
   getConfigGovernance,
 } from "./governance.js";
-import { inferPhase } from "./phase-controller.js";
+import { inferPhase, toPhaseableTaskMetadata } from "./phase-controller.js";
 import type {
   TeamConfig,
   TeamManifestV2,
@@ -314,6 +314,7 @@ import {
   taskRecoveryClaimTokenHash,
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
+import { admitHostLoadForStart } from "../lib/host-load-gate.js";
 import {
   completionMetadataFor,
   teamAdoptRecoveryReservations,
@@ -330,7 +331,11 @@ import {
   withTaskClaimLock,
   writeAtomic,
 } from "./team-ops.js";
-import { createTaskRecord, validateTaskDependencies } from "./state/tasks.js";
+import {
+  createTaskRecord,
+  requiresDelegationComplianceEvidence,
+  validateTaskDependencies,
+} from "./state/tasks.js";
 
 function workerInstructionStateRoot(
   cwd: string,
@@ -2182,7 +2187,7 @@ export function buildV2TaskInstruction(
         ...publishLines,
         `${completionStep}. On completion (use claim_token from step 1):`,
         `   ${completeTaskCommand}`,
-        `   The result field is required for completion evidence. For broad delegated tasks, include either "Subagent skip reason: <why no nested worker was needed/allowed>" or, only when explicitly allowed by the leader, "Subagent spawn evidence: <child task names/thread ids and integrated findings>".`,
+        `   The result field is required for completion evidence. For broad delegated tasks, include "Subagent skip reason: <why no nested worker was needed/allowed>".`,
         `${completionStep + 1}. On failure (use claim_token from step 1):`,
         `   ${failTaskCommand}`,
         persistentCursor
@@ -9169,6 +9174,8 @@ export function resolveTeamStartupPlan(
 export async function startTeamV2(
   config: StartTeamV2Config,
 ): Promise<TeamRuntimeV2> {
+  // First, so a refused start leaves no state, pane, lock, or reservation behind.
+  admitHostLoadForStart();
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
   // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
   const trackRecordEnabled = isTeamRoutingEnabled();
@@ -10795,10 +10802,9 @@ async function processCliWorkerVerdictsUnderLock(
       if (cursorReviewer) {
         const cursorReviewerSkipEvidenceAllowed =
           terminalStatus === "completed" &&
-          targetTaskDelegation?.skip_allowed_reason_required === true &&
-          (targetTaskDelegation.mode === "auto" ||
-            targetTaskDelegation.mode === "required" ||
-            targetTaskDelegation.required_parallel_probe === true);
+          requiresDelegationComplianceEvidence({
+            delegation: targetTaskDelegation,
+          });
         const cursorSummary = stripCursorDelegationEvidenceMarkers(
           payload.summary,
         );
@@ -11472,11 +11478,16 @@ export async function monitorTeamV2(
     );
   }
 
-  // Infer phase from task distribution
+  // Infer phase from task distribution. Task metadata reaches inferPhase only
+  // under the strict-failures switch once every task is terminal.
+  const strictFailures = process.env.OMC_TEAM_PHASE_STRICT_FAILURES === "1";
   const phase = inferPhase(
     allTasks.map((t) => ({
       status: t.status,
-      metadata: undefined,
+      metadata:
+        strictFailures && allTasksTerminal
+          ? toPhaseableTaskMetadata(t.metadata)
+          : undefined,
     })),
   );
 

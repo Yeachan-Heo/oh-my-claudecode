@@ -9,6 +9,7 @@ import { parseJevConfig } from '../../hooks/jev/config.js';
 import { resolveJudgment } from '../../hooks/jev/resolver.js';
 import { jevEnvironment } from '../../hooks/jev/live-state.js';
 import { WORKSPACE_MARKER } from '../../lib/worktree-paths.js';
+import { clearSecurityConfigCache } from '../../lib/security-config.js';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
 import { collectJevStatus, jevStatusCommand, renderJevStatus, shownJson, shownLine, withholdKeyFragments, type JevRegistry } from '../commands/jev-status.js';
 
@@ -133,6 +134,24 @@ describe('the profile in the status', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY }), NOW);
     expect(status.profile).toBeNull();
     expect(renderJevStatus(status)).toMatch(/^Profile: none$/m);
+  });
+});
+
+describe('the key under the external LLM switch', () => {
+  beforeEach(() => {
+    vi.stubEnv('OMC_SECURITY', 'strict');
+    clearSecurityConfigCache();
+  });
+
+  afterEach(() => {
+    clearSecurityConfigCache();
+  });
+
+  it('counts a key set in the environment as set, and gives the switch as the reason the endpoint is not used', () => {
+    const status = collectJevStatus(envFor({ OMC_JEV: 'content-rule-judge:active', TYPESAFE_API_KEY: KEY }), NOW);
+    expect(status).toMatchObject({ state: 'off', apiKey: 'set' });
+    expect(status.reason).toContain('external LLM use is disabled');
+    expect(JSON.stringify(status)).not.toContain(KEY);
   });
 });
 

@@ -61,6 +61,7 @@ function shippedStandaloneHookPayload(filename: string, location: 'hooks' | 'hoo
 
 // Shared helpers the installer copies from scripts/lib into hooks/lib.
 const STANDALONE_HOOK_LIB_FILES = [
+  'agent-model-config.mjs',
   'atomic-write.mjs',
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
@@ -71,9 +72,12 @@ const STANDALONE_HOOK_LIB_FILES = [
   'context-text-sanitize.mjs',
   'discipline.mjs',
   'end-gates.mjs',
+  'failure-series-state.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
   'finalize-verdict.mjs',
+  'jev-failure-series.mjs',
+  'jev-failure-signature.mjs',
   'jev-mask.mjs',
   'kernel-path.mjs',
   'effect-accept.mjs',

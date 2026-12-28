@@ -148,7 +148,7 @@ export async function handlePlivoWebhook(
     const ended = { providerCallId: params.CallUUID, hungUp: true };
     const status = params.CallStatus ?? 'completed';
     if (status === 'completed') deps.manager.setState(callId, 'completed', ended);
-    else deps.manager.setState(callId, 'failed', { ...ended, failure: status });
+    else deps.manager.setState(callId, 'failed', { ...ended, failure: `provider: ${status}` });
     return { status: 200 };
   }
   if (record.state === 'completed' || record.state === 'failed') return xml('<Response><Hangup/></Response>');

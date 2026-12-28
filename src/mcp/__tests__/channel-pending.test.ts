@@ -220,6 +220,31 @@ describe('durable channel source', () => {
   });
 });
 
+describe('durable channel source redelivery', () => {
+  it('passes the stored reply of a redelivered event on to deliver', async () => {
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-channel-redeliver-reply-'));
+    const deliver = vi.spyOn(PendingChannelStore.prototype, 'deliver');
+    try {
+      new PendingChannelStore(join(omcRoot, 'state', 'channel', 'durable-fake')).append({
+        eventId: 'durable-fake:e7',
+        content: 'pending',
+        meta: { kind: 'note' },
+        reply: { to: 'someone' },
+      });
+      const next = await session(omcRoot, false);
+      await waitFor(() => next.received.length === 1);
+      expect(deliver).toHaveBeenCalledWith(
+        expect.objectContaining({ eventId: 'durable-fake:e7', reply: { to: 'someone' } }),
+        expect.any(Function),
+      );
+      await next.runtime.close();
+    } finally {
+      deliver.mockRestore();
+      rmSync(omcRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('runChannelSources', () => {
   it('starts the sources when the client initializes, delivers their events, and ends them when the process stops', async () => {
     const omcRoot = mkdtempSync(join(tmpdir(), 'omc-channel-wiring-'));

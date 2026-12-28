@@ -177,7 +177,7 @@ export interface MemoryVectorState {
 }
 
 export function memoryVectorState(root: string): MemoryVectorState {
-  const config = configuredEmbedding();
+  const config = configuredEmbedding(root);
   const dbPath = memoryIndexPath(root);
   if (!config) return { state: 'off', model: null, configuredModel: null };
   if (!existsSync(dbPath)) return { state: 'empty', model: null, configuredModel: config.model };
@@ -715,11 +715,12 @@ function decodeVector(blob: Buffer): Float32Array {
 /**
  * The embedding configuration, or null when vectors are off: in an off-record session, and for a bad configuration (one warning).
  * Every embedding request goes through here, so the off-record gate covers the index build and both query paths.
+ * `root` is the project whose security configuration applies.
  */
-function configuredEmbedding(): EmbedConfig | null {
+function configuredEmbedding(root: string): EmbedConfig | null {
   if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) return null;
   try {
-    return readEmbedConfig();
+    return readEmbedConfig(process.env, root);
   } catch (error) {
     warnOnce('embed-config', `[omc] vector search is off: ${error instanceof Error ? error.message : String(error)}`);
     return null;
@@ -734,8 +735,8 @@ function configuredEmbedding(): EmbedConfig | null {
  * differs from the stored one (latched in the meta table by the first request that shows it). This rule follows
  * openclaw docs/concepts/memory-builtin.md (MIT).
  */
-async function fillVectors(db: FtsDatabase['db'], signal?: AbortSignal): Promise<void> {
-  const config = configuredEmbedding();
+async function fillVectors(db: FtsDatabase['db'], root: string, signal?: AbortSignal): Promise<void> {
+  const config = configuredEmbedding(root);
   if (!config || signal?.aborted) return;
   const storedModel = metaValue(db, 'embed_model');
   if (storedModel !== null && storedModel !== config.model) return;
@@ -912,7 +913,7 @@ async function buildIndex(root: string, fingerprint: string, force: boolean, sig
       for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
       insertDocs(db, docs);
       db.exec('DELETE FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents); DELETE FROM rejected WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents);');
-      await fillVectors(db, signal);
+      await fillVectors(db, root, signal);
       setMeta(db, 'fingerprint', fingerprint);
       db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
     } finally {
@@ -944,7 +945,7 @@ export async function openMemoryIndex(root: string, options: { force?: boolean; 
     if (state && state.version === MEMORY_INDEX_SCHEMA_VERSION && state.fingerprint === fingerprint) {
       const store = openIndexDatabase(dbPath);
       try {
-        await fillVectors(store.db, options.signal);
+        await fillVectors(store.db, root, options.signal);
       } catch (error) {
         store.close();
         throw error;
@@ -1133,8 +1134,8 @@ interface QueryVector {
  * Embed the query for vector search. Paused when the stored model or dimension
  * differs from the configured one; a failed request gives no vector, with one warning.
  */
-async function embedQuery(db: FtsDatabase['db'], queryText: string, signal?: AbortSignal): Promise<QueryVector> {
-  const config = configuredEmbedding();
+async function embedQuery(db: FtsDatabase['db'], root: string, queryText: string, signal?: AbortSignal): Promise<QueryVector> {
+  const config = configuredEmbedding(root);
   if (!config) return { vector: null, paused: false, model: null };
   if (signal?.aborted) return { vector: null, paused: false, model: config.model };
   const storedModel = metaValue(db, 'embed_model');
@@ -1238,7 +1239,7 @@ export async function searchMemoryWiki(
     const queryTokens = tokensOf(queryText);
     const match = matchExpression(queryTokens, options.mode ?? 'any');
     const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
-    const query = await embedQuery(store.db, queryText, options.signal);
+    const query = await embedQuery(store.db, root, queryText, options.signal);
     if (options.signal?.aborted) return null;
 
     const now = Date.now();

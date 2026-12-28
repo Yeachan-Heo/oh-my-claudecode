@@ -14,7 +14,6 @@ import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
 import { parseWorkerLaunchBinaryAttestationFailure } from './runtime-record-schemas.generated.js';
-import { checkHostLoadGate } from '../lib/host-load-gate.js';
 import { isHerdrPaneId } from './pane-id.js';
 import { assertWorkerBinaryAttested, isWorkerBinaryAttestation, isWorkerBinaryAttestEnabled, type WorkerBinaryAttestation } from './binary-attestation.js';
 import { gzipSync } from 'node:zlib';
@@ -2530,13 +2529,6 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
           await invocation.cleanup().catch(() => undefined);
           return { outcome: 'provider_spawn_failed' as const };
         }
-      }
-      // Check host load gate to prevent resource exhaustion during concurrent worker launches
-      const gateResult = checkHostLoadGate();
-      if (!gateResult.allowed && gateResult.reason) {
-        // If gate denies, log it but proceed anyway (fail-open design)
-        // Log is for observability; the gate is advisory, not hard-blocking
-        // Uncomment for debugging: console.warn(`Worker launch proceeding despite host load saturation: ${gateResult.reason}`);
       }
       const supervisor = workerSupervisorCommand(
         invocation.command, invocation.args, spec.pane_id, process.platform, Boolean(process.stdin.isTTY),

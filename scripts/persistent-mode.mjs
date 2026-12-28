@@ -42,8 +42,9 @@ import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.
 import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 import { DISCIPLINE_UNWRITTEN_MESSAGE, endGateShown, evaluateEndGates, settleEndGate, settledBlockOutput } from "./lib/end-gates.mjs";
 import { yieldToDispatcher } from "./lib/stop-primary.mjs";
-import { advisorEnabled, takeAdvisorStopBlock } from "./lib/advisor.mjs";
+import { advisorEnabled, advisorStopMode, markAdvisorDelivered, peekAdvisorStop, takeAdvisorStopBlock } from "./lib/advisor.mjs";
 import { nudgeThreshold, SERIES_WINDOW_MS } from "./lib/jev-failure-signature.mjs";
+import { scanSessionUsage, sessionKey } from "./lib/usage-ledger.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -207,11 +208,22 @@ function shouldSkipPersistentModeHook() {
   );
 }
 
+// budget-guard.mjs keeps the usage ledger only when run.cjs starts it (budgetGuardPreCheck). It does not start for
+// OMC_BUDGET_ENFORCE=off, and under OMC_STOP_PRIMARY=1 it yields to the dispatcher before it scans. With a positive
+// OMC_RUN_BUDGET_TOKENS it scans itself. In the remaining case this hook keeps the ledger.
+function keepsUsageLedger() {
+  if (process.env.OMC_BUDGET_ENFORCE === "off" || process.env.OMC_STOP_PRIMARY === "1") return false;
+  const budget = Number(process.env.OMC_RUN_BUDGET_TOKENS);
+  return !(Number.isFinite(budget) && budget > 0);
+}
+
 // The Stop state for the Herdr bridge: working when this output blocks the stop, idle otherwise. Sent once: from main's finally on a
 // normal exit, and from forceSafeExit, because process.exit there skips finally. Without a payload (stdin did not arrive) it reports idle.
 // Declared before the safety timer can fire: the top-level awaits below let a timer run while the module is still loading.
 let herdrStopInput = null;
 let stopBlocking = false;
+// Set by the autopilot step when autopilot.maxIterations is reached. The release that ends this Stop (emit, below) names it; a block does not.
+let autopilotCapNote = null;
 let herdrStopReported = false;
 async function reportHerdrStop() {
   if (herdrStopReported || process.env.OMC_HERDR_BRIDGE !== '1') return;
@@ -270,7 +282,7 @@ const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, "lib",
 const { readStdin } = await import(
   pathToFileURL(join(__dirname, "lib", "stdin.mjs")).href
 );
-const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
+const { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
 
 function readJsonFile(path) {
   try {
@@ -454,6 +466,26 @@ function getOmcUserConfigDir() {
     return process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
   }
   return process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+}
+
+// autopilot.maxIterations from the config files, or null when no file sets a positive integer or the value is 20 or more (the
+// built-in cap of 20 then applies unchanged). The project file (<project root>/.claude/omc.jsonc, the project root of <directory>) wins over
+// the user file, and the first file holding a positive integer decides. A file that cannot be read or parsed sets nothing.
+function autopilotIterationCap(directory) {
+  const paths = [
+    join(projectRootOf(directory) ?? directory, ".claude", "omc.jsonc"),
+    join(getOmcUserConfigDir(), "claude-omc", "config.jsonc"),
+  ];
+  for (const p of paths) {
+    try {
+      if (!existsSync(p)) continue;
+      const raw = JSON.parse(stripJsoncComments(readFileSync(p, "utf-8")))?.autopilot?.maxIterations;
+      if (Number.isSafeInteger(raw) && raw >= 1) return raw < 20 ? raw : null;
+    } catch {
+      // unreadable or unparsable: this file sets nothing
+    }
+  }
+  return null;
 }
 
 // Mirrors src/utils/jsonc.ts:stripJsoncComments (strips a leading BOM, comments AND trailing commas)
@@ -660,32 +692,24 @@ function recordIdleNotificationSent(stateDir) {
   writeJsonFile(cooldownPath, { ...kept, lastSentAt: new Date().toISOString() });
 }
 
-function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
+// Hands one notification to a detached child that loads the built notification module and calls notify(event).
+// The payload travels on stdin, never in the child's argv, so a secret in it cannot be read from process arguments
+// before notify() redacts it.
+function dispatchNotificationInBackground(event, payload) {
   if (process.env.OMC_NOTIFY === "0") return false;
   // An off-record session sends nothing out; the built notification module this child loads does not check it.
-  if (offRecordMarkedSync(sessionId)) return false;
+  if (offRecordMarkedSync(payload.sessionId)) return false;
 
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return false;
 
   const notificationsModuleUrl = pathToFileURL(join(pluginRoot, "dist", "notifications", "index.js")).href;
-  // The reply is sent only when OMC_NOTIFY_LAST_REPLY=1; otherwise the field is left out of the payload.
-  const payload = {
-    sessionId,
-    projectPath: directory,
-    profileName: process.env.OMC_NOTIFY_PROFILE,
-    lastAssistantMessage: process.env.OMC_NOTIFY_LAST_REPLY === "1"
-      ? boundLastAssistantMessage(lastMessage) ?? undefined
-      : undefined,
-  };
-  // The payload (including the reply) travels on stdin, never in the detached child's argv, so a secret in the
-  // reply cannot be read from process arguments before notify() redacts it.
   const childSource = `import(${JSON.stringify(notificationsModuleUrl)})\n` +
     `  .then(async ({ notify }) => {\n` +
     `    let raw = "";\n` +
     `    process.stdin.setEncoding("utf8");\n` +
     `    for await (const chunk of process.stdin) raw += chunk;\n` +
-    `    await notify("session-idle", JSON.parse(raw));\n` +
+    `    await notify(${JSON.stringify(event)}, JSON.parse(raw));\n` +
     `  })\n` +
     `  .catch(() => {});`;
 
@@ -706,6 +730,64 @@ function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage)
   } catch {
     return false;
   }
+}
+
+function dispatchIdleNotificationInBackground(sessionId, directory, lastMessage) {
+  // The reply is sent only when OMC_NOTIFY_LAST_REPLY=1; otherwise the field is left out of the payload.
+  return dispatchNotificationInBackground("session-idle", {
+    sessionId,
+    projectPath: directory,
+    profileName: process.env.OMC_NOTIFY_PROFILE,
+    lastAssistantMessage: process.env.OMC_NOTIFY_LAST_REPLY === "1"
+      ? boundLastAssistantMessage(lastMessage) ?? undefined
+      : undefined,
+  });
+}
+
+// Whether notify() would send session-stop, following getNotificationConfig and the opt-in check in notify(): OMC_NOTIFY is not
+// "0", the section is the profile named by OMC_NOTIFY_PROFILE when it exists (else notifications, plus the presence profiles
+// when the variable is unset, since their state is not read here), and an enabled section must enable the event, where the
+// hook file's boolean value replaces it when that file is enabled. A missing or broken file counts as off; notify() decides.
+function sessionStopSwitchedOn() {
+  if (process.env.OMC_NOTIFY === "0") return false;
+  const config = readJsonFile(join(getClaudeConfigDir(), ".omc-config.json"));
+  const profiles = config?.notificationProfiles;
+  const profileName = process.env.OMC_NOTIFY_PROFILE;
+  let candidates;
+  if (profileName) {
+    candidates = [profiles?.[profileName] || config?.notifications];
+  } else {
+    candidates = [config?.notifications];
+    const active = process.env.OMC_PRESENCE_PROFILE_ACTIVE?.trim();
+    const away = process.env.OMC_PRESENCE_PROFILE_AWAY?.trim();
+    if (active && away) candidates.push(profiles?.[active], profiles?.[away]);
+  }
+  const enabled = candidates.filter((section) => section?.enabled === true);
+  if (enabled.length === 0) return false;
+  const hook = readJsonFile(process.env.OMC_HOOK_CONFIG || join(getClaudeConfigDir(), "omc_config.hook.json"));
+  const hookValue = hook?.enabled ? hook?.events?.["session-stop"]?.enabled : undefined;
+  return enabled.some((section) => (typeof hookValue === "boolean" ? hookValue : section.events?.["session-stop"]?.enabled) === true);
+}
+
+function dispatchSessionStop(mode, iteration, maxIterations, sessionId, directory) {
+  return dispatchNotificationInBackground("session-stop", {
+    sessionId,
+    projectPath: directory,
+    profileName: process.env.OMC_NOTIFY_PROFILE,
+    activeMode: mode,
+    iteration,
+    maxIterations,
+  });
+}
+
+// The mark is written by the Stop that sends the message, into the mode state it already writes. A mark older than the
+// start of the current run comes from an earlier run: a new autopilot state is merged over the old one and keeps its mark.
+function stopNotifiedThisRun(state) {
+  if (!state?.stop_notified_at) return false;
+  const started = parseTimestamp(state.started_at);
+  if (started === null) return true;
+  const marked = parseTimestamp(state.stop_notified_at);
+  return marked !== null && marked >= started;
 }
 
 /**
@@ -995,6 +1077,12 @@ function isAwaitingConfirmation(state) {
   return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < AWAITING_CONFIRMATION_TTL_MS;
 }
 
+// paused_at (written by the autopilot skill before a pause, set to null on resume): a string that Date.parse reads pauses the run.
+// Missing, null or unparsable means not paused.
+function isAutopilotPaused(state) {
+  return typeof state?.paused_at === "string" && !Number.isNaN(Date.parse(state.paused_at));
+}
+
 function getAutopilotPhase(state) {
   const rawPhase = state?.phase ?? state?.current_phase ?? "unspecified";
   return typeof rawPhase === "string" && rawPhase.trim()
@@ -1154,9 +1242,9 @@ function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId)
   return readStateFile(stateDir, globalStateDir, filename);
 }
 
-// Mirror checkAutoresearch in src/hooks/persistent-mode/index.ts. The runtime
-// also writes unbound shared state, so expire the file we actually loaded.
-async function checkAutoresearch(directory, sessionId, data) {
+// The autoresearch state a Stop acts on, with the file it was loaded from so writes go back to that file. The runtime also
+// writes unbound shared state, so the legacy file is read when this session has no file of its own.
+async function loadAutoresearchState(directory, sessionId) {
   const { sessionScopedPath, legacyPath } = await resolveSessionStatePathsForHook(directory, "autoresearch", sessionId);
   function readOwnedState(path) {
     const state = readJsonFile(path);
@@ -1166,12 +1254,62 @@ async function checkAutoresearch(directory, sessionId, data) {
 
   const scoped = sessionScopedPath && readOwnedState(sessionScopedPath);
   const state = scoped || readOwnedState(legacyPath);
-  if (!state?.active || (sessionId && state.session_id && state.session_id !== sessionId)) return null;
-  const hasTimestamps = [state.updated_at, state.started_at].some(value => typeof value === "string" && value.length > 0);
-  if (hasTimestamps && isStaleState(state)) return null;
+  return { state, path: scoped ? sessionScopedPath : legacyPath, legacyPath };
+}
 
-  // Match the cancellation, user-abort and rate-limit bypasses in
-  // checkPersistentModes before continuing or expiring the mission.
+// A mission is stale only when it carries timestamps and they are old. Mirrors checkAutoresearch in src/hooks/persistent-mode/index.ts.
+function isStaleAutoresearch(state) {
+  const hasTimestamps = [state.updated_at, state.started_at].some(value => typeof value === "string" && value.length > 0);
+  return hasTimestamps && isStaleState(state);
+}
+
+// complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1, as in src/hooks/persistent-mode.
+function isTerminalAutoresearchPhase(state) {
+  const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === "1";
+  return ["completed", "failed", "stopped", "cancelled"].includes(phase) || (inactiveFallthrough && ["complete", "canceled"].includes(phase));
+}
+
+function autoresearchDeadline(state) {
+  let deadline = parseTimestamp(state.deadline_at);
+  const started = parseTimestamp(state.started_at);
+  if (deadline === null && started !== null && Number.isFinite(state.max_runtime_ms)) {
+    deadline = started + state.max_runtime_ms;
+  }
+  return deadline;
+}
+
+// Stamps last_checked_at on the file a live mission was loaded from, so isStaleState() keeps it while the loop runs. The
+// write is best-effort: a failed or skipped write never changes the Stop answer or its output.
+function stampAutoresearchHeartbeat(path, loaded) {
+  try {
+    withStateFileLockSync(path, () => {
+      if (JSON.stringify(readJsonFile(path)) !== JSON.stringify(loaded)) return;
+      writeJsonFile(path, { ...loaded, last_checked_at: new Date().toISOString() });
+    });
+  } catch {
+    // Best-effort: the Stop answer does not depend on the heartbeat.
+  }
+}
+
+// Before a Stop releases for pending owned async work, keep a live mission's heartbeat fresh. Another session's state, a
+// stale, expired or terminal mission and a fresh cancel signal are left alone.
+async function refreshAutoresearchHeartbeat(directory, sessionId) {
+  try {
+    const { state, path, legacyPath } = await loadAutoresearchState(directory, sessionId);
+    if (!state?.active || (sessionId && state.session_id && state.session_id !== sessionId)) return;
+    if (isStaleAutoresearch(state) || isTerminalAutoresearchPhase(state)) return;
+    const deadline = autoresearchDeadline(state);
+    if (deadline !== null && Date.now() >= deadline) return;
+    if (isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return;
+    stampAutoresearchHeartbeat(path, state);
+  } catch {
+    // Best-effort: the release does not depend on the heartbeat.
+  }
+}
+
+// The cancel prompts, user aborts and rate limits that release a mission before it continues or expires, as in checkPersistentModes.
+function isAutoresearchBypassStop(data) {
   const prompt = typeof data.prompt === "string" ? data.prompt.trim() : "";
   const reasons = stopReasonValues(data, false);
   const cancelReasons = stopReasonValues(data, true);
@@ -1182,34 +1320,39 @@ async function checkAutoresearch(directory, sessionId, data) {
     "overloaded", "capacity",
   ];
   const skill = (data.tool_input ?? data.toolInput)?.skill;
-  if (
+  return (
     /^\/(?:oh-my-claudecode:)?cancel(?:\s+--force(?:\s+--all)?|\s+--all(?:\s+--force)?)?$/i.test(prompt) ||
     /^(?:cancelomc|stopomc)$/i.test(prompt) ||
     cancelReasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
     reasons.some(reason => pausePatterns.some(pattern => reason.includes(pattern))) ||
     (/skill/i.test(data.tool_name ?? data.toolName) && typeof skill === "string" && /:cancel$/i.test(skill))
-  ) return SAFE_CONTINUE;
+  );
+}
 
-  const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
-  // complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1, as in src/hooks/persistent-mode.
+// Mirror checkAutoresearch in src/hooks/persistent-mode/index.ts. The runtime
+// also writes unbound shared state, so expire the file we actually loaded.
+async function checkAutoresearch(directory, sessionId, data) {
+  const { state, path, legacyPath } = await loadAutoresearchState(directory, sessionId);
+  if (!state?.active || (sessionId && state.session_id && state.session_id !== sessionId)) return null;
+  if (isStaleAutoresearch(state)) return null;
+
+  // Match the cancellation, user-abort and rate-limit bypasses in
+  // checkPersistentModes before continuing or expiring the mission.
+  if (isAutoresearchBypassStop(data)) return SAFE_CONTINUE;
+
   const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === "1";
-  if (["completed", "failed", "stopped", "cancelled"].includes(phase) || (inactiveFallthrough && ["complete", "canceled"].includes(phase))) {
-    return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
-  }
+  if (isTerminalAutoresearchPhase(state)) return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
 
-  let deadline = parseTimestamp(state.deadline_at);
-  const started = parseTimestamp(state.started_at);
-  if (deadline === null && started !== null && Number.isFinite(state.max_runtime_ms)) {
-    deadline = started + state.max_runtime_ms;
-  }
+  const deadline = autoresearchDeadline(state);
   const now = Date.now();
   const expired = deadline !== null && now >= deadline;
   if (data.stop_hook_active === true) {
-    // Re-entry skips the normal cancellation check and must never re-block.
-    if (!expired || isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return SAFE_CONTINUE;
+    // Re-entry skips the normal cancellation check and must never re-block. A live run keeps its heartbeat.
+    const cancelled = isSessionCancelInProgress(dirname(legacyPath), sessionId).active;
+    if (!expired && !cancelled) stampAutoresearchHeartbeat(path, state);
+    if (!expired || cancelled) return SAFE_CONTINUE;
   }
   if (expired) {
-    const path = scoped ? sessionScopedPath : legacyPath;
     const locked = withStateFileLockSync(path, () => {
       if (JSON.stringify(readJsonFile(path)) !== JSON.stringify(state)) return;
       return writeJsonFile(path, {
@@ -1225,6 +1368,12 @@ async function checkAutoresearch(directory, sessionId, data) {
     return inactiveFallthrough ? AUTORESEARCH_INACTIVE : SAFE_CONTINUE;
   }
 
+  stampAutoresearchHeartbeat(path, state);
+  return autoresearchContinuation(state, deadline, now);
+}
+
+// The continuation block of a live mission. Mirrors the block of checkAutoresearch in src/hooks/persistent-mode/index.ts.
+function autoresearchContinuation(state, deadline, now) {
   const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";
   const remaining = deadline === null ? "unknown" : `${Math.ceil((deadline - now) / 1000)}s`;
   const fixed = `<autoresearch-continuation>
@@ -1244,6 +1393,65 @@ Strict stop boundary: explicit max-runtime ceiling.
 ---
 `,
   };
+}
+
+// OMC_AUTORESEARCH_LOOP=1 only. A re-entrant Stop (stop_hook_active) of a live mission returns the continuation again, at most
+// AUTORESEARCH_LOOP_MAX_BLOCKS times per mission iteration; the count is kept in autoresearch-loop.json beside this session's state.
+// Every doubt releases the Stop: no valid session, no known future deadline, a cancel signal, an active Ralph, autopilot or
+// ultragoal, a counter that cannot be read or written.
+const AUTORESEARCH_LOOP_MAX_BLOCKS = 3;
+
+function isAutoresearchLoopCounter(counter) {
+  return counter !== null && typeof counter === "object" && !Array.isArray(counter)
+    && typeof counter.mission_slug === "string"
+    && (counter.started_at === null || typeof counter.started_at === "string")
+    && Number.isInteger(counter.iteration)
+    && Number.isInteger(counter.blocks) && counter.blocks >= 0;
+}
+
+async function autoresearchLoopBlock(directory, sessionId, data, stateDir, globalStateDir) {
+  if (process.env.OMC_AUTORESEARCH_LOOP !== "1" || !sessionId) return null;
+  try {
+    const { state, legacyPath } = await loadAutoresearchState(directory, sessionId);
+    if (!state?.active || (state.session_id && state.session_id !== sessionId)) return null;
+    if (isStaleAutoresearch(state) || isTerminalAutoresearchPhase(state) || isAutoresearchBypassStop(data)) return null;
+    const deadline = autoresearchDeadline(state);
+    const now = Date.now();
+    if (deadline === null || now >= deadline) return null;
+    if (isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return null;
+    for (const file of ["ralph-state.json", "autopilot-state.json", "ultragoal-state.json"]) {
+      if (readStateFileWithSession(stateDir, globalStateDir, file, sessionId).state?.active === true) return null;
+    }
+
+    const iteration = state.iteration ?? 0;
+    if (!Number.isInteger(iteration)) return null;
+    const key = {
+      mission_slug: typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission",
+      started_at: typeof state.started_at === "string" ? state.started_at : null,
+      iteration,
+    };
+    const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, "autoresearch", sessionId);
+    if (!sessionScopedPath) return null;
+    const counterPath = join(dirname(sessionScopedPath), "autoresearch-loop.json");
+    const locked = withStateFileLockSync(counterPath, () => {
+      const exists = existsSync(counterPath);
+      const counter = exists ? readJsonFile(counterPath) : null;
+      if (exists && !isAutoresearchLoopCounter(counter)) return false;
+      const sameKey = counter !== null && counter.mission_slug === key.mission_slug
+        && counter.started_at === key.started_at && counter.iteration === key.iteration;
+      const blocks = sameKey ? counter.blocks : 0;
+      if (blocks >= AUTORESEARCH_LOOP_MAX_BLOCKS) return false;
+      return writeJsonFile(counterPath, { ...key, blocks: blocks + 1 });
+    });
+    if (!locked.acquired) {
+      reportLockFailure("Autoresearch loop");
+      return null;
+    }
+    if (locked.value !== true) return null;
+    return autoresearchContinuation(state, deadline, now);
+  } catch {
+    return null;
+  }
 }
 
 const WORKFLOW_SLOT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -2093,6 +2301,9 @@ function askStopMessage() {
 function emit(output, { turnEnds = true } = {}) {
   if (terminalExitStarted) return;
   stopBlocking = output?.decision === 'block';
+  if (turnEnds && autopilotCapNote && !stopBlocking && output?.continue === true) {
+    output = { ...output, systemMessage: [output.systemMessage, autopilotCapNote].filter(Boolean).join("\n") };
+  }
   if (turnEnds && !stopBlocking) {
     const askLine = askStopMessage();
     if (askLine) output = { ...(output ?? {}), systemMessage: [output?.systemMessage, askLine].filter(Boolean).join("\n") };
@@ -2190,6 +2401,25 @@ async function taskListStopReminder(data, sessionId) {
   return notes.stopReminder(open, reminder);
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs): the bash slots the host no longer lists as running are freed.
+// It changes no stop decision. Fail-open. The library is imported and the limit read only when the session's state file exists: the file is
+// written only once the limit has taken a slot, and without it there is nothing to settle.
+async function reconcileBackgroundSlots(data) {
+  try {
+    const directory = data.cwd || data.directory || process.cwd();
+    const sessionId = data.session_id || data.sessionId;
+    if (typeof sessionId !== "string" || sessionId === "") return;
+    const omcRoot = await resolveOmcStateRoot(directory);
+    // The file the library keeps (sessionDirPath(omcRoot, sessionId, BACKGROUND_TASKS_FILE)), named here without importing the library.
+    const { sessionDirPath } = await import(pathToFileURL(join(__dirname, "lib", "agent-result-store.mjs")).href);
+    const stateFile = sessionDirPath(omcRoot, sessionId, "background-tasks.json");
+    if (stateFile === undefined || !existsSync(stateFile)) return;
+    const { backgroundTaskLimit, reconcileWithHost } = await import(pathToFileURL(join(__dirname, "lib", "background-limit.mjs")).href);
+    if (backgroundTaskLimit(directory, process.env) === null) return;
+    reconcileWithHost(omcRoot, sessionId, data.background_tasks);
+  } catch { /* fail-open: the stop decision does not depend on the limit */ }
+}
+
 async function main() {
   if (yieldToDispatcher()) return;
   try {
@@ -2207,6 +2437,7 @@ async function main() {
       return;
     }
     stopInput = data;
+    await reconcileBackgroundSlots(data);
     // The turn ended: no permission, question or idle prompt of it is pending any more, whether or not this Stop blocks.
     clearDeckEntry(data.session_id || data.sessionId);
     if (process.env.OMC_CHANNEL_STREAM) {
@@ -2233,6 +2464,13 @@ async function main() {
     const hasValidSessionId = isValidSessionId(sessionIdRaw);
     const omcRoot = await resolveOmcStateRoot(directory);
     recoveryRoot = omcRoot;
+    if (keepsUsageLedger()) {
+      try {
+        scanSessionUsage({ stateRoot: omcRoot, key: sessionKey(data.session_id, data.transcript_path), transcriptPath: data.transcript_path });
+      } catch {
+        // the usage ledger never breaks the Stop
+      }
+    }
     if (process.env.OMC_WISHLIST === "1" && hasValidSessionId) {
       // The raw id: the asks are owned by the session id the PostToolUse hook saw, which sanitizing could change.
       const wishlist = await import("./lib/wishlist.mjs");
@@ -2293,6 +2531,7 @@ async function main() {
     }
 
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
+      await refreshAutoresearchHeartbeat(directory, stateSessionId);
       // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
       // is a system message here.
       emit(cadenceHintEnabled() && hasRunningSubagent(subagentTrackingPath)
@@ -2372,7 +2611,7 @@ async function main() {
         }
       }
 
-      if (currentAutopilot && autopilot.state?.active === true && hasNamedWorkflowMarkers(currentAutopilot)) {
+      if (currentAutopilot && autopilot.state?.active === true && !isAutopilotPaused(currentAutopilot) && hasNamedWorkflowMarkers(currentAutopilot)) {
         // Check if workflow has advanced to a new stage or completed
         const workflowAdvance = advanceWorkflowOnStop(currentAutopilot, data, sessionId);
         if (workflowAdvance) {
@@ -2400,6 +2639,12 @@ async function main() {
       }));
       if (reentryEndGate?.decision === "block") {
         emit(settledBlockOutput(reentryEndGate));
+        return;
+      }
+      // OMC_AUTORESEARCH_LOOP=1: a live mission may block again. It runs after the gate, so a gate block wins and spends no loop count.
+      const loopBlock = await autoresearchLoopBlock(directory, hasValidSessionId ? sessionId : "", data, stateDir, globalStateDir);
+      if (loopBlock) {
+        emit(reentryEndGate?.systemMessage ? { ...loopBlock, systemMessage: reentryEndGate.systemMessage } : loopBlock);
         return;
       }
       if (reentryEndGate) {
@@ -2504,7 +2749,7 @@ async function main() {
           ? autopilot.state?.session_id === sessionId
           : !autopilot.state?.session_id || autopilot.state.session_id === sessionId;
         const hasActiveAutopilotForSession = Boolean(
-          autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) &&
+          autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) && !isAutopilotPaused(autopilot.state) &&
           (!isStaleState(autopilot.state) || autopilot.state.workflow) &&
           isStateForCurrentProject(autopilot.state, directory, autopilot.isGlobal) &&
           autopilotSessionMatches
@@ -2554,6 +2799,8 @@ async function main() {
           }
           const cadence = cadenceHintEnabled() ? cadenceStep(ralph.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
           if (cadence) ralph.state.cadence = cadence;
+          const notifyStop = Boolean(sessionId) && !stopNotifiedThisRun(ralph.state) && sessionStopSwitchedOn();
+          if (notifyStop) ralph.state.stop_notified_at = new Date().toISOString();
           writeJsonFile(ralph.path, ralph.state);
 
           // The imperative line always goes out in full; only the exit sentence follows the delta (OMC_CONTEXT_DELTA).
@@ -2597,6 +2844,7 @@ async function main() {
           }
 
           if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
+          if (notifyStop) dispatchSessionStop("ralph", ralph.state.iteration, maxIter, sessionId, directory);
           emit({
             decision: "block",
             reason: reason,
@@ -2895,7 +3143,7 @@ async function main() {
     }
 
     if (
-      autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) &&
+      autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) && !isAutopilotPaused(autopilot.state) &&
       (!isStaleState(autopilot.state) || autopilot.state.workflow) &&
       isStateForCurrentProject(autopilot.state, directory, autopilot.isGlobal)
     ) {
@@ -2962,15 +3210,30 @@ async function main() {
           const releaseOnly = isJevLoopReleaseOnly();
           const currentCount = autopilot.state.reinforcement_count || 0;
           const reinforcementLimitReached = currentCount >= 20;
+          // autopilot.maxIterations (1 to 19): at the cap this Stop does not block for autopilot, does not ask Jev and does not count.
+          // It falls through to the other modes (autoresearch, team, OMC Teams), which may still block; the release that ends this
+          // Stop carries autopilotCapNote. The state stays for resume; its heartbeat is refreshed under the same snapshot check.
+          const userCap = autopilotIterationCap(directory);
+          const capReached = userCap !== null && currentCount >= userCap;
+          if (capReached) {
+            withStateFileLockSync(autopilot.path, () => {
+              const current = readJsonFile(autopilot.path);
+              if (!current || JSON.stringify(current) !== loadedSnapshot) return;
+              writeJsonFile(autopilot.path, { ...autopilot.state, last_checked_at: new Date().toISOString() });
+            });
+            autopilotCapNote = `[AUTOPILOT] autopilot.maxIterations reached (${userCap} resumptions). The autopilot state is kept. Raise or remove autopilot.maxIterations in the config to continue.`;
+          }
           // Release-only still asks Jev at the cap without advancing the bounded fallback counter.
           // The capped fallback releases; only a valid active answer refreshes the heartbeat (after the request).
           const newCount = releaseOnly ? Math.min(currentCount + 1, 20) : currentCount + 1;
-          if (newCount <= 20) {
+          let notifyStop = false;
+          if (!capReached && newCount <= 20) {
             const toolError = readLastToolError(toolErrorPath);
             const errorGuidance = getToolErrorRetryGuidance(toolError);
             const cadence = cadenceHintEnabled() ? cadenceStep(autopilot.state.cadence, { transcriptPath: criticalTranscriptPath, directory }) : null;
             if (!reinforcementLimitReached) {
-              const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}) };
+              notifyStop = Boolean(sessionId) && !stopNotifiedThisRun(autopilot.state) && sessionStopSwitchedOn();
+              const reinforced = { ...autopilot.state, reinforcement_count: newCount, last_checked_at: new Date().toISOString(), ...(cadence ? { cadence } : {}), ...(notifyStop ? { stop_notified_at: new Date().toISOString() } : {}) };
               let committed = false;
               const locked = withStateFileLockSync(autopilot.path, () => {
                 const current = readJsonFile(autopilot.path);
@@ -2988,7 +3251,8 @@ async function main() {
             const cancelGuidance = hasValidSessionId && autopilot.state.session_id === sessionId
               ? " When all phases are complete, run /oh-my-claudecode:cancel to cleanly exit and clean up this session's autopilot state files. If cancel fails, retry with /oh-my-claudecode:cancel --force."
               : "";
-            let reason = `[AUTOPILOT - Phase: ${phase}] Autopilot not complete. Continue working.${cancelGuidance}`;
+            const iterationNote = userCap === null ? "" : ` Iteration ${newCount} of ${userCap} (autopilot.maxIterations).`;
+            let reason = `[AUTOPILOT - Phase: ${phase}] Autopilot not complete. Continue working.${iterationNote}${cancelGuidance}`;
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
@@ -3033,9 +3297,11 @@ async function main() {
 
             if (!reinforcementLimitReached || refreshed) {
               if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
+              if (notifyStop) dispatchSessionStop("autopilot", newCount, userCap ?? 20, sessionId, directory);
               emit({
                 decision: "block",
                 reason: reason,
+                ...(userCap !== null && newCount === userCap ? { systemMessage: `[AUTOPILOT] Last resumption before autopilot.maxIterations (${userCap}): after this block, a fresh Stop (stop_hook_active false) releases autopilot.` } : {}),
               });
               return;
             }
@@ -3141,14 +3407,18 @@ async function main() {
       emit(settledBlockOutput(endGate));
       return;
     }
-    // Opt-in advisor (OMC_ADVISOR=1): a blocker note of this session holds the Stop once (scripts/lib/advisor.mjs).
-    if (advisorEnabled()) {
+    // Opt-in advisor (OMC_ADVISOR=1): a blocker note of this session holds the Stop once (scripts/lib/advisor.mjs). With
+    // OMC_ADVISOR_STOP=note it holds nothing: it is shown in the system message of this Stop, if the Stop is released, and
+    // recorded as shown only after that output is emitted.
+    const advisorStop = advisorEnabled() ? advisorStopMode() : null;
+    if (advisorStop === "block") {
       const advisorBlock = takeAdvisorStopBlock(stateDir, sessionIdRaw);
       if (advisorBlock) {
         emit({ decision: "block", reason: advisorBlock });
         return;
       }
     }
+    const advisorNote = advisorStop === "note" ? peekAdvisorStop(stateDir, sessionIdRaw) : null;
 
     // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
     // from ending. A Stop blocks once per turn: the re-entry of a continuation was released above. A block returns before
@@ -3183,8 +3453,10 @@ async function main() {
       endGate?.systemMessage,
       researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
       output.systemMessage,
+      advisorNote?.text,
     ].filter(Boolean).join("\n");
     emit(systemMessage ? { ...output, systemMessage } : output);
+    if (advisorNote) markAdvisorDelivered(stateDir, advisorNote.keys);
     endGateShown(endGate);
   } catch (error) {
     // On any error, allow stop rather than blocking forever

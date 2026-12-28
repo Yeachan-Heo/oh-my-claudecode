@@ -8,6 +8,9 @@
  * only goes into the Authorization header; it never appears in an error.
  */
 
+import { isLoopbackJevEndpoint } from '../../scripts/lib/jev-endpoint.mjs';
+import { isExternalLLMDisabled } from './security-config.js';
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]']);
 const EMBED_TIMEOUT_MS = 30_000;
 /** Characters sent per text; a longer text is cut, so one oversized page cannot fail a whole batch. */
@@ -43,13 +46,16 @@ export interface EmbedConfig {
 }
 
 /**
- * The embedding configuration, or null when OMC_EMBED_URL is not set.
+ * The embedding configuration, or null when OMC_EMBED_URL is not set, or when security.disableExternalLLM is set (by the
+ * process or by the project file of projectDir) and the endpoint is not a loopback address (memory then searches by words).
  * Throws when the URL, the model or the key variable is unusable.
  */
-export function readEmbedConfig(env: NodeJS.ProcessEnv = process.env): EmbedConfig | null {
+export function readEmbedConfig(env: NodeJS.ProcessEnv = process.env, projectDir?: string): EmbedConfig | null {
   const rawUrl = env.OMC_EMBED_URL?.trim();
   if (!rawUrl) return null;
   const url = parseEndpoint(rawUrl);
+  // A remote endpoint is an external LLM provider, so it is not configured under disableExternalLLM.
+  if (isExternalLLMDisabled(projectDir) && !isLoopbackJevEndpoint(url.href)) return null;
   const model = env.OMC_EMBED_MODEL?.trim();
   if (!model) throw new Error('OMC_EMBED_MODEL is required when OMC_EMBED_URL is set');
   const keyVariable = env.OMC_EMBED_KEY_ENV?.trim();

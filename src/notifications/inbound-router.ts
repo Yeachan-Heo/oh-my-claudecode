@@ -28,6 +28,8 @@ export interface InboundMessage {
   replyToBot?: boolean;
   /** Feishu/Lark: the app that received the message; a route with an appId only takes messages of that app */
   appId?: string;
+  /** The message comes from a group conversation, not a private one; the group persona prefixes the sender name */
+  group?: boolean;
   /** The message names this bot account (a Telegram @username mention or text mention, or a Lark mention of the bot's open_id); this counts as a mention, a mention of anyone else does not */
   mentionsBot?: boolean;
   /** When the platform says the message was sent, in epoch milliseconds */

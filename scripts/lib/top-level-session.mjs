@@ -15,3 +15,14 @@ const HEADLESS_ENTRYPOINTS = new Set(['sdk-cli', 'sdk-ts', 'sdk-py', 'session-su
 export function isTopLevelSession(data, env = process.env) {
   return !data.agent_id && !data.agentId && !env.OMC_TEAM_WORKER && !HEADLESS_ENTRYPOINTS.has(env.CLAUDE_CODE_ENTRYPOINT);
 }
+
+/**
+ * A team worker that starts lean: OMC_WORKER_LEAN_START=1 with OMC_TEAM_WORKER set. SessionStart then skips the advisories and notices a
+ * worker does not read (wiki index, auto memory, observation index, version drift, update check, HUD check, ralph restore, pending tasks,
+ * wishes, what's new). The model routing override, project memory, notepad, discipline, guards and state writes stay.
+ *
+ * @param {object} [env] - The environment of the hook
+ */
+export function leanWorkerStart(env = process.env) {
+  return env.OMC_WORKER_LEAN_START === '1' && Boolean(env.OMC_TEAM_WORKER);
+}

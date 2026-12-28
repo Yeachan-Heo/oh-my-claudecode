@@ -6,7 +6,7 @@ vi.mock('child_process', async (importOriginal) => {
 });
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { ...actual, openSync: vi.fn(actual.openSync) };
+  return { ...actual, openSync: vi.fn(actual.openSync), unlinkSync: vi.fn(actual.unlinkSync) };
 });
 import { execFileSync, spawn } from 'child_process';
 import * as childProcess from 'child_process';
@@ -116,6 +116,77 @@ describe('file-lock', () => {
 
       // Cleanup
       rmSync(lockPath, { force: true });
+    });
+
+    it('should keep a dead-owner lock that was replaced after its payload was judged', () => {
+      const lockPath = join(testDir, 'test.lock');
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const freshPayload = JSON.stringify({ pid: process.pid, timestamp: Date.now() });
+      // Liveness is probed after the stale payload was read; a live lock takes the path at that point.
+      const spy = vi.spyOn(platform, 'isProcessAlive').mockImplementation(() => {
+        writeFileSync(lockPath, freshPayload);
+        return false;
+      });
+      try {
+        expect(acquireFileLockSync(lockPath, { staleLockMs: 1000 })).toBeNull();
+        expect(spy).toHaveBeenCalledWith(999999999);
+        expect(readFileSync(lockPath, 'utf-8')).toBe(freshPayload);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('should throw when a dead-owner lock cannot be removed because the directory is read-only', () => {
+      const lockPath = join(testDir, 'test.lock');
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const unlinkMock = fsModule.unlinkSync as unknown as ReturnType<typeof vi.fn>;
+      const actualUnlink = unlinkMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      unlinkMock.mockImplementation((...args: unknown[]) => {
+        if (args[0] === lockPath) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+        return actualUnlink(...args);
+      });
+      try {
+        let thrown: unknown = null;
+        try {
+          acquireFileLockSync(lockPath, { staleLockMs: 1000 });
+        } catch (err) {
+          thrown = err;
+        }
+        expect((thrown as NodeJS.ErrnoException | null)?.code).toBe('EACCES');
+      } finally {
+        unlinkMock.mockImplementation(actualUnlink);
+      }
+    });
+
+    it('should treat an ENOENT from removing a dead-owner lock as already reaped', () => {
+      const lockPath = join(testDir, 'test.lock');
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const unlinkMock = fsModule.unlinkSync as unknown as ReturnType<typeof vi.fn>;
+      const actualUnlink = unlinkMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      let injected = false;
+      // Another process removes the lock first; the removal then reports ENOENT.
+      unlinkMock.mockImplementation((...args: unknown[]) => {
+        if (!injected && args[0] === lockPath) {
+          injected = true;
+          actualUnlink(...args);
+          throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+        }
+        return actualUnlink(...args);
+      });
+      try {
+        const handle = acquireFileLockSync(lockPath, { staleLockMs: 1000 });
+        expect(injected).toBe(true);
+        expect(handle).not.toBeNull();
+        releaseFileLockSync(handle!);
+      } finally {
+        unlinkMock.mockImplementation(actualUnlink);
+      }
     });
 
     it.skipIf(process.platform === 'win32')('should take over a lock whose live PID now has another start identity', () => {

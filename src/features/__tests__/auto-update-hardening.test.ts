@@ -76,6 +76,8 @@ describe("auto-update hardening", () => {
     tempRoot = mkdtempSync(join(tmpdir(), "omc-auto-update-hardening-"));
     configDir = join(tempRoot, ".claude");
     process.env.CLAUDE_CONFIG_DIR = configDir;
+    // The update lock lives in the OMC home: give this test its own, so no other test file shares it.
+    process.env.OMC_HOME = join(tempRoot, "omc-home");
     delete process.env.OMC_UPDATE_RECONCILE;
     delete process.env.CLAUDE_PLUGIN_ROOT;
     delete process.env.OMC_PLUGIN_ROOT;

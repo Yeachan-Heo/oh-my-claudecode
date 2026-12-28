@@ -103,7 +103,7 @@ describe('administrator configuration', () => {
 
   it('checks the external tools configuration against CLAUDE_PROJECT_DIR too', () => {
     const project = join(dir, 'project');
-    const env = writeProviderFiles(project, 'https://memory.example.com', { autoRecall: false });
+    const env = writeProviderFiles(project, 'http://127.0.0.1:1', { autoRecall: false });
     expect(externalMemoryToolsFor({ ...env, CLAUDE_PROJECT_DIR: project })).toEqual([]);
     expect(externalMemoryToolsFor({ ...env, CLAUDE_PROJECT_DIR: join(dir, 'other-project') })).toEqual([]);
     mkdirSync(join(dir, 'other-project'));

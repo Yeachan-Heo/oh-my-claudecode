@@ -116,6 +116,8 @@ export interface SentinelStats {
   fail_count: number;
   timeout_count: number;
   reason_coverage_count: number;
+  /** Verdict of the last valid log line in file order; unset when the log holds no valid line. */
+  last_verdict?: 'PASS' | 'WARN' | 'FAIL';
 }
 
 export interface SentinelReadinessResult {

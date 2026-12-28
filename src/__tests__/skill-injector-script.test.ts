@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as esbuild from 'esbuild';
@@ -332,5 +332,45 @@ Module._load = function(request, parent, isMain) {
 
     expect(context).not.toContain('Project Skill');
     expect(context).toContain('User Skill');
+  });
+});
+
+describe('skill-injector.mjs message-ref module load failure', () => {
+  function runWithoutMessageRef(prompt: string) {
+    const pluginRoot = makeTempDir('skill-injector-message-ref-missing-');
+    cpSync(join(PACKAGE_ROOT, 'scripts'), join(pluginRoot, 'scripts'), { recursive: true });
+    rmSync(join(pluginRoot, 'scripts', 'lib', 'message-ref.mjs'));
+    const projectDir = makeTempDir('skill-injector-message-ref-project-');
+    const configDir = makeTempDir('skill-injector-message-ref-config-');
+    const raw = execFileSync(NODE, [join(pluginRoot, 'scripts', 'skill-injector.mjs')], {
+      cwd: projectDir,
+      encoding: 'utf-8',
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: projectDir, session_id: 'message-ref-missing', prompt }),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DISABLE_OMC: '',
+        OMC_SKIP_HOOKS: '',
+        OMC_MESSAGE_REF: '1',
+        OMC_TOP_OF_MIND_TEXT: 'Fallback context stays',
+        OMC_TOP_OF_MIND_FILE: '',
+        OMC_TOP_OF_MIND_DIRECTIVES: '',
+        HOME: configDir,
+        USERPROFILE: configDir,
+        CLAUDE_CONFIG_DIR: configDir,
+      },
+      timeout: 15000,
+    });
+    return JSON.parse(raw.trim());
+  }
+
+  it('blocks #? with the fallback reason when the message-ref import rejects', () => {
+    expect(runWithoutMessageRef('#?')).toEqual({ decision: 'block', reason: 'The reply list is not available.' });
+  });
+
+  it('keeps another context source on an ordinary prompt when the message-ref import rejects', () => {
+    const output = runWithoutMessageRef('ordinary prompt');
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.additionalContext).toContain('<top-of-mind>\nFallback context stays');
   });
 });

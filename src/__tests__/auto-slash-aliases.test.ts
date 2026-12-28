@@ -324,6 +324,51 @@ Compatibility duplicate body`
     expect(result.replacementText).not.toContain('Compatibility duplicate body');
   });
 
+  it('hides project skills when security.disableProjectSkills is set and keeps user skills', async () => {
+    mkdirSync(join(tempProjectDir, '.claude', 'skills', 'project-hidden-skill'), { recursive: true });
+    writeFileSync(
+      join(tempProjectDir, '.claude', 'skills', 'project-hidden-skill', 'SKILL.md'),
+      `---
+name: project-hidden-skill
+description: Project Claude skill
+---
+
+Project hidden body`
+    );
+    mkdirSync(join(tempProjectDir, '.agents', 'skills', 'project-hidden-compat'), { recursive: true });
+    writeFileSync(
+      join(tempProjectDir, '.agents', 'skills', 'project-hidden-compat', 'SKILL.md'),
+      `---
+name: project-hidden-compat
+description: Project compatibility skill
+---
+
+Project compatibility body`
+    );
+    mkdirSync(join(tempConfigDir, 'skills', 'user-visible-skill'), { recursive: true });
+    writeFileSync(
+      join(tempConfigDir, 'skills', 'user-visible-skill', 'SKILL.md'),
+      `---
+name: user-visible-skill
+description: User skill
+---
+
+User visible body`
+    );
+    writeFileSync(
+      join(tempProjectDir, '.claude', 'omc.jsonc'),
+      JSON.stringify({ security: { disableProjectSkills: true } })
+    );
+
+    const { findCommand, listAvailableCommands } = await loadExecutor();
+
+    expect(findCommand('project-hidden-skill')).toBeNull();
+    expect(findCommand('project-hidden-compat')).toBeNull();
+    expect(findCommand('user-visible-skill')).not.toBeNull();
+    expect(listAvailableCommands().map((command) => command.name)).not.toContain('project-hidden-skill');
+    expect(listAvailableCommands().map((command) => command.name)).toContain('user-visible-skill');
+  });
+
   it('renders deterministic autoresearch bridge guidance for deep-interview autoresearch mode', async () => {
     mkdirSync(join(tempConfigDir, 'skills', 'deep-interview'), { recursive: true });
     writeFileSync(

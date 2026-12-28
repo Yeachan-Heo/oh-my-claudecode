@@ -128,8 +128,9 @@ function buildHookCommand(workerName: string): string {
   return (
     `sh -c 'top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0; ` +
     `rebase_dir=$(git rev-parse --git-path rebase-merge 2>/dev/null) || exit 0; ` +
+    `apply_dir=$(git rev-parse --git-path rebase-apply 2>/dev/null) || exit 0; ` +
     `merge_head=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null) || exit 0; ` +
-    `if [ -d "$rebase_dir" ] || [ -f "$merge_head" ] || [ -e "$top/${SENTINEL_FILENAME}" ]; then exit 0; fi; ` +
+    `if [ -d "$rebase_dir" ] || [ -d "$apply_dir" ] || [ -f "$merge_head" ] || [ -e "$top/${SENTINEL_FILENAME}" ]; then exit 0; fi; ` +
     `git add -A && git reset -q -- ":(top)AGENTS.md" ":(top).claude/settings.local.json" && (git diff --cached --quiet || git commit -m "${AUTO_COMMIT_MARKER}${workerName} at $(date -Iseconds)")'`
   );
 }

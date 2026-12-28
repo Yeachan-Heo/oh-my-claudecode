@@ -24,13 +24,16 @@
  * - `OMC_HOOK_CUTOVER` is accepted as an alias for `OMC_HOOK_DISPATCHER`.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, fchmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import type { HookEvent } from './types.js';
 
 export const DISPATCH_TELEMETRY_MAX_RECORDS = 500;
+/** Records kept on a trim; the file is trimmed again only after it exceeds DISPATCH_TELEMETRY_MAX_RECORDS. */
+const DISPATCH_TELEMETRY_KEEP_RECORDS = 400;
 export const DISPATCH_TELEMETRY_MAX_BYTES = 256 * 1024;
 
 /** Privacy-preserving cutover telemetry record (plan §9). */
@@ -135,6 +138,15 @@ export function telemetryPath(worktreeRoot?: string): string {
   return join(root, 'state', 'hook-dispatch-telemetry.jsonl');
 }
 
+/** Atomic replace that keeps the file's mode; a failed write leaves the prior telemetry intact. */
+function replaceTelemetryFile(p: string, content: string): void {
+  // The temp file is private, so the existing mode is re-applied before the rename.
+  const mode = statSync(p).mode & 0o7777;
+  atomicWriteFileSync(p, content, {
+    beforeRename: ({ fd }) => fchmodSync(fd, mode),
+  });
+}
+
 /** Bounded append; never throws, never blocks hooks. */
 export function recordDispatchTelemetry(
   record: DispatchTelemetryRecord,
@@ -150,15 +162,15 @@ export function recordDispatchTelemetry(
       const raw = readFileSync(p, 'utf-8');
       if (raw.length > DISPATCH_TELEMETRY_MAX_BYTES) {
         const lines = raw.split('\n').filter(l => l.trim().length > 0);
-        let kept = lines.slice(-DISPATCH_TELEMETRY_MAX_RECORDS);
+        let kept = lines.slice(-DISPATCH_TELEMETRY_KEEP_RECORDS);
         while (kept.length > 0 && kept.join('\n').length + 1 > DISPATCH_TELEMETRY_MAX_BYTES) {
           kept = kept.slice(1);
         }
-        writeFileSync(p, kept.length > 0 ? kept.join('\n') + '\n' : '');
+        replaceTelemetryFile(p, kept.length > 0 ? kept.join('\n') + '\n' : '');
       } else {
         const lines = raw.split('\n').filter(l => l.trim().length > 0);
         if (lines.length > DISPATCH_TELEMETRY_MAX_RECORDS) {
-          writeFileSync(p, lines.slice(-DISPATCH_TELEMETRY_MAX_RECORDS).join('\n') + '\n');
+          replaceTelemetryFile(p, lines.slice(-DISPATCH_TELEMETRY_KEEP_RECORDS).join('\n') + '\n');
         }
       }
     } catch {

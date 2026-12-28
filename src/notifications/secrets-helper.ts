@@ -36,7 +36,8 @@ const FAILURE_CACHE_MS = 5_000;
 
 /**
  * The only variables the helper may provide: notification tokens and URLs, the Feishu app secret, the factory HMAC
- * secret, and the credentials of the GitHub identity profile.
+ * secret, the credentials of the GitHub identity profile, and the keys of the voice calls (provider tokens, realtime,
+ * Fish Audio and Deepgram).
  */
 const HELPER_NAMES = [
   "OMC_GITHUB_BOT_TOKEN",
@@ -54,6 +55,8 @@ const HELPER_NAMES = [
   "OMC_TELNYX_API_KEY",
   "OMC_PLIVO_AUTH_TOKEN",
   "OMC_VOICE_REALTIME_API_KEY",
+  "OMC_FISH_API_KEY",
+  "OMC_DEEPGRAM_API_KEY",
 ] as const;
 
 /** Names that config.ts reads as alternatives for one value. A value set under any name of a group fills the group. */

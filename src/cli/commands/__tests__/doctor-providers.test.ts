@@ -110,6 +110,25 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
     expect(logs.join('\n')).not.toContain('sk-test-123');
   });
 
+  it('keeps the jev row blocked, not missing, when OMC_SECURITY=strict withholds a key that is set', async () => {
+    process.env.OMC_SECURITY = 'strict';
+    process.env.TYPESAFE_API_KEY = 'tsk-test-SECRET-KEY-5c1e7d20';
+    clearSecurityConfigCache();
+    try {
+      const code = await doctorProvidersCommand({ json: true });
+      const output = logs.join('\n');
+      const report = JSON.parse(output) as Report;
+
+      expect(code).toBe(0);
+      expect(report.providers.find((p) => p.provider === 'jev')).toMatchObject({ kind: 'jev', status: 'blocked', auth: 'key' });
+      expect(output).not.toContain('SECRET-KEY');
+    } finally {
+      delete process.env.OMC_SECURITY;
+      delete process.env.TYPESAFE_API_KEY;
+      clearSecurityConfigCache();
+    }
+  });
+
   it('shows external providers as blocked under OMC_SECURITY=strict when their CLI is not found', async () => {
     process.env.OMC_SECURITY = 'strict';
     clearSecurityConfigCache();

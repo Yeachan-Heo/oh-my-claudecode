@@ -55,6 +55,14 @@ describe('parseTranscriptResource', () => {
     });
   });
 
+  it('reads a user id given in the quoted form', () => {
+    expect(parseTranscriptResource("users('user-1')/onlineMeetings('MEET-1')/transcripts('TR-1')")).toEqual({
+      userId: 'user-1',
+      meetingId: 'MEET-1',
+      transcriptId: 'TR-1',
+    });
+  });
+
   it('refuses the communications form, a subscription resource and a resource without a user', () => {
     expect(parseTranscriptResource("communications/onlineMeetings('MEET-1')/transcripts('TR-1')")).toBeNull();
     expect(parseTranscriptResource('communications/onlineMeetings/getAllTranscripts')).toBeNull();

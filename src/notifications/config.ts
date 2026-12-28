@@ -551,6 +551,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "cron-output",
   // Like approval requests: sent only when the agent-stuck event is explicitly enabled, so it is never dropped by verbosity.
   "agent-stuck",
+  // Like agent-stuck: sent only when the session-stop event is explicitly enabled, so it is never dropped by verbosity.
+  "session-stop",
   // Script messages are sent on purpose by omc notify send; a coarse verbosity must not drop them.
   "script-message",
 ]);
@@ -697,8 +699,15 @@ export function deliveryEnvironmentKeys(env: NodeJS.ProcessEnv = process.env): s
  * Returns null if no notification config is found.
  *
  * @param profileName - Optional profile name (overrides OMC_NOTIFY_PROFILE env var)
+ * @param environment - Where the platform secrets come from. The default adds the secrets helper, which starts a program
+ *   when OMC_SECRETS_HELPER=1; a caller that must start no program passes the process environment.
+ * @param options - `quiet` drops the warning for a profile that is not found; the config is the same either way.
  */
-export function getNotificationConfig(profileName?: string): NotificationConfig | null {
+export function getNotificationConfig(
+  profileName?: string,
+  environment: () => NodeJS.ProcessEnv = secretsEnvironment,
+  options: { quiet?: boolean } = {},
+): NotificationConfig | null {
   const raw = readRawConfig();
   const effectiveProfile = profileName || process.env.OMC_NOTIFY_PROFILE;
   // Platform secrets come from the process environment, plus the secrets helper when OMC_SECRETS_HELPER=1. The helper
@@ -712,12 +721,14 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
       if (typeof profileConfig.enabled !== "boolean") {
         return null;
       }
-      return applyHookAndEnvMerge(profileConfig, secretsEnvironment());
+      return applyHookAndEnvMerge(profileConfig, environment());
     }
     // Profile requested but not found — warn and fall through to default
-    console.warn(
-      `[notifications] Profile "${effectiveProfile}" not found, using default`,
-    );
+    if (!options.quiet) {
+      console.warn(
+        `[notifications] Profile "${effectiveProfile}" not found, using default`,
+      );
+    }
   }
 
   // Priority 2: Explicit notifications config in .omc-config.json
@@ -727,12 +738,12 @@ export function getNotificationConfig(profileName?: string): NotificationConfig 
       if (typeof notifications.enabled !== "boolean") {
         return null;
       }
-      return applyHookAndEnvMerge(notifications, secretsEnvironment());
+      return applyHookAndEnvMerge(notifications, environment());
     }
   }
 
   // Priority 2: Environment variables (zero-config)
-  const envConfig = buildConfigFromEnv(secretsEnvironment());
+  const envConfig = buildConfigFromEnv(environment());
   // A chat adapter switch alone adds no platform block (its settings are read by the adapter), so it must not hide
   // a legacy stopHookCallbacks migration that has one.
   const envHasPlatformBlock = envConfig !== null && Object.keys(envConfig).some((key) => key !== "enabled");
@@ -865,8 +876,7 @@ export function getEnabledPlatforms(
  * Events checked when resolving reply-capable platform config.
  * Order matters for deterministic fallback when only event-level config exists.
  */
-// "session-stop" is a legacy config key only: it is read here, never emitted.
-const REPLY_PLATFORM_EVENTS: (NotificationEvent | "session-stop")[] = [
+const REPLY_PLATFORM_EVENTS: NotificationEvent[] = [
   "session-start",
   "ask-user-question",
   "session-stop",
@@ -1196,6 +1206,20 @@ function readReplySettings(replyRaw: any) {
 }
 
 /**
+ * Whether reply listening is on: OMC_REPLY_ENABLED=false turns it off, =true turns it on, and an unset variable falls back to
+ * `notifications.reply.enabled`. Reads only the given environment and the reply section.
+ */
+export function replyEnabledOf(env: NodeJS.ProcessEnv, replyRaw: { enabled?: unknown } | undefined): boolean {
+  if (env.OMC_REPLY_ENABLED === "false") return false;
+  return env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
+}
+
+/** replyEnabledOf with the reply section of the config file. Starts no process. */
+export function replyEnabledFromConfig(env: NodeJS.ProcessEnv): boolean {
+  return replyEnabledOf(env, (readRawConfig()?.notifications as any)?.reply);
+}
+
+/**
  * Get reply injection configuration.
  *
  * Returns null when:
@@ -1244,12 +1268,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   const raw = readRawConfig();
   const replyRaw = (raw?.notifications as any)?.reply;
 
-  // An explicit OMC_REPLY_ENABLED=false wins over the file; an unset variable falls back to the file.
-  const enabled =
-    process.env.OMC_REPLY_ENABLED === "false"
-      ? false
-      : process.env.OMC_REPLY_ENABLED === "true" || replyRaw?.enabled === true;
-  if (!enabled) return null;
+  if (!replyEnabledOf(process.env, replyRaw)) return null;
 
   const settings = readReplySettings(replyRaw);
 

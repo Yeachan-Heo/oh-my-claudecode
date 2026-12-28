@@ -2,19 +2,27 @@
  * Tests for daemon.ts
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, writeFileSync, existsSync, rmSync } from 'fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
   readDaemonState,
   isDaemonRunning,
+  startDaemon,
   getDaemonStatus,
   formatDaemonState,
   createMinimalDaemonEnv,
 } from '../../features/rate-limit-wait/daemon.js';
 import { shouldResumeBlockedPanesOnStatusChange } from '../../features/rate-limit-wait/daemon-state.js';
 import type { DaemonState, DaemonConfig, RateLimitStatus } from '../../features/rate-limit-wait/types.js';
+
+const { mockSpawn } = vi.hoisted(() => ({ mockSpawn: vi.fn() }));
+
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return { ...actual, spawn: mockSpawn };
+});
 
 describe('daemon', () => {
   const testDir = join(tmpdir(), 'omc-daemon-test-' + Date.now());
@@ -95,15 +103,15 @@ describe('daemon', () => {
       expect(running).toBe(false);
     });
 
-    it('should return false for stale PID file', () => {
+    it('should return false for stale PID file and leave the file in place', () => {
       // Write a PID that definitely doesn't exist
       writeFileSync(testConfig.pidFilePath!, '999999');
 
       const running = isDaemonRunning(testConfig);
 
       expect(running).toBe(false);
-      // PID file should be cleaned up
-      expect(existsSync(testConfig.pidFilePath!)).toBe(false);
+      // Reading status must not delete the PID file
+      expect(existsSync(testConfig.pidFilePath!)).toBe(true);
     });
 
     it('should return true for current process PID', () => {
@@ -113,6 +121,35 @@ describe('daemon', () => {
       const running = isDaemonRunning(testConfig);
 
       expect(running).toBe(true);
+    });
+  });
+
+  describe('startDaemon with a stale PID file', () => {
+    const originalEnv = { ...process.env };
+
+    beforeEach(() => {
+      // Keep usage-profile lookups inside the test directory.
+      process.env.HOME = testDir;
+      process.env.USERPROFILE = testDir;
+      process.env.CLAUDE_CONFIG_DIR = join(testDir, '.claude');
+      process.env.OMC_STATE_DIR = join(testDir, 'state');
+      mockSpawn.mockReset();
+      mockSpawn.mockReturnValue({ pid: 4242, unref: vi.fn(), on: vi.fn() });
+    });
+
+    afterEach(() => {
+      process.env = { ...originalEnv };
+    });
+
+    it('starts and overwrites the stale PID file with the new PID', () => {
+      writeFileSync(testConfig.pidFilePath!, '999999');
+
+      const result = startDaemon(testConfig);
+
+      expect(result.success).toBe(true);
+      expect(result.message).toContain('Daemon started with PID 4242');
+      expect(mockSpawn).toHaveBeenCalledOnce();
+      expect(readFileSync(testConfig.pidFilePath!, 'utf-8')).toBe('4242');
     });
   });
 

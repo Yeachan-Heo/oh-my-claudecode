@@ -25,9 +25,10 @@ import {
   syncInstalledPluginPayload,
 } from '../installer/index.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
-import { purgeStalePluginCacheVersions } from '../utils/paths.js';
+import { getGlobalOmcStatePath, purgeStalePluginCacheVersions } from '../utils/paths.js';
 import type { NotificationConfig } from '../notifications/types.js';
 import { isAutoUpdateDisabled } from '../lib/security-config.js';
+import { acquireFileLock, releaseFileLock, type FileLockHandle } from '../lib/file-lock.js';
 import { quoteForCmd } from '../cli/tmux-utils.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
 // Static import: after an npm install this process still runs the old code, so the telemetry module must already be loaded.
@@ -51,7 +52,8 @@ interface GlobalClaudeCodeInstall {
 
 const UPDATE_RECONCILE_TIMEOUT_MS = 600000;
 const NPM_INSTALL_TIMEOUT_MS = 600000;
-// The unattended path runs inside the SessionStart hook process, which stays alive until the synchronous child exits.
+// The unattended path runs in the detached `omc update --background` process, which holds the update lock while it runs. These bounds
+// keep a stuck npm or reconcile from holding that lock for long.
 const UNATTENDED_UPDATE_RECONCILE_TIMEOUT_MS = 60000;
 const UNATTENDED_NPM_INSTALL_TIMEOUT_MS = 120000;
 
@@ -1150,8 +1152,63 @@ export interface PerformUpdateOptions {
 
 /**
  * Download and execute the install script to perform an update
+ *
+ * Holds the shared update lock for the whole install and reconcile, so a silent auto-update and a manual `omc update` never run
+ * at once. A busy lock installs nothing and says so. `omc update --check` does not reach this function.
  */
 export async function performUpdate(options?: PerformUpdateOptions): Promise<UpdateResult> {
+  const outcome = await takeUpdateInstallLock();
+  if (outcome.state === 'busy') {
+    return {
+      success: false,
+      previousVersion: getInstalledVersion()?.version ?? null,
+      newVersion: 'unknown',
+      message: busyLockMessage(),
+    };
+  }
+  if (outcome.state === 'unavailable') {
+    // The lock file cannot be created, so this is not a second update: install as before the lock existed, with one warning.
+    console.warn(`[omc] Update lock unavailable (${outcome.reason}); installing without it.`);
+    return performUpdateLocked(options);
+  }
+  try {
+    return await performUpdateLocked(options);
+  } finally {
+    releaseFileLock(outcome.handle);
+  }
+}
+
+type UpdateLockOutcome =
+  | { state: 'held'; handle: FileLockHandle }
+  | { state: 'busy' }
+  | { state: 'unavailable'; reason: string };
+
+// One attempt, no wait. A lock file that cannot be created (EACCES, EROFS, ENOSPC, a state path that is not a directory) is
+// 'unavailable', not busy: the caller says why instead of claiming another update runs.
+async function takeUpdateInstallLock(): Promise<UpdateLockOutcome> {
+  const lockPath = updateInstallLockPath();
+  try {
+    const handle = await acquireFileLock(lockPath);
+    return handle ? { state: 'held', handle } : { state: 'busy' };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    const cause = code ?? (error instanceof Error ? error.message : String(error));
+    return { state: 'unavailable', reason: `${lockPath}: ${cause}` };
+  }
+}
+
+// The lock sits in the global OMC state root, not in CLAUDE_CONFIG_DIR, so every config dir of this user shares one lock.
+function updateInstallLockPath(): string {
+  return getGlobalOmcStatePath('update-install.lock');
+}
+
+// The lock path is named so the user can see what holds it. A lock left by an interrupted update is reaped only after 30 s.
+function busyLockMessage(): string {
+  return `Another OMC update is already running in the background (silent auto-update or another \`omc update\`). Nothing was installed. Lock: ${updateInstallLockPath()}. If an earlier update was interrupted, wait 30 seconds and run \`omc update\` again.`;
+}
+
+// Caller holds the update lock.
+async function performUpdateLocked(options?: PerformUpdateOptions): Promise<UpdateResult> {
   const installed = getInstalledVersion();
   const installMethod = installed?.installMethod;
   const blockedBySession = !options?.standalone && shouldBlockStandaloneUpdateInCurrentSession();
@@ -1363,7 +1420,7 @@ export function formatUpdateNotification(checkResult: UpdateCheckResult): string
     `  Current version: ${checkResult.currentVersion ?? 'unknown'}`,
     `  Latest version:  ${checkResult.latestVersion}`,
     '',
-    '  To update, run: /update',
+    '  To update, run: omc update',
     '  Or reinstall via: /plugin install oh-my-claudecode',
     ''
   ];
@@ -1491,6 +1548,8 @@ interface SilentUpdateState {
   consecutiveFailures: number;
   pendingRestart: boolean;
   lastVersion?: string;
+  /** Set before an install starts and cleared when it returns. A run that finds it set was interrupted. */
+  installInProgress?: boolean;
 }
 
 /**
@@ -1572,9 +1631,40 @@ function silentLog(message: string, logFile?: string): void {
  * @param config - Silent update configuration
  * @returns Promise resolving to update result or null if skipped
  *
- * @deprecated Use `omc update` for manual updates; removal in the next major.
+ * Callers:
+ * - `omc update --background` (src/cli/index.ts), which the standalone SessionStart hook starts detached when silentAutoUpdate is true.
+ * - initSilentAutoUpdate, which the session-start path of src/hooks/bridge.ts calls. scripts/session-start.mjs (the plugin hook) does not.
  */
 export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise<UpdateResult | null> {
+  const { logFile = join(getClaudeConfigDir(), '.omc-update.log') } = config;
+
+  // SECURITY: Check if silent auto-update is enabled in configuration
+  // Default is disabled - users must explicitly opt-in during installation
+  if (!isSilentAutoUpdateEnabled()) {
+    silentLog('Silent auto-update is disabled (run installer to enable, or use omc update)', logFile);
+    return null;
+  }
+
+  // One update at a time, across sessions and config dirs, runs the 24 h check, the backoff and the install. A run that does not get
+  // the lock ends here, with no install and no state write. The lock helper reaps it only when its holder is dead; a live holder, npm included, keeps it.
+  const outcome = await takeUpdateInstallLock();
+  if (outcome.state === 'unavailable') {
+    silentLog(`Silent auto-update did not run: the update lock is unavailable (${outcome.reason})`, logFile);
+    return null;
+  }
+  if (outcome.state === 'busy') {
+    silentLog(`Silent auto-update is already running in another session (lock: ${updateInstallLockPath()}; after an interrupted update, wait 30 seconds)`, logFile);
+    return null;
+  }
+  try {
+    return await runSilentAutoUpdate(config);
+  } finally {
+    releaseFileLock(outcome.handle);
+  }
+}
+
+// Runs under the silent update lock, so the rate limit is checked again here, after any session that held the lock before us.
+async function runSilentAutoUpdate(config: SilentUpdateConfig): Promise<UpdateResult | null> {
   const {
     checkIntervalHours = 24,
     autoApply = true,
@@ -1582,14 +1672,16 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
     maxRetries = 3
   } = config;
 
-  // SECURITY: Check if silent auto-update is enabled in configuration
-  // Default is disabled - users must explicitly opt-in during installation
-  if (!isSilentAutoUpdateEnabled()) {
-    silentLog('Silent auto-update is disabled (run installer to enable, or use /update)', logFile);
-    return null;
-  }
-
   const state = getSilentUpdateState();
+
+  // An install that the previous run started and did not finish left the mark. Count it as a failure here, before the rate limit
+  // below: the check that ran before that install already wrote lastCheckAt, so the rate limit would skip this run.
+  if (state.installInProgress) {
+    silentLog('The previous silent update did not finish (interrupted); counting it as a failure', logFile);
+    state.consecutiveFailures++;
+    state.installInProgress = false;
+    saveSilentUpdateState(state);
+  }
 
   // Check rate limiting
   if (!shouldCheckForUpdates(checkIntervalHours)) {
@@ -1631,13 +1723,17 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
       return null;
     }
 
-    // Perform the update silently
-    const result = await performUpdate({
+    // Perform the update silently. The mark is saved first, so a run killed during the install leaves it for the next run.
+    state.installInProgress = true;
+    saveSilentUpdateState(state);
+    const result = await performUpdateLocked({
       skipConfirmation: true,
       verbose: false,
       unattended: true,
       background: true,
       logFile,
+    }).finally(() => {
+      state.installInProgress = false;
     });
 
     if (result.success) {
@@ -1709,7 +1805,7 @@ export function getPendingUpdateVersion(): string | null {
  *
  * @param config - Silent update configuration
  *
- * @deprecated Use `omc update` for manual updates; removal in the next major.
+ * Caller: src/hooks/bridge.ts, on the session-start path of the bridge. The plugin hook (scripts/session-start.mjs) does not call it.
  */
 export function initSilentAutoUpdate(config: SilentUpdateConfig = {}): void {
   // Run update check in background without blocking

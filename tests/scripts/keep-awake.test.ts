@@ -222,12 +222,15 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
 
   it('the holder and the inhibitor end once the lease has run out', async () => {
     const fake = fakeInhibitor();
-    writeLease('s1', Date.now() + 1000);
+    // Keep the lease long enough that the detached holder starts the inhibitor
+    // even on a loaded machine, then shorten it to test the lease running out.
+    writeLease('s1', Date.now() + 10_000);
     expect(ensureHolder()).toBeNull();
     const pid = holderPid();
     expect(alive(pid)).toBe(true);
     expect(await until(() => existsSync(fake.pidFile), 5000)).toBe(true);
     const inhibitorPid = Number(readFileSync(fake.pidFile, 'utf8'));
+    writeLease('s1', Date.now() + 100);
     expect(await until(() => !alive(pid) && !alive(inhibitorPid), 3000)).toBe(true);
     expect(existsSync(join(leaseDir(), 'holder.json'))).toBe(false);
   });

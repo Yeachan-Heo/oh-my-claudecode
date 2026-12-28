@@ -3471,14 +3471,23 @@ function worktreePathOf(target) {
   return path !== undefined && !target.targetUncertain && LITERAL_PATH.test(path) ? path : null;
 }
 
+/**
+ * The mode of OMC_GIT_GUARDRAILS: 'on' (1) blocks every destructive command, 'off' (0) lets them run, and any other value,
+ * unset included, blocks only in an unattended run. Pure: starts no process.
+ */
+function guardModeOf(value) {
+  if (value === '1') return 'on';
+  return value === '0' ? 'off' : 'unattended';
+}
+
 // The verdict on the commands of a hook input: { deny } with the text that refuses the first refused command, { note } with the
 // context line of the snapshot that the calls leave, or null. The hook below prints it. A Bash or PowerShell call has one command; a sandbox call
 // (sandbox_run, sandbox_batch of this server) has its bash runs, each judged by the rules of a Bash call, in order.
 export async function guardrailsVerdict(payload) {
-  const guard = process.env.OMC_GIT_GUARDRAILS;
+  const guard = guardModeOf(process.env.OMC_GIT_GUARDRAILS);
   const preserve = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
   const prFlowRequested = process.env.OMC_TEAM_PR_FLOW === '1';
-  if (guard === '0' && preserve === 'off' && !prFlowRequested) return null;
+  if (guard === 'off' && preserve === 'off' && !prFlowRequested) return null;
 
   const notes = [];
   for (const command of commandsFromPayload(payload)) {
@@ -3544,13 +3553,13 @@ async function commandVerdict(command, payload, guard, preserve) {
   const { label } = targets[0];
 
   let activeMode = null;
-  if (guard === '1') activeMode = 'explicit';
-  else if (guard !== '0') {
+  if (guard === 'on') activeMode = 'explicit';
+  else if (guard === 'unattended') {
     const sessionId = typeof data.session_id === 'string' ? data.session_id : undefined;
     activeMode = await activeUnattendedMode(directory, sessionId);
   }
   // The verdict is taken before any snapshot: a refused command makes no copy of the worktree.
-  if (activeMode !== null && guard !== '0') {
+  if (activeMode !== null && guard !== 'off') {
     return { deny: `${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}\n` };
   }
   // A push and a hook-bypass commit are never snapshotted: neither discards work. Every other destructive command of the line keeps its own copy.
@@ -3571,7 +3580,7 @@ async function commandVerdict(command, payload, guard, preserve) {
 
 async function main() {
   // With the guard off and no snapshot, the hook exits before it reads its input.
-  if (process.env.OMC_GIT_GUARDRAILS === '0' && preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' && process.env.OMC_TEAM_PR_FLOW !== '1') {
+  if (guardModeOf(process.env.OMC_GIT_GUARDRAILS) === 'off' && preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' && process.env.OMC_TEAM_PR_FLOW !== '1') {
     process.exit(0);
   }
 

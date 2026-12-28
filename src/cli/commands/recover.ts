@@ -18,6 +18,7 @@ import {
 import { type ProcessLookup, type RecoverCandidate, type SessionScan, scanSessions } from '../../features/session-recovery/scan.js';
 import { getDefaultClaudeConfigDir } from '../../utils/config-dir.js';
 import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
+import { takeLoadedSwitches } from '../settings-env.js';
 
 export const RESUME_WINDOW_MS = 5 * 60_000;
 export const RESUMES_PER_WINDOW = 3;
@@ -145,6 +146,8 @@ function resumeOne(
     return 3;
   }
 
+  // A tmux server started here takes its environment from this process: the switches loaded from the default folder stay out of it.
+  takeLoadedSwitches();
   try {
     tmuxExec(['new-session', '-d', '-s', sessionName(sid), '-c', candidate.cwd, command], { stripTmux: true });
   } catch (error) {

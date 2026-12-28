@@ -4,6 +4,7 @@
  * Skill Injector Hook (UserPromptSubmit)
  * Injects relevant learned skills into context based on prompt triggers.
  * With OMC_TOP_OF_MIND_* set, the top-of-mind block (lib/top-of-mind.mjs) goes into the same context, first.
+ * With OMC_MESSAGE_REF=1 it resolves #<id> references to earlier replies and answers a prompt of #? (lib/message-ref.mjs).
  * With OMC_MEDIA_UNDERSTANDING=1 it also adds the media context of the prompt (scripts/lib/media-understanding.mjs).
  *
  * STANDALONE SCRIPT - uses compiled bridge bundle from dist/hooks/skill-bridge.cjs
@@ -275,7 +276,8 @@ async function main() {
   try {
     const topOfMindOn = topOfMindRequested();
     const mediaOn = process.env.OMC_MEDIA_UNDERSTANDING === '1';
-    if (!bridge && !topOfMindOn && !mediaOn) {
+    const messageRefOn = process.env.OMC_MESSAGE_REF === '1' && !skipHooks.includes('message-ref');
+    if (!bridge && !topOfMindOn && !mediaOn && !messageRefOn) {
       console.log(JSON.stringify({ continue: true }));
       return;
     }
@@ -284,15 +286,28 @@ async function main() {
     let data = {};
     try { data = JSON.parse(input) ?? {}; } catch { /* ignore parse errors */ }
 
+    // A prompt of `#?` lists the recent replies and never reaches the model, so nothing else runs for it.
+    const messageRef = messageRefOn ? await import('./lib/message-ref.mjs').catch(() => null) : null;
+    const isList = messageRefOn && typeof data.prompt === 'string' && data.prompt.trim() === '#?';
+    const list = isList ? messageRef?.replyList(data) ?? 'The reply list is not available.' : null;
+    if (list !== null) {
+      console.log(JSON.stringify({ decision: 'block', reason: list }));
+      return;
+    }
+
     // One additionalContext: the top-of-mind block first, then the learned skills, the code pointers and the media
     // context. The host caps the field, so the block gets the room that the others leave.
     const learned = await learnedSkillsContext(data).catch(() => '');
     const learnedUsed = learned ? learned.length + CONTEXT_SEPARATOR.length : 0;
     const topReserved = topOfMindOn ? TOP_OF_MIND_RESERVE_CHARS + CONTEXT_SEPARATOR.length : 0;
-    const media = (mediaOn ? await mediaContextOf(data, CONTEXT_CHARS - learnedUsed - topReserved) : null) || '';
     // The code-pointers block (OMC_CODE_POINTERS=1) follows the skill descriptors in the same additionalContext.
     const pointers = data.prompt ? await promptPointerBlock(data.cwd || process.cwd(), data.prompt) : '';
-    const rest = [learned, pointers, media].filter(Boolean).join(CONTEXT_SEPARATOR);
+    const pointersUsed = pointers ? pointers.length + CONTEXT_SEPARATOR.length : 0;
+    // The replies the user named come before the media context, which gets the room they leave.
+    const refs = messageRef ? messageRefContextOf(messageRef, data, CONTEXT_CHARS - learnedUsed - pointersUsed - topReserved) : '';
+    const refsUsed = refs ? refs.length + CONTEXT_SEPARATOR.length : 0;
+    const media = (mediaOn ? await mediaContextOf(data, CONTEXT_CHARS - learnedUsed - pointersUsed - refsUsed - topReserved) : null) || '';
+    const rest = [learned, pointers, refs, media].filter(Boolean).join(CONTEXT_SEPARATOR);
     const topOfMind = topOfMindOn
       ? await topOfMindContextFor(data, rest ? rest.length + CONTEXT_SEPARATOR.length : 0)
       : '';
@@ -312,6 +327,16 @@ async function main() {
   } catch (error) {
     // On any error, allow continuation
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+  }
+}
+
+// A transcript that cannot be read contributes no references; the other sources still go out.
+function messageRefContextOf(messageRef, data, maxChars) {
+  try {
+    return messageRef.messageRefContext(data, maxChars);
+  } catch (error) {
+    console.error(`[omc message-ref] ${error instanceof Error ? error.message : String(error)}`);
+    return '';
   }
 }
 

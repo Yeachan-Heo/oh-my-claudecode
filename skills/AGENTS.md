@@ -3,7 +3,7 @@
 
 # skills
 
-48 skill directories for workflow automation and specialized behaviors.
+198 skill directories for workflow automation and specialized behaviors.
 
 ## Purpose
 
@@ -76,6 +76,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `loft/SKILL.md` | loft | Shipyard shape-before-steel discipline: throwaway artifacts answer design questions prose cannot settle |
 | `refit/SKILL.md` | refit | Cross-session environment retrospective: OMC instruments (trace, friction, logs, notepads) in, user-approved fixes out onto checks/steering/tooling/information surfaces |
 | `semantic-grep-install/SKILL.md` | semantic-grep-install | Manual-only zvec-grep installer: states the effects, installs and connects only after an explicit `Install zg` answer |
+| `provider-add/SKILL.md` | provider-add | Manual-only: connects a model provider by preview, consent, write, `provider-proxy.mjs start` and one paid `provider-task doctor` after a second yes; the user sets the key outside the chat |
 | `session-flow/SKILL.md` | session-flow | Reorient in the current session with an evidence-backed flow map |
 | `minimal-code-discipline/SKILL.md` | minimal-code-discipline | YAGNI-ladder writing-time discipline: existence-first, reuse before writing, shortest correct diff |
 | `minimal-prose-discipline/SKILL.md` | minimal-prose-discipline | Writing-time discipline for the agent's own prose: protected core, no filler, close on the action |

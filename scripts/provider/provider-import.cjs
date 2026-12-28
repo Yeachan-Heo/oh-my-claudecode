@@ -8,10 +8,13 @@
 //   node scripts/provider/provider-import.cjs <link> [--manifest URL | --file PATH]
 //     [--key-env NAME | --key-file PATH | --key-slot N] [--target providers|endpoints]
 //     [--opus ID] [--sonnet ID] [--haiku ID] [--yes] [--replace]
+//   node scripts/provider/provider-import.cjs --file PATH --loopback --context-window N
+//     [--opus ID] [--sonnet ID] [--haiku ID] [--yes] [--replace]
 //
 // Works only with OMC_PROVIDER_IMPORT=1. Exit codes: 0 written, 1 not confirmed, 2 refused or bad input,
 // 3 off, or preview only (no terminal and no --yes). A key never comes from the input: a key field in a link, payload or
-// manifest is refused, and no message prints a key value.
+// manifest is refused, and no message prints a key value. --loopback (with --file and --context-window N) writes a profile for a local
+// server that takes no key: the address must name 127.0.0.1, localhost or [::1], and the profile gets apiKey none.
 
 const { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { dirname, resolve } = require('node:path');
@@ -19,7 +22,7 @@ const { isIP } = require('node:net');
 const dns = require('node:dns');
 const readline = require('node:readline');
 const { pathToFileURL } = require('node:url');
-const { expandHome, loadProfile, profilesFilePath } = require('./lib/profile.cjs');
+const { expandHome, LOOPBACK_HOSTS, loadProfile, profilesFilePath } = require('./lib/profile.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
@@ -45,6 +48,7 @@ const VALUE_FLAGS = {
   '--opus': 'opus',
   '--sonnet': 'sonnet',
   '--haiku': 'haiku',
+  '--context-window': 'contextWindow',
 };
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -59,11 +63,12 @@ const isPlain = (value) => value !== null && typeof value === 'object' && !Array
 const malformed = () => new ImportError('the profiles file is not valid JSONC; fix it by hand, nothing was written');
 
 function parseArgs(argv) {
-  const opts = { positional: [], target: 'providers', yes: false, replace: false };
+  const opts = { positional: [], target: 'providers', yes: false, replace: false, loopback: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--yes') opts.yes = true;
     else if (arg === '--replace') opts.replace = true;
+    else if (arg === '--loopback') opts.loopback = true;
     else if (Object.hasOwn(VALUE_FLAGS, arg)) {
       const value = argv[i + 1];
       if (value === undefined || value.startsWith('--')) throw new ImportError(`${arg} needs a value`);
@@ -327,12 +332,42 @@ function keySourceOf(opts) {
   throw new ImportError('give the key source: --key-env NAME or --key-file PATH');
 }
 
+// --loopback: a local server (Ollama, llama.cpp, LM Studio) that takes no key. It needs one file source, the providers target and the
+// window the server holds. Returns that window, or null without --loopback. Checked before the source is read or fetched.
+function loopbackWindowOf(opts) {
+  if (!opts.loopback) {
+    if (opts.contextWindow !== undefined) throw new ImportError('--context-window needs --loopback');
+    return null;
+  }
+  if (opts.positional.length || opts.manifest !== undefined || opts.file === undefined) throw new ImportError('--loopback takes only --file PATH as the source; a link or --manifest is refused');
+  if (opts.target !== 'providers') throw new ImportError('--loopback writes a providers profile; drop --target endpoints');
+  if (opts.keyEnv !== undefined || opts.keyFile !== undefined || opts.keySlot !== undefined) throw new ImportError('--loopback takes no key: a local server needs none; drop --key-env, --key-file and --key-slot');
+  if (opts.contextWindow === undefined) throw new ImportError('--loopback needs --context-window N: the context window the server holds');
+  const contextWindow = Number(opts.contextWindow);
+  if (!/^[0-9]+$/.test(opts.contextWindow) || !Number.isSafeInteger(contextWindow) || contextWindow < 1) throw new ImportError('--context-window must be a whole number above 0');
+  return contextWindow;
+}
+
+// The address of a local server: http or https, on a host of LOOPBACK_HOSTS, with no user info. No name is looked up.
+function loopbackAddress(text) {
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new ImportError('base_url is not a URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new ImportError('base_url must be http or https');
+  if (url.username || url.password) throw new ImportError('base_url must not carry user info');
+  if (!LOOPBACK_HOSTS.includes(url.hostname)) throw new ImportError('with --loopback base_url must name 127.0.0.1, localhost or [::1]; other addresses are refused');
+}
+
 const endpointModule = () => import(pathToFileURL(resolve(__dirname, '../lib/endpoint-profiles.mjs')).href);
 
-async function planOf(opts, source, env, io) {
+async function planOf(opts, source, env, io, loopbackWindow) {
   const fields = normalize(source.fields, source.origin);
   const name = slugOf(fields.name);
-  await checkAddress(fields.baseUrl, 'base_url', io.lookupImpl);
+  if (loopbackWindow === null) await checkAddress(fields.baseUrl, 'base_url', io.lookupImpl);
+  else loopbackAddress(fields.baseUrl);
   if (!Object.hasOwn(PROTOCOLS, fields.protocol)) {
     throw new ImportError(`protocol ${fields.protocol} is not supported; OMC takes anthropic_messages, openai_chat_completions and openai_responses`);
   }
@@ -355,24 +390,34 @@ async function planOf(opts, source, env, io) {
   }
   if (opts.target !== 'providers') throw new ImportError('--target must be providers or endpoints');
   if (opts.keySlot !== undefined) throw new ImportError('--target providers takes --key-env or --key-file, not --key-slot');
-  const apiKey = keySourceOf(opts);
   const models = {};
   for (const tier of TIERS) {
     if (tiers[tier]) models[tier] = wireApi ? { id: tiers[tier], wireApi } : { id: tiers[tier] };
   }
   const modelLine = TIERS.filter((tier) => tiers[tier]).map((tier) => `${tier}=${tiers[tier]}`).join(', ');
+  const shown = [
+    `address: ${fields.baseUrl}`,
+    `protocol: ${fields.protocol}`,
+    `wireApi: ${wireApi ?? 'anthropic (not set)'}`,
+    `models: ${modelLine}`,
+  ];
+  if (loopbackWindow !== null) {
+    return {
+      name,
+      target: 'providers',
+      file: profilesFilePath(env),
+      entry: { baseUrl: fields.baseUrl, apiKey: { none: true }, contextWindow: loopbackWindow, models },
+      summary: [...shown, `window: ${loopbackWindow}`, 'key: none'],
+      notImported: fields.notImported,
+    };
+  }
+  const apiKey = keySourceOf(opts);
   return {
     name,
     target: 'providers',
     file: profilesFilePath(env),
     entry: { baseUrl: fields.baseUrl, apiKey, models },
-    summary: [
-      `address: ${fields.baseUrl}`,
-      `protocol: ${fields.protocol}`,
-      `wireApi: ${wireApi ?? 'anthropic (not set)'}`,
-      `models: ${modelLine}`,
-      `key: ${apiKey.env ? `env ${apiKey.env}` : `file ${apiKey.file}`}`,
-    ],
+    summary: [...shown, `key: ${apiKey.env ? `env ${apiKey.env}` : `file ${apiKey.file}`}`],
     notImported: fields.notImported,
   };
 }
@@ -590,8 +635,9 @@ function askOnTerminal(question) {
 
 async function runImport(argv, io) {
   const opts = parseArgs(argv);
+  const loopbackWindow = loopbackWindowOf(opts);
   const source = await sourceOf(opts, io);
-  const plan = await planOf(opts, source, io.env, io);
+  const plan = await planOf(opts, source, io.env, io, loopbackWindow);
   const lines = [`profile ${plan.name} in ${plan.file}`, ...plan.summary.map((line) => `  ${line}`)];
   if (plan.notImported.length) lines.push(`  not imported: ${plan.notImported.join(', ')}`);
   io.stdout.write(`${lines.join('\n')}\n`);

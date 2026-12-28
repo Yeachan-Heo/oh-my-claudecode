@@ -1,6 +1,7 @@
 /**
  * Review plan for `omc review plan`: splits a change into review units of about 300 changed lines, leaves out the files
- * that cannot hold reviewable content, and computes the wrapper signal that gates the 1e angle.
+ * that cannot hold reviewable content, computes the wrapper signal that gates the 1e angle, and, when asked, says whether
+ * the change is too large for one reader and how many extra passes its units would take.
  *
  * The unit split follows the triage template of zeroshot (MIT, native_v2_templates/code_review/triage.md): a unit keeps an
  * implementation with its test, and the rest is grouped by directory. The wrapper vocabulary and the substring match
@@ -13,6 +14,10 @@ import { join, posix } from 'node:path';
 
 export const UNIT_LINE_TARGET = 300;
 export const DEFAULT_MAX_UNITS = 6;
+/** Provisional: a change with this many included files is too large for one reader. */
+const SUGGEST_UNITS_FILE_LIMIT = 30;
+/** Provisional: a change with this many changed lines in its included files is too large for one reader. */
+const SUGGEST_UNITS_LINE_LIMIT = 1500;
 
 const WRAPPER_SIGNAL_RE = /(wrapper|proxy|decorator|adapter|delegate|facade|cached|caching)/i;
 const LOCKFILES = new Set([
@@ -75,6 +80,10 @@ export interface ReviewPlan {
   uncovered: string[];
   /** True when a reviewed file's path or added line matches the wrapper vocabulary. */
   wrapperSignal: boolean;
+  /** Set only when the suggestion is asked for: true when the change is too large for one reader. */
+  suggestUnits?: boolean;
+  /** Set only when the suggestion is asked for: the passes that unit mode adds (units × 2), 0 when not suggested. */
+  extraPasses?: number;
 }
 
 export function exclusionReason(file: ChangedFile): ExclusionReason | undefined {
@@ -148,8 +157,16 @@ function mergeSmallestAdjacent(units: Chunk[]): void {
   units[best].changedLines += next.changedLines;
 }
 
-/** Pure planner: decides exclusions, units and the wrapper signal from the facts of each changed file. */
-export function planReview(head: string, files: ChangedFile[], maxUnits: number = DEFAULT_MAX_UNITS): ReviewPlan {
+/**
+ * Pure planner: decides exclusions, units and the wrapper signal from the facts of each changed file. With `suggestUnits`,
+ * it also says whether the included files are too many or too many lines for one reader, and adds the extra passes.
+ */
+export function planReview(
+  head: string,
+  files: ChangedFile[],
+  maxUnits: number = DEFAULT_MAX_UNITS,
+  suggestUnits: boolean = false,
+): ReviewPlan {
   if (!Number.isInteger(maxUnits) || maxUnits < 1) throw new RangeError('maxUnits must be a positive whole number');
 
   const excluded: ExcludedFile[] = [];
@@ -174,7 +191,11 @@ export function planReview(head: string, files: ChangedFile[], maxUnits: number 
     (file) => WRAPPER_SIGNAL_RE.test(file.path) || file.addedLines.some((line) => WRAPPER_SIGNAL_RE.test(line)),
   );
 
-  return { head, units: named, excluded, uncovered, wrapperSignal };
+  const plan: ReviewPlan = { head, units: named, excluded, uncovered, wrapperSignal };
+  if (!suggestUnits) return plan;
+  const changedLines = included.reduce((sum, file) => sum + file.added + file.removed, 0);
+  const suggested = included.length >= SUGGEST_UNITS_FILE_LIMIT || changedLines >= SUGGEST_UNITS_LINE_LIMIT;
+  return { ...plan, suggestUnits: suggested, extraPasses: suggested ? named.length * 2 : 0 };
 }
 
 export interface ReadReviewPlanOptions {
@@ -185,6 +206,8 @@ export interface ReadReviewPlanOptions {
    */
   base: string;
   maxUnits: number;
+  /** Adds the unit suggestion to the plan (see `planReview`). Off by default. */
+  suggestUnits?: boolean;
 }
 
 /** A base that starts with a dash would be read by git as an option, so it is refused before any git call. */
@@ -324,5 +347,5 @@ export function readReviewPlan(options: ReadReviewPlanOptions): ReviewPlan {
     generated: !row.binary && hasGeneratedMarker(join(root, row.path)),
     addedLines: row.binary ? [] : addedLinesOf(root, start, row.path),
   }));
-  return planReview(head, [...tracked, ...readUntracked(root)], options.maxUnits);
+  return planReview(head, [...tracked, ...readUntracked(root)], options.maxUnits, options.suggestUnits);
 }

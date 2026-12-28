@@ -13,8 +13,9 @@ import { rename, unlink, writeFile } from 'fs/promises';
 import { basename, join } from 'path';
 import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import { appendTeamEvent } from './events.js';
-import { deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
+import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
+import { sentinelLogPath } from '../hooks/factcheck/sentinel.js';
 import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
@@ -1293,21 +1294,7 @@ export async function main(): Promise<void> {
       process.stderr.write(
         `[runtime-cli/v2] phase=${snap.phase} pending=${snap.tasks.pending} blocked=${snap.tasks.blocked} in_progress=${snap.tasks.in_progress} completed=${snap.tasks.completed} failed=${snap.tasks.failed} dead=${snap.deadWorkers.length} totalMs=${snap.performance.total_ms}\n`,
       );
-      const leaderGuidance = deriveTeamLeaderGuidance({
-        tasks: {
-          pending: snap.tasks.pending,
-          blocked: snap.tasks.blocked,
-          inProgress: snap.tasks.in_progress,
-          completed: snap.tasks.completed,
-          failed: snap.tasks.failed,
-        },
-        workers: {
-          total: snap.workers.length,
-          alive: snap.workers.filter((worker) => worker.alive).length,
-          idle: snap.workers.filter((worker) => worker.alive && (worker.status.state === 'idle' || worker.status.state === 'done')).length,
-          nonReporting: snap.nonReportingWorkers.length,
-        },
-      });
+      const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snap));
       process.stderr.write(
         `[runtime-cli/v2] leader_next_action=${leaderGuidance.nextAction} reason=${leaderGuidance.reason}\n`,
       );
@@ -1364,10 +1351,9 @@ export async function main(): Promise<void> {
         const hasFailures = snap.tasks.failed > 0;
         if (!hasFailures) {
           // Sentinel gate before declaring success
-          const sentinelLogPath = join(cwd, 'sentinel_stop.jsonl');
           const gateResult = await waitForSentinelReadiness({
             workspace: cwd,
-            logPath: sentinelLogPath,
+            logPath: sentinelLogPath(cwd),
             timeoutMs: sentinelGateTimeoutMs,
             pollIntervalMs: sentinelGatePollIntervalMs,
           });

@@ -1,0 +1,97 @@
+{
+  "src/lib/code-index/graph.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/code-index/parse.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/code-index/refresh.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/codex-model-discovery.ts": {
+    "no-restricted-imports": {
+      "count": 3
+    }
+  },
+  "src/lib/hindsight-client.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/instructions/rules.ts": {
+    "no-restricted-imports": {
+      "count": 3
+    }
+  },
+  "src/lib/memory-guard/candidates.ts": {
+    "no-restricted-imports": {
+      "count": 4
+    }
+  },
+  "src/lib/memory-guard/conflicts.ts": {
+    "no-restricted-imports": {
+      "count": 5
+    }
+  },
+  "src/lib/memory-guard/guard.ts": {
+    "no-restricted-imports": {
+      "count": 5
+    }
+  },
+  "src/lib/memory-guard/items.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/memory-guard/open-conflicts.ts": {
+    "no-restricted-imports": {
+      "count": 3
+    }
+  },
+  "src/lib/memory-provider/config.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/memory-provider/remote-ingest.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/presence.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/project-memory-merge.ts": {
+    "no-restricted-imports": {
+      "count": 2
+    }
+  },
+  "src/lib/research-notebook.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/smithery-registry.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/symbol-extract.ts": {
+    "no-restricted-imports": {
+      "count": 1
+    }
+  },
+  "src/lib/task-list-read.ts": {
+    "no-restricted-imports": {
+      "count": 2
+    }
+  }
+}

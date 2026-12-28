@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CallManager, CallStore, MockProvider } from '../../voice/calls/core.js';
 import type { VoiceRuntime } from '../../voice/calls/runtime.js';
 import { voiceCallHandler } from '../voice-call-tools.js';
 
@@ -18,6 +19,7 @@ interface FakeOptions {
   provider?: string;
   mode?: 'classic' | 'realtime';
   state?: string;
+  fishVoiceId?: string;
 }
 
 /** A runtime whose manager answers from a small state; the tests check which calls reach it. */
@@ -51,7 +53,7 @@ function fakeRuntime(options: FakeOptions = {}) {
   };
   const report = vi.fn(async () => ({ delivered: true, notes: [] as string[] }));
   const runtime = {
-    config: { provider: options.provider ?? 'twilio', defaultPolicy: 'none' },
+    config: { provider: options.provider ?? 'twilio', defaultPolicy: 'none', defaultMode: 'classic', fishVoiceId: options.fishVoiceId },
     manager,
     ensureReceiver: vi.fn(async () => undefined),
     report,
@@ -68,16 +70,40 @@ afterEach(() => {
 
 describe('voice_call refusals', () => {
   it('refuses speak_to_user and continue_call on a realtime call and says why', async () => {
-    const { runtime, manager } = fakeRuntime({ mode: 'realtime' });
-    const handler = voiceCallHandler(() => runtime);
-    const speak = await handler({ action: 'speak_to_user', callId: 'c1', text: 'Dzień dobry' });
-    const next = await handler({ action: 'continue_call', callId: 'c1' });
-    expect(speak.isError).toBe(true);
-    expect(speak.content[0].text).toContain('realtime call');
-    expect(next.isError).toBe(true);
-    expect(next.content[0].text).toContain('realtime call');
-    expect(manager.speak).not.toHaveBeenCalled();
-    expect(manager.continueCall).not.toHaveBeenCalled();
+    const root = mkdtempSync(join(tmpdir(), 'omc-voice-guards-'));
+    try {
+      const provider = new MockProvider();
+      const manager = new CallManager({
+        provider,
+        store: new CallStore(join(root, 'calls.jsonl')),
+        from: '+48500000001',
+        defaultPolicy: 'owner',
+        staleCallReaperSeconds: 600,
+        consult: vi.fn(async () => 'Dobrze.'),
+        now: () => Date.parse('2026-12-22T10:00:00.000Z'),
+        newId: () => 'call-1',
+      });
+      await manager.initiate({ to: TO, task: TASK, policy: 'owner', mode: 'realtime' });
+      manager.setState('call-1', 'answered');
+      const speakSpy = vi.spyOn(manager, 'speak');
+      const continueSpy = vi.spyOn(manager, 'continueCall');
+      const saySpy = vi.spyOn(provider, 'say');
+      const handler = voiceCallHandler(() => ({ manager }) as unknown as VoiceRuntime);
+
+      const speak = await handler({ action: 'speak_to_user', callId: 'call-1', text: 'Dzień dobry.' });
+      const next = await handler({ action: 'continue_call', callId: 'call-1' });
+
+      expect(speak.isError).toBe(true);
+      expect(speak.content[0].text).toContain('realtime call');
+      expect(next.isError).toBe(true);
+      expect(next.content[0].text).toContain('realtime call');
+      expect(speakSpy).not.toHaveBeenCalled();
+      expect(continueSpy).not.toHaveBeenCalled();
+      expect(saySpy).not.toHaveBeenCalled();
+      expect(provider.calls.get('mock-call-1')?.said).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('refuses realtime mode with policy none before the call is placed', async () => {
@@ -205,5 +231,32 @@ describe('realtime key from the secrets helper', () => {
     const result = await voiceCallHandler(() => runtime)({ action: 'initiate_call', to: TO, task: TASK, mode: 'realtime', policy: 'owner' });
     expect(result.isError).toBe(true);
     expect(manager.initiate).not.toHaveBeenCalled();
+  });
+});
+
+describe('stream keys from the secrets helper', () => {
+  beforeEach(() => {
+    env.dir = mkdtempSync(join(tmpdir(), 'voice-stream-secrets-'));
+    const line = `console.log('OMC_FISH_API_KEY=${['sk', 'fish', 'key'].join('-')}\\nOMC_DEEPGRAM_API_KEY=${['sk', 'deepgram', 'key'].join('-')}')`;
+    writeFileSync(join(env.dir, '.omc-config.json'), JSON.stringify({ secrets: { command: [process.execPath, '-e', line] } }));
+    delete process.env.OMC_FISH_API_KEY;
+    delete process.env.OMC_DEEPGRAM_API_KEY;
+    process.env.OMC_SECRETS_HELPER = '1';
+  });
+
+  afterEach(() => {
+    rmSync(env.dir, { recursive: true, force: true });
+    delete process.env.OMC_FISH_API_KEY;
+    delete process.env.OMC_DEEPGRAM_API_KEY;
+  });
+
+  it('starts a named stream call when both keys are only in the helper', async () => {
+    // A fresh module: the helper's memo of the earlier tests in this file must not answer for this one.
+    vi.resetModules();
+    const fresh = await import('../voice-call-tools.js');
+    const { runtime, manager } = fakeRuntime({ fishVoiceId: 'test-voice-id' });
+    const result = await fresh.voiceCallHandler(() => runtime)({ action: 'initiate_call', to: TO, task: TASK, mode: 'stream', policy: 'owner' });
+    expect(result.isError).toBeUndefined();
+    expect(manager.initiate).toHaveBeenCalledTimes(1);
   });
 });
