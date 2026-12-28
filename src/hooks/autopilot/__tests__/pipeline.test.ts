@@ -778,6 +778,26 @@ describe("Pipeline Orchestrator (with state)", () => {
     });
   });
 
+  describe("plan output settings of another type", () => {
+    const sessionId = "33333333-3333-4333-8333-333333333333";
+
+    it.each([
+      { name: "a numeric directory", json: '{"planOutput":{"directory":42}}' },
+      { name: "an array directory", json: '{"planOutput":{"directory":["docs"]}}' },
+      { name: "a boolean filenameTemplate", json: '{"planOutput":{"filenameTemplate":true}}' },
+      { name: "a numeric filenameTemplate", json: '{"planOutput":{"filenameTemplate":42}}' },
+    ])("keeps blocking Stop with $name and uses the default plan path", async ({ json }) => {
+      mkdirSync(join(testDir, ".claude"), { recursive: true });
+      writeFileSync(join(testDir, ".claude", "omc.jsonc"), json);
+      const result = await withEmptyUserConfig(async () => {
+        initPipeline(testDir, "test", sessionId);
+        return checkAutopilot(sessionId, testDir);
+      });
+      expect(result?.shouldBlock).toBe(true);
+      expect(result?.message).toContain(".omc/plans/autopilot-impl.md");
+    });
+  });
+
   describe("formatPipelineHUD", () => {
     it("should format initial HUD", () => {
       const state = initPipeline(testDir, "test");
