@@ -6,16 +6,16 @@
  * of scripts/lib/openai-compat-client.mjs. Without it (or with `claude`) the call goes to the claude child of
  * scripts/provider/lib/claude-child.cjs, as before. The text of the messages is masked before it leaves this process.
  */
-import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { EndpointProfileError, isLocalEndpoint, keysFor, loadEndpointRegistry, poolOf } from './endpoint-profiles.mjs';
+import { externalLlmDisabled } from './external-llm.mjs';
 import { ProviderCallError, complete } from './openai-compat-client.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
+import { providerLib } from './provider-lib.mjs';
 
-const require = createRequire(import.meta.url);
-const { mask } = require('../provider/lib/redact.cjs');
-const { runClaudeChild } = require('../provider/lib/claude-child.cjs');
+const { mask } = providerLib('redact.cjs');
+const { runClaudeChild } = providerLib('claude-child.cjs');
 
 const BACKENDS = ['claude', 'endpoint'];
 
@@ -54,9 +54,10 @@ function claudeCallOf(call) {
 /**
  * The pool of the endpoint backend: [primary, fallback]. Throws a ProviderCallError: `fatal` when the registry is missing or
  * broken, `refused` when a profile of the pool sends to a remote address without remoteOk (a summary of a session leaves the
- * machine then, so the call does not start).
+ * machine then, so the call does not start), and `refused` for any remote profile while security.disableExternalLLM is set.
+ * `projectDir` is the project whose .claude/omc.jsonc may set that switch; the process working directory is always read too.
  */
-export function endpointPoolOf(env = process.env, onWarning) {
+export function endpointPoolOf(env = process.env, onWarning, projectDir) {
   let registry;
   try {
     registry = loadEndpointRegistry(env, { onWarning });
@@ -66,7 +67,11 @@ export function endpointPoolOf(env = process.env, onWarning) {
   if (!registry?.primary) throw new ProviderCallError('fatal', 'no endpoint profile: set OMC_ENDPOINT_PROFILES_FILE with a primary profile');
   const pool = poolOf(registry, onWarning);
   for (const profile of pool) {
-    if (!isLocalEndpoint(profile.baseUrl) && !profile.remoteOk) {
+    if (isLocalEndpoint(profile.baseUrl)) continue;
+    if (externalLlmDisabled(projectDir, env)) {
+      throw new ProviderCallError('refused', `endpoint profile "${profile.name}" sends to a remote address; security.disableExternalLLM is set`);
+    }
+    if (!profile.remoteOk) {
       throw new ProviderCallError('refused', `endpoint profile "${profile.name}" sends to a remote address; set remoteOk to allow it`);
     }
   }
@@ -74,11 +79,11 @@ export function endpointPoolOf(env = process.env, onWarning) {
 }
 
 /** Why the background calls cannot run with this environment (the endpoint backend only), or undefined when they can. */
-export function backgroundRefusal(env = process.env) {
+export function backgroundRefusal(env = process.env, projectDir) {
   try {
     if (backgroundBackendOf(env) !== 'endpoint') return undefined;
     // The key check complete() makes per profile, run here so an ambiguous key pool is refused before any session is read.
-    for (const profile of endpointPoolOf(env, () => {})) keysFor(profile, env, profile.role);
+    for (const profile of endpointPoolOf(env, () => {}, projectDir)) keysFor(profile, env, profile.role);
     return undefined;
   } catch (error) {
     return error.message;
@@ -86,9 +91,9 @@ export function backgroundRefusal(env = process.env) {
 }
 
 /** Sessions per request of the endpoint backend (the primary profile's batchSize); the claude backend answers one call at a time. */
-export function backgroundBatchSize(env = process.env) {
+export function backgroundBatchSize(env = process.env, projectDir) {
   if (backgroundBackendOf(env) !== 'endpoint') return 1;
-  return endpointPoolOf(env)[0].batchSize;
+  return endpointPoolOf(env, undefined, projectDir)[0].batchSize;
 }
 
 async function defaultHoldFile() {
@@ -119,7 +124,7 @@ export function recordFirstUse(stateDir, profile, purpose) {
  * other messages the prompt. Resolves { text, costUsd, backend, profile? }; throws ProviderCallError (kind retriable,
  * exhausted, fatal or refused). An error of the claude backend also carries `claudeCall` (unstarted, failed or empty).
  */
-export async function completeInBackground({ purpose, messages, model, maxTurns = 1, env = process.env, holdFile, timeoutMs, onWarning }) {
+export async function completeInBackground({ purpose, messages, model, maxTurns = 1, env = process.env, holdFile, timeoutMs, onWarning, projectDir }) {
   const outgoing = messages.map(({ role, content }) => ({ role, content: mask(String(content ?? '')) }));
   if (backgroundBackendOf(env) === 'claude') {
     const role = outgoing.filter((message) => message.role === 'system').map((message) => message.content).join('\n');
@@ -129,7 +134,7 @@ export async function completeInBackground({ purpose, messages, model, maxTurns 
     if (!answer) throw Object.assign(new ProviderCallError('fatal', `${purpose}: the claude call gave no answer`), { claudeCall: claudeCallOf(call) });
     return { text: answer.text, costUsd: answer.costUsd, backend: 'claude' };
   }
-  const pool = endpointPoolOf(env, onWarning);
+  const pool = endpointPoolOf(env, onWarning, projectDir);
   const holdPath = holdFile ?? (await defaultHoldFile());
   // Every profile of the pool is recorded before the first call: a fallback may take the text after a hold or a 401.
   for (const profile of pool) recordFirstUse(dirname(holdPath), profile, purpose);

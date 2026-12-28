@@ -29,8 +29,8 @@
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
-import { activeUnattendedMode } from './lib/unattended-mode.mjs';
-import { readUsageRows, scanSessionUsage, sessionKey, sumRows } from './lib/usage-ledger.mjs';
+import { claimStopReminder, countFrom, runLimitsOf, runSpend } from './lib/run-budget.mjs';
+import { scanSessionUsage, sessionKey } from './lib/usage-ledger.mjs';
 import { yieldToDispatcher } from './lib/stop-primary.mjs';
 
 /**
@@ -38,9 +38,9 @@ import { yieldToDispatcher } from './lib/stop-primary.mjs';
  * the transcripts. null when the main transcript is missing or unreadable
  * (degraded — never estimate).
  */
-function sessionSpend(stateRoot, key, transcriptPath) {
-  if (scanSessionUsage({ stateRoot, key, transcriptPath }) === null) return null;
-  return sumRows(readUsageRows(stateRoot, { key })).total;
+function sessionSpend(stateRoot, key, transcriptPath, sinceMs) {
+  const spend = runSpend(stateRoot, key, transcriptPath, sinceMs, null, undefined);
+  return spend === null ? null : spend.tokens;
 }
 
 function blockReason({ mode, spend, budget }) {
@@ -84,7 +84,7 @@ async function main() {
   let spend = null;
   let unavailable = 'transcript unavailable; no estimate attempted';
   try {
-    spend = sessionSpend(stateRoot, key, payload?.transcript_path);
+    scanSessionUsage({ stateRoot, key, transcriptPath: payload?.transcript_path });
   } catch {
     unavailable = 'usage ledger not writable; no estimate attempted';
   }
@@ -92,8 +92,17 @@ async function main() {
   const budget = Number(process.env.OMC_RUN_BUDGET_TOKENS);
   if (!Number.isFinite(budget) || budget <= 0) process.exit(0);
 
-  const mode = await activeUnattendedMode(stateRoot, sessionId);
-  if (!mode) process.exit(0);
+  // The spend counts from the start of this run, the same as the budget gate: earlier chat and runs do not count.
+  const limits = await runLimitsOf(process.env, stateRoot, sessionId);
+  const run = limits.run;
+  if (run === null) process.exit(0);
+  const mode = run.mode;
+  const sinceMs = countFrom(run.startedAt, limits.limitSetAt);
+  try {
+    spend = sessionSpend(stateRoot, key, payload?.transcript_path, sinceMs);
+  } catch {
+    unavailable = 'usage ledger not writable; no estimate attempted';
+  }
 
   if (payload?.stop_hook_active === true || payload?.stopHookActive === true) {
     logEnforcement({
@@ -120,6 +129,8 @@ async function main() {
 
   if (ratio >= 1) {
     if (blocking) {
+      // One block per run, shared with the Stop hook of persistent-mode: the first Stop at the limit is held, later ones pass.
+      if (!claimStopReminder(stateRoot, sessionId, payload?.transcript_path, sinceMs)) process.exit(0);
       logEnforcement({ stateRoot, rule: 'budget-stop', mode, outcome: 'block', detail, latencyMs });
       process.stderr.write(`${blockReason({ mode, spend, budget })}\n`);
       process.exit(2);

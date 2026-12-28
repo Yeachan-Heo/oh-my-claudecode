@@ -354,6 +354,58 @@ describe("DingTalk Stream adapter", () => {
     expect(pauses).toEqual([2000, 5000, 2000, 5000]);
   });
 
+  it("aborts a stalled gateway request at the timeout and reconnects", async () => {
+    sockets.length = 0;
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const logs: string[] = [];
+    const pauses: number[] = [];
+    const expired = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(expired.signal);
+    const controller = new AbortController();
+    let attempts = 0;
+    const fetchImpl = ((input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (++attempts === 1) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("timed out")));
+        });
+      }
+      return Promise.resolve(json({ endpoint: "wss://dingtalk.example/stream", ticket: "tk1" }));
+    }) as unknown as typeof fetch;
+    const adapter = createDingtalkAdapter({
+      env,
+      fetchImpl,
+      webSocketImpl: FakeSocket as never,
+      sleep: async (ms) => {
+        pauses.push(ms);
+      },
+    });
+    let running: Promise<void> | undefined;
+    try {
+      running = adapter.startInbound!(() => {}, controller.signal, (message) => logs.push(message));
+      await until(() => calls.length === 1);
+      expect(timeout).toHaveBeenCalledWith(10_000);
+      expect(calls[0].init?.signal).toBe(expired.signal);
+      expired.abort();
+      await until(() => sockets.length === 1);
+      expect(pauses).toEqual([2000]);
+      expect(logs.some((line) => line.startsWith("WARN: DingTalk stream connect failed") && line.includes("timed out"))).toBe(true);
+      expect(calls.map((call) => call.url)).toEqual([
+        "https://api.dingtalk.com/v1.0/gateway/connections/open",
+        "https://api.dingtalk.com/v1.0/gateway/connections/open",
+      ]);
+      expect(sockets[0].url).toBe("wss://dingtalk.example/stream?ticket=tk1");
+      controller.abort();
+      await running;
+      expect(sockets[0].closed).toBe(true);
+    } finally {
+      controller.abort();
+      await running;
+      timeout.mockRestore();
+    }
+  });
+
   it("gates senders: only names in OMC_DINGTALK_ALLOWED_USERS reach the router", () => {
     const allowed = (platform: string, senderId: string) =>
       senderAllowed(platform, senderId, env, "/nonexistent/allow-dingtalk.json");

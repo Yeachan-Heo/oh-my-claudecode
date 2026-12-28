@@ -1,6 +1,6 @@
 ---
 name: create-verification-skill
-description: "Generate the project's verify skill and feature map from executed repo commands and real user journeys. Include clean launch, instance checks, retained evidence, and owned cleanup for UI, CLI, service, or library behavior."
+description: "Generate the project's verify skill and feature map from executed commands, real user journeys."
 aliases: []
 metadata:
   credits:
@@ -89,7 +89,7 @@ A skill that was only loaded, read, or checked by unit tests has a loaded contra
 
 ## 5. Record the earned result
 
-Use the ledger's locked writer. Import `appendLedgerEntry` and `defaultLedgerPath` from the installed package's `dist/features/verification-ledger/index.js`. Resolve the installed package root using native discovery. `babysit` demonstrates the exact invocation. Call `appendLedgerEntry(defaultLedgerPath(), entry)` with `ts`, `kind`, `ref`, `sha`, `verdict`, and retained evidence paths. The writer owns header creation, locking, and cell sanitization. Never append raw rows or hard-code a state directory.
+Use the ledger's locked writer. Import `appendLedgerEntry` and `defaultLedgerPath` from the installed package's `dist/features/verification-ledger/index.js`. Resolve the installed package root using native discovery. `kind` names the workflow that ran the check, for example `fix-ci`. Call `appendLedgerEntry(defaultLedgerPath(), entry)` with `ts`, `kind`, `ref`, `sha`, `verdict`, and retained evidence paths. The writer owns header creation, locking, and cell sanitization. Never append raw rows or hard-code a state directory.
 
 Record `live-ui-verified` only for an exercised real UI, `unit-test-verified` for an executed test suite, and `type-check-only` for build, lint, or typecheck alone. Describe a live CLI or API journey precisely rather than calling it a UI run. Use `verifier-failed` for a failed verification and `verifier-blocked` for an unmet prerequisite. Nothing runnable earns no positive row. Never claim a check ran when it did not.
 

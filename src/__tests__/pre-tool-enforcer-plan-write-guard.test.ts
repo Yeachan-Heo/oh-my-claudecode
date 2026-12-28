@@ -131,6 +131,12 @@ describe('planner write guard and the patch and text writers', () => {
     expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('allow');
   });
 
+  it('denies offload_task from the planner when it names a source file as the target', () => {
+    const input = { task: 'gen', text: 'x', files: ['README.md'], target: 'src/a.js' };
+    expect(verdictOf(callTool('mcp__t__offload_task', '', { input }))).toBe('deny');
+    expect(verdictOf(callTool('mcp__t__offload_task', '', { input: { ...input, target: '' } }))).toBe('allow');
+  });
+
   it('denies apply_patch_undo from the planner', () => {
     const call = callTool('mcp__t__apply_patch_undo', '', { input: { id: '00000000-0000-4000-8000-000000000000' } });
     expect(verdictOf(call)).toBe('deny');

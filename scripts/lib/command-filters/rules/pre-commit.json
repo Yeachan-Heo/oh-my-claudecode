@@ -1,0 +1,35 @@
+{
+  "id": "pre-commit",
+  "source": "rtk/src/filters/pre-commit.toml",
+  "match_command": "^pre-commit\\b",
+  "chain": [
+    "ansi",
+    {
+      "strip_lines_matching": [
+        "^\\[INFO\\] Installing environment",
+        "^\\[INFO\\] Once installed this environment will be reused",
+        "^\\[INFO\\] This may take a few minutes",
+        "^\\s*$"
+      ]
+    },
+    {
+      "max_lines": 40
+    }
+  ],
+  "tests": [
+    {
+      "name": "strips INFO install noise, keeps hook results",
+      "input": "[INFO] Installing environment for https://github.com/psf/black.\n[INFO] Once installed this environment will be reused.\n[INFO] This may take a few minutes...\nTrim Trailing Whitespace.................................................Passed\nFix End of Files.........................................................Passed\nCheck Yaml...............................................................Failed\n- hook id: check-yaml\n- exit code: 1\n",
+      "expected": "Trim Trailing Whitespace.................................................Passed\nFix End of Files.........................................................Passed\nCheck Yaml...............................................................Failed\n- hook id: check-yaml\n- exit code: 1"
+    },
+    {
+      "name": "all passed — no INFO noise",
+      "input": "[INFO] Installing environment for https://github.com/pre-commit/mirrors-isort.\n[INFO] Once installed this environment will be reused.\nisort....................................................................Passed\nblack....................................................................Passed\n",
+      "expected": "isort....................................................................Passed\nblack....................................................................Passed"
+    }
+  ],
+  "savings": {
+    "command": "pre-commit run --all-files",
+    "file": "rtk-pre-commit.txt"
+  }
+}

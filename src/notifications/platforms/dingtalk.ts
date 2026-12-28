@@ -116,6 +116,7 @@ async function openStreamUrl(settings: DingtalkSettings, fetchImpl: typeof fetch
       ua: USER_AGENT,
       subscriptions: [{ type: "CALLBACK", topic: DINGTALK_ROBOT_TOPIC }],
     }),
+    signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
   });
   const body = (await response.json().catch(() => ({}))) as { endpoint?: unknown; ticket?: unknown };
   if (!response.ok) throw new Error(`DingTalk gateway failed: HTTP ${response.status}`);

@@ -135,19 +135,11 @@ if (read.error) fail(3, read.error);
       proxyPort: endpoint.viaProxy ? new URL(endpoint.baseUrl).port : undefined,
     });
   } catch (e) { fail(2, `cannot prepare the provider settings (${e.message}); start aborted`); }
-  // Optional Jev switches of the profile (both off by default): in print mode compaction cannot run,
-  // so OMC_JEV=off; otherwise an inherited OMC_JEV keeps everything except the compaction point.
+  // Optional Jev switch of the profile (off by default): in print mode OMC_JEV=off is the master switch that turns off every
+  // Jev point of the headless session (mode recognition, model routing, memory, stop checks; see docs/PROVIDER-WORKERS.md).
   // The value reaches the session twice: in the child process environment (explicit) and in the env block of the copy.
   const printOff = printMode && profile.launch.disableJevInPrintMode;
-  const fromProcess = process.env.OMC_JEV;
-  const fromFile = typeof settings.env.OMC_JEV === 'string' ? settings.env.OMC_JEV : '';
-  const inherited = fromProcess === undefined || fromProcess === '' ? fromFile : fromProcess;
-  // OMC_JEV_SESSION_STRICT is read the way OMC_JEV is: the process environment first, else the env block of the copy.
-  const strictFromProcess = process.env.OMC_JEV_SESSION_STRICT;
-  const strictFromFile = typeof settings.env.OMC_JEV_SESSION_STRICT === 'string' ? settings.env.OMC_JEV_SESSION_STRICT : '';
-  const strict = String(strictFromProcess === undefined || strictFromProcess === '' ? strictFromFile : strictFromProcess).trim() === '1';
   if (printOff) settings.env.OMC_JEV = 'off';
-  else if (profile.launch.jevWithoutCompaction && inherited) settings.env.OMC_JEV = settingsLib.jevWithoutCompaction(inherited, strict);
   settingsLib.sweepStateCopies(copiesDir);
   // Written under a staging name and renamed, so the copy appears whole or not at all.
   const staging = `${copy}.${process.pid}.tmp`;
@@ -188,14 +180,22 @@ if (read.error) fail(3, read.error);
   // allowed to go on: a refusal (keys, gate, slot, binary, local service) downloads nothing.
   startCatalogRefresh(process.env, stateDirOf(profile, process.env));
   let child;
+  const pendingSignals = [];
+  // Install the forwarding handlers before the spawn so a signal that arrives while the child is still starting cannot kill the launcher before it forwards the signal and releases the slot.
+  const forwardSignal = (name) => {
+    if (child) { try { child.kill(name); } catch { /* already ended */ } }
+    else pendingSignals.push(name);
+  };
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, forwardSignal);
   const startError = (e) => { removeCopy(); release(); fail(127, `cannot start ${starter}: ${e.code || e.message}`); };
   try {
-    child = spawn(starter, argv, {
+    // An npm .cmd starter on Windows runs its package script through node: spawn cannot start a .cmd without cmd.exe (settings.cjs starterCommand).
+    const invocation = settingsLib.starterCommand(starter, argv);
+    child = spawn(invocation.file, invocation.args, {
       stdio: 'inherit',
       env: executorEnv(process.env, { explicit: printOff ? { OMC_JEV: 'off' } : undefined, session: true, profile }),
     });
   } catch (e) { startError(e); }
-  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, (name) => { try { child.kill(name); } catch { /* already ended */ } });
   child.on('error', startError);
   child.on('exit', (code, signal) => {
     // A background session that did not start (a non-zero exit, or a signal: code is null) leaves no key copy behind.
@@ -203,4 +203,5 @@ if (read.error) fail(3, read.error);
     release();
     process.exit(code ?? (signal ? 128 + (SIGNAL_NUMBERS[signal] ?? 0) : 0));
   });
+  for (const name of pendingSignals.splice(0)) forwardSignal(name);
 })();

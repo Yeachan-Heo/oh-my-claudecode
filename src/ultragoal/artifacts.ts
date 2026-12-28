@@ -1504,10 +1504,15 @@ export function planPathFromCwd(cwd: string, planId: string | undefined, file: k
   return repoRelative(cwd, planFileAt[file](cwd, planId));
 }
 
-/** `cwd` is the directory the instruction is shown from; the CLI runs in it. */
-export function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd: string = process.cwd()): string {
-  if (claudeGoalMode(plan) === 'aggregate') return buildAggregateClaudeGoalInstruction(goal, plan, cwd);
-  return buildPerStoryClaudeGoalInstruction(goal, plan, cwd);
+/**
+ * The /goal handoff for the goal. `cwd` is the directory the instruction is shown from; the CLI runs in it. `replanHints` is the
+ * advisory [REPLAN HINTS] block (OMC_REPLAN_HINTS=1), appended after the handoff; it never changes which goal is started.
+ */
+export function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd: string = process.cwd(), replanHints = ''): string {
+  const handoff = claudeGoalMode(plan) === 'aggregate'
+    ? buildAggregateClaudeGoalInstruction(goal, plan, cwd)
+    : buildPerStoryClaudeGoalInstruction(goal, plan, cwd);
+  return replanHints ? `${handoff}\n\n${replanHints}` : handoff;
 }
 
 function buildPerStoryClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd: string): string {

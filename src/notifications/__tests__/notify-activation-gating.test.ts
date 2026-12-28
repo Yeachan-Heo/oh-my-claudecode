@@ -3,7 +3,8 @@ import type { NotificationConfig } from "../types.js";
 import type { HookNotificationConfig } from "../hook-config-types.js";
 
 const mockDispatchNotifications = vi.fn();
-vi.mock("../dispatcher.js", () => ({
+vi.mock("../dispatcher.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../dispatcher.js")>()),
   dispatchNotifications: (...args: unknown[]) => mockDispatchNotifications(...args),
 }));
 

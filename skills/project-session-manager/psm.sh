@@ -13,6 +13,7 @@ source "$SCRIPT_DIR/lib/worktree.sh"
 source "$SCRIPT_DIR/lib/tmux.sh"
 source "$SCRIPT_DIR/lib/session.sh"
 source "$SCRIPT_DIR/lib/review-trust.sh"
+source "$SCRIPT_DIR/lib/review-consent.sh"
 
 # Source provider files
 source "$SCRIPT_DIR/lib/providers/interface.sh"
@@ -26,11 +27,39 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
-# Logging
-log_info() { echo -e "${BLUE}[PSM]${NC} $*"; }
-log_success() { echo -e "${GREEN}[PSM]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[PSM]${NC} $*"; }
-log_error() { echo -e "${RED}[PSM]${NC} $*" >&2; }
+# Logging. The message goes through %s, never echo -e: a backslash in a message (a pull request title, for one) is printed as typed.
+log_info() { printf '%b[PSM]%b %s\n' "$BLUE" "$NC" "$*"; }
+log_success() { printf '%b[PSM]%b %s\n' "$GREEN" "$NC" "$*"; }
+log_warn() { printf '%b[PSM]%b %s\n' "$YELLOW" "$NC" "$*"; }
+log_error() { printf '%b[PSM]%b %s\n' "$RED" "$NC" "$*" >&2; }
+
+# Text that comes from a pull request (title, author, branch, reason codes) is shown as data: control characters are removed, so a
+# title cannot start a line of its own or fake a [PSM] line.
+# Usage: psm_pr_text <text>
+psm_pr_text() {
+    printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177'
+}
+
+# Whether owner/name and a PR number name a pull request that a consent command may print: the repository format of a consent.
+# Usage: _psm_pr_target_valid <repo> <pr_number>
+_psm_pr_target_valid() {
+    local re_repo='^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+    [[ "$1" =~ $re_repo && "$2" =~ ^[1-9][0-9]*$ ]]
+}
+
+# The full approve command as the user types it in a terminal. It names psm.sh by its full path and sets the switch on the command
+# line, so it runs without a psm command and without the switch in the environment. Callers check the target and the SHA first.
+# Usage: psm_approve_command <repo> <pr_number> <sha>
+psm_approve_command() {
+    printf 'OMC_PSM_PR_CONSENT=1 bash %s approve "%s#%s" --sha "%s"' "$(printf '%q' "$SCRIPT_DIR/psm.sh")" "$1" "$2" "$3"
+}
+
+# Login of a pull request author from the REST pull: the source that review and approve both use. A bot shows there as
+# dependabot[bot]; gh pr view shows app/dependabot, which no consent matches.
+# Usage: psm_pull_login <repo> <pr_number>
+psm_pull_login() {
+    gh api "repos/${1}/pulls/${2}" --jq '.user.login // empty' 2>/dev/null
+}
 
 # Validate a worktree-creation result string against the expected protocol schema.
 # Fails closed on any contamination so a malformed result never becomes a wrong/empty cwd.
@@ -146,6 +175,7 @@ Commands:
   kill <session>         Kill and cleanup session
   cleanup [--force]      Clean merged PRs and closed issues
   status                 Show current session info
+  approve <ref> --sha <sha>  Record consent to review one commit of a foreign PR (OMC_PSM_PR_CONSENT=1)
 
 Reference formats:
   omc#123               Project alias + number
@@ -183,7 +213,127 @@ psm_pr_precheck() {
 
 # Prints the JSON assessment of psm_pr_precheck as the lines a person reads: the decision, the head SHA and the reason codes.
 psm_render_precheck() {
-    jq -r '"Decision: \(.decision)", "Head SHA: \(.head_sha)", (.reason_codes[]? | "- \(.)")' <<< "$1"
+    jq -r 'def clean: gsub("[[:cntrl:]]"; ""); "Decision: \(.decision | clean)", "Head SHA: \(.head_sha | clean)", (.reason_codes[]? | "- \(clean)")' <<< "$1"
+}
+
+# Consent mode: a review worktree that already exists is kept only when its registered session has the same review access and head
+# SHA. Otherwise the worktree, its review branch, the tmux session and the registry record go, and the review is created again.
+# A worktree with no registered session is refused: its owner is unknown, so the user removes it by hand.
+# Usage: psm_consent_prepare_worktree <local_repo> <alias> <pr_number> <review_access> <head_sha>
+# Returns 1 when the review must stop (a dirty worktree is kept), 0 otherwise.
+psm_consent_prepare_worktree() {
+    local local_repo="$1" alias="$2" pr_number="$3" access="$4" head_sha="$5"
+    local session_id="${alias}:pr-${pr_number}"
+    local worktree_path session_json registered_access registered_sha registered_tmux
+    worktree_path="$(psm_get_worktree_root)/${alias}/pr-${pr_number}"
+    session_json=$(psm_get_session "$session_id")
+
+    if [[ -z "$session_json" ]]; then
+        if [[ -d "$worktree_path" ]]; then
+            log_error "Worktree ${worktree_path} exists with no registered PSM session. Check it, then remove it by hand: git -C ${local_repo} worktree remove ${worktree_path}"
+            return 1
+        fi
+        return 0
+    fi
+
+    registered_access=$(jq -r '.metadata.review_access // empty' <<< "$session_json")
+    registered_sha=$(jq -r '.metadata.head_sha // empty' <<< "$session_json")
+    if [[ "$registered_access" == "$access" && "$registered_sha" == "$head_sha" ]]; then
+        return 0
+    fi
+
+    registered_tmux=$(jq -r '.tmux // empty' <<< "$session_json")
+    psm_consent_check_reset_head "$local_repo" "$worktree_path" "$pr_number" "$registered_sha" || return 1
+    if ! psm_reset_review_worktree "$local_repo" "$worktree_path" "$pr_number"; then
+        log_error "Review of PR #${pr_number} stopped: its worktree was kept, see above. Its files are untouched."
+        return 1
+    fi
+    if [[ -n "$registered_tmux" ]] && ! psm_kill_tmux_session "$registered_tmux" >/dev/null; then
+        log_error "Review of PR #${pr_number} stopped: could not kill tmux session ${registered_tmux}."
+        return 1
+    fi
+    psm_remove_session "$session_id" || return 1
+    return 0
+}
+
+# Before a review reset deletes the worktree and its branch: both must still be at the head the review registered. A commit made in
+# them is the user's work, and git branch -D would delete it. Stops (exit 1) with the state and what to do, and deletes nothing, when
+# the worktree or the branch is elsewhere, when a path cannot be read, or when no head SHA is registered. When neither the worktree
+# nor the branch is left, nothing can be lost and the reset may go on. The lines it prints are git branch commands that keep each
+# head that is not the registered one.
+# Usage: psm_consent_check_reset_head <local_repo> <worktree_path> <pr_number> <registered_sha>
+psm_consent_check_reset_head() {
+    local local_repo="$1" worktree_path="$2" pr_number="$3" registered_sha="$4"
+    local branch="psm-pr-${pr_number}-review" wt_head="" tip="" wt_present=0 branch_present=0
+
+    if [[ -e "$worktree_path" || -L "$worktree_path" ]]; then
+        wt_present=1
+    fi
+    if git -C "$local_repo" show-ref --verify --quiet "refs/heads/${branch}"; then
+        branch_present=1
+    fi
+    # Neither the worktree nor the branch is left: nothing can be lost, so the reset may go on.
+    if [[ "$wt_present" == 0 && "$branch_present" == 0 ]]; then
+        return 0
+    fi
+
+    if [[ "$wt_present" == 1 ]]; then
+        if [[ -e "$worktree_path/.git" ]]; then
+            wt_head=$(git -C "$worktree_path" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || wt_head="unreadable"
+        else
+            wt_head="unreadable"
+        fi
+    fi
+    if [[ "$branch_present" == 1 ]]; then
+        tip=$(git -C "$local_repo" rev-parse --verify --quiet "refs/heads/${branch}^{commit}" 2>/dev/null) || tip="unreadable"
+    fi
+
+    # Each part still there must be at the registered head: that is the only way to tell the PR head from the user's commits.
+    if [[ -n "$registered_sha" ]] \
+        && { [[ -z "$wt_head" || "$wt_head" == "$registered_sha" ]]; } \
+        && { [[ -z "$tip" || "$tip" == "$registered_sha" ]]; }; then
+        return 0
+    fi
+
+    log_error "Review of PR #${pr_number} stopped; nothing was removed."
+    if [[ -z "$registered_sha" ]]; then
+        log_error "No head SHA is registered for this review, so its commits cannot be told apart from the PR head."
+    else
+        log_error "Registered head: ${registered_sha}"
+    fi
+    log_error "Review worktree ${worktree_path}: HEAD ${wt_head:-absent}"
+    log_error "Branch ${branch} in ${local_repo}: ${tip:-absent}"
+    if [[ -n "$registered_sha" && -n "$tip" && "$tip" != "$registered_sha" ]]; then
+        log_error "Commits on the branch that are not the registered head: git -C \"${local_repo}\" log --oneline ${registered_sha}..${branch}"
+    fi
+    local repo_q keep_worktree="psm-keep-pr-${pr_number}-worktree" keep_branch="psm-keep-pr-${pr_number}-review"
+    repo_q=$(printf '%q' "$local_repo")
+    log_error "To keep the commits, run these lines, then remove the worktree and the branch by hand and run psm review again:"
+    if [[ -n "$wt_head" && "$wt_head" != unreadable && "$wt_head" != "$registered_sha" ]]; then
+        printf '    git -C %s branch %s %s\n' "$repo_q" "$keep_worktree" "$wt_head" >&2
+    fi
+    if [[ -n "$tip" && "$tip" != unreadable && "$tip" != "$registered_sha" ]]; then
+        printf '    git -C %s branch %s %s\n' "$repo_q" "$keep_branch" "$tip" >&2
+    fi
+    return 1
+}
+
+# Read-only review: the diff of the PR against its base branch, fetched now, is saved as .psm/pr.diff in the review worktree.
+# --no-ext-diff and --no-textconv keep a diff driver or a textconv command that the PR names from running.
+# Usage: psm_save_readonly_diff <local_repo> <worktree_path> <base_branch>
+psm_save_readonly_diff() {
+    local local_repo="$1" worktree_path="$2" base="$3"
+    git -C "$local_repo" fetch -q origin "refs/heads/${base}:refs/remotes/origin/${base}" >/dev/null 2>&1 || return 1
+    psm_write_worktree_file "$worktree_path" .psm/pr.diff \
+        git -C "$worktree_path" diff --no-ext-diff --no-textconv "origin/${base}...HEAD"
+}
+
+# Removes the worktree and the review branch that one review created, when the review stops before it is registered.
+# Usage: psm_discard_review_worktree <local_repo> <worktree_path> <pr_number>
+psm_discard_review_worktree() {
+    local local_repo="$1" worktree_path="$2" pr_number="$3"
+    psm_discard_new_worktree "$local_repo" "$worktree_path" >/dev/null 2>&1 || log_error "Could not remove $worktree_path; delete it by hand"
+    git -C "$local_repo" branch -D "psm-pr-${pr_number}-review" >/dev/null 2>&1 || true
 }
 
 # Command: review
@@ -240,16 +390,20 @@ cmd_review() {
     local pr_body=$(echo "$pr_info" | jq -r '.body // ""')
     local changed_files=$(echo "$pr_info" | jq -r '.files[]?.path // empty' 2>/dev/null | head -50 || true)
 
-    log_info "PR: #${pr_number} - ${pr_title}"
-    log_info "Author: @${pr_author}"
-    log_info "Branch: ${head_branch} -> ${base_branch}"
+    log_info "PR: #${pr_number} - $(psm_pr_text "$pr_title")"
+    log_info "Author: @$(psm_pr_text "$pr_author")"
+    log_info "Branch: $(psm_pr_text "$head_branch") -> $(psm_pr_text "$base_branch")"
 
     local precheck_rc=0
+
+    # Consent (OMC_PSM_PR_CONSENT=1) always runs the precheck; its exit 3 does not stop the review here, the consent decides below.
+    local consent_on=0
+    if psm_consent_enabled; then consent_on=1; fi
 
     # Opt-in precheck (OMC_PSM_PR_PRECHECK=1): a PR that changes the authority surface stops here, before any clone or worktree.
     # The head SHA the precheck assessed is kept: the worktree is made only from that commit.
     local precheck_sha=""
-    if [[ "${OMC_PSM_PR_PRECHECK:-}" == "1" ]]; then
+    if [[ "$consent_on" == 1 || "${OMC_PSM_PR_PRECHECK:-}" == "1" ]]; then
         local precheck_json
         precheck_json=$(psm_pr_precheck "$repo" "$pr_number") || precheck_rc=$?
         if [[ $precheck_rc -ne 0 && $precheck_rc -ne 3 ]]; then
@@ -262,11 +416,13 @@ cmd_review() {
             return 1
         fi
         psm_render_precheck "$precheck_json"
-        if [[ $precheck_rc -eq 3 && "${OMC_PSM_REVIEW_ACK:-}" == "1" ]]; then
-            log_warn "PR #${pr_number} was flagged by the precheck; reviewing anyway (OMC_PSM_REVIEW_ACK=1)"
-        elif [[ $precheck_rc -eq 3 ]]; then
-            log_error "PR #${pr_number} was flagged by the precheck, see the reason codes above; review stopped. Set OMC_PSM_REVIEW_ACK=1 to review it anyway."
-            return 3
+        if [[ "$consent_on" == 0 ]]; then
+            if [[ $precheck_rc -eq 3 && "${OMC_PSM_REVIEW_ACK:-}" == "1" ]]; then
+                log_warn "PR #${pr_number} was flagged by the precheck; reviewing anyway (OMC_PSM_REVIEW_ACK=1)"
+            elif [[ $precheck_rc -eq 3 ]]; then
+                log_error "PR #${pr_number} was flagged by the precheck, see the reason codes above; review stopped. Set OMC_PSM_REVIEW_ACK=1 to review it anyway."
+                return 3
+            fi
         fi
     fi
 
@@ -274,10 +430,21 @@ cmd_review() {
     local review_mode="${OMC_PSM_REVIEW_SANDBOX:-off}"
     local review_trust review_escalations review_decision review_status review_backend review_note
     local review_dont_ask=0 review_skip_deps=0 review_boundary review_claude_args
-    if [[ "$review_mode" == "off" ]]; then
+    if [[ "$review_mode" == "off" && "$consent_on" == 0 ]]; then
         review_trust=not-checked
     else
         review_trust=$(psm_review_trust "$repo" "$pr_number" "$pr_info")
+    fi
+    # Consent: a pull request that is not from a collaborator, or that the precheck flagged, runs only with a consent for this exact
+    # commit and author. Without one the review is read-only: no PR code runs at any step (review_access readonly).
+    local review_access=not-needed consent_login="" review_approve_cmd=""
+    if [[ "$consent_on" == 1 && ("$review_trust" != "collaborator" || $precheck_rc -eq 3) ]]; then
+        review_access=readonly
+        # The consent is for the login the REST pull names, the one approve records; gh pr view names a bot as app/<name> instead.
+        consent_login=$(psm_pull_login "$repo" "$pr_number") || consent_login=""
+        if psm_has_consent "$repo" "$pr_number" "$precheck_sha" "$consent_login"; then
+            review_access=approved
+        fi
     fi
     review_previous_rc=0
     review_previous=""
@@ -290,22 +457,39 @@ cmd_review() {
         # Renamed files stay unknown without the REST listing: the PR is escalated, not passed as clean.
         review_escalations+=$'\n'files_unverified
     fi
-    review_decision=$(psm_review_decide "$review_mode" "$review_trust" "$review_escalations")
-    IFS='|' read -r review_status review_backend review_note <<< "$review_decision"
-    if [[ "$review_status" != "ok" ]]; then
-        log_error "$review_note"
-        return 4
+    if [[ "$review_access" == readonly ]]; then
+        if [[ "${PSM_SKIP_PERMISSIONS:-0}" == "1" ]]; then
+            log_error "PSM_SKIP_PERMISSIONS=1 is refused for a review without consent; review stopped."
+            return 4
+        fi
+        review_backend=readonly
+        review_note="read-only review: no consent for commit ${precheck_sha}. Consent is yours to give. After you check the PR, type the command below in your own terminal; the model should not run it."
+        if [[ "$precheck_sha" =~ ^[0-9a-f]{40}$ ]] && _psm_pr_target_valid "$repo" "$pr_number"; then
+            review_approve_cmd=$(psm_approve_command "$repo" "$pr_number" "$precheck_sha")
+        else
+            review_note+=" No command is printed: the head SHA or the repository is not in the form approve accepts."
+        fi
+    else
+        review_decision=$(psm_review_decide "$review_mode" "$review_trust" "$review_escalations")
+        IFS='|' read -r review_status review_backend review_note <<< "$review_decision"
+        if [[ "$review_status" != "ok" ]]; then
+            log_error "$review_note"
+            return 4
+        fi
     fi
     if [[ -n "$review_note" ]]; then
         log_warn "$review_note"
+    fi
+    if [[ -n "$review_approve_cmd" ]]; then
+        printf '    %s\n' "$review_approve_cmd"
     fi
     log_info "Review trust: ${review_trust}; execution boundary: ${review_backend}"
     if [[ "$review_trust" != "collaborator" || -n "$review_escalations" ]]; then
         review_dont_ask=1
     fi
     # A restricted review in a sandboxed backend never gets the host node_modules: PR code must not reach host dependencies.
-    # A host review (auto without the probe) runs unsandboxed and keeps the link as before.
-    if [[ "$review_dont_ask" == "1" && "$review_backend" != "host" ]]; then
+    # A host review (auto without the probe) runs unsandboxed and keeps the link as before. A read-only review never gets it.
+    if [[ "$review_access" == readonly || ("$review_dont_ask" == "1" && "$review_backend" != "host") ]]; then
         review_skip_deps=1
     fi
 
@@ -329,10 +513,19 @@ cmd_review() {
         fi
     fi
 
+    # Consent: an existing review worktree of this PR is kept only for the same access and head SHA; see psm_consent_prepare_worktree.
+    if [[ "$consent_on" == 1 ]]; then
+        psm_consent_prepare_worktree "$local_path" "$alias" "$pr_number" "$review_access" "$precheck_sha" || return 1
+    fi
+
     # Create worktree
     log_info "Creating worktree..."
     local worktree_result worktree_rc=0
-    worktree_result=$(psm_create_pr_worktree "$local_path" "$alias" "$pr_number" "$head_branch" "$precheck_sha" "$review_skip_deps") || worktree_rc=$?
+    # With consent the worktree is checked out with LFS smudge skipped, so no smudge filter of the PR tree runs.
+    worktree_result=$(
+        if [[ "$consent_on" == 1 ]]; then export GIT_LFS_SKIP_SMUDGE=1; fi
+        psm_create_pr_worktree "$local_path" "$alias" "$pr_number" "$head_branch" "$precheck_sha" "$review_skip_deps"
+    ) || worktree_rc=$?
 
     local worktree_status
     local worktree_path
@@ -353,13 +546,28 @@ cmd_review() {
 
     log_success "Worktree created at $worktree_path"
 
-    review_claude_args=$(psm_review_claude_args "$review_backend" "$review_dont_ask" "$alias" "$pr_number")
+    if [[ "$review_access" == readonly ]]; then
+        if ! psm_save_readonly_diff "$local_path" "$worktree_path" "$base_branch"; then
+            log_error "Could not save the PR diff for the read-only review; review stopped."
+            psm_discard_review_worktree "$local_path" "$worktree_path" "$pr_number"
+            return 1
+        fi
+        review_claude_args=$(psm_review_readonly_args "$alias" "$pr_number") || {
+            log_error "Could not write the read-only review settings; review stopped."
+            psm_discard_review_worktree "$local_path" "$worktree_path" "$pr_number"
+            return 1
+        }
+    else
+        review_claude_args=$(psm_review_claude_args "$review_backend" "$review_dont_ask" "$alias" "$pr_number")
+    fi
 
     # Render PR review context file into the worktree so Claude starts with full task context
     local context_rel=".psm/review.md"
     local context_rc=0
+    local context_render=psm_render_template
+    if [[ "$review_access" == readonly ]]; then context_render=psm_render_readonly_review; fi
     psm_write_worktree_file "$worktree_path" "$context_rel" \
-            psm_render_template "$SCRIPT_DIR/templates/pr-review.md" \
+            "$context_render" "$SCRIPT_DIR/templates/pr-review.md" \
             "PR_NUMBER=${pr_number}" \
             "PR_TITLE=${pr_title}" \
             "PR_AUTHOR=${pr_author}" \
@@ -436,6 +644,10 @@ cmd_review() {
       --arg pr_author "$pr_author" \
       --arg pr_url "$pr_url" \
       '{pr_number: $pr_number, pr_title: $pr_title, pr_author: $pr_author, pr_url: $pr_url}')
+    # Consent: the access and the commit the review was made for; psm_consent_prepare_worktree compares them on the next review.
+    if [[ "$consent_on" == 1 ]]; then
+        metadata=$(jq -c --arg access "$review_access" --arg sha "$precheck_sha" '. + {review_access: $access, head_sha: $sha}' <<< "$metadata")
+    fi
 
     # Add to registry
     psm_add_session "$session_id" "review" "$alias" "pr-${pr_number}" "$head_branch" "$base_branch" "$session_name" "$worktree_path" "$local_path" "$metadata" "github" "${repo}#${pr_number}"
@@ -446,7 +658,8 @@ cmd_review() {
     echo ""
     echo "  ID:       $session_id"
     echo "  Type:     review"
-    echo "  PR:       #${pr_number} - ${pr_title}"
+    if [[ "$consent_on" == 1 ]]; then echo "  Access:   ${review_access}"; fi
+    printf '  PR:       #%s - %s\n' "$pr_number" "$(psm_pr_text "$pr_title")"
     echo "  Worktree: $worktree_path"
     echo "  Tmux:     ${session_name:-none}"
     echo ""
@@ -457,6 +670,116 @@ cmd_review() {
     echo "  Kill:     psm kill $session_id"
     echo "  Cleanup:  psm cleanup"
     echo ""
+}
+
+# Command: approve
+# Records that someone agreed to review one commit of a foreign pull request: psm approve <ref> --sha <full sha>.
+# The current head and the author come from the pull request; a head that is not the given SHA is refused.
+# On a terminal the approval is confirmed with y/N first. Without consent switched on (OMC_PSM_PR_CONSENT=1) it is refused.
+cmd_approve() {
+    if ! psm_consent_enabled; then
+        log_error "psm approve needs OMC_PSM_PR_CONSENT=1; consent is off."
+        return 1
+    fi
+
+    local ref="" sha=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --sha)
+                if [[ $# -lt 2 ]]; then
+                    log_error "--sha needs the full commit SHA"
+                    return 1
+                fi
+                sha="$2"
+                shift 2
+                ;;
+            -*)
+                log_error "Unknown option for approve: $1"
+                return 1
+                ;;
+            *)
+                if [[ -n "$ref" ]]; then
+                    log_error "approve takes one reference"
+                    return 1
+                fi
+                ref="$1"
+                shift
+                ;;
+        esac
+    done
+    if [[ -z "$ref" || -z "$sha" ]]; then
+        log_error "Usage: psm approve <ref> --sha <full sha>"
+        return 1
+    fi
+    if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+        log_error "--sha needs the full 40-character lowercase commit SHA"
+        return 1
+    fi
+
+    local parsed type alias repo pr_number local_path base provider provider_ref
+    parsed=$(psm_parse_ref "$ref") || parsed="error"
+    if [[ "$parsed" == error* ]]; then
+        log_error "approve needs a pull request reference: owner/repo#N, alias#N or a GitHub pull request URL. Nothing was recorded."
+        return 1
+    fi
+    IFS='|' read -r type alias repo pr_number local_path base provider provider_ref <<< "$parsed"
+    # Only a GitHub pull request can get consent. The messages print no reference text: the repository and the number are printed
+    # only after _psm_pr_target_valid passes, and they are the only reference values that ever reach a command.
+    if [[ "$provider" != "github" ]]; then
+        log_error "approve needs a GitHub pull request; this reference is not on GitHub. Nothing was recorded."
+        return 1
+    fi
+    if [[ "$type" != "pr" && "$type" != "ref" ]]; then
+        log_error "approve needs a pull request; this is an ${type}, which cannot get consent. Nothing was recorded."
+        return 1
+    fi
+    if ! _psm_pr_target_valid "$repo" "$pr_number"; then
+        log_error "approve needs a pull request reference with a repository (owner/repo#N, alias#N or a GitHub pull request URL). Nothing was recorded."
+        return 1
+    fi
+
+    # The answer is read from the terminal on stdin, so a pipe or a closed input records nothing. This checks only that stdin is a
+    # terminal; it does not stop a model that can open one.
+    # The command the user types is printed on its own line, indented, so it can be copied as it is.
+    if [[ ! -t 0 ]]; then
+        log_error "psm approve needs an interactive terminal; nothing was recorded. Type this command yourself in your own terminal:"
+        printf '    %s\n' "$(psm_approve_command "$repo" "$pr_number" "$sha")" >&2
+        return 1
+    fi
+
+    if ! provider_github_available; then
+        log_error "GitHub CLI (gh) not found. Install: brew install gh"
+        return 1
+    fi
+    local pull head_sha login
+    pull=$(gh api "repos/${repo}/pulls/${pr_number}") || {
+        log_error "Failed to read PR #${pr_number} from ${repo}."
+        return 1
+    }
+    head_sha=$(jq -r '.head.sha // empty' <<< "$pull")
+    login=$(jq -r '.user.login // empty' <<< "$pull")
+    if [[ "$head_sha" != "$sha" ]]; then
+        log_error "PR #${pr_number} head is now ${head_sha:-unknown}, not ${sha}; approval refused. Run psm review again to see the current head."
+        return 1
+    fi
+    if [[ -z "$login" ]]; then
+        log_error "PR #${pr_number} has no author login; approval refused."
+        return 1
+    fi
+
+    local answer=""
+    read -r -p "Approve the review of ${repo}#${pr_number} at ${sha} by @$(psm_pr_text "$login")? [y/N] " answer || answer=""
+    if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+        log_info "Not approved; nothing was recorded."
+        return 1
+    fi
+
+    psm_record_consent "$repo" "$pr_number" "$sha" "$login" || return 1
+    local record
+    record=$(jq -Rc --arg repo "$repo" --argjson pr "$pr_number" --arg sha "$sha" --arg login "$login" \
+        'fromjson? | objects | select(.repo == $repo and .pr == $pr and .sha == $sha and .login == $login)' "$PSM_CONSENT_FILE" | tail -n 1)
+    log_success "Consent recorded: review of ${repo}#${pr_number} at ${sha} by @${login}"
+    echo "$record"
 }
 
 # Command: fix
@@ -741,16 +1064,21 @@ cmd_kill() {
     local worktree_path=$(echo "$session_json" | jq -r '.worktree')
     local source_repo=$(echo "$session_json" | jq -r '.source_repo')
 
+    # Remove the worktree first: a dirty one, or one git cannot read, is refused before tmux is touched, and the session
+    # stays registered. A worktree directory that is already gone is no reason to keep the tmux session or the record.
+    if [[ -d "$worktree_path" ]]; then
+        psm_remove_worktree "$source_repo" "$worktree_path" || return 1
+        log_info "Removed worktree: $worktree_path"
+    else
+        log_info "Worktree already gone: $worktree_path"
+    fi
+
     # Kill tmux
     psm_kill_tmux_session "$tmux_name"
     log_info "Killed tmux session: $tmux_name"
 
-    # Remove worktree
-    psm_remove_worktree "$source_repo" "$worktree_path"
-    log_info "Removed worktree: $worktree_path"
-
     # Remove from registry
-    psm_remove_session "$session_id"
+    psm_remove_session "$session_id" || return 1
     log_info "Removed from registry"
 
     log_success "Session killed: $session_id"
@@ -779,8 +1107,11 @@ cmd_cleanup() {
         if [[ -n "$repo" && -n "$pr_number" ]]; then
             if provider_github_available && provider_call "github" pr_merged "$pr_number" "$repo"; then
                 log_info "PR #${pr_number} is merged - cleaning up $id"
-                cmd_kill "$id"
-                ((cleaned++))
+                if cmd_kill "$id"; then
+                    cleaned=$((cleaned+1))
+                else
+                    log_info "Kept $id: kill failed; the worktree was refused (see the message above) or the registry was not updated"
+                fi
             fi
         fi
     done < <(psm_get_review_sessions)
@@ -798,8 +1129,11 @@ cmd_cleanup() {
             if provider_jira_available && [[ -n "$provider_ref" ]]; then
                 if provider_call "jira" issue_closed "$provider_ref"; then
                     log_info "Jira issue ${provider_ref} is done - cleaning up $id"
-                    cmd_kill "$id"
-                    ((cleaned++))
+                    if cmd_kill "$id"; then
+                        cleaned=$((cleaned+1))
+                    else
+                        log_info "Kept $id: kill failed; the worktree was refused (see the message above) or the registry was not updated"
+                    fi
                 fi
             fi
         else
@@ -808,8 +1142,11 @@ cmd_cleanup() {
             if provider_github_available && [[ -n "$repo" && -n "$issue_number" ]]; then
                 if provider_call "github" issue_closed "$issue_number" "$repo"; then
                     log_info "Issue #${issue_number} is closed - cleaning up $id"
-                    cmd_kill "$id"
-                    ((cleaned++))
+                    if cmd_kill "$id"; then
+                        cleaned=$((cleaned+1))
+                    else
+                        log_info "Kept $id: kill failed; the worktree was refused (see the message above) or the registry was not updated"
+                    fi
                 fi
             fi
         fi
@@ -884,6 +1221,13 @@ main() {
                 exit 1
             fi
             cmd_review "$@"
+            ;;
+        approve)
+            if [[ $# -lt 1 ]]; then
+                log_error "Usage: psm approve <ref> --sha <full sha>"
+                exit 1
+            fi
+            cmd_approve "$@"
             ;;
         fix|issue|i)
             if [[ $# -lt 1 ]]; then

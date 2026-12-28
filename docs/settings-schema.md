@@ -7,6 +7,26 @@ This page documents OMC-owned configuration keys in the standard OMC config file
 
 Project config overrides user config.
 
+## Editor completion
+
+`omc config --add-schema` (user config) or `omc config --add-schema --project` (project config) adds the `$schema` key. It creates a missing file with only that key, keeps comments and other keys, and does nothing when `$schema` is already set. The key can also be written by hand:
+
+```jsonc
+{
+  "$schema": "https://raw.githubusercontent.com/Yeachan-Heo/oh-my-claudecode/main/docs/schemas/omc.schema.json"
+}
+```
+
+OMC does not read `$schema`; the editor uses it to suggest keys and flag errors. The schema describes the `main` branch, so a released version may differ from it.
+
+VS Code downloads a schema only from a trusted domain. Choose "Configure Trusted Domains" when it asks, or add this to your VS Code settings:
+
+```json
+"json.schemaDownload.trustedDomains": {
+  "https://raw.githubusercontent.com/Yeachan-Heo/oh-my-claudecode/": true
+}
+```
+
 ## `omc.companyContext` / `companyContext`
 
 Issue #2692 and the PR #2694 follow-up review refer to this setting as `omc.companyContext`.
@@ -123,7 +143,7 @@ Jev reads the variables below from the process environment first. A variable tha
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `TYPESAFE_API_KEY` | none | Key sent as a bearer token, except to a literal loopback endpoint (`127.0.0.1` or `[::1]`), which needs no key and gets none. A key alone sends nothing: a point must be enabled through `OMC_JEV` or `OMC_JEV_PROFILE`. |
-| `OMC_JEV` | unset (no point runs unless `OMC_JEV_PROFILE` is set) | `off` switches every point off. A comma-separated list of points turns them on in shadow mode; `point:active` makes one active. `all` enables every point except `compaction`, `delegation` and `session-routing`, which need their own entry. Unknown names are ignored. |
+| `OMC_JEV` | unset (no point runs unless `OMC_JEV_PROFILE` is set) | `off` switches every point off. A comma-separated list of points turns them on in shadow mode; `point:active` makes one active. `all` enables every point except `delegation` and `session-routing`, which need their own entry. Unknown names are ignored. |
 | `OMC_JEV_PROFILE` | unset (no profile) | Opts a set of points in, in shadow: `evidenced` (the points with status `opt-in-evidenced`) or `all-shadow` (every point except the named-only and the retired ones). Applied before `OMC_JEV`, whose entries decide the points they name. No profile enables active, and a key or a literal loopback endpoint is still required. An unknown value adds no points and is reported once per process on stderr (not under `OMC_JEV_QUIET=1`). |
 | `OMC_JEV_ENDPOINT` | `https://api.typesafe.ai/v1/systemone` | Address of the Jev API. `omc doctor jev` probes it only when it is https or plain http to a loopback host (`localhost`, `127.0.0.1`, `[::1]`). The key rule counts only the literal addresses `127.0.0.1` and `[::1]` as loopback: no key is needed or sent there. When the process environment leaves it unset or empty, the value of the settings is used. A key from the process environment is then sent to that address, unless it is a literal loopback one. |
 | `OMC_JEV_MODEL` | `jev-latest` | Model named in each request. Pin a version when a threshold was tuned to one version. |

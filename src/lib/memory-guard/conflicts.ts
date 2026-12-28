@@ -11,12 +11,12 @@ import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../atomic-write.js';
-import { getOmcRoot, getWorktreeProjectMemoryPath } from '../worktree-paths.js';
+import { getOmcRoot } from '../worktree-paths.js';
 import { assertNotBlacklisted, blacklistRootOf } from './blacklist.js';
-import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
-import { isActivePage, readAllPages, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
+import { isActivePage, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import { runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
 import {
   candidateOf,
@@ -28,14 +28,10 @@ import {
   unmarkConflict,
   wikiBody,
   wikiFilenameOf,
-  wikiIdOf,
 } from './items.js';
+import { openConflicts, readMemorySync, sortedPair, type OpenConflict } from './open-conflicts.js';
 
-export interface OpenConflict {
-  /** The two ids, sorted */
-  a: string;
-  b: string;
-}
+export { openConflicts, type OpenConflict };
 
 export type ConflictResolution = 'revise' | 'contract' | 'allow' | 'confirm';
 
@@ -57,53 +53,9 @@ interface AllowEntry {
   at: string;
 }
 
-function sortedPair(a: string, b: string): [string, string] {
-  return a < b ? [a, b] : [b, a];
-}
-
 function sameConflict(conflict: OpenConflict, id: string, other: string): boolean {
   const [a, b] = sortedPair(id, other);
   return conflict.a === a && conflict.b === b;
-}
-
-/** The project memory file at memoryRoot as it is on disk, or null when there is none or it does not parse. */
-function readMemorySync(memoryRoot: string): ProjectMemory | null {
-  const path = getWorktreeProjectMemoryPath(memoryRoot);
-  if (!existsSync(path)) return null;
-  try {
-    return JSON.parse(readFileSync(path, 'utf-8')) as ProjectMemory;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The open conflicts of a project: each pair once, from either side's flags. Wiki pages are read from root,
- * notes and directives from memoryRoot.
- */
-export function openConflicts(root: string, memoryRoot: string = resolveProjectMemoryRoot(root)): OpenConflict[] {
-  const pairs = new Map<string, OpenConflict>();
-  const add = (id: string, others: readonly string[] | undefined): void => {
-    for (const other of others ?? []) {
-      const [a, b] = sortedPair(id, other);
-      pairs.set(JSON.stringify([a, b]), { a, b });
-    }
-  };
-  // Ids of the sides that exist and are active. A pair with a side that is gone or superseded is not listed.
-  const live = new Set<string>();
-  for (const page of readAllPages(root)) {
-    if (!isActivePage(page)) continue;
-    live.add(wikiIdOf(page.filename));
-    if (page.frontmatter.conflicted) add(wikiIdOf(page.filename), page.frontmatter.conflict_with);
-  }
-  const memory = readMemorySync(memoryRoot);
-  if (memory) {
-    for (const { id, item } of memoryItemsOf(memory)) {
-      live.add(id);
-      if (item.conflicted) add(id, item.conflict_with);
-    }
-  }
-  return [...pairs.values()].filter(({ a, b }) => live.has(a) && live.has(b));
 }
 
 // ============================================================================
@@ -248,7 +200,7 @@ async function replaceSide(root: string, memoryRoot: string, kept: string, repla
 export async function resolveConflict(
   root: string,
   input: ResolveConflictInput,
-  memoryRoot: string = resolveProjectMemoryRoot(root),
+  memoryRoot: string = resolveAnchoredProjectMemoryRoot(root),
 ): Promise<string> {
   const { id, other, resolution } = input;
   if (textOf(root, memoryRoot, id) === null || textOf(root, memoryRoot, other) === null) {

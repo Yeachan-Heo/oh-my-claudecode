@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { wikiAddTool, wikiIngestTool } from '../wiki-tools.js';
-import { projectMemoryAddDirectiveTool, projectMemoryAddNoteTool } from '../memory-tools.js';
+import { projectMemoryAddDirectiveTool } from '../memory-tools.js';
+import { addProjectNote } from './memory-note-fixture.js';
 import { notepadWritePriorityTool, notepadWriteWorkingTool } from '../notepad-tools.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 
@@ -92,9 +93,9 @@ describe('memory guard on the write paths', () => {
   it('flags a conflicting project note and its counterpart in project memory', async () => {
     process.env.OMC_MEMORY_GUARD = '1';
     writeMemory();
-    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_SCHEDULE, workingDirectory: root });
+    await addProjectNote(root, 'deploy', DEPLOY_SCHEDULE);
     await tick();
-    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: root });
+    await addProjectNote(root, 'deploy', DEPLOY_PLAN);
 
     const [first, second] = savedMemory().customNotes;
     expect(second.conflicted).toBe(true);
@@ -148,7 +149,7 @@ describe('memory guard on the write paths', () => {
     writeMemory();
     const directive = await projectMemoryAddDirectiveTool.handler({ directive: 'Use pnpm for installs', workingDirectory: root });
     await tick();
-    const note = await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: root });
+    const note = await addProjectNote(root, 'deploy', DEPLOY_PLAN);
 
     expect(directive.content[0].text).not.toContain('Memory guard');
     expect(note.content[0].text).not.toContain('Memory guard');

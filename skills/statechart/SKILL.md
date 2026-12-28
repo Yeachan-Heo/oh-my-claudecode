@@ -1,6 +1,6 @@
 ---
 name: statechart
-description: "Check a TLA+ model and draw its state graph, or inspect a Lean theorem's dependencies, tactic goals, and trust findings. Use for /statechart."
+description: "Check a TLA+ model and draw its state graph, or inspect a Lean theorem. Use for /statechart."
 aliases: []
 metadata:
   credits:

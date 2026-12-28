@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 const REPO = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
 const loadLib = () => import(pathToFileURL(join(REPO, 'scripts', 'lib', 'session-recover.mjs')).href);
@@ -56,6 +56,11 @@ function additionalContext(stdout: string): string {
   return parsed.hookSpecificOutput?.additionalContext ?? '';
 }
 
+function writeTurn(path: string, body: string | Record<string, unknown>): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, typeof body === 'string' ? body : JSON.stringify(body), 'utf-8');
+}
+
 const QUESTION = {
   session_id: 's1',
   hook_event_name: 'PreToolUse',
@@ -70,6 +75,85 @@ const QUESTION = {
 };
 
 describe('session recovery records', () => {
+  it('UserPromptSubmit and Stop write the turn state with OMC_RECOVER=1, and nothing without it', () => {
+    const { home, project } = sandbox();
+    runScript('session-start.mjs', { session_id: 's1', cwd: project, source: 'startup' }, home);
+    const turn = join(project, '.omc', 'state', 'sessions', 's1', 'turn.json');
+    runScript('keyword-detector.mjs', { session_id: 's1', cwd: project, prompt: 'just a question' }, home);
+    expect(JSON.parse(readFileSync(turn, 'utf-8')).state).toBe('started');
+    runScript('persistent-mode.mjs', { session_id: 's1', cwd: project }, home);
+    expect(JSON.parse(readFileSync(turn, 'utf-8')).state).toBe('ended');
+
+    const quiet = sandbox();
+    runScript('keyword-detector.mjs', { session_id: 's1', cwd: quiet.project, prompt: 'just a question' }, quiet.home, { OMC_RECOVER: '' });
+    runScript('persistent-mode.mjs', { session_id: 's1', cwd: quiet.project }, quiet.home, { OMC_RECOVER: '' });
+    expect(existsSync(join(quiet.project, '.omc', 'state', 'sessions', 's1', 'turn.json'))).toBe(false);
+  });
+
+  it('a session the user ended closes its turn, and a session ended any other way keeps it open', () => {
+    const { home, project } = sandbox();
+    runScript('session-start.mjs', { session_id: 'u1', cwd: project, source: 'startup' }, home);
+    runScript('keyword-detector.mjs', { session_id: 'u1', cwd: project, prompt: 'hi' }, home);
+    runScript('session-end.mjs', { session_id: 'u1', cwd: project, reason: 'prompt_input_exit' }, home);
+    expect(JSON.parse(readFileSync(join(project, '.omc', 'state', 'sessions', 'u1', 'turn.json'), 'utf-8')).state).toBe('ended');
+    runScript('session-start.mjs', { session_id: 'u2', cwd: project, source: 'startup' }, home);
+    runScript('keyword-detector.mjs', { session_id: 'u2', cwd: project, prompt: 'hi' }, home);
+    runScript('session-end.mjs', { session_id: 'u2', cwd: project, reason: 'other' }, home);
+    expect(JSON.parse(readFileSync(join(project, '.omc', 'state', 'sessions', 'u2', 'turn.json'), 'utf-8')).state).toBe('started');
+  });
+
+  it('a late session end does not close a turn that started after it began', () => {
+    const { home, project } = sandbox();
+    runScript('session-start.mjs', { session_id: 'l1', cwd: project, source: 'startup' }, home);
+    const turn = join(project, '.omc', 'state', 'sessions', 'l1', 'turn.json');
+    writeTurn(turn, { state: 'started', ts: new Date(Date.now() + 60_000).toISOString() });
+    runScript('session-end.mjs', { session_id: 'l1', cwd: project, reason: 'resume' }, home);
+    expect(JSON.parse(readFileSync(turn, 'utf-8')).state).toBe('started');
+  });
+
+  it('a session end that began after the started turn closes it', () => {
+    const { home, project } = sandbox();
+    runScript('session-start.mjs', { session_id: 'l2', cwd: project, source: 'startup' }, home);
+    const turn = join(project, '.omc', 'state', 'sessions', 'l2', 'turn.json');
+    writeTurn(turn, { state: 'started', ts: '2000-01-01T00:00:00.000Z' });
+    runScript('session-end.mjs', { session_id: 'l2', cwd: project, reason: 'resume' }, home);
+    expect(JSON.parse(readFileSync(turn, 'utf-8')).state).toBe('ended');
+  });
+
+  it('a session end closes the turn when its record is missing, corrupt, or has no start time', () => {
+    const { home, project } = sandbox();
+    runScript('session-end.mjs', { session_id: 'm1', cwd: project, reason: 'resume' }, home);
+    expect(JSON.parse(readFileSync(join(project, '.omc', 'state', 'sessions', 'm1', 'turn.json'), 'utf-8')).state).toBe('ended');
+
+    for (const [sid, body] of [['m2', '{ not json'], ['m3', JSON.stringify({ state: 'started' })]] as const) {
+      const turn = join(project, '.omc', 'state', 'sessions', sid, 'turn.json');
+      writeTurn(turn, body);
+      runScript('session-end.mjs', { session_id: sid, cwd: project, reason: 'resume' }, home);
+      expect(JSON.parse(readFileSync(turn, 'utf-8')).state).toBe('ended');
+    }
+  });
+
+  it('recordTurnEnd without an end time always writes ended', async () => {
+    vi.stubEnv('OMC_RECOVER', '1');
+    try {
+      const lib = await loadLib();
+      const { project } = sandbox();
+      const omcRoot = join(project, '.omc');
+      writeTurn(join(omcRoot, 'state', 'sessions', 's1', 'turn.json'), { state: 'started', ts: new Date(Date.now() + 60_000).toISOString() });
+      lib.recordTurnEnd(omcRoot, 's1');
+      expect(lib.readTurnState(omcRoot, 's1')).toBe('ended');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('starts no turn while the Stop hook is switched off', () => {
+    const { home, project } = sandbox();
+    runScript('session-start.mjs', { session_id: 'o1', cwd: project, source: 'startup' }, home);
+    runScript('keyword-detector.mjs', { session_id: 'o1', cwd: project, prompt: 'hi' }, home, { OMC_SKIP_HOOKS: 'persistent-mode' });
+    expect(existsSync(join(project, '.omc', 'state', 'sessions', 'o1', 'turn.json'))).toBe(false);
+  });
+
   it('a session started outside a workspace gets its recover record under the home root', () => {
     const home = mkdtempSync(join(tmpdir(), 'omc-recover-home-nowork-'));
     const outside = mkdtempSync(join(tmpdir(), 'omc-recover-outside-'));

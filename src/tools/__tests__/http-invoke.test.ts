@@ -7,7 +7,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { request as httpRequest, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 import { buildAllTools, type ToolDef } from '../../mcp/tool-registry.js';
 import {
@@ -112,6 +113,48 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
+});
+
+describe('invokeTool in an off-record session', () => {
+  const SESSION = 'sess-http-invoke-off-record';
+  const REFUSED = ['generate_image', 'acp_run', 'effect_commit'];
+  // Read-only and allowed, so only the off-record refusal can keep them from running.
+  const refusedTools = (): ToolDef[] =>
+    REFUSED.map((name) => ({
+      name,
+      description: 'refused in an off-record session',
+      schema: {},
+      annotations: { readOnlyHint: true },
+      handler: async () => {
+        calls += 1;
+        return { content: [{ type: 'text', text: 'ran' }] };
+      },
+    }));
+  const offRecordPolicy = () => policy({ tools: [...refusedTools(), ...registry, ...fakeTools], allow: new Set(REFUSED) });
+
+  beforeEach(() => {
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    vi.stubEnv('OMC_JEV_LOG_DIR', join(dir, 'jev'));
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', SESSION);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each(REFUSED)('refuses %s with 403 and does not run it while the session is off-record', async (name) => {
+    expect(setOffRecord({ sessionId: SESSION, offRecord: true })).toBe(true);
+    const outcome = await invokeTool({ tool: name }, offRecordPolicy());
+    expect(outcome.status).toBe(403);
+    expect(calls).toBe(0);
+  });
+
+  it('runs them once the session is on record again', async () => {
+    setOffRecord({ sessionId: SESSION, offRecord: false });
+    const outcome = await invokeTool({ tool: 'acp_run' }, offRecordPolicy());
+    expect(outcome.status).toBe(200);
+    expect(calls).toBe(1);
+  });
 });
 
 describe('invokeTool', () => {

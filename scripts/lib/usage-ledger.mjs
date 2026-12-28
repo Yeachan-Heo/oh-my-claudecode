@@ -27,9 +27,10 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
+import { ANTHROPIC_PRICING } from './pricing-anthropic.mjs';
 
 export const BUCKETS = ['input', 'output', 'cacheCreation', 'cacheRead'];
-const PRICE_FIELDS = ['input', 'output', 'cacheWrite', 'cacheRead'];
+const PRICE_FIELDS = ['input', 'output', 'cacheWrite', 'cacheWrite5m', 'cacheRead'];
 
 const SESSION_KEY = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const CHUNK_BYTES = 1024 * 1024;
@@ -89,6 +90,7 @@ function rowOf(record, agent, offset) {
     output: tokens(usage.output_tokens),
     cacheCreation: tokens(usage.cache_creation_input_tokens),
     cacheRead: tokens(usage.cache_read_input_tokens),
+    cacheCreation5m: tokens(usage.cache_creation?.ephemeral_5m_input_tokens),
   };
 }
 
@@ -204,6 +206,8 @@ function scanInto({ dir, key, cursors, transcriptPath, agent }) {
     && Number.isInteger(previous.offset)
     && previous.offset >= 0
     && previous.offset <= info.size;
+  // A transcript that has not grown since the last scan has nothing new: no read, no cursor write.
+  if (reusable && previous.offset === info.size) return { appended: 0, offset: previous.offset };
   let scanned;
   try {
     scanned = readFrom(transcriptPath, reusable ? previous.offset : 0, info.size, agent);
@@ -271,6 +275,8 @@ export function scanSessionUsage({ stateRoot, key, transcriptPath }) {
 
 /**
  * Rows of the ledger: the last row per message id in each session file.
+ * A line that is not JSON is skipped and named on stderr: a row glued to the tail of an interrupted append must not
+ * block every later read. A last line without its newline may still be being written, so it is skipped silently.
  * @param {string} stateRoot
  * @param {{ key?: string }} [options] restrict to one session key
  */
@@ -283,12 +289,16 @@ export function readUsageRows(stateRoot, { key } = {}) {
     const session = name.slice(0, -'.jsonl'.length);
     if (key !== undefined && session !== key) continue;
     const perMessage = new Map();
-    for (const line of readFileSync(join(dir, name), 'utf8').split('\n')) {
+    const text = readFileSync(join(dir, name), 'utf8');
+    const lines = text.split('\n');
+    for (const [index, line] of lines.entries()) {
       if (!line.trim()) continue;
       let row;
       try {
         row = JSON.parse(line);
       } catch {
+        const unterminatedTail = index === lines.length - 1 && !text.endsWith('\n');
+        if (!unterminatedTail) process.stderr.write(`[SPEND] usage ledger line ${index + 1} of ${name} is not JSON: skipped\n`);
         continue;
       }
       if (row && typeof row === 'object' && typeof row.id === 'string') perMessage.set(row.id, { ...row, session });
@@ -325,20 +335,56 @@ export function millisOf(ts) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function ownPrice(prices, model) {
+  if (!Object.hasOwn(prices, model)) return null;
+  const price = prices[model];
+  return price && typeof price === 'object' ? price : null;
+}
+
+/**
+ * Price of a model: the exact id, else the id without its -YYYYMMDD snapshot suffix.
+ * Null when the model has no price, or when there is no price table.
+ */
+export function priceOf(model, prices) {
+  if (typeof model !== 'string' || prices == null) return null;
+  // Same model under another spelling: drop a context tag ("[1m]") and a Vertex "@YYYYMMDD" suffix first.
+  // Bedrock ids carry a region or vendor prefix and a "-v1:0" version; Vertex carries "@YYYYMMDD".
+  const id = model
+    .replace(/\[[^\]]*\]$/, '')
+    .replace(/^(?:(?:us|eu|apac|global)\.)?anthropic\./, '')
+    .replace(/-v\d+:\d+$/, '')
+    .replace(/@\d{8}$/, '');
+  return ownPrice(prices, id) ?? ownPrice(prices, id.replace(/-\d{8}$/, ''));
+}
+
+/** Price table in force: the OMC_PRICING_FILE map when a file is given, else the bundled Anthropic table. */
+export function pricesFor(pricingFile) {
+  return pricingFile ? loadPricing(pricingFile) : ANTHROPIC_PRICING.models;
+}
+
 /**
  * Cost of one row in USD. `prices` maps a model to { input, output, cacheWrite,
- * cacheRead } per million tokens. Null when the model has no price for a
+ * cacheRead } per million tokens; a price may carry `over` (same fields) for
+ * prompts above `over.threshold` tokens. Null when the model has no price for a
  * bucket that carries tokens.
  */
 export function costOf(row, prices) {
-  const price = prices?.[row.model];
-  if (!price || typeof price !== 'object') return null;
-  const rates = [['input', 'input'], ['output', 'output'], ['cacheCreation', 'cacheWrite'], ['cacheRead', 'cacheRead']];
+  const price = priceOf(row.model, prices);
+  if (!price) return null;
+  const prompt = tokens(row.input) + tokens(row.cacheCreation) + tokens(row.cacheRead);
+  const rates = price.over && prompt > price.over.threshold ? price.over : price;
+  // Cache writes split by TTL when the transcript carries it; the rest of the write is priced at the 1-hour rate.
+  const write5m = Math.min(tokens(row.cacheCreation5m), tokens(row.cacheCreation));
+  const buckets = [
+    [tokens(row.input), rates.input],
+    [tokens(row.output), rates.output],
+    [tokens(row.cacheCreation) - write5m, rates.cacheWrite],
+    [write5m, rates.cacheWrite5m ?? rates.cacheWrite],
+    [tokens(row.cacheRead), rates.cacheRead],
+  ];
   let usd = 0;
-  for (const [bucket, field] of rates) {
-    const amount = tokens(row[bucket]);
+  for (const [amount, rate] of buckets) {
     if (amount === 0) continue;
-    const rate = price[field];
     if (typeof rate !== 'number' || !(rate >= 0)) return null;
     usd += (amount * rate) / 1_000_000;
   }

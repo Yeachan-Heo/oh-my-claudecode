@@ -1,0 +1,226 @@
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { platformAdapter, platformSwitchName } from '../../../notifications/platforms/registry.js';
+import { ADAPTERS } from '../adapters/index.js';
+import { FEATURE_REGISTRY, buildRegistry, variableOf } from '../registry.js';
+import { loadPanelWith, type PanelDeps } from '../panel.js';
+import type { FeatureEntry, FeatureView, GroupFile, Source } from '../types.js';
+
+// The reader's answer is set by each test. `null` means the reader does not know.
+const reader = vi.hoisted(() => ({ answer: null as null | { on: boolean; source: Source } }));
+
+vi.mock('../readers.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../readers.js')>();
+  return { ...actual, READERS: { ...actual.READERS, AUTO_MEMORY: () => reader.answer } };
+});
+
+const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
+
+const CODE_FILE = /\.(ts|tsx|mjs|cjs|js)$/;
+// The shell scripts of a skill are code: a switch named in one counts as a literal read, like a source file.
+const SHELL_FILE = /\.sh$/;
+// The SKILL.md files are documentation. A switch counts there only when the agent reads it, with printenv or a shell expansion,
+// so their text is kept apart in skillTexts and matched by a read pattern, not by the bare name.
+const SKILL_DOC = /\.md$/;
+
+// Source files that production code is made of: tests and this feature's own files do not count.
+function productionFiles(dir: string, accepted: RegExp): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      return ['__tests__', 'tests', 'feature-panel'].includes(entry.name) ? [] : productionFiles(path, accepted);
+    }
+    if (entry.name.includes('.test.')) return [];
+    return accepted.test(entry.name) ? [path] : [];
+  });
+}
+
+function sampleFeature(id: string, env: string | undefined): FeatureEntry {
+  return {
+    id,
+    group: 'code',
+    title: id,
+    summary: id,
+    switch: env === undefined ? { kind: 'manual', howTo: 'set it by hand' } : { kind: 'env', env, on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/HOOKS.md',
+  };
+}
+
+const sampleFiles = (features: FeatureEntry[]): GroupFile[] => [{ features, settings: [], internal: [] }];
+
+describe('feature registry', () => {
+  it('names only switches that production code reads as literals in src/, scripts/ or skills/', () => {
+    const sources = [
+      ...['src', 'scripts'].flatMap((dir) => productionFiles(join(REPO_ROOT, dir), CODE_FILE)),
+      ...productionFiles(join(REPO_ROOT, 'skills'), SHELL_FILE),
+    ].map((file) => readFileSync(file, 'utf8'));
+    const skillTexts = productionFiles(join(REPO_ROOT, 'skills'), SKILL_DOC).map((file) => readFileSync(file, 'utf8'));
+    // The switch of a platform is OMC_<ID>, which isAdapterActivated reads through platformSwitchName, not as a literal.
+    const platformReads = sources.some((text) => /\b(?:isAdapterActivated|platformSwitchName)\(/.test(text));
+    for (const feature of FEATURE_REGISTRY) {
+      const env = variableOf(feature.switch);
+      if (env === undefined) {
+        // A command or a manual switch may name no variable; an env or list switch must name one, so it is never searched as "undefined".
+        if (feature.switch.kind === 'env' || feature.switch.kind === 'list') {
+          throw new Error(`${feature.id}: the switch names no variable`);
+        }
+        continue;
+      }
+      if (platformAdapter(feature.id) !== undefined && env === platformSwitchName(feature.id)) {
+        expect(platformReads, env).toBe(true);
+        continue;
+      }
+      const literal = new RegExp(`\\b${env}\\b`);
+      // A SKILL.md reads the switch as `printenv ENV`, `$ENV` or `${ENV`; a bare mention in the text does not count.
+      const skillRead = new RegExp(`(?:printenv\\s+|\\$\\{?)${env}\\b`);
+      expect(
+        sources.some((text) => literal.test(text)) || skillTexts.some((text) => skillRead.test(text)),
+        env,
+      ).toBe(true);
+    }
+  }, 120_000);
+
+  it('has unique ids, and distinct on and off values for each env switch', () => {
+    expect(new Set(FEATURE_REGISTRY.map((feature) => feature.id)).size).toBe(FEATURE_REGISTRY.length);
+    for (const feature of FEATURE_REGISTRY) {
+      if (feature.switch.kind === 'env') expect(feature.switch.on).not.toBe(feature.switch.off);
+    }
+  });
+
+  it('refuses a duplicate feature id, naming it', () => {
+    expect(() => buildRegistry(sampleFiles([sampleFeature('a', 'OMC_A'), sampleFeature('a', 'OMC_B')]))).toThrow(
+      'duplicate feature id: a',
+    );
+  });
+
+  it('refuses a duplicate variable, naming both owners, but allows list items that share one', () => {
+    expect(() => buildRegistry(sampleFiles([sampleFeature('a', 'OMC_A'), sampleFeature('b', 'OMC_A')]))).toThrow(
+      'duplicate variable OMC_A: feature a and feature b both use it',
+    );
+    const list = (id: string, item: string): FeatureEntry => ({
+      ...sampleFeature(id, undefined),
+      switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item },
+    });
+    expect(buildRegistry(sampleFiles([list('t-a', 'a'), list('t-b', 'b')])).features).toHaveLength(2);
+  });
+});
+
+describe('surface of a switch: an omc command reads settings.json and the shell, not the project files', () => {
+  const surfaceFeature = (id: string, env: string, surface: FeatureEntry['surface']): FeatureEntry => ({
+    ...sampleFeature(id, env),
+    surface,
+    whenUnset: { state: 'off' },
+  });
+  const registry = buildRegistry(
+    sampleFiles([surfaceFeature('cli-only', 'OMC_CLI_ONLY', 'cli'), surfaceFeature('both-kinds', 'OMC_BOTH', 'both')]),
+  );
+
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-surface-panel-'));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  /** The project settings.json of the working directory: omc commands must not read it. */
+  const writeProject = (env: Record<string, string>): void =>
+    writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ env }));
+  const writeUser = (env: Record<string, string>): void =>
+    writeFileSync(join(home, 'claude', 'settings.json'), JSON.stringify({ env }));
+  const viewOf = (id: string): FeatureView => {
+    const view = loadPanelWith({ registry, env: {}, cwd: home, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === id,
+    );
+    if (view === undefined) throw new Error(`no view for ${id}`);
+    return view;
+  };
+
+  it('a cli feature does not take a value that only the project file sets', () => {
+    writeProject({ OMC_CLI_ONLY: '1' });
+    expect(viewOf('cli-only')).toMatchObject({ state: 'off', source: 'default' });
+  });
+
+  it('a cli feature takes its value from the user settings.json', () => {
+    writeUser({ OMC_CLI_ONLY: '1' });
+    expect(viewOf('cli-only')).toMatchObject({ state: 'on', source: 'settings' });
+  });
+
+  it('a both feature takes the project value and notes that omc commands do not read it', () => {
+    writeProject({ OMC_BOTH: '1' });
+    const view = viewOf('both-kinds');
+    expect(view).toMatchObject({ state: 'on', source: 'project' });
+    expect(view.note).toContain('do not read the project settings file');
+  });
+
+  it('a both feature without a project value has no such note', () => {
+    writeUser({ OMC_BOTH: '1' });
+    const view = viewOf('both-kinds');
+    expect(view).toMatchObject({ state: 'on', source: 'settings' });
+    expect(view.note).toBeUndefined();
+  });
+});
+
+describe('state of a switch whose reader may not know', () => {
+  const readerFeature = (id: string, env: string, whenUnset: 'on' | 'off'): FeatureEntry => ({
+    ...sampleFeature(id, env),
+    whenUnset: { state: whenUnset },
+    reader: 'AUTO_MEMORY',
+  });
+  const registry = buildRegistry(
+    sampleFiles([readerFeature('reader-on', 'OMC_READER_ON', 'on'), readerFeature('reader-off', 'OMC_READER_OFF', 'off')]),
+  );
+
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-reader-panel-'));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    reader.answer = null;
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  const deps = (): PanelDeps => ({ registry, env: {}, cwd: home, home, adapters: ADAPTERS });
+  const viewOf = (id: string): FeatureView => {
+    const view = loadPanelWith(deps()).features.find((candidate) => candidate.id === id);
+    if (view === undefined) throw new Error(`no view for ${id}`);
+    return view;
+  };
+
+  it('takes the state from whenUnset when the reader answers null, not from off', () => {
+    reader.answer = null;
+    expect(viewOf('reader-on')).toMatchObject({ state: 'on', source: 'default' });
+    expect(viewOf('reader-off')).toMatchObject({ state: 'off', source: 'default' });
+  });
+
+  it('takes the state from the reader answer when it gives one', () => {
+    reader.answer = { on: false, source: 'other-file' };
+    expect(viewOf('reader-on')).toMatchObject({ state: 'off', source: 'other-file' });
+
+    reader.answer = { on: true, source: 'other-file' };
+    expect(viewOf('reader-off')).toMatchObject({ state: 'on', source: 'other-file' });
+  });
+});

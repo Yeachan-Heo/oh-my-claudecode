@@ -81,7 +81,7 @@ function isEnabled(config) {
 
 function getModifiedFiles(cwd, extensions, maxFiles) {
   try {
-    const output = execFileSync('git', ['diff', 'HEAD', '--name-only'], {
+    const output = execFileSync('git', ['-c', 'core.fsmonitor=false', 'diff', 'HEAD', '--name-only'], {
       cwd,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],

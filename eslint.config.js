@@ -61,6 +61,32 @@ export default tseslint.config(
       ],
     },
   },
+  // src/lib is a low layer: it may import only itself, these src directories and scripts/lib.
+  // Existing violations are counted per file in eslint-suppressions.json. After removing one,
+  // run `npx eslint src/lib --prune-suppressions`. Do not add new entries.
+  // This rule does not check `import()`, `import('...')` types or `require()` calls.
+  // One block per directory depth, because `../hooks/x` means src/hooks only from src/lib/*.ts.
+  ...[0, 1, 2, 3, 4].map((depth) => ({
+    files: [`src/lib/${'*/'.repeat(depth)}*.ts`],
+    ignores: ['**/__tests__/**', '**/*.test.ts'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              regex: `^(?:\\.\\./){${depth + 1}}(?!(?:constants|platform|shared|types|utils)/|\\.\\./scripts/lib/)`,
+              message: 'src/lib must not import from a higher layer. Move the shared code into src/lib or src/utils, or pass it in from the caller.',
+            },
+            {
+              regex: '^oh-my-claude-sisyphus(?:/|$)',
+              message: 'src/lib must not import this package by name: its entry points are in higher layers.',
+            },
+          ],
+        },
+      ],
+    },
+  })),
   {
     ignores: ['dist/**', 'node_modules/**', '*.js', '*.mjs', 'src/__tests__/fixtures/**', 'src/__tests__/benchmark-scoring.test.ts'],
   }

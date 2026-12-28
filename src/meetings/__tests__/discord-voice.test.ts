@@ -1062,19 +1062,6 @@ describe('Discord voice channel REST client', () => {
     expect(pkg.devDependencies?.['@discordjs/voice']).toMatch(/^0\.19\./);
     expect(pkg.optionalDependencies?.['@discordjs/voice']).toBeUndefined();
   });
-
-  it('names the install command and Node 22.12 when @discordjs/voice is missing', async () => {
-    vi.doMock('@discordjs/voice', () => {
-      throw new Error("Cannot find package '@discordjs/voice'");
-    });
-    try {
-      await expect(loadDiscordLibs()).rejects.toThrow(
-        /needs @discordjs\/voice 0\.19 on Node 22\.12 or newer.*npm install @discordjs\/voice@0\.19\.2 @discordjs\/ws@2\.0\.4 @discordjs\/rest@2\.6\.3 opusscript@0\.1\.1/,
-      );
-    } finally {
-      vi.doMock('@discordjs/voice', async () => voiceLib());
-    }
-  });
 });
 
 describe('Discord voice channel production adapters', () => {

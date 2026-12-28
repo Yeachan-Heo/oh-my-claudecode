@@ -42,6 +42,7 @@ Jumping into code without understanding requirements leads to rework, scope cree
 - Consensus mode runs fully automated by default; add `--interactive` to enable user prompts at draft review and final approval steps
 - Consensus mode uses RALPLAN-DR short mode by default; switch to deliberate mode with `--deliberate` or when the request explicitly signals high risk (auth/security, data migration, destructive/irreversible changes, production incident, compliance/PII, public API breakage)
 - **Planning/execution boundary:** planning modes inspect context and produce plans/specs/proposals only. They MUST mark artifacts as `pending approval` unless the user has explicitly opted into execution in the current turn or via the structured approval UI. Before explicit execution approval, planning modes MUST NOT run mutation-oriented shell commands, edit source files, commit, push, open PRs, invoke execution skills, or delegate implementation tasks.
+- **Plan sections:** every saved plan has a `## Ustalenia` section (facts established so far, each with a file and line) and a `## Następny krok` section whose first line is the one concrete next action. The session start reminder shows that first line as the next step.
 - **Goal workflow boundary:** when a plan compares Claude Code `/goal`, Ralph, Team, or artifact-only Ultragoal, identify exactly one primary loop authority and use the deterministic conflict policies `refuse`, `adopt_existing`, and `artifact_only` rather than non-deterministic warning handling. `/goal` facts must cite Claude Code/Anthropic sources only (Claude Code `/goal` docs: https://code.claude.com/docs/en/goal; Anthropic Claude Code changelog: https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md), and plans MUST NOT claim the `/goal` evaluator independently runs commands or reads files; require surfaced proof evidence before any completion claim.
 - **Goal workflow doc target:** for user-facing comparisons, keep examples aligned with `docs/shared/mode-selection-guide.md#goal-oriented-workflow-selection` and `docs/REFERENCE.md#goal-workflow-ux-goal-ralph-team-ultragoal`.
   </Execution_Policy>
@@ -91,7 +92,7 @@ Jumping into code without understanding requirements leads to rework, scope cree
 - `--critic codex` — replace the Claude Critic pass with `omc ask codex --agent-prompt critic "..."` for an external review pass before execution
 - If the requested provider is unavailable, briefly note that and continue with the default Claude Architect/Critic step for that stage
 
-**State lifecycle**: The persistent-mode stop hook uses `ralplan-state.json` to enforce continuation during the consensus loop. The skill **MUST** manage this state:
+**State lifecycle**: On the TypeScript persistent-mode hook path (`src/hooks/persistent-mode/index.ts`), the stop hook uses `ralplan-state.json` to enforce continuation during the consensus loop. Plugin installs whose Stop hook runs `scripts/persistent-mode.mjs` currently do not read `ralplan-state.json`. The skill **MUST** manage this state so the TypeScript hook path and future plugin parity behave the same:
 
 - **On entry**: Call `state_write(mode="ralplan", active=true, session_id=<current_session_id>)` before step 1. If `OMC_RALPLAN_INTENT=1` (check with `printenv OMC_RALPLAN_INTENT`), pass `current_phase="intent"` in this call and run the Intent stage below.
 - **Before iteration 1** (only when `OMC_RALPLAN_INTENT=1`): after the intent fields below are written and every blocking open question is answered, call `state_write(mode="ralplan", current_phase="planning", session_id=<current_session_id>)`. The `intent` phase is a working phase: a Stop in it blocks like any other working phase, and session restore names it. The state tool refuses `current_phase="intent"` without the switch.
@@ -99,7 +100,7 @@ Jumping into code without understanding requirements leads to rework, scope cree
 - **On true terminal exit** (rejection, non-interactive plan output, error/abort): Call `state_clear(mode="ralplan", session_id=<current_session_id>)` — no execution mode follows, so the cancel signal window is harmless.
 - Do NOT clear during intermediate steps like Critic approval or max-iteration presentation, as the user may still select "Request changes".
 
-Without cleanup, the stop hook blocks all subsequent stops with `[RALPLAN - CONSENSUS PLANNING]` reinforcement messages even after the consensus workflow has finished. Always pass `session_id` to avoid clearing other concurrent sessions' state.
+Without cleanup, the stop hook blocks all subsequent stops with `[RALPLAN - CONSENSUS PLANNING]` reinforcement messages even after the consensus workflow has finished when this continuation enforcement is active (TypeScript persistent-mode hook path); plugin installs running `scripts/persistent-mode.mjs` currently do not read `ralplan-state.json`. Always pass `session_id` to avoid clearing other concurrent sessions' state.
 
 **Intent stage** (opt-in: only when `OMC_RALPLAN_INTENT=1`; without it, skip this stage and write no `intent` phase). Before iteration 1, while the phase is `intent`, the Planner creates the plan artifact `.omc/plans/ralplan-<slug>.md` first, with an `## Intent` heading, and writes these five fields under it:
 - **User goal**: what the user wants, in the planner's own words.
@@ -184,6 +185,21 @@ Plans are saved to `.omc/plans/`:
 - Consensus/ralplan mode: `.omc/plans/ralplan-{slug}.md` (where slug is a kebab-case identifier)
 
 Drafts go to `.omc/drafts/`.
+
+**Plan copy (`planOutput`)**: after the final save, in every mode, including when the plan is marked `pending approval`, copy the plan only if a raw config file sets `planOutput.directory` explicitly. Defaults do not count. The original always stays in `.omc/plans/`.
+1. Read `.claude/omc.jsonc` (project), then `claude-omc/config.jsonc` in the config dir (`$XDG_CONFIG_HOME`, else `~/.config`; `%APPDATA%` on Windows). The project file wins. No explicit key: no copy.
+2. Directory: trim it. Empty means not set: no copy. Reject it (no copy, report the rejection) when it is absolute, starts with `~`, contains `..`, or resolves through symlinks outside the repository root. The plan output rules fall back to `.omc/plans` in that case, so nothing is copied.
+3. Filename: kind = the plan file name without `.md` (`ralplan-<slug>`, `autopilot-impl`, or `<name>`). Sanitize kind: lowercase; drop `..`; `/` becomes `-`; each run of characters outside `a-z0-9_-` becomes `-`; collapse repeated `-`; trim `-` at both ends; empty becomes `plan`. Template = `planOutput.filenameTemplate` trimmed, default `{{name}}.md`; a template containing `/`, `\`, or `..` falls back to the default. Replace `{{name}}` and `{{kind}}` with the sanitized kind. A result containing `/`, `\`, or `..` becomes `<sanitized kind>.md`.
+4. Target = directory + filename. Same path as the original: no copy. Target exists and is byte-identical to the plan: report it as present. Target exists and differs: never overwrite; report the path and that another file holds the name. Otherwise create the directory and copy the plan with create-only semantics (for example `cp -n`).
+5. Print the copy path next to the saved plan path.
+
+| kind | template | result with `planOutput.directory: docs/plans` |
+| --- | --- | --- |
+| `Autopilot Impl` | `{{name}}.md` | `docs/plans/autopilot-impl.md` |
+| `ralplan-x` | `plan-{{name}}.md` | `docs/plans/plan-ralplan-x.md` |
+| `a/../b` | `{{kind}}.plan.md` | `docs/plans/a-b.plan.md` |
+| `x` | `../bad.md` | `docs/plans/x.md` |
+| `!!!` | `{{name}}.md` | `docs/plans/plan.md` |
 </Steps>
 
 <Tool_Usage>
@@ -260,6 +276,7 @@ Why bad: Decision fatigue. Present one option with trade-offs, get reaction, the
 - [ ] All risks have mitigations identified
 - [ ] No vague terms without metrics ("fast" -> "p99 < 200ms")
 - [ ] Plan saved to `.omc/plans/`
+- [ ] Plan has a `## Ustalenia` section and a `## Następny krok` section whose first line is one action
 - [ ] In consensus mode: RALPLAN-DR summary includes 3-5 principles, top 3 drivers, and >=2 viable options (or explicit invalidation rationale)
 - [ ] In consensus mode final output: ADR section included (Decision / Drivers / Alternatives considered / Why chosen / Consequences / Follow-ups)
 - [ ] In deliberate consensus mode: pre-mortem (3 scenarios) + expanded test plan (unit/integration/e2e/observability) included

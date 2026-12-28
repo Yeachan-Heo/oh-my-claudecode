@@ -3,9 +3,9 @@
  *
  * Runs the registry dispatcher observably beside the current hook pipeline
  * and produces shadow-vs-legacy comparison records without changing any
- * decision (plan §8 step 5). Observation is in-process only: a bounded
- * ring buffer retains recent records for inspection by tests/doctor without
- * persisting to the filesystem (no ceremony layer, no state dir to clean up).
+ * decision (plan §8 step 5). Records stay in a bounded in-process ring buffer
+ * for tests and doctor summaries. With OMC_HOOK_SHADOW on, each record is also
+ * appended to state/hook-shadow.jsonl under the OMC state root.
  *
  * Privacy-preserving (plan §9): records contain only hook ids, events,
  * durations, decision-shape digests, error classes, and verdicts — never
@@ -19,6 +19,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { createHookDispatcher } from './dispatcher.js';
 import { buildHookRegistry } from './registry.js';
 import type {
@@ -34,6 +35,9 @@ import type {
 export const SHADOW_LOG_MAX_RECORDS = 500;
 /** Hard cap on time spent observing; the legacy path is never delayed beyond this. */
 const SHADOW_OBSERVATION_BUDGET_MS = 200;
+/** Bounds of the shadow log file, the same as the dispatch telemetry file. */
+const SHADOW_FILE_MAX_RECORDS = 500;
+const SHADOW_FILE_MAX_BYTES = 256 * 1024;
 
 /**
  * Bridge hook types whose installed entrypoint is not named `<hookType>.mjs`.
@@ -189,6 +193,39 @@ export function appendShadowRecord(record: ShadowComparisonRecord): void {
   }
 }
 
+/** Path of the shadow observation log under the OMC state root of the project (the working directory when omitted). */
+export function shadowLogPath(directory?: string): string {
+  return path.join(getOmcRoot(resolveToWorktreeRoot(directory)), 'state', 'hook-shadow.jsonl');
+}
+
+/** Drop the oldest lines until the file is within both bounds. */
+function boundShadowFile(file: string): void {
+  const raw = fs.readFileSync(file, 'utf-8');
+  const lines = raw.split('\n').filter((line) => line.trim().length > 0);
+  if (Buffer.byteLength(raw) <= SHADOW_FILE_MAX_BYTES && lines.length <= SHADOW_FILE_MAX_RECORDS) return;
+  let start = lines.length;
+  let bytes = 0;
+  while (start > 0 && lines.length - start < SHADOW_FILE_MAX_RECORDS) {
+    const next = Buffer.byteLength(lines[start - 1]) + 1;
+    if (bytes + next > SHADOW_FILE_MAX_BYTES) break;
+    bytes += next;
+    start -= 1;
+  }
+  fs.writeFileSync(file, lines.slice(start).map((line) => `${line}\n`).join(''));
+}
+
+/** Append one record to the shadow log. A failed write is ignored: observation never changes the hook result. */
+function persistShadowRecord(record: ShadowComparisonRecord, directory?: string): void {
+  try {
+    const file = shadowLogPath(directory);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${JSON.stringify(record)}\n`);
+    boundShadowFile(file);
+  } catch {
+    // Advisory only: the legacy decision has already been made.
+  }
+}
+
 /** Read the in-process shadow observation buffer. */
 export function readShadowLog(): ShadowComparisonRecord[] {
   return [...shadowBuffer];
@@ -216,12 +253,14 @@ export function clearShadowLog(): void {
 /**
  * Record one shadow observation for a completed legacy bridge execution.
  * Never throws, never changes the legacy decision, and never exceeds
- * SHADOW_OBSERVATION_BUDGET_MS of added latency.
+ * SHADOW_OBSERVATION_BUDGET_MS of added latency. `directory` selects the
+ * project whose state root receives the log.
  */
 export async function runShadowObservation(
   hookType: string,
   legacyOutput: ShadowDecisionInput | undefined,
   legacyDurationMs: number,
+  directory?: string,
 ): Promise<ShadowComparisonRecord | null> {
   if (!isHookShadowEnabled()) return null;
   const started = performance.now();
@@ -265,10 +304,11 @@ export async function runShadowObservation(
       ...(verdict !== null ? { verdict } : {}),
     };
     appendShadowRecord(record);
+    persistShadowRecord(record, directory);
     return record;
   } catch (error) {
-    // Shadow observation is advisory and always fails open.
-    return {
+    // Shadow observation is advisory and always fails open. The error is recorded like any other observation.
+    const record: ShadowComparisonRecord = {
       schemaVersion: 1,
       hookType,
       event: null,
@@ -280,5 +320,8 @@ export async function runShadowObservation(
       errorClass: error instanceof Error ? error.name : 'UnknownError',
       recordedAt: new Date().toISOString(),
     };
+    appendShadowRecord(record);
+    persistShadowRecord(record, directory);
+    return record;
   }
 }

@@ -59,6 +59,8 @@ const SAVED_ENV = [
   'OMC_TTS_API_KEY',
   'OPENAI_API_KEY',
   'XAI_API_KEY',
+  'LETTA_BASE_URL',
+  'LETTA_API_KEY',
   'OMC_IMAGE_PROVIDER',
   'OMC_SEMANTIC_PROVIDER',
   'OMC_SEMANTIC_MODEL',
@@ -286,7 +288,30 @@ describe('omc infer', () => {
     await runInfer(['tts', 'providers', '--json']);
 
     const providers = envelope().outputs[0].value as Array<{ name: string }>;
-    expect(providers.map((entry) => entry.name)).toEqual(['openai', 'xai']);
+    expect(providers.map((entry) => entry.name)).toEqual(['openai', 'xai', 'letta']);
+  });
+
+  it('tts providers marks letta ready only with LETTA_BASE_URL and LETTA_API_KEY', async () => {
+    process.env.OMC_TTS_CHAIN = 'letta';
+    delete process.env.XAI_API_KEY;
+    process.env.LETTA_BASE_URL = 'https://letta.test';
+    process.env.LETTA_API_KEY = 'letta-test-key';
+
+    await runInfer(['tts', 'providers', '--json']);
+
+    expect(envelope().outputs[0].value).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'letta', ready: true })]));
+  });
+
+  it('tts convert exits 2 with unavailable for letta without its settings', async () => {
+    process.env.OMC_TTS_CHAIN = 'letta';
+    delete process.env.XAI_API_KEY;
+    delete process.env.LETTA_BASE_URL;
+    delete process.env.LETTA_API_KEY;
+
+    await runInfer(['tts', 'convert', '--prompt', 'hi', '--output', 'out.mp3', '--json']);
+
+    expect(process.exitCode).toBe(2);
+    expect(envelope()).toMatchObject({ ok: false, error: { code: 'unavailable', message: expect.stringContaining('LETTA_API_KEY') } });
   });
 
   it('refuses the local speech provider by name and lists the supported ones', async () => {
@@ -298,7 +323,7 @@ describe('omc infer', () => {
       expect(process.exitCode).toBe(1);
       expect(envelope()).toMatchObject({
         ok: false,
-        error: { code: 'failed', message: 'OMC_TTS_CHAIN "local" is not supported: use one or more of openai, xai' },
+        error: { code: 'failed', message: 'OMC_TTS_CHAIN "local" is not supported: use one or more of openai, xai, letta' },
       });
     }
   });

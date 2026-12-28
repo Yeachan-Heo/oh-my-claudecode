@@ -1,0 +1,310 @@
+/**
+ * Sub-step b: memory snapshots (retention, verification, restore, status and the session-start launch).
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { memoryBackupListCommand, memoryBackupRunCommand, memoryBackupStatusCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
+import { parseBackup } from '../../backup/format.js';
+import { writePage } from '../../../hooks/wiki/storage.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { startMemoryBackupInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
+import { eventsDbPath, openEventsFile } from '../../../../scripts/lib/observation-store.mjs';
+import { sessionStartLaunchArgs } from './session-start-launch.js';
+import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
+
+const copy = vi.hoisted(() => ({ file: '', mutationsLeft: 0, mutations: 0, vanishing: '' }));
+vi.mock('node:fs', async (original) => {
+  const actual = await original<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readFileSync: ((...args: unknown[]) => {
+      const file = args[0];
+      if (file === copy.vanishing) {
+        copy.vanishing = '';
+        actual.unlinkSync(file as string);
+      }
+      const data = (actual.readFileSync as (...a: unknown[]) => unknown)(...args);
+      if (typeof file === 'string' && file === copy.file && copy.mutationsLeft > 0) {
+        copy.mutationsLeft--;
+        copy.mutations++;
+        actual.appendFileSync(file, '.');
+      }
+      return data;
+    }) as typeof actual.readFileSync,
+  };
+});
+
+const engine = vi.hoisted(() => ({ missing: false }));
+vi.mock('../../../../scripts/lib/observation-store.mjs', async (original) => {
+  const actual = await original<typeof import('../../../../scripts/lib/observation-store.mjs')>();
+  return {
+    ...actual,
+    vacuumEventsInto: (file: string, target: string) => {
+      if (engine.missing) throw new Error('better-sqlite3 cannot be loaded');
+      return actual.vacuumEventsInto(file, target);
+    },
+  };
+});
+
+/** The parts of the better-sqlite3 handle this test uses beyond the store's own type. */
+interface SqliteHandle {
+  pragma(text: string): unknown;
+  exec(sql: string): unknown;
+  prepare(sql: string): { all(): unknown[] };
+  close(): void;
+}
+
+const HOUR = 60 * 60 * 1000;
+const T0 = Date.UTC(2026, 11, 18, 12, 0, 0);
+
+function wikiPage(filename: string, content: string) {
+  return {
+    filename,
+    frontmatter: {
+      title: filename, tags: [], created: '2026-12-01T00:00:00.000Z', updated: '2026-12-01T00:00:00.000Z',
+      sources: [], links: [], category: 'reference' as const, confidence: 'high' as const, schemaVersion: 1,
+    },
+    content,
+  };
+}
+
+describe('omc memory backup', () => {
+  let project: string;
+  let omcRoot: string;
+  let logged: string[];
+  let errored: string[];
+  const env = { OMC_MEMORY_BACKUP: '1' } as NodeJS.ProcessEnv;
+
+  const snapshotDir = () => join(omcRoot, 'backups', 'memory');
+  const at = (minutes: number) => new Date(T0 + minutes * 60_000);
+
+  beforeEach(async () => {
+    project = tempDir('omc-backup-project-');
+    omcRoot = getOmcRoot(project);
+    await writeProjectMemory(project, [note('first note')]);
+    writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v1\n');
+    writePage(project, wikiPage('alpha.md', 'alpha v1\n'));
+    logged = [];
+    errored = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errored.push(args.map(String).join(' ')); });
+  });
+
+  afterEach(() => {
+    engine.missing = false;
+    copy.file = '';
+    copy.mutationsLeft = 0;
+    copy.mutations = 0;
+    copy.vanishing = '';
+    vi.restoreAllMocks();
+  });
+
+  it('keeps the 7 newest snapshots by default and removes the oldest', async () => {
+    for (let i = 0; i < 8; i++) {
+      expect(await memoryBackupRunCommand({ project, env, now: at(i) })).toBe(0);
+    }
+    const names = readdirSync(snapshotDir());
+    expect(names).toHaveLength(7);
+    expect(names).not.toContain(`${at(0).toISOString().replace(/[:.]/g, '-')}.ndjson`);
+    expect(names).toContain(`${at(7).toISOString().replace(/[:.]/g, '-')}.ndjson`);
+  });
+
+  it('refuses OMC_MEMORY_BACKUP_RETAIN=0.5 before it writes or removes a snapshot, and keeps the existing ones', async () => {
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    const before = snapshotFiles();
+    expect(await memoryBackupRunCommand({ project, env: { ...env, OMC_MEMORY_BACKUP_RETAIN: '0.5' }, now: at(1) })).toBe(1);
+    expect(errored.join('\n')).toContain('OMC_MEMORY_BACKUP_RETAIN must be a whole number of at least 1');
+    expect(snapshotFiles()).toEqual(before);
+  });
+
+  it('marks a snapshot with one changed byte as BAD in list', async () => {
+    for (let i = 0; i < 2; i++) await memoryBackupRunCommand({ project, env, now: at(i) });
+    const newest = readdirSync(snapshotDir()).sort().at(-1)!;
+    const file = join(snapshotDir(), newest);
+    writeFileSync(file, readFileSync(file, 'utf8').replace(/"chain_sha256":"([0-9a-f])/, (_match, c: string) => `"chain_sha256":"${c === '0' ? '1' : '0'}`));
+
+    logged.length = 0;
+    expect(await memoryBackupListCommand({ project, env })).toBe(0);
+    expect(logged.join('\n')).toContain(`${newest.replace(/\.ndjson$/, '')} BAD`);
+  });
+
+  it('restores the snapshot state and first saves the state before the restore as pre-restore', async () => {
+    await memoryBackupRunCommand({ project, env, now: at(0) });
+    const snapshot = readdirSync(snapshotDir()).find((name) => !name.startsWith('pre-restore'))!;
+    const ts = snapshot.replace(/\.ndjson$/, '');
+
+    writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v2\n');
+    writePage(project, wikiPage('extra.md', 'added after the snapshot\n'));
+
+    expect(await memoryRestoreCommand(ts, { project, env, now: at(5) })).toBe(0);
+    expect(readFileSync(join(project, '.omc', 'skills', 'review.md'), 'utf8')).toBe('skill v1\n');
+    expect(existsSync(join(omcRoot, 'wiki', 'extra.md'))).toBe(false);
+
+    const preName = readdirSync(snapshotDir()).find((name) => name.startsWith('pre-restore-'))!;
+    const pre = parseBackup(readFileSync(join(snapshotDir(), preName), 'utf8'));
+    const preFiles = new Map(pre.files.map((file) => [file.path, file.data.toString('utf8')]));
+    expect(preFiles.get('skills/review.md')).toBe('skill v2\n');
+    expect(preFiles.has('wiki/extra.md')).toBe(true);
+  });
+
+  it('reports status 1 when the newest snapshot is older than two intervals (49 h)', async () => {
+    await memoryBackupRunCommand({ project, env, now: at(0) });
+    expect(await memoryBackupStatusCommand({ project, env, now: at(60) })).toBe(0);
+    expect(await memoryBackupStatusCommand({ project, env, now: new Date(T0 + 49 * HOUR) })).toBe(1);
+  });
+
+  it('starts one detached background backup at session start when the newest snapshot is 25 h old, and none at 1 h', async () => {
+    await memoryBackupRunCommand({ project, env, now: new Date(T0 - 25 * HOUR) });
+    const spawned: unknown[][] = [];
+    const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
+    const sessionEnv = { OMC_MEMORY_BACKUP: '1' };
+
+    expect(startMemoryBackupInBackground({ projectRoot: project, omcRoot, env: sessionEnv, now: T0, spawn })).toBe(true);
+    expect(spawned).toHaveLength(1);
+    const [command, argv, options] = spawned[0] as [string, string[], { env: NodeJS.ProcessEnv }];
+    expect(command).toBe(process.execPath);
+    expect(argv[0].endsWith(join('bridge', 'cli.cjs'))).toBe(true);
+    expect(argv.slice(1)).toEqual(['memory', 'backup', 'run', '--if-due', '--project', project]);
+    expect(options.env.OMC_HOOK_BACKGROUND_CHILD).toBe('1');
+
+    const fresh = tempDir('omc-backup-fresh-');
+    const freshRoot = getOmcRoot(fresh);
+    await memoryBackupRunCommand({ project: fresh, env, now: new Date(T0 - HOUR) });
+    spawned.length = 0;
+    expect(startMemoryBackupInBackground({ projectRoot: fresh, omcRoot: freshRoot, env: sessionEnv, now: T0, spawn })).toBe(false);
+    expect(spawned).toHaveLength(0);
+  });
+
+  const snapshotFiles = () => (existsSync(snapshotDir()) ? readdirSync(snapshotDir()).filter((name) => name.endsWith('.ndjson')) : []);
+  const newestSnapshotName = () => snapshotFiles().filter((name) => !name.startsWith('pre-restore')).sort().at(-1)!.replace(/\.ndjson$/, '');
+
+  it('takes one snapshot for the sessions that start in the same interval', async () => {
+    expect(await memoryBackupRunCommand({ project, env, now: at(0), ifDue: true })).toBe(0);
+    expect(await memoryBackupRunCommand({ project, env, now: at(1), ifDue: true })).toBe(0);
+    expect(snapshotFiles()).toHaveLength(1);
+    expect(logged.join('\n')).toContain('backup skipped');
+
+    expect(await memoryBackupRunCommand({ project, env, now: new Date(T0 + 25 * HOUR), ifDue: true })).toBe(0);
+    expect(snapshotFiles()).toHaveLength(2);
+  });
+
+  it('snapshots the whole project when the command runs from a subdirectory, and restores it from the root', async () => {
+    const sub = join(project, 'pkg', 'app');
+    mkdirSync(sub, { recursive: true });
+    expect(await memoryBackupRunCommand({ project: sub, env, now: at(0) })).toBe(0);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+
+    writeText(join(project, '.omc', 'skills', 'review.md'), 'skill v2\n');
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project: sub, env, now: at(5) })).toBe(0);
+    expect(readFileSync(join(project, '.omc', 'skills', 'review.md'), 'utf8')).toBe('skill v1\n');
+  });
+
+  it('restores a skill larger than one megabyte', async () => {
+    const big = `${'x'.repeat(1_500_000)}\n`;
+    writeText(join(project, '.omc', 'skills', 'big.md'), big);
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    writeText(join(project, '.omc', 'skills', 'big.md'), 'changed\n');
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    expect(readFileSync(join(project, '.omc', 'skills', 'big.md'), 'utf8')).toBe(big);
+  });
+
+  it('keeps a damaged events database in the snapshot and restores its bytes', async () => {
+    const db = eventsDbPath(omcRoot);
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    writeFileSync(db, 'changed after the snapshot');
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    expect(readFileSync(db, 'utf8')).toBe('not a database');
+  });
+
+  it('keeps rows that are only in the write-ahead log when no SQLite engine can copy the database', async () => {
+    const file = eventsDbPath(omcRoot);
+    const writer = openEventsFile(file) as unknown as SqliteHandle | null;
+    if (!writer) throw new Error('the events database cannot be opened');
+    writer.pragma('wal_autocheckpoint = 0');
+    writer.exec("CREATE TABLE proof (word TEXT); INSERT INTO proof VALUES ('only in the log')");
+    engine.missing = true;
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    engine.missing = false;
+    writer.exec("UPDATE proof SET word = 'changed after the snapshot'");
+    writer.close();
+
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    const restored = openEventsFile(file, { create: false }) as unknown as SqliteHandle | null;
+    try {
+      expect(restored?.prepare('SELECT word FROM proof').all()).toEqual([{ word: 'only in the log' }]);
+    } finally {
+      restored?.close();
+    }
+  });
+
+  it('retries a raw database copy whose write-ahead log changed while it was read', async () => {
+    const db = eventsDbPath(omcRoot);
+    const wal = `${db}-wal`;
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+    writeFileSync(wal, 'wal bytes');
+    engine.missing = true;
+    copy.file = wal;
+    copy.mutationsLeft = 1;
+
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    expect(copy.mutations).toBe(1);
+    copy.mutationsLeft = 0;
+
+    writeFileSync(db, 'changed after the snapshot');
+    writeFileSync(wal, 'changed after the snapshot');
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    expect(readFileSync(db, 'utf8')).toBe('not a database');
+    expect(readFileSync(wal, 'utf8')).toBe('wal bytes.');
+  });
+
+  it('retries a raw database copy whose write-ahead log is removed just before it is read', async () => {
+    const db = eventsDbPath(omcRoot);
+    const wal = `${db}-wal`;
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+    writeFileSync(wal, 'wal bytes');
+    engine.missing = true;
+    copy.vanishing = wal;
+
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(0);
+    expect(existsSync(wal)).toBe(false);
+    writeFileSync(db, 'changed after the snapshot');
+    writeFileSync(wal, 'written after the snapshot');
+    expect(await memoryRestoreCommand(newestSnapshotName(), { project, env, now: at(5) })).toBe(0);
+    expect(readFileSync(db, 'utf8')).toBe('not a database');
+    expect(existsSync(wal)).toBe(false);
+  });
+
+  it('publishes no snapshot when the raw database copy keeps changing through every attempt', async () => {
+    const db = eventsDbPath(omcRoot);
+    mkdirSync(dirname(db), { recursive: true });
+    writeFileSync(db, 'not a database');
+    engine.missing = true;
+    copy.file = db;
+    copy.mutationsLeft = Number.POSITIVE_INFINITY;
+
+    expect(await memoryBackupRunCommand({ project, env, now: at(0) })).toBe(1);
+    expect(copy.mutations).toBe(5);
+    expect(errored.join('\n')).toContain('kept changing while it was copied; no snapshot was taken');
+    expect(snapshotFiles()).toEqual([]);
+    expect(existsSync(snapshotDir()) ? readdirSync(snapshotDir()) : []).toEqual([]);
+  });
+
+  it('reports status 1 when the newest snapshot fails its verification', async () => {
+    await memoryBackupRunCommand({ project, env, now: at(0) });
+    writeFileSync(join(snapshotDir(), snapshotFiles()[0]), 'truncated');
+    expect(await memoryBackupStatusCommand({ project, env, now: at(60) })).toBe(1);
+  });
+
+  it('starts the snapshot from session start in a subdirectory with the subdirectory as --project, the CLI resolves the root', async () => {
+    const sub = join(project, 'pkg', 'app');
+    mkdirSync(sub, { recursive: true });
+    const argv = await sessionStartLaunchArgs({ cwd: sub, session_id: 'backup-hook' }, { OMC_MEMORY_BACKUP: '1' });
+    expect(argv).toEqual(['memory', 'backup', 'run', '--if-due', '--project', sub]);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+});
