@@ -129,7 +129,7 @@ function layersOf(deps: PanelDeps): { session: Layers; command: Layers } {
   };
   // The first read of the user file decides whether it can be read at all.
   user('OMC_PANEL_PROBE');
-  // An omc command reads the shell and the user settings only; the project files are read for a session feature.
+  // An omc command reads the shell and the user settings only; the project files are read for the session layers.
   const lookupIn = (name: string, withProject: boolean): Lookup | undefined => {
     if (Object.hasOwn(deps.env, name)) return { value: deps.env[name], source: 'shell' };
     if (withProject && Object.hasOwn(local.env, name)) return { value: local.env[name], source: 'project' };
@@ -189,7 +189,10 @@ function contextOf(deps: PanelDeps): Ctx {
   };
 }
 
-/** The context a feature is read in. An omc command reads settings.json and the shell, so a `cli` feature skips the project files. */
+/**
+ * The context a feature is read in. An omc command reads settings.json and the shell, so a `cli` feature skips the project files;
+ * its needs and values that the session reads take them from the session layers (see `needsOf` and `settingViewOf`).
+ */
 function contextFor(surface: FeatureEntry['surface'], ctx: Ctx): Ctx {
   return surface === 'cli' ? { ...ctx, layers: ctx.commandLayers } : ctx;
 }
@@ -210,12 +213,14 @@ function unloadedNameOf(feature: FeatureEntry, ctx: Ctx): string | undefined {
   if (feature.surface !== 'both') return undefined;
   for (const need of feature.needs) {
     if (need.kind !== 'env') continue;
-    const met = need.anyOf
-      .map((name) => ({ name, found: ctx.layers.lookup(name) }))
-      .filter(({ found }) => found !== undefined && typeof found.value === 'string' && found.value !== '');
+    const met = need.anyOf.flatMap((name) => {
+      const found = ctx.layers.lookup(name);
+      if (found === undefined || typeof found.value !== 'string' || found.value === '') return [];
+      return [{ name, source: found.source, value: found.value }];
+    });
     // A shell value reaches the omc commands too, so the need is met for them.
-    if (met.some(({ found }) => found?.source === 'shell')) continue;
-    const unloaded = met.find(({ name }) => !loadedBySettings(ctx.deps.registry, name));
+    if (met.some(({ source }) => source === 'shell')) continue;
+    const unloaded = met.find(({ name, value }) => !loadedBySettings(ctx.deps.registry, name, value));
     if (unloaded !== undefined) return unloaded.name;
   }
   return undefined;
@@ -245,9 +250,10 @@ interface Resolved {
 /** The state an on/off switch has for a value: `custom` for a value the registry does not know. */
 function classify(value: unknown, sw: OnOff): { state: ViewState; mode?: string } {
   if (typeof value !== 'string') return { state: 'custom' };
-  if (value === sw.on || sw.onAlso?.includes(value) === true) return { state: 'on' };
+  const isMode = sw.modes?.some((mode) => mode.value === value) === true;
+  if (value === sw.on || sw.onAlso?.includes(value) === true) return isMode ? { state: 'on', mode: value } : { state: 'on' };
   if (value === sw.off || sw.offAlso?.includes(value) === true) return { state: 'off' };
-  if (sw.modes?.some((mode) => mode.value === value) === true) return { state: 'on', mode: value };
+  if (isMode) return { state: 'on', mode: value };
   return { state: 'custom' };
 }
 
@@ -341,6 +347,7 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
   if (sw.env === 'OMC_ENABLE_TOOLS') {
     const disabled = ctx.layers.lookup('OMC_DISABLE_TOOLS');
     if (disabled !== undefined && typeof disabled.value === 'string' && itemsOf(disabled.value).includes(sw.item)) {
+      // The disabled list wins over the enabled one; the note says so, and the panel may still write the item.
       return { state: 'off', source: disabled.source, note: DISABLED_NOTE, canToggle: true, revision };
     }
   }
@@ -373,7 +380,8 @@ const STILL_REGISTERED = 'The variable is not on, but the feature is still regis
 
 /**
  * A command switch: the variable says what the user asked for, the adapter says what is registered. The state is on only when
- * both agree, or when the variable is not on and the registration stays; the note tells the user which one holds.
+ * both agree, or when the variable is not on and the registration stays; the note tells the user which one holds. A value the
+ * registry does not know is custom, whether or not the feature is registered.
  */
 function resolveCommand(sw: CommandSwitch, ctx: Ctx): Resolved {
   const variable = sw.env?.env;
@@ -395,6 +403,7 @@ function resolveCommand(sw: CommandSwitch, ctx: Ctx): Resolved {
   const found = variable === undefined ? undefined : ctx.layers.lookup(variable);
   if (sw.env === undefined || variable === undefined || found === undefined || read.state === 'custom') return fromAdapter;
   const classified = classify(found.value, sw.env);
+  if (classified.state === 'custom') return { state: 'custom', source: found.source, canToggle: true, revision };
   const registered = read.state === 'on';
   if (classified.state === 'on') {
     if (registered) return { state: 'on', mode: classified.mode ?? read.mode, source: found.source, canToggle: true, revision };
@@ -403,7 +412,7 @@ function resolveCommand(sw: CommandSwitch, ctx: Ctx): Resolved {
   if (registered) {
     return { ...fromAdapter, note: read.note === undefined ? STILL_REGISTERED : `${STILL_REGISTERED} ${read.note}` };
   }
-  return { state: classified.state === 'custom' ? 'custom' : 'off', source: found.source, canToggle: true, revision };
+  return { state: 'off', source: found.source, canToggle: true, revision };
 }
 
 function resolveManual(sw: ManualSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
@@ -459,12 +468,16 @@ function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effe
   return { ...resolved, modes: modesOf(sw), whenUnset, effects, canReset: sw.kind !== 'command' };
 }
 
-function settingViewOf(setting: SettingEntry, ctx: Ctx, surface: FeatureEntry['surface']): SettingView {
+/** A setting of a feature: a value the user types, or an option. `ctx` is the session context; the feature's own context is derived from it. */
+function settingViewOf(setting: SettingEntry, feature: FeatureEntry, ctx: Ctx): SettingView {
+  const featureCtx = contextFor(feature.surface, ctx);
   if (setting.kind === 'value') {
-    return { name: setting.name, kind: 'value', isSet: ctx.layers.lookup(setting.name) !== undefined };
+    // A value that a session need reads is looked up in the session layers, the same as the needs of `needsOf`.
+    const valueCtx = readsSessionLayers(feature, setting.name) ? ctx : featureCtx;
+    return { name: setting.name, kind: 'value', isSet: valueCtx.layers.lookup(setting.name) !== undefined };
   }
   const control = switchViewOf(
-    withProjectNote(surface, resolveSwitch(setting.switch, setting.whenUnset, undefined, ctx)),
+    withProjectNote(feature.surface, resolveSwitch(setting.switch, setting.whenUnset, undefined, featureCtx)),
     setting.switch,
     setting.whenUnset,
     setting.effects,
@@ -472,7 +485,7 @@ function settingViewOf(setting: SettingEntry, ctx: Ctx, surface: FeatureEntry['s
   return {
     name: setting.name,
     kind: 'option',
-    isSet: isSetOf(setting.switch, ctx),
+    isSet: isSetOf(setting.switch, featureCtx),
     title: setting.title,
     summary: setting.summary,
     control,
@@ -511,7 +524,7 @@ function buildPanel(deps: PanelDeps): Built {
       const found = (readsSessionLayers(feature, name) ? ctx : featureCtx).layers.lookup(name);
       if (found === undefined || typeof found.value !== 'string') return undefined;
       // A command-line feature reads the shell, and settings.json only for the switches that omc loads or the needs read by the session.
-      if (found.source === 'settings' && !settingsValueSeen(feature, deps.registry, name)) return undefined;
+      if (found.source === 'settings' && !settingsValueSeen(feature, deps.registry, name, found.value)) return undefined;
       return found.value;
     },
     processEnv: deps.env,
@@ -530,7 +543,7 @@ function buildPanel(deps: PanelDeps): Built {
       missing: missingNeeds(feature.needs, needsOf(feature, featureCtx)),
       requires: feature.needs.flatMap((need) => (need.kind === 'feature' ? [need.anyOf] : [])),
       appliesAfter: appliesAfterOf(feature),
-      settings: settings.map((setting) => settingViewOf(setting, featureCtx, feature.surface)),
+      settings: settings.map((setting) => settingViewOf(setting, feature, ctx)),
       searchNames: [feature.id, ...(variable === undefined ? [] : [variable]), ...settings.map((setting) => setting.name)],
       docs: feature.docs,
     };

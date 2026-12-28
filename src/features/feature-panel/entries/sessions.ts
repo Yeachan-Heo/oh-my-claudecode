@@ -329,25 +329,12 @@ const settings: SettingEntry[] = [
   { kind: 'value', name: 'omc-jsonc:externalModels.defaults.grokModel', feature: 'external-models' },
   { kind: 'value', name: 'omc-jsonc:externalModels.defaults.opencodeModel', feature: 'external-models' },
   { kind: 'value', name: 'omc-jsonc:externalModels.defaults.provider', feature: 'external-models' },
-  { kind: 'value', name: 'OMC_EXTERNAL_MODELS_FALLBACK_POLICY', feature: 'external-models' },
 ];
 
 const internal: GroupFile['internal'] = [
   {
     name: 'OMC_HOOK_CONFIG',
-    reason: 'Path of the hook notification config file that scripts/persistent-mode.mjs:767 reads instead of the default in the Claude config directory; src/notifications/hook-config.ts:29 says it exists for tests, so users leave it unset.',
-  },
-  {
-    name: 'OMC_WHATSAPP_CLOUD_API_VERSION',
-    reason: 'Graph API version in the request URL of WhatsApp Cloud (default v20.0), read by src/notifications/platforms/whatsapp-cloud.ts:66; the panel has no WhatsApp Cloud feature to show it under, so it stays a variable set by hand.',
-  },
-  {
-    name: 'OMC_WHATSAPP_CLOUD_APP_SECRET',
-    reason: 'Meta app secret that src/notifications/platforms/whatsapp-cloud.ts:62 uses to check the signature of incoming webhook posts and to start the listener; the panel has no WhatsApp Cloud feature to show it under, so it is a credential set by hand.',
-  },
-  {
-    name: 'OMC_WHATSAPP_CLOUD_HOME_CHANNEL',
-    reason: 'Recipient number, digits only, that src/notifications/platforms/whatsapp-cloud.ts:65 uses as the default target of notifications; the panel has no WhatsApp Cloud feature to show it under, so it stays a variable set by hand.',
+    reason: 'Path of the hook notification config file that scripts/persistent-mode.mjs:767 and src/notifications/hook-config.ts:34 read instead of the default in the Claude config directory; hook-config.ts:29 says it is overridable for testing.',
   },
   {
     name: 'OMC_HOOK_BACKGROUND_CHILD',
@@ -363,7 +350,7 @@ const internal: GroupFile['internal'] = [
   },
   {
     name: 'OMC_HOOK_SHADOW',
-    reason: 'The comparison records stay in the memory of the hook process; only the tests call readShadowLog and summarizeShadowLog.',
+    reason: 'Each shadow comparison record is appended to state/hook-shadow.jsonl under the OMC state root (src/hooks/registry/shadow.ts:228-230); no command reads that file.',
   },
   {
     name: 'omc-jsonc:externalModels.fallbackPolicy.allowCrossProvider',
@@ -376,6 +363,10 @@ const internal: GroupFile['internal'] = [
   {
     name: 'omc-jsonc:externalModels.fallbackPolicy.onModelFailure',
     reason: 'Only the loader reads it; no runtime code reads the failure policy, so the value changes nothing.',
+  },
+  {
+    name: 'OMC_EXTERNAL_MODELS_FALLBACK_POLICY',
+    reason: 'The loader writes it into externalModels.fallbackPolicy.onModelFailure (src/config/loader.ts); no runtime code acts on the policy, so the value changes nothing.',
   },
   {
     name: 'omc-jsonc:externalModels.rolePreferences',

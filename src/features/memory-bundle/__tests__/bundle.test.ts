@@ -793,8 +793,9 @@ describe('omc memory export, lint and import', () => {
     expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
 
     errored.length = 0;
-    expect(await memoryImportCommand(bundle, { project: dest })).toBe(1);
-    expect(errored.join('\n')).toContain('skill .omc/skills/deploy.md moved to .omc/skills/Deploy.md');
+    // On a case-insensitive file system deploy.md and Deploy.md are one file, so the old location is not a moved file.
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(CASE_INSENSITIVE ? 0 : 1);
+    if (!CASE_INSENSITIVE) expect(errored.join('\n')).toContain('skill .omc/skills/deploy.md moved to .omc/skills/Deploy.md');
 
     logged.length = 0;
     errored.length = 0;
@@ -965,6 +966,25 @@ describe('omc memory export, lint and import', () => {
       chmodSync(skill, 0o644);
     }
     expect(readFileSync(skill, 'utf8')).toBe('# review\n\nCheck the diff first.\n');
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('skips a skill whose folder cannot be written, warns with its name, and still writes the journal', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-unwritable-skill-');
+    const folder = join(dest, '.omc', 'skills');
+    mkdirSync(folder, { recursive: true });
+    chmodSync(folder, 0o500);
+    try {
+      errored.length = 0;
+      expect(await memoryImportCommand(bundle, { project: dest })).toBe(1);
+      expect(errored.join('\n')).toContain('skill .omc/skills/review.md was not imported');
+    } finally {
+      chmodSync(folder, 0o755);
+    }
+    expect(existsSync(join(folder, 'review.md'))).toBe(false);
+    expect(journalOf(dest).map((entry) => entry.kind)).toContain('note');
   });
 
   it('exports the skills the learner reads, nested and in .agents/skills, and imports them into the skills folder', async () => {

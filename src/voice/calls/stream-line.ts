@@ -63,8 +63,8 @@ export function openStreamLine(twilio: WsConnection, streamSid: string, options:
   // Epoch ms at which the audio sent so far ends. The next piece starts no earlier than this.
   let playedUntil = 0;
   let current = emptyUtterance();
-  // The last ended utterance with audio whose mark has not come back. clear() reports it while no audio is open.
-  let lastEnded: { utterance: Utterance; seq: number } | undefined;
+  // Ended utterances with audio whose mark has not come back, by mark position. clear() reports them with the open one.
+  const unsettled = new Map<number, Utterance>();
   let markCount = 0;
   let closed = false;
 
@@ -73,8 +73,13 @@ export function openStreamLine(twilio: WsConnection, streamSid: string, options:
     if (mark === undefined) return;
     pending.delete(name);
     clearTimeout(mark.timer);
-    if (lastEnded !== undefined && mark.seq >= lastEnded.seq) lastEnded = undefined;
-    mark.onPlayed();
+    // Twilio plays in order, so the return of this mark also settles every earlier utterance.
+    for (const seq of unsettled.keys()) if (seq <= mark.seq) unsettled.delete(seq);
+    try {
+      mark.onPlayed();
+    } catch (error) {
+      console.error('[omc-voice] a stream mark callback failed:', error);
+    }
   };
 
   const forgetPending = (): void => {
@@ -105,7 +110,7 @@ export function openStreamLine(twilio: WsConnection, streamSid: string, options:
       current = emptyUtterance();
       markCount += 1;
       const name = `utterance-${markCount}`;
-      if (ended.sentSamples > 0) lastEnded = { utterance: ended, seq: markCount };
+      if (ended.sentSamples > 0) unsettled.set(markCount, ended);
       // The mark comes back once all audio sent so far has played, so its deadline is the end of that audio.
       const remainingMs = Math.max(0, playedUntil - Date.now());
       const timer = setTimeout(() => settle(name), remainingMs + graceMs);
@@ -114,17 +119,19 @@ export function openStreamLine(twilio: WsConnection, streamSid: string, options:
     },
 
     clear(): { heardMs: number; sentMs: number } {
-      const reported = current.sentSamples > 0 ? current : lastEnded?.utterance;
-      const report =
-        reported === undefined
-          ? { heardMs: 0, sentMs: 0 }
-          : { heardMs: heardMsOf(reported, Date.now()), sentMs: msOf(reported.sentSamples) };
+      const now = Date.now();
+      let heardMs = 0;
+      let sentSamples = 0;
+      for (const utterance of [...unsettled.values(), current]) {
+        heardMs += heardMsOf(utterance, now);
+        sentSamples += utterance.sentSamples;
+      }
       forgetPending();
       if (!closed) twilio.send(JSON.stringify({ event: 'clear', streamSid }));
       playedUntil = 0;
       current = emptyUtterance();
-      lastEnded = undefined;
-      return report;
+      unsettled.clear();
+      return { heardMs, sentMs: msOf(sentSamples) };
     },
 
     markReceived(name: string): void {

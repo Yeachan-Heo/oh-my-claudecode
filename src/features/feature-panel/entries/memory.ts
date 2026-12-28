@@ -793,9 +793,6 @@ const memory: GroupFile = {
     { kind: 'value', name: 'OMC_SEMANTIC_API_KEY', feature: 'semantic-index' },
     { kind: 'value', name: 'OMC_ANTIGRAVITY_DEFAULT_MODEL', feature: 'provider-model-catalog' },
     { kind: 'value', name: 'OMC_ASK_ADVISOR_SCRIPT', feature: 'advisor' },
-    { kind: 'value', name: 'OMC_CLICKCLACK_HOME_CHANNEL', feature: 'clickclack' },
-    { kind: 'value', name: 'OMC_CLICKCLACK_TOKEN', feature: 'clickclack' },
-    { kind: 'value', name: 'OMC_CLICKCLACK_URL', feature: 'clickclack' },
     {
       kind: 'option',
       name: 'OMC_ALIAS_WARNINGS_DISABLED',
@@ -815,7 +812,7 @@ const memory: GroupFile = {
       name: 'OMC_ALIAS_WARNINGS',
       feature: 'alias-resolver',
       title: 'Show alias warnings',
-      summary: 'Notice for a prompt that starts with an old workflow alias; 0 hides it, and OMC_QUIET hides it too.',
+      summary: 'Notice for an old workflow alias: 0 hides it, 1 shows it even with OMC_QUIET; no alias gives one today.',
       switch: {
         kind: 'env',
         env: 'OMC_ALIAS_WARNINGS',
@@ -826,7 +823,7 @@ const memory: GroupFile = {
       },
       whenUnset: {
         state: 'depends',
-        note: 'Shown, unless OMC_QUIET is set to 1 or more or OMC_ALIAS_WARNINGS_DISABLED is 1.',
+        note: 'Shown, unless OMC_QUIET is set to 1 or more or OMC_ALIAS_WARNINGS_DISABLED is 1. OMC_ALIAS_WARNING_OPT_OUT and OMC_ALIAS_NO_WARNING count only when OMC_ALIAS_WARNINGS is unset.',
       },
       effects: [],
     },

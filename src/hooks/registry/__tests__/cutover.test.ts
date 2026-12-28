@@ -16,13 +16,14 @@ import {
   telemetryPath,
 } from '../cutover.js';
 
-const atomicWriteFailure = vi.hoisted(() => ({ armed: false }));
+const atomicWriteFailure = vi.hoisted(() => ({ armed: false, writes: 0 }));
 
 vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
   return {
     ...actual,
     atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      atomicWriteFailure.writes += 1;
       if (atomicWriteFailure.armed) throw new Error('simulated atomic write failure');
       return actual.atomicWriteFileSync(...args);
     },
@@ -209,8 +210,52 @@ describe('hook dispatcher bounded telemetry (#3708)', () => {
     chmodSync(file, 0o640);
 
     recordDispatchTelemetry(record);
-    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(500);
+    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(400);
     expect(statSync(file).mode & 0o777).toBe(0o640);
+  });
+
+  it('keeps the newest 400 records once the file passes 500', () => {
+    const file = seedTelemetry();
+
+    recordDispatchTelemetry(record);
+    const lines = readFileSync(file, 'utf-8').trim().split('\n');
+    expect(lines).toHaveLength(400);
+    // 601 lines before the bound: the first 201 (seq 0..200) are dropped.
+    expect(JSON.parse(lines[0])).toEqual({ schemaVersion: 1, seq: 201 });
+  });
+
+  it('does not trim a file of exactly 500 records', () => {
+    const file = telemetryPath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, Array.from({ length: 499 }, (_, seq) => JSON.stringify({ schemaVersion: 1, seq })).join('\n') + '\n');
+
+    atomicWriteFailure.writes = 0;
+    recordDispatchTelemetry(record);
+    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(500);
+    expect(atomicWriteFailure.writes).toBe(0);
+  });
+
+  it('only appends until the file passes 500 records again after a trim', () => {
+    const file = seedTelemetry();
+    recordDispatchTelemetry(record);
+    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(400);
+
+    const before = readFileSync(file, 'utf-8');
+    atomicWriteFailure.writes = 0;
+    recordDispatchTelemetry(record);
+    // The entry right after the trim only appends a line: no rewrite.
+    expect(atomicWriteFailure.writes).toBe(0);
+    expect(readFileSync(file, 'utf-8')).toBe(before + JSON.stringify(record) + '\n');
+
+    for (let i = 0; i < 99; i++) recordDispatchTelemetry(record);
+    // 500 records: still no rewrite.
+    expect(atomicWriteFailure.writes).toBe(0);
+    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(500);
+
+    recordDispatchTelemetry(record);
+    // 501 records: the next trim keeps 400.
+    expect(atomicWriteFailure.writes).toBe(1);
+    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(400);
   });
 });
   it('bridge preserves delegation hard stops under cutover (material enforcement)', async () => {

@@ -10,6 +10,7 @@ import { findOnPath, findPlaywrightFirefox, profileExecutable } from '../../../s
 // @ts-expect-error browser-profiles.mjs is a standalone JavaScript module without a declaration file
 import { DEFAULT_PROFILE_NAME, PLAYWRIGHT_MCP_VERSION, readBrowserProfilesSync as readBrowserProfilesScript } from '../../../scripts/lib/browser-profiles.mjs';
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
+import { registeredBrowserProfile } from './adapters/browser.js';
 import { getNotificationConfig, getReplyListenerPlatformConfig } from '../../notifications/config.js';
 import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
@@ -66,6 +67,7 @@ const CHECK_VARIABLES = [
   'OMC_PROVIDER_PROFILE',
   'OMC_PROVIDER_PROFILES_FILE',
   'OMC_VISION_MODEL',
+  'OMC_BROWSER_PROFILE',
   SECRETS_HELPER_SWITCH,
   SECRETS_OP_SWITCH,
 ] as const;
@@ -145,14 +147,22 @@ function mediaResult(env: NodeJS.ProcessEnv): CheckResult {
 }
 
 /**
- * Whether the browser of the default profile can start, found by its files only. An attach profile needs no program. A
+ * The profile the browser runs with, by the rule of chooseProfile in browser-mcp.mjs: the profile of the registered entry, then
+ * OMC_BROWSER_PROFILE, then the default one.
+ */
+function browserProfileName(env: NodeJS.ProcessEnv): string {
+  return registeredBrowserProfile() ?? (env.OMC_BROWSER_PROFILE?.trim() || DEFAULT_PROFILE_NAME);
+}
+
+/**
+ * Whether the browser of the chosen profile can start, found by its files only. An attach profile needs no program. A
  * Firefox profile needs Playwright's Firefox folder. A Chrome-family profile needs the browser profileExecutable finds, which
  * reads CHROME_PATH first, or the executablePath of the profile.
  */
 function browserResult(context: NeedContext, env: NodeJS.ProcessEnv): CheckResult {
   let profile: BrowserProfile | undefined;
   try {
-    profile = readBrowserProfilesSync(context.cwd ?? process.cwd(), env).get(DEFAULT_PROFILE_NAME);
+    profile = readBrowserProfilesSync(context.cwd ?? process.cwd(), env).get(browserProfileName(env));
   } catch {
     return { met: null, text: BROWSER_CONFIG_TEXT };
   }

@@ -5,14 +5,15 @@
  */
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { findOnPath } from '../../../scripts/lib/browser-detect.mjs';
 import { untrustedEnvelopeAround } from '../../../scripts/lib/context-text-sanitize.mjs';
 import { startIngress, type IngressOptions, type IngressRoute, type IngressServer } from '../../ingress/http.js';
 import { getCurrentHerdrPaneId } from '../../notifications/tmux.js';
 import { herdrSendPrompt } from '../../team/herdr-session.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { isLiveMode, type CallsConfig } from './config.js';
+import type { CallsConfig } from './config.js';
 import { startFastAgent, type StartFastAgent } from './fast-agent.js';
-import { CallManager, CallStore, MockProvider, formatCallReport, type CallProvider, type CallRecord, type ConsultInput } from './core.js';
+import { CallManager, CallStore, MockProvider, formatCallReport, reason, type CallProvider, type CallRecord, type ConsultInput } from './core.js';
 import { openMouth } from './fish-speech.js';
 import { openFishSocket } from './fish-wire.js';
 import { fluxEars } from './flux-ears.js';
@@ -178,12 +179,12 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
     async close(): Promise<void> {
       // A waiting owner callback is cancelled here, and one being placed is hung up: nothing is left open after close.
       await ownerCallback?.close();
-      // Each live call that is still open holds a claude session. Ending it closes that session, so no process is left behind.
-      for (const record of manager.list()) {
-        if (isLiveMode(record.mode) && record.state !== 'completed' && record.state !== 'failed') {
-          manager.setState(record.callId, 'failed', { failure: `${record.mode}: the voice runtime closed` });
-        }
+      // Each live call this process holds keeps a claude session. Failing it closes that session; ending it hangs the call up.
+      const held = manager.liveCallIds();
+      for (const callId of held) {
+        manager.setState(callId, 'failed', { failure: `${manager.get(callId).mode}: the voice runtime closed` });
       }
+      for (const callId of held) await manager.end(callId).catch(() => undefined);
       if (receiver === undefined) return;
       const server = await receiver.catch(() => undefined);
       receiver = undefined;
@@ -228,19 +229,33 @@ const FAST_INSTRUCTIONS_MAX_BYTES = 16 * 1024;
 function withFastInstructions(config: CallsConfig, start: StartFastAgent): StartFastAgent {
   const file = config.fastInstructionsFile;
   if (file === undefined) return start;
-  return (options) => start({ ...options, instructions: readFastInstructions(file) });
+  return (options) => {
+    let instructions: string;
+    try {
+      instructions = readFastInstructions(file);
+    } catch (error) {
+      // Without claude there is no agent, so a call whose instructions cannot be read is refused, as a call without claude is.
+      if (findOnPath('claude') === null) {
+        throw Object.assign(new Error(`${reason(error)}; claude is not on the PATH`), { code: 'ENOENT', syscall: 'spawn claude' });
+      }
+      throw error;
+    }
+    return start({ ...options, instructions });
+  };
 }
 
 /** Reads the owner's instructions file. Its text is never put in an error: only the key, the path and the reason are. */
 function readFastInstructions(file: string): string {
   const named = `calls.json fastInstructionsFile ${file}`;
-  let size: number;
+  let stats: ReturnType<typeof statSync>;
   try {
-    size = statSync(file).size;
+    stats = statSync(file);
   } catch (error) {
     throw new Error(`${named} cannot be read: ${errorCode(error)}`);
   }
-  if (size > FAST_INSTRUCTIONS_MAX_BYTES) throw new Error(`${named} is larger than 16 KB`);
+  // A directory cannot be read as text, and a FIFO or a device would block the read.
+  if (!stats.isFile()) throw new Error(`${named} is not a regular file`);
+  if (stats.size > FAST_INSTRUCTIONS_MAX_BYTES) throw new Error(`${named} is larger than 16 KB`);
   let text: string;
   try {
     text = readFileSync(file, 'utf8');

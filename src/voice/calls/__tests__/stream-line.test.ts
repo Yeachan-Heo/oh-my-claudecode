@@ -138,7 +138,7 @@ describe('stream line to Twilio', () => {
     expect(firstPlayed).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps two utterances apart: a cut while the second waits reports nothing of it', () => {
+  it('keeps two utterances apart: a cut while the second waits counts the first one as heard', () => {
     const line = open();
     line.play(tone(SECOND / 2));
     line.endUtterance(() => undefined);
@@ -146,18 +146,18 @@ describe('stream line to Twilio', () => {
     line.endUtterance(() => undefined);
 
     // The first utterance plays from 0 to 500 ms and the second from 500 ms to 1500 ms. At 250 ms the callee has heard
-    // none of the second one.
+    // 250 ms of the first one and none of the second one. Both are still waiting for their marks, so both are reported.
     vi.advanceTimersByTime(250);
-    expect(line.clear()).toEqual({ heardMs: 0, sentMs: 1000 });
+    expect(line.clear()).toEqual({ heardMs: 250, sentMs: 1500 });
   });
 
-  it('reports nothing heard of an utterance cut before it starts, while the previous one plays', () => {
+  it('reports the heard part of the previous utterance and none of the one cut before it starts', () => {
     const line = open();
     line.play(tone(5 * SECOND));
     line.endUtterance(() => undefined);
     line.play(tone(3 * SECOND));
     vi.advanceTimersByTime(4000);
-    expect(line.clear()).toEqual({ heardMs: 0, sentMs: 3000 });
+    expect(line.clear()).toEqual({ heardMs: 4000, sentMs: 8000 });
   });
 
   it('counts only the played pieces of an utterance that has a gap in its audio', () => {
@@ -249,6 +249,39 @@ describe('stream line to Twilio', () => {
     line.markReceived(name);
     vi.advanceTimersByTime(10 * 1000);
     expect(onPlayed).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports the heard and sent time of every utterance whose mark has not come back', () => {
+    const line = open();
+    line.play(tone(SECOND));
+    line.endUtterance(() => undefined);
+    line.play(tone(SECOND));
+    line.endUtterance(() => undefined);
+
+    // The first plays from 0 to 1 s and the second from 1 s to 2 s. At 1.5 s the callee has heard 1 s of the first one
+    // and 0.5 s of the second one.
+    vi.advanceTimersByTime(1500);
+    expect(line.clear()).toEqual({ heardMs: 1500, sentMs: 2000 });
+  });
+
+  it('keeps the line working when a mark callback throws', () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const line = open();
+    const second = vi.fn();
+    line.play(tone(SECOND / 2));
+    line.endUtterance(() => {
+      throw new Error('callback failed');
+    });
+    const firstName = twilio.nameOfLastMark();
+    line.play(tone(SECOND / 2));
+    line.endUtterance(second);
+    const secondName = twilio.nameOfLastMark();
+
+    expect(() => line.markReceived(firstName)).not.toThrow();
+    expect(logged).toHaveBeenCalledTimes(1);
+    line.markReceived(secondName);
+    expect(second).toHaveBeenCalledTimes(1);
+    logged.mockRestore();
   });
 
   it('does nothing after close: no timers, no callbacks, no more messages', () => {

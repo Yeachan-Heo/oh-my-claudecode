@@ -9,7 +9,7 @@ import { type FastAgent, type FastAgentOptions, type FastTurnInput, startFastAge
 // A stand-in for the claude CLI. It records its argv, its environment and its working directory, then reads one JSON
 // line per turn: it records the line in `stdin` and starts a responder for that turn. The responder prints `out-N`, waits
 // for `release-N` when `hold-N` exists, prints `rest-N`, then waits for `release-ack-N` when `hold-ack-N` exists and prints
-// `ack-N`. `exit-N` makes the process exit on the N-th line.
+// `ack-N`. `exit-N` makes the process exit on the N-th line, after it writes `stderr-N` to stderr.
 // An interrupt (`control_request`) is recorded in `control`, not counted as a turn. It prints `on-interrupt-N` when that file
 // exists, and otherwise stops the responder of the current turn and prints its own answer and an error result. Test files
 // write REQUEST_ID where the answer must carry the id of the last interrupt.
@@ -57,7 +57,10 @@ while IFS= read -r line; do
   esac
   n=$((n + 1))
   printf '%s\\n' "$line" >> "$dir/stdin"
-  if [ -f "$dir/exit-$n" ]; then exit 3; fi
+  if [ -f "$dir/exit-$n" ]; then
+    [ -f "$dir/stderr-$n" ] && cat "$dir/stderr-$n" >&2
+    exit 3
+  fi
   respond "$n" &
   resp=$!
 done
@@ -215,6 +218,16 @@ describe('fast claude agent', () => {
     expect(heard).toEqual([]);
   });
 
+  it('reads a reply wrapped in a json code fence, split across chunks', async () => {
+    file('out-1', delta('```json\n{"spoken":"Dzień dobry.') + delta('"}\n``') + delta('`') + result());
+    const agent = await start();
+
+    const heard: string[] = [];
+    const turn = agent.turn(turnInput('Halo', true), (chunk) => heard.push(chunk));
+    await expect(turn.done).resolves.toMatchObject({ spoken: 'Dzień dobry.' });
+    expect(heard.join('')).toBe('Dzień dobry.');
+  });
+
   it('rejects an empty spoken field and speaks nothing', async () => {
     file('out-1', delta('{"spoken":"   "}') + result());
     const agent = await start();
@@ -233,6 +246,14 @@ describe('fast claude agent', () => {
     const turn = agent.turn(turnInput('Halo', true), (chunk) => heard.push(chunk));
     await expect(turn.done).rejects.toThrow(/error_during_execution/);
     expect(heard).toEqual([]);
+  });
+
+  it('names the error text of an error result that says success', async () => {
+    file('out-1', `${JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Zmyślony limit testowy' })}\n`);
+    const agent = await start();
+
+    const turn = agent.turn(turnInput('Halo', true), () => undefined);
+    await expect(turn.done).rejects.toThrow('claude reported an error: Zmyślony limit testowy');
   });
 
   it('rejects a reply that breaks off before the object is complete', async () => {
@@ -264,6 +285,15 @@ describe('fast claude agent', () => {
     expect(heard).toEqual([]);
     expect(reasons).toHaveLength(1);
     expect(reasons[0]).toMatch(/exited with code 3/);
+  });
+
+  it('names the first line claude wrote to stderr in the reason of its exit', async () => {
+    file('stderr-1', 'zmyślony błąd: brak sesji\ndrugi wiersz\n');
+    file('exit-1', '');
+    const agent = await start();
+
+    const turn = agent.turn(turnInput('Halo', true), () => undefined);
+    await expect(turn.done).rejects.toThrow('exited with code 3: zmyślony błąd: brak sesji');
   });
 
   it('cuts a reply longer than 400 characters at a word boundary and marks it truncated', async () => {
@@ -581,8 +611,30 @@ describe('fast claude agent', () => {
     const second = agent.turn(turnInput('Jasne?'), () => undefined);
     await waitFor(() => sentTexts().length === 2);
     file('release-1', '');
+    await new Promise((resolve) => setTimeout(resolve, 200));
     file('release-2', '');
     await expect(second.done).resolves.toMatchObject({ spoken: 'Tak.' });
+  });
+
+  it('does not give late text of a turn given up to the next turn', async () => {
+    file('out-1', delta('{"spoken":"Ala."}'));
+    file('hold-1', '');
+    file('rest-1', delta('{"spoken":"Spóźnione."}') + result());
+    file('hold-2', '');
+    file('rest-2', delta('{"spoken":"Tak."}') + result());
+    const agent = await start({ resultMs: 150 });
+
+    const first = agent.turn(turnInput('Halo', true), () => undefined);
+    await expect(first.done).resolves.toMatchObject({ spoken: 'Ala.' });
+
+    const heard: string[] = [];
+    const second = agent.turn(turnInput('Jasne?'), (chunk) => heard.push(chunk));
+    await waitFor(() => sentTexts().length === 2);
+    file('release-1', '');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    file('release-2', '');
+    await expect(second.done).resolves.toMatchObject({ spoken: 'Tak.' });
+    expect(heard.join('')).toBe('Tak.');
   });
 
   it('keeps the task and the callee words out of argv and sends them on stdin', async () => {

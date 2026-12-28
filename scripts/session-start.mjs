@@ -1995,6 +1995,22 @@ const cleanHost = (text, max) => (contextText ? contextText.cleanHostText(text, 
 // block-wide cleaning would neutralize, and the joined text is bounded.
 const boundMessages = (text) => (contextText ? contextText.capText(text, contextText.HOOK_OUTPUT_MAX_CHARS) : text);
 
+// The startup codebase map arrives as a whole envelope (agents-overlay.ts). Only its text is cleaned: cleaning the envelope would
+// neutralize its own tags. The envelope is written again around the cleaned text, and the block is cut by whole lines to the room the
+// messages so far have left in the budget. Returns null when the envelope is not in the expected form or no room is left.
+const CODEBASE_MAP_OPEN = '<session-restore>\n\n';
+const CODEBASE_MAP_CLOSE = '\n\n</session-restore>\n\n---\n';
+function codebaseMapBlockFor(envelope, messages) {
+  // The overlay ends with "---" and a blank line; trimming it leaves the single newline that CODEBASE_MAP_CLOSE ends with.
+  const trimmed = `${envelope.trimEnd()}\n`;
+  if (!trimmed.startsWith(CODEBASE_MAP_OPEN) || !trimmed.endsWith(CODEBASE_MAP_CLOSE)) return null;
+  const body = trimmed.slice(CODEBASE_MAP_OPEN.length, trimmed.length - CODEBASE_MAP_CLOSE.length);
+  const block = `${CODEBASE_MAP_OPEN}${cleanBlock(body)}${CODEBASE_MAP_CLOSE}`;
+  const room = sessionStartBudgetFor(messages) - (messages.length > 0 ? messages.join('\n').length + 1 : 0);
+  if (block.length <= room) return block;
+  return compactBudgetedLines(block, room);
+}
+
 // Runs one advisory step absorbed from a standalone SessionStart hook. The step gets its own budget, and it is skipped when
 // the session-start deadline leaves less than the output reserve plus that budget. A step that fails or runs past its budget
 // adds no text; the messages already built still go out.
@@ -2948,6 +2964,8 @@ async function main() {
 
     // Startup codebase map: built only when the user config file sets startupCodebaseMap. Without that line this start adds nothing.
     // The module is in dist/ (the plugin build). A missing file, key or build adds no map and does not stop the session start.
+    // The map is kept aside and added after all other blocks (see codebaseMapBlockFor), so it never displaces them.
+    let codebaseMap = null;
     if (!leanStart) {
       try {
         const { stripJsoncComments } = await import(pathToFileURL(join(__dirname, 'lib', 'agent-model-config.mjs')).href);
@@ -2955,7 +2973,7 @@ async function main() {
         if (userConfig?.startupCodebaseMap) {
           const { buildAgentsOverlay } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'agents-overlay.js')).href);
           const overlay = buildAgentsOverlay(directory);
-          if (overlay.message) messages.push(overlay.message);
+          if (overlay.message) codebaseMap = overlay.message;
         }
       } catch { /* best-effort: session start goes on without the map */ }
     }
@@ -3542,6 +3560,10 @@ ${framed}
         : [];
       messages = [...messages, ...onboardingDelivered];
     }
+
+    // The startup codebase map is the last block: it takes only the room the blocks above have left, and it is left out when none is left.
+    const codebaseMapBlock = codebaseMap ? codebaseMapBlockFor(codebaseMap, messages) : null;
+    if (codebaseMapBlock) messages = [...messages, codebaseMapBlock];
 
     // The printed context and the fingerprint come from one selection, so the fingerprint records the order that was printed.
     const finalSections = selectSessionStartSections(messages, isStable);

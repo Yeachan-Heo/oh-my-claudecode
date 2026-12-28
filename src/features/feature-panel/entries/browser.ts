@@ -340,7 +340,7 @@ const file: GroupFile = {
       id: 'voice-call',
       group: 'browser',
       title: 'Voice calls for the owner',
-      summary: 'Lets Claude place and steer a phone call for you through a voice provider.',
+      summary: 'Phone calls through a voice provider; for Claude to place them, turn on the voice tool group too.',
       // src/voice/calls/config.ts reads OMC_VOICE_CALL === '1'; the provider comes from calls.json.
       switch: { kind: 'env', env: 'OMC_VOICE_CALL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -348,12 +348,12 @@ const file: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Calls placed through Twilio, Telnyx or Plivo are billed by that provider; realtime and fast mode also bill the model, and fast mode on Twilio also bills Conversation Relay per minute. The mock provider places no call.',
+          text: 'Calls placed through Twilio, Telnyx or Plivo are billed by that provider; realtime and fast mode also bill the model, fast mode on Twilio also bills Conversation Relay per minute, and stream mode also bills Deepgram and Fish Audio. The mock provider places no call.',
         },
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'Call audio goes to the phone provider; realtime mode sends it to the OpenAI realtime API with OMC_VOICE_REALTIME_API_KEY.',
+          text: 'Call audio goes to the phone provider; realtime mode sends it to the OpenAI realtime API with OMC_VOICE_REALTIME_API_KEY; stream mode sends the callee speech to Deepgram and the agent text to Fish Audio.',
         },
         {
           kind: 'runs-program',
@@ -367,7 +367,7 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      // `omc voice serve` runs with OMC_VOICE_CALL=1 alone. The provider secrets and calls.json (publicBaseUrl) are needed for a real provider only; the mock provider needs neither.
+      // `omc voice serve` needs OMC_VOICE_CALL=1 and also ownerNumber in calls.json (src/cli/commands/voice-serve.ts:51). The provider secrets and calls.json (publicBaseUrl) are needed for a real provider only; the mock provider needs neither.
       needs: [],
       docs: 'docs/TOOLS.md#voice-calls',
     },
@@ -666,7 +666,7 @@ const file: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'A model turn is used even when nobody answers the call.',
+          text: 'A model turn is used even when nobody answers the call, unless the call policy is none.',
         },
         {
           kind: 'sends-data',
@@ -681,7 +681,7 @@ const file: GroupFile = {
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Runs one claude process for each call; with the call policy none the agent stays silent.',
+          text: 'Runs one claude process for each call unless the call policy is none.',
         },
         {
           kind: 'writes-files',

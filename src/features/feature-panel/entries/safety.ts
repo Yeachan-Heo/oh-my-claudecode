@@ -975,9 +975,6 @@ const group: GroupFile = {
     { kind: 'value', name: 'OMC_SESSION_START_CONTEXT_BUDGET', feature: 'session-start-context' },
     { kind: 'value', name: 'OMC_STALE_RUN_HOURS', feature: 'stale-run-watchdog' },
     { kind: 'value', name: 'OMC_SMITHERY_API_KEY', feature: 'mcp-registry' },
-    { kind: 'value', name: 'OMC_QQBOT_CLIENT_SECRET', feature: 'qqbot' },
-    { kind: 'value', name: 'OMC_QQBOT_HOME_CHANNEL', feature: 'qqbot' },
-    { kind: 'value', name: 'OMC_QQBOT_TOKEN_URL', feature: 'qqbot' },
   ],
   internal: [
     {

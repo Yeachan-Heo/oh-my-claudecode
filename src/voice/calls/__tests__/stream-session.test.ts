@@ -473,7 +473,7 @@ describe('stream session', () => {
 
     expect(rig.agent.turns).toHaveLength(2);
     expect(rig.agent.turns[1]?.cancelled).toBe(false);
-    expect(texts(rig)).toEqual(['Dzień dobry.', 'dobrze, jutro', 'Do zobaczenia.']);
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'Dobrze. Jutro.', 'Do zobaczenia.']);
   });
 
   it('a reply is dropped when a decimal comma changes the number, though the words are the same', async () => {
@@ -1063,6 +1063,68 @@ describe('stream session', () => {
     other.agent.turns[1]?.say('Dwieście');
     expect(other.live?.close()).toEqual({ lines: [], unanswered: 'Ile kosztuje bilet', opening: false });
     await waitUntil(() => !twilio.open);
+  });
+
+  it('close does not record an owner line that has not sounded', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście');
+    rig.live?.say('Chwila.');
+    expect(rig.live?.close()).toEqual({ lines: [], unanswered: 'Ile kosztuje bilet?', opening: false });
+  });
+
+  it('the greeting counts as spoken only once Twilio has played it back', async () => {
+    const rig = await startRig();
+    await rig.open();
+    rig.agent.turns[0]?.say('Dzień dobry.');
+    rig.agent.turns[0]?.finish();
+    const twilio = await rig.connect();
+    twilio.start();
+    await waitUntil(() => twilio.count('mark') > 0);
+    expect(rig.live?.close()?.opening).toBe(true);
+  });
+
+  it('the owed words of a kept reply are the final line, not the early one', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+    rig.events.likelyEnded('dobrze, jutro');
+    rig.agent.turns[1]?.say('Do zobaczenia.');
+    rig.events.ended('Dobrze. Jutro.');
+    expect(rig.live?.close()).toEqual({ lines: [], unanswered: 'Dobrze. Jutro.', opening: false });
+  });
+
+  it('a failure in the middle of a reply the callee has not heard gives back the callee line as unanswered', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście');
+    rig.agent.exit('claude exited');
+    expect(rig.live?.failed).toBe('agent: claude exited');
+    expect(rig.live?.close()).toEqual({ lines: [], unanswered: 'Ile kosztuje bilet?', opening: false });
+  });
+
+  it('fails the call when the stream connects and no start message comes in time', async () => {
+    const rig = await startRig({ handoverMs: 40 });
+    await rig.open();
+    const twilio = await rig.connect();
+    await waitUntil(() => !twilio.open);
+    expect(rig.live?.failed).toBe('twilio: no start message');
+    await waitUntil(() => rig.writer.record.state === 'failed');
+    expect(rig.writer.record.failure).toBe('stream: twilio: no start message');
+  });
+
+  it('an owner line restarts the silence count, so two silent periods before it do not add to later ones', async () => {
+    const rig = await startRig({ silenceMs: 200 });
+    const twilio = await beginCall(rig);
+    await sleep(450);
+    const marks = twilio.count('mark');
+    rig.live?.say('Chwila.');
+    await waitUntil(() => twilio.count('mark') > marks);
+    twilio.playAll();
+    await waitUntil(() => texts(rig).includes('Chwila.'));
+    await sleep(300);
+    expect(rig.writer.ended).toEqual([]);
   });
 
   it('close ends the agent, the ears and the mouth', async () => {

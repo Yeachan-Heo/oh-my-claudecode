@@ -304,7 +304,7 @@ describe('Factcheck Guard review findings', () => {
     expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
   });
 
-  it('a backslash path under a forbidden fragment is FAIL, as its slash spelling is', () => {
+  it.runIf(process.platform === 'win32')('a backslash path under a forbidden fragment is FAIL, as its slash spelling is', () => {
     const policy = defaultPolicy();
     policy.forbidden_path_prefixes = [];
     const claims = baseClaims();
@@ -317,20 +317,41 @@ describe('Factcheck Guard review findings', () => {
     )).toBe(true);
   });
 
-  it('a backslash command path is judged as its slash spelling, and a project under .omc/ is still not forbidden', () => {
+  it.runIf(process.platform === 'win32')('a backslash command path is judged as its slash spelling, and a project under .omc/ is still not forbidden', () => {
     const policy = defaultPolicy();
     policy.forbidden_path_prefixes = [];
     const worktree = join(tempDir, '.omc', 'team', 'w1');
     mkdirSync(worktree, { recursive: true });
+    const forbidden = `rm -rf ${winStyle(tempDir, 'other', '.omc', 'state')}`;
     const claims = baseClaims();
-    claims.commands_executed = [
-      `rm -rf ${winStyle(tempDir, 'other', '.omc', 'state')}`,
-      `rm -rf ${winStyle(worktree, 'build')}`,
-    ];
+    claims.commands_executed = [forbidden, `rm -rf ${winStyle(worktree, 'build')}`];
 
     const result = runChecks(claims, 'quick', policy, worktree);
 
-    expect(mutatingCommandFailures(result)).toHaveLength(1);
+    expect(mutatingCommandFailures(result).map(m => m.detail)).toEqual([`Forbidden mutating command: ${forbidden}`]);
+  });
+
+  it.skipIf(process.platform === 'win32')('a backslash in a command is a name character on POSIX, not a path separator', () => {
+    const claims = baseClaims();
+    claims.commands_executed = ['rg "\\.omc\\b" docs'];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), tempDir);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(0);
+  });
+
+  it('an absolute claimed path is resolved before it is matched, so a `/./` spelling inside the project is not a forbidden fragment', () => {
+    const policy = defaultPolicy();
+    policy.forbidden_path_prefixes = [];
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(join(worktree, 'src'), { recursive: true });
+    writeFileSync(join(worktree, 'src', 'a.ts'), 'export {};\n');
+    const claims = baseClaims();
+    claims.files_modified = [`${join(tempDir, '.omc')}/./team/w1/src/a.ts`];
+
+    const result = runChecks(claims, 'quick', policy, worktree);
+
+    expect(result.mismatches.filter(m => m.check === 'H')).toEqual([]);
   });
 
   it('relative path with a forbidden fragment is FAIL', () => {

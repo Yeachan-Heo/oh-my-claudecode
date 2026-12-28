@@ -12,12 +12,14 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { findOnPath } from '../../../scripts/lib/browser-detect.mjs';
 import { commandInvocation } from '../../../scripts/lib/windows-shim.mjs';
+import { killProcessTreeSync } from '../../platform/process-utils.js';
 import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { NOTE as BROWSER_NOTE } from './adapters/browser.js';
 import { readConfigKey } from './config-store.js';
 import { checkResult, missingNeeds, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, type PanelDeps } from './panel.js';
-import { readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
+import { loadedBySettings, readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
 import type {
   CheckName,
   ConfigFile,
@@ -212,7 +214,7 @@ function needContextOf(run: Run): NeedContext {
       const found = lookupOf(filesOf(run, name), name);
       if (found === undefined || typeof found.value !== 'string') return undefined;
       // A command-line feature reads the shell, and settings.json only for the switches that omc loads or the needs read by the session.
-      if (found.source === 'settings' && !settingsValueSeen(run.entry, run.deps.registry, name)) return undefined;
+      if (found.source === 'settings' && !settingsValueSeen(run.entry, run.deps.registry, name, found.value)) return undefined;
       return found.value;
     },
     processEnv: run.deps.env,
@@ -253,10 +255,20 @@ function stateFindings(run: Run): Finding[] {
 function customStep(run: Run): string {
   const { entry, view } = run;
   if (entry.switch.kind === 'command' && entry.switch.adapter === 'browser') {
+    // enable writes back only a plain stdio entry without variables; any other entry is removed by hand first.
+    if (view.note === BROWSER_NOTE.transport || view.note === BROWSER_NOTE.variables) {
+      return `Run \`claude mcp remove --scope user omc-browser\` first; then run \`omc features enable ${entry.id} --force\`.`;
+    }
     return `Run \`omc features enable ${entry.id} --force\`; the saved browser profile stays. If the Claude config file cannot be read, fix its JSON first.`;
   }
   if (view.howTo !== undefined) return view.howTo;
   if (!view.canToggle) return 'Fix the file that holds the switch, then run: omc features list.';
+  const name = variableOf(entry.switch);
+  const found = name === undefined ? undefined : lookupOf(run.files, name);
+  // A shell or project value wins over settings.json, so enable --force does not change it: the value is changed where it is set.
+  if (name !== undefined && found !== undefined && (found.source === 'shell' || found.source === 'project')) {
+    return `Change ${name} in ${whereOf(found)} to a value listed in ${entry.docs}.`;
+  }
   return `Turn it on or off to replace the value: omc features enable|disable ${entry.id} --force.`;
 }
 
@@ -367,15 +379,21 @@ function hookFindings(run: Run): Finding[] {
   return out;
 }
 
-/** A tool group that OMC_DISABLE_TOOLS turns off. */
+/** The tool groups that OMC_DISABLE_TOOLS turns off: the group of the switch and the groups the feature lists as needs. */
 function disableToolsFindings(run: Run): Finding[] {
-  const sw = run.entry.switch;
-  if (sw.kind !== 'list' || sw.env !== 'OMC_ENABLE_TOOLS') return [];
   const disabled = lookupOf(run.files, 'OMC_DISABLE_TOOLS');
   if (disabled === undefined || typeof disabled.value !== 'string') return [];
-  if (!disabled.value.split(',').map((item) => item.trim()).includes(sw.item)) return [];
+  const offItems = disabled.value.split(',').map((item) => item.trim());
+  const groups = new Set<string>();
+  const sw = run.entry.switch;
+  if (sw.kind === 'list' && sw.env === 'OMC_ENABLE_TOOLS') groups.add(sw.item);
+  for (const need of run.entry.needs) {
+    if (need.kind === 'listed' && need.env === 'OMC_ENABLE_TOOLS') groups.add(need.item);
+  }
   const where = whereOf(disabled);
-  return [problem(`${sw.item} is turned off by OMC_DISABLE_TOOLS in ${where}.`, `Remove ${sw.item} from OMC_DISABLE_TOOLS in ${where}.`)];
+  return [...groups]
+    .filter((item) => offItems.includes(item))
+    .map((item) => problem(`${item} is turned off by OMC_DISABLE_TOOLS in ${where}.`, `Remove ${item} from OMC_DISABLE_TOOLS in ${where}.`));
 }
 
 function atLeast(version: string, minimum: string): boolean {
@@ -389,24 +407,38 @@ function atLeast(version: string, minimum: string): boolean {
   return true;
 }
 
-/** Kills the program and every process in its group. A program that has already exited is left alone. */
+/**
+ * Kills the program and every process it started: on Windows the whole tree (taskkill /T), since a command file starts through a shim;
+ * elsewhere its process group. A program that has already exited is left alone.
+ */
 function killTree(child: ChildProcess, platform: NodeJS.Platform): void {
   if (child.pid === undefined) return;
+  if (platform === 'win32') {
+    if (child.exitCode === null && child.signalCode === null) killProcessTreeSync(child.pid, 'SIGKILL');
+    return;
+  }
   try {
-    if (platform === 'win32') child.kill('SIGKILL');
-    else process.kill(-child.pid, 'SIGKILL');
+    process.kill(-child.pid, 'SIGKILL');
   } catch {
     // The program has already exited.
   }
 }
 
-/** What the `--version` probe gave: a version, no answer within 3 s (or no version number), or a start that failed. */
-type ProbeResult = { status: 'version'; version: string } | { status: 'no-answer' } | { status: 'not-started' };
+/**
+ * What the `--version` probe gave: a version; no answer within 3 s; a program that exited with an error or printed no version number;
+ * or a start that failed.
+ */
+type ProbeResult =
+  | { status: 'version'; version: string }
+  | { status: 'no-answer' }
+  | { status: 'no-version' }
+  | { status: 'not-started' };
 
 /**
  * Runs `<program> --version`. A .cmd or .bat file starts through cmd.exe, as every command file starts on Windows
- * (scripts/lib/windows-shim.mjs). A start that fails, synchronously or later, gives `not-started`. A program that does not finish within 3 s, or prints no version
- * number, gives `no-answer`. The program and its children are killed in every case.
+ * (scripts/lib/windows-shim.mjs). A start that fails, synchronously or later, gives `not-started`. A program that does not finish within 3 s
+ * gives `no-answer`; one that exits with an error, or prints no version number, gives `no-version`. The program and its children are
+ * killed in every case.
  */
 function probeVersion(path: string, deps: DiagnoseDeps): Promise<ProbeResult> {
   return new Promise((resolve) => {
@@ -444,7 +476,7 @@ function probeVersion(path: string, deps: DiagnoseDeps): Promise<ProbeResult> {
     child.on('error', () => finish({ status: 'not-started' }));
     child.on('close', (code) => {
       const version = code === 0 ? /\d+(?:\.\d+)+/.exec(output)?.[0] : undefined;
-      finish(version === undefined ? { status: 'no-answer' } : { status: 'version', version });
+      finish(version === undefined ? { status: 'no-version' } : { status: 'version', version });
     });
   });
 }
@@ -477,6 +509,8 @@ async function programFindings(run: Run): Promise<Finding[]> {
       out.push(unknown(`The version of ${hit.name} could not be started.`, step));
     } else if (probe.status === 'no-answer') {
       out.push(unknown(`The version of ${hit.name} did not answer within 3 seconds.`, step));
+    } else if (probe.status === 'no-version') {
+      out.push(unknown(`The version of ${hit.name} could not be read.`, step));
     } else if (atLeast(probe.version, need.minVersion)) {
       out.push(ok(`${hit.name} ${probe.version} is ${need.minVersion} or newer.`));
     } else {
@@ -542,11 +576,21 @@ function valueFindings(run: Run, name: string): Finding[] {
   if (ENV_NAME.test(name)) {
     const found = lookupOf(filesOf(run, name), name);
     if (found === undefined) return [ok(`${name}: not set.`)];
-    if (found.source === 'settings' && !settingsValueSeen(run.entry, run.deps.registry, name)) {
+    if (found.source === 'settings' && !settingsValueSeen(run.entry, run.deps.registry, name, found.value)) {
       return [
         problem(
           `${name} is set in settings.json only; omc commands read the shell, not settings.json.`,
           `Set ${name} in your shell, for example in your shell profile.`,
+        ),
+      ];
+    }
+    // A command that the feature's needs run in a plain shell does not see a value that only settings.json holds.
+    const plainShell = run.entry.surface === 'session' && run.entry.needs.some((need) => need.kind === 'command');
+    if (found.source === 'settings' && plainShell && !loadedBySettings(run.deps.registry, name, found.value)) {
+      return [
+        problem(
+          `${name} is set in settings.json only; commands in a plain shell do not see it.`,
+          `Set ${name} in your shell too, for example in your shell profile.`,
         ),
       ];
     }
@@ -568,12 +612,10 @@ function settingFindings(run: Run): Finding[] {
     if (setting.kind === 'option') {
       const state = setting.control?.state;
       if (state === 'custom') {
-        out.push(
-          problem(
-            `${setting.name} holds a value the registry does not know.`,
-            `Set ${setting.name} in the shell or in settings.json to a value listed in ${run.entry.docs}.`,
-          ),
-        );
+        const step = ENV_NAME.test(setting.name)
+          ? `Set ${setting.name} in the shell or in settings.json to a value listed in ${run.entry.docs}.`
+          : `Fix the config file that holds ${setting.name}, to a value listed in ${run.entry.docs}.`;
+        out.push(problem(`${setting.name} holds a value the registry does not know.`, step));
       } else if (state !== undefined) {
         out.push(ok(`${setting.title ?? setting.name}: ${state}.`));
       }

@@ -431,6 +431,7 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
    - `relay send failed: TypeError: fetch failed`: the connector is not running, or the `url` is wrong.
    - `relay send failed: HTTP 400: platform … is not configured on this connector`: the `platform` in step 7 has no block in step 1.
    - `relay send failed: HTTP 502: HTTP 401` (or another code from the platform): the platform rejected the token or the chat id in step 1.
+   - Behind an https proxy, a stopped connector shows the proxy's status instead, for example `relay send failed: HTTP 502` with nothing after it.
 
    Hooks that send notifications print nothing when a send fails, so use this command to find the cause. `omc relay status` shows only the queue counts and does not check the connector.
 
@@ -443,7 +444,7 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
 
 ## Other adapters
 
-Each of these is off unless its switch is `1`. Settings are read from the environment. Each section names the variables, what they do, and where the adapter sends and receives.
+Each of these is off unless its switch is `1`. Settings are read from the environment. Each section names the variables, what they do, and where the adapter sends and receives. The listener runs only with `OMC_REPLY_ENABLED=true` (or `notifications.reply.enabled: true`), and a reply is injected only into a session that runs in tmux or Herdr.
 
 ### Nextcloud Talk
 
@@ -512,7 +513,7 @@ Switch: `OMC_NOSTR=1`.
 
 Switch: `OMC_TLON=1`.
 
-- `OMC_TLON_URL` (the ship's base URL; https, or http for a ship on the local network), `OMC_TLON_SHIP` (the bot's own ship, for example `~zod`) and `OMC_TLON_CODE` (the ship's `+code`, used to log in). Listening needs these three.
+- `OMC_TLON_URL` (the ship's base URL; `https` or `http`. OMC does not check that an `http` address is on the local network), `OMC_TLON_SHIP` (the bot's own ship, for example `~zod`) and `OMC_TLON_CODE` (the ship's `+code`, used to log in). Listening needs these three.
 - Sending also needs `OMC_TLON_TARGET`, the ship whose direct messages carry the notifications. Each send logs in, pokes one direct message, waits for the ship's confirmation on the event stream, and deletes its channel. The exchange is bounded by 10 seconds.
 - Listening reads direct messages from the chat firehose (app chat, path `/v3`). Group chat is not read.
 

@@ -142,6 +142,8 @@ function startUtterance(
       });
       for (const message of queued) ready.send(message);
       queued.length = 0;
+      // The text may have ended while the socket was opening; the silence wait starts only now.
+      if (ended) armSilenceTimer();
     },
     (error: unknown) => settle(error instanceof Error ? error : new Error(String(error))),
   );
@@ -158,7 +160,8 @@ function startUtterance(
       ended = true;
       send({ event: 'flush' });
       send({ event: 'stop' });
-      armSilenceTimer();
+      // Without a socket the wait starts when the socket opens and the queued text is sent.
+      if (socket) armSilenceTimer();
     },
     cancel,
     done,

@@ -559,7 +559,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'An instruction to the model in skills/ralph: a FAIL that remains is reported as a blocker in the closeout. No hook holds the Stop or the closeout. omc factcheck --claims checks a project whose folder name matches guards.factcheck.strict_project_patterns (* and ? wildcards) in strict mode instead of guards.factcheck.mode; strict makes a false gate or a working-directory mismatch a FAIL. There is no --mode flag. An empty list changes nothing. This applies whether or not this switch is on.',
+          text: 'An instruction to the model in skills/ralph: a FAIL that remains is reported as a blocker in the closeout. No hook holds the Stop or the closeout. omc factcheck --claims checks a project whose folder name matches guards.factcheck.strict_project_patterns (* and ? wildcards) in strict mode instead of guards.factcheck.mode. In a linked worktree the worktree directory counts; in a submodule, the superproject directory. Strict makes a false gate or a working-directory mismatch a FAIL (unless warn_on_cwd_mismatch is false). There is no --mode flag. An empty list changes nothing. This applies whether or not this switch is on.',
         },
         {
           kind: 'writes-files',
@@ -575,14 +575,14 @@ const file: GroupFile = {
       id: 'task-size',
       group: 'planning',
       title: 'Keep heavy modes off for small tasks',
-      summary: 'Plugin only: holds back ralph, autopilot and ralplan for small plain prompts; short ralph goes to ralplan.',
+      summary: 'Plugin only: holds back heavy modes for small plain prompts; short ralph goes to ralplan unless approved.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'ralph, autopilot and ralplan are held back for a small prompt; ultragoal is not. Prefix the prompt with force: or ! to run them anyway. A prompt that starts with / is not size-checked, so /autopilot starts even for a small task; OMC_SLASH_SEED_AFTER_FILTERS=1 adds the check for /ralph and /autopilot. A short ralph prompt (15 words or fewer, no file path, symbol or issue number) is not muted: with or without this filter it goes to ralplan first, and with ralplan disabled nothing starts. force: runs ralph directly. Plugin only.',
+          text: 'ralph, autopilot and ralplan are held back for a small prompt; ultragoal is not. Prefix the prompt with force: or ! to run them anyway. A prompt that starts with / is not size-checked, so /autopilot starts even for a small task; OMC_SLASH_SEED_AFTER_FILTERS=1 adds the check for /ralph and /autopilot. A short ralph prompt (15 words or fewer, no file path, symbol or issue number) is not muted: with or without this filter it goes to ralplan first, and with ralplan disabled nothing starts. After an approved plan (planning complete, ralplan finished, launch hint saved), a short prompt such as "run ralph" starts ralph directly. force: runs ralph directly. Plugin only.',
         },
       ],
       surface: 'session',
@@ -848,7 +848,7 @@ const file: GroupFile = {
       name: 'omc-jsonc:autopilot.skipQa',
       feature: 'autopilot-settings',
       title: 'Skip the QA phase',
-      summary: 'Autopilot runs no build, lint or test cycles in Phase 3, and names the skip in its report.',
+      summary: 'The autopilot skill tells Claude to skip Phase 3 and name the skip in its report; no hook enforces it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.skipQa', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'removes-protection', when: 'on', text: 'No build, lint or test check runs in Phase 3 before validation.' }],
@@ -858,7 +858,7 @@ const file: GroupFile = {
       name: 'omc-jsonc:autopilot.skipValidation',
       feature: 'autopilot-settings',
       title: 'Skip the validation phase',
-      summary: 'Autopilot runs no Phase 4 validation, and names the skip in its report.',
+      summary: 'The autopilot skill tells Claude to skip Phase 4 and name the skip in its report; no hook enforces it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.skipValidation', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'removes-protection', when: 'on', text: 'No reviewer approval runs before the run is reported complete.' }],
@@ -903,11 +903,11 @@ const file: GroupFile = {
       kind: 'option',
       name: 'omc-jsonc:taskSizeDetection.suppressHeavyModesForSmallTasks',
       feature: 'task-size',
-      title: 'Hold heavy modes for small prompts',
-      summary: 'Set to false to let heavy modes start for small prompts while the size filter itself stays on.',
+      title: 'Hold heavy modes for small plain prompts',
+      summary: 'Set to false to let heavy modes start for small plain prompts while the size filter itself stays on.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.suppressHeavyModesForSmallTasks', on: true, off: false },
       whenUnset: { state: 'on' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'ralph, autopilot and ralplan are held back for small prompts while the size filter is on.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'ralph, autopilot and ralplan are held back for small plain prompts while the size filter is on.' }],
     },
     {
       kind: 'option',
@@ -955,7 +955,6 @@ const file: GroupFile = {
     { kind: 'value', name: 'omc-jsonc:guards.factcheck.enforce_cwd_parity_in_quick', feature: 'guards-factcheck' },
     { kind: 'value', name: 'omc-jsonc:guards.factcheck.warn_on_unverified_gates', feature: 'guards-factcheck' },
     { kind: 'value', name: 'omc-jsonc:guards.factcheck.warn_on_unverified_gates_when_no_source_files', feature: 'guards-factcheck' },
-    { kind: 'value', name: 'OMC_WORKSPACE', feature: 'guards-factcheck' },
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.haiku', feature: 'routing-force-inherit' },
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.sonnet', feature: 'routing-force-inherit' },
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.opus', feature: 'routing-force-inherit' },
@@ -1000,14 +999,6 @@ const file: GroupFile = {
     { name: 'omc-jsonc:startupCodebaseMap.maxDepth', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: 4 (src/config/loader.ts).' },
     { name: 'omc-jsonc:startupCodebaseMap.maxFiles', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: 200 (src/config/loader.ts).' },
     { name: 'omc-jsonc:startupCodebaseMap.skipSymlinks', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: false (src/hooks/agents-overlay.ts).' },
-    {
-      name: 'OMC_WHATSAPP_CLOUD_VERIFY_TOKEN',
-      reason: 'Token that Meta sends back when it subscribes the webhook; src/notifications/platforms/whatsapp-cloud.ts checks it and requires it to start the listener, and it is a credential typed by hand, with no WhatsApp Cloud feature in the panel to show it under.',
-    },
-    {
-      name: 'OMC_WHATSAPP_CLOUD_WABA_ID',
-      reason: 'WhatsApp Business account id that src/notifications/platforms/whatsapp-cloud.ts uses to skip inbound entries of other accounts and requires to start the listener; it is set by hand, with no WhatsApp Cloud feature in the panel to show it under.',
-    },
   ],
 };
 

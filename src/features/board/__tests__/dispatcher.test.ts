@@ -390,4 +390,66 @@ setInterval(() => {}, 1000);
     expect((await board.getTask('1'))?.status).toBe('completed');
     expect((await board.getTask('2'))?.status).toBe('completed');
   }, 60_000);
+
+  it('the session reads project and local settings only, even with OMC_AFK_INCLUDE_USER_SETTINGS=1', async () => {
+    vi.stubEnv('OMC_AFK_INCLUDE_USER_SETTINGS', '1');
+    writeFakeClaude('');
+    await openBoard(dir).addTask({ subject: 'isolated', description: '' });
+
+    expect(await runWith()).toBe(0);
+
+    const [call] = calls();
+    expect(call.args[call.args.indexOf('--setting-sources') + 1]).toBe('project,local');
+  }, 60_000);
+
+  it('the session cannot edit or write the board folder', async () => {
+    writeFakeClaude('');
+    await openBoard(dir).addTask({ subject: 'guarded board', description: '' });
+
+    expect(await runWith()).toBe(0);
+
+    const boardDir = join(getOmcRoot(dir), 'state', 'board').replace(/\\/g, '/');
+    const [call] = calls();
+    expect(call.args[call.args.indexOf('--disallowedTools') + 1].split(',')).toEqual([`Edit(/${boardDir}/**)`, `Write(/${boardDir}/**)`]);
+  }, 60_000);
+
+  it('the run warns before it asks that verify runs the code the session changed', async () => {
+    writeFakeClaude('');
+    await openBoard(dir).addTask({ subject: 'checked', description: '', verify: 'touch verified-ran' });
+    let warnedBeforeAsk = false;
+
+    const code = await runWith({
+      yes: false,
+      confirm: async () => {
+        warnedBeforeAsk = printed.some((line) => line.startsWith('verify runs after each session'));
+        return true;
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(warnedBeforeAsk).toBe(true);
+  }, 60_000);
+
+  it('a session whose child keeps stdout open ends once the session has exited', async () => {
+    const pidFile = join(dir, 'grandchild.pid');
+    writeFakeClaude(String.raw`
+require('node:child_process').spawn('sh', ['-c', 'echo $$ > grandchild.pid; exec sleep 600'], { stdio: ['ignore', 'inherit', 'ignore'] }).unref();
+`);
+    const board = openBoard(dir);
+    await board.addTask({ subject: 'leaves a child', description: '' });
+    try {
+      const run = runWith();
+      await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '');
+      expect(await run).toBe(0);
+      expect((await board.getTask('1'))?.status).toBe('completed');
+    } finally {
+      if (existsSync(pidFile)) {
+        try {
+          process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL');
+        } catch {
+          // The child has already ended.
+        }
+      }
+    }
+  }, 60_000);
 });

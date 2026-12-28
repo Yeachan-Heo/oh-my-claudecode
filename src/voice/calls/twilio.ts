@@ -319,7 +319,9 @@ export async function handleTwilioWebhook(
   }
   // The address names the delivery. Only the opening request has an address without one, and its parameters tell it apart.
   const sent = Object.keys(params).sort().map((name) => [name, params[name]]);
-  return answerOnce(deps.manager, JSON.stringify([request.target, sent]), () => answerTurn(deps, callId, params, firstHit));
+  return answerOnce(deps.manager, JSON.stringify([request.target, sent]), () =>
+    answerTurn(deps, callId, params, firstHit, url.searchParams.get('event') === 'relay'),
+  );
 }
 
 /** The TwiML for one delivery to a call that is not over: the agent's line, silence, or a hold while the turn runs. */
@@ -328,6 +330,7 @@ async function answerTurn(
   callId: string,
   params: Readonly<Record<string, string>>,
   firstHit: boolean,
+  relayEnd: boolean,
 ): Promise<IngressResult> {
   const waitMs = deps.waitMs ?? WEBHOOK_WAIT_MS;
   const speech = (params.SpeechResult ?? '').trim();
@@ -335,7 +338,8 @@ async function answerTurn(
   if (turn.state === 'none') {
     // No turn in flight. A gather with no speech after the call began is a silent round and starts no turn.
     if (speech === '' && !firstHit) {
-      if (deps.manager.silence(callId, false) > MAX_SILENT_ROUNDS) {
+      // The gather that answers a relay end is not a silent round: the callee was never asked on this delivery.
+      if (!relayEnd && deps.manager.silence(callId, false) > MAX_SILENT_ROUNDS) {
         deps.manager.setState(callId, 'completed');
         return xml(hangupTwiml());
       }
@@ -384,7 +388,12 @@ function statusReport(manager: CallManager, callId: string, params: Readonly<Rec
  * Twilio sends with the end. Those are text from outside, so the reason is kept short and in one line.
  */
 function liveReason(failure: string | undefined, params: Readonly<Record<string, string>>): string {
-  const chosen = failure || handoffReason(params.HandoffData) || params.ErrorCode || params.ErrorMessage || params.SessionStatus || '';
+  const session = failure || handoffReason(params.HandoffData);
+  // The error code goes after the session's own reason, so the reason cannot push it out.
+  const code = session && params.ErrorCode ? ` (Twilio ${shortReason(params.ErrorCode)})` : '';
+  const chosen = session
+    ? shortReason(session).slice(0, Math.max(0, REASON_MAX - code.length)) + code
+    : params.ErrorCode || params.ErrorMessage || params.SessionStatus || '';
   return shortReason(chosen) || 'no reason given';
 }
 

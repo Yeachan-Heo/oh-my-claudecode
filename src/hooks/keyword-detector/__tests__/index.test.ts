@@ -260,6 +260,11 @@ Final draft.`);
       expect(result).not.toContain('codex');
     });
 
+    it('should strip multi-segment file paths with Latin diacritics', () => {
+      const result = sanitizeForKeywordDetection('open zażółć/codex-core.ts');
+      expect(result).not.toContain('codex');
+    });
+
     it('should NOT strip standalone words that look like single segments', () => {
       // "ask codex" should not be stripped since "codex" is not a path
       const result = sanitizeForKeywordDetection('ask codex to review');
@@ -1246,6 +1251,14 @@ This article argues that fake popularity signals damage trust in open source.`;
         );
         const ralphMatch = result.find((r) => r.type === 'ralph');
         expect(ralphMatch).toBeUndefined();
+      });
+
+      it('should NOT detect autopilot inside a low-high quoted sentence („…”)', () => {
+        const result = detectKeywordsWithType(
+          'The old ticket said „please fix autopilot” and closed without action.',
+        );
+        const autopilotMatch = result.find((r) => r.type === 'autopilot');
+        expect(autopilotMatch).toBeUndefined();
       });
 
       it('should NOT detect autopilot when the execution directive is INSIDE the quoted text itself', () => {

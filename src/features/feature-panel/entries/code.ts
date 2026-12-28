@@ -643,18 +643,12 @@ const file: GroupFile = {
       name: 'OMC_LSP_CONTAINER_ID',
       feature: 'lsp-tools',
     },
-    {
-      kind: 'value',
-      name: 'OMC_SYNOLOGY_CHAT_PORT',
-      feature: 'synology-chat',
-    },
-    {
-      kind: 'value',
-      name: 'OMC_SYNOLOGY_CHAT_TOKEN',
-      feature: 'synology-chat',
-    },
   ],
   internal: [
+    {
+      name: 'OMC_WORKSPACE',
+      reason: 'Read by expandTokens in src/hooks/factcheck/config.ts only when the caller gives no workspace; every omc command passes its working directory, so the value changes nothing there.',
+    },
     {
       name: 'OMC_SKILL_CURATOR_REGISTER_ONLY',
       reason: 'Set by session-start for its detached curator child; the user does not set it.',

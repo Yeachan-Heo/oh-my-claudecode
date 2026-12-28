@@ -235,8 +235,11 @@ export class CallManager implements LiveCallWriter {
           this.write({ ...this.get(record.callId), state: 'failed', failure });
           throw new Error(failure);
         }
+        const latest = this.get(record.callId);
+        // A session that ended the call before it failed to open leaves the number undialled.
+        if (TERMINAL.includes(latest.state)) return latest;
         record = this.write({
-          ...this.get(record.callId),
+          ...latest,
           mode: 'classic',
           fallback: { from: record.mode, at: this.stamp(), reason: reason(error) },
         });
@@ -306,7 +309,10 @@ export class CallManager implements LiveCallWriter {
   setState(callId: string, state: CallState, options: { providerCallId?: string; failure?: string; hungUp?: boolean } = {}): CallRecord {
     const record = this.get(callId);
     if (TERMINAL.includes(record.state)) {
-      return options.hungUp && !record.hungUp ? this.write({ ...record, hungUp: true }) : record;
+      const hungUp = options.hungUp === true && record.hungUp !== true;
+      // A session this process still holds closes in this write, even when another writer has already ended the call.
+      if (!hungUp && !this.lives.has(callId)) return record;
+      return this.write(hungUp ? { ...record, hungUp: true } : record);
     }
     return this.write({
       ...record,
@@ -516,6 +522,11 @@ export class CallManager implements LiveCallWriter {
     return isLiveMode(record.mode) && !TERMINAL.includes(record.state) ? 'no live session in this process' : undefined;
   }
 
+  /** The ids of the calls whose live session this process holds. */
+  liveCallIds(): string[] {
+    return [...this.lives.keys()];
+  }
+
   /** Adds the lines a fast turn spoke, with the turn's timing. */
   recordTurn(callId: string, lines: readonly SpokenLine[], timing?: TurnTiming): void {
     const record = this.get(callId);
@@ -607,9 +618,12 @@ export class CallManager implements LiveCallWriter {
     return entry.live.close();
   }
 
-  /** Starts the reaper of a live session. It runs once, and is unref'd so that it does not keep the process alive. */
+  /**
+   * Starts the reaper of a live session. It runs once, one second after the reaper time, when the call is past the limit.
+   * It is unref'd so that it does not keep the process alive.
+   */
   private armReaper(): ReturnType<typeof setTimeout> {
-    const timer = setTimeout(() => this.reap(), this.options.staleCallReaperSeconds * 1000);
+    const timer = setTimeout(() => this.reap(), this.options.staleCallReaperSeconds * 1000 + 1000);
     timer.unref();
     return timer;
   }

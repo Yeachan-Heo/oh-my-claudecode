@@ -1277,6 +1277,24 @@ ${'- oversized startup guidance\n'.repeat(700)}
     expect(context).not.toContain('[CODEBASE MAP]');
   });
 
+  it('keeps the HUD setup reminder in a large project with a startup codebase map, within the budget', () => {
+    const sourceDir = join(fakeProject, 'src');
+    mkdirSync(sourceDir, { recursive: true });
+    for (let index = 0; index < 240; index += 1) {
+      writeFileSync(join(sourceDir, `feature-${index}-${'segment'.repeat(4)}.ts`), `export const value${index} = ${index};\n`);
+    }
+    const context = sessionStartContextWithUserConfig(
+      fakeProject,
+      fakeHome,
+      join(tempDir, 'xdg-large-map'),
+      '{\n  "startupCodebaseMap": { "enabled": true }\n}\n',
+    );
+
+    expect(context).toContain('[OMC] HUD not configured');
+    expect(context).toContain('[CODEBASE MAP]');
+    expect(context.length).toBeLessThanOrEqual(6000);
+  });
+
   it('surfaces update notices through systemMessage without injecting them into additionalContext', () => {
     const claudeDir = join(fakeHome, '.claude');
     const pluginRoot = join(tempDir, 'plugin');

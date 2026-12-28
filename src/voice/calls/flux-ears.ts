@@ -78,6 +78,8 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
     let tail = Buffer.alloc(0);
     // When the audio sent since the last message from Flux began. Undefined while Flux has not been asked for an answer.
     let silentSince: number | undefined;
+    // When the last audio from the call arrived, in milliseconds.
+    let lastHearAt: number | undefined;
     // Audio sent to both sockets, in bytes. Only whole frames count.
     let sentBytes = 0;
     // Words by start time in milliseconds. A final result replaces the words in its span; interim results replace interim ones.
@@ -116,7 +118,7 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
         .join(' ');
     const finalCovers = (upTo: number): boolean => finalEnd >= upTo - COVER_TOLERANCE_S;
     // Interim words reach the event only when they end at it; the tolerance is for final results alone.
-    const heardReaches = (upTo: number): boolean => novaAlive && (finalCovers(upTo) || heardEnd >= upTo);
+    const heardReaches = (upTo: number): boolean => novaAlive && (finalCovers(upTo) || ms(heardEnd) >= ms(upTo));
 
     /** Fixes the step's report. Nova-3's words are used when it reached the event; otherwise Flux's text. */
     const settle = (step: Step): void => {
@@ -284,7 +286,9 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
       hear(mulaw: Uint8Array): void {
         if (over) return;
         const now = Date.now();
-        if (silentSince === undefined) silentSince = now;
+        // A pause in the call's audio is not silence from Flux: after one as long as the limit, the count starts again.
+        if (silentSince === undefined || (lastHearAt !== undefined && now - lastHearAt >= idleTimeoutMs)) silentSince = now;
+        lastHearAt = now;
         if (now - silentSince >= idleTimeoutMs) {
           fail(`Deepgram sent nothing for ${idleTimeoutMs} ms while audio was sent`);
           return;

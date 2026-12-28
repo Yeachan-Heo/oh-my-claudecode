@@ -117,6 +117,15 @@ expect_rc "a lookup with missing arguments gives no consent" 1 psm_has_consent o
 if [[ "$(valid_consent_lines)" == "1" ]]; then pass "refused records leave the file unchanged"; else fail "refused records leave the file unchanged" "$(valid_consent_lines) valid lines"; fi
 
 echo ""
+echo "=== a repo name may start with a dot ==="
+
+reset_consents
+expect_rc "a consent for a repo named .github is recorded" 0 psm_record_consent o/.github 7 "$SHA_A" alice
+expect_rc "a consent for a repo named .github matches" 0 psm_has_consent o/.github 7 "$SHA_A" alice
+expect_rc "a repo named .. is refused" 1 psm_record_consent o/.. 7 "$SHA_A" alice
+expect_rc "a repo named . is refused" 1 psm_record_consent o/. 7 "$SHA_A" alice
+
+echo ""
 echo "=== symlinked consent file ==="
 
 reset_consents

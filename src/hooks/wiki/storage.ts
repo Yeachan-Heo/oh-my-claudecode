@@ -311,7 +311,8 @@ function readBlockLists(yamlBlock: string): Map<string, string[]> {
     const key = /^([A-Za-z_][\w-]*)\s*:/.exec(lines[start])?.[1];
     if (key === undefined || !BLOCK_LIST_KEYS.has(key)) continue;
     const value = lines[start].slice(lines[start].indexOf(':') + 1).trim();
-    const items = value === '' ? readBlockListItems(lines, start, key) : null;
+    // A comment after the key (`tags: # note`) is not a value: the key is read as empty, and the list below it counts.
+    const items = value === '' || value.startsWith('#') ? readBlockListItems(lines, start, key) : null;
     if (items) lists.set(key, items);
     else lists.delete(key);
   }

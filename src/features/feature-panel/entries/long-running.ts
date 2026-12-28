@@ -1018,10 +1018,8 @@ const settings: SettingEntry[] = [
   { kind: 'value', name: 'OMC_RUN_BUDGET_USD', feature: 'budget-enforce' },
   { kind: 'value', name: 'OMC_SERVE_TOKEN', feature: 'acp' },
   { kind: 'value', name: 'OMC_ROLE_BASH_GUARD_ROLES', feature: 'role-bash-guard' },
-  { kind: 'value', name: 'OMC_NOSTR_RELAYS', feature: 'nostr' },
   { kind: 'value', name: 'OMC_PRE_TOOL_ADVISORY_COOLDOWN_MS', feature: 'quiet-notes' },
-  { kind: 'value', name: 'OMC_QQBOT_APP_ID', feature: 'qqbot' },
-  { kind: 'value', name: 'OMC_RALPH_VERIFY_TIMEOUT_SECONDS', feature: 'ralph-verify-reuse' },
+  { kind: 'value', name: 'OMC_RALPH_VERIFY_TIMEOUT_SECONDS', feature: 'ralph-loop' },
   { kind: 'value', name: 'OMC_RUNTIME_CLI_PATH', feature: 'runtime-v2' },
 ];
 

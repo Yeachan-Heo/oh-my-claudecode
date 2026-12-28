@@ -5,6 +5,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawn } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -139,6 +140,28 @@ describe('settings.json switches of the omc commands', () => {
     load({ OMC_CLI_SKIP_PARSE: '1' }, broken, reportError);
     load({}, broken, reportError, ['node', 'omc', '--hook=stop-continuation']);
     expect(reportError).not.toHaveBeenCalled();
+  });
+});
+
+describe('a settings.json that is not a regular file', () => {
+  it.skipIf(process.platform === 'win32')('is reported and not read, so a FIFO does not block the command', () => {
+    const dir = join(root, 'fifo-settings');
+    mkdirSync(dir, { recursive: true });
+    const fifo = join(dir, 'settings.json');
+    execFileSync('mkfifo', [fifo]);
+    // A writer that would unblock a read of the FIFO: with the fix nothing opens it, so the writer waits and is killed below.
+    const writer = spawn('sh', ['-c', 'exec cat > "$1"', 'sh', fifo], { stdio: ['pipe', 'ignore', 'ignore'] });
+    writer.stdin.end(JSON.stringify({ env: { [SWITCH]: '1' } }));
+    try {
+      const reportError = vi.fn();
+      const env: NodeJS.ProcessEnv = {};
+      const loaded = load(env, dir, reportError);
+      expect(loaded.size).toBe(0);
+      expect(env[SWITCH]).toBeUndefined();
+      expect(reportError).toHaveBeenCalledWith(`settings.json could not be read: ${fifo}`);
+    } finally {
+      writer.kill();
+    }
   });
 });
 

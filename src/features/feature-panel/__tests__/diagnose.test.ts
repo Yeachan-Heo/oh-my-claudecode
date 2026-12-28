@@ -1,13 +1,20 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { killProcessTreeSync } from '../../../platform/process-utils.js';
 import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
 import { diagnoseDeps, diagnoseFeature, diagnoseFeatureWith, type DiagnoseDeps } from '../diagnose.js';
 import { defaultDeps, loadPanelWith } from '../panel.js';
 import { FEATURE_REGISTRY } from '../registry.js';
 import type { FeatureEntry, Finding, Registry, SettingEntry } from '../types.js';
+
+vi.mock('../../../platform/process-utils.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../platform/process-utils.js')>()),
+  killProcessTreeSync: vi.fn(() => true),
+}));
 
 const SAVED_KEYS = ['CLAUDE_CONFIG_DIR', 'OMC_CLAUDE_CONFIG_DIR', 'HOME'] as const;
 
@@ -372,7 +379,7 @@ describe('diagnoseFeatureWith', () => {
   });
 
   it('says the hooks of a feature do not run under DISABLE_OMC, as unknown with the step to undo it', async () => {
-    const session = feature({ id: 'session-disabled' });
+    const session = feature({ id: 'session-disabled', hooks: ['code-pointers'] });
     const findings = await diagnoseFeatureWith(
       depsWith({ env: { PATH: '', DISABLE_OMC: '1' }, registry: registryOf([session]) }),
       'session-disabled',
@@ -380,7 +387,7 @@ describe('diagnoseFeatureWith', () => {
     );
     const off = findings.find((finding) => finding.message.includes('DISABLE_OMC'));
     expect(off?.status).toBe('unknown');
-    expect(off?.message).toContain('its hooks do not run');
+    expect(off?.message).toContain('the hooks code-pointers do not run');
     expect(off?.message).toContain('will not work');
     expect(off?.nextStep).toBe('Unset DISABLE_OMC in the shell.');
   });
@@ -431,6 +438,189 @@ describe('diagnoseFeatureWith', () => {
     expect(skipped?.message).toContain('the hooks top-of-mind do not run');
     expect(skipped?.nextStep).toBe('Remove top-of-mind from OMC_SKIP_HOOKS in the shell.');
     expect(JSON.stringify(findings)).not.toContain('unrelated');
+  });
+
+  it('names a browser registered with environment variables, and says to remove that entry first', async () => {
+    writeJson(join(configDir, '.claude.json'), {
+      mcpServers: {
+        'omc-browser': { type: 'stdio', command: 'node', args: ['/plugin/scripts/browser-mcp.mjs', 'run'], env: { OMC_TEST_EXTRA: 'x' } },
+      },
+    });
+    const findings = await diagnoseFeatureWith(depsWith(), 'browser', ctxWith());
+    const registered = problems(findings).find((finding) => finding.message === 'Registered with environment variables.');
+    expect(registered?.nextStep).toContain('claude mcp remove --scope user omc-browser');
+    expect(registered?.nextStep).toContain('first');
+    expect(JSON.stringify(findings)).not.toContain('OMC_TEST_EXTRA');
+  });
+
+  it('tells a switch with a value the shell holds to change it in the shell, not to run enable --force', async () => {
+    const sw = feature({ id: 'shell-value' });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_TEST_SWITCH: 'maybe' }, registry: registryOf([sw]) }),
+      'shell-value',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({ nextStep: 'Change OMC_TEST_SWITCH in the shell to a value listed in docs/HOOKS.md.' }),
+    ]);
+  });
+
+  it('names the project settings file that holds a switch value the registry does not know', async () => {
+    projectSettings('settings.json', { env: { OMC_TEST_SWITCH: 'maybe' } });
+    const sw = feature({ id: 'project-value' });
+    const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '' }, registry: registryOf([sw]) }), 'project-value', ctxWith());
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({ nextStep: 'Change OMC_TEST_SWITCH in .claude/settings.json to a value listed in docs/HOOKS.md.' }),
+    ]);
+  });
+
+  it('kills the process tree of a Windows version probe that is still running when it fails', async () => {
+    vi.mocked(killProcessTreeSync).mockClear();
+    writeFileSync(join(bin, 'omc-test-win.EXE'), '');
+    chmodSync(join(bin, 'omc-test-win.EXE'), 0o755);
+    // A probe that is still running (no exit code, no signal) when it fails: its tree is killed.
+    const child = Object.assign(new EventEmitter(), {
+      pid: 4242,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      stdout: null,
+      stderr: null,
+    });
+    const spawnProgram = (): ChildProcess => {
+      setTimeout(() => child.emit('error', new Error('spawn failed')), 0);
+      return child as unknown as ChildProcess;
+    };
+    const win = feature({ id: 'win', needs: [{ kind: 'program', anyOf: ['omc-test-win'], minVersion: '1.0.0' }] });
+    await diagnoseFeatureWith(
+      depsWith({ platform: 'win32', env: { PATH: bin, PATHEXT: '.EXE' }, spawnProgram, registry: registryOf([win]) }),
+      'win',
+      ctxWith(),
+    );
+    expect(vi.mocked(killProcessTreeSync)).toHaveBeenCalledWith(4242, 'SIGKILL');
+  });
+
+  it('does not kill the process tree of a Windows version probe that has already exited', async () => {
+    vi.mocked(killProcessTreeSync).mockClear();
+    writeFileSync(join(bin, 'omc-test-win.EXE'), '');
+    chmodSync(join(bin, 'omc-test-win.EXE'), 0o755);
+    // A probe that exits with code 0: its PID may now belong to another process, so it is not killed.
+    const child = Object.assign(new EventEmitter(), {
+      pid: 4242,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      stdout: null,
+      stderr: null,
+    });
+    const spawnProgram = (): ChildProcess => {
+      setTimeout(() => {
+        child.exitCode = 0;
+        child.emit('close', 0);
+      }, 0);
+      return child as unknown as ChildProcess;
+    };
+    const win = feature({ id: 'win', needs: [{ kind: 'program', anyOf: ['omc-test-win'], minVersion: '1.0.0' }] });
+    await diagnoseFeatureWith(
+      depsWith({ platform: 'win32', env: { PATH: bin, PATHEXT: '.EXE' }, spawnProgram, registry: registryOf([win]) }),
+      'win',
+      ctxWith(),
+    );
+    expect(vi.mocked(killProcessTreeSync)).not.toHaveBeenCalled();
+  });
+
+  it('reports a program that exits with an error as a version that cannot be read, not as no answer', async () => {
+    if (process.platform === 'win32') return;
+    const program = join(bin, 'omc-test-broken');
+    writeFileSync(program, '#!/bin/sh\necho "omc-test-broken failed" >&2\nexit 1\n');
+    chmodSync(program, 0o755);
+    const broken = feature({ id: 'broken', needs: [{ kind: 'program', anyOf: ['omc-test-broken'], minVersion: '1.0.0' }] });
+    const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: bin }, registry: registryOf([broken]) }), 'broken', ctxWith());
+    expect(findings).toContainEqual(
+      expect.objectContaining({ status: 'unknown', message: 'The version of omc-test-broken could not be read.' }),
+    );
+  });
+
+  it('names a tool group that a feature lists as a need and OMC_DISABLE_TOOLS turns off', async () => {
+    const needing = feature({ id: 'needs-group', needs: [{ kind: 'listed', env: 'OMC_ENABLE_TOOLS', item: 'git' }] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_ENABLE_TOOLS: 'git', OMC_DISABLE_TOOLS: 'git' }, registry: registryOf([needing]) }),
+      'needs-group',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({
+        message: 'git is turned off by OMC_DISABLE_TOOLS in the shell.',
+        nextStep: 'Remove git from OMC_DISABLE_TOOLS in the shell.',
+      }),
+    ]);
+  });
+
+  it('checks the browser profile that OMC_BROWSER_PROFILE names, not the default one', async () => {
+    const cache = join(root, 'ms-playwright', 'firefox-1466');
+    mkdirSync(cache, { recursive: true });
+    writeJson(join(project, '.claude', 'omc.jsonc'), { browser: { profiles: { other: { browser: 'firefox' } } } });
+    const env = {
+      PATH: '',
+      CHROME_PATH: join(root, 'no-browser'),
+      OMC_BROWSER_PROFILE: 'other',
+      PLAYWRIGHT_BROWSERS_PATH: join(root, 'ms-playwright'),
+    };
+    const findings = await diagnoseFeatureWith(depsWith({ env }), 'browser', ctxWith());
+    expect(findings.some((finding) => finding.message.startsWith('Install Chrome'))).toBe(false);
+  });
+
+  it('checks the browser profile that the registered omc-browser entry names, not the default one', async () => {
+    const cache = join(root, 'ms-playwright', 'firefox-1466');
+    mkdirSync(cache, { recursive: true });
+    writeJson(join(project, '.claude', 'omc.jsonc'), { browser: { profiles: { other: { browser: 'firefox' } } } });
+    writeJson(join(configDir, '.claude.json'), {
+      mcpServers: {
+        'omc-browser': { type: 'stdio', command: 'node', args: ['/plugin/scripts/browser-mcp.mjs', 'run', '--profile', 'other'], env: {} },
+      },
+    });
+    const env = { PATH: '', CHROME_PATH: join(root, 'no-browser'), PLAYWRIGHT_BROWSERS_PATH: join(root, 'ms-playwright') };
+    const findings = await diagnoseFeatureWith(depsWith({ env }), 'browser', ctxWith());
+    expect(findings.some((finding) => finding.message.startsWith('Install Chrome'))).toBe(false);
+  });
+
+  it('tells a setting whose config key holds an unknown value to fix the config file', async () => {
+    const pol = feature({ id: 'policy-feature' });
+    const setting: SettingEntry = {
+      kind: 'option',
+      name: 'policy:custom-x',
+      feature: 'policy-feature',
+      title: 'Custom',
+      summary: 'A policy the registry does not name.',
+      switch: { kind: 'command', adapter: 'policy', item: 'custom-x' },
+      whenUnset: { state: 'off' },
+      effects: [],
+    };
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([pol], [setting]) }), 'policy-feature', ctxWith());
+    const custom = problems(findings).find((finding) => finding.message.startsWith('policy:custom-x'));
+    expect(custom?.nextStep).toBe('Fix the config file that holds policy:custom-x, to a value listed in docs/HOOKS.md.');
+  });
+
+  it('warns that a plain shell does not see a value that only settings.json holds, for a feature with a command need', async () => {
+    userSettings({ env: { OMC_TEST_PY: '/usr/bin/python3' } });
+    const gateway = feature({ id: 'gateway', needs: [{ kind: 'command', run: 'omc test gateway start' }] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ registry: registryOf([gateway], [{ kind: 'value', name: 'OMC_TEST_PY', feature: 'gateway' }]) }),
+      'gateway',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({ message: 'OMC_TEST_PY is set in settings.json only; commands in a plain shell do not see it.' }),
+    ]);
+  });
+
+  it('does not warn a both feature that its hooks alone read, from a value in settings.json, when a command needs it', async () => {
+    userSettings({ env: { OMC_TEST_TTL: '30' } });
+    const both = feature({ id: 'both-hooks', surface: 'both', needs: [{ kind: 'command', run: 'omc test both start' }] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ registry: registryOf([both], [{ kind: 'value', name: 'OMC_TEST_TTL', feature: 'both-hooks' }]) }),
+      'both-hooks',
+      ctxWith(),
+    );
+    expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
   });
 
   it('names a tool group that OMC_DISABLE_TOOLS turns off', async () => {

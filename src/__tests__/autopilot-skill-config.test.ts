@@ -102,4 +102,12 @@ describe('autopilot skill config keys', () => {
     expect(SKILL).toContain('Every skipped phase and every ignored key goes into the completion report');
     expect(SKILL).toContain('name the skip in the completion report');
   });
+
+  it('finds the user config under XDG_CONFIG_HOME before the home default in Phase 0', () => {
+    expect(SKILL).toContain('`$XDG_CONFIG_HOME/claude-omc/config.jsonc`, or `~/.config/claude-omc/config.jsonc` when `XDG_CONFIG_HOME` is unset');
+  });
+
+  it('says --workflow keys neither add nor remove stages', () => {
+    expect(SKILL).toContain('these keys do not add or remove stages.');
+  });
 });

@@ -70,10 +70,10 @@ interface Turn {
   readonly kind: TurnKind;
   /** Words of earlier lines that ended without a reply. They are owed again if the turn is given back before claude began it. */
   readonly carried: string | null;
-  /** The callee line this turn answers, as the ears last gave it. Null for the greeting and owner lines. */
-  readonly calleeLine: string | null;
-  /** What the agent is told was heard: the carried words, then the callee line. */
-  readonly heard: string | null;
+  /** The callee line this turn answers, as the ears last gave it. A probe takes the final text when its line ends. Null for the greeting and owner lines. */
+  calleeLine: string | null;
+  /** What the agent is told was heard: the carried words, then the callee line. Follows calleeLine. */
+  heard: string | null;
   go: boolean;
   /** Notes and owner lines given to the agent in this turn. They go back with the turn if claude forgets it. */
   readonly notes: string[];
@@ -137,6 +137,7 @@ class StreamSession implements LiveCall {
   private silenceTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   private maxTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   private handoverTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+  private startTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 
   constructor(
     private readonly deps: StreamDeps,
@@ -176,6 +177,7 @@ class StreamSession implements LiveCall {
   attach(connection: WsConnection): void {
     this.connection = connection;
     this.attached = true;
+    this.startTimer = setTimeout(() => this.fail('twilio: no start message'), this.limits.handoverMs);
     connection.on('message', (text: string) => this.onMessage(text));
     connection.on('close', () => this.onConnectionClosed());
   }
@@ -189,6 +191,7 @@ class StreamSession implements LiveCall {
     if (this.failure !== undefined) throw new Error('the call has failed');
     if (!this.ready) throw new Error('the call is not connected yet');
     if (text.trim() === '') throw new Error('the line is empty');
+    this.silentPeriods = 0;
     this.ownerLines.push(text);
     const turn = this.newTurn('owner', null, null, true);
     turn.text = text;
@@ -217,7 +220,7 @@ class StreamSession implements LiveCall {
       if (turn === head && turn.kind !== 'owner' && turn.sounding && turn.audioSent) {
         lines.push(...spokenLines(turn, heardWords(turn, report)));
       } else if (turn.kind === 'owner') {
-        lines.push(...spokenLines(turn, turn.text));
+        if (turn === head && turn.sounding && turn.audioSent) lines.push(...spokenLines(turn, heardWords(turn, report)));
       } else if (turn.kind === 'answer') {
         this.owed = joinWords(this.owed, turn.heard);
       }
@@ -283,6 +286,7 @@ class StreamSession implements LiveCall {
       return;
     }
     this.ready = true;
+    this.clearStart();
     this.deps.manager.setState(this.callId, 'answered');
     this.line = openStreamLine(connection, streamSid);
     this.maxTimer = setTimeout(() => this.endCall(), this.limits.maxCallMs);
@@ -334,6 +338,7 @@ class StreamSession implements LiveCall {
     this.stopEars();
     this.clearSilence();
     this.clearMax();
+    this.clearStart();
     if (this.attached) this.handoverTimer = setTimeout(() => this.handoverExpired(), this.limits.handoverMs);
     this.connection?.close(code);
   }
@@ -360,6 +365,7 @@ class StreamSession implements LiveCall {
   private onCalleeSpeaking(): void {
     if (this.closed || this.failure !== undefined) return;
     this.calleeSpeaking = true;
+    this.silentPeriods = 0;
     const head = this.queue[0];
     if (head !== undefined && head.kind === 'answer' && head.sounding && head.audioSent) this.cut(head);
     for (const turn of [...this.queue]) {
@@ -392,6 +398,9 @@ class StreamSession implements LiveCall {
     this.silentPeriods = 0;
     const probe = this.queue.find((turn) => turn.kind === 'answer' && !turn.go);
     if (probe !== undefined && sameLine(probe.calleeLine, text)) {
+      // Same words, but the text that ends the line is the one kept: the record and the owed words take it, not the early text.
+      probe.calleeLine = text === '' ? null : text;
+      probe.heard = joinWords(probe.carried, probe.calleeLine);
       probe.go = true;
       this.advance();
     } else {
@@ -568,7 +577,6 @@ class StreamSession implements LiveCall {
   private sendAudio(turn: Turn, pcm: Int16Array): void {
     this.line?.play(pcm);
     turn.audioSent = true;
-    if (turn.kind === 'greeting') this.greetingSpoken = true;
   }
 
   /** The head of the queue goes on the line once it may sound and the stream is up. */
@@ -595,6 +603,7 @@ class StreamSession implements LiveCall {
   /** Twilio has played the turn: it is recorded, the next turn goes on the line, and a farewell ends the call. */
   private played(turn: Turn): void {
     if (this.closed || turn.stopped) return;
+    if (turn.kind === 'greeting') this.greetingSpoken = true;
     this.record(turn, turn.text, false);
     this.drop(turn);
     const farewell = turn.kind === 'answer' && turn.result?.hangup === true;
@@ -658,6 +667,11 @@ class StreamSession implements LiveCall {
     this.silenceTimer = undefined;
   }
 
+  private clearStart(): void {
+    if (this.startTimer !== undefined) clearTimeout(this.startTimer);
+    this.startTimer = undefined;
+  }
+
   private clearMax(): void {
     if (this.maxTimer !== undefined) clearTimeout(this.maxTimer);
     this.maxTimer = undefined;
@@ -665,6 +679,7 @@ class StreamSession implements LiveCall {
 
   private clearTimers(): void {
     this.clearSilence();
+    this.clearStart();
     this.clearMax();
     if (this.handoverTimer !== undefined) clearTimeout(this.handoverTimer);
     this.handoverTimer = undefined;

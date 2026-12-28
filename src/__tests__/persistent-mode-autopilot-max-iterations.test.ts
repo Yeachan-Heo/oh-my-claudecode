@@ -82,7 +82,7 @@ async function stateRootOf(world: World): Promise<string> {
 }
 
 // An active autopilot run in the given session, in the state layout the hooks read.
-async function startAutopilot(world: World, sid: string): Promise<string> {
+async function startAutopilot(world: World, sid: string, projectPath = world.projectRoot): Promise<string> {
   const dir = join(await stateRootOf(world), 'state', 'sessions', sid);
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'autopilot-state.json');
@@ -91,7 +91,7 @@ async function startAutopilot(world: World, sid: string): Promise<string> {
     file,
     JSON.stringify({
       session_id: sid,
-      project_path: world.projectRoot,
+      project_path: projectPath,
       active: true,
       phase: 'execution',
       started_at: now,
@@ -114,14 +114,14 @@ async function startMode(world: World, sid: string, fileName: string, state: Rec
 }
 
 // One Stop through the real hook, with the configured inputs on stdin. The environment is isolated from the caller's OMC_* settings.
-function stop(hook: HookCommand, world: World, sid: string, reentry = false): StopOutput {
+function stop(hook: HookCommand, world: World, sid: string, reentry = false, cwd = world.projectRoot): StopOutput {
   const inherited: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && !key.startsWith('OMC_') && key !== 'DISABLE_OMC') inherited[key] = value;
   }
   const out = execFileSync(hook.command, hook.args, {
     input: JSON.stringify({
-      cwd: world.projectRoot,
+      cwd,
       session_id: sid,
       stop_hook_active: reentry,
       last_assistant_message: '',
@@ -315,4 +315,19 @@ describe.each(HOOKS)('autopilot.maxIterations in the Stop hook: %s', (_label, ho
     expect(out.reason).toContain('[TEAM - Phase: team-exec]');
     expect(out.reason).not.toContain('maxIterations reached');
   }, TIMEOUT);
+});
+
+describe('autopilot.maxIterations read from the project root in the script hook', () => {
+  it('a hook run in a subdirectory reads .claude/omc.jsonc of the repository root', async () => {
+    const world = makeWorld({ project: '{ "autopilot": { "maxIterations": 2 } }' });
+    execFileSync('git', ['init', '-q'], { cwd: world.projectRoot });
+    const subdir = join(world.projectRoot, 'src', 'nested');
+    mkdirSync(subdir, { recursive: true });
+    const sid = 'cap-subdir-root';
+    const file = await startAutopilot(world, sid, subdir);
+    expectResumed(stop(scriptHook, world, sid, false, subdir), 'Iteration 1 of 2');
+    expectResumed(stop(scriptHook, world, sid, false, subdir), 'Iteration 2 of 2');
+    expectReleased(stop(scriptHook, world, sid, false, subdir), 2);
+    expect(readCount(file)).toBe(2);
+  }, 120_000);
 });

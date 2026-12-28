@@ -59,6 +59,15 @@ describe('skills/team/SKILL.md sentinel readiness step', () => {
   });
 });
 
+describe('skills/team/SKILL.md auto-sized N', () => {
+  const skill = readFileSync(new URL('../../../../skills/team/SKILL.md', import.meta.url), 'utf-8');
+
+  it('caps an auto-sized N at team.ops.maxAgents', () => {
+    expect(skill).toContain('N is auto-sized to min(decomposition estimate, `team.ops.maxAgents`)');
+    expect(skill).toContain('the auto-sized N in Phase 2 is capped there too');
+  });
+});
+
 describe('resolveTeamWorkerLimit', () => {
   it('keeps 20 when the key is absent', () => {
     expect(resolveTeamWorkerLimit(undefined)).toStrictEqual({ limit: 20 });

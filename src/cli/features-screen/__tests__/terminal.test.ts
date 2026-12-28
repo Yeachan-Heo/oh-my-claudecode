@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
-import type { Change, ChangeResult, FeatureView, PanelModel, RunFeaturesScreen, ScreenDeps } from '../../../features/feature-panel/types.js';
+import type { Change, ChangeResult, FeatureView, PanelModel, ScreenDeps } from '../../../features/feature-panel/types.js';
 import { stringWidth } from '../../../utils/string-width.js';
 import { canShowScreen, runFeaturesScreen, type ScreenIo } from '../terminal.js';
 
@@ -203,11 +203,6 @@ function expectRestored(session: Session): void {
 const afterScreen = (session: Session): string => session.output.written.slice(session.output.written.lastIndexOf(RESTORED) + RESTORED.length);
 
 describe('runFeaturesScreen', () => {
-  it('has the type that the command expects', () => {
-    const run: RunFeaturesScreen = runFeaturesScreen;
-    expect(run).toBe(runFeaturesScreen);
-  });
-
   it('shows the groups, and gives the terminal back on q', async () => {
     const session = start();
     expect(session.input.isRaw).toBe(true);

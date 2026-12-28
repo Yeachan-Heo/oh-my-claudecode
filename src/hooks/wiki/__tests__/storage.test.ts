@@ -200,6 +200,21 @@ body`);
       expect(parsed!.content).toBe('body');
     });
 
+    it('reads a list whose key line holds only a comment as the list under that key', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+tags: # my tags
+  - t1
+  - t2
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+      expect(parsed!.frontmatter.tags).toEqual(['t1', 't2']);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
+    });
+
     it('reads 007, 1.10 and true in a block list as the text written', () => {
       const parsed = parseFrontmatter(`---
 title: T

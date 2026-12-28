@@ -1184,28 +1184,6 @@ const group: GroupFile = {
       feature: 'channel',
     },
     {
-      kind: 'value',
-      name: 'OMC_CHANNEL_GROUP_ADMINS',
-      feature: 'channel',
-    },
-    {
-      kind: 'option',
-      name: 'OMC_CHANNEL_GROUP_PERSONA',
-      feature: 'channel',
-      title: 'Group chats as one persona',
-      summary: 'Answer each chat as one persona with no tools, and start each turn with the sender name.',
-      // notifications/group-persona.ts groupPersonaEnabled: OMC_CHANNEL_GROUP_PERSONA === "1"
-      switch: { kind: 'env', env: 'OMC_CHANNEL_GROUP_PERSONA', on: '1', off: '0' },
-      whenUnset: { state: 'off' },
-      effects: [
-        {
-          kind: 'less-context',
-          when: 'on',
-          text: 'Each chat turn starts with [<sender>], and the persona reads no project, user or local settings.',
-        },
-      ],
-    },
-    {
       kind: 'option',
       name: 'OMC_CHANNEL_MEDIA',
       feature: 'reply-enabled',
@@ -1396,11 +1374,6 @@ const group: GroupFile = {
     },
     {
       kind: 'value',
-      name: 'OMC_OBSERVER_SLACK_CHANNELS',
-      feature: 'observer',
-    },
-    {
-      kind: 'value',
       name: 'OMC_OBSERVER_MAX_CALLS',
       feature: 'observations',
     },
@@ -1510,12 +1483,12 @@ const group: GroupFile = {
       name: 'OMC_CHANNEL_GROUP_PERSONA',
       feature: 'reply-enabled',
       title: 'Group chat persona',
-      summary: 'Answer chat messages in one Claude session per chat, within a daily run budget.',
+      summary: 'Answer chats in one Claude session per chat, within a daily run budget. Works only on QQ Bot today.',
       // notifications/group-persona.ts groupPersonaEnabled: OMC_CHANNEL_GROUP_PERSONA === "1"
       switch: { kind: 'env', env: 'OMC_CHANNEL_GROUP_PERSONA', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'costs-money', when: 'on', text: 'Each chat message that no reply or route covers is one Claude run.' },
+        { kind: 'costs-money', when: 'on', text: 'Each QQ message that no reply or route covers, and each scheduled job, is one Claude run.' },
         { kind: 'runs-program', when: 'on', text: 'The reply listener starts claude --print for each such message.' },
         { kind: 'sends-data', when: 'on', text: 'Each answer is sent back to the chat it came from.' },
         { kind: 'writes-files', when: 'on', text: 'Each chat keeps its session records and work folder in the OMC state directory.' },
@@ -1602,11 +1575,6 @@ const group: GroupFile = {
     },
     {
       kind: 'value',
-      name: 'OMC_CLICKCLACK_WORKSPACE',
-      feature: 'clickclack',
-    },
-    {
-      kind: 'value',
       name: 'OMC_DISCORD_MENTION',
       feature: 'discord',
     },
@@ -1665,6 +1633,146 @@ const group: GroupFile = {
       name: 'OMC_TELEGRAM_NOTIFIER_UID',
       feature: 'telegram',
     },
+    {
+      kind: 'value',
+      name: 'OMC_CLICKCLACK_HOME_CHANNEL',
+      feature: 'clickclack',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_CLICKCLACK_TOKEN',
+      feature: 'clickclack',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_CLICKCLACK_URL',
+      feature: 'clickclack',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_CLICKCLACK_WORKSPACE',
+      feature: 'clickclack',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_NEXTCLOUD_TALK_HOST',
+      feature: 'nextcloud-talk',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_NEXTCLOUD_TALK_PORT',
+      feature: 'nextcloud-talk',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_NEXTCLOUD_TALK_ROOM',
+      feature: 'nextcloud-talk',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_NEXTCLOUD_TALK_SECRET',
+      feature: 'nextcloud-talk',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_NOSTR_HOME_CHANNEL',
+      feature: 'nostr',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_NOSTR_RELAYS',
+      feature: 'nostr',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_QQBOT_APP_ID',
+      feature: 'qqbot',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_QQBOT_CLIENT_SECRET',
+      feature: 'qqbot',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_QQBOT_HOME_CHANNEL',
+      feature: 'qqbot',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_QQBOT_TOKEN_URL',
+      feature: 'qqbot',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SYNOLOGY_CHAT_PORT',
+      feature: 'synology-chat',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SYNOLOGY_CHAT_TOKEN',
+      feature: 'synology-chat',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SYNOLOGY_CHAT_WEBHOOK_URL',
+      feature: 'synology-chat',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TLON_SHIP',
+      feature: 'tlon',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TLON_TARGET',
+      feature: 'tlon',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TLON_URL',
+      feature: 'tlon',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TWITCH_HOST',
+      feature: 'twitch',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TWITCH_NICK',
+      feature: 'twitch',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TWITCH_PORT',
+      feature: 'twitch',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TWITCH_TOKEN',
+      feature: 'twitch',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_ZALO_BOT_HOST',
+      feature: 'zalo-bot',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_ZALO_BOT_PORT',
+      feature: 'zalo-bot',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_ZALO_BOT_SECRET',
+      feature: 'zalo-bot',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_ZALO_BOT_TOKEN',
+      feature: 'zalo-bot',
+    },
   ],
   internal: [
     {
@@ -1674,6 +1782,10 @@ const group: GroupFile = {
     {
       name: 'OMC_DAILY_CHAIN_LIMIT',
       reason: 'The daily cap on chain links, read in src/hooks/session-end/guardrails.ts (dailyChainLimit) and used by the factory listener in src/factory/listener.ts; no panel feature starts a factory chain, so it has no switch to sit under.',
+    },
+    {
+      name: 'OMC_OBSERVER_SLACK_CHANNELS',
+      reason: 'Read only by scripts/observe-live-probe.mjs; the observer takes its Slack channels from the source saved by omc observe slack add, not from this variable.',
     },
   ],
 };

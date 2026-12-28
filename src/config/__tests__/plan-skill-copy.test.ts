@@ -67,6 +67,12 @@ describe("plan skill copy rules", () => {
     expect(copySection).toContain("another file holds the name");
   });
 
+  it("lets the plan copy through the planning boundary, and only that write", () => {
+    expect(copySection).toContain("This copy is the one write the planning boundary allows.");
+    expect(skill).toContain("The only exception is the plan copy under `planOutput`");
+    expect(skill).toContain("plus the plan copy under `planOutput`");
+  });
+
   it("has example rows", () => {
     expect(exampleRows.length).toBeGreaterThanOrEqual(5);
   });

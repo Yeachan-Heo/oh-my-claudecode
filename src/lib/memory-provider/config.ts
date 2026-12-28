@@ -137,7 +137,7 @@ function isSubmoduleLink(gitFile: string): boolean {
  * from project settings (GIT_WORK_TREE) would move the root to a subdirectory, so the file of a repository would pass
  * as outside it.
  */
-function projectRootOf(cwd: string): string {
+export function projectRootOf(cwd: string): string {
   const start = realpathSync(cwd);
   let dir = start;
   let submodule: string | null = null;

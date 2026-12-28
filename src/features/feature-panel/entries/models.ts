@@ -793,9 +793,6 @@ const settings: SettingEntry[] = [
   val('omc-jsonc:agents.writer.model', 'agent-models'),
   val('omc-jsonc:companyContext.tool', 'company-context'),
   val('omc-jsonc:companyContext.onError', 'company-context'),
-
-  // Twitch notifications (feature twitch).
-  val('OMC_TWITCH_TOKEN', 'twitch'),
 ];
 
 const group: GroupFile = {
@@ -817,8 +814,6 @@ const group: GroupFile = {
     { name: 'OMC_PROVIDER_API_KEY_FILE', reason: 'Test-only key file, read only together with a loopback base URL.' },
     { name: 'OMC_PROVIDER_PROXY_TEST_UPSTREAM', reason: 'Test-only upstream address for the proxy tests.' },
     { name: 'OMC_PROVIDER_AGENT_ROLES', reason: 'Set to 1 by the provider launcher (settings.cjs) when the account pool is enabled and an account lists roles; the user sets the roles, not this variable.' },
-    { name: 'OMC_WHATSAPP_CLOUD', reason: 'Switches on the WhatsApp Cloud adapter, read by isAdapterActivated in src/notifications/platforms/registry.ts; the panel has no WhatsApp Cloud feature to put the switch under, so it stays a variable set by hand.' },
-    { name: 'OMC_WHATSAPP_CLOUD_ACCESS_TOKEN', reason: 'Bearer token of the WhatsApp Cloud Graph API, read by src/notifications/platforms/whatsapp-cloud.ts and checked by scripts/notify-probe.mjs; it is a credential set by hand, with no WhatsApp Cloud feature in the panel to show it under.' },
   ],
 };
 

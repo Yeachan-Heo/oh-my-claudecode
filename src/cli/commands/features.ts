@@ -507,8 +507,15 @@ async function change(intent: Intent): Promise<void> {
   const after = switchAfter(deps, intent.target);
   // The state the change leads to: its own state, or for a reset the code default (unknown when it depends on something else).
   const wanted = intent.to === 'reset' ? defaultStateOf(deps, intent.target) : intent.to;
-  if (after === undefined || wanted === undefined || after.state === wanted) return;
-  reportKeptBy(deps, intent, after, wanted);
+  if (after === undefined || wanted === undefined) return;
+  if (after.state !== wanted) {
+    reportKeptBy(deps, intent, after, wanted);
+    return;
+  }
+  // A mode that was asked for is compared too: a shell or file value can keep another mode on.
+  if (intent.mode !== undefined && after.mode !== intent.mode) {
+    say(`${intent.label}: the mode is ${after.mode ?? 'not set'}, not ${intent.mode}, from ${SOURCE_TEXT[after.source]}.`);
+  }
 }
 
 interface FeatureChangeOptions {
@@ -685,7 +692,8 @@ export function featuresCommand(): Command {
     .option('--json', 'Output as JSON')
     .option('--group <id>', 'Only the features of one group')
     .option('--on', 'Only the features that are on')
-    .action((options: ListOptions) => run(() => list(options)));
+    // The options of `omc features` stop at the subcommand name, so `omc features --json list` gives them to list here.
+    .action((options: ListOptions, command: Command) => run(() => list({ ...command.parent?.opts(), ...options })));
 
   cmd
     .command('show <id>')
@@ -741,6 +749,8 @@ export function featuresCommand(): Command {
     .option('--group <id>', 'Only the features of one group')
     .option('--on', 'Only the features that are on')
     .action((options: ListOptions) => run(() => features(options)));
+  // commander adds no `help` subcommand to a command with an action, so it is enabled here.
+  cmd.helpCommand(true);
 
   // The subcommands keep commander's default, which ignores an extra operand; each one refuses it as the parent does.
   for (const sub of cmd.commands) sub.allowExcessArguments(false);

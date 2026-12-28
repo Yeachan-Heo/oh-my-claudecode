@@ -4,9 +4,9 @@ import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isAdapterActivated, platformAdapter, platformSwitchName } from '../../../notifications/platforms/registry.js';
 import { ADAPTERS } from '../adapters/index.js';
-import { FEATURE_REGISTRY, buildRegistry, variableOf } from '../registry.js';
+import { FEATURE_REGISTRY, buildRegistry, loadedBySettings, variableOf } from '../registry.js';
 import { loadPanelWith, type PanelDeps } from '../panel.js';
-import type { FeatureEntry, FeatureView, GroupFile, Source } from '../types.js';
+import type { FeatureEntry, FeatureView, GroupFile, SettingEntry, Source } from '../types.js';
 
 // The reader's answer is set by each test. `null` means the reader does not know.
 const reader = vi.hoisted(() => ({ answer: null as null | { on: boolean; source: Source } }));
@@ -222,5 +222,120 @@ describe('state of a switch whose reader may not know', () => {
 
     reader.answer = { on: true, source: 'other-file' };
     expect(viewOf('reader-off')).toMatchObject({ state: 'on', source: 'other-file' });
+  });
+});
+
+describe('a settings.json value counts for omc only when omc loads that value', () => {
+  const owner: FeatureEntry = { ...sampleFeature('owner', 'OMC_LOADED_SWITCH'), surface: 'cli' };
+  const registry = buildRegistry(sampleFiles([owner]));
+
+  it('loads a value the registry knows, and not one it does not know', () => {
+    expect(loadedBySettings(registry, 'OMC_LOADED_SWITCH', '1')).toBe(true);
+    expect(loadedBySettings(registry, 'OMC_LOADED_SWITCH', 'yes')).toBe(false);
+  });
+});
+
+describe('a value that a session need reads by the session', () => {
+  const sessionReader: FeatureEntry = {
+    ...sampleFeature('session-reader', 'OMC_SESSION_SWITCH'),
+    surface: 'cli',
+    needs: [{ kind: 'env', anyOf: ['OMC_SESSION_VALUE'], readBy: 'session' }],
+  };
+  const value: SettingEntry = { kind: 'value', name: 'OMC_SESSION_VALUE', feature: 'session-reader' };
+  const registry = buildRegistry([{ features: [sessionReader], settings: [value], internal: [] }]);
+
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-session-value-panel-'));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  it('is shown as set when only the project file holds it', () => {
+    writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_SESSION_VALUE: 'x' } }));
+    const view = loadPanelWith({ registry, env: {}, cwd: home, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === 'session-reader',
+    );
+    expect(view?.settings).toContainEqual(expect.objectContaining({ name: 'OMC_SESSION_VALUE', isSet: true }));
+  });
+});
+
+describe('a list item that OMC_DISABLE_TOOLS names', () => {
+  const tool: FeatureEntry = {
+    ...sampleFeature('disabled-tool', undefined),
+    switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'web' },
+  };
+  const registry = buildRegistry(sampleFiles([tool]));
+
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-disabled-tool-panel-'));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  it('is off with the note, and the panel may still write it', () => {
+    const view = loadPanelWith({ registry, env: { OMC_DISABLE_TOOLS: 'web' }, cwd: home, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === 'disabled-tool',
+    );
+    expect(view).toMatchObject({ state: 'off', canToggle: true, note: 'Turned off by OMC_DISABLE_TOOLS.' });
+  });
+});
+
+describe('a command switch whose variable holds a value the registry does not know', () => {
+  const command: FeatureEntry = {
+    ...sampleFeature('command-feature', undefined),
+    switch: { kind: 'command', adapter: 'policy', env: { env: 'OMC_COMMAND_FEATURE', on: '1', off: '0' } },
+  };
+  const registry = buildRegistry(sampleFiles([command]));
+  const adapters = {
+    ...ADAPTERS,
+    policy: { read: () => ({ state: 'on' as const }), apply: async () => ({ ok: true, message: '' }) },
+  };
+
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-command-custom-panel-'));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  const stateWith = (value: string): unknown =>
+    loadPanelWith({ registry, env: { OMC_COMMAND_FEATURE: value }, cwd: home, home, adapters }).features.find(
+      (candidate) => candidate.id === 'command-feature',
+    )?.state;
+
+  it('is custom, also when the adapter has the feature registered', () => {
+    expect(stateWith('weird')).toBe('custom');
+    // Control: a value the registry knows keeps the registration as the state.
+    expect(stateWith('1')).toBe('on');
   });
 });

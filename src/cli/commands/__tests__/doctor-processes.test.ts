@@ -164,7 +164,7 @@ describe('omc doctor processes', () => {
     expect(JSON.parse(logged[0])).toMatchObject({ recording: true, processes: [], notes: [] });
   });
 
-  it('lists a record whose registering process is alive as running and stops nothing', async () => {
+  it.skipIf(process.platform === 'win32')('lists a record whose registering process is alive as running and stops nothing', async () => {
     const child = liveChild();
     expect(registerOwned({ pid: child.pid!, kind: 'lsp', group: false })).not.toBeNull();
     const code = await doctorProcessesCommand({ json: true });
@@ -255,6 +255,19 @@ describe('omc doctor processes', () => {
     expect(endedNow(pid)).toBe(false);
   });
 
+  it.skipIf(process.platform === 'win32')('stops the orphan although a gone record carries the same pid', async () => {
+    const { pid } = registerAsOrphan('plain', 'lsp', false);
+    const record = recordAt(home, pid);
+    writeFileSync(recordPath(home, randomUUID()), JSON.stringify({ ...record.value, processStart: '0' }));
+    expect(listOwned().processes.filter((p) => p.pid === pid).map((p) => p.state).sort()).toEqual(['gone', 'orphan']);
+
+    const code = await doctorProcessesCommand({ stop: String(pid) });
+
+    expect(code).toBe(0);
+    expect(await waitEnded(pid)).toBe(true);
+    expect(recordFiles(home)).toHaveLength(1);
+  });
+
   it.skipIf(process.platform === 'win32')('refuses a group record whose pid does not lead its own group', async () => {
     // A plain child is in the group of this test process, not in a group of its own, so it must not be signalled as a group.
     const { pid } = registerAsOrphan('plain', 'council', true);
@@ -286,7 +299,7 @@ describe('omc doctor processes', () => {
     expect(kill).not.toHaveBeenCalled();
   });
 
-  it('keeps a record whose registering process is pid 1, as in a container', async () => {
+  it.skipIf(process.platform === 'win32')('keeps a record whose registering process is pid 1, as in a container', async () => {
     const child = liveChild();
     const registration = registerOwned({ pid: child.pid!, kind: 'lsp', group: false });
     expect(registration).not.toBeNull();

@@ -37,7 +37,9 @@ class FishConnection implements FishSocket {
   }
 
   onClose(listener: () => void): void {
-    this.connection.on('close', listener);
+    // A connection that has already closed emits no more close events, so the listener is called on the next turn.
+    if (this.connection.isOpen) this.connection.on('close', listener);
+    else queueMicrotask(listener);
   }
 
   close(): void {

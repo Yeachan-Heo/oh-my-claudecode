@@ -18,7 +18,7 @@ const APPLY_TIMEOUT_MS = 120_000;
 const APPLY_MAX_OUTPUT_BYTES = 1024 * 1024;
 
 // Fixed sentences only: the panel never prints a value read from the config file.
-const NOTE = {
+export const NOTE = {
   unreadable: 'The claude config file cannot be read.',
   transport: 'Registered with a transport other than stdio.',
   variables: 'Registered with environment variables.',
@@ -60,6 +60,24 @@ function readUserEntry(): ConfigEntry | null {
   }
   const config = JSON.parse(text) as { mcpServers?: Record<string, ConfigEntry> } | null;
   return config?.mcpServers?.[SERVER_NAME] ?? null;
+}
+
+/**
+ * The profile the registered omc-browser entry runs with: the value after --profile in its args. Undefined when no entry names one,
+ * or when the claude config file cannot be read.
+ */
+export function registeredBrowserProfile(): string | undefined {
+  let entry: ConfigEntry | null;
+  try {
+    entry = readUserEntry();
+  } catch {
+    return undefined;
+  }
+  const args = entry?.args;
+  if (!Array.isArray(args)) return undefined;
+  const index = args.indexOf('--profile');
+  const name = index === -1 ? undefined : args[index + 1];
+  return typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined;
 }
 
 /** Classifies the entry the way `enable` writes it: `node <script> run [--profile <name>]`, stdio, no variables. */

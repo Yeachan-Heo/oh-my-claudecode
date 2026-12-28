@@ -118,6 +118,8 @@ class Reply {
   notesFrom = 0;
   ownerLines: string[] = [];
   previousHeard: string | undefined = undefined;
+  /** Set when callee words came in while the reply was in progress: its hang-up does not end the call. */
+  hangupCancelled = false;
 
   /**
    * `heard` is what the callee said for this reply, or null for the greeting. `opening` marks the greeting itself, which is
@@ -160,6 +162,8 @@ class FastSession implements LiveCall {
   private speaking = false;
   /** Set when Twilio's off event came after the last text sent; cleared when text goes out or the agent speaks again. */
   private offAfterText = false;
+  /** Set when Twilio's on event came after the first text of the current reply or owner line. */
+  private speechSeenAfterText = false;
   /** Estimated end of the agent's speech, used when Twilio does not report it. */
   private speechDeadline = 0;
   private speechTimer: ReturnType<typeof setTimeout> | undefined = undefined;
@@ -173,6 +177,8 @@ class FastSession implements LiveCall {
    * speaks first.
    */
   private hangupPending = false;
+  /** Set while the call is being ended. Owner lines are refused then, because the record is being written. */
+  private ending = false;
 
   constructor(
     private readonly manager: LiveCallWriter,
@@ -210,6 +216,7 @@ class FastSession implements LiveCall {
   /** Says the owner's line on the call. The line is a turn of its own: a reply in progress is closed before it. */
   say(text: string): void {
     if (this.closed) throw new Error('the call has ended');
+    if (this.ending) throw new Error('the call is ending');
     if (this.failure !== undefined) throw new Error('the call is switching to classic: say the line again in a moment');
     if (!this.ready) throw new Error('the call is not connected yet');
     if (text.trim() === '') throw new Error('the line is empty');
@@ -218,8 +225,11 @@ class FastSession implements LiveCall {
     if (current !== undefined) this.stop(current, true);
     this.flushUnrecorded();
     this.greetingOpen = false;
+    this.openingOwed = false;
+    this.silentPeriods = 0;
     this.ownerLines.push(text);
     this.offAfterText = false;
+    this.speechSeenAfterText = false;
     this.send({ type: 'text', token: text, last: true, interruptible: false });
     this.extendSpeech(text.length);
     this.manager.recordTurn(this.callId, [{ who: 'owner', text }]);
@@ -299,7 +309,12 @@ class FastSession implements LiveCall {
     const text = voicePrompt.trim();
     // Any words of the callee keep the call open: a farewell that the callee answers is not the end.
     if (text !== '') this.cancelHangup();
-    if (!last || text === '' || this.closed || this.failure !== undefined) return;
+    if (!last || text === '' || this.closed) return;
+    if (this.failure !== undefined) {
+      // After a failure no agent answers: the callee's words wait for the close, which hands them back as unanswered.
+      this.owed = joinWords(this.owed, text);
+      return;
+    }
     this.silentPeriods = 0;
     const agent = this.agent;
     if (agent === undefined) {
@@ -342,10 +357,17 @@ class FastSession implements LiveCall {
   private onSpeaking(on: boolean): void {
     if (on) {
       this.speaking = true;
+      this.speechSeenAfterText = true;
       this.offAfterText = false;
       this.extendSpeech(0);
     } else {
       this.speaking = false;
+      // An off event with no on event since the last first text belongs to an earlier line, which Twilio reports late.
+      // The estimate ends that speech, so the call is neither cut in the grace time nor left without an end.
+      if (!this.speechSeenAfterText) {
+        this.refresh();
+        return;
+      }
       this.offAfterText = true;
       this.stopSpeech();
       // A farewell keeps its lines unrecorded through the grace time, so an interrupt that follows can cut them.
@@ -420,7 +442,7 @@ class FastSession implements LiveCall {
     if (reply.sent === '') this.recordReply(reply, false);
     else this.unrecorded = reply;
     // The greeting cannot end the call: a hang-up is read only from a reply to the callee.
-    if (reply.result?.hangup === true && !reply.opening) this.hangupPending = true;
+    if (reply.result?.hangup === true && !reply.opening && !reply.hangupCancelled) this.hangupPending = true;
     this.endAfterFarewell();
     this.refresh();
   }
@@ -432,7 +454,10 @@ class FastSession implements LiveCall {
   }
 
   private sendToken(reply: Reply, token: string): void {
-    if (reply.firstSentAt === undefined) reply.firstSentAt = Date.now();
+    if (reply.firstSentAt === undefined) {
+      reply.firstSentAt = Date.now();
+      this.speechSeenAfterText = false;
+    }
     if (reply.openingAsked) this.greetingOpen = false;
     reply.sent += token;
     this.offAfterText = false;
@@ -509,7 +534,11 @@ class FastSession implements LiveCall {
     if (!this.hangupPending || this.speaking || this.speechTimer !== undefined) return;
     this.hangupPending = false;
     this.flushUnrecorded();
-    void this.manager.end(this.callId).catch(() => undefined);
+    this.ending = true;
+    void this.manager.end(this.callId).catch(() => {
+      // A failed hang-up leaves the call open, so owner lines are accepted again.
+      this.ending = false;
+    });
   }
 
   /** Drops a pending hang-up: a callee or owner line, an interrupt, a failure or the close of the call. */
@@ -517,6 +546,8 @@ class FastSession implements LiveCall {
     this.hangupPending = false;
     if (this.hangupTimer !== undefined) clearTimeout(this.hangupTimer);
     this.hangupTimer = undefined;
+    // Words that came in while a reply is in progress mean its hang-up does not end the call.
+    if (this.turn !== undefined) this.turn.hangupCancelled = true;
   }
 
   /** The greeting is recorded without timing: the time spent dialling before the callee answers is not a turn. */
@@ -542,7 +573,8 @@ class FastSession implements LiveCall {
     this.failure = failure;
     this.cancelHangup();
     const turn = this.turn;
-    if (turn !== undefined) this.stop(turn, false);
+    // The spoken text is closed with its last token, so the end message comes after it.
+    if (turn !== undefined) this.stop(turn, true);
     this.stopSpeech();
     this.clearSilence();
     this.settleFailure();
@@ -566,7 +598,11 @@ class FastSession implements LiveCall {
     if (this.closed || failure === undefined) return;
     const state = this.manager.get(this.callId).state;
     if (state === 'completed' || state === 'failed') return;
-    this.manager.setState(this.callId, 'failed', { failure: `fast: ${failure}` });
+    try {
+      this.manager.setState(this.callId, 'failed', { failure: `fast: ${failure}` });
+    } catch (error) {
+      console.error(`[omc-voice] fast call ${this.callId} not marked failed: ${reason(error)}`);
+    }
     // A failed hangup leaves the call failed, as the manager documents.
     void this.manager.end(this.callId).catch(() => undefined);
   }

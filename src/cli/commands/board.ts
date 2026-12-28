@@ -111,6 +111,10 @@ export function boardCommand(): Command {
     .description('Run the pending tasks one session at a time within a USD budget. Asks first unless --yes; needs --yes without a terminal')
     .requiredOption('--max-usd <n>', 'the budget for this run in USD; a positive number')
     .option('--yes', 'start without asking')
+    .addHelpText('after', `
+Notes:
+  verify runs after each session, in the same checkout: it runs the code the session may have changed.
+  Closing the terminal stops the run, also under nohup. The project's and local permission rules apply to each session.`)
     .action((options: { maxUsd: string; yes?: boolean }) => run(undefined, async () => {
       const maxUsd = parseMaxUsd(options.maxUsd);
       if (maxUsd === null) {

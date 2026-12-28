@@ -376,6 +376,16 @@ describe('fluxEars', () => {
       expect(rec.calls).toEqual([]);
     });
 
+    it('does not fail after a pause in the audio as long as the limit', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec, { idleTimeoutMs: 200 });
+      ears.hear(new Uint8Array(160).fill(1));
+      await sleep(300);
+      ears.hear(new Uint8Array(160).fill(1));
+      await settle();
+      expect(rec.calls).toEqual([]);
+    });
+
     it('does not fail while no audio is sent', async () => {
       const rec = recorder();
       await openEars(rec, { idleTimeoutMs: 100 });
@@ -397,6 +407,17 @@ describe('fluxEars', () => {
   });
 
   describe('Nova-3 words at turn ends', () => {
+    it('takes Nova-3 words that end at the turn end despite float rounding of the result end', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec, { finalizeWaitMs: 100 });
+      feed(ears, 1);
+      // 0.7 + 0.1 is 0.7999999999999999 in floating point: the interim result ends just before 0.8.
+      words.say(0, 0.7 + 0.1, 'dzień');
+      fluxPeer().send(turnAt('EndOfTurn', 'Dzień dobry', 0.8));
+      await waitUntil(() => rec.calls.length === 1, 1000);
+      expect(rec.calls).toEqual(['ended:dzień']);
+    });
+
     it('takes the turn end text from the final result once it covers the turn', async () => {
       const rec = recorder();
       const ears = await openEars(rec);

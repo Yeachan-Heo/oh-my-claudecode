@@ -7,7 +7,7 @@
 
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { basename, dirname, join, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import type {
   FactcheckPolicy,
@@ -122,12 +122,13 @@ function realPathOf(absPath: string, hops = 0): string {
 }
 
 /**
- * Forms a claimed path is matched in: as written, with `~` and `$HOME` spellings
- * expanded and resolved against the runtime cwd, and with symlinks followed.
+ * Forms a claimed path is matched in: as written (an absolute one resolved first, so its doubled or `/./` separators are normalised
+ * before it is compared), with `~` and `$HOME` spellings expanded and resolved against the runtime cwd, and with symlinks followed.
  */
 function pathForms(pathStr: string, baseDir: string): string[] {
   const resolved = resolve(baseDir, expandSpellings(pathStr));
-  return [pathStr, resolved, realPathOf(resolved)];
+  const written = isAbsolute(pathStr) ? resolve(pathStr) : pathStr;
+  return [written, resolved, realPathOf(resolved)];
 }
 
 /**
@@ -155,9 +156,12 @@ function projectDirsOf(baseDir: string): string[] {
   return [dir, realPathOf(dir)];
 }
 
-/** Backslashes read as forward slashes, so a Windows spelling matches the `/`-spelled fragments. */
+/**
+ * Where `\` is the separator (Windows), backslashes read as forward slashes, so a Windows spelling matches the `/`-spelled fragments.
+ * On POSIX a backslash is an ordinary name character and is left as it is.
+ */
 function forwardSlashes(text: string): string {
-  return text.replace(/\\/g, '/');
+  return sep === '\\' ? text.replace(/\\/g, '/') : text;
 }
 
 /**

@@ -1209,20 +1209,7 @@ const file: GroupFile = {
     { kind: 'value', name: 'OMC_X_MODEL', feature: 'tools-x' },
   ],
 
-  internal: [
-    {
-      name: 'OMC_WHATSAPP_CLOUD_HOST',
-      reason: 'Address the WhatsApp Cloud webhook listener binds to, read at src/notifications/platforms/whatsapp-cloud.ts:67 (default 127.0.0.1); the panel has no WhatsApp Cloud feature to show it under, so it stays a variable set by hand.',
-    },
-    {
-      name: 'OMC_WHATSAPP_CLOUD_PHONE_NUMBER_ID',
-      reason: 'Phone number id of the WhatsApp Cloud sender that src/notifications/platforms/whatsapp-cloud.ts:60 puts in the Graph API request path; the panel has no WhatsApp Cloud feature to show it under, so it stays a variable set by hand.',
-    },
-    {
-      name: 'OMC_WHATSAPP_CLOUD_PORT',
-      reason: 'Port of the WhatsApp Cloud webhook listener, read at src/notifications/platforms/whatsapp-cloud.ts:58 (default 8652); the panel has no WhatsApp Cloud feature to show it under, so it stays a variable set by hand.',
-    },
-  ],
+  internal: [],
 };
 
 export default file;

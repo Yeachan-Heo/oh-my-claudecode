@@ -4,6 +4,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -19,6 +20,13 @@ vi.mock('../../../lib/worktree-paths.js', async importOriginal => {
 
 let root: string;
 let projectDir: string;
+
+function git(cwd: string, args: string[]): void {
+  execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', ...args], {
+    cwd,
+    stdio: 'ignore',
+  });
+}
 
 function writeUserGuards(factcheck: unknown): void {
   const dir = join(root, 'config', 'claude-omc');
@@ -56,7 +64,9 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'factcheck-strict-'));
   projectDir = join(root, 'my-app');
   mkdirSync(projectDir);
+  // The user config lives under XDG_CONFIG_HOME on POSIX and under APPDATA on Windows.
   vi.stubEnv('XDG_CONFIG_HOME', join(root, 'config'));
+  vi.stubEnv('APPDATA', join(root, 'config'));
   // loadConfig reads the project file from process.cwd(); keep it on the temp project.
   vi.spyOn(process, 'cwd').mockReturnValue(projectDir);
 });
@@ -104,6 +114,34 @@ describe('guards.factcheck.strict_project_patterns', () => {
   it('an empty list does not probe git for the project root', () => {
     expect(modeOf({ mode: 'manual', strict_project_patterns: [] })).toBe('manual');
     expect(getWorktreeRoot).not.toHaveBeenCalled();
+  });
+
+  it('a workspace inside a git repository is judged by the repository root name', () => {
+    git(projectDir, ['init', '-q']);
+    const workspace = join(projectDir, 'sub');
+    mkdirSync(workspace);
+    writeUserGuards({ mode: 'manual', strict_project_patterns: ['my-*'] });
+
+    expect(runFactcheck(claimsFor(workspace), { workspace }).mode).toBe('strict');
+  });
+
+  it('a workspace outside git is judged by its own directory name', () => {
+    const workspace = join(projectDir, 'sub');
+    mkdirSync(workspace);
+    writeUserGuards({ mode: 'manual', strict_project_patterns: ['my-*'] });
+
+    expect(runFactcheck(claimsFor(workspace), { workspace }).mode).toBe('manual');
+  });
+
+  it('a git worktree is judged by its own root name, not the name of the main repository', () => {
+    git(projectDir, ['init', '-q']);
+    git(projectDir, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    const worktree = join(root, 'my-wt');
+    git(projectDir, ['worktree', 'add', '-q', '--detach', worktree]);
+    writeUserGuards({ mode: 'manual', strict_project_patterns: ['my-wt'] });
+
+    expect(runFactcheck(claimsFor(worktree), { workspace: worktree }).mode).toBe('strict');
+    expect(runFactcheck(claimsFor(projectDir), { workspace: projectDir }).mode).toBe('manual');
   });
 
   it('omc factcheck --claims runs the same mode selection', () => {
