@@ -502,6 +502,18 @@ describe('diagnoseFeatureWith', () => {
     ]);
   });
 
+  it('says a project-file value the registry does not know before the note about the file', async () => {
+    projectSettings('settings.json', { env: { OMC_TEST_SWITCH: 'maybe' } });
+    const both = feature({ id: 'project-both-value', surface: 'both' });
+    const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '' }, registry: registryOf([both]) }), 'project-both-value', ctxWith());
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({
+        message:
+          'project-both-value holds a value the registry does not know; set in .claude/settings.json. omc commands do not read the project settings file; they read settings.json and the shell.',
+      }),
+    ]);
+  });
+
   it('names the project settings file that holds a value the registry does not know, for a command switch', async () => {
     projectSettings('settings.json', { env: { OMC_TEST_SWITCH: 'maybe' } });
     const command = feature({

@@ -436,7 +436,8 @@ export function installWorktreeRootAgents(
 /**
  * Restore or remove a managed worktree-root AGENTS.md when it is still unchanged.
  * If a worker edited AGENTS.md, leave it and report agents_dirty so cleanup can
- * preserve the worktree instead of overwriting user changes.
+ * preserve the worktree instead of overwriting user changes. A link is kept only
+ * while it still points at the original target; any other link is agents_dirty.
  */
 export function restoreWorktreeRootAgents(
   teamName: string,
@@ -461,30 +462,37 @@ export function restoreWorktreeRootAgents(
 
   const agentsPath = join(resolvedWorktreePath, 'AGENTS.md');
   validateResolvedPath(agentsPath, resolvedWorktreePath);
-  const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
+  // lstat before any branch: a link is judged by its own target and is never read through or replaced.
+  const agentsStat = lstatSync(agentsPath, { throwIfNoEntry: false });
+  const linkTarget = agentsStat?.isSymbolicLink() ? readlinkSync(agentsPath) : undefined;
+  if (linkTarget !== undefined && linkTarget !== backup.originalLink) {
+    return { restored: false, reason: 'agents_dirty' };
+  }
+  const currentContent = agentsStat && linkTarget === undefined ? readFileSync(agentsPath, 'utf-8') : undefined;
 
   const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? '');
   if (currentContent !== undefined && currentContent !== backup.installedContent && !isPartialInstallOriginal) {
     return { restored: false, reason: 'agents_dirty' };
   }
 
-  if (backup.originalLink !== undefined) {
-    // A link left by an interrupted install already points at the original target: keep it and never write through it.
-    const agentsStat = lstatSync(agentsPath, { throwIfNoEntry: false });
-    const linkTarget = agentsStat?.isSymbolicLink() ? readlinkSync(agentsPath) : undefined;
-    if (linkTarget !== backup.originalLink) {
+  // A link that still points at the original target, left by an interrupted install, is kept and never written through.
+  if (linkTarget === undefined) {
+    if (backup.originalLink !== undefined) {
       if (agentsStat) unlinkSync(agentsPath);
       try {
         symlinkSync(backup.originalLink, agentsPath);
-      } catch {
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code ?? 'unknown';
+        process.stderr.write(`[omc] warning: could not recreate worktree AGENTS.md link to ${backup.originalLink}: ${code}\n`);
         // No permission to create links (e.g. Windows): restore the content as a plain file instead.
         if (backup.hadOriginal) writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
       }
+    } else if (backup.hadOriginal) {
+      // Content already equal to the original needs no write.
+      if (!isPartialInstallOriginal) writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
+    } else if (agentsStat) {
+      unlinkSync(agentsPath);
     }
-  } else if (backup.hadOriginal) {
-    writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
-  } else if (existsSync(agentsPath)) {
-    unlinkSync(agentsPath);
   }
 
   try {

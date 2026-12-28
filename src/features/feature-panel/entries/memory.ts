@@ -190,7 +190,7 @@ const memory: GroupFile = {
         {
           kind: 'sends-data',
           when: 'off',
-          text: 'With OMC_MEMORY_EXTERNAL_CONFIG set to a claude-mem service, each session start sends it a request, even with recall off.',
+          text: 'With OMC_MEMORY_EXTERNAL_CONFIG naming a claude-mem service, each session start sends it a GET with the repository folder name, the session-start scope and the token in the Authorization header, even with recall off. No prompt or note is sent. No request goes out when the file is unset, missing or invalid, the token variable is empty, the directory is outside autoRecall.repositoryRoot, security.disableExternalLLM applies, or the session is off-record.',
         },
       ],
       surface: 'session',

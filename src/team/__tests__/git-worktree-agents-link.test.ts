@@ -115,5 +115,42 @@ describe.skipIf(process.platform === 'win32')('worktree root AGENTS.md overlay',
       expect(readFileSync(claudePath, 'utf-8')).toBe('USER RULES\n');
       expect(statSync(claudePath).mtimeMs).toBe(past.getTime());
     });
+
+    it('reports agents_dirty and keeps a link the worker pointed at a missing target', () => {
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      rmSync(agentsPath);
+      symlinkSync('NOWY.md', agentsPath);
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: false, reason: 'agents_dirty' });
+
+      expect(lstatSync(agentsPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(agentsPath)).toBe('NOWY.md');
+    });
+
+    it('keeps the original link target when the overlay is installed again', () => {
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY 2\n');
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: true });
+
+      expect(lstatSync(agentsPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(agentsPath)).toBe('CLAUDE.md');
+      expect(git(info.path, ['status', '--porcelain'])).toBe('');
+    });
+
+    it('reports agents_dirty when the worker edits the installed overlay', () => {
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      writeFileSync(agentsPath, 'EDITED\n', 'utf-8');
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: false, reason: 'agents_dirty' });
+
+      expect(readFileSync(agentsPath, 'utf-8')).toBe('EDITED\n');
+    });
   });
 });

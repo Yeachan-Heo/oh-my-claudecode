@@ -611,9 +611,11 @@ function teamIsOver(tasks, strict) {
     if (task.status === 'pending' || task.status === 'blocked' || task.status === 'in_progress') return false;
     const meta = task.metadata ?? {};
     const failed = task.status === 'failed' || (!strict && task.status === 'completed' && meta.permanentlyFailed === true);
-    // Strict phase-controller metadata takes maxRetries only when it is a finite number, else 0, so a failed task without valid retry data has none left.
+    // Strict phase-controller metadata takes retryCount and maxRetries only when each is a finite number, else 0, so a failed task without
+    // valid retry data has none left.
+    const retryCount = strict && !Number.isFinite(meta.retryCount) ? 0 : (meta.retryCount ?? 0);
     const maxRetries = strict ? (Number.isFinite(meta.maxRetries) ? meta.maxRetries : 0) : (meta.maxRetries ?? 3);
-    const retriesLeft = (meta.retryCount ?? 0) < maxRetries;
+    const retriesLeft = retryCount < maxRetries;
     if (failed && retriesLeft) return false;
   }
   return true;
