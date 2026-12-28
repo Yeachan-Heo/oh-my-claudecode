@@ -419,8 +419,9 @@ setInterval(() => {}, 1000);
     expect(await runWith()).toBe(0);
 
     const boardDir = join(getOmcRoot(dir), 'state', 'board').replace(/\\/g, '/');
-    // A Windows drive path needs a slash before the drive letter, as in the canonical //C:/... rule.
-    const rooted = /^[A-Za-z]:/.test(boardDir) ? `/${boardDir}` : boardDir;
+    // Claude Code matches the rule on the POSIX form of the path: a drive becomes `/c`, and the leading `//` marks it absolute.
+    const posix = boardDir.replace(/^([A-Za-z]):/, (_match, drive: string) => `/${drive.toLowerCase()}`);
+    const rooted = posix.startsWith('/') ? posix : `/${posix}`;
     const [call] = calls();
     expect(call.args[call.args.indexOf('--disallowedTools') + 1].split(',')).toEqual(
       ['Edit', 'Write', 'MultiEdit'].map((tool) => `${tool}(/${rooted}/**)`),
@@ -428,8 +429,8 @@ setInterval(() => {}, 1000);
   }, 60_000);
 
   it('writes absolute permission rules for Windows drive, extended and UNC paths', () => {
-    expect(absoluteDirRule('Edit', 'C:\\proj\\.omc\\state\\board')).toBe('Edit(//C:/proj/.omc/state/board/**)');
-    expect(absoluteDirRule('MultiEdit', '\\\\?\\C:\\proj\\.omc\\state\\board')).toBe('MultiEdit(//C:/proj/.omc/state/board/**)');
+    expect(absoluteDirRule('Edit', 'C:\\proj\\.omc\\state\\board')).toBe('Edit(//c/proj/.omc/state/board/**)');
+    expect(absoluteDirRule('MultiEdit', '\\\\?\\C:\\proj\\.omc\\state\\board')).toBe('MultiEdit(//c/proj/.omc/state/board/**)');
     expect(absoluteDirRule('Write', '\\\\srv\\share\\proj\\.omc\\state\\board')).toBe('Write(///srv/share/proj/.omc/state/board/**)');
   });
 
