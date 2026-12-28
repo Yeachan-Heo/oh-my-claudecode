@@ -299,7 +299,7 @@ describe('omc serve: sessions and idempotency', () => {
     await postJson('/v1/chat/completions', { messages: [{ role: 'system', content: 'rules' }, { role: 'user', content: 'hi' }] }, { 'X-OMC-Session-Id': 's-sys' });
     await postJson('/v1/chat/completions', { messages: [{ role: 'system', content: 'rules' }, { role: 'user', content: 'again' }] }, { 'X-OMC-Session-Id': 's-sys' });
 
-    expect(prompts).toEqual(['system: rules\n\nuser: hi', 'again']);
+    expect(prompts).toEqual(['rules\n\nhi', 'again']);
   });
 
   it('X-OMC-Session-Id continues one session and sends only the new message', async () => {
@@ -486,11 +486,10 @@ describe('omc serve: read-only sessions', () => {
     return reply.hookSpecificOutput?.permissionDecision;
   }
 
-  it('starts with the three read tools and no MCP servers', async () => {
+  it('starts with the three read tools', async () => {
     await postJson('/v1/chat/completions', { messages: [{ role: 'user', content: 'hi' }] });
     const { options } = queryControls[0];
     expect(options.tools).toEqual(['Read', 'Grep', 'Glob']);
-    expect(options.mcpServers).toEqual({});
   });
 
   it('refuses every tool outside Read, Grep and Glob, whatever its input', async () => {

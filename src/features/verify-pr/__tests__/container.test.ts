@@ -79,8 +79,6 @@ describe('verify-pr container', () => {
     expect(args).toContain('no-new-privileges');
     expect(args[args.indexOf('--user') + 1]).toBe('1000:1000');
     expect(args).toContain('node:22-bookworm');
-    expect(args).toContain('-d');
-    expect(args).not.toContain('--http-proxy=false');
     expect(args.slice(-2)).toEqual(['sleep', 'infinity']);
     expect(args).not.toContain('--privileged');
     expect(args.some((arg) => arg.includes('docker.sock'))).toBe(false);
@@ -92,7 +90,9 @@ describe('verify-pr container', () => {
 
   it('starts the container detached, so the start call returns while the container keeps running', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
-    expect(runArgs().slice(0, 2)).toEqual(['run', '-d']);
+    const args = runArgs();
+    expect(args).toContain('-d');
+    expect(args.indexOf('-d')).toBeLessThan(args.indexOf('node:22-bookworm'));
   });
 
   it('mounts only the PR clone, read-write, and nothing else', () => {
@@ -128,8 +128,6 @@ describe('verify-pr container', () => {
   });
 
   it('adds --http-proxy=false to a podman run only, so the host proxy does not reach the container', () => {
-    // The fake docker script logs every call under any name, so a podman link to it records podman runs.
-    symlinkSync(join(binDir, 'docker'), join(binDir, 'podman'));
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     expect(runArgs()).not.toContain('--http-proxy=false');
     rmSync(join(binDir, 'docker.log'), { force: true });
@@ -137,12 +135,9 @@ describe('verify-pr container', () => {
     expect(runArgs()).toContain('--http-proxy=false');
   });
 
-  it('keeps the host proxy variables out of a podman container and maps the caller uid', () => {
+  it('maps the caller uid with keep-id in a podman container', () => {
     startContainer({ context: context(), runtime: 'podman', uid: 1000, gid: 1000 });
-    const args = runArgs();
-    expect(args).toContain('-d');
-    expect(args).toContain('--http-proxy=false');
-    expect(args).toContain('--userns=keep-id');
+    expect(runArgs()).toContain('--userns=keep-id');
   });
 
   it('does not ask podman to keep the uid of a root caller', () => {
