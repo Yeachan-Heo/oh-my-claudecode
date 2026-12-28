@@ -131,9 +131,10 @@ function runScanner(target: string, scanner: string, timeoutMs: number): ScanOut
     result,
     notes,
   });
-  if (run.error) {
-    if (run.error.code === 'ETIMEDOUT') return incomplete(`timed out after ${timeoutMs / 1000} s`);
-    return incomplete(`the scanner could not finish (${run.error.code ?? 'error'})`);
+  const error: NodeJS.ErrnoException | undefined = run.error;
+  if (error) {
+    if (error.code === 'ETIMEDOUT') return incomplete(`timed out after ${timeoutMs / 1000} s`);
+    return incomplete(`the scanner could not finish (${error.code ?? 'error'})`);
   }
   if (run.signal) return incomplete(`the scanner was stopped by ${run.signal}`);
   if (run.status !== 0 && run.status !== 1 && run.status !== 2) return incomplete(`the scanner exited with ${run.status}`);

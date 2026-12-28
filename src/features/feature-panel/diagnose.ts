@@ -208,7 +208,7 @@ function originOf(found: Found): string {
 
 function needContextOf(run: Run): NeedContext {
   return {
-    valueOf(name) {
+    envValue(name) {
       const found = lookupOf(filesOf(run, name), name);
       if (found === undefined || typeof found.value !== 'string') return undefined;
       // A command-line feature reads the shell, and settings.json only for the switches that omc loads or the needs read by the session.

@@ -457,7 +457,7 @@ describe('voice_call modes and the receiver', () => {
 
   /** The agent start of a stream call is a stand-in: it answers no turn and starts no process. */
   const agentStandIn: StartFastAgent = async () => ({
-    turn: () => ({ cancel: () => undefined, done: new Promise<never>(() => undefined) }),
+    turn: () => ({ cancel: () => undefined, textStarted: false, done: new Promise<never>(() => undefined) }),
     onExit: () => undefined,
     close: () => undefined,
   });
@@ -568,7 +568,7 @@ describe('voice_call modes and the receiver', () => {
 
   it('closes the claude session of every open fast call when the runtime closes', async () => {
     const agent: FastAgent = {
-      turn: () => ({ cancel: () => undefined, done: new Promise<never>(() => undefined) }),
+      turn: () => ({ cancel: () => undefined, textStarted: false, done: new Promise<never>(() => undefined) }),
       onExit: () => undefined,
       close: vi.fn(),
     };

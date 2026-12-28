@@ -62,8 +62,8 @@ describe('HUD OMC_DEBUG stderr output', () => {
 
   // Both commands fail without writing a cache, so each call reaches the debug branch.
   async function runFailingProvider(): Promise<void> {
-    await executeCustomProvider({ command: 'exit 3' });
-    await executeCustomProvider({ command: 'printf not-json' });
+    await executeCustomProvider({ type: 'custom', command: 'exit 3' });
+    await executeCustomProvider({ type: 'custom', command: 'printf not-json' });
   }
 
   it.each(OFF_VALUES)('writes nothing to stderr for OMC_DEBUG=%j', async (value) => {

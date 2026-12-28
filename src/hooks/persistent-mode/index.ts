@@ -2299,7 +2299,7 @@ function autoresearchStatePath(workingDir: string, sourceSessionId?: string): st
 
 // A mission is stale only when it carries timestamps and they are old.
 function isStaleAutoresearch(state: AutoresearchStopState): boolean {
-  const record = state as Record<string, unknown>;
+  const record = state as unknown as Record<string, unknown>;
   const hasTimestampFields = ['updated_at', 'started_at'].some((key) =>
     typeof record[key] === 'string' && String(record[key]).length > 0,
   );

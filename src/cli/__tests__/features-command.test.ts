@@ -74,7 +74,7 @@ async function run(...args: string[]): Promise<void> {
   await featuresCommand().parseAsync(args, { from: 'user' });
 }
 
-const exitCodeNow = (): number => process.exitCode ?? 0;
+const exitCodeNow = (): number => Number(process.exitCode ?? 0);
 
 describe('omc features', () => {
   let home: string;

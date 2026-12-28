@@ -844,7 +844,7 @@ describe('second sources, and the variable of a command', () => {
 
 describe('missingNeeds', () => {
   const context = (overrides: Partial<NeedContext> = {}): NeedContext => ({
-    valueOf: () => undefined,
+    envValue: () => undefined,
     processEnv: { PATH: '' },
     featureOn: () => false,
     config: () => ({ ok: true, present: false }),
@@ -860,13 +860,13 @@ describe('missingNeeds', () => {
   it('says when an env variable is not set and gives no sentence when it is', () => {
     const needs = [{ kind: 'env' as const, anyOf: ['OMC_NEED_A', 'OMC_NEED_B'] }];
     expect(missingNeeds(needs, context())).toEqual(['Set OMC_NEED_A or OMC_NEED_B.']);
-    expect(missingNeeds(needs, context({ valueOf: (name) => (name === 'OMC_NEED_B' ? '1' : undefined) }))).toEqual([]);
+    expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_NEED_B' ? '1' : undefined) }))).toEqual([]);
   });
 
   it('names a feature that must be on, and a list item that is not in its list', () => {
     expect(missingNeeds([{ kind: 'feature', anyOf: ['alpha'] }], context())).toEqual(['Turn on alpha first.']);
     expect(
-      missingNeeds([{ kind: 'listed', env: 'OMC_CHANNEL_SOURCES', item: 'email' }], context({ valueOf: () => 'inbox' })),
+      missingNeeds([{ kind: 'listed', env: 'OMC_CHANNEL_SOURCES', item: 'email' }], context({ envValue: () => 'inbox' })),
     ).toEqual(['Add email to OMC_CHANNEL_SOURCES.']);
   });
 

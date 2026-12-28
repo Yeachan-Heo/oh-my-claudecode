@@ -147,7 +147,7 @@ describe('skill-scan finds what can be run or sent', () => {
 
 describe('skill-scan limits and reads', () => {
   it('scans a 1 MiB line and finishes', () => {
-    const root = packageWith('long-line', { 'big.txt': 'a'.repeat(MiB) });
+    const root = packageWith('long-line', { 'big.txt': 'a'.repeat(MIB) });
     const run = scan(root);
     expect(run.killed).toBe(false);
     expect(run.status).toBe(0);
@@ -155,7 +155,7 @@ describe('skill-scan limits and reads', () => {
   });
 
   it('does not hang on a hostile 1 MiB line that repeats a costly pattern', () => {
-    const root = packageWith('hostile-line', { 'hostile.txt': 'curl -d '.repeat(Math.ceil(MiB / 8)).slice(0, MiB) });
+    const root = packageWith('hostile-line', { 'hostile.txt': 'curl -d '.repeat(Math.ceil(MIB / 8)).slice(0, MIB) });
     const run = scan(root);
     expect(run.killed).toBe(false);
     expect([0, 2]).toContain(run.status);

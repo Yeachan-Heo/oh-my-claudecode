@@ -66,7 +66,7 @@ const readCtx = (env: Record<string, string> = {}, cwd = project) => ({ env, cwd
 /** The check context: the variables are given as the first layer's values. */
 function checkCtx(env: Record<string, string>, cwd = project): NeedContext {
   return {
-    valueOf: (name) => env[name],
+    envValue: (name) => env[name],
     processEnv: { PATH: '', ...env },
     cwd,
     featureOn: () => false,
@@ -206,8 +206,8 @@ describe('READERS: on, off and unset', () => {
   });
 
   it('the panel has no reader for the budget or the git guard: their whenUnset state is shown', () => {
-    expect(READERS.BUDGET_ENFORCE).toBeUndefined();
-    expect(READERS.GIT_GUARDRAILS).toBeUndefined();
+    expect(READERS).not.toHaveProperty('BUDGET_ENFORCE');
+    expect(READERS).not.toHaveProperty('GIT_GUARDRAILS');
   });
 });
 

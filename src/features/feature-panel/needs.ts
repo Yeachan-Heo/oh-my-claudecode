@@ -19,7 +19,7 @@ import type { CheckName, ConfigFile, Need } from './types.js';
 
 export interface NeedContext {
   /** The value a variable has in the first layer that sets it; undefined when no layer does. */
-  valueOf(name: string): string | undefined;
+  envValue(name: string): string | undefined;
   /** The process environment, used for PATH when a program is looked for. */
   processEnv: NodeJS.ProcessEnv;
   /** The project directory: its project browser profiles are read. Defaults to the process directory. */
@@ -74,7 +74,7 @@ const CHECK_VARIABLES = [
 function checkEnv(context: NeedContext): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...context.processEnv };
   for (const name of CHECK_VARIABLES) {
-    const value = context.valueOf(name);
+    const value = context.envValue(name);
     if (value !== undefined) env[name] = value;
   }
   return env;
@@ -216,11 +216,11 @@ function missingOf(need: Need, context: NeedContext): string[] {
       return [];
     }
     case 'env':
-      return need.anyOf.some((name) => (context.valueOf(name) ?? '') !== '') ? [] : [`Set ${need.anyOf.join(' or ')}.`];
+      return need.anyOf.some((name) => (context.envValue(name) ?? '') !== '') ? [] : [`Set ${need.anyOf.join(' or ')}.`];
     case 'feature':
       return need.anyOf.some((id) => context.featureOn(id)) ? [] : [`Turn on ${need.anyOf.join(' or ')} first.`];
     case 'listed':
-      return listed(context.valueOf(need.env), need.item, need.unsetItems) ? [] : [`Add ${need.item} to ${need.env}.`];
+      return listed(context.envValue(need.env), need.item, need.unsetItems) ? [] : [`Add ${need.item} to ${need.env}.`];
     case 'config': {
       const read = context.config(need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];

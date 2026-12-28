@@ -506,7 +506,7 @@ function buildPanel(deps: PanelDeps): Built {
   });
   const needsOf = (feature: FeatureEntry, featureCtx: Ctx): NeedContext => ({
     cwd: deps.cwd,
-    valueOf(name) {
+    envValue(name) {
       // A need that the session reads sees the project files too; any other need sees what the command sees.
       const found = (readsSessionLayers(feature, name) ? ctx : featureCtx).layers.lookup(name);
       if (found === undefined || typeof found.value !== 'string') return undefined;
