@@ -60,6 +60,7 @@ import {
   shouldBlockStandaloneUpdateInCurrentSession,
   syncPluginCache,
   fetchLatestRelease,
+  formatUpdateNotification,
 } from '../features/auto-update.js';
 
 const mockedExecSync = vi.mocked(execSync);
@@ -2032,6 +2033,77 @@ describe('auto-update reconciliation', () => {
         + 'Wait until no "omc update-reconcile" process is running, then run "omc update-reconcile --verbose" to finish runtime reconciliation.',
       );
       expect(mockedWriteFileSync).not.toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.stringContaining('"version": "4.1.6"'));
+    });
+
+    function arrangeSilentState(state: Record<string, unknown>, lastCheckAt?: string): void {
+      const readFile = mockedReadFileSync.getMockImplementation()!;
+      mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) => {
+        const normalized = String(path).replace(/\\/g, '/');
+        if (normalized.endsWith('.omc-config.json')) return JSON.stringify({ silentAutoUpdate: true });
+        if (normalized.endsWith('.omc-silent-update.json')) return JSON.stringify(state);
+        if (normalized.endsWith('.omc-version.json') && lastCheckAt !== undefined) {
+          return JSON.stringify({ version: '4.1.5', installedAt: '2026-02-09T00:00:00.000Z', installMethod: 'npm', lastCheckAt });
+        }
+        return readFile(path, options);
+      }) as typeof readFileSync);
+    }
+
+    function savedSilentStates(): Array<Record<string, unknown>> {
+      return mockedWriteFileSync.mock.calls
+        .filter((call) => String(call[0]).endsWith('.omc-silent-update.json'))
+        .map((call) => JSON.parse(String(call[1])) as Record<string, unknown>);
+    }
+
+    it('counts an install that an earlier run left unfinished as a failure, before the rate limit skips the run', async () => {
+      arrangeReconcileChild(0);
+      arrangeSilentState({ consecutiveFailures: 0, pendingRestart: false, installInProgress: true }, new Date().toISOString());
+
+      const result = await silentAutoUpdate();
+
+      expect(result).toBeNull();
+      expect(savedSilentStates()).toEqual([expect.objectContaining({ consecutiveFailures: 1, installInProgress: false })]);
+    });
+
+    it('marks the silent install in progress before it runs and clears the mark when the install fails', async () => {
+      arrangeReconcileChild(99_816);
+      arrangeSilentState({ consecutiveFailures: 0, pendingRestart: false });
+
+      const result = await silentAutoUpdate();
+
+      expect(result?.success).toBe(false);
+      expect(savedSilentStates()).toEqual([
+        expect.objectContaining({ consecutiveFailures: 0, installInProgress: true }),
+        expect.objectContaining({ consecutiveFailures: 1, installInProgress: false }),
+      ]);
+    });
+
+    it('tells the user to run omc update, not /update, in the update notice', () => {
+      const notice = formatUpdateNotification({
+        currentVersion: '4.1.5',
+        latestVersion: '4.1.6',
+        updateAvailable: true,
+        releaseNotes: 'No release notes available.',
+      } as Parameters<typeof formatUpdateNotification>[0]);
+
+      expect(notice).toContain('To update, run: omc update');
+      expect(notice).not.toContain('/update');
+    });
+
+    it('tells the user to run omc update in the silent auto-update log when silent update is off', async () => {
+      const readFile = mockedReadFileSync.getMockImplementation()!;
+      mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) =>
+        String(path).endsWith('.omc-config.json')
+          ? JSON.stringify({})
+          : readFile(path, options)) as typeof readFileSync);
+
+      await silentAutoUpdate();
+
+      const logged = mockedWriteFileSync.mock.calls
+        .filter((call) => String(call[0]).endsWith('.omc-update.log'))
+        .map((call) => String(call[1]))
+        .join('');
+      expect(logged).toContain('Silent auto-update is disabled (run installer to enable, or use omc update)');
+      expect(logged).not.toContain('/update');
     });
   });
 

@@ -22,7 +22,7 @@ The `swarm` compatibility alias was removed in #1131.
 
 ### Parameters
 
-- **N** - Number of teammate agents (1 to `team.ops.maxAgents`, default 20). Optional; defaults to auto-sizing based on task decomposition.
+- **N** - Number of teammate agents (1 to `team.ops.maxAgents`, default 20). Optional; when omitted, N is auto-sized to min(decomposition estimate, `team.ops.maxAgents`).
 - **agent-type** - OMC agent to spawn for the `team-exec` stage (e.g., executor, debugger, designer, codex, gemini, antigravity). Optional; defaults to stage-aware routing. Use `codex` to spawn Codex CLI workers, `gemini` for Gemini CLI workers (enterprise/API-key tier), or `antigravity` for Antigravity CLI (`agy`) workers (Google's successor to the Gemini CLI; requires respective CLIs installed). See Stage Agent Routing below.
 - **task** - High-level task to decompose and distribute among teammates
 - **ralph** - Optional modifier. When present, wraps the team pipeline in Ralph's persistence loop (retry on failure, architect verification before completion). See Team + Ralph Composition below.
@@ -153,7 +153,7 @@ The following initialization phases apply only to a new run with no active, scop
 
 ### Phase 1: Parse Input
 
-- Extract **N** (agent count), validate 1 to `team.ops.maxAgents` (default 20)
+- Extract **N** (agent count), validate 1 to `team.ops.maxAgents` (default 20); the auto-sized N in Phase 2 is capped there too
 - Extract **agent-type**, validate it maps to a known OMC subagent
 - Extract **task** description
 

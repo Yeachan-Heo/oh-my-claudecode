@@ -82,7 +82,7 @@ export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLe
       nextAction: 'launch-new-team',
       reason: `no_alive_workers:active=${activeTasks},total_workers=${totalWorkers}`,
       message:
-        'Active tasks remain, but no workers appear alive. Launch a new team or replace the dead workers.',
+        'Active tasks remain, but no workers appear alive. Launch a new team, replace the dead workers, or recover them with `omc team api recover-worker`.',
     };
   }
 

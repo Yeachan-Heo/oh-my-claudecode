@@ -1,7 +1,8 @@
 /**
- * security.disableExternalLLM and the recall hook. A judge, a reranker or an external memory service at a remote address
- * gets no request, and recall answers as it does when that service fails. A literal loopback address works, and without
- * the switch nothing changes. The switch is read from the project file of the recall root, as the hook reads it.
+ * security.disableExternalLLM and the recall hook. A judge or a reranker at a remote address is refused and behaves as when it
+ * is not set: no request, and recall answers from the approved items and the pointers. An external memory service at a remote
+ * address gets no request, and recall answers as it does when that service fails. A literal loopback address works, and
+ * without the switch nothing changes. The switch is read from the working directory and from the project file of the recall root.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,6 +17,8 @@ import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 
 const SESSION = 'session-disable-external-llm';
 const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
+// Shares no word with the approved page, so only the free page can be recalled.
+const UNAPPROVED_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy checklist?';
 const ON = { OMC_MEMORY_RECALL: 'on' };
 const REMOTE_JUDGE = 'https://judge.example/v1/chat';
 const REMOTE_RERANK = 'https://rerank.example/v1';
@@ -82,8 +85,8 @@ function rerankAnswer(): Response {
   return new Response(JSON.stringify({ results: [{ index: 0, relevance_score: 0.9 }] }));
 }
 
-async function recall(env: NodeJS.ProcessEnv): Promise<string | null> {
-  const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env, now: Date.now() });
+async function recall(env: NodeJS.ProcessEnv, prompt: string = PAST_PROMPT): Promise<string | null> {
+  const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt, env, now: Date.now() });
   return result.context;
 }
 
@@ -121,6 +124,19 @@ afterEach(async () => {
 });
 
 describe('disableExternalLLM and the judge', () => {
+  it('with no approved hit, a refused judge gives the free page as a pointer by its title, and sends no request', async () => {
+    await setSwitch(true);
+    seedPages();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+
+    const context = await recall({ ...ON, OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE }, UNAPPROVED_PROMPT);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(context).not.toContain(APPROVED);
+    expect(context).not.toContain(FREE);
+    expect(context).toContain('Deploy checklist');
+  });
+
   it('sends the judge no request at a remote address, and the approved item is still recalled', async () => {
     await setSwitch(true);
     seedPages();

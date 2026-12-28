@@ -359,6 +359,12 @@ describe('features screen: collecting changes', () => {
     expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'custom' }, to: 'on', expected: SECRET, force: true }]);
   });
 
+  it('takes the state the switch already has as no change, so nothing waits for it', () => {
+    const driver = new Driver().find('recall').press('enter', 'enter', 'enter');
+    expect(driver.state.view.name).toBe('details');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
   it('proposes a feature that is needed, and turns it on only when the user agrees', () => {
     const alone = new Driver().find('email').press(' ');
     expect(alone.text()).toContain('Also turn on Channel server');
@@ -374,7 +380,7 @@ describe('features screen: collecting changes', () => {
     const driver = new Driver(sample({ problem: 'settings.json is not valid JSON: /home/u/.claude/settings.json' }));
     expect(driver.text()).toContain('Read only. settings.json is not valid JSON');
     driver.press('down', 'down', 'enter', ' ');
-    expect(driver.text()).toContain('Read only: nothing can be changed');
+    expect(driver.text()).toContain('Read only: nothing can be changed. Fix it, then run omc features again.');
     driver.press('enter', ' ', 'enter', 's');
     expect(driver.state.pending.size).toBe(0);
     expect(driver.state.view.name).toBe('details');
@@ -398,7 +404,9 @@ describe('features screen: the confirmation', () => {
 
   it('says when another source wins over what is saved', () => {
     const model = sample({ features: [{ ...RECALL, source: 'shell' }] });
-    expect(flat(new Driver(model).find('recall').press(' ', 's').text())).toContain('The shell sets this too');
+    const text = flat(new Driver(model).find('recall').press(' ', 's').text());
+    expect(text).toContain('The shell sets this too');
+    expect(text).not.toContain('Still missing');
   });
 
   it('saves nothing before y, whatever else is pressed', () => {
@@ -485,6 +493,25 @@ describe('features screen: returning to a confirmation', () => {
     expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'dep' }, to: 'reset', expected: SECRET }]);
   });
 
+  it('drops a diagnosis from before the save, so Esc after the save does not show it again', () => {
+    const driver = new Driver()
+      .find('recall')
+      .press(' ', 'd', 's', 'end', 'y')
+      .send({ type: 'saved', results: [{ target: { feature: 'recall' }, status: 'changed', message: '' }], model: sample() });
+    expect(driver.state.view.name).toBe('results');
+    expect(driver.press('escape').state.view.name).toBe('list');
+  });
+
+  it('drops a menu from before the save, so Esc after the save does not open it', () => {
+    const driver = new Driver().find('recall').press(' ', 's', 'end');
+    const menu: ScreenState['view'] = { name: 'menu', title: 'Old menu', text: [], options: [], leaving: false, scroll: 0, cursor: 0 };
+    driver.state = { ...driver.state, back: [...driver.state.back, menu] };
+    driver
+      .press('y')
+      .send({ type: 'saved', results: [{ target: { feature: 'recall' }, status: 'changed', message: '' }], model: sample() });
+    expect(driver.press('escape').state.view.name).toBe('list');
+  });
+
   it('does not bring the confirmation back with Esc once the changes are saved', () => {
     const driver = new Driver()
       .find('recall')
@@ -515,7 +542,7 @@ describe('features screen: what a change breaks', () => {
     const driver = new Driver(sample({ features: [reply, channels] })).find('reply').press(' ');
     const change = driver.state.pending.get('feature:reply');
     if (change === undefined) throw new Error('no change for reply');
-    expect(openConditions(driver.state, change)).toEqual([{ text: 'Channel list stops working', breaks: true }]);
+    expect(openConditions(driver.state, change)).toEqual([{ text: 'Channel list stops working', warning: true }]);
   });
 
   it('shows the warning in the confirmation when turning the feature off, without Still missing', () => {
@@ -577,7 +604,7 @@ describe('features screen: results', () => {
     expect(text).toContain('The command did not run.');
     expect(text.indexOf('! refused')).toBeLessThan(text.indexOf('✓ saved'));
     expect(exitCodeOf(driver.state)).toBe(1);
-    expect(driver.press('enter').state.pending.size).toBe(0);
+    expect(driver.press('enter').state.view.name).toBe('list');
   });
 
   it('says when a saved change does not hold or does not work yet', () => {
@@ -594,6 +621,8 @@ describe('features screen: results', () => {
   it('counts a change without a result as skipped, and only reads when the state cannot be read again', () => {
     const driver = new Driver().find('recall').press(' ', 's', 'y').send({ type: 'saved', results: [], model: undefined });
     expect(flat(driver.text())).toContain('The save ended with an error before this change was finished.');
+    expect(flat(driver.text())).toContain('The setting may already have been written to settings.json.');
+    expect(flat(driver.text())).toContain('Check it with: omc features show recall');
     expect(driver.text()).toContain('Read only.');
     expect(exitCodeOf(driver.state)).toBe(1);
   });

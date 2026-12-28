@@ -68,7 +68,7 @@ provider.
 Solo cost is `total_cost_usd` from claude's JSON result. Panel cost is the sum of `cost_usd` in `usage.jsonl`.
 When a provider's usage line has no cost, the panel cost reads `no data` and the reason names that provider.
 The report's cost counts failed runs too: a failed run still spent its calls, so its reason shows in the table.
-The council runner does not write `cost_usd` today, so panel cost reads `no data` until it does.
+The council runner writes `cost_usd` only for claude calls; codex and gemini usage lines carry none. A panel run with a codex or gemini seat therefore reads `no data`, and so does the mode total, because one run without a cost makes the total `no data`.
 
 ## Known limits
 

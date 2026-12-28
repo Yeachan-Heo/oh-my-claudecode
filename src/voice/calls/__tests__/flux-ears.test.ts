@@ -376,6 +376,16 @@ describe('fluxEars', () => {
       expect(rec.calls).toEqual([]);
     });
 
+    it('does not fail after a pause in the audio as long as the limit', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec, { idleTimeoutMs: 200 });
+      ears.hear(new Uint8Array(160).fill(1));
+      await sleep(300);
+      ears.hear(new Uint8Array(160).fill(1));
+      await settle();
+      expect(rec.calls).toEqual([]);
+    });
+
     it('does not fail while no audio is sent', async () => {
       const rec = recorder();
       await openEars(rec, { idleTimeoutMs: 100 });
@@ -397,6 +407,17 @@ describe('fluxEars', () => {
   });
 
   describe('Nova-3 words at turn ends', () => {
+    it('takes Nova-3 words that end at the turn end despite float rounding of the result end', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec, { finalizeWaitMs: 100 });
+      feed(ears, 1);
+      // 0.7 + 0.1 is 0.7999999999999999 in floating point: the interim result ends just before 0.8.
+      words.say(0, 0.7 + 0.1, 'dzień');
+      fluxPeer().send(turnAt('EndOfTurn', 'Dzień dobry', 0.8));
+      await waitUntil(() => rec.calls.length === 1, 1000);
+      expect(rec.calls).toEqual(['ended:dzień']);
+    });
+
     it('takes the turn end text from the final result once it covers the turn', async () => {
       const rec = recorder();
       const ears = await openEars(rec);
@@ -427,7 +448,7 @@ describe('fluxEars', () => {
       const rec = recorder();
       const ears = await openEars(rec, { finalizeWaitMs: 150 });
       feed(ears, 1);
-      words.say(0, 0.9, 'dzień');
+      words.say(0, 0.96, 'dzień');
       const sentAt = Date.now();
       fluxPeer().send(turn('EndOfTurn', 'Dzień dobry'));
       await waitUntil(() => rec.calls.length === 1, 1000);
@@ -457,6 +478,30 @@ describe('fluxEars', () => {
       fluxPeer().send(turn('EagerEndOfTurn', 'No wie pan.'));
       await waitUntil(() => rec.calls.length === 1, 1000);
       expect(rec.calls).toEqual(['likelyEnded:No wie pan.']);
+    });
+
+    it('at the limit, interim words that end 0.1 s before the turn end do not stand for the Flux text', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec, { finalizeWaitMs: 150 });
+      // 12 whole frames are sent, so the turn ends at 0.96 s.
+      feed(ears, 1);
+      words.say(0, 0.86, 'Dzień dobry jak mija');
+      fluxPeer().send(turn('EndOfTurn', 'Dzień dobry jak mija dzień.'));
+      await waitUntil(() => rec.calls.length === 1, 1000);
+      expect(words.finalizes).toBe(1);
+      expect(rec.calls).toEqual(['ended:Dzień dobry jak mija dzień.']);
+    });
+
+    it('takes final words that end 0.1 s before the turn end at once', async () => {
+      const rec = recorder();
+      const ears = await openEars(rec, { finalizeWaitMs: 150 });
+      // 12 whole frames are sent, so the turn ends at 0.96 s.
+      feed(ears, 1);
+      words.say(0, 0.86, 'Dzień dobry jak mija', true);
+      fluxPeer().send(turn('EndOfTurn', 'Dzień dobry jak mija dzień.'));
+      await waitUntil(() => rec.calls.length === 1, 1000);
+      expect(words.finalizes).toBe(0);
+      expect(rec.calls).toEqual(['ended:Dzień dobry jak mija']);
     });
 
     it('sends no Finalize and does not wait when the last words are already final', async () => {
@@ -621,7 +666,7 @@ describe('fluxEars', () => {
       const rec = recorder();
       const ears = await openEars(rec, { finalizeWaitMs: 1000 });
       feed(ears, 1);
-      words.say(0, 0.9, 'dzień');
+      words.say(0, 0.96, 'dzień');
       fluxPeer().send(turn('EndOfTurn', 'Dzień dobry'));
       await waitUntil(() => rec.calls.length === 1);
       feed(ears, 0.5);
@@ -639,7 +684,7 @@ describe('fluxEars', () => {
       const rec = recorder();
       const ears = await openEars(rec, { finalizeWaitMs: 200 });
       feed(ears, 1);
-      words.say(0, 0.9, 'dzień');
+      words.say(0, 0.96, 'dzień');
       fluxPeer().send(turn('EndOfTurn', 'Dzień dobry'));
       await waitUntil(() => rec.calls.length === 1);
       // The answer to the first turn's Finalize arrives after the limit. Its words start in the first turn.
@@ -710,7 +755,7 @@ describe('fluxEars', () => {
       const rec = recorder();
       const ears = await openEars(rec, { finalizeWaitMs: 1000 });
       feed(ears, 1);
-      words.say(0, 0.9, 'dzień');
+      words.say(0, 0.96, 'dzień');
       fluxPeer().send(turn('EndOfTurn', 'Dzień dobry'));
       await waitUntil(() => words.finalizes === 1);
       fluxPeer().close();

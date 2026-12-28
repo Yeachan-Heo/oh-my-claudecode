@@ -405,7 +405,11 @@ function workerLimitHint(maxWorkers: number): string {
 /** Regex for a single worker spec segment: N[:type[:role]] */
 const SINGLE_SPEC_RE = /^(\d+)(?::([a-z][a-z0-9-]*)(?::([a-z][a-z0-9-]*))?)?$/i;
 
-function normalizeWorkerSpecSegment(match: RegExpMatchArray, maxWorkers: number): NormalizedWorkerSpecSegment {
+function normalizeWorkerSpecSegment(
+  match: RegExpMatchArray,
+  maxWorkers: number,
+  defaultAgentType: string,
+): NormalizedWorkerSpecSegment {
   const count = Number.parseInt(match[1], 10);
   if (!Number.isFinite(count) || count < MIN_WORKER_COUNT || count > maxWorkers) {
     const hint = count > maxWorkers ? workerLimitHint(maxWorkers) : '';
@@ -415,7 +419,7 @@ function normalizeWorkerSpecSegment(match: RegExpMatchArray, maxWorkers: number)
   const token = match[2]?.toLowerCase();
   const explicitRole = match[3]?.toLowerCase();
   if (!token) {
-    return { count, agentType: 'claude' };
+    return { count, agentType: defaultAgentType };
   }
 
   if (explicitRole) {
@@ -433,7 +437,7 @@ function normalizeWorkerSpecSegment(match: RegExpMatchArray, maxWorkers: number)
     return { count, agentType: token };
   }
 
-  return { count, agentType: 'claude', role: token };
+  return { count, agentType: defaultAgentType, role: token };
 }
 
 /** @internal Exported for testing */
@@ -495,7 +499,7 @@ export function parseTeamArgs(
     for (const seg of segments) {
       const m = seg.match(SINGLE_SPEC_RE);
       if (!m) { allValid = false; break; }
-      parsedSegments.push(normalizeWorkerSpecSegment(m, maxWorkers));
+      parsedSegments.push(normalizeWorkerSpecSegment(m, maxWorkers, normalizedDefaultAgentType));
     }
 
     if (allValid && parsedSegments.length > 0) {
@@ -521,7 +525,7 @@ export function parseTeamArgs(
   if (!specMatched) {
     const match = first.match(SINGLE_SPEC_RE);
     if (match) {
-      const normalized = normalizeWorkerSpecSegment(match, maxWorkers);
+      const normalized = normalizeWorkerSpecSegment(match, maxWorkers, normalizedDefaultAgentType);
       workerCount = normalized.count;
       role = normalized.role;
       agentTypes = Array.from({ length: workerCount }, () => normalized.agentType);

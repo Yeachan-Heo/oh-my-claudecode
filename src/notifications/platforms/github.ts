@@ -24,7 +24,7 @@ const ATTEMPTS = 3;
 const PAGE_SIZE = 100;
 /** Notifications from this long before the previous poll are listed again; the seen keys drop what was decided. */
 const OVERLAP_MS = 10 * 60 * 1000;
-/** A stored answer holds the poll window at its cursor for at most this long while its thread keeps failing. */
+/** A stored answer holds the poll window at its cursor for at most this long, from `heldSince`, while its thread keeps failing. */
 const ANSWER_HOLD_MS = 24 * 60 * 60 * 1000;
 /** A reply segment, in UTF-8 bytes. 48 KiB is at most 49 152 characters, under GitHub's 65 536-character comment cap. */
 export const REPLY_SEGMENT_BYTES = 48 * 1024;
@@ -139,12 +139,14 @@ interface Request extends Target {
 interface PollState {
   /** Time the channel was first started. Nothing from before it is answered. */
   connectedAt: string;
-  /** Start of the last completed poll; null before the first one. While a failed thread leaves a stored answer, it stays at the old start, for up to ANSWER_HOLD_MS. */
+  /** Start of the last completed poll; null before the first one. While a failed thread leaves a stored answer, it stays at the old start, for up to ANSWER_HOLD_MS from heldSince. */
   cursor: string | null;
   /** Keys of the requests already decided, oldest first */
   seen: string[];
   /** Generated answers whose request is not decided yet, by request key: a restart posts the rest of the same answer */
   answers: Record<string, string>;
+  /** Start of the hold on the stored answers: the first poll that kept them with a failed thread. Absent when no hold is on. */
+  heldSince?: string;
 }
 
 /**
@@ -233,6 +235,7 @@ function readPollState(path: string): PollState | null {
     cursor: typeof parsed.cursor === "string" ? parsed.cursor : null,
     seen: Array.isArray(parsed.seen) ? parsed.seen.filter((key): key is string => typeof key === "string") : [],
     answers: Object.fromEntries(Object.entries(parsed.answers ?? {}).filter(([, text]) => typeof text === "string")),
+    heldSince: typeof parsed.heldSince === "string" ? parsed.heldSince : undefined,
   };
 }
 
@@ -507,8 +510,9 @@ async function pollLocked(options: GithubChannelOptions, dir: string): Promise<C
   const cursor = stored?.cursor ?? null;
   const seen = new Set(stored?.seen ?? []);
   const answers = new Map(Object.entries(stored?.answers ?? {}));
+  let heldSince = stored?.heldSince;
   const save = (next: string | null): void => {
-    const state: PollState = { connectedAt, cursor: next, seen: [...seen].slice(-SEEN_LIMIT), answers: Object.fromEntries(answers) };
+    const state: PollState = { connectedAt, cursor: next, seen: [...seen].slice(-SEEN_LIMIT), answers: Object.fromEntries(answers), heldSince };
     atomicWriteJsonSync(statePath, state);
   };
   // The connect time is on record before the first query, so a failed first poll does not move it.
@@ -564,15 +568,19 @@ async function pollLocked(options: GithubChannelOptions, dir: string): Promise<C
   }
 
   // A failed thread can be listed again by the next poll, so its stored answer is kept, and the window stays at the stored
-  // cursor, for up to ANSWER_HOLD_MS after that cursor. Past that limit, or when no thread failed, a stored answer is dropped
+  // cursor, for up to ANSWER_HOLD_MS from heldSince. The hold starts at the first poll that keeps an answer with a failed
+  // thread, not at the cursor, which may be much older. Past that limit, or when no thread failed, a stored answer is dropped
   // and logged, so one thread that keeps failing cannot hold the window open for ever.
   const threadFailed = decisions.some((decision) => decision.outcome === "thread_failed");
-  const hold = threadFailed && answers.size > 0 && Date.parse(started) - Date.parse(cursor ?? connectedAt) < ANSWER_HOLD_MS;
+  const holding = threadFailed && answers.size > 0;
+  if (holding) heldSince ??= started;
+  const hold = holding && Date.parse(started) - Date.parse(heldSince ?? started) < ANSWER_HOLD_MS;
   if (!hold) {
     for (const key of answers.keys()) {
       decisions.push({ key, outcome: "answer_dropped", reason: threadFailed ? "hold_expired" : "not_listed" });
     }
     answers.clear();
+    heldSince = undefined;
   }
   save(hold ? cursor : started);
   return decisions;

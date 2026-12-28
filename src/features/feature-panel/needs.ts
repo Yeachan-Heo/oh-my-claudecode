@@ -10,7 +10,8 @@ import { findOnPath, findPlaywrightFirefox, profileExecutable } from '../../../s
 // @ts-expect-error browser-profiles.mjs is a standalone JavaScript module without a declaration file
 import { DEFAULT_PROFILE_NAME, PLAYWRIGHT_MCP_VERSION, readBrowserProfilesSync as readBrowserProfilesScript } from '../../../scripts/lib/browser-profiles.mjs';
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
-import { getNotificationConfig, getReplyListenerPlatformConfig } from '../../notifications/config.js';
+import { registeredBrowserProfile } from './adapters/browser.js';
+import { getNotificationConfig, getReplyListenerPlatformConfig, replyEnabledOf } from '../../notifications/config.js';
 import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ProfilesDocument } from '../../../scripts/provider/lib/profile.cjs';
@@ -47,7 +48,7 @@ interface BrowserProfile {
 /** The profiles of the project and the user config, typed here: the script has no declaration file (see the import above). */
 const readBrowserProfilesSync: (cwd: string, env: NodeJS.ProcessEnv) => Map<string, BrowserProfile> = readBrowserProfilesScript;
 
-const TELEGRAM_TEXT = 'Add a Telegram bot token to the notification settings.';
+const TELEGRAM_TEXT = 'Add a Telegram bot token and chat id to the notification settings.';
 const VISION_TEXT = 'Set OMC_VISION_MODEL or add a vision model to the provider profile.';
 const VISION_EXTENDS_TEXT = 'Run omc doctor: a provider profile that extends a catalog provider is not read by the panel.';
 const MEDIA_TEXT = 'Add a video or music model to the media config.';
@@ -57,6 +58,7 @@ const BROWSER_FIREFOX_TEXT = `Install Firefox for Playwright: npx @playwright/mc
 const BROWSER_CONFIG_TEXT = 'Fix the browser profiles in the config file.';
 const MEDIA_CONFIG_TEXT = 'Fix the media settings in the config file.';
 const PROFILE_CONFIG_TEXT = 'Fix the provider profiles file.';
+const REPLY_TEXT = 'Turn on reply listening: set OMC_REPLY_ENABLED=true or notifications.reply.enabled.';
 
 /** The variables a check reads as switches or paths. Their value comes from the first layer that sets them. */
 const CHECK_VARIABLES = [
@@ -66,6 +68,8 @@ const CHECK_VARIABLES = [
   'OMC_PROVIDER_PROFILE',
   'OMC_PROVIDER_PROFILES_FILE',
   'OMC_VISION_MODEL',
+  'OMC_BROWSER_PROFILE',
+  'OMC_REPLY_ENABLED',
   SECRETS_HELPER_SWITCH,
   SECRETS_OP_SWITCH,
 ] as const;
@@ -80,15 +84,23 @@ function checkEnv(context: NeedContext): NodeJS.ProcessEnv {
   return env;
 }
 
+/** Whether reply listening is on, by replyEnabledOf (the rule of getReplyConfig). Reads the reply section of the config file as it is. */
+function replyResult(context: NeedContext, env: NodeJS.ProcessEnv): CheckResult {
+  const read = context.config('omc-config', 'notifications.reply.enabled');
+  const enabled = read.ok && read.present ? read.value : undefined;
+  return { met: replyEnabledOf(env, { enabled }), text: REPLY_TEXT };
+}
+
 /** True when the secrets helper could hold a value the panel cannot see: the helper runs only with one of its switches. */
 function helperMayAnswer(env: NodeJS.ProcessEnv): boolean {
   return env[SECRETS_HELPER_SWITCH] === '1' || env[SECRETS_OP_SWITCH] === '1';
 }
 
-/** The token from the process environment and the config file. With the helper on, a missing token is not checked. */
+/** The bot token and the chat id, from the process environment and the config file. With the helper on, a missing value is not checked. */
 function telegramResult(env: NodeJS.ProcessEnv): CheckResult {
   const config = getNotificationConfig(undefined, () => env);
-  if (getReplyListenerPlatformConfig(config).telegramBotToken) return { met: true, text: TELEGRAM_TEXT };
+  const { telegramBotToken, telegramChatId } = getReplyListenerPlatformConfig(config);
+  if (telegramBotToken && telegramChatId) return { met: true, text: TELEGRAM_TEXT };
   return { met: helperMayAnswer(env) ? null : false, text: TELEGRAM_TEXT };
 }
 
@@ -145,14 +157,22 @@ function mediaResult(env: NodeJS.ProcessEnv): CheckResult {
 }
 
 /**
- * Whether the browser of the default profile can start, found by its files only. An attach profile needs no program. A
+ * The profile the browser runs with, by the rule of chooseProfile in browser-mcp.mjs: the profile of the registered entry, then
+ * OMC_BROWSER_PROFILE, then the default one.
+ */
+function browserProfileName(env: NodeJS.ProcessEnv): string {
+  return registeredBrowserProfile() ?? (env.OMC_BROWSER_PROFILE?.trim() || DEFAULT_PROFILE_NAME);
+}
+
+/**
+ * Whether the browser of the chosen profile can start, found by its files only. An attach profile needs no program. A
  * Firefox profile needs Playwright's Firefox folder. A Chrome-family profile needs the browser profileExecutable finds, which
  * reads CHROME_PATH first, or the executablePath of the profile.
  */
 function browserResult(context: NeedContext, env: NodeJS.ProcessEnv): CheckResult {
   let profile: BrowserProfile | undefined;
   try {
-    profile = readBrowserProfilesSync(context.cwd ?? process.cwd(), env).get(DEFAULT_PROFILE_NAME);
+    profile = readBrowserProfilesSync(context.cwd ?? process.cwd(), env).get(browserProfileName(env));
   } catch {
     return { met: null, text: BROWSER_CONFIG_TEXT };
   }
@@ -182,6 +202,8 @@ export function checkResult(name: CheckName, context: NeedContext): CheckResult 
       return mediaResult(env);
     case 'browser-found':
       return browserResult(context, env);
+    case 'reply-listening':
+      return replyResult(context, env);
   }
 }
 
@@ -205,6 +227,12 @@ function listed(text: string | undefined, item: string, unsetItems: readonly str
   return text.split(',').map((part) => part.trim()).includes(item);
 }
 
+/** The names of an env need, with the value each one requires when the registry names one. */
+export function envNeedNames(need: Extract<Need, { kind: 'env' }>): string[] {
+  const values: Record<string, string> = need.values ?? {};
+  return need.anyOf.map((name) => (values[name] === undefined ? name : `${name}=${values[name]}`));
+}
+
 function missingOf(need: Need, context: NeedContext): string[] {
   switch (need.kind) {
     case 'program': {
@@ -215,8 +243,15 @@ function missingOf(need: Need, context: NeedContext): string[] {
       }
       return [];
     }
-    case 'env':
-      return need.anyOf.some((name) => (context.envValue(name) ?? '') !== '') ? [] : [`Set ${need.anyOf.join(' or ')}.`];
+    case 'env': {
+      const values: Record<string, string> = need.values ?? {};
+      const holds = (name: string): boolean => {
+        const value = context.envValue(name) ?? '';
+        const wanted: string | undefined = values[name];
+        return wanted === undefined ? value !== '' : value === wanted;
+      };
+      return need.anyOf.some(holds) ? [] : [`Set ${envNeedNames(need).join(' or ')}.`];
+    }
     case 'feature':
       return need.anyOf.some((id) => context.featureOn(id)) ? [] : [`Turn on ${need.anyOf.join(' or ')} first.`];
     case 'listed':
@@ -224,6 +259,11 @@ function missingOf(need: Need, context: NeedContext): string[] {
     case 'config': {
       const read = context.config(need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
+      if (need.path === 'notifications.enabled') {
+        // getNotificationConfig reads the notifications block first; without one, the environment alone turns notifications on.
+        const block = context.config(need.file, 'notifications');
+        if (block.ok && (!block.present || !block.value)) return [];
+      }
       return read.present && !holdsNothing(read.value) ? [] : [`Set ${need.path} in the config file.`];
     }
     case 'command': {
@@ -236,14 +276,34 @@ function missingOf(need: Need, context: NeedContext): string[] {
       return need.os.includes(process.platform) ? [] : [`Works only on ${need.os.join(', ')}.`];
     case 'node': {
       const major = Number(process.versions.node.split('.')[0]);
-      return major >= need.major ? [] : [`Needs Node.js ${need.major} or newer.`];
+      if (major >= need.major) return [];
+      // A global name that exists here meets the need too: a flag can enable it on an older Node.
+      return need.global !== undefined && need.global in globalThis ? [] : [`Needs Node.js ${need.major} or newer.`];
     }
     case 'check':
       return checkSentences(need.name, context);
+    case 'any': {
+      if (need.of.length === 0) throw new Error('internal: an any need lists no condition');
+      const missing = need.of.map((member) => missingOf(member, context));
+      if (missing.some((sentences) => sentences.length === 0)) return [];
+      return [missing.map((sentences) => sentences.join(' ')).join(' Or: ')];
+    }
   }
 }
 
 /** The sentences of every need that is not met, in the order of `needs`. */
 export function missingNeeds(needs: readonly Need[], context: NeedContext): string[] {
   return needs.flatMap((need) => missingOf(need, context));
+}
+
+/**
+ * The alternatives of a need on other features: each list holds the ids of one need, and one id on is enough. An `any` gives
+ * one list only when all of its members are `feature` needs; a mixed `any` names no alternative.
+ */
+export function featureChoices(need: Need): string[][] {
+  if (need.kind === 'feature') return [need.anyOf];
+  if (need.kind === 'any' && need.of.length > 0 && need.of.every((member) => member.kind === 'feature')) {
+    return [need.of.flatMap((member) => (member.kind === 'feature' ? member.anyOf : []))];
+  }
+  return [];
 }

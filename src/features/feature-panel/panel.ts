@@ -9,6 +9,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { bashInterceptRules } from '../../../scripts/lib/bash-intercept.mjs';
+import { TIGHTENING_FLAGS } from '../../lib/security-config.js';
 import { ADAPTERS } from './adapters/index.js';
 import {
   configFileExists,
@@ -19,31 +21,32 @@ import {
   type ConfigValue,
 } from './config-store.js';
 import { GROUPS } from './groups.js';
-import { missingNeeds, type NeedContext } from './needs.js';
+import { featureChoices, missingNeeds, type NeedContext } from './needs.js';
 import { loadedBySettings, readsSessionLayers, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
 import { READERS, type ReaderOutcome } from './readers.js';
 import { readUserSettingsEnv, revisionOf, writeUserSettingsChanges, type EnvChange, type EnvChangeResult } from '../whats-new/index.js';
-import type {
-  AdapterName,
-  Change,
-  ChangeResult,
-  ConfigFile,
-  Effect,
-  FeatureAdapter,
-  FeatureEntry,
-  FeatureView,
-  Mode,
-  OnOff,
-  PanelModel,
-  ReaderName,
-  Registry,
-  SettingEntry,
-  SettingView,
-  Source,
-  Switch,
-  SwitchView,
-  ViewState,
-  WhenUnset,
+import {
+  leafNeeds,
+  type AdapterName,
+  type Change,
+  type ChangeResult,
+  type ConfigFile,
+  type Effect,
+  type FeatureAdapter,
+  type FeatureEntry,
+  type FeatureView,
+  type Mode,
+  type OnOff,
+  type PanelModel,
+  type ReaderName,
+  type Registry,
+  type SettingEntry,
+  type SettingView,
+  type Source,
+  type Switch,
+  type SwitchView,
+  type ViewState,
+  type WhenUnset,
 } from './types.js';
 
 type ListSwitch = Extract<Switch, { kind: 'list' }>;
@@ -129,7 +132,7 @@ function layersOf(deps: PanelDeps): { session: Layers; command: Layers } {
   };
   // The first read of the user file decides whether it can be read at all.
   user('OMC_PANEL_PROBE');
-  // An omc command reads the shell and the user settings only; the project files are read for a session feature.
+  // An omc command reads the shell and the user settings only; the project files are read for the session layers.
   const lookupIn = (name: string, withProject: boolean): Lookup | undefined => {
     if (Object.hasOwn(deps.env, name)) return { value: deps.env[name], source: 'shell' };
     if (withProject && Object.hasOwn(local.env, name)) return { value: local.env[name], source: 'project' };
@@ -189,7 +192,10 @@ function contextOf(deps: PanelDeps): Ctx {
   };
 }
 
-/** The context a feature is read in. An omc command reads settings.json and the shell, so a `cli` feature skips the project files. */
+/**
+ * The context a feature is read in. An omc command reads settings.json and the shell, so a `cli` feature skips the project files;
+ * its needs and values that the session reads take them from the session layers (see `needsOf` and `settingViewOf`).
+ */
 function contextFor(surface: FeatureEntry['surface'], ctx: Ctx): Ctx {
   return surface === 'cli' ? { ...ctx, layers: ctx.commandLayers } : ctx;
 }
@@ -208,14 +214,16 @@ function withProjectNote(surface: FeatureEntry['surface'], resolved: Resolved): 
  */
 function unloadedNameOf(feature: FeatureEntry, ctx: Ctx): string | undefined {
   if (feature.surface !== 'both') return undefined;
-  for (const need of feature.needs) {
+  for (const need of feature.needs.flatMap(leafNeeds)) {
     if (need.kind !== 'env') continue;
-    const met = need.anyOf
-      .map((name) => ({ name, found: ctx.layers.lookup(name) }))
-      .filter(({ found }) => found !== undefined && typeof found.value === 'string' && found.value !== '');
+    const met = need.anyOf.flatMap((name) => {
+      const found = ctx.layers.lookup(name);
+      if (found === undefined || typeof found.value !== 'string' || found.value === '') return [];
+      return [{ name, source: found.source, value: found.value }];
+    });
     // A shell value reaches the omc commands too, so the need is met for them.
-    if (met.some(({ found }) => found?.source === 'shell')) continue;
-    const unloaded = met.find(({ name }) => !loadedBySettings(ctx.deps.registry, name));
+    if (met.some(({ source }) => source === 'shell')) continue;
+    const unloaded = met.find(({ name, value }) => !loadedBySettings(ctx.deps.registry, name, value));
     if (unloaded !== undefined) return unloaded.name;
   }
   return undefined;
@@ -245,9 +253,10 @@ interface Resolved {
 /** The state an on/off switch has for a value: `custom` for a value the registry does not know. */
 function classify(value: unknown, sw: OnOff): { state: ViewState; mode?: string } {
   if (typeof value !== 'string') return { state: 'custom' };
-  if (value === sw.on || sw.onAlso?.includes(value) === true) return { state: 'on' };
+  const isMode = sw.modes?.some((mode) => mode.value === value) === true;
+  if (value === sw.on || sw.onAlso?.includes(value) === true) return isMode ? { state: 'on', mode: value } : { state: 'on' };
   if (value === sw.off || sw.offAlso?.includes(value) === true) return { state: 'off' };
-  if (sw.modes?.some((mode) => mode.value === value) === true) return { state: 'on', mode: value };
+  if (isMode) return { state: 'on', mode: value };
   return { state: 'custom' };
 }
 
@@ -341,6 +350,7 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
   if (sw.env === 'OMC_ENABLE_TOOLS') {
     const disabled = ctx.layers.lookup('OMC_DISABLE_TOOLS');
     if (disabled !== undefined && typeof disabled.value === 'string' && itemsOf(disabled.value).includes(sw.item)) {
+      // The disabled list wins over the enabled one; the note says so, and the panel may still write the item.
       return { state: 'off', source: disabled.source, note: DISABLED_NOTE, canToggle: true, revision };
     }
   }
@@ -354,10 +364,26 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
   return withSecondSource(own, reader, sw.env, ctx);
 }
 
+/** The note of a security switch that OMC_SECURITY=strict forces on. */
+const STRICT_NOTE = 'OMC_SECURITY=strict forces it on; a config file cannot turn it off.';
+
+/**
+ * The OMC_SECURITY value that forces a security switch on. Under strict, security-config.ts sets every TIGHTENING_FLAGS switch on,
+ * and a file can only tighten it: the switch is on whatever its file says. Undefined when strict does not force the switch.
+ */
+function strictForcing(sw: ConfigSwitch, ctx: Ctx): Lookup | undefined {
+  if (sw.file !== 'omc-jsonc' || !sw.path.startsWith('security.')) return undefined;
+  if (!(TIGHTENING_FLAGS as readonly string[]).includes(sw.path.slice('security.'.length))) return undefined;
+  const found = ctx.layers.lookup('OMC_SECURITY');
+  return found?.value === 'strict' ? found : undefined;
+}
+
 function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
   const source: Source = sw.file === 'omc-config' ? 'config-file' : 'other-file';
   const read = ctx.config(sw.file, sw.path);
   const revision = revisionOf(read.ok && read.present ? read.value : undefined);
+  const forced = strictForcing(sw, ctx);
+  if (forced !== undefined) return { state: 'on', source: forced.source, note: STRICT_NOTE, canToggle: true, revision };
   if (!read.ok) return { state: 'custom', source, note: UNREADABLE_CONFIG, canToggle: false, revision };
   if (sw.env !== undefined) {
     const found = ctx.layers.lookup(sw.env);
@@ -368,12 +394,14 @@ function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolv
   return { state, source, canToggle: true, revision };
 }
 
+const MANUAL_UNREADABLE = 'The variable is set to a value the panel cannot read, so its state is unknown.';
 const NOT_RUNNING = 'The variable is set, but the feature is not running.';
 const STILL_REGISTERED = 'The variable is not on, but the feature is still registered.';
 
 /**
  * A command switch: the variable says what the user asked for, the adapter says what is registered. The state is on only when
- * both agree, or when the variable is not on and the registration stays; the note tells the user which one holds.
+ * both agree, or when the variable is not on and the registration stays; the note tells the user which one holds. A value the
+ * registry does not know is custom, whether or not the feature is registered.
  */
 function resolveCommand(sw: CommandSwitch, ctx: Ctx): Resolved {
   const variable = sw.env?.env;
@@ -395,6 +423,7 @@ function resolveCommand(sw: CommandSwitch, ctx: Ctx): Resolved {
   const found = variable === undefined ? undefined : ctx.layers.lookup(variable);
   if (sw.env === undefined || variable === undefined || found === undefined || read.state === 'custom') return fromAdapter;
   const classified = classify(found.value, sw.env);
+  if (classified.state === 'custom') return { state: 'custom', source: found.source, canToggle: true, revision };
   const registered = read.state === 'on';
   if (classified.state === 'on') {
     if (registered) return { state: 'on', mode: classified.mode ?? read.mode, source: found.source, canToggle: true, revision };
@@ -403,16 +432,100 @@ function resolveCommand(sw: CommandSwitch, ctx: Ctx): Resolved {
   if (registered) {
     return { ...fromAdapter, note: read.note === undefined ? STILL_REGISTERED : `${STILL_REGISTERED} ${read.note}` };
   }
-  return { state: classified.state === 'custom' ? 'custom' : 'off', source: found.source, canToggle: true, revision };
+  return { state: 'off', source: found.source, canToggle: true, revision };
 }
+
+/** What a value of a manual switch says: `on`, `off` (the code reads it as turned off), `custom` (the code does not read it), or `depends` (the unset default applies). */
+type ManualVerdict = 'on' | 'off' | 'custom' | 'depends';
+
+/** The largest session bound of ralph-loop.ts, in seconds. */
+const RALPH_SESSION_MAX_SECONDS = 2147483;
+/** The largest background task limit of scripts/lib/background-limit.mjs. */
+const BACKGROUND_LIMIT_MAX = 50;
+
+/**
+ * The manual switches whose value decides the state: each rule copies the test its reader makes of the value. A value the reader uses
+ * is `on`, one it reads as turned off is `off`, and one it rejects is `custom`. A variable not in this map is on for any value.
+ */
+const MANUAL_VALUES: ReadonlyMap<string, (value: string) => ManualVerdict> = new Map<string, (value: string) => ManualVerdict>([
+  // ralph-loop.ts parseSessionTimeoutMs: trimmed digits; 0 is no bound; a bound above the largest value is rejected.
+  [
+    'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS',
+    (value) => {
+      const trimmed = value.trim();
+      if (trimmed === '') return 'depends';
+      if (!/^\d+$/.test(trimmed) || Number(trimmed) > RALPH_SESSION_MAX_SECONDS) return 'custom';
+      return Number(trimmed) === 0 ? 'off' : 'on';
+    },
+  ],
+  // advisor.mjs advisorConfig: a finite number above 0 is the cap; a finite number at or below 0 means no cap; anything else is rejected.
+  [
+    'OMC_ADVISOR_SESSION_MAX_USD',
+    (value) => {
+      const number = Number(value);
+      if (!Number.isFinite(number)) return 'custom';
+      return number > 0 ? 'on' : 'off';
+    },
+  ],
+  // background-limit.mjs backgroundTaskLimit: a whole number from 1 to the largest limit; any other value is ignored.
+  ['OMC_MAX_BACKGROUND_TASKS', (value) => (/^[1-9]\d*$/.test(value) && Number(value) <= BACKGROUND_LIMIT_MAX ? 'on' : 'custom')],
+  // bash-intercept.mjs bashInterceptRules: a list with at least one rule name turns the intercept on; a name that is not a rule is ignored.
+  ['OMC_BASH_INTERCEPT', (value) => (bashInterceptRules({ OMC_BASH_INTERCEPT: value }).rules.size > 0 ? 'on' : 'custom')],
+  // media-letta.mjs videoProviderSwitch: trimmed; empty is unset; `letta` is on; any other value is rejected.
+  [
+    'OMC_VIDEO_PROVIDER',
+    (value) => {
+      const trimmed = value.trim();
+      if (trimmed === '') return 'off';
+      return trimmed === 'letta' ? 'on' : 'custom';
+    },
+  ],
+  // alias-resolver.ts isWarningOptedOut: exactly 1 hides the warnings.
+  ['OMC_ALIAS_WARNINGS_DISABLED', (value) => (value === '1' ? 'on' : 'custom')],
+  // spend-admission.mjs positiveInteger: trimmed digits up to 15 digits; a number above 0 is the ceiling; any other value is rejected.
+  [
+    'OMC_SPEND_CEILING_TOKENS',
+    (value) => {
+      const trimmed = value.trim();
+      if (trimmed === '') return 'off';
+      return /^[0-9]{1,15}$/.test(trimmed) && Number(trimmed) > 0 ? 'on' : 'custom';
+    },
+  ],
+]);
 
 function resolveManual(sw: ManualSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
   const revision = revisionOf(sw.env === undefined ? undefined : ctx.layers.user(sw.env));
   if (sw.env !== undefined) {
     const found = ctx.layers.lookup(sw.env);
     if (found !== undefined) {
-      const state: ViewState = sw.off !== undefined && found.value === sw.off ? 'off' : 'custom';
-      return { state, source: found.source, canToggle: false, howTo: sw.howTo, revision };
+      if (sw.off !== undefined && found.value === sw.off) {
+        return { state: 'off', source: found.source, canToggle: false, howTo: sw.howTo, revision };
+      }
+      if (typeof found.value !== 'string') {
+        return { state: 'depends', source: found.source, note: MANUAL_UNREADABLE, canToggle: false, howTo: sw.howTo, revision };
+      }
+      // A variable of MANUAL_VALUES is read by its value; any other value that is set turns the switch on.
+      const rule = MANUAL_VALUES.get(sw.env);
+      if (rule !== undefined) {
+        const verdict = rule(found.value);
+        if (verdict === 'depends') {
+          return {
+            state: 'depends',
+            source: found.source,
+            ...(whenUnset.state === 'depends' ? { note: whenUnset.note } : {}),
+            canToggle: false,
+            howTo: sw.howTo,
+            revision,
+          };
+        }
+        if (verdict === 'custom') return { state: 'custom', source: found.source, canToggle: false, howTo: sw.howTo, revision };
+        return { state: verdict, source: found.source, canToggle: false, howTo: sw.howTo, revision };
+      }
+      // An empty value of a variable without its own rule says nothing the panel can read.
+      if (found.value === '') {
+        return { state: 'depends', source: found.source, note: MANUAL_UNREADABLE, canToggle: false, howTo: sw.howTo, revision };
+      }
+      return { state: 'on', source: found.source, canToggle: false, howTo: sw.howTo, revision };
     }
   }
   return { state: whenUnset.state, source: 'default', canToggle: false, howTo: sw.howTo, revision };
@@ -459,12 +572,16 @@ function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effe
   return { ...resolved, modes: modesOf(sw), whenUnset, effects, canReset: sw.kind !== 'command' };
 }
 
-function settingViewOf(setting: SettingEntry, ctx: Ctx, surface: FeatureEntry['surface']): SettingView {
+/** A setting of a feature: a value the user types, or an option. `ctx` is the session context; the feature's own context is derived from it. */
+function settingViewOf(setting: SettingEntry, feature: FeatureEntry, ctx: Ctx): SettingView {
+  const featureCtx = contextFor(feature.surface, ctx);
   if (setting.kind === 'value') {
-    return { name: setting.name, kind: 'value', isSet: ctx.layers.lookup(setting.name) !== undefined };
+    // A value that a session need reads is looked up in the session layers, the same as the needs of `needsOf`.
+    const valueCtx = readsSessionLayers(feature, setting.name) ? ctx : featureCtx;
+    return { name: setting.name, kind: 'value', isSet: valueCtx.layers.lookup(setting.name) !== undefined };
   }
   const control = switchViewOf(
-    withProjectNote(surface, resolveSwitch(setting.switch, setting.whenUnset, undefined, ctx)),
+    withProjectNote(feature.surface, resolveSwitch(setting.switch, setting.whenUnset, undefined, featureCtx)),
     setting.switch,
     setting.whenUnset,
     setting.effects,
@@ -472,7 +589,7 @@ function settingViewOf(setting: SettingEntry, ctx: Ctx, surface: FeatureEntry['s
   return {
     name: setting.name,
     kind: 'option',
-    isSet: isSetOf(setting.switch, ctx),
+    isSet: isSetOf(setting.switch, featureCtx),
     title: setting.title,
     summary: setting.summary,
     control,
@@ -511,7 +628,7 @@ function buildPanel(deps: PanelDeps): Built {
       const found = (readsSessionLayers(feature, name) ? ctx : featureCtx).layers.lookup(name);
       if (found === undefined || typeof found.value !== 'string') return undefined;
       // A command-line feature reads the shell, and settings.json only for the switches that omc loads or the needs read by the session.
-      if (found.source === 'settings' && !settingsValueSeen(feature, deps.registry, name)) return undefined;
+      if (found.source === 'settings' && !settingsValueSeen(feature, deps.registry, name, found.value)) return undefined;
       return found.value;
     },
     processEnv: deps.env,
@@ -528,9 +645,9 @@ function buildPanel(deps: PanelDeps): Built {
       summary: feature.summary,
       group: feature.group,
       missing: missingNeeds(feature.needs, needsOf(feature, featureCtx)),
-      requires: feature.needs.flatMap((need) => (need.kind === 'feature' ? [need.anyOf] : [])),
+      requires: feature.needs.flatMap((need) => featureChoices(need)),
       appliesAfter: appliesAfterOf(feature),
-      settings: settings.map((setting) => settingViewOf(setting, featureCtx, feature.surface)),
+      settings: settings.map((setting) => settingViewOf(setting, feature, ctx)),
       searchNames: [feature.id, ...(variable === undefined ? [] : [variable]), ...settings.map((setting) => setting.name)],
       docs: feature.docs,
     };
@@ -898,14 +1015,14 @@ async function applyWith(
   // The commands, one after another. A failed one does not stop the next.
   const dependsOnFailed = (featureId: string | undefined): boolean => {
     const entry = deps.registry.features.find((candidate) => candidate.id === featureId);
-    return (entry?.needs ?? []).some(
-      (need) =>
-        need.kind === 'feature' &&
-        need.anyOf.every((id) => {
+    return (entry?.needs ?? []).some((need) =>
+      featureChoices(need).some((ids) =>
+        ids.every((id) => {
           const index = changes.findIndex((change) => 'feature' in change.target && change.target.feature === id);
           const result = index < 0 ? undefined : results[index];
           return result !== undefined && (result.status === 'failed' || result.status === 'refused' || result.status === 'skipped');
         }),
+      ),
     );
   };
   const writtenNote = (index: number): string => {

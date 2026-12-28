@@ -16,7 +16,7 @@ const features: FeatureEntry[] = [
     effects: [],
     surface: 'session',
     needs: [],
-    docs: 'docs/REFERENCE.md',
+    docs: 'docs/HOOKS.md#sessionstart',
   },
   {
     id: 'auto-checkpoint',
@@ -333,6 +333,10 @@ const settings: SettingEntry[] = [
 
 const internal: GroupFile['internal'] = [
   {
+    name: 'OMC_HOOK_CONFIG',
+    reason: 'Path of the hook notification config file that scripts/persistent-mode.mjs:767 and src/notifications/hook-config.ts:34 read instead of the default in the Claude config directory; hook-config.ts:29 says it is overridable for testing.',
+  },
+  {
     name: 'OMC_HOOK_BACKGROUND_CHILD',
     reason: 'Set by OMC on the background child processes it starts; the user never sets it.',
   },
@@ -346,7 +350,7 @@ const internal: GroupFile['internal'] = [
   },
   {
     name: 'OMC_HOOK_SHADOW',
-    reason: 'The comparison records stay in the memory of the hook process; only the tests call readShadowLog and summarizeShadowLog.',
+    reason: 'Each shadow comparison record is appended to state/hook-shadow.jsonl under the OMC state root (src/hooks/registry/shadow.ts:228-230); no command reads that file.',
   },
   {
     name: 'omc-jsonc:externalModels.fallbackPolicy.allowCrossProvider',
@@ -359,6 +363,10 @@ const internal: GroupFile['internal'] = [
   {
     name: 'omc-jsonc:externalModels.fallbackPolicy.onModelFailure',
     reason: 'Only the loader reads it; no runtime code reads the failure policy, so the value changes nothing.',
+  },
+  {
+    name: 'OMC_EXTERNAL_MODELS_FALLBACK_POLICY',
+    reason: 'The loader writes it into externalModels.fallbackPolicy.onModelFailure (src/config/loader.ts); no runtime code acts on the policy, so the value changes nothing.',
   },
   {
     name: 'omc-jsonc:externalModels.rolePreferences',

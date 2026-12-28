@@ -94,7 +94,14 @@ const DEFAULT_VOICES = new Map<string, string>([['pl-PL', 'Polly.Ewa']]);
 /** Reads and checks the calls file. Unknown or malformed values are refused by name. */
 export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
   if (!existsSync(file)) return { ...DEFAULTS };
-  const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+  const text = readFileSync(file, 'utf8');
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    // The parser's message quotes the file, so it is not passed on.
+    throw new Error('calls.json is not valid JSON');
+  }
   const provider = raw.provider ?? DEFAULTS.provider;
   if (!(CALL_PROVIDERS as readonly unknown[]).includes(provider)) {
     throw new Error(`calls.json provider must be one of ${CALL_PROVIDERS.join(', ')}`);

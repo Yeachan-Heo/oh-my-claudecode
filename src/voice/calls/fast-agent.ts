@@ -62,6 +62,9 @@ const DEFAULT_FIRST_TEXT_MS = 10_000;
 const DEFAULT_RESULT_MS = 10_000;
 /** After SIGTERM, a process that is still alive is killed this long later. */
 const KILL_GRACE_MS = 5_000;
+/** How much of claude's own text, its first stderr line or its error result, goes into an error message. */
+const DETAIL_CHARS = 200;
+const NOT_OBJECT = 'the reply does not start with a JSON object';
 const FIELD = '"spoken"';
 /** The one field the reply may carry after the spoken one. */
 const HANGUP_FIELD = '"hangup"';
@@ -84,6 +87,7 @@ interface StreamLine {
   subtype?: string;
   is_error?: boolean;
   response?: { subtype?: string; request_id?: string };
+  result?: unknown;
 }
 
 /** Processes still running, with their temporary directories. They are removed at exit if their session was never closed. */
@@ -116,6 +120,7 @@ function isHighSurrogate(code: number): boolean {
  * the spoken one, `"hangup":true` or `"hangup":false`, and no other. Text is handed out up to the end of a word, so the last
  * word waits for its space. The value is handed out to the end once the reply object is complete, so a reply that breaks off
  * before its closing brace leaves its last words unsaid. A cut at the length limit lands on a word boundary when there is one.
+ * The object may sit in a Markdown code fence, opened before it (an info word such as json is allowed) and closed after it.
  * Anything other than the object, and an empty value, is an error; after an error nothing more is handed out.
  */
 class SpokenReader {
@@ -136,9 +141,17 @@ class SpokenReader {
     | 'extraColon'
     | 'boolean'
     | 'afterExtra'
-    | 'end' = 'lead';
+    | 'end'
+    | 'openTicks'
+    | 'fenceInfo'
+    | 'closeTicks'
+    | 'fenceEnd' = 'lead';
   private keyPos = 0;
+  /** Backticks counted in a code fence. */
+  private ticks = 0;
   private hex = '';
+  /** True once the reply object is closed with its brace. */
+  private closed = false;
   /** The text of the hangup value, as far as it has come. */
   private literal = '';
   private hangupValue = false;
@@ -152,7 +165,7 @@ class SpokenReader {
   private emitted = 0;
 
   get complete(): boolean {
-    return this.stage === 'end';
+    return this.closed;
   }
 
   /** True when the reply ends the call. Read it once the reply is complete. */
@@ -178,7 +191,7 @@ class SpokenReader {
     if (this.error !== undefined) return '';
     let end: number;
     if (this.kept === undefined) end = this.wordEnd;
-    else if (this.stage === 'end') end = this.kept;
+    else if (this.closed) end = this.kept;
     else return '';
     if (end <= this.emitted) return '';
     const out = this.text.slice(this.emitted, end);
@@ -191,7 +204,22 @@ class SpokenReader {
       case 'lead':
         if (isSpace(char)) return;
         if (char === '{') this.stage = 'key';
-        else this.fail('the reply does not start with a JSON object');
+        else if (char === '`') {
+          this.stage = 'openTicks';
+          this.ticks = 1;
+        } else this.fail(NOT_OBJECT);
+        return;
+      case 'openTicks':
+        if (char !== '`') {
+          this.fail(NOT_OBJECT);
+          return;
+        }
+        this.ticks += 1;
+        if (this.ticks === 3) this.stage = 'fenceInfo';
+        return;
+      case 'fenceInfo':
+        if (char === '{') this.stage = 'key';
+        else if (!/[\w+\s-]/.test(char)) this.fail(NOT_OBJECT);
         return;
       case 'key':
         if (this.keyPos === 0 && isSpace(char)) return;
@@ -238,7 +266,7 @@ class SpokenReader {
         return;
       case 'after':
         if (isSpace(char)) return;
-        if (char === '}') this.stage = 'end';
+        if (char === '}') this.close();
         else if (char === ',') {
           this.stage = 'extraKey';
           this.keyPos = 0;
@@ -268,13 +296,33 @@ class SpokenReader {
         return;
       case 'afterExtra':
         if (isSpace(char)) return;
-        if (char === '}') this.stage = 'end';
+        if (char === '}') this.close();
         else this.fail('the reply has more than the spoken and hangup fields');
         return;
       case 'end':
+        if (isSpace(char)) return;
+        if (char === '`') {
+          this.stage = 'closeTicks';
+          this.ticks = 1;
+        } else this.fail('text follows the reply object');
+        return;
+      case 'closeTicks':
+        if (char !== '`') {
+          this.fail('text follows the reply object');
+          return;
+        }
+        this.ticks += 1;
+        if (this.ticks === 3) this.stage = 'fenceEnd';
+        return;
+      case 'fenceEnd':
         if (!isSpace(char)) this.fail('text follows the reply object');
         return;
     }
+  }
+
+  private close(): void {
+    this.closed = true;
+    this.stage = 'end';
   }
 
   private add(char: string): void {
@@ -479,6 +527,8 @@ class FastSession implements FastAgent {
   }
 
   private onDelta(text: string): void {
+    // While a result is still owed, this text belongs to the turn given up: its result comes before the next turn's output.
+    if (this.owed > 0) return;
     const exchange = this.current;
     if (exchange === null) return; // text of a turn that was given up
     exchange.textStarted = true;
@@ -509,7 +559,7 @@ class FastSession implements FastAgent {
       // A success that crossed the interrupt still ends the turn as cancelled.
       if (exchange.cancelled) exchange.resolve('cancelled');
       else if (event.is_error === true || event.subtype !== 'success') {
-        exchange.reject(new Error(`claude ended the turn with ${event.subtype ?? 'an error'}`));
+        exchange.reject(new Error(turnFailure(event)));
       } else if (!exchange.reader.complete) {
         exchange.reject(new Error('the reply ended before the JSON object was complete'));
       } else exchange.resolve(this.replyOf(exchange));
@@ -585,13 +635,33 @@ class FastSession implements FastAgent {
     if (notify) for (const listener of this.listeners) listener(reason);
   }
 
+  /** The first non-empty line claude wrote to stderr, for the reason of its exit. Empty when it wrote none. */
+  private stderrLine(): string {
+    const line = this.stderr
+      .split('\n')
+      .map((text) => text.trim())
+      .find((text) => text !== '');
+    return line === undefined ? '' : `: ${line.slice(0, DETAIL_CHARS)}`;
+  }
+
   private onClose(code: number | null, signal: NodeJS.Signals | null): void {
     this.exited = true;
     clearTimeout(this.killTimer);
     liveChildren.delete(this.child);
     rmSync(this.dir, { recursive: true, force: true });
-    this.terminate(`claude exited with ${signal === null ? `code ${code}` : `signal ${signal}`}`, !this.closed);
+    const how = signal === null ? `code ${code}` : `signal ${signal}`;
+    this.terminate(`claude exited with ${how}${this.stderrLine()}`, !this.closed);
   }
+}
+
+/** Why claude ended a turn without a reply. The text of the error result is added when it has some. */
+function turnFailure(event: StreamLine): string {
+  const text = typeof event.result === 'string' ? event.result.trim() : '';
+  const detail = text === '' ? '' : `: ${text.slice(0, DETAIL_CHARS)}`;
+  if (event.is_error === true && (event.subtype === undefined || event.subtype === 'success')) {
+    return `claude reported an error${detail}`;
+  }
+  return `claude ended the turn with ${event.subtype ?? 'an error'}${detail}`;
 }
 
 /**

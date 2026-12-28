@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CallManager, CallStore, MockProvider } from '../../voice/calls/core.js';
 import type { VoiceRuntime } from '../../voice/calls/runtime.js';
 import { voiceCallHandler } from '../voice-call-tools.js';
 
@@ -69,16 +70,40 @@ afterEach(() => {
 
 describe('voice_call refusals', () => {
   it('refuses speak_to_user and continue_call on a realtime call and says why', async () => {
-    const { runtime, manager } = fakeRuntime({ mode: 'realtime' });
-    const handler = voiceCallHandler(() => runtime);
-    const speak = await handler({ action: 'speak_to_user', callId: 'c1', text: 'Dzień dobry' });
-    const next = await handler({ action: 'continue_call', callId: 'c1' });
-    expect(speak.isError).toBe(true);
-    expect(speak.content[0].text).toContain('realtime call');
-    expect(next.isError).toBe(true);
-    expect(next.content[0].text).toContain('realtime call');
-    expect(manager.speak).not.toHaveBeenCalled();
-    expect(manager.continueCall).not.toHaveBeenCalled();
+    const root = mkdtempSync(join(tmpdir(), 'omc-voice-guards-'));
+    try {
+      const provider = new MockProvider();
+      const manager = new CallManager({
+        provider,
+        store: new CallStore(join(root, 'calls.jsonl')),
+        from: '+48500000001',
+        defaultPolicy: 'owner',
+        staleCallReaperSeconds: 600,
+        consult: vi.fn(async () => 'Dobrze.'),
+        now: () => Date.parse('2026-12-22T10:00:00.000Z'),
+        newId: () => 'call-1',
+      });
+      await manager.initiate({ to: TO, task: TASK, policy: 'owner', mode: 'realtime' });
+      manager.setState('call-1', 'answered');
+      const speakSpy = vi.spyOn(manager, 'speak');
+      const continueSpy = vi.spyOn(manager, 'continueCall');
+      const saySpy = vi.spyOn(provider, 'say');
+      const handler = voiceCallHandler(() => ({ manager }) as unknown as VoiceRuntime);
+
+      const speak = await handler({ action: 'speak_to_user', callId: 'call-1', text: 'Dzień dobry.' });
+      const next = await handler({ action: 'continue_call', callId: 'call-1' });
+
+      expect(speak.isError).toBe(true);
+      expect(speak.content[0].text).toContain('realtime call');
+      expect(next.isError).toBe(true);
+      expect(next.content[0].text).toContain('realtime call');
+      expect(speakSpy).not.toHaveBeenCalled();
+      expect(continueSpy).not.toHaveBeenCalled();
+      expect(saySpy).not.toHaveBeenCalled();
+      expect(provider.calls.get('mock-call-1')?.said).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('refuses realtime mode with policy none before the call is placed', async () => {

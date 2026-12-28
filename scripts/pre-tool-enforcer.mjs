@@ -1034,14 +1034,13 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
 }
 
 // The model alias of the model group an agent belongs to (routing.modelAliases, OMC_MODEL_ALIAS_*). The group is the tier
-// of the agent definition's model. `inherit` takes the tier of the session model. On Bedrock and Vertex the alias must
-// resolve to a provider model, as an explicit tier alias must; otherwise nothing is set.
+// of the agent definition's model. An alias of `inherit` sets no model: the call keeps the model of its definition. On
+// Bedrock and Vertex the alias must resolve to a provider model, as an explicit tier alias must; otherwise nothing is set.
 function resolveGroupAliasModel(subagentType, directory) {
   const group = normalizeToCcAlias(readAgentDefinitionModel(subagentType));
   if (!group) return null;
-  const target = resolveConfiguredModelAlias(group, directory);
-  const model = target === 'inherit' ? normalizeToCcAlias(normalizedSessionModelId()) : target;
-  if (!model || !isTierAlias(model)) return null;
+  const model = resolveConfiguredModelAlias(group, directory);
+  if (!model || model === 'inherit' || !isTierAlias(model)) return null;
   if ((isBedrockProviderEnv() || isVertexProviderEnv()) && !resolveTierAliasToSafeModel(model, true)) return null;
   return model;
 }
@@ -4189,13 +4188,13 @@ function evaluateTeamReadWorker(toolName, data, stateDir) {
   }
 }
 
-// Team worker delegation deny (OMC_TEAM_WORKER, set by the team launch): a worker completes its task in its own session and does not
+// Team worker delegation deny (OMC_TEAM_WORKER or OMX_TEAM_WORKER, set by the team launch): a worker completes its task in its own session and does not
 // spawn sub-agents, under either delegation tool name (worker-bootstrap.ts: "Do NOT spawn sub-agents"). The installed template
 // (templates/hooks/pre-tool-use.mjs) and the bridge apply the same rule. This is not the read-role profile above, which only applies
 // under OMC_TEAM_READ_GUARD=1 and only to the shell and edit tools. Returns a deny output, or null when the call is not judged.
 function evaluateTeamWorkerDelegation(toolName) {
   if (toolName !== 'Task' && toolName !== 'Agent') return null;
-  const worker = String(process.env.OMC_TEAM_WORKER ?? '').trim();
+  const worker = String(process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER || '').trim();
   if (!worker) return null;
   return {
     continue: true,

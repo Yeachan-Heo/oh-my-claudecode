@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
-import { clearSecurityConfigCache } from '../../lib/security-config.js';
+import { clearSecurityConfigCache, getSecurityConfig } from '../../lib/security-config.js';
 import {
   SCOPE_USER, startFakeService, writeProviderFiles, type FakeService,
 } from '../../lib/memory-provider/__tests__/fake-memory-service.js';
@@ -367,5 +367,76 @@ describe('disableExternalLLM and the external memory tools', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('disableExternalLLM');
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(['external_memory_search', 'external_memory_get', 'external_memory_forget'])('refuses a call to %s made after the switch was written, with no request', async (name) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(record('alpha')));
+    const env = envWith(REMOTE);
+    const tool = buildAllTools(env).find(candidate => candidate.name === name);
+    if (!tool) throw new Error(`${name} is not registered without the switch`);
+
+    switchOn();
+    const result = await tool.handler(name === 'external_memory_search' ? { query: 'deploy' } : { memoryId: MEMORY_ID, expectedContent: 'alpha' });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a call made under the switch of the user config, with no request', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(record('alpha')));
+    const env = envWith(REMOTE);
+    const tool = buildAllTools(env).find(candidate => candidate.name === 'external_memory_get');
+    if (!tool) throw new Error('external_memory_get is not registered without the switch');
+
+    mkdirSync(join(dir, 'xdg', 'claude-omc'), { recursive: true });
+    writeFileSync(join(dir, 'xdg', 'claude-omc', 'config.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const result = await tool.handler({ memoryId: MEMORY_ID });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a call under OMC_SECURITY=strict, with no request', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(record('alpha')));
+    const env = envWith(REMOTE);
+    const tool = buildAllTools(env).find(candidate => candidate.name === 'external_memory_get');
+    if (!tool) throw new Error('external_memory_get is not registered without the switch');
+
+    process.env.OMC_SECURITY = 'strict';
+    const result = await tool.handler({ memoryId: MEMORY_ID });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('applies the switch of the project root when the working directory is a subdirectory of it', () => {
+    switchOn();
+    mkdirSync(join(project, '.git'));
+    const subdirectory = join(project, 'src', 'deep');
+    mkdirSync(subdirectory, { recursive: true });
+    vi.spyOn(process, 'cwd').mockReturnValue(subdirectory);
+    const env = writeProviderFiles(dir, REMOTE, { ...FULL });
+
+    expect(externalNames(env)).toEqual([]);
+  });
+
+  it('reads the switch at each call, not the one cached when the process started', async () => {
+    switchOn();
+    vi.spyOn(process, 'cwd').mockReturnValue(project);
+    getSecurityConfig();
+    rmSync(join(project, '.claude', 'omc.jsonc'));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(record('alpha')));
+    const env = envWith(REMOTE);
+    const tool = buildAllTools(env).find(candidate => candidate.name === 'external_memory_get');
+    if (!tool) throw new Error('external_memory_get is not registered once the switch is removed');
+
+    const result = await tool.handler({ memoryId: MEMORY_ID });
+
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(textOf(result)).status).toBe('found');
+    expect(fetchSpy).toHaveBeenCalled();
   });
 });

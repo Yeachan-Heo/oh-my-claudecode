@@ -18,6 +18,10 @@ import {
 const FAKE_CLAUDE = `#!/bin/sh
 echo "claude $*" >> "$FAKE_LOG/calls.log"
 cat > "$FAKE_LOG/claude-prompt-$$.txt"
+if [ -n "$FAKE_CLAUDE_ERROR" ]; then
+  printf '%s\\n' '{"type":"result","subtype":"error_max_budget_usd","is_error":true,"result":"","total_cost_usd":0.25}'
+  exit 1
+fi
 printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"## Critical\\n- Unused variable at code-utils-clean.ts:3 is never read.","total_cost_usd":0.25}'
 `;
 
@@ -87,6 +91,14 @@ describe("panel benchmark: cost and solo output", () => {
   it("reads the answer and cost of claude's JSON result", () => {
     const parsed = parseSoloOutput('{"type":"result","is_error":false,"result":"answer","total_cost_usd":0.5}');
     expect(parsed).toEqual({ ok: true, text: "answer", cost: { usd: 0.5 } });
+  });
+
+  it("keeps the cost of a failed claude call", () => {
+    expect(parseSoloOutput('{"type":"result","is_error":true,"subtype":"error_max_budget_usd","total_cost_usd":0.25}')).toEqual({
+      ok: false,
+      error: "claude reported an error: error_max_budget_usd",
+      cost: { usd: 0.25 },
+    });
   });
 
   it("fails a claude error result and leaves the cost as no data without total_cost_usd", () => {
@@ -205,6 +217,17 @@ describe.skipIf(process.platform === "win32")("panel benchmark: end to end with 
     expect(report.modes.panel.failed).toBe(1);
     expect(report.modes.solo.completed).toBe(1);
     expect(loadRuns(out)).toHaveLength(2);
+  });
+
+  it("keeps the cost of a solo run whose claude call exited with an error", async () => {
+    vi.stubEnv("FAKE_CLAUDE_ERROR", "1");
+    const out = join(root, "out");
+    expect(await runCli(["--yes", "--fixture", CLEAN.id, "--runs", "1", "--out", out])).toBe(0);
+
+    const solo = JSON.parse(readFileSync(join(out, "solo", CLEAN.id, "run-1", "meta.json"), "utf8"));
+    expect(solo.ok).toBe(false);
+    expect(solo.error).toContain("claude exited 1");
+    expect(solo.cost).toEqual({ usd: 0.25 });
   });
 
   it("the call limit stops before the first call", async () => {

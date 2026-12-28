@@ -52,6 +52,28 @@ function envOption(): { feature: string; name: string; on: string } {
   throw new Error('the registry has no option that is an env switch');
 }
 
+/** An env switch with two modes that are not its on or off value, so that a mode is told apart from the state. */
+function modeSample(): { feature: string; env: string; first: string; second: string } {
+  for (const feature of REGISTRY.features) {
+    const sw = feature.switch;
+    if (sw.kind !== 'env' || feature.reader !== undefined || feature.surface === 'cli') continue;
+    const plain = [sw.on, sw.off, ...(sw.onAlso ?? []), ...(sw.offAlso ?? [])];
+    const modes = (sw.modes ?? []).map((mode) => mode.value).filter((value) => !plain.includes(value));
+    if (modes.length >= 2) return { feature: feature.id, env: sw.env, first: modes[0], second: modes[1] };
+  }
+  throw new Error('the registry has no env switch with two modes');
+}
+
+/** An env switch whose mode is its on value, so that the mode of an on state is that value. */
+function modeOnSample(): { feature: string; env: string; on: string } {
+  for (const feature of REGISTRY.features) {
+    const sw = feature.switch;
+    if (sw.kind !== 'env' || feature.reader !== undefined || feature.surface === 'cli') continue;
+    if ((sw.modes ?? []).some((mode) => mode.value === sw.on)) return { feature: feature.id, env: sw.env, on: sw.on };
+  }
+  throw new Error('the registry has no env switch whose on value is one of its modes');
+}
+
 /** A setting that the user types: the command must refuse to write it. */
 function valueSetting(): { feature: string; name: string } {
   const setting = REGISTRY.settings.find((candidate) => candidate.kind === 'value');
@@ -193,6 +215,13 @@ describe('omc features', () => {
         expect(['on', 'off', 'not set', 'other']).toContain(feature.state);
       }
       expect(stdout.join('\n')).not.toContain('"settings"');
+    });
+
+    it('list --json given before the subcommand name prints the same JSON as list --json', async () => {
+      await run('--json', 'list');
+      expect(exitCodeNow()).toBe(0);
+      const parsed = JSON.parse(stdout.join('\n')) as { features: Array<{ id: string }> };
+      expect(parsed.features.map((feature) => feature.id)).toEqual(REGISTRY.features.map((feature) => feature.id));
     });
 
     it('filters by group and by state, and refuses an unknown group without echoing its name', async () => {
@@ -802,6 +831,21 @@ describe('omc features', () => {
       expect(existsSync(settings)).toBe(false);
     });
 
+    it('an extra operand of a subcommand exits 1 with commander\'s message, and changes nothing', async () => {
+      const root = featuresCommand();
+      // Commander ends the process on an error, unless the command throws it instead.
+      for (const command of [root, ...root.commands]) {
+        command.exitOverride();
+        command.configureOutput({ writeErr: () => {} });
+      }
+      await expect(root.parseAsync(['disable', first.id, 'extra'], { from: 'user' })).rejects.toMatchObject({
+        code: 'commander.excessArguments',
+        exitCode: 1,
+        message: expect.stringContaining("too many arguments for 'disable'"),
+      });
+      expect(existsSync(settings)).toBe(false);
+    });
+
     it('set refuses a value that is not on, off or a mode, and a token given as that value appears nowhere', async () => {
       const option = envOption();
       await run('set', option.feature, option.name, TOKEN);
@@ -934,6 +978,32 @@ describe('omc features', () => {
     });
   });
 
+  describe('a mode that was asked for', () => {
+    it('enable with a mode warns when the shell keeps another mode on, and names the source', async () => {
+      const sample = modeSample();
+      process.env[sample.env] = sample.second;
+      await run('enable', sample.feature, '--mode', sample.first);
+      expect(exitCodeNow()).toBe(0);
+      expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { [sample.env]: sample.first } });
+      expect(stdout.join('\n')).toContain(`the mode is ${sample.second}, not ${sample.first}, from the shell.`);
+    });
+
+    it('enable with a mode says nothing about the mode when the mode that was asked for is on', async () => {
+      const sample = modeSample();
+      await run('enable', sample.feature, '--mode', sample.first);
+      expect(exitCodeNow()).toBe(0);
+      expect(stdout.join('\n')).not.toContain('the mode is');
+    });
+
+    it('enable with a mode that is the on value says nothing about the mode, since the on state has that mode', async () => {
+      const sample = modeOnSample();
+      await run('enable', sample.feature, '--mode', sample.on);
+      expect(exitCodeNow()).toBe(0);
+      expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { [sample.env]: sample.on } });
+      expect(stdout.join('\n')).not.toContain('the mode is');
+    });
+  });
+
   describe('doctor', () => {
     it('checks the feature it is given with the variables loaded from settings.json', async () => {
       await run('doctor', 'telegram');
@@ -999,6 +1069,16 @@ describe('omc features', () => {
       cmd.exitOverride();
       cmd.configureOutput({ writeErr: () => {} });
       await expect(cmd.parseAsync(['no-such-word'], { from: 'user' })).rejects.toMatchObject({ code: 'commander.excessArguments' });
+      expect(runFeaturesScreen).not.toHaveBeenCalled();
+    });
+
+    it('omc features help prints the help and ends without an error', async () => {
+      const cmd = featuresCommand();
+      cmd.exitOverride();
+      const written: string[] = [];
+      cmd.configureOutput({ writeOut: (text) => written.push(text), writeErr: () => {} });
+      await expect(cmd.parseAsync(['help'], { from: 'user' })).rejects.toMatchObject({ code: 'commander.help', exitCode: 0 });
+      expect(written.join('')).toContain('Usage: features');
       expect(runFeaturesScreen).not.toHaveBeenCalled();
     });
 

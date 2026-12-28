@@ -3,15 +3,15 @@
 Chat platforms are adapters under `src/notifications/platforms/`. Each one is off unless its switch is set to `1`:
 `OMC_<ID>=1`, with dashes in the id read as underscores (`google-chat` uses `OMC_GOOGLE_CHAT`).
 
-The 26 built-in adapters (`src/notifications/platforms/builtin.ts`) are `relay`, `ntfy`, `irc`, `mattermost`, `matrix`, `signal`,
+The 27 built-in adapters (`src/notifications/platforms/builtin.ts`) are `relay`, `ntfy`, `irc`, `mattermost`, `matrix`, `signal`,
 `simplex`, `sms`, `line`, `google-chat`, `raft`, `buzz`, `dingtalk`, `wecom`, `weixin`, `nextcloud-talk`, `synology-chat`, `zalo-bot`,
-`teams`, `clickclack`, `twitch`, `nostr`, `qqbot`, `whatsapp`, `zalo-personal` and `tlon`. Each section below lists the variables the
-code reads; the adapters without a section are listed under Other adapters.
+`teams`, `clickclack`, `twitch`, `nostr`, `qqbot`, `whatsapp`, `whatsapp-cloud`, `zalo-personal` and `tlon`. Each section below lists the variables the
+code reads. `whatsapp-cloud` is described in `docs/REFERENCE.md`.
 
 ## Setup
 
 1. Set the adapter's switch and its settings. Except for `relay` (see below), the adapter is configured by these variables alone.
-2. Choose the events in `.omc-config.json`. A `notifications` block sets the events; its `enabled` must be a boolean:
+2. Choose the events in `.omc-config.json` (`~/.claude/.omc-config.json`, or `$CLAUDE_CONFIG_DIR/.omc-config.json` when that variable is set). A `notifications` block sets the events; its `enabled` must be a boolean:
 
 ```json
 {
@@ -431,6 +431,7 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
    - `relay send failed: TypeError: fetch failed`: the connector is not running, or the `url` is wrong.
    - `relay send failed: HTTP 400: platform … is not configured on this connector`: the `platform` in step 7 has no block in step 1.
    - `relay send failed: HTTP 502: HTTP 401` (or another code from the platform): the platform rejected the token or the chat id in step 1.
+   - Behind an https proxy, a stopped connector shows the proxy's status instead, for example `relay send failed: HTTP 502` with nothing after it.
 
    Hooks that send notifications print nothing when a send fails, so use this command to find the cause. `omc relay status` shows only the queue counts and does not check the connector.
 
@@ -443,20 +444,78 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
 
 ## Other adapters
 
-Each of these is off unless its switch is `1`. "Needed to send" and "needed to listen" list the settings that must be present for each direction. "Default port" is the port of the local HTTP listener, which starts on `127.0.0.1` unless a host variable says otherwise.
+Each of these is off unless its switch is `1`. Settings are read from the environment. Each section names the variables, what they do, and where the adapter sends and receives. The listener runs only with `OMC_REPLY_ENABLED=true` (or `notifications.reply.enabled: true`), and a reply is injected only into a session that runs in tmux or Herdr.
 
-| Adapter | Switch | Variables | Needed to send | Needed to listen | Default port |
-|---------|--------|-----------|----------------|------------------|--------------|
-| `nextcloud-talk` | `OMC_NEXTCLOUD_TALK` | `OMC_NEXTCLOUD_TALK_BASE_URL`, `_HOST`, `_PORT`, `_ROOM`, `_SECRET` | `_BASE_URL`, `_ROOM`, `_SECRET` | `_SECRET` | 8647 |
-| `synology-chat` | `OMC_SYNOLOGY_CHAT` | `OMC_SYNOLOGY_CHAT_HOST`, `_PORT`, `_TOKEN`, `_WEBHOOK_URL` | `_WEBHOOK_URL` (must be https) | `_TOKEN` | 8648 |
-| `zalo-bot` | `OMC_ZALO_BOT` | `OMC_ZALO_BOT_HOME_CHANNEL`, `_HOST`, `_PORT`, `_SECRET`, `_TOKEN` | `_TOKEN`, `_HOME_CHANNEL` | `_SECRET` | 8649 |
-| `zalo-personal` | `OMC_ZALO_PERSONAL` | `OMC_ZALO_PERSONAL_AUTH_DIR`, `_HOME_CHANNEL`, `_HOME_TYPE` | `_HOME_CHANNEL`, and a paired account (start the listener once to pair with the QR code; an unpaired account fails with "not paired") | Pairs with a QR code on the first run, if there are no stored credentials | — |
-| `teams` | `OMC_TEAMS` | `OMC_TEAMS_APP_ID`, `_APP_PASSWORD`, `_HOME_CHANNEL`, `_HOST`, `_PORT`, `_TENANT_ID` | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID`, `_HOME_CHANNEL` | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID`, and one message from the home conversation received by the listener first (the listener accepts activities POSTed to `/teams-webhook` on `OMC_TEAMS_HOST:OMC_TEAMS_PORT`, so Bot Framework must be able to reach it; until then a send fails with "a message from the conversation is needed first") | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID` | 8650 |
-| `clickclack` | `OMC_CLICKCLACK` | `OMC_CLICKCLACK_BOT_USER_ID`, `_HOME_CHANNEL`, `_TOKEN`, `_URL`, `_WORKSPACE` | `_URL`, `_TOKEN`, `_HOME_CHANNEL` | `_URL`, `_TOKEN`, `_WORKSPACE` | — |
-| `twitch` | `OMC_TWITCH` | `OMC_TWITCH_CHANNEL`, `_HOST`, `_NICK`, `_PORT`, `_TOKEN` | `_TOKEN`, `_NICK`, `_CHANNEL` | `_TOKEN`, `_NICK`, `_CHANNEL` | — |
-| `qqbot` | `OMC_QQBOT` | `OMC_QQBOT_API_BASE`, `_APP_ID`, `_CLIENT_SECRET`, `_HOME_CHANNEL`, `_TOKEN_URL` | `_APP_ID`, `_CLIENT_SECRET`, `_HOME_CHANNEL` | `_APP_ID`, `_CLIENT_SECRET` | — |
-| `nostr` | `OMC_NOSTR` | `OMC_NOSTR_PRIVATE_KEY`, `_RELAYS`, `_HOME_CHANNEL` | all three | `_PRIVATE_KEY`, `_RELAYS` | — |
-| `tlon` | `OMC_TLON` | `OMC_TLON_CODE`, `_SHIP`, `_TARGET`, `_URL` | `_URL`, `_SHIP`, `_CODE`, `_TARGET` | `_URL`, `_SHIP`, `_CODE` | — |
+### Nextcloud Talk
+
+Switch: `OMC_NEXTCLOUD_TALK=1`.
+
+- Sending needs `OMC_NEXTCLOUD_TALK_BASE_URL`, `OMC_NEXTCLOUD_TALK_ROOM` and `OMC_NEXTCLOUD_TALK_SECRET`. The message goes to the Talk bot message endpoint of the base URL for that room. The request is signed with the secret: HMAC-SHA256 over a random header and the message text.
+- Listening needs `OMC_NEXTCLOUD_TALK_SECRET`. The bot webhook posts to `/nextcloud-talk-webhook` on `OMC_NEXTCLOUD_TALK_HOST`:`OMC_NEXTCLOUD_TALK_PORT` (default 127.0.0.1:8647). A request is accepted only when `X-Nextcloud-Talk-Signature` is the HMAC-SHA256 of the random header followed by the body, keyed with the secret.
+
+### Synology Chat
+
+Switch: `OMC_SYNOLOGY_CHAT=1`.
+
+- Sending needs `OMC_SYNOLOGY_CHAT_WEBHOOK_URL`, which must be https. The adapter posts a form field `payload` holding JSON with `text` to that URL. The URL is the only credential it sends.
+- Listening needs `OMC_SYNOLOGY_CHAT_TOKEN`. An outgoing webhook posts to `/synology-chat-webhook` on `OMC_SYNOLOGY_CHAT_HOST`:`OMC_SYNOLOGY_CHAT_PORT` (default 127.0.0.1:8648). A request is accepted only when its form field `token` equals the token.
+
+### Zalo Bot
+
+Switch: `OMC_ZALO_BOT=1`.
+
+- Sending needs `OMC_ZALO_BOT_TOKEN` and `OMC_ZALO_BOT_HOME_CHANNEL` (the chat id). The text goes to `sendMessage` of the Zalo Bot API at `https://bot-api.zaloplatforms.com`. The token is part of the request path and is never logged.
+- Listening needs `OMC_ZALO_BOT_SECRET`. The webhook is `/zalo-bot-webhook` on `OMC_ZALO_BOT_HOST`:`OMC_ZALO_BOT_PORT` (default 127.0.0.1:8649). A request is accepted only when its `X-Bot-Api-Secret-Token` header equals the secret. Text messages (`message.text.received`) are read.
+
+### Teams
+
+Switch: `OMC_TEAMS=1`.
+
+- Login: `OMC_TEAMS_APP_ID`, `OMC_TEAMS_APP_PASSWORD` and `OMC_TEAMS_TENANT_ID`. The adapter requests a Bot Framework token from `login.microsoftonline.com` for the tenant (client credentials, scope `https://api.botframework.com/.default`).
+- Sending needs those three and `OMC_TEAMS_HOME_CHANNEL` (a conversation id). The text is posted as an activity to the conversation's service URL. The service URL comes from a stored conversation reference, which exists only after a message from that conversation has reached the listener; until then a send fails with "a message from the conversation is needed first". An approval request is sent as an Adaptive Card.
+- Listening needs the three login variables. Bot Framework posts activities to `/api/messages` on `OMC_TEAMS_HOST`:`OMC_TEAMS_PORT` (default 127.0.0.1:8650). An activity is accepted only with a token for `OMC_TEAMS_APP_ID` whose service URL claim matches the activity. `GET /health` answers `ok`.
+- `OMC_TEAMS_REQUIRE_MENTION` (default 1; `0` or `false` turns it off): in a group a message counts only when it mentions the bot.
+
+### ClickClack
+
+Switch: `OMC_CLICKCLACK=1`.
+
+- Sending needs `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_TOKEN` and `OMC_CLICKCLACK_HOME_CHANNEL`. The text is posted as Markdown to `<URL>/api/channels/<channel>/messages`, with the token as a Bearer token.
+- Listening needs `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_TOKEN` and `OMC_CLICKCLACK_WORKSPACE`. It opens `/api/realtime/ws` for the workspace with the token in the `Authorization` header (`wss` for an https URL). `message.created` and `thread.reply_created` events are read. The bot's own messages are dropped when `OMC_CLICKCLACK_BOT_USER_ID` (optional) names it.
+
+### Twitch
+
+Switch: `OMC_TWITCH=1`.
+
+- Sending and listening both need `OMC_TWITCH_TOKEN` (the OAuth token, with or without the `oauth:` prefix), `OMC_TWITCH_NICK` (the bot's login) and `OMC_TWITCH_CHANNEL` (with or without `#`).
+- Sending opens a short IRC-over-TLS session to `OMC_TWITCH_HOST` (default `irc.chat.twitch.tv`) on `OMC_TWITCH_PORT` (default 6697). It logs in, joins the channel, waits for its own JOIN, posts the text as PRIVMSG lines, and quits. The session is bounded by 10 seconds.
+- Listening keeps the connection open and reads the channel's PRIVMSG lines. The sender id is the login in lower case.
+
+### QQ Bot
+
+Switch: `OMC_QQBOT=1`.
+
+- Login: `OMC_QQBOT_APP_ID` and `OMC_QQBOT_CLIENT_SECRET`. An access token is requested from `OMC_QQBOT_TOKEN_URL` (default `https://bots.qq.com/app/getAppAccessToken`).
+- Sending also needs `OMC_QQBOT_HOME_CHANNEL`, either `c2c:<openid>` or `group:<openid>`. The text goes to `OMC_QQBOT_API_BASE` (default `https://api.sgroup.qq.com`) at `/v2/users/<openid>/messages` or `/v2/groups/<openid>/messages`.
+- Listening needs the app id and client secret. It reads the gateway URL from `<API_BASE>/gateway/bot`, identifies with the token and the C2C and group @-message intents, and hands messages to the sender gate.
+
+### Nostr
+
+Switch: `OMC_NOSTR=1`.
+
+- `OMC_NOSTR_PRIVATE_KEY`: the bot's 32-byte secret key in hex. It signs events and decrypts messages. Needed to send and to listen.
+- `OMC_NOSTR_RELAYS`: comma-separated `ws://` or `wss://` URLs. Needed to send and to listen.
+- `OMC_NOSTR_HOME_CHANNEL`: the recipient's x-only public key in hex. Needed to send.
+- Sending publishes an encrypted direct message (NIP-04, kind 4) to every relay. The send succeeds when one relay answers OK.
+- Listening subscribes to kind-4 events tagged with the bot's public key on each relay. An event is handled only when its id and signature check out, its sender key is allowed, and it decrypts.
+
+### Tlon
+
+Switch: `OMC_TLON=1`.
+
+- `OMC_TLON_URL` (the ship's base URL; `https` or `http`. OMC does not check that an `http` address is on the local network), `OMC_TLON_SHIP` (the bot's own ship, for example `~zod`) and `OMC_TLON_CODE` (the ship's `+code`, used to log in). Listening needs these three.
+- Sending also needs `OMC_TLON_TARGET`, the ship whose direct messages carry the notifications. Each send logs in, pokes one direct message, waits for the ship's confirmation on the event stream, and deletes its channel. The exchange is bounded by 10 seconds.
+- Listening reads direct messages from the chat firehose (app chat, path `/v3`). Group chat is not read.
 
 ## Limits
 

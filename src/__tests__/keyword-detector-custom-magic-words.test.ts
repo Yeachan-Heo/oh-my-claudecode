@@ -174,3 +174,15 @@ describe.each([
     expect(contextOf(output)).toContain('<search-mode>');
   });
 });
+
+describe('templates/hooks/keyword-detector.mjs Polish paths and quotes', () => {
+  const run = (prompt: string) => runDetector(TEMPLATE_PATH, prompt);
+
+  it('strips a path with Polish letters in its directories and file name, so a mode word in the name starts nothing', () => {
+    expect(contextOf(run('Otwórz docs/zażółć/deepanalyze.md'))).not.toContain('<analyze-mode>');
+  });
+
+  it('does not start a mode for a command quoted with the Polish low-high quotation marks', () => {
+    expect(contextOf(run('Please fix the typo in „запусти ralph”'))).not.toContain('[MAGIC KEYWORD');
+  });
+});

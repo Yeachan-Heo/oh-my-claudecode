@@ -1,12 +1,13 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CallsConfig } from '../config.js';
 import { MockProvider, formatCallReport, type ConsultInput } from '../core.js';
 import type { FastAgent, StartFastAgent } from '../fast-agent.js';
+import type { RelayDeps } from '../relay.js';
 import type { StreamDeps } from '../stream-session.js';
 import { createVoiceRuntime } from '../runtime.js';
 import { RELAY_PATH_PREFIX, STREAM_PATH_PREFIX } from '../twilio.js';
@@ -17,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   streamOpen: vi.fn(),
   streamUpgrade: vi.fn(),
   streamDeps: { current: undefined as StreamDeps | undefined },
+  relayDeps: { current: undefined as RelayDeps | undefined },
   mediaUpgrade: vi.fn(),
   startIngress: vi.fn(),
   openFishSocket: vi.fn(),
@@ -25,7 +27,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../relay.js', () => ({
-  createRelay: () => ({ open: mocks.relayOpen, upgrade: mocks.relayUpgrade }),
+  createRelay: (deps: RelayDeps) => {
+    mocks.relayDeps.current = deps;
+    return { open: mocks.relayOpen, upgrade: mocks.relayUpgrade };
+  },
 }));
 vi.mock('../stream-session.js', () => ({
   createStreamCalls: (deps: StreamDeps) => {
@@ -88,6 +93,7 @@ const agentStub: FastAgent = {
 
 let root: string;
 let provider: MockProvider;
+let savedPath: string | undefined;
 
 function runtimeFor(
   cfg: CallsConfig,
@@ -106,9 +112,19 @@ function runtimeFor(
   });
 }
 
+/** Puts an executable claude on the PATH, so that a call start with an unreadable instructions file is not refused for lack of claude. */
+function claudeOnPath(): void {
+  const bin = join(root, 'bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'claude'), '');
+  chmodSync(join(bin, 'claude'), 0o755);
+  process.env.PATH = `${bin}${delimiter}${savedPath ?? ''}`;
+}
+
 describe('stream calls in the voice runtime', () => {
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'omc-runtime-stream-'));
+    savedPath = process.env.PATH;
     provider = new MockProvider('twilio');
     vi.clearAllMocks();
     mocks.relayOpen.mockImplementation(async () => liveCall());
@@ -120,6 +136,8 @@ describe('stream calls in the voice runtime', () => {
   });
 
   afterEach(() => {
+    if (savedPath === undefined) delete process.env.PATH;
+    else process.env.PATH = savedPath;
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -269,6 +287,69 @@ describe('stream calls in the voice runtime', () => {
     expect(mocks.relayUpgrade).toHaveBeenCalledWith(relayPath, request, socket, head);
     expect(mocks.streamUpgrade).toHaveBeenCalledWith(streamPath, request, socket, head);
     expect(mocks.mediaUpgrade).toHaveBeenCalledWith('/voice/media', request, socket, head);
+    await runtime.close();
+  });
+
+  it('hangs up the fast call that the runtime closes, not only fails it', async () => {
+    const runtime = runtimeFor(config(), fullEnv());
+    const record = await runtime.manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+    await runtime.close();
+    expect(provider.calls.get(record.providerCallId!)?.hungUp).toBe(true);
+    expect(runtime.manager.get(record.callId)).toMatchObject({ state: 'failed', hungUp: true });
+  });
+
+  it('leaves a call that another runtime holds open when this runtime closes', async () => {
+    const other = runtimeFor(config(), fullEnv());
+    const foreign = await other.manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+    const runtime = runtimeFor(config(), fullEnv());
+    await runtime.close();
+    expect(runtime.manager.get(foreign.callId)).toMatchObject({ state: 'initiated' });
+    await other.close();
+  });
+
+  it('refuses a fast call whose instructions file cannot be read when claude is not on the PATH', async () => {
+    process.env.PATH = join(root, 'empty');
+    const startFast = vi.fn(async () => agentStub);
+    mocks.relayOpen.mockImplementationOnce(async () => {
+      await mocks.relayDeps.current!.startAgent({ task: TASK, policy: 'owner', model: 'haiku' });
+      return liveCall();
+    });
+    const runtime = runtimeFor(config({ fastInstructionsFile: join(root, 'missing.md') }), fullEnv(), startFast);
+    await expect(runtime.manager.initiate({ to: TO, task: TASK, mode: 'fast' })).rejects.toThrow(/claude is not installed/);
+    expect(provider.calls.size).toBe(0);
+    expect(runtime.manager.list()[0]).toMatchObject({ state: 'failed', mode: 'fast' });
+    expect(startFast).not.toHaveBeenCalled();
+    await runtime.close();
+  });
+
+  it('refuses an instructions path that is a directory, without reading it', async () => {
+    claudeOnPath();
+    const startFast = vi.fn(async () => agentStub);
+    const runtime = runtimeFor(config({ fastInstructionsFile: root }), fullEnv(), startFast);
+    await expect(mocks.relayDeps.current!.startAgent({ task: TASK, policy: 'owner', model: 'haiku' })).rejects.toThrow(
+      `calls.json fastInstructionsFile ${root} is not a regular file`,
+    );
+    expect(startFast).not.toHaveBeenCalled();
+    await runtime.close();
+  });
+
+  it.each([
+    ['is empty', '  \n'],
+    ['is larger than 16 KB', 'a'.repeat(16 * 1024 + 1)],
+  ])('falls back to classic on a fast call when the instructions file %s, and gives the reason', async (reasonText, text) => {
+    claudeOnPath();
+    const file = join(root, 'instructions.md');
+    writeFileSync(file, text);
+    const startFast = vi.fn(async () => agentStub);
+    mocks.relayOpen.mockImplementationOnce(async () => {
+      await mocks.relayDeps.current!.startAgent({ task: TASK, policy: 'owner', model: 'haiku' });
+      return liveCall();
+    });
+    const runtime = runtimeFor(config({ fastInstructionsFile: file }), fullEnv(), startFast);
+    const record = await runtime.manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+    expect(record).toMatchObject({ mode: 'classic', fallback: { from: 'fast' } });
+    expect(record.fallback?.reason).toContain(reasonText);
+    expect(startFast).not.toHaveBeenCalled();
     await runtime.close();
   });
 

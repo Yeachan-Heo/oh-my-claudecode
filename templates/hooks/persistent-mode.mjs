@@ -118,7 +118,7 @@ const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, "lib",
 const { readStdin } = await import(
   pathToFileURL(join(__dirname, "lib", "stdin.mjs")).href
 );
-const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
+const { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
 const { advanceWorkflowOnStop, isValidWorkflowDescriptor, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, refreshWorkflowBoundaryForCommit, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, "lib", "workflow-profile-runtime.mjs")).href);
 const { acquireStateFileLockSync, atomicWriteFileSync, getStateFileLockFailureMessage, isExclusiveStateLockingAvailable, isStateFileLockingSupported, releaseStateFileLockSync, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, "lib", "atomic-write.mjs")).href);
 
@@ -370,11 +370,11 @@ function getOmcUserConfigDir() {
 }
 
 // autopilot.maxIterations from the config files, or null when no file sets a positive integer or the value is 20 or more (the
-// built-in cap of 20 then applies unchanged). The project file (<directory>/.claude/omc.jsonc) wins over the user file, and the
+// built-in cap of 20 then applies unchanged). The project file (<project root>/.claude/omc.jsonc, the project root of <directory>) wins over the user file, and the
 // first file holding a positive integer decides. A file that cannot be read or parsed sets nothing.
 function autopilotIterationCap(directory) {
   const paths = [
-    join(directory, ".claude", "omc.jsonc"),
+    join(projectRootOf(directory) ?? directory, ".claude", "omc.jsonc"),
     join(getOmcUserConfigDir(), "claude-omc", "config.jsonc"),
   ];
   for (const p of paths) {
@@ -769,6 +769,12 @@ function isValidNamedWorkflowState(state, sessionId) {
   return isWorkflowRuntimeSupported()
     ? isValidWorkflowDescriptor(state?.workflow) && isValidWorkflowTrackingState(state, sessionId)
     : isStructurallyValidNamedWorkflowState(state, sessionId);
+}
+
+// paused_at (written by the autopilot skill before a pause, set to null on resume): a string that Date.parse reads pauses the run.
+// Missing, null or unparsable means not paused.
+function isAutopilotPaused(state) {
+  return typeof state?.paused_at === "string" && !Number.isNaN(Date.parse(state.paused_at));
 }
 
 function isEnforceableAutopilotCancellationTarget(state, directory, isGlobal, hasValidSessionId, sessionId) {
@@ -1701,7 +1707,7 @@ async function main() {
         }
       }
       
-      if (currentAutopilotReentry && autopilotForReentry.state?.active && hasNamedWorkflowMarkers(currentAutopilotReentry)) {
+      if (currentAutopilotReentry && autopilotForReentry.state?.active && !isAutopilotPaused(currentAutopilotReentry) && hasNamedWorkflowMarkers(currentAutopilotReentry)) {
         // Check if workflow has advanced to a new stage or completed
         const workflowAdvance = advanceWorkflowOnStop(currentAutopilotReentry, data, sessionId);
         if (workflowAdvance) {
@@ -1875,7 +1881,7 @@ async function main() {
 
     // Priority 2: Autopilot (high-level orchestration)
     if (
-      autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) &&
+      autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) && !isAutopilotPaused(autopilot.state) &&
       (!isStaleState(autopilot.state) || autopilot.state.workflow) &&
       isStateForCurrentProject(autopilot.state, directory, autopilot.isGlobal)
     ) {

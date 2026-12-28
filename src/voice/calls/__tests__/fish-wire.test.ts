@@ -1,10 +1,10 @@
 import { createServer, type Server } from 'node:http';
-import type { Duplex } from 'node:stream';
+import { type Duplex, PassThrough } from 'node:stream';
 import { decode, encode } from '@msgpack/msgpack';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { openFishSocket } from '../fish-wire.js';
 import type { FishSocket } from '../stream-ports.js';
-import { acceptWebSocket, connectWebSocket, websocketAccept, type WsConnection } from '../ws.js';
+import { acceptWebSocket, connectWebSocket, WsConnection, websocketAccept } from '../ws.js';
 
 const KEY = 'fake-key-for-tests';
 const WRONG_KEY = 'fake-wrong-key';
@@ -86,6 +86,19 @@ describe('Fish socket over a local fake', () => {
     const closed = new Promise<void>((resolve) => fish.onClose(resolve));
     sideOf().close();
     await closed;
+  });
+
+  it('calls onClose once when the server closed the socket before onClose was added', async () => {
+    const fish = await openFish();
+    sideOf().close();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    let calls = 0;
+    fish.onClose(() => {
+      calls += 1;
+    });
+    await waitFor(() => calls > 0);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toBe(1);
   });
 
   it('rejects with the HTTP status when the upgrade is refused, and the key is in no error text', async () => {
@@ -216,6 +229,29 @@ async function serverSendingWithHandshake(frames: Buffer[]): Promise<{ base: str
       }),
   };
 }
+
+describe('WsConnection when the peer ends before start', () => {
+  it('delivers the messages received before start, then reports close once', async () => {
+    const socket = new PassThrough();
+    const connection = new WsConnection(socket, true);
+    const received: string[] = [];
+    let closes = 0;
+    connection.on('message', (text: string) => received.push(text));
+    connection.on('close', () => {
+      closes += 1;
+    });
+    socket.write(serverFrame(true, OP_TEXT, Buffer.from('first')));
+    socket.write(serverFrame(true, OP_TEXT, Buffer.from('second')));
+    socket.end();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(connection.isOpen).toBe(false);
+    expect(closes).toBe(0);
+
+    connection.start();
+    expect(received).toEqual(['first', 'second']);
+    expect(closes).toBe(1);
+  });
+});
 
 describe('connectWebSocket when frames come with the handshake', () => {
   it('delivers messages that arrive in the same packet as the 101 answer, in order', async () => {

@@ -12,7 +12,7 @@ const file: GroupFile = {
       id: 'psm-pr-consent',
       group: 'git',
       title: 'Consent for a foreign pull request',
-      summary: 'A foreign or flagged pull request is reviewed read-only until you approve its exact commit and author.',
+      summary: 'psm.sh review reads a foreign or flagged PR read-only until you approve its exact commit and author.',
       switch: { kind: 'env', env: 'OMC_PSM_PR_CONSENT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -30,7 +30,7 @@ const file: GroupFile = {
       id: 'review-suggest-units',
       group: 'git',
       title: 'Suggest review units in the review plan',
-      summary: 'Adds suggested review units and extra passes to the omc review plan.',
+      summary: 'omc review plan also says if a large change should be reviewed by unit, and counts extra passes.',
       switch: { kind: 'env', env: 'OMC_REVIEW_SUGGEST_UNITS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -96,24 +96,24 @@ const file: GroupFile = {
       id: 'enable-verify-pr',
       group: 'git',
       title: 'Verify a pull request',
-      summary: 'Check a PR in a container, or in vm or host mode on this machine; only --publish posts the report.',
+      summary: 'Check a PR in a container or microVM, or in vm or host mode here; only publish posts the report.',
       switch: { kind: 'env', env: 'OMC_ENABLE_VERIFY_PR', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'With --publish, posts the report as a comment on the pull request.',
+          text: 'omc verify-pr publish (the skill runs it with --publish) posts the report as a comment on the pull request.',
         },
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With --publish, each PNG in evidence/ is uploaded to the assets repository, when one is set.',
+          text: 'On publish, each PNG in evidence/ is uploaded to the assets repository, when one is set.',
         },
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Runs the pull request code in a container (container mode, which needs Docker or Podman; the container has open network access), or on this machine (vm and host modes).',
+          text: 'Runs the pull request code in a container (container mode, which needs Docker or Podman; the container has open network access), or on this machine (vm and host modes); microvm mode runs a scenario script in a microVM that OMC starts.',
         },
         {
           kind: 'writes-files',
@@ -154,7 +154,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'gh pr create is refused while the branch adds an allow rule or a hook, adds or changes a key that runs code or widens access (env, mcpServers and others), or removes a deny or ask rule. A command with OMC_PR_AUTHORITY_ACK=1 in front of it is not checked.',
+          text: 'gh pr create is refused while the branch adds an allow rule or a hook, adds or changes a key that runs code or widens access (env, mcpServers and others), or removes a deny or ask rule. It is also refused when the git state or the JSON of a settings file cannot be read, and when a command that cannot be read names a base or head that does not resolve. A command with OMC_PR_AUTHORITY_ACK=1 in front of it is not checked.',
         },
         {
           kind: 'removes-protection',
@@ -170,7 +170,7 @@ const file: GroupFile = {
       id: 'pr-evidence-upload',
       group: 'git',
       title: 'Upload files to a pull request',
-      summary: 'Upload screenshots and other files to a pull request through a GitHub web session.',
+      summary: 'Uploads files as GitHub attachments and prints URLs. In a plain shell, set OMC_PR_EVIDENCE_UPLOAD=1.',
       switch: { kind: 'env', env: 'OMC_PR_EVIDENCE_UPLOAD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -178,11 +178,6 @@ const file: GroupFile = {
           kind: 'sends-data',
           when: 'on',
           text: 'The file is sent to GitHub, where people who can see the pull request can open it.',
-        },
-        {
-          kind: 'git-or-github',
-          when: 'on',
-          text: 'Changes the pull request on GitHub.',
         },
       ],
       surface: 'session',
@@ -211,7 +206,7 @@ const file: GroupFile = {
       id: 'pr-watch',
       group: 'git',
       title: 'Wake the session on PR comments',
-      summary: 'Watch pull requests and wake the session when a review or comment arrives.',
+      summary: 'Watches the PRs you add with omc pr-watch add and wakes the session on a new review or comment.',
       switch: { kind: 'env', env: 'OMC_PR_WATCH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -225,11 +220,16 @@ const file: GroupFile = {
           when: 'on',
           text: 'Keeps the watch records and a daemon log under the OMC state directory.',
         },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'Each wake starts a new model turn in the session, which uses model tokens.',
+        },
       ],
       surface: 'both',
       needs: [
         { kind: 'program', anyOf: ['gh'] },
-        { kind: 'command', run: 'omc pr-watch daemon start' },
+        { kind: 'command', run: 'omc pr-watch add <pr>' },
       ],
       docs: 'docs/FEATURES.md#pr-watch-omc-pr-watch-omc_pr_watch',
     },
@@ -313,7 +313,7 @@ const file: GroupFile = {
       id: 'review-rounds',
       group: 'git',
       title: 'Review rounds and their commands',
-      summary: 'Numbers review rounds: headSha is required; a critical floor holds some findings back from GitHub.',
+      summary: 'Numbers review rounds: headSha is required; a critical floor defers some findings.',
       switch: { kind: 'env', env: 'OMC_REVIEW_ROUNDS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -325,7 +325,7 @@ const file: GroupFile = {
         {
           kind: 'removes-protection',
           when: 'on',
-          text: 'Under the critical floor (from round 6, on a flat streak, or with --severity-floor critical) MEDIUM and LOW findings, and blocking findings that are fails-closed and new-surface, are not published; a round that defers findings posts as COMMENT unless a blocking finding is published.',
+          text: 'Under the critical floor (from round 6, on a flat streak, or with --severity-floor critical) MEDIUM and LOW findings, and blocking findings that are fails-closed and new-surface, are deferred (the review skill leaves them out of the published list; omc review submit posts the saved report as it is); a round that defers findings posts as COMMENT unless a blocking finding is published.',
         },
       ],
       surface: 'both',
@@ -336,14 +336,14 @@ const file: GroupFile = {
       id: 'todo-stop-reason-fields',
       group: 'long-running',
       title: 'Normalised stop-reason matching',
-      summary: 'Match stop reasons on the normalised fields that the todo continuation reads.',
+      summary: 'Matches rate-limit, auth, cancel and user-abort stop reasons in more spellings and fields.',
       switch: { kind: 'env', env: 'OMC_TODO_STOP_REASON_FIELDS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'removes-protection',
           when: 'on',
-          text: 'Auth errors written with hyphens or spaces match too, so the Stop hook lets that stop through for a re-login.',
+          text: 'More rate-limit, auth, cancel and user-abort stops are recognised, so the Stop hook lets them through instead of blocking.',
         },
       ],
       surface: 'session',
@@ -641,6 +641,16 @@ const file: GroupFile = {
       kind: 'value',
       name: 'OMC_USER_TIMEZONE',
       feature: 'time-envelope',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_REVIEW_APPROACH_ROUNDS',
+      feature: 'review-rounds',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_REVIEW_NAV_GLOBS',
+      feature: 'review-rounds',
     },
   ],
   internal: [

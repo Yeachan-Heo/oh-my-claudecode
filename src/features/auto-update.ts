@@ -1420,7 +1420,7 @@ export function formatUpdateNotification(checkResult: UpdateCheckResult): string
     `  Current version: ${checkResult.currentVersion ?? 'unknown'}`,
     `  Latest version:  ${checkResult.latestVersion}`,
     '',
-    '  To update, run: /update',
+    '  To update, run: omc update',
     '  Or reinstall via: /plugin install oh-my-claudecode',
     ''
   ];
@@ -1548,6 +1548,8 @@ interface SilentUpdateState {
   consecutiveFailures: number;
   pendingRestart: boolean;
   lastVersion?: string;
+  /** Set before an install starts and cleared when it returns. A run that finds it set was interrupted. */
+  installInProgress?: boolean;
 }
 
 /**
@@ -1639,7 +1641,7 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
   // SECURITY: Check if silent auto-update is enabled in configuration
   // Default is disabled - users must explicitly opt-in during installation
   if (!isSilentAutoUpdateEnabled()) {
-    silentLog('Silent auto-update is disabled (run installer to enable, or use /update)', logFile);
+    silentLog('Silent auto-update is disabled (run installer to enable, or use omc update)', logFile);
     return null;
   }
 
@@ -1671,6 +1673,15 @@ async function runSilentAutoUpdate(config: SilentUpdateConfig): Promise<UpdateRe
   } = config;
 
   const state = getSilentUpdateState();
+
+  // An install that the previous run started and did not finish left the mark. Count it as a failure here, before the rate limit
+  // below: the check that ran before that install already wrote lastCheckAt, so the rate limit would skip this run.
+  if (state.installInProgress) {
+    silentLog('The previous silent update did not finish (interrupted); counting it as a failure', logFile);
+    state.consecutiveFailures++;
+    state.installInProgress = false;
+    saveSilentUpdateState(state);
+  }
 
   // Check rate limiting
   if (!shouldCheckForUpdates(checkIntervalHours)) {
@@ -1712,13 +1723,17 @@ async function runSilentAutoUpdate(config: SilentUpdateConfig): Promise<UpdateRe
       return null;
     }
 
-    // Perform the update silently
+    // Perform the update silently. The mark is saved first, so a run killed during the install leaves it for the next run.
+    state.installInProgress = true;
+    saveSilentUpdateState(state);
     const result = await performUpdateLocked({
       skipConfirmation: true,
       verbose: false,
       unattended: true,
       background: true,
       logFile,
+    }).finally(() => {
+      state.installInProgress = false;
     });
 
     if (result.success) {

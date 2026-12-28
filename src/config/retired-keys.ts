@@ -30,16 +30,6 @@ const notTrue = (value: unknown): boolean => value !== true && value !== "true";
 
 export const RETIRED_KEYS: readonly RetiredKey[] = [
   {
-    names: [
-      "startupCodebaseMap.enabled",
-      "startupCodebaseMap.maxFiles",
-      "startupCodebaseMap.maxDepth",
-      "startupCodebaseMap.skipSymlinks",
-    ],
-    replacement: "OMC_WORKSPACE_TREE=1 or OMC_REPO_MAP_START=1",
-    notReplaced: "It has no maxFiles, maxDepth or package.json data. Only the plugin applies these switches; standalone installs do not.",
-  },
-  {
     names: ["routing.enabled", "OMC_ROUTING_ENABLED"],
     replacement: "agents.<name>.model for one agent (not in standalone installs)",
     notReplaced:

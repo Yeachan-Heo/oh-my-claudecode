@@ -6,10 +6,10 @@
  * so a project cannot switch a command on. The module is the first import of the CLI, so it loads no command module.
  */
 
-import { readFileSync } from 'fs';
+import { readFileSync, statSync } from 'fs';
 import { join } from 'path';
-import { REGISTRY } from '../features/feature-panel/registry.js';
-import type { FeatureEntry, OnOff, SettingEntry, Switch } from '../features/feature-panel/types.js';
+import { loadableVariables, REGISTRY } from '../features/feature-panel/registry.js';
+import type { FeatureEntry, SettingEntry } from '../features/feature-panel/types.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 
 const SKIP_PARSE = 'OMC_CLI_SKIP_PARSE';
@@ -27,75 +27,22 @@ export interface SettingsSwitchInput {
   reportError: (line: string) => void;
 }
 
-type Accepts = (value: string) => boolean;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function addTo(map: Map<string, Set<string>>, name: string, value: string): void {
-  let set = map.get(name);
-  if (set === undefined) {
-    set = new Set();
-    map.set(name, set);
-  }
-  set.add(value);
-}
-
-/** The values of one on/off switch: its on and off values, and the value of each mode. */
-function onOffValues(onOff: OnOff): string[] {
-  return [
-    onOff.on,
-    onOff.off,
-    ...(onOff.onAlso ?? []),
-    ...(onOff.offAlso ?? []),
-    ...(onOff.modes ?? []).map((mode) => mode.value),
-  ];
-}
-
-/**
- * The variables that `omc` may load, each with the test of the values the registry knows. Only features outside the
- * `session` surface count, with their options. A `list` variable takes a comma-separated list of its known items.
- * Config and manual switches name no value that the registry knows, so they load nothing.
- */
-function loadableVariables(features: readonly FeatureEntry[], settings: readonly SettingEntry[]): Map<string, Accepts> {
-  const cli = features.filter((feature) => feature.surface !== 'session');
-  const cliIds = new Set(cli.map((feature) => feature.id));
-  const switches: Switch[] = [
-    ...cli.map((feature) => feature.switch),
-    ...settings.flatMap((setting) => (setting.kind === 'option' && cliIds.has(setting.feature) ? [setting.switch] : [])),
-  ];
-
-  const values = new Map<string, Set<string>>();
-  const items = new Map<string, Set<string>>();
-  for (const sw of switches) {
-    if (sw.kind === 'list') {
-      addTo(items, sw.env, sw.item);
-    } else if (sw.kind === 'env') {
-      for (const value of onOffValues(sw)) addTo(values, sw.env, value);
-    } else if (sw.kind === 'command' && sw.env !== undefined) {
-      for (const value of onOffValues(sw.env)) addTo(values, sw.env.env, value);
-    }
-  }
-
-  const accepts = new Map<string, Accepts>();
-  for (const [name, known] of values) accepts.set(name, (value) => known.has(value));
-  for (const [name, known] of items) {
-    accepts.set(name, (value) => {
-      const tokens = value.split(',').map((token) => token.trim());
-      return tokens.every((token) => token !== '' && known.has(token));
-    });
-  }
-  return accepts;
-}
-
 /**
  * The env object of the user's settings.json. A missing file or a file without an env object gives {}. A file that cannot
- * be read is reported with one fixed line, and gives {} so that the command goes on.
+ * be read, or that is not a regular file (a FIFO would block the read), is reported with one fixed line, and gives {} so that
+ * the command goes on.
  */
 function readUserEnv(path: string, reportError: (line: string) => void): Record<string, unknown> {
   let text: string;
   try {
+    if (!statSync(path).isFile()) {
+      reportError(`settings.json could not be read: ${path}`);
+      return {};
+    }
     text = readFileSync(path, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') reportError(`settings.json could not be read: ${path}`);

@@ -14,7 +14,7 @@ psm_consent_enabled() { [[ "${OMC_PSM_PR_CONSENT:-}" == "1" ]]; }
 # Usage: _psm_consent_args_valid <repo> <pr_number> <sha> <login>
 _psm_consent_args_valid() {
     local repo="$1" pr="$2" sha="$3" login="$4"
-    local re_repo='^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+    local re_repo='^[A-Za-z0-9][A-Za-z0-9-]*/\.?[A-Za-z0-9_][A-Za-z0-9_.-]*$'
     local re_pr='^[1-9][0-9]*$'
     local re_sha='^[0-9a-f]{40}$'
     local re_login='^[A-Za-z0-9][A-Za-z0-9_-]*(\[bot\])?$'

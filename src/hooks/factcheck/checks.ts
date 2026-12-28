@@ -7,7 +7,7 @@
 
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { basename, dirname, join, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import type {
   FactcheckPolicy,
@@ -122,12 +122,22 @@ function realPathOf(absPath: string, hops = 0): string {
 }
 
 /**
- * Forms a claimed path is matched in: as written, with `~` and `$HOME` spellings
- * expanded and resolved against the runtime cwd, and with symlinks followed.
+ * Forms a claimed path is matched in: as written (an absolute one resolved first, so its doubled or `/./` separators are normalised
+ * before it is compared), with `~` and `$HOME` spellings expanded and resolved against the runtime cwd, and with symlinks followed.
  */
 function pathForms(pathStr: string, baseDir: string): string[] {
-  const resolved = resolve(baseDir, expandSpellings(pathStr));
-  return [pathStr, resolved, realPathOf(resolved)];
+  const resolved = keepTrailingSep(resolve(baseDir, expandSpellings(pathStr)), pathStr);
+  const written = isAbsolute(pathStr) ? keepTrailingSep(resolve(pathStr), pathStr) : pathStr;
+  return [written, resolved, keepTrailingSep(realPathOf(resolved), pathStr)];
+}
+
+/**
+ * `resolve` drops a trailing separator. A claimed path that names a directory (ends with a separator) keeps one in every form,
+ * so `.omc/` still reads as a directory after it is resolved against the runtime cwd.
+ */
+function keepTrailingSep(resolved: string, claimed: string): string {
+  const namesDir = claimed.endsWith('/') || claimed.endsWith(sep);
+  return namesDir && !resolved.endsWith(sep) ? resolved + sep : resolved;
 }
 
 /**
@@ -153,6 +163,14 @@ function matchesPrefix(candidate: string, dirs: string[]): boolean {
 function projectDirsOf(baseDir: string): string[] {
   const dir = resolve(baseDir);
   return [dir, realPathOf(dir)];
+}
+
+/**
+ * Where `\` is the separator (Windows), backslashes read as forward slashes, so a Windows spelling matches the `/`-spelled fragments.
+ * On POSIX a backslash is an ordinary name character and is left as it is.
+ */
+function forwardSlashes(text: string): string {
+  return sep === '\\' ? text.replace(/\\/g, '/') : text;
 }
 
 /**
@@ -213,7 +231,7 @@ export function checkPaths(
     if (prefixBlocked) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path prefix: ${pathStr}` });
     } else if (policy.forbidden_path_substrings.some(fragment =>
-      forms.some(form => fragmentSubject(form, projectDirs).includes(fragment)),
+      forms.some(form => forwardSlashes(fragmentSubject(form, projectDirs)).includes(fragment)),
     )) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path fragment: ${pathStr}` });
     }
@@ -300,8 +318,10 @@ function referencesForbiddenPath(cmd: string, policy: FactcheckPolicy, projectDi
   ))) {
     return true;
   }
+  // Project dirs are cut from the command with the same separators as the command, so a Windows project path is cut too.
+  const dirs = projectDirs.map(forwardSlashes);
   return forms.some(form => {
-    const subject = cutProjectDirs(form, projectDirs);
+    const subject = forwardSlashes(cutProjectDirs(forwardSlashes(form), dirs));
     return policy.forbidden_path_substrings.some(fragment =>
       subject.includes(fragment) || subject.includes(fragment.replace(/^\//, '')),
     );

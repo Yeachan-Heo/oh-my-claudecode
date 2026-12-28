@@ -334,8 +334,8 @@ export interface OpenCondition {
   text: string;
   /** The title of the feature in the same save that meets the condition. */
   metBy?: string;
-  /** True when the change makes a feature stop working. It is a warning, not a condition that is still missing. */
-  breaks?: true;
+  /** A warning: the change breaks something, or another source decides. It is not a condition that is still missing. */
+  warning?: true;
 }
 
 /**
@@ -361,14 +361,16 @@ export function openConditions(state: ScreenState, change: PendingChange): OpenC
   const { control } = change;
   const { feature, view } = control;
   const open: OpenCondition[] = [];
-  if (view.source === 'shell') open.push({ text: 'The shell sets this too, and it wins over what is saved here.' });
-  if (view.source === 'project') open.push({ text: 'A project settings file sets this too, and it wins over what is saved here.' });
+  if (view.source === 'shell') open.push({ text: 'The shell sets this too, and it wins over what is saved here.', warning: true });
+  if (view.source === 'project') {
+    open.push({ text: 'A project settings file sets this too, and it wins over what is saved here.', warning: true });
+  }
   if (!control.isOption && endStates(change).includes('off')) {
-    for (const title of stopsWorking(state, feature)) open.push({ text: `${title} stops working`, breaks: true });
+    for (const title of stopsWorking(state, feature)) open.push({ text: `${title} stops working`, warning: true });
   }
   if (!endStates(change).includes('on')) return open;
   if (control.isOption && stateAfterSave(state, feature) === 'off') {
-    open.push({ text: `${feature.title} is off, and this setting does nothing without it.` });
+    open.push({ text: `${feature.title} is off, and this setting does nothing without it.`, warning: true });
   }
   for (const text of feature.missing) {
     const met = namedFeatures(state.model, text).find((other) => stateAfterSave(state, other) === 'on');
@@ -595,11 +597,13 @@ function choose(state: ScreenState, control: Control, to: Change['to'], mode: st
       ],
     });
   }
-  const changed = put(state, control, to, mode, agreed);
+  // Picking the state the switch already has is no change, so nothing waits for it.
+  const sameAsNow = to === control.view.state && mode === control.view.mode;
+  const changed = sameAsNow ? forget(state, control) : put(state, control, to, mode, agreed);
   return to === 'on' ? propose(changed, [control]) : changed;
 }
 
-const READ_ONLY = 'Read only: nothing can be changed until the problem above is fixed.';
+const READ_ONLY = 'Read only: nothing can be changed. Fix it, then run omc features again.';
 
 /** Why a switch cannot be changed here, or undefined when it can. */
 function blockedReason(state: ScreenState, control: Control): string | undefined {
@@ -674,10 +678,11 @@ function review(state: ScreenState): ScreenState {
 function startSave(state: ScreenState): Step {
   const changes = pendingChanges(state);
   return {
-    // A confirmation left in the back stack lists changes from before this save, so it is dropped.
+    // Views left in the back stack show what was true before this save: a confirmation lists those changes, a menu offers them,
+    // a diagnosis reports them. They are dropped, so Esc after the save cannot bring them back.
     state: {
       ...state,
-      back: state.back.filter((view) => view.name !== 'confirm'),
+      back: state.back.filter((view) => view.name !== 'confirm' && view.name !== 'menu' && view.name !== 'diagnosis'),
       view: { name: 'saving', changes, results: [], stopping: false, scroll: 0, cursor: -1 },
     },
     command: { kind: 'save', changes: changes.map(toChange) },
@@ -711,7 +716,7 @@ function saved(state: ScreenState, results: ChangeResult[], model: PanelModel | 
     const { control } = change;
     const result = results.find((candidate) => targetKey(candidate.target) === control.key) ?? {
       status: 'skipped' as const,
-      message: `${reason} before this change was finished. Check it with: omc features show ${control.feature.id}`,
+      message: `${reason} before this change was finished. The setting may already have been written to settings.json. Check it with: omc features show ${control.feature.id}`,
     };
     const done = result.status === 'changed' || result.status === 'unchanged';
     return {

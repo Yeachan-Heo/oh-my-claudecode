@@ -4,7 +4,7 @@ import { constants as osConstants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { parseMaxUsd, runBoardDispatcher, type BoardRunOptions } from '../dispatcher.js';
+import { absoluteDirRule, parseMaxUsd, runBoardDispatcher, type BoardRunOptions } from '../dispatcher.js';
 import { openBoard, type Board } from '../store.js';
 
 const DEFAULT_RENEW_MS = 60_000;
@@ -389,5 +389,78 @@ setInterval(() => {}, 1000);
     expect(calls().map((call) => call.prompt)).toEqual(['/ralph --no-deslop retried', '/ralph --no-deslop after']);
     expect((await board.getTask('1'))?.status).toBe('completed');
     expect((await board.getTask('2'))?.status).toBe('completed');
+  }, 60_000);
+
+  it('the session reads project and local settings only, even with OMC_AFK_INCLUDE_USER_SETTINGS=1', async () => {
+    vi.stubEnv('OMC_AFK_INCLUDE_USER_SETTINGS', '1');
+    writeFakeClaude('');
+    await openBoard(dir).addTask({ subject: 'isolated', description: '' });
+
+    expect(await runWith()).toBe(0);
+
+    const [call] = calls();
+    expect(call.args[call.args.indexOf('--setting-sources') + 1]).toBe('project,local');
+  }, 60_000);
+
+  it('the session cannot edit or write the board folder', async () => {
+    writeFakeClaude('');
+    await openBoard(dir).addTask({ subject: 'guarded board', description: '' });
+
+    expect(await runWith()).toBe(0);
+
+    const boardDir = join(getOmcRoot(dir), 'state', 'board').replace(/\\/g, '/');
+    // Claude Code matches the rule on the POSIX form of the path: a drive becomes `/c`, and the leading `//` marks it absolute.
+    const posix = boardDir.replace(/^([A-Za-z]):/, (_match, drive: string) => `/${drive.toLowerCase()}`);
+    const rooted = posix.startsWith('/') ? posix : `/${posix}`;
+    const [call] = calls();
+    expect(call.args[call.args.indexOf('--disallowedTools') + 1].split(',')).toEqual(
+      ['Edit', 'Write', 'MultiEdit'].map((tool) => `${tool}(/${rooted}/**)`),
+    );
+  }, 60_000);
+
+  it('writes absolute permission rules for Windows drive, extended and UNC paths', () => {
+    expect(absoluteDirRule('Edit', 'C:\\proj\\.omc\\state\\board')).toBe('Edit(//c/proj/.omc/state/board/**)');
+    expect(absoluteDirRule('MultiEdit', '\\\\?\\C:\\proj\\.omc\\state\\board')).toBe('MultiEdit(//c/proj/.omc/state/board/**)');
+    expect(absoluteDirRule('Write', '\\\\srv\\share\\proj\\.omc\\state\\board')).toBe('Write(///srv/share/proj/.omc/state/board/**)');
+  });
+
+  it('the run warns before it asks that verify runs the code the session changed', async () => {
+    writeFakeClaude('');
+    await openBoard(dir).addTask({ subject: 'checked', description: '', verify: 'touch verified-ran' });
+    let warnedBeforeAsk = false;
+
+    const code = await runWith({
+      yes: false,
+      confirm: async () => {
+        warnedBeforeAsk = printed.some((line) => line.startsWith('verify runs after each session'));
+        return true;
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(warnedBeforeAsk).toBe(true);
+  }, 60_000);
+
+  it('a session whose child keeps stdout open ends once the session has exited', async () => {
+    const pidFile = join(dir, 'grandchild.pid');
+    writeFakeClaude(String.raw`
+require('node:child_process').spawn('sh', ['-c', 'echo $$ > grandchild.pid; exec sleep 600'], { stdio: ['ignore', 'inherit', 'ignore'] }).unref();
+`);
+    const board = openBoard(dir);
+    await board.addTask({ subject: 'leaves a child', description: '' });
+    try {
+      const run = runWith();
+      await waitUntil(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '');
+      expect(await run).toBe(0);
+      expect((await board.getTask('1'))?.status).toBe('completed');
+    } finally {
+      if (existsSync(pidFile)) {
+        try {
+          process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL');
+        } catch {
+          // The child has already ended.
+        }
+      }
+    }
   }, 60_000);
 });

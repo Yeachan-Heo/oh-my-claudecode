@@ -8,7 +8,7 @@
 // agent. Only hashes are stored, never text.
 //
 // Not counted (no state change): a response under MIN_BYTES, and the calls isExempt of tool-loop-warning.mjs exempts (sleep,
-// gh run watch, status tools, Agent and Task). A successful Write, Edit or MultiEdit resets the count and forgets the hashes. A new
+// gh run watch, status tools, Agent and Task). A successful Write, Edit, MultiEdit or NotebookEdit resets the count and forgets the hashes. A new
 // result resets the streak. clearStallWarningSession (SessionStart compact and clear) forgets every agent of the session.
 //
 // Switch: OMC_STALL_WARNING=log records each streak in the module's log (stall-warnings.jsonl in the session directory) and nothing
@@ -28,7 +28,7 @@ const WINDOW = 64;
 const MIN_BYTES = 32;
 const FILE_PREFIX = 'stall-warning-';
 const LOG_FILE = 'stall-warnings.jsonl';
-const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
+const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/; // the pattern of the canonical session path helper
 const HASH_PATTERN = /^[0-9a-f]{64}$/;
 const LOCK_ATTEMPTS = 50;

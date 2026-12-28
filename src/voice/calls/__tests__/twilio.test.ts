@@ -737,6 +737,7 @@ describe('Twilio fast and stream voice', () => {
     [{ HandoffData: '{"reason":"socket closed by the relay"}' }, 'socket closed by the relay'],
     [{ HandoffData: 'not json', ErrorMessage: 'relay timeout' }, 'relay timeout'],
     [{ ErrorCode: '82001', ErrorMessage: 'relay timeout' }, '82001'],
+    [{ HandoffData: '{"reason":"socket closed by the relay"}', ErrorCode: '82001' }, 'socket closed by the relay (Twilio 82001)'],
     [{}, 'failed'],
   ])('takes the reason of a failed session from what Twilio sends with the end: %j', async (extra, reason) => {
     await answered();
@@ -752,6 +753,13 @@ describe('Twilio fast and stream voice', () => {
     expect(reason.startsWith('line one line two')).toBe(true);
     expect(reason).not.toMatch(/\n/);
     expect(reason.length).toBeLessThanOrEqual(120);
+  });
+
+  it('counts no silent round for a relay report that sends the call on as classic', async () => {
+    await answered();
+    failed = 'agent: claude exited';
+    await post({ ...answer, SessionStatus: 'failed' }, relayTarget);
+    expect(manager.get('call-fast')).toMatchObject({ mode: 'classic', silentRounds: 0 });
   });
 
   it('finds a call that is classic already on a repeated relay report and switches nothing', async () => {

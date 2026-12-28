@@ -3,7 +3,7 @@
  * of one group; `buildRegistry` joins them and refuses a clash between two entries.
  */
 
-import type { FeatureEntry, GroupFile, Registry, SettingEntry, Switch } from './types.js';
+import { leafNeeds, type FeatureEntry, type GroupFile, type OnOff, type Registry, type SettingEntry, type Switch } from './types.js';
 import browser from './entries/browser.js';
 import code from './entries/code.js';
 import config from './entries/config.js';
@@ -32,30 +32,84 @@ export function variableOf(sw: Switch): string | undefined {
   }
 }
 
+export type Accepts = (value: string) => boolean;
+
+function addTo(map: Map<string, Set<string>>, name: string, value: string): void {
+  let set = map.get(name);
+  if (set === undefined) {
+    set = new Set();
+    map.set(name, set);
+  }
+  set.add(value);
+}
+
+/** The values of one on/off switch: its on and off values, and the value of each mode. */
+function onOffValues(onOff: OnOff): string[] {
+  return [
+    onOff.on,
+    onOff.off,
+    ...(onOff.onAlso ?? []),
+    ...(onOff.offAlso ?? []),
+    ...(onOff.modes ?? []).map((mode) => mode.value),
+  ];
+}
+
 /**
- * Whether omc may load the variable from settings.json: a switch or a setting of a command-line or both feature. The loader checks
- * the value itself; this only names the variables that a command reads from the file.
+ * The variables that omc loads from settings.json, each with the test of the values the registry knows. Only features outside the
+ * `session` surface count, with their options. A `list` variable takes a comma-separated list of its known items.
+ * Config and manual switches name no value that the registry knows, so they load nothing. The loader and the panel share this test.
  */
-export function loadedBySettings(registry: Registry, name: string): boolean {
-  const cliOrBoth = (id: string): boolean => registry.features.some((feature) => feature.id === id && feature.surface !== 'session');
-  return (
-    registry.features.some((feature) => feature.surface !== 'session' && variableOf(feature.switch) === name) ||
-    registry.settings.some((setting) => setting.kind === 'option' && setting.name === name && cliOrBoth(setting.feature))
-  );
+export function loadableVariables(features: readonly FeatureEntry[], settings: readonly SettingEntry[]): Map<string, Accepts> {
+  const cli = features.filter((feature) => feature.surface !== 'session');
+  const cliIds = new Set(cli.map((feature) => feature.id));
+  const switches: Switch[] = [
+    ...cli.map((feature) => feature.switch),
+    ...settings.flatMap((setting) => (setting.kind === 'option' && cliIds.has(setting.feature) ? [setting.switch] : [])),
+  ];
+
+  const values = new Map<string, Set<string>>();
+  const items = new Map<string, Set<string>>();
+  for (const sw of switches) {
+    if (sw.kind === 'list') {
+      addTo(items, sw.env, sw.item);
+    } else if (sw.kind === 'env') {
+      for (const value of onOffValues(sw)) addTo(values, sw.env, value);
+    } else if (sw.kind === 'command' && sw.env !== undefined) {
+      for (const value of onOffValues(sw.env)) addTo(values, sw.env.env, value);
+    }
+  }
+
+  const accepts = new Map<string, Accepts>();
+  for (const [name, known] of values) accepts.set(name, (value) => known.has(value));
+  for (const [name, known] of items) {
+    accepts.set(name, (value) => {
+      const tokens = value.split(',').map((token) => token.trim());
+      return tokens.every((token) => token !== '' && known.has(token));
+    });
+  }
+  return accepts;
+}
+
+/**
+ * Whether omc loads `name` from settings.json with `value`: a switch or a setting of a command-line or both feature, and a value that
+ * the registry knows. The name alone is not enough; the loader rejects any other value.
+ */
+export function loadedBySettings(registry: Registry, name: string, value: unknown): boolean {
+  return typeof value === 'string' && loadableVariables(registry.features, registry.settings).get(name)?.(value) === true;
 }
 
 /**
  * Whether a feature reads the session layers for `name`: the shell, the project files and settings.json. A session or both feature always
- * does. A command-line feature does only for an env need that the session reads (`readBy: 'session'`).
+ * does. A command-line feature does only for an env need that the session reads (`readBy: 'session'`), also one inside an `any`.
  */
 export function readsSessionLayers(feature: FeatureEntry, name: string): boolean {
   if (feature.surface !== 'cli') return true;
-  return feature.needs.some((need) => need.kind === 'env' && need.readBy === 'session' && need.anyOf.includes(name));
+  return feature.needs.flatMap(leafNeeds).some((need) => need.kind === 'env' && need.readBy === 'session' && need.anyOf.includes(name));
 }
 
-/** Whether a feature sees the value of `name` that settings.json holds: the session layers, or a variable that omc loads. */
-export function settingsValueSeen(feature: FeatureEntry, registry: Registry, name: string): boolean {
-  return readsSessionLayers(feature, name) || loadedBySettings(registry, name);
+/** Whether a feature sees the value of `name` that settings.json holds: the session layers, or a value that omc loads. */
+export function settingsValueSeen(feature: FeatureEntry, registry: Registry, name: string, value: unknown): boolean {
+  return readsSessionLayers(feature, name) || loadedBySettings(registry, name, value);
 }
 
 /** The name two switches must not share. A list item shares its variable with the other items, so it is named with its item. */

@@ -35,6 +35,8 @@ const RENEW_EVERY_MS = 5 * 60 * 1000;
 const MIN_SESSION_USD = 0.000001;
 /** Headroom for the stdout of one session, as in `omc ralph loop`. */
 const SESSION_MAX_STDOUT_BYTES = 64 * 1024 * 1024;
+/** How long a session's stdout may stay open after the session has exited. */
+const STDOUT_GRACE_MS = 5 * 1000;
 /** Signals that stop a run: the session is killed, its task released, and the run exits with 128 plus the signal number. */
 const STOP_SIGNALS = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const;
 /** The git rules ralph's read-only set grants. A session gets these and the verify rule, nothing else from that list. */
@@ -189,6 +191,9 @@ async function dispatch(options: BoardRunOptions, env: RunEnv): Promise<number> 
     env.print(`  ${task.id}  ${task.status}  ${task.subject}`);
     env.print(`      verify: ${task.verify ?? '(none: finished as submitted, not verified)'}`);
   }
+  if (tasks.some((task) => task.verify !== undefined)) {
+    env.print('verify runs after each session, in the same checkout: it runs the code the session may have changed.');
+  }
   if (!options.yes && !(await options.confirm('Run these tasks with this budget? [y/N] '))) {
     env.warn('omc board run: not started');
     return 1;
@@ -324,7 +329,7 @@ async function runSession(
   budgetUsd: number,
 ): Promise<{ run: SessionRun; lost?: string }> {
   const argv = [
-    ...restrictAllowedTools(ralphAfkArgv(promptFor(task), [], sessionId)),
+    ...restrictSessionArgv(ralphAfkArgv(promptFor(task), [], sessionId), join(getOmcRoot(ctx.cwd), 'state', 'board')),
     '--output-format', 'json',
     '--max-budget-usd', budgetUsd.toFixed(6),
   ];
@@ -360,15 +365,35 @@ async function runSession(
 }
 
 /**
- * Replaces the --allowedTools value with ralph's read-only git rules and its verify rule. The value ralphAfkArgv builds also
- * pre-approves gh posting and bare file tools. This list is not a limit on Bash: the project's and local permission rules still
- * decide what else a session may run.
+ * A permission rule for every file under `dir`. Claude Code reads a leading `//` as an absolute path and matches Windows paths
+ * in their POSIX form: a POSIX path already starts with `/`, while a drive path becomes `//c/...` (lowercase letter, no colon).
+ * @internal Exported for testing.
  */
-function restrictAllowedTools(argv: string[]): string[] {
+export function absoluteDirRule(tool: string, dir: string): string {
+  const slashed = dir
+    .replace(/\\/g, '/')
+    .replace(/^\/\/\?\/UNC\//i, '//')
+    .replace(/^\/\/\?\//, '')
+    .replace(/^([A-Za-z]):/, (_match, drive: string) => `/${drive.toLowerCase()}`);
+  const rooted = slashed.startsWith('/') ? slashed : `/${slashed}`;
+  return `${tool}(/${rooted.replace(/\/+$/, '')}/**)`;
+}
+
+/**
+ * Pins the session's argv. The --allowedTools value becomes ralph's read-only git rules and its verify rule; the value ralphAfkArgv
+ * builds also pre-approves gh posting and bare file tools. Settings come from the project and local layers only, even when
+ * OMC_AFK_INCLUDE_USER_SETTINGS is set. The board folder cannot be edited or written. The project's and local permission rules
+ * still decide what else a session may run.
+ */
+function restrictSessionArgv(argv: string[], boardDir: string): string[] {
   const toolsIdx = argv.indexOf('--allowedTools');
   if (toolsIdx === -1) throw new Error('the session argv has no --allowedTools');
   const readOnlyGit = argv[toolsIdx + 1].split(',').filter((rule) => READONLY_GIT_RULE.test(rule));
   argv[toolsIdx + 1] = [...readOnlyGit, ...RALPH_AFK_SESSION_COMMANDS].join(',');
+  const sourcesIdx = argv.indexOf('--setting-sources');
+  if (sourcesIdx === -1) throw new Error('the session argv has no --setting-sources');
+  argv[sourcesIdx + 1] = 'project,local';
+  argv.push('--disallowedTools', ['Edit', 'Write', 'MultiEdit'].map((tool) => absoluteDirRule(tool, boardDir)).join(','));
   return argv;
 }
 
@@ -468,8 +493,12 @@ function startSession(
     if (child.pid !== undefined) void killProcessTree(child.pid, 'SIGKILL');
   };
   const done = new Promise<SessionRun>((resolve) => {
+    let graceTimer: NodeJS.Timeout | undefined;
     const settle = (): void => {
       clearTimeout(timer);
+      clearTimeout(graceTimer);
+      // A process of the session that kept stdout open is cut off here, so it cannot hold the run.
+      child.stdout?.destroy();
       resolve({ stdout: Buffer.concat(chunks).toString('utf8'), ...(failure === undefined ? {} : { failure }) });
     };
     if (timeoutMs !== undefined) {
@@ -492,10 +521,12 @@ function startSession(
       failure ??= `could not start ${bin}: ${error.message}`;
       settle();
     });
-    child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+    child.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
       if (failure === undefined && code !== 0) failure = `${bin} exited with ${code ?? `signal ${signal}`}`;
-      settle();
+      // 'close' waits for stdout to end, and a child of the session can keep it open: settle after a grace period.
+      graceTimer = setTimeout(settle, STDOUT_GRACE_MS);
     });
+    child.on('close', settle);
   });
   return { done, kill: stop };
 }

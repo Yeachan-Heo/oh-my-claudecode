@@ -58,7 +58,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes the mobile entry to the OMC registry and the Claude and Codex configs (user scope, as the panel switch does); omc mobile enable --scope project writes .mcp.json instead. disable removes it; the npx package stays in the npm cache.',
+          text: 'Writes the mobile entry to the OMC registry and the Claude and Codex configs (user scope, as the panel switch does); omc mobile enable --scope project writes .mcp.json instead. The panel switch or omc mobile disable --scope user removes it; the npx package stays in the npm cache.',
         },
         {
           kind: 'runs-program',
@@ -110,7 +110,7 @@ const file: GroupFile = {
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'Plugin only: turning it off switches the computer-guard hook off; the driver entry stays in standard mode, with no permission prompts.',
+          text: 'Turning it off leaves the driver entry in standard mode, with no permission prompts; in the plugin it also switches the computer-guard hook off.',
         },
         {
           kind: 'sends-data',
@@ -162,7 +162,7 @@ const file: GroupFile = {
       id: 'cookie-export',
       group: 'browser',
       title: 'Export browser cookies to a file',
-      summary: "Copies one site's login cookies from a browser profile to a private file.",
+      summary: "Copies one site's login cookies to a file; Chromium on Linux only. In a plain shell, set OMC_COOKIE_EXPORT=1.",
       // scripts/cookie-export.mjs refuses to run unless OMC_COOKIE_EXPORT === '1'.
       switch: { kind: 'env', env: 'OMC_COOKIE_EXPORT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -170,7 +170,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes live session cookies to a file in the OMC state directory, mode 0600.',
+          text: 'Writes live session cookies to ~/.local/state/omc/cookies/<domain>.json (XDG_STATE_HOME moves it), mode 0600; needs better-sqlite3.',
         },
         {
           kind: 'removes-protection',
@@ -205,7 +205,7 @@ const file: GroupFile = {
       id: 'connectors',
       group: 'browser',
       title: 'GitHub source routing and evidence',
-      summary: 'Reads public GitHub issues and pull requests and keeps evidence cards with your gh login.',
+      summary: 'Reads public GitHub issues and PRs with your gh login; source-map keeps cards from repository search.',
       // src/cli/commands/connectors.ts refuses every command unless OMC_CONNECTORS === '1'.
       switch: { kind: 'env', env: 'OMC_CONNECTORS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -213,12 +213,17 @@ const file: GroupFile = {
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'Reads GitHub issues, pull requests and replies with gh api GET, using your gh login; nothing is posted.',
+          text: 'Reads GitHub issues, pull requests, replies and repository search results with gh api GET, using your gh login; nothing is posted.',
         },
         {
           kind: 'writes-files',
           when: 'on',
           text: 'Writes evidence cards and cursors under the OMC state directory; publish-gate appends the draft body to audit.jsonl there.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'omc connectors install-check runs agent-reach doctor --json; it needs Agent-Reach on PATH.',
         },
       ],
       surface: 'cli',
@@ -248,6 +253,11 @@ const file: GroupFile = {
           kind: 'runs-program',
           when: 'on',
           text: 'Starts the MCP server from the config, or the --stdio command you give, as a child process.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'With OMC_MCP_CALL=1 in a session, Claude can call MCP tools through Bash, past the per-tool MCP permission rules; the computer server is refused.',
         },
       ],
       surface: 'cli',
@@ -282,7 +292,7 @@ const file: GroupFile = {
       id: 'ext-manager',
       group: 'browser',
       title: 'Extension manager for dormant servers',
-      summary: 'Lets Claude start MCP servers you have not enabled yet, on request, from the MCP registry.',
+      summary: 'Lets Claude start stdio servers you marked "dormant": true in the MCP registry, on request.',
       // src/mcp/ext-manager.ts starts a stdio server from the registry on ext_enable; it writes no file.
       switch: { kind: 'env', env: 'OMC_EXT_MANAGER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -340,7 +350,7 @@ const file: GroupFile = {
       id: 'voice-call',
       group: 'browser',
       title: 'Voice calls for the owner',
-      summary: 'Lets Claude place and steer a phone call for you through a voice provider.',
+      summary: 'Phone calls through a voice provider; for Claude to place them, turn on the voice tool group too.',
       // src/voice/calls/config.ts reads OMC_VOICE_CALL === '1'; the provider comes from calls.json.
       switch: { kind: 'env', env: 'OMC_VOICE_CALL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -348,12 +358,12 @@ const file: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Calls placed through Twilio, Telnyx or Plivo are billed by that provider; realtime and fast mode also bill the model, and fast mode on Twilio also bills Conversation Relay per minute. The mock provider places no call.',
+          text: 'Calls placed through Twilio, Telnyx or Plivo are billed by that provider; realtime and fast mode also bill the model, fast mode on Twilio also bills Conversation Relay per minute, and stream mode also bills Deepgram and Fish Audio. The mock provider places no call.',
         },
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'Call audio goes to the phone provider; realtime mode sends it to the OpenAI realtime API with OMC_VOICE_REALTIME_API_KEY.',
+          text: 'Call audio goes to the phone provider; realtime mode sends it to the OpenAI realtime API with OMC_VOICE_REALTIME_API_KEY; stream mode sends the callee speech to Deepgram and the agent text to Fish Audio.',
         },
         {
           kind: 'runs-program',
@@ -367,7 +377,7 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      // `omc voice serve` runs with OMC_VOICE_CALL=1 alone. The provider secrets and calls.json (publicBaseUrl) are needed for a real provider only; the mock provider needs neither.
+      // `omc voice serve` needs OMC_VOICE_CALL=1 and also ownerNumber in calls.json for every provider (src/cli/commands/voice-serve.ts:51). Provider secrets and publicBaseUrl are needed for a real provider only; the mock provider needs neither.
       needs: [],
       docs: 'docs/TOOLS.md#voice-calls',
     },
@@ -458,7 +468,7 @@ const file: GroupFile = {
       id: 'meetings',
       group: 'browser',
       title: 'Meeting transcripts and notes',
-      summary: "Writes notes from transcript lines you add or Discord voice supplies; joining a call records nothing.",
+      summary: "meet transcript start writes notes from lines you add or Discord voice adds; joining a call records nothing.",
       // src/cli/commands/meet.ts requireEnabled reads OMC_MEETINGS === '1'.
       switch: { kind: 'env', env: 'OMC_MEETINGS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -492,7 +502,7 @@ const file: GroupFile = {
       id: 'image-downscale',
       group: 'browser',
       title: 'Smaller copies of large PNG files',
-      summary: 'Reads a large PNG as a smaller copy, so the image uses less of the context window.',
+      summary: 'Smaller copy of a large project PNG; none in auto mode, WSL, or with Read deny/ask rules or org policy.',
       // scripts/pre-tool-enforcer.mjs and scripts/lib/png-resize.mjs read OMC_IMAGE_DOWNSCALE === '1'.
       switch: { kind: 'env', env: 'OMC_IMAGE_DOWNSCALE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -598,7 +608,13 @@ const file: GroupFile = {
       // src/mcp/standalone-server.ts selects the SDK 2.x path when OMC_MCP_SDK is 2.
       switch: { kind: 'env', env: 'OMC_MCP_SDK', on: '2', off: '1' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'A python_repl research run from a client with the MCP tasks extension saves its task state under mcp-tasks/ in the global OMC state directory.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/MCP-SDK2.md',
@@ -641,6 +657,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'Library names and questions go to the Context7 documentation service.',
         },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'SDK sessions start the server with npx -y @upstash/context7-mcp, an unpinned npm package.',
+        },
       ],
       surface: 'session',
       needs: [],
@@ -666,7 +687,7 @@ const file: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'A model turn is used even when nobody answers the call.',
+          text: 'A model turn is used even when nobody answers the call, unless the call policy is none.',
         },
         {
           kind: 'sends-data',
@@ -681,7 +702,7 @@ const file: GroupFile = {
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Runs one claude process for each call; with the call policy none the agent stays silent.',
+          text: 'Runs one claude process for each call unless the call policy is none.',
         },
         {
           kind: 'writes-files',
@@ -753,7 +774,7 @@ const file: GroupFile = {
       name: 'OMC_DISCORD_VOICE_AUTOJOIN',
       feature: 'discord-voice',
       title: 'Join channels by itself',
-      summary: 'The bot joins the allowed Discord voice channels without a command.',
+      summary: 'Bot joins an allowed voice channel when a user in OMC_DISCORD_VOICE_FOLLOW enters it.',
       // src/meetings/discord-voice.ts reads OMC_DISCORD_VOICE_AUTOJOIN === '1'.
       switch: { kind: 'env', env: 'OMC_DISCORD_VOICE_AUTOJOIN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -778,7 +799,7 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With OMC_CHANNEL=1 and homeassistant in OMC_CHANNEL_SOURCES, entity state changes go into the model context: at most one per entity per OMC_HA_COOLDOWN_SECONDS window; attribute-only changes and OMC_HA_IGNORE_ENTITIES are skipped.',
+          text: 'With OMC_CHANNEL=1 and the homeassistant channel source (omc channel launch --sources inbox,homeassistant), entity state changes go into the model context: at most one per entity per OMC_HA_COOLDOWN_SECONDS window; attribute-only changes and OMC_HA_IGNORE_ENTITIES are skipped.',
         },
         {
           kind: 'costs-money',
@@ -792,7 +813,7 @@ const file: GroupFile = {
       name: 'OMC_VOICE_REWRITE',
       feature: 'voice-telegram',
       title: 'Speech text rewritten by a model',
-      summary: 'A model rewrites the text before it is spoken. Off uses the plain rules.',
+      summary: 'Telegram voice replies only: a model rewrites the text before it is spoken. Off uses the plain rules.',
       // src/voice/speech-text.ts reads OMC_VOICE_REWRITE === 'model'.
       switch: { kind: 'env', env: 'OMC_VOICE_REWRITE', on: 'model', off: 'rules' },
       whenUnset: { state: 'off' },
@@ -854,6 +875,11 @@ const file: GroupFile = {
     { kind: 'value', name: 'OMC_WEBCHAT_MAP_BYTES', feature: 'webchat' },
     { kind: 'value', name: 'omc-jsonc:browser.profiles', feature: 'browser' },
     { kind: 'value', name: 'omc-jsonc:mcpServers.exa.apiKey', feature: 'exa' },
+    { kind: 'value', name: 'OMC_BROWSER_PROFILE', feature: 'browser' },
+    { kind: 'value', name: 'OMC_ENDPOINT_PROFILES_FILE', feature: 'jev' },
+    { kind: 'value', name: 'OMC_JOBS_DIR', feature: 'team-runtime' },
+    { kind: 'value', name: 'OMC_LARK_CLI', feature: 'feishu' },
+    { kind: 'value', name: 'OMC_MCP_REGISTRY_PATH', feature: 'mcp-registry' },
   ],
   internal: [
     {

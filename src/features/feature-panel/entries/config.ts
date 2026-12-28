@@ -145,7 +145,7 @@ const file: GroupFile = {
       id: 'claude-md-management',
       group: 'sessions',
       title: 'Manage the OMC block in CLAUDE.md',
-      summary: 'Setup and updates write the OMC block to global CLAUDE.md and warn when it is stale. Off skips both.',
+      summary: 'Setup and updates write the OMC block to global CLAUDE.md; the plugin warns when it is stale. Off skips both.',
       switch: { kind: 'config', file: 'omc-config', path: 'claudeMdEnabled', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
@@ -168,14 +168,14 @@ const file: GroupFile = {
       id: 'bash-history',
       group: 'sessions',
       title: 'Record agent commands in shell history',
-      summary: 'Append each Bash command the agent runs to ~/.bash_history, so you can recall it. Unix only.',
+      summary: 'Appends each Bash command that succeeds to ~/.bash_history. Plugin only, not on Windows.',
       switch: { kind: 'config', file: 'omc-config', path: 'bashHistory', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Appends each Bash command the agent runs to ~/.bash_history.',
+          text: 'Appends each Bash command that succeeds to ~/.bash_history.',
         },
       ],
       surface: 'session',
@@ -186,7 +186,7 @@ const file: GroupFile = {
       id: 'code-simplifier',
       group: 'code',
       title: 'Simplify uncommitted files at Stop',
-      summary: 'While git shows uncommitted source changes, Stop asks the agent to simplify and edit those files.',
+      summary: 'While tracked source files differ from HEAD, Stop asks the agent to simplify and edit them.',
       switch: { kind: 'config', file: 'global', path: 'codeSimplifier.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -198,7 +198,7 @@ const file: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Each Stop while uncommitted source files exist asks the agent for a simplification pass, which uses more model time.',
+          text: 'While tracked source files have uncommitted changes, every other Stop asks the agent for a simplification pass, which uses more model time.',
         },
         {
           kind: 'writes-files',
@@ -208,7 +208,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Every other Stop is held with a request to simplify, while uncommitted source files exist.',
+          text: 'Every other Stop is held with a request to simplify, while tracked source files have uncommitted changes.',
         },
       ],
       surface: 'session',
@@ -219,7 +219,7 @@ const file: GroupFile = {
       id: 'routing-force-inherit',
       group: 'models',
       title: 'Agent models under force-inherit',
-      summary: 'Plugin: agents keep their model. Hooks skip omc.jsonc; OMC_ROUTING_FORCE_INHERIT=true refuses some Agent calls',
+      summary: 'Plugin: agents keep their model. Hooks skip this key; OMC_ROUTING_FORCE_INHERIT=true refuses some Agent calls',
       switch: {
         kind: 'config',
         file: 'omc-jsonc',
@@ -256,6 +256,16 @@ const file: GroupFile = {
           kind: 'costs-money',
           when: 'on',
           text: 'Each stage of a workflow run is an agent turn, so a run uses model time.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'A run keeps its stage state in the OMC state folder.',
+        },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'The Stop hook does not let the turn end until the selected stages are complete.',
         },
       ],
       surface: 'session',
@@ -373,7 +383,7 @@ const file: GroupFile = {
       id: 'teleport-symlink-node-modules',
       group: 'git',
       title: 'Link node_modules in new worktrees',
-      summary: 'Link the parent repo node_modules into a new worktree when package.json matches.',
+      summary: 'Link the parent repo node_modules into a new worktree when package.json matches; otherwise install.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'teleport.symlinkNodeModules', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
@@ -381,6 +391,11 @@ const file: GroupFile = {
           kind: 'writes-files',
           when: 'on',
           text: 'Creates a node_modules symlink in the new worktree that points to the parent repo.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'When package.json differs or the parent has no node_modules, a full install runs instead.',
         },
         {
           kind: 'runs-program',
@@ -412,7 +427,15 @@ const file: GroupFile = {
         },
       ],
       surface: 'both',
-      needs: [{ kind: 'config', file: 'omc-config', path: 'telemetry.endpoint' }],
+      needs: [
+        {
+          kind: 'any',
+          of: [
+            { kind: 'env', anyOf: ['OMC_TELEMETRY_URL'] },
+            { kind: 'config', file: 'omc-config', path: 'telemetry.endpoint' },
+          ],
+        },
+      ],
       docs: 'docs/REFERENCE.md#update-telemetry',
     },
     {
@@ -447,7 +470,7 @@ const file: GroupFile = {
       id: 'security-restrict-tool-paths',
       group: 'safety',
       title: 'Keep tool paths in the project',
-      summary: 'AST and most OMC file tools refuse paths outside the project root; LSP tools do not.',
+      summary: 'AST and most OMC file tools refuse paths outside the project. OMC_SECURITY=strict forces it on.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.restrictToolPaths', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -470,7 +493,7 @@ const file: GroupFile = {
       id: 'security-python-sandbox',
       group: 'safety',
       title: 'Refuse research_exec',
-      summary: 'Turns off research_exec, which runs Python notebook code. python_repl is not affected.',
+      summary: 'Turns off research_exec (Python notebook code), not python_repl. OMC_SECURITY=strict forces it on.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.pythonSandbox', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -488,7 +511,7 @@ const file: GroupFile = {
       id: 'security-disable-project-skills',
       group: 'safety',
       title: 'Block project skills',
-      summary: 'Keep OMC from injecting project skills and from starting their MCP servers.',
+      summary: 'Keep OMC from injecting project skills or starting their MCP servers. OMC_SECURITY=strict forces it on.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableProjectSkills', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -511,7 +534,7 @@ const file: GroupFile = {
       id: 'security-disable-auto-update',
       group: 'safety',
       title: 'Block silent auto-update',
-      summary: 'Stop the silent OMC update that a standalone install starts at session start.',
+      summary: 'Stops the silent update a standalone install runs at session start. OMC_SECURITY=strict forces it on.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableAutoUpdate', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -559,7 +582,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'An instruction to the model in skills/ralph: a FAIL that remains is reported as a blocker in the closeout. No hook holds the Stop or the closeout. omc factcheck --claims checks a project whose folder name matches guards.factcheck.strict_project_patterns (* and ? wildcards) in strict mode instead of guards.factcheck.mode; strict makes a false gate or a working-directory mismatch a FAIL. There is no --mode flag. An empty list changes nothing. This applies whether or not this switch is on.',
+          text: 'An instruction to the model in skills/ralph: a FAIL that remains is reported as a blocker in the closeout. No hook holds the Stop or the closeout. omc factcheck --claims checks a project whose folder name matches guards.factcheck.strict_project_patterns (* and ? wildcards) in strict mode instead of guards.factcheck.mode. In a linked worktree the worktree directory counts; in a submodule, the superproject directory. Strict makes a false gate or a working-directory mismatch a FAIL (unless warn_on_cwd_mismatch is false). There is no --mode flag. An empty list changes nothing. This applies whether or not this switch is on.',
         },
         {
           kind: 'writes-files',
@@ -569,20 +592,20 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'skills/ralph/SKILL.md',
     },
     {
       id: 'task-size',
       group: 'planning',
       title: 'Keep heavy modes off for small tasks',
-      summary: 'Plugin only: holds back ralph, autopilot and ralplan for small plain prompts; short ralph goes to ralplan.',
+      summary: 'Plugin only: holds back heavy modes for small plain prompts; short ralph goes to ralplan unless approved.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'ralph, autopilot and ralplan are held back for a small prompt; ultragoal is not. Prefix the prompt with force: or ! to run them anyway. A prompt that starts with / is not size-checked, so /autopilot starts even for a small task; OMC_SLASH_SEED_AFTER_FILTERS=1 adds the check for /ralph and /autopilot. A short ralph prompt (15 words or fewer, no file path, symbol or issue number) is not muted: with or without this filter it goes to ralplan first, and with ralplan disabled nothing starts. force: runs ralph directly. Plugin only.',
+          text: 'ralph, autopilot and ralplan are held back for a small prompt; ultragoal is not. Prefix the prompt with force: or ! to run them anyway. A prompt that starts with / is not size-checked, so /autopilot starts even for a small task; OMC_SLASH_SEED_AFTER_FILTERS=1 adds the check for /ralph and /autopilot. A short ralph prompt (15 words or fewer, no file path, symbol or issue number) is not muted: with or without this filter it goes to ralplan first, and with ralplan disabled nothing starts. After an approved plan (planning complete, ralplan finished, launch hint saved), a short prompt such as "run ralph" starts ralph directly. force: runs ralph directly. Plugin only.',
         },
       ],
       surface: 'session',
@@ -625,7 +648,7 @@ const file: GroupFile = {
       effects: [],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'skills/autopilot/SKILL.md#config-keys',
     },
   ],
   settings: [
@@ -650,6 +673,7 @@ const file: GroupFile = {
       effects: [
         { kind: 'blocks', when: 'on', text: 'Refuses sudo, which runs the command as another user.' },
         { kind: 'removes-protection', when: 'off', text: 'sudo commands run without the check.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -667,6 +691,7 @@ const file: GroupFile = {
           text: 'Refuses a recursive rm outside the allowed directories; in auto mode or a careful session it asks instead.',
         },
         { kind: 'removes-protection', when: 'off', text: 'A recursive rm runs without the directory check.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -684,6 +709,7 @@ const file: GroupFile = {
           text: 'Refuses SQL typed into psql, mysql, mariadb or sqlite3 that drops, truncates or deletes without WHERE; SQL files and docker exec are not read. In auto mode or a careful session it asks instead.',
         },
         { kind: 'removes-protection', when: 'off', text: 'Destructive SQL reaches psql, mysql, mariadb or sqlite3 unchecked.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -697,6 +723,7 @@ const file: GroupFile = {
       effects: [
         { kind: 'blocks', when: 'on', text: 'Refuses input piped into a shell or an interpreter, such as echo x | python3 or curl ... | sh, except cat <plain file> | python, perl, ruby or node.' },
         { kind: 'removes-protection', when: 'off', text: 'Downloads piped into a shell run without the check.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -710,6 +737,7 @@ const file: GroupFile = {
       effects: [
         { kind: 'blocks', when: 'on', text: 'Refuses a command whose name comes from a variable or a substitution.' },
         { kind: 'removes-protection', when: 'off', text: 'Commands named by a variable run without the check.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -723,6 +751,7 @@ const file: GroupFile = {
       effects: [
         { kind: 'blocks', when: 'on', text: 'Refuses chmod that makes a file world-writable.' },
         { kind: 'removes-protection', when: 'off', text: 'A world-writable chmod runs without the check.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -740,6 +769,7 @@ const file: GroupFile = {
           text: 'Refuses kubectl delete, which removes cluster objects; in auto mode or a careful session it asks instead.',
         },
         { kind: 'removes-protection', when: 'off', text: 'kubectl delete runs without the check.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -757,6 +787,7 @@ const file: GroupFile = {
           text: 'Refuses terraform destroy and any -destroy argument, such as terraform plan -destroy; in auto mode or a careful session it asks instead.',
         },
         { kind: 'removes-protection', when: 'off', text: 'terraform destroy runs without the check.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -764,7 +795,7 @@ const file: GroupFile = {
       name: 'policy:infra-docker-destroy',
       feature: 'tool-policies',
       title: 'Refuse docker rm -f and prune',
-      summary: 'Plugin only: refuse docker rm -f (also for volumes, images, networks) and docker system prune.',
+      summary: 'Plugin only: refuse docker rm -f (also volume, image, network rm -f) and system prune; rmi -f passes.',
       switch: { kind: 'command', adapter: 'policy', item: 'infra-docker-destroy' },
       whenUnset: { state: 'off' },
       effects: [
@@ -774,6 +805,7 @@ const file: GroupFile = {
           text: 'Refuses docker rm -f and docker system prune, which remove containers, images or volumes; in auto mode or a careful session it asks instead.',
         },
         { kind: 'removes-protection', when: 'off', text: 'docker rm -f and docker system prune run without the check.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -791,6 +823,7 @@ const file: GroupFile = {
           text: 'Refuses delete, delete-*, rm and terminate-instances calls of the aws, gcloud and az CLIs; in auto mode or a careful session it asks instead.',
         },
         { kind: 'removes-protection', when: 'off', text: 'Cloud CLI delete calls run without the check.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -804,6 +837,7 @@ const file: GroupFile = {
       effects: [
         { kind: 'blocks', when: 'on', text: 'Refuses Read, Edit, Write and Grep on a .env path, Grep globs such as .env*, and Bash words named .env or .env.*; .env.example stays allowed.' },
         { kind: 'removes-protection', when: 'off', text: 'The agent can read and edit .env secret files.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -817,6 +851,7 @@ const file: GroupFile = {
       effects: [
         { kind: 'blocks', when: 'on', text: 'Refuses Write, Edit, MultiEdit and NotebookEdit calls whose path reaches outside the project root; Bash writes are not checked.' },
         { kind: 'removes-protection', when: 'off', text: 'Writes can reach outside the project root.' },
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
       ],
     },
     {
@@ -827,7 +862,9 @@ const file: GroupFile = {
       summary: 'Plugin only: tell the agent to use pnpm when npm install runs in a project with pnpm-lock.yaml.',
       switch: { kind: 'command', adapter: 'policy', item: 'warn-package-manager' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        { kind: 'writes-files', when: 'on', text: 'Writes the rule to ~/.omc/tool-policies.json; each hit adds a row to tool-policy-log.jsonl in the state folder.' },
+      ],
     },
     // Values the user types.
     { kind: 'value', name: 'OMC_TELEMETRY_URL', feature: 'telemetry' },
@@ -841,12 +878,14 @@ const file: GroupFile = {
     { kind: 'value', name: 'omc-jsonc:routing.tierModels.LOW', feature: 'team-routing' },
     { kind: 'value', name: 'omc-jsonc:routing.tierModels.MEDIUM', feature: 'team-routing' },
     { kind: 'value', name: 'omc-jsonc:verifyPr.assetsRepo', feature: 'enable-verify-pr' },
+    { kind: 'value', name: 'OMC_VERIFY_ASSETS_REPO', feature: 'enable-verify-pr' },
+    { kind: 'value', name: 'OMC_VERIFY_ASSETS_BRANCH', feature: 'enable-verify-pr' },
     {
       kind: 'option',
       name: 'omc-jsonc:autopilot.skipQa',
       feature: 'autopilot-settings',
       title: 'Skip the QA phase',
-      summary: 'Autopilot runs no build, lint or test cycles in Phase 3, and names the skip in its report.',
+      summary: 'The autopilot skill tells Claude to skip Phase 3 and name the skip in its report; no hook enforces it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.skipQa', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'removes-protection', when: 'on', text: 'No build, lint or test check runs in Phase 3 before validation.' }],
@@ -856,7 +895,7 @@ const file: GroupFile = {
       name: 'omc-jsonc:autopilot.skipValidation',
       feature: 'autopilot-settings',
       title: 'Skip the validation phase',
-      summary: 'Autopilot runs no Phase 4 validation, and names the skip in its report.',
+      summary: 'The autopilot skill tells Claude to skip Phase 4 and name the skip in its report; no hook enforces it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.skipValidation', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'removes-protection', when: 'on', text: 'No reviewer approval runs before the run is reported complete.' }],
@@ -869,7 +908,7 @@ const file: GroupFile = {
       summary: 'Autopilot is told to stop after Expansion and ask you; no hook enforces the pause.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.pauseAfterExpansion', on: true, off: false },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'An instruction to the model, not enforced: the Stop hook has no pause and can send the run back to work with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
     },
     {
       kind: 'option',
@@ -879,7 +918,7 @@ const file: GroupFile = {
       summary: 'Autopilot is told to stop after Planning and ask you; no hook enforces the pause.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.pauseAfterPlanning', on: true, off: false },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'An instruction to the model, not enforced: the Stop hook has no pause and can send the run back to work with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
     },
     {
       kind: 'option',
@@ -901,11 +940,11 @@ const file: GroupFile = {
       kind: 'option',
       name: 'omc-jsonc:taskSizeDetection.suppressHeavyModesForSmallTasks',
       feature: 'task-size',
-      title: 'Hold heavy modes for small prompts',
-      summary: 'Set to false to let heavy modes start for small prompts while the size filter itself stays on.',
+      title: 'Hold heavy modes for small plain prompts',
+      summary: 'false turns off the size filter for small plain prompts, even with taskSizeDetection.enabled true.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.suppressHeavyModesForSmallTasks', on: true, off: false },
       whenUnset: { state: 'on' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'ralph, autopilot and ralplan are held back for small prompts while the size filter is on.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'ralph, autopilot and ralplan are held back for small plain prompts while the size filter is on.' }],
     },
     {
       kind: 'option',
@@ -957,6 +996,17 @@ const file: GroupFile = {
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.sonnet', feature: 'routing-force-inherit' },
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.opus', feature: 'routing-force-inherit' },
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.fable', feature: 'routing-force-inherit' },
+    // HUD (feature hud).
+    {
+      kind: 'option',
+      name: 'OMC_HUD_DISABLE_NPM_FALLBACK',
+      feature: 'hud',
+      title: 'Stop the npm HUD fallback',
+      summary: 'Stops the HUD wrapper from loading the npm HUD package when the other HUD paths fail.',
+      switch: { kind: 'env', env: 'OMC_HUD_DISABLE_NPM_FALLBACK', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [],
+    },
   ],
   internal: [
     {
@@ -982,10 +1032,10 @@ const file: GroupFile = {
     { name: 'omc-jsonc:routing.escalationKeywords', reason: retiredReason('routing.escalationKeywords') },
     { name: 'omc-jsonc:routing.maxEscalations', reason: retiredReason('routing.maxEscalations') },
     { name: 'omc-jsonc:routing.simplificationKeywords', reason: retiredReason('routing.simplificationKeywords') },
-    { name: 'omc-jsonc:startupCodebaseMap.enabled', reason: retiredReason('startupCodebaseMap.enabled') },
-    { name: 'omc-jsonc:startupCodebaseMap.maxDepth', reason: retiredReason('startupCodebaseMap.maxDepth') },
-    { name: 'omc-jsonc:startupCodebaseMap.maxFiles', reason: retiredReason('startupCodebaseMap.maxFiles') },
-    { name: 'omc-jsonc:startupCodebaseMap.skipSymlinks', reason: retiredReason('startupCodebaseMap.skipSymlinks') },
+    { name: 'omc-jsonc:startupCodebaseMap.enabled', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: true (src/config/loader.ts).' },
+    { name: 'omc-jsonc:startupCodebaseMap.maxDepth', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: 4 (src/config/loader.ts).' },
+    { name: 'omc-jsonc:startupCodebaseMap.maxFiles', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: 200 (src/config/loader.ts).' },
+    { name: 'omc-jsonc:startupCodebaseMap.skipSymlinks', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: false (src/hooks/agents-overlay.ts).' },
   ],
 };
 

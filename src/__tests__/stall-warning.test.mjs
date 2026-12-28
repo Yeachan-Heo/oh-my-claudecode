@@ -161,6 +161,20 @@ describe('stall warning (module)', () => {
     expect(outs.every((out) => out === null)).toBe(true);
   });
 
+  it('a successful notebook edit starts the count again', async () => {
+    const { home, proj } = lane();
+    // The notebook edit answers with R[0], a text already seen, so without the reset it would be the sixth repeat in a row at index 8.
+    const notebookEdit = { session_id: 's-notebook', tool_name: 'NotebookEdit', tool_input: { notebook_path: '/invented/notebook-7.ipynb', new_source: 'b' }, tool_response: R[0] };
+    const inputs = [
+      read('s-notebook', 0, R[0]), read('s-notebook', 1, R[1]), read('s-notebook', 2, R[2]),
+      read('s-notebook', 3, R[0]), read('s-notebook', 4, R[1]), read('s-notebook', 5, R[2]), read('s-notebook', 6, R[0]),
+      notebookEdit,
+      read('s-notebook', 8, R[1]), read('s-notebook', 9, R[2]), read('s-notebook', 10, R[0]), read('s-notebook', 11, R[1]),
+    ];
+    const outs = await feed(home, proj, { OMC_STALL_WARNING: 'warn' }, inputs);
+    expect(outs.every((out) => out === null)).toBe(true);
+  });
+
   it('a compact or clear forgets the counts: re-reading gives nothing, while without it the same re-reads give a note', async () => {
     const { home, proj } = lane();
     const env = { OMC_STALL_WARNING: 'warn' };

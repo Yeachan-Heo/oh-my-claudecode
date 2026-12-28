@@ -18,11 +18,11 @@ import { z } from 'zod';
 import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../scripts/lib/secret-literals.mjs';
 import { redactSecrets } from '../hooks/memory-recall/gate.js';
-import { loadProviderConfig } from '../lib/memory-provider/config.js';
+import { loadProviderConfig, projectRootOf } from '../lib/memory-provider/config.js';
 import {
   createMemoryProvider, EXTERNAL_NOTICE, externalEnvelope, type MemoryProvider,
 } from '../lib/memory-provider/provider.js';
-import { isExternalLLMDisabled } from '../lib/security-config.js';
+import { getSecurityConfig } from '../lib/security-config.js';
 import { isLoopbackJevEndpoint } from '../../scripts/lib/jev-endpoint.mjs';
 import type { ToolAnnotations, ToolMeta } from './types.js';
 
@@ -49,14 +49,15 @@ function text(value: string, isError = false) {
 }
 
 /**
- * Whether security.disableExternalLLM refuses this service now. The switch is read from the working directory and from
- * CLAUDE_PROJECT_DIR, the directories the configuration file check reads, each time (not from the process cache), so a
- * switch written after the server started is seen by the next call. A literal loopback address is never refused.
+ * Whether security.disableExternalLLM refuses this service now. The switch is read from the user config and from the project
+ * file of the working directory, of its project root and of CLAUDE_PROJECT_DIR, each time (not from the process cache), so a
+ * switch written or removed after the server started is seen by the next call. A literal loopback address is never refused.
  */
 function refusedNow(baseUrl: string, env: NodeJS.ProcessEnv): boolean {
   if (isLoopbackJevEndpoint(baseUrl)) return false;
+  const cwd = process.cwd();
   const projectDir = env.CLAUDE_PROJECT_DIR?.trim();
-  return [process.cwd(), projectDir].some(dir => dir !== undefined && dir !== '' && isExternalLLMDisabled(dir));
+  return [cwd, projectRootOf(cwd), projectDir].some(dir => dir !== undefined && dir !== '' && getSecurityConfig(dir).disableExternalLLM);
 }
 
 /** One safe path segment: ASCII letters, digits, `.`, `_`, `:`, `-`, and not the whole value `.` or `..`. */

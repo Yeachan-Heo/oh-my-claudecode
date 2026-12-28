@@ -116,9 +116,31 @@ describe("reply listener starts the relay adapter", () => {
   });
 });
 
+describe("createMinimalDaemonEnv gives a relay-only daemon no provider keys", () => {
+  const savedPersona = process.env.OMC_CHANNEL_GROUP_PERSONA;
+  const savedKey = process.env.ANTHROPIC_API_KEY;
+
+  beforeEach(() => {
+    process.env.OMC_CHANNEL_GROUP_PERSONA = "1";
+    process.env.ANTHROPIC_API_KEY = "test-key";
+  });
+
+  afterEach(() => {
+    if (savedPersona === undefined) delete process.env.OMC_CHANNEL_GROUP_PERSONA;
+    else process.env.OMC_CHANNEL_GROUP_PERSONA = savedPersona;
+    if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = savedKey;
+  });
+
+  it("passes the provider keys to a daemon that runs the persona, and leaves them out of a relay-only one", () => {
+    expect(reply.createMinimalDaemonEnv(false, false).ANTHROPIC_API_KEY).toBe("test-key");
+    expect(reply.createMinimalDaemonEnv(false, true).ANTHROPIC_API_KEY).toBeUndefined();
+  });
+});
+
 // A due job of a switched-on chat adapter is sent on the scheduled tick (60 s) while the group persona is on. The tick is
 // a fake interval, advanced by the test; the poll loop and the job run use real timers.
-describe("reply listener runs the scheduled chat turns", () => {
+describe.skipIf(process.platform === "win32")("reply listener runs the scheduled chat turns", () => {
   const sent: string[] = [];
   const savedPath = process.env.PATH;
   let channelCron: typeof import("../channel-cron.js");

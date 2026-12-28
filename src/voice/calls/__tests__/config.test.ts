@@ -19,6 +19,12 @@ describe('calls.json', () => {
 
   const write = (value: unknown) => writeFileSync(file, JSON.stringify(value));
 
+  it('refuses a calls.json that is not valid JSON, and quotes none of the file in the error', () => {
+    // Made-up marker: the parser would quote the text next to the bad token.
+    writeFileSync(file, '{"language":Sekret-Zdanie}');
+    expect(() => readCallsConfig(file)).toThrow(/^calls\.json is not valid JSON$/);
+  });
+
   it('defaults to the mock provider, no calls placed, when the file is absent', () => {
     const config = readCallsConfig(file);
     expect(config.provider).toBe('mock');

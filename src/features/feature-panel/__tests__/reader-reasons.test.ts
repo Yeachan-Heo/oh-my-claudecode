@@ -222,3 +222,75 @@ describe('manual instructions: the JSON examples parse and pass their schema', (
     expect(check(data), JSON.stringify(check.errors)).toBe(true);
   });
 });
+
+describe('panel entries: WhatsApp Cloud variables, internal reasons and effect texts', () => {
+  const entryDir = resolve(REPO_ROOT, 'src/features/feature-panel/entries');
+
+  it('keeps no OMC_WHATSAPP_CLOUD variable in the nine entry files', () => {
+    for (const file of ['sessions', 'config', 'long-running', 'models', 'tool-groups', 'code', 'git', 'safety', 'cost']) {
+      expect(readFileSync(resolve(entryDir, `${file}.ts`), 'utf8'), file).not.toContain('OMC_WHATSAPP_CLOUD');
+    }
+  });
+
+  it('moves the fallback policy variable from the settings to the internal list, with its reason', () => {
+    expect(REGISTRY.settings.some((setting) => setting.name === 'OMC_EXTERNAL_MODELS_FALLBACK_POLICY')).toBe(false);
+    expect(internal.find((entry) => entry.name === 'OMC_EXTERNAL_MODELS_FALLBACK_POLICY')?.reason).toContain(
+      'externalModels.fallbackPolicy.onModelFailure (src/config/loader.ts)',
+    );
+  });
+
+  it('moves the workspace variable from the settings to the internal list, with its reason', () => {
+    expect(REGISTRY.settings.some((setting) => setting.name === 'OMC_WORKSPACE')).toBe(false);
+    expect(internal.find((entry) => entry.name === 'OMC_WORKSPACE')?.reason).toContain('src/hooks/factcheck/config.ts');
+  });
+
+  it('gates OMC_RALPH_VERIFY_TIMEOUT_SECONDS on the ralph-loop feature, which exists', () => {
+    expect(REGISTRY.features.some((feature) => feature.id === 'ralph-loop')).toBe(true);
+    expect(REGISTRY.settings.find((setting) => setting.name === 'OMC_RALPH_VERIFY_TIMEOUT_SECONDS')).toMatchObject({
+      feature: 'ralph-loop',
+    });
+  });
+
+  it('names hook-config.ts in the OMC_HOOK_CONFIG reason without saying users leave it unset', () => {
+    const reason = internal.find((entry) => entry.name === 'OMC_HOOK_CONFIG')?.reason ?? '';
+    expect(reason).toContain('src/notifications/hook-config.ts');
+    expect(reason).not.toMatch(/users? leave/i);
+  });
+
+  it('says the shadow records go to state/hook-shadow.jsonl and that no command reads it', () => {
+    const reason = internal.find((entry) => entry.name === 'OMC_HOOK_SHADOW')?.reason ?? '';
+    expect(reason).toContain('state/hook-shadow.jsonl');
+    expect(reason).toContain('no command reads that file');
+  });
+
+  it('describes the autopilot skip options as skipped by the skill and not enforced by a hook', () => {
+    for (const name of ['omc-jsonc:autopilot.skipQa', 'omc-jsonc:autopilot.skipValidation']) {
+      expect(REGISTRY.settings.find((setting) => setting.name === name), name).toMatchObject({
+        summary: expect.stringContaining('no hook enforces it'),
+      });
+    }
+  });
+
+  it('says a short run ralph starts ralph after an approved plan, in the summary within 110 characters and in the effects', () => {
+    const feature = REGISTRY.features.find((entry) => entry.id === 'task-size');
+    expect(feature?.summary).toContain('unless approved');
+    expect(feature?.summary.length).toBeLessThanOrEqual(110);
+    const text = JSON.stringify(feature?.effects ?? []);
+    expect(text).toContain('After an approved plan');
+    expect(text).toContain('starts ralph directly');
+  });
+
+  it('names small plain prompts in the heavy-modes option', () => {
+    expect(
+      REGISTRY.settings.find((setting) => setting.name === 'omc-jsonc:taskSizeDetection.suppressHeavyModesForSmallTasks'),
+    ).toMatchObject({ summary: expect.stringContaining('small plain prompts') });
+  });
+
+  it('says which directory counts for strict patterns and when a working-directory mismatch fails', () => {
+    const text = JSON.stringify(REGISTRY.features.find((feature) => feature.id === 'guards-factcheck')?.effects ?? []);
+    expect(text).toContain(
+      'In a linked worktree the worktree directory counts; in a submodule, the superproject directory.',
+    );
+    expect(text).toContain('a working-directory mismatch a FAIL (unless warn_on_cwd_mismatch is false).');
+  });
+});

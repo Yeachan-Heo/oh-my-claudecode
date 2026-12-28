@@ -176,7 +176,7 @@ import {
   waitForPointerProgressPath,
   type ReactionPlatform,
 } from "./phase-reactions.js";
-import { getReplyConfig, parseMentionAllowedMentions } from "./config.js";
+import { getReplyConfig, getReplyListenerConfig, parseMentionAllowedMentions } from "./config.js";
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import { paneAcceptsReply } from "../team/pane-readiness.js";
@@ -401,11 +401,11 @@ export interface DaemonResponse {
  * Only includes allowlisted variables to prevent credential leakage.
  * @internal Exported for testing only.
  */
-export function createMinimalDaemonEnv(xEnabled = false): NodeJS.ProcessEnv {
+export function createMinimalDaemonEnv(xEnabled = false, relayOnly = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   // The group persona runs `claude`, which needs the provider login. The daemon takes these keys at start, so they
-  // reach the persona runs only and no other child of the daemon.
-  if (groupPersonaEnabled()) {
+  // reach the persona runs only and no other child of the daemon. A relay-only daemon runs no persona, so it takes none.
+  if (!relayOnly && groupPersonaEnabled()) {
     for (const key of PROVIDER_AUTH_ENV) {
       if (process.env[key] !== undefined) env[key] = process.env[key];
     }
@@ -4676,7 +4676,7 @@ export function startReplyListener(
       detached: true,
       stdio: "ignore",
       cwd: process.cwd(),
-      env: childEnv(createMinimalDaemonEnv(getReplyConfig()?.x !== undefined)),
+      env: childEnv(createMinimalDaemonEnv(getReplyConfig()?.x !== undefined, getReplyListenerConfig()?.relayOnly === true)),
     });
 
     child.unref();

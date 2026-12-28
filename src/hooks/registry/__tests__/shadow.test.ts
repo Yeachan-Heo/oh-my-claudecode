@@ -1,6 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import {
@@ -19,6 +19,20 @@ import {
 } from '../index.js';
 import { findPluginHooksJson, shadowLogPath } from '../shadow.js';
 import { processHook } from '../../bridge.js';
+
+const atomicWriteFailure = vi.hoisted(() => ({ armed: false, writes: 0 }));
+
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      atomicWriteFailure.writes += 1;
+      if (atomicWriteFailure.armed) throw new Error('simulated atomic write failure');
+      return actual.atomicWriteFileSync(...args);
+    },
+  };
+});
 
 const ENV_KEYS = ['OMC_HOOK_SHADOW', 'DISABLE_OMC', 'OMC_STATE_DIR'] as const;
 let savedEnv: Record<string, string | undefined> = {};
@@ -196,7 +210,7 @@ describe('shadow log — file record while enabled', () => {
     expect(readShadowLog()).toHaveLength(1);
   });
 
-  it('keeps the newest 500 records of the log file', async () => {
+  it('keeps the newest 400 records once the file passes 500', async () => {
     process.env.OMC_HOOK_SHADOW = '1';
     const file = shadowLogPath();
     mkdirSync(dirname(file), { recursive: true });
@@ -204,10 +218,41 @@ describe('shadow log — file record while enabled', () => {
 
     await runShadowObservation('keyword-detector', { continue: true }, 3);
     const lines = readFileSync(file, 'utf-8').trim().split('\n');
-    expect(lines).toHaveLength(500);
-    // 601 lines before the bound: the first 101 (seq 0..100) are dropped.
-    expect(JSON.parse(lines[0])).toEqual({ seq: 101 });
+    expect(lines).toHaveLength(400);
+    // 601 lines before the bound: the first 201 (seq 0..200) are dropped.
+    expect(JSON.parse(lines[0])).toEqual({ seq: 201 });
     expect(JSON.parse(lines[lines.length - 1])).toMatchObject({ hookType: 'keyword-detector' });
+  });
+
+  it('does not trim a file of exactly 500 records', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const file = shadowLogPath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, Array.from({ length: 499 }, (_, seq) => JSON.stringify({ seq })).join('\n') + '\n');
+
+    atomicWriteFailure.writes = 0;
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(500);
+    expect(atomicWriteFailure.writes).toBe(0);
+  });
+
+  it('only appends the entry right after a trim', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const file = shadowLogPath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, Array.from({ length: 500 }, (_, seq) => JSON.stringify({ seq })).join('\n') + '\n');
+
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(400);
+
+    const before = readFileSync(file, 'utf-8');
+    atomicWriteFailure.writes = 0;
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    // No rewrite: the prior content is kept as is and one line is appended.
+    expect(atomicWriteFailure.writes).toBe(0);
+    const after = readFileSync(file, 'utf-8');
+    expect(after.startsWith(before)).toBe(true);
+    expect(after.slice(before.length).trim().split('\n')).toHaveLength(1);
   });
 
   it('keeps the log file within 256 KiB', async () => {
@@ -222,6 +267,37 @@ describe('shadow log — file record while enabled', () => {
     expect(JSON.parse(readFileSync(file, 'utf-8').trim().split('\n').pop() ?? '')).toMatchObject({
       hookType: 'keyword-detector',
     });
+  });
+
+  it('keeps the prior log intact when the trimmed rewrite fails', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const file = shadowLogPath();
+    mkdirSync(dirname(file), { recursive: true });
+    const before = Array.from({ length: 600 }, (_, seq) => JSON.stringify({ seq })).join('\n') + '\n';
+    writeFileSync(file, before);
+
+    atomicWriteFailure.armed = true;
+    try {
+      await runShadowObservation('keyword-detector', { continue: true }, 3);
+    } finally {
+      atomicWriteFailure.armed = false;
+    }
+    // Only the new record was appended; nothing was cut from the old lines.
+    const after = readFileSync(file, 'utf-8');
+    expect(after.startsWith(before)).toBe(true);
+    expect(after.slice(before.length).trim().split('\n')).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the log file mode when it trims', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const file = shadowLogPath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, Array.from({ length: 600 }, (_, seq) => JSON.stringify({ seq })).join('\n') + '\n');
+    chmodSync(file, 0o640);
+
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(400);
+    expect(statSync(file).mode & 0o777).toBe(0o640);
   });
 
   it('records an observation error in the buffer and the log file', async () => {

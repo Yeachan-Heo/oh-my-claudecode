@@ -26,9 +26,9 @@ function fakeLive(rest: Partial<LiveRest> = {}, failed?: string): FakeLive {
       live.writer?.recordTurn('call-1', [{ who: 'owner', text }]);
     },
     close() {
+      live.closes += 1;
       if (!open) return { lines: [], unanswered: null, opening: false };
       open = false;
-      live.closes += 1;
       return { lines: [], unanswered: null, opening: false, ...rest };
     },
   };
@@ -404,6 +404,17 @@ describe('voice call manager', () => {
       expect(live.closes).toBe(1);
     });
 
+    it('hands the callee line that a stream call left unanswered to the first classic turn', async () => {
+      const live = fakeLive({ unanswered: 'Ile kosztuje bilet?' });
+      const manager = build('safe-read-only', openFast(live));
+      await manager.initiate({ to: TO, task: TASK, mode: 'stream' });
+      manager.setState('call-1', 'answered');
+      manager.fallBackToClassic('call-1', 'stream: agent: claude exited');
+      expect(await manager.takeTurn('call-1', 1000)).toEqual({ state: 'ready', spoken: 'Dobrze, sprawdzę.' });
+      expect(consult.mock.calls[0][0]).toMatchObject({ heard: 'Ile kosztuje bilet?', opening: false });
+      expect(manager.get('call-1')).toMatchObject({ mode: 'classic', fallback: { from: 'stream' } });
+    });
+
     it('falls back with an opening turn when the greeting was not spoken', async () => {
       const manager = build('safe-read-only', openFast(fakeLive({ opening: true })));
       await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
@@ -441,12 +452,48 @@ describe('voice call manager', () => {
         const manager = build('safe-read-only', openFast(live));
         await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
         clock = T0 + 600_001;
-        vi.advanceTimersByTime(600_000);
+        vi.advanceTimersByTime(601_000);
         expect(store.load().get('call-1')).toMatchObject({ state: 'failed', failure: 'stale' });
         expect(live.closes).toBe(1);
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it('closes the live session when a final state is set after another writer has ended the call', async () => {
+      const live = fakeLive();
+      const manager = build('safe-read-only', openFast(live));
+      await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+      store.save({ ...manager.get('call-1'), state: 'completed' });
+      manager.setState('call-1', 'failed', { failure: 'busy' });
+      expect(live.closes).toBe(1);
+    });
+
+    it('reaps a fast call only once its age is past the reaper time', async () => {
+      vi.useFakeTimers();
+      try {
+        const live = fakeLive();
+        const manager = build('safe-read-only', openFast(live));
+        await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+        clock = T0 + 600_000;
+        vi.advanceTimersByTime(600_000);
+        expect(store.load().get('call-1')?.state).toBe('initiated');
+        clock = T0 + 600_001;
+        vi.advanceTimersByTime(1_000);
+        expect(store.load().get('call-1')).toMatchObject({ state: 'failed', failure: 'stale' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not dial a call that its session ended before the session failed to open', async () => {
+      const manager = build('safe-read-only', async () => {
+        manager.setState('call-1', 'failed', { failure: 'stale' });
+        throw new Error('boom');
+      });
+      const record = await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+      expect(record).toMatchObject({ state: 'failed', failure: 'stale' });
+      expect(provider.calls.size).toBe(0);
     });
 
     it('records the turns of a fast call and reports their count and times, with what the times leave out', async () => {

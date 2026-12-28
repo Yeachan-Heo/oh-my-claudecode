@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CallManager, CallStore, MockProvider, type CallRecord, type CallState, type LiveCall, type LiveCallWriter, type SpokenLine, type TurnTiming } from '../core.js';
 import type { FastAgent, FastAgentOptions, FastReply, FastTurn, FastTurnInput } from '../fast-agent.js';
 import { createRelay, type Relay } from '../relay.js';
@@ -709,13 +709,14 @@ describe('fast call relay', () => {
     expect(Date.now() - offAt).toBeLessThan(500);
   });
 
-  it('the end event alone ends the call once, after the grace time', async () => {
+  it('the end of the farewell speech ends the call once, after the grace time', async () => {
     const current = await startRig(farewell);
     rig = current;
     const phone = await connectCall(current);
     await setUp(current, phone);
     send(phone.client, prompt('Dziękuję, to wszystko.'));
     await waitUntil(() => tokens(phone.messages).includes(''));
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'on' });
     const offAt = Date.now();
     send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
     await waitUntil(() => current.writer.ended.length === 1);
@@ -761,6 +762,7 @@ describe('fast call relay', () => {
     await setUp(current, phone);
     send(phone.client, prompt('Dziękuję, to wszystko.'));
     await waitUntil(() => tokens(phone.messages).includes(''));
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'on' });
     send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
     await sleep(100);
     send(phone.client, prompt('Jeszcze jedno pytanie.'));
@@ -838,7 +840,7 @@ describe('fast call relay', () => {
     await waitUntil(() => tokens(phone.messages).includes(''));
     send(phone.client, prompt('Jeszcze jedno pytanie.'));
     await waitUntil(() => tokens(phone.messages).includes('Chwileczkę.'));
-    await sleep(1200);
+    await sleep(2500);
     expect(current.writer.ended).toEqual([]);
     expect(phone.closed()).toBe(false);
   });
@@ -864,7 +866,7 @@ describe('fast call relay', () => {
     send(phone.client, prompt('Dziękuję, to wszystko.'));
     await waitUntil(() => tokens(phone.messages).includes(''));
     phone.live.say('Oddzwoń jutro.');
-    await sleep(1200);
+    await sleep(3000);
     expect(current.writer.ended).toEqual([]);
     expect(phone.closed()).toBe(false);
   });
@@ -898,6 +900,63 @@ describe('fast call relay', () => {
     await sleep(1200);
     expect(current.writer.ended).toEqual([]);
     expect(phone.closed()).toBe(false);
+  });
+
+  it('a speaking-off event with no speaking-on event after the farewell does not end the call in the grace time', async () => {
+    const current = await startRig(farewell);
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes(''));
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
+    await sleep(1000);
+    expect(current.writer.ended).toEqual([]);
+    expect(phone.closed()).toBe(false);
+  });
+
+  it('a callee line that comes while the reply that ends the call is still in progress keeps the call open', async () => {
+    const current = await startRig(
+      async (input, context) => {
+        if (input.opening) return reply('');
+        if (input.heard === 'Dziękuję, to wszystko.') {
+          context.say('Do widzenia.');
+          await sleep(300);
+          return { ...reply('Do widzenia.'), hangup: true };
+        }
+        return reply('');
+      },
+      { hangupMarginMs: 100 },
+    );
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => tokens(phone.messages).includes('Do widzenia.'));
+    send(phone.client, { type: 'prompt', voicePrompt: 'a jeszcze', lang: 'pl-PL', last: false });
+    await sleep(1500);
+    expect(current.writer.ended).toEqual([]);
+    expect(phone.closed()).toBe(false);
+  });
+
+  it('an owner line is refused while the call is being ended, and accepted again when the hang-up fails', async () => {
+    const current = await startRig(farewell, { hangupMarginMs: 100 });
+    rig = current;
+    let refuse: (error: Error) => void = () => undefined;
+    current.writer.end = (callId: string) => {
+      current.writer.ended.push(callId);
+      return new Promise<CallRecord>((_, reject) => {
+        refuse = reject;
+      });
+    };
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Dziękuję, to wszystko.'));
+    await waitUntil(() => current.writer.ended.length === 1);
+    expect(() => phone.live.say('Oddzwoń jutro.')).toThrow('the call is ending');
+    refuse(new Error('the provider refused the hang-up'));
+    await sleep(20);
+    expect(() => phone.live.say('Oddzwoń jutro.')).not.toThrow();
   });
 
   it('a failed hang-up leaves the call open, as the silence counter does', async () => {
@@ -958,6 +1017,57 @@ describe('fast call relay', () => {
     expect(current.writer.states).toEqual([]);
   });
 
+  it('a callee line after a failure is kept for the close, as unanswered words', async () => {
+    const current = await startRig(quiet);
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, { type: 'error', description: 'speech service stopped' });
+    await waitUntil(() => endReason(phone.messages) !== undefined);
+    send(phone.client, prompt('Halo?'));
+    await sleep(50);
+    expect(phone.live.close()).toEqual({ lines: [], unanswered: 'Halo?', opening: false });
+  });
+
+  it('a failure in the middle of a reply closes the spoken text before the end message', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.opening) return reply('');
+      context.say('Dobry');
+      await sleep(300);
+      return reply('Dobry');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Ile?'));
+    await waitUntil(() => tokens(phone.messages).includes('Dobry'));
+    send(phone.client, { type: 'error', description: 'speech service stopped' });
+    await waitUntil(() => endReason(phone.messages) !== undefined);
+    expect(texts(phone.messages)).toEqual([
+      { token: 'Dobry', last: false, interruptible: true },
+      { token: '', last: true, interruptible: true },
+    ]);
+    expect(phone.messages.slice(-2).map((message) => message.type)).toEqual(['text', 'end']);
+  });
+
+  it('a failed write of the failed state does not stop the call from being ended', async () => {
+    const current = await startRig(quiet, { handoverMs: 50 });
+    rig = current;
+    current.writer.setState = () => {
+      throw new Error('the record is locked');
+    };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const phone = await connectCall(current);
+      await setUp(current, phone);
+      send(phone.client, { type: 'error', description: 'speech service stopped' });
+      await waitUntil(() => current.writer.ended.length === 1);
+      expect(errors).toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it('fails the call with the reason when no action follows the end within the handover time', async () => {
     const current = await startRig(
       async (input) => {
@@ -974,6 +1084,21 @@ describe('fast call relay', () => {
     expect(current.writer.states).toEqual([{ callId: CALL_ID, state: 'failed', failure: 'fast: zły JSON od modelu' }]);
     expect(current.writer.ended).toEqual([CALL_ID]);
     expect(phone.live.failed).toBe('zły JSON od modelu');
+  });
+
+  it('a line of the owner starts the count of silent periods again', async () => {
+    const current = await startRig(quiet, { silenceMs: 300 });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    // Two silent periods pass before the owner speaks.
+    await sleep(700);
+    expect(current.writer.ended).toEqual([]);
+    phone.live.say('Dobry.');
+    // The speech of the line takes about 500 ms; a third period counted from before it would end the call before this check.
+    await sleep(1000);
+    expect(current.writer.ended).toEqual([]);
+    await waitUntil(() => current.writer.ended.length === 1);
   });
 
   it('the silence counter pauses while the agent speaks', async () => {
@@ -1080,8 +1205,23 @@ describe('fast call relay', () => {
     const phone = await connectCall(current);
     send(phone.client, setupMessage());
     send(phone.client, prompt('Ile?'));
-    await sleep(30);
+    await waitUntil(() => current.agents[0].inputs.length === 2);
     expect(phone.live.close()).toEqual({ lines: [], unanswered: 'Ile?', opening: false });
+  });
+
+  it('a line of the owner after the greeting was given up does not owe the greeting to the next turn', async () => {
+    const current = await startRig(async (input, context) => {
+      if (!input.opening) return reply('');
+      await sleep(300);
+      context.say('Dzień dobry.');
+      return reply('Dzień dobry.');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    send(phone.client, setupMessage());
+    await sleep(50);
+    phone.live.say('Halo.');
+    expect(phone.live.close()).toEqual({ lines: [], unanswered: null, opening: false });
   });
 
   it('close before the greeting is spoken hands back the opening', async () => {
@@ -1093,7 +1233,7 @@ describe('fast call relay', () => {
     });
     rig = current;
     const live = await openCall(current);
-    await sleep(30);
+    await waitUntil(() => current.agents[0].inputs.length === 1);
     expect(live.close()).toEqual({ lines: [], unanswered: null, opening: true });
   });
 

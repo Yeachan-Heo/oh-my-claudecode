@@ -33,7 +33,11 @@ export class WsConnection extends EventEmitter {
   private fragments: Buffer[] = [];
   private fragmentBytes = 0;
   private fragmentOpcode = OP_TEXT;
+  // Set once the socket has ended, from either side. Frames already received are still delivered after that.
   private closed = false;
+  private closeAnnounced = false;
+  // Set when no more frames may be read: a close frame, a protocol error, or a close by this side.
+  private halted = false;
   private started = false;
 
   /** `masking` is true on the client side, where every frame sent is masked. */
@@ -66,16 +70,14 @@ export class WsConnection extends EventEmitter {
 
   /**
    * Starts delivering messages. Until then nothing is emitted, so a caller that attaches its listeners in the same turn sees
-   * every message in order, including the ones that came with the handshake.
+   * every message in order, including the ones that came with the handshake. A close that happened before start is announced
+   * after those messages.
    */
   start(): void {
     if (this.started) return;
     this.started = true;
-    if (this.closed) {
-      this.emit('close');
-      return;
-    }
     this.parse();
+    this.announceClose();
   }
 
   send(text: string): void {
@@ -90,6 +92,7 @@ export class WsConnection extends EventEmitter {
 
   /** Sends a close frame and ends the socket. */
   close(code = 1000): void {
+    this.halted = true;
     if (this.closed) return;
     this.write(OP_CLOSE, closePayload(code));
     this.socket.end();
@@ -97,7 +100,7 @@ export class WsConnection extends EventEmitter {
   }
 
   private parse(): void {
-    for (;;) {
+    while (!this.halted) {
       if (this.buffer.length < 2) return;
       const first = this.buffer[0];
       const second = this.buffer[1];
@@ -129,12 +132,12 @@ export class WsConnection extends EventEmitter {
       }
       this.buffer = this.buffer.subarray(offset + keyLength + length);
       this.frame(fin, opcode, payload);
-      if (this.closed) return;
     }
   }
 
   private frame(fin: boolean, opcode: number, payload: Buffer): void {
     if (opcode === OP_CLOSE) {
+      this.halted = true;
       this.write(OP_CLOSE, payload.subarray(0, 2));
       this.socket.end();
       this.finish();
@@ -158,6 +161,8 @@ export class WsConnection extends EventEmitter {
   }
 
   private write(opcode: number, payload: Buffer): void {
+    // After the peer's end the socket takes no more writes; a reply to a frame read after that is dropped.
+    if (this.socket.writableEnded || this.socket.destroyed) return;
     const header = frameHeader(opcode, payload.length, this.masking);
     if (!this.masking) {
       this.socket.write(Buffer.concat([header, payload]));
@@ -170,6 +175,7 @@ export class WsConnection extends EventEmitter {
   }
 
   private fail(code: number): void {
+    this.halted = true;
     if (this.closed) return;
     this.write(OP_CLOSE, closePayload(code));
     this.socket.destroy();
@@ -179,8 +185,14 @@ export class WsConnection extends EventEmitter {
   private finish(): void {
     if (this.closed) return;
     this.closed = true;
-    // Before start() the close event waits for start(), so the caller hears it.
-    if (this.started) this.emit('close');
+    this.announceClose();
+  }
+
+  /** Emits close once, after the socket ended and start() ran. Before start() it waits, so the caller hears it. */
+  private announceClose(): void {
+    if (!this.closed || !this.started || this.closeAnnounced) return;
+    this.closeAnnounced = true;
+    this.emit('close');
   }
 }
 

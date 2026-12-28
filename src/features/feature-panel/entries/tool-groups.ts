@@ -63,7 +63,7 @@ const file: GroupFile = {
       id: 'tools-telegram',
       group: 'messages',
       title: 'Send files to Telegram',
-      summary: 'Sends a file from the project to the Telegram chat set in the notification config.',
+      summary: 'Sends a project file to the Telegram chat from the notification config; needs a bot token and a chat id.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'telegram' },
       whenUnset: { state: 'off' },
       effects: [
@@ -91,8 +91,8 @@ const file: GroupFile = {
         { kind: 'feature', anyOf: ['reply-enabled'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.reply.rooms' },
         { kind: 'config', file: 'omc-config', path: 'notifications.reply.routes' },
-        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'] },
-        { kind: 'env', anyOf: ['OMC_ROOM_EVENTS'] },
+        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'], values: { OMC_REPLY_ROUTES: '1' } },
+        { kind: 'env', anyOf: ['OMC_ROOM_EVENTS'], values: { OMC_ROOM_EVENTS: '1' } },
       ],
       docs: 'docs/TOOLS.md#rooms',
     },
@@ -144,7 +144,7 @@ const file: GroupFile = {
         howTo:
           'Start the session with OMC_CHANNEL=1 omc channel launch --sources inbox. --sources takes a comma list and defaults to inbox; launch sets OMC_CHANNEL_SOURCES from it.',
       },
-      whenUnset: { state: 'depends', note: 'On when a session runs the omc-channel server with inbox in its sources, as omc channel launch does by default.' },
+      whenUnset: { state: 'depends', note: 'On in a session with OMC_CHANNEL=1 that has inbox in the omc-channel sources, as omc channel launch does by default.' },
       effects: [
         {
           kind: 'writes-files',
@@ -191,7 +191,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Mail is dropped without OMC_EMAIL_AUTHSERV_ID or OMC_EMAIL_TRUST_FROM=1, and from senders not listed as email:<sender> in OMC_CHANNEL_ALLOWED_SENDERS.',
+          text: 'Mail is dropped without OMC_EMAIL_AUTHSERV_ID, unless OMC_EMAIL_TRUST_FROM=1 turns sender authentication off (From can be forged). Senders not listed as email:<sender> in OMC_CHANNEL_ALLOWED_SENDERS are dropped.',
         },
       ],
       surface: 'session',
@@ -225,7 +225,7 @@ const file: GroupFile = {
       needs: [
         { kind: 'feature', anyOf: ['channel'] },
         { kind: 'env', anyOf: ['HASS_TOKEN'] },
-        { kind: 'env', anyOf: ['OMC_HA_WATCH_DOMAINS', 'OMC_HA_WATCH_ENTITIES', 'OMC_HA_WATCH_ALL'] },
+        { kind: 'env', anyOf: ['OMC_HA_WATCH_DOMAINS', 'OMC_HA_WATCH_ENTITIES', 'OMC_HA_WATCH_ALL'], values: { OMC_HA_WATCH_ALL: '1' } },
         { kind: 'node', major: 22 },
       ],
       docs: 'docs/REFERENCE.md',
@@ -325,7 +325,7 @@ const file: GroupFile = {
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Each research run keeps a Python interpreter running until the run ends.',
+          text: 'Each research run keeps a Python interpreter in the project root, outside the python_repl sandbox, until the run ends.',
         },
       ],
       surface: 'session',
@@ -341,7 +341,7 @@ const file: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: 'The command runs on the remote host.' },
-        { kind: 'writes-files', when: 'on', text: 'Host details read by a probe are saved to the host registry.' },
+        { kind: 'writes-files', when: 'on', text: 'Host details read by a probe are saved in ssh-host-info/ in the global OMC state directory.' },
       ],
       surface: 'session',
       needs: [
@@ -438,7 +438,7 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'The database is requested from OMC_GEOIP_DB_URL when it is missing or older than 30 days, unless OMC_GEOIP_DOWNLOAD=0.',
+          text: 'Unless OMC_GEOIP_DB names a file or OMC_GEOIP_DOWNLOAD=0, a missing or 30-day-old database is requested from OMC_GEOIP_DB_URL (default download.db-ip.com).',
         },
         {
           kind: 'writes-files',
@@ -475,18 +475,18 @@ const file: GroupFile = {
           when: 'on',
           text: 'Published files are uploaded and become reachable at a public URL.',
         },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'A receipt of each artifact is kept in .omc/artifacts/<id>.json.',
+        },
       ],
       surface: 'session',
       needs: [
-        {
-          kind: 'env',
-          anyOf: [
-            'OMC_ARTIFACT_S3_BUCKET',
-            'VERCEL_TOKEN',
-            'CLOUDFLARE_API_TOKEN',
-            'CLOUDFLARE_PAGES_PROJECT_NAME',
-          ],
-        },
+        { kind: 'env', anyOf: ['OMC_ARTIFACT_S3_BUCKET', 'VERCEL_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'] },
+        { kind: 'env', anyOf: ['OMC_ARTIFACT_S3_BUCKET', 'VERCEL_TOKEN', 'CLOUDFLARE_API_TOKEN'] },
+        { kind: 'env', anyOf: ['OMC_ARTIFACT_S3_PUBLIC_BASE_URL', 'VERCEL_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'] },
+        { kind: 'env', anyOf: ['OMC_ARTIFACT_S3_PUBLIC_BASE_URL', 'VERCEL_TOKEN', 'CLOUDFLARE_API_TOKEN'] },
       ],
       docs: 'docs/TOOLS.md',
     },
@@ -510,11 +510,11 @@ const file: GroupFile = {
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'voice' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'sends-data', when: 'on', text: 'Call audio and transcripts go to the voice provider.' },
+        { kind: 'sends-data', when: 'on', text: 'Call audio and transcripts go to the voice provider; stream mode also sends the callee speech to Deepgram and the agent text to Fish Audio.' },
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Real calls are billed by the phone provider; a realtime call also opens a voice-model session.',
+          text: 'Real calls are billed by the phone provider; realtime also bills a voice model, fast and stream run a claude session, stream also bills Deepgram and Fish Audio, and classic with a policy other than none runs claude for its answers.',
         },
       ],
       surface: 'session',
@@ -525,7 +525,7 @@ const file: GroupFile = {
       id: 'tools-custom',
       group: 'browser',
       title: 'Your own custom tools',
-      summary: 'Loads custom tools from the paths in OMC_CUSTOM_TOOLS_PATHS and reloads them on request.',
+      summary: 'Deprecated: loads global tools/, OMC_CUSTOM_TOOLS_PATHS, and .omc/tools if OMC_TRUST_PROJECT_TOOLS=1.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'custom' },
       whenUnset: { state: 'off' },
       effects: [
@@ -543,11 +543,11 @@ const file: GroupFile = {
       id: 'tools-web',
       group: 'browser',
       title: 'Web search through a provider',
-      summary: 'Searches the web through one configured provider and returns the results as untrusted text.',
+      summary: 'Searches the web with your providers, trying the next on failure; OMC_WEB_SEARCH_PROVIDER pins one.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'web' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'sends-data', when: 'on', text: 'Search queries are sent to the chosen search provider.' },
+        { kind: 'sends-data', when: 'on', text: 'Search queries are sent to each configured provider that is tried, until one answers.' },
         { kind: 'costs-money', when: 'on', text: 'Requests are billed by the provider you configure.' },
       ],
       surface: 'session',
@@ -613,14 +613,14 @@ const file: GroupFile = {
       id: 'tools-meetings',
       group: 'browser',
       title: 'Meeting transcript notes',
-      summary: 'Adds spoken lines to a meeting transcript and returns the notes so far.',
+      summary: 'Adds lines to a meeting transcript; only a running `omc meet transcript start <id>` writes notes.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'meetings' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Transcript lines and notes are kept under the OMC state directory.',
+          text: 'Transcript lines and notes are kept in .omc/meetings under the Claude config directory.',
         },
       ],
       surface: 'session',
@@ -640,7 +640,10 @@ const file: GroupFile = {
         { kind: 'writes-files', when: 'on', text: 'The audio file is written into the project.' },
       ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['OMC_TTS_API_KEY', 'XAI_API_KEY'] }],
+      needs: [
+        { kind: 'env', anyOf: ['OMC_TTS_API_KEY', 'XAI_API_KEY'] },
+        { kind: 'env', anyOf: ['OMC_TTS_MODEL', 'XAI_API_KEY'] },
+      ],
       docs: 'docs/TOOLS.md',
     },
     {
@@ -795,7 +798,7 @@ const file: GroupFile = {
       id: 'tools-codegraph',
       group: 'code',
       title: 'Code graph questions',
-      summary: 'Answers caller and structure questions from the local CodeGraph CLI, read-only.',
+      summary: 'Answers code structure questions from the CodeGraph CLI, read-only; run `codegraph init` in the project first.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'codegraph' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -807,7 +810,7 @@ const file: GroupFile = {
       id: 'tools-binary',
       group: 'code',
       title: 'Analyze binaries with Ghidra',
-      summary: 'Opens a binary in Ghidra and answers questions about its functions and data.',
+      summary: 'Analyzes binaries in Ghidra (needs JDK 17+ and pyghidra); binary_script runs any Python in its worker.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'binary' },
       whenUnset: { state: 'off' },
       effects: [
@@ -833,14 +836,14 @@ const file: GroupFile = {
       id: 'tools-edit',
       group: 'code',
       title: 'Edit project files',
-      summary: 'Applies hashline and find edits to several project files in one call.',
+      summary: 'Edits, deletes and moves project files in one call; hashline edits need tags from OMC_HASHLINE=1.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'edit' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Edits change project files; a call that fails its check writes nothing.',
+          text: 'Edits change, delete or rename project files; a call that fails its check writes nothing.',
         },
       ],
       surface: 'session',
@@ -863,7 +866,7 @@ const file: GroupFile = {
       id: 'tools-debug',
       group: 'code',
       title: 'Step through a program in a debugger',
-      summary: 'Drives a Debug Adapter Protocol session: launch, breakpoints, stepping and the stack.',
+      summary: 'Launch, breakpoints and stepping. A debug adapter must be installed: gdb, lldb-dap, codelldb, debugpy, dlv.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'debug' },
       whenUnset: { state: 'off' },
       effects: [
@@ -962,14 +965,14 @@ const file: GroupFile = {
       id: 'tools-github-write',
       group: 'git',
       title: 'Write to GitHub as the bot',
-      summary: 'Merges, closes and edits pull requests as the configured GitHub identity.',
+      summary: 'Creates issues and comments, edits, merges, closes; needs an oauth profile or pat with OMC_GITHUB_BOT_TOKEN.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'github-write' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'Changes pull requests on GitHub as the configured identity.',
+          text: 'Creates issues and comments and changes issues and pull requests on GitHub as the configured identity.',
         },
       ],
       surface: 'session',
@@ -1067,7 +1070,7 @@ const file: GroupFile = {
       id: 'magic-keywords',
       group: 'planning',
       title: 'Mode trigger words',
-      summary: 'Adds your own words to the ones that start search, analyze and ultrathink. The built-in words stay.',
+      summary: 'Adds your words as triggers for search, analyze and ultrathink; ultrathink has no built-in word in the hook.',
       switch: {
         kind: 'manual',
         howTo:
@@ -1087,7 +1090,7 @@ const file: GroupFile = {
       switch: {
         kind: 'manual',
         howTo:
-          'Set qualityGates in the project .claude/omc.jsonc or the user config (~/.config/claude-omc/config.jsonc). The keys are deep-interview, ralplan and omc-review; each takes a list of skills, and a project list replaces the user list. A gate blocks only with mode "blocking" (the default is advisory). Check with omc quality-gates list --stage ralplan.',
+          'Set qualityGates in the project .claude/omc.jsonc or the user config (~/.config/claude-omc/config.jsonc). The keys are deep-interview, ralplan and omc-review; each takes a list of skill names or {skill, mode} objects, and a project list replaces the user list. A gate blocks only with mode "blocking" (the default is advisory). Check with omc quality-gates list --stage ralplan.',
       },
       whenUnset: { state: 'off' },
       effects: [
@@ -1115,7 +1118,7 @@ const file: GroupFile = {
       name: 'OMC_DEBUG_HOOKS',
       feature: 'debug',
       title: 'Timeout messages of prompt hooks',
-      summary: 'Also prints the timeout message of a prompt hook on stderr; other hooks already print it.',
+      summary: 'Prints prompt-hook timeouts on stderr (other hooks always do); OMC_DEBUG=1 or true turns this on too.',
       switch: { kind: 'env', env: 'OMC_DEBUG_HOOKS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -1132,7 +1135,7 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'The database is requested from OMC_GEOIP_DB_URL when it is missing or older than 30 days.',
+          text: 'The database is requested from OMC_GEOIP_DB_URL (default download.db-ip.com) when it is missing or older than 30 days, unless OMC_GEOIP_DB names a file.',
         },
         {
           kind: 'writes-files',
@@ -1146,7 +1149,7 @@ const file: GroupFile = {
       name: 'OMC_MSGRAPH_TRANSCRIPT_RETRY',
       feature: 'channel-msgraph',
       title: 'Retry transcript jobs',
-      summary: 'Retries a failed Microsoft Graph transcript job three times, with waits between the tries.',
+      summary: 'Up to three retries of a transcript job on 429, 5xx, network errors, missing text or a refused event.',
       switch: { kind: 'env', env: 'OMC_MSGRAPH_TRANSCRIPT_RETRY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -1209,8 +1212,7 @@ const file: GroupFile = {
     { kind: 'value', name: 'OMC_X_MODEL', feature: 'tools-x' },
   ],
 
-  internal: [
-  ],
+  internal: [],
 };
 
 export default file;

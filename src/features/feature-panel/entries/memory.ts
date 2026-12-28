@@ -87,14 +87,14 @@ const memory: GroupFile = {
       id: 'memory-palace',
       group: 'memory',
       title: 'Memory palace HTML page',
-      summary: 'Let omc memory palace write your memory as one local HTML page.',
+      summary: 'Let omc memory palace write your memory, recent commits and git patches as one local HTML page.',
       switch: { kind: 'env', env: 'OMC_MEMORY_PALACE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes one HTML page with your memory in clear text, readable only by you.',
+          text: 'Writes one HTML page with your memory, the last 500 commits and the patches of the last 50, in clear text, readable only by you.',
         },
       ],
       surface: 'cli',
@@ -128,7 +128,7 @@ const memory: GroupFile = {
           anyOf: ['OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', 'OMC_MEMORY_PUBLISH_GBRAIN', 'OMC_MEMORY_PUBLISH_NOTION'],
         },
       ],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/MEMORY-PUBLISH.md',
     },
     {
       id: 'memory-utility',
@@ -257,8 +257,8 @@ const memory: GroupFile = {
     {
       id: 'recall-search',
       group: 'memory',
-      title: 'Search tool for past notes',
-      summary: 'Register the recall tool, so the model can search past notes on request.',
+      title: 'Search tool for notes and history',
+      summary: 'Register recall_search over notes, project memory, wiki, shared memory, tool outputs and session history.',
       switch: { kind: 'env', env: 'OMC_RECALL_SEARCH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -270,7 +270,7 @@ const memory: GroupFile = {
       id: 'dream',
       group: 'memory',
       title: 'Dream proposals from recent work',
-      summary: 'Turn recent commits and blockers into improvement proposals with omc dream.',
+      summary: 'Turn recent commits and blockers into proposals with omc dream; keeping one also needs OMC_WISHLIST=1.',
       switch: { kind: 'env', env: 'OMC_DREAM', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -281,7 +281,7 @@ const memory: GroupFile = {
         },
       ],
       surface: 'cli',
-      needs: [{ kind: 'program', anyOf: ['git'] }, { kind: 'env', anyOf: ['OMC_WISHLIST'] }],
+      needs: [{ kind: 'program', anyOf: ['git'] }],
       docs: 'docs/FEATURES.md',
     },
     {
@@ -359,11 +359,17 @@ const memory: GroupFile = {
     {
       id: 'output-index',
       group: 'memory',
-      title: 'Keep the full text of tool output',
-      summary: 'Keep the full text of compressed tool output, so it can be fetched later.',
+      title: 'Search and fetch cut tool output',
+      summary: 'Index the originals of cut tool output, so output_search and output_fetch can read them later.',
       switch: { kind: 'env', env: 'OMC_OUTPUT_INDEX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'writes-files', when: 'on', text: 'Keeps the full text of each tool output the hook cuts, under the OMC state directory.' }],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Indexes the original of each cut tool output under the OMC state directory; the original is also saved without this switch.',
+        },
+      ],
       surface: 'both',
       needs: [],
       docs: 'docs/TOOLS.md',
@@ -406,7 +412,7 @@ const memory: GroupFile = {
       id: 'references',
       group: 'memory',
       title: 'Reference other repositories',
-      summary: 'Let notes point at repositories that OMC fetches with git; Read, Grep and Glob in them need no prompt.',
+      summary: 'Name repositories as @aliases that OMC fetches with git; Read, Grep and Glob in them need no prompt.',
       switch: { kind: 'env', env: 'OMC_REFERENCES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -558,11 +564,17 @@ const memory: GroupFile = {
     {
       id: 'alias-resolver',
       group: 'code',
-      title: 'Warn about old workflow aliases',
-      summary: 'Notice for a prompt that starts with an old workflow alias; no alias in the registry gives one today.',
+      title: 'Count workflow slash command uses',
+      summary: 'Count alias and workflow slash command uses; no alias in the registry shows a warning today.',
       switch: { kind: 'env', env: 'OMC_ALIAS_RESOLVER_ENABLED', on: '1', off: '0', onAlso: ['true', 'on', 'enabled'], offAlso: ['false', 'off', 'disabled'] },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Counts each alias and canonical workflow slash command in usage files under the .omc folder of the repository.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/design/ISSUE-3703-WORKFLOW-REGISTRY.md',
@@ -616,7 +628,7 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_RECALL_DELIVERY',
       feature: 'memory-recall',
       title: 'Pick recall notes in the background',
-      summary: 'Answer at once from approved notes: no wiki search, judge, reranker or hints. A worker adds notes later.',
+      summary: 'Answer at once from approved notes: no wiki search, judge, reranker or hints. A worker may add notes later.',
       switch: { kind: 'env', env: 'OMC_MEMORY_RECALL_DELIVERY', on: 'async', off: 'sync' },
       whenUnset: { state: 'off' },
       effects: [
@@ -681,6 +693,7 @@ const memory: GroupFile = {
     { kind: 'value', name: 'OMC_MEMORY_JUDGE_MODE', feature: 'memory-recall' },
     { kind: 'value', name: 'OMC_MEMORY_RERANK_URL', feature: 'memory-recall' },
     { kind: 'value', name: 'OMC_MEMORY_RERANK_THRESHOLD', feature: 'memory-recall' },
+    { kind: 'value', name: 'OMC_MEMORY_EXTERNAL_CONFIG', feature: 'memory-recall' },
     {
       kind: 'value',
       name: 'OMC_MEMORY_CAPTURE_EVERY_N',
@@ -703,7 +716,7 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_WATCH_IMPORT',
       feature: 'memory-index',
       title: 'Import watched folders into the wiki',
-      summary: 'Import the watched folders of the project into wiki pages at session start.',
+      summary: 'At session start, import the folders in OMC_MEMORY_WATCH_ROOTS into the project wiki.',
       switch: { kind: 'env', env: 'OMC_MEMORY_WATCH_IMPORT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -807,6 +820,26 @@ const memory: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [],
     },
+    {
+      kind: 'option',
+      name: 'OMC_ALIAS_WARNINGS',
+      feature: 'alias-resolver',
+      title: 'Show alias warnings',
+      summary: 'Notice for an old workflow alias: 0 hides it, 1 shows it even with OMC_QUIET; no alias gives one today.',
+      switch: {
+        kind: 'env',
+        env: 'OMC_ALIAS_WARNINGS',
+        on: '1',
+        off: '0',
+        onAlso: ['true', 'on', 'enabled', 'yes'],
+        offAlso: ['false', 'off', 'disabled', 'no'],
+      },
+      whenUnset: {
+        state: 'depends',
+        note: 'Shown, unless OMC_QUIET is set to 1 or more or OMC_ALIAS_WARNINGS_DISABLED is 1. OMC_ALIAS_WARNING_OPT_OUT and OMC_ALIAS_NO_WARNING count only when OMC_ALIAS_WARNINGS is unset.',
+      },
+      effects: [],
+    },
   ],
   internal: [
     {
@@ -836,6 +869,18 @@ const memory: GroupFile = {
     {
       name: 'OMC_ASK_ARTIFACT_JSON',
       reason: 'Set to 1 by extragoal and the refine judges for their own advisor runs (src/cli/commands/extragoal.ts).',
+    },
+    {
+      name: 'OMC_ALIAS_WARNING_OPT_OUT',
+      reason: 'Older name of OMC_ALIAS_WARNINGS, read only when that is unset; 1 hides the alias warnings, the opposite of OMC_ALIAS_WARNINGS=1 (src/workflow/alias-resolver.ts:118-128).',
+    },
+    {
+      name: 'OMC_ALIAS_NO_WARNING',
+      reason: 'Legacy name of OMC_ALIAS_WARNINGS, read only when that and OMC_ALIAS_WARNING_OPT_OUT are unset; 1 hides the alias warnings, the opposite of OMC_ALIAS_WARNINGS=1 (src/workflow/alias-resolver.ts:118-128).',
+    },
+    {
+      name: 'OMC_APPROVAL_MODE',
+      reason: 'Written only into the permissions snapshot of the team manifest (src/team/runtime-v2.ts:9504); no code reads that field, so it does not set the approval mode.',
     },
   ],
 };

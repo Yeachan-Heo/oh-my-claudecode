@@ -2,7 +2,7 @@
  * `omc doctor processes`: lists the child processes OMC recorded (council seats, language servers) and their state.
  *
  * `--stop <pid>` signals one record, and only when all of these hold at the moment of stopping:
- *   - exactly one record has that pid;
+ *   - exactly one record that is not gone has that pid (a gone record names no live process);
  *   - the record is an orphan (alive, and the process that registered it is gone);
  *   - its start identity still matches, re-read just before the signal.
  * Any doubt is a refusal with exit code 1. There is no stop-all. Windows is list-only.
@@ -80,7 +80,7 @@ async function stopRecord(text: string): Promise<StopResult> {
   if (!PID_TEXT.test(text)) return refusal(text, '--stop takes one pid; stopping several processes is not offered');
   const pid = Number(text);
 
-  const matches = listOwned().processes.filter((p) => p.pid === pid);
+  const matches = listOwned().processes.filter((p) => p.pid === pid && p.state !== 'gone');
   if (matches.length === 0) return refusal(text, 'no recorded process has this pid');
   if (matches.length > 1) return refusal(text, 'more than one record has this pid; refusing to choose');
   const [record] = matches;

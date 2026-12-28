@@ -19,6 +19,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { createHookDispatcher } from './dispatcher.js';
 import { buildHookRegistry } from './registry.js';
@@ -37,6 +38,8 @@ export const SHADOW_LOG_MAX_RECORDS = 500;
 const SHADOW_OBSERVATION_BUDGET_MS = 200;
 /** Bounds of the shadow log file, the same as the dispatch telemetry file. */
 const SHADOW_FILE_MAX_RECORDS = 500;
+/** Records kept on a trim; the file is trimmed again only after it exceeds SHADOW_FILE_MAX_RECORDS. */
+const SHADOW_FILE_KEEP_RECORDS = 400;
 const SHADOW_FILE_MAX_BYTES = 256 * 1024;
 
 /**
@@ -198,20 +201,25 @@ export function shadowLogPath(directory?: string): string {
   return path.join(getOmcRoot(resolveToWorktreeRoot(directory)), 'state', 'hook-shadow.jsonl');
 }
 
-/** Drop the oldest lines until the file is within both bounds. */
+/** Once the file exceeds a bound, keep the newest lines within both bounds (at most SHADOW_FILE_KEEP_RECORDS). */
 function boundShadowFile(file: string): void {
   const raw = fs.readFileSync(file, 'utf-8');
   const lines = raw.split('\n').filter((line) => line.trim().length > 0);
   if (Buffer.byteLength(raw) <= SHADOW_FILE_MAX_BYTES && lines.length <= SHADOW_FILE_MAX_RECORDS) return;
   let start = lines.length;
   let bytes = 0;
-  while (start > 0 && lines.length - start < SHADOW_FILE_MAX_RECORDS) {
+  while (start > 0 && lines.length - start < SHADOW_FILE_KEEP_RECORDS) {
     const next = Buffer.byteLength(lines[start - 1]) + 1;
     if (bytes + next > SHADOW_FILE_MAX_BYTES) break;
     bytes += next;
     start -= 1;
   }
-  fs.writeFileSync(file, lines.slice(start).map((line) => `${line}\n`).join(''));
+  // Atomic replace keeps the prior log intact if the write fails; the temp file is private, so the
+  // existing mode is re-applied before the rename.
+  const mode = fs.statSync(file).mode & 0o7777;
+  atomicWriteFileSync(file, lines.slice(start).map((line) => `${line}\n`).join(''), {
+    beforeRename: ({ fd }) => fs.fchmodSync(fd, mode),
+  });
 }
 
 /** Append one record to the shadow log. A failed write is ignored: observation never changes the hook result. */

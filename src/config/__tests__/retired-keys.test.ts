@@ -37,6 +37,13 @@ describe("retiredKeyNotice", () => {
     ).toBeNull();
   });
 
+  it("is silent for startupCodebaseMap set in the user file, which the plugin session start reads", () => {
+    expect(retiredKeyNotice({ user: { startupCodebaseMap: { enabled: true } }, env: {} })).toBeNull();
+    expect(
+      retiredKeyNotice({ user: { startupCodebaseMap: { maxFiles: 50, maxDepth: 2, skipSymlinks: true } }, env: {} }),
+    ).toBeNull();
+  });
+
   it("treats an empty value as not set", () => {
     expect(retiredKeyNotice({ user: { routing: { defaultTier: "" } }, env: {} })).toBeNull();
     expect(retiredKeyNotice({ env: { OMC_PARALLEL_EXECUTION: "" } })).toBeNull();
@@ -187,6 +194,11 @@ describe("retired settings at real session start and in the real CLI", () => {
 
   it("session start is silent when no retired setting is set", () => {
     writeUserConfig(`{ "routing": { "tierModels": { "HIGH": "x" } } }`);
+    expect(retiredLines(sessionStartMessage())).toHaveLength(0);
+  });
+
+  it("session start does not name startupCodebaseMap set in the user file, which the plugin reads", () => {
+    writeUserConfig(`{ "startupCodebaseMap": { "enabled": true, "maxFiles": 50 } }`);
     expect(retiredLines(sessionStartMessage())).toHaveLength(0);
   });
 

@@ -112,6 +112,14 @@ try {
   });
 }
 
+// The user config file of omc (config.jsonc), the file the config loader reads as the user file.
+function userConfigFile() {
+  const base = process.platform === 'win32'
+    ? (process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'))
+    : (process.env.XDG_CONFIG_HOME || join(homedir(), '.config'));
+  return join(base, 'claude-omc', 'config.jsonc');
+}
+
 // Read JSON file safely
 function readJsonFile(path) {
   try {
@@ -1205,7 +1213,7 @@ function formatUpdateNoticeForUser(updateInfo, options = {}) {
     ? 'To update the plugin channel, run /plugin marketplace update omc, then /omc-setup'
     : (options.autoUpgradePrompt === false
       ? 'To update later, run: omc update'
-      : 'Run /update to upgrade now, or use /plugin install oh-my-claudecode');
+      : 'Run omc update to upgrade now, or use /plugin install oh-my-claudecode');
   return `[OMC UPDATE AVAILABLE] oh-my-claudecode v${latestVersion} is available (current: v${currentVersion}). ${action}`;
 }
 
@@ -1986,6 +1994,22 @@ const cleanHost = (text, max) => (contextText ? contextText.cleanHostText(text, 
 // The messages for the user (systemMessage): the parts are cleaned one by one, because the context carries envelopes whose tags a
 // block-wide cleaning would neutralize, and the joined text is bounded.
 const boundMessages = (text) => (contextText ? contextText.capText(text, contextText.HOOK_OUTPUT_MAX_CHARS) : text);
+
+// The startup codebase map arrives as a whole envelope (agents-overlay.ts). Only its text is cleaned: cleaning the envelope would
+// neutralize its own tags. The envelope is written again around the cleaned text, and the block is cut by whole lines to the room the
+// messages so far have left in the budget. Returns null when the envelope is not in the expected form or no room is left.
+const CODEBASE_MAP_OPEN = '<session-restore>\n\n';
+const CODEBASE_MAP_CLOSE = '\n\n</session-restore>\n\n---\n';
+function codebaseMapBlockFor(envelope, messages) {
+  // The overlay ends with "---" and a blank line; trimming it leaves the single newline that CODEBASE_MAP_CLOSE ends with.
+  const trimmed = `${envelope.trimEnd()}\n`;
+  if (!trimmed.startsWith(CODEBASE_MAP_OPEN) || !trimmed.endsWith(CODEBASE_MAP_CLOSE)) return null;
+  const body = trimmed.slice(CODEBASE_MAP_OPEN.length, trimmed.length - CODEBASE_MAP_CLOSE.length);
+  const block = `${CODEBASE_MAP_OPEN}${cleanBlock(body)}${CODEBASE_MAP_CLOSE}`;
+  const room = sessionStartBudgetFor(messages) - (messages.length > 0 ? messages.join('\n').length + 1 : 0);
+  if (block.length <= room) return block;
+  return compactBudgetedLines(block, room);
+}
 
 // Runs one advisory step absorbed from a standalone SessionStart hook. The step gets its own budget, and it is skipped when
 // the session-start deadline leaves less than the output reserve plus that budget. A step that fails or runs past its budget
@@ -2938,6 +2962,22 @@ async function main() {
       } catch {}
     }
 
+    // Startup codebase map: built only when the user config file sets startupCodebaseMap. Without that line this start adds nothing.
+    // The module is in dist/ (the plugin build). A missing file, key or build adds no map and does not stop the session start.
+    // The map is kept aside and added after all other blocks (see codebaseMapBlockFor), so it never displaces them.
+    let codebaseMap = null;
+    if (!leanStart) {
+      try {
+        const { stripJsoncComments } = await import(pathToFileURL(join(__dirname, 'lib', 'agent-model-config.mjs')).href);
+        const userConfig = JSON.parse(stripJsoncComments(readFileSync(userConfigFile(), 'utf-8')));
+        if (userConfig?.startupCodebaseMap) {
+          const { buildAgentsOverlay } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'agents-overlay.js')).href);
+          const overlay = buildAgentsOverlay(directory);
+          if (overlay.message) codebaseMap = overlay.message;
+        }
+      } catch { /* best-effort: session start goes on without the map */ }
+    }
+
     // Retired settings in use (they change nothing): one line from the table in dist/config/retired-keys.js. A missing build or an
     // unreadable file names nothing. The raw user and project files and the environment are read; values are never printed.
     try {
@@ -2946,11 +2986,8 @@ async function main() {
       const readJsoncFile = (path) => {
         try { return JSON.parse(stripJsoncComments(readFileSync(path, 'utf-8'))); } catch { return null; }
       };
-      const userConfigBase = process.platform === 'win32'
-        ? (process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'))
-        : (process.env.XDG_CONFIG_HOME || join(homedir(), '.config'));
       const retiredNotice = retiredKeys.retiredKeyNotice({
-        user: readJsoncFile(join(userConfigBase, 'claude-omc', 'config.jsonc')),
+        user: readJsoncFile(userConfigFile()),
         project: readJsoncFile(join(directory, '.claude', 'omc.jsonc')),
         env: process.env,
       });
@@ -3523,6 +3560,10 @@ ${framed}
         : [];
       messages = [...messages, ...onboardingDelivered];
     }
+
+    // The startup codebase map is the last block: it takes only the room the blocks above have left, and it is left out when none is left.
+    const codebaseMapBlock = codebaseMap ? codebaseMapBlockFor(codebaseMap, messages) : null;
+    if (codebaseMapBlock) messages = [...messages, codebaseMapBlock];
 
     // The printed context and the fingerprint come from one selection, so the fingerprint records the order that was printed.
     const finalSections = selectSessionStartSections(messages, isStable);

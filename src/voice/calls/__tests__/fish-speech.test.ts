@@ -381,6 +381,22 @@ describe('openMouth', () => {
     await expect(utterance.done).resolves.toBe('finished');
   });
 
+  it('starts the silence wait only once the socket is open, so a slow open does not reject the utterance', async () => {
+    const fish = fakeFish();
+    fish.holdOpens();
+    const mouth = await openMouthWithSilenceLimit(fish.open, options, 30);
+    const utterance = mouth.speak(() => {});
+    utterance.write('hello');
+    utterance.end();
+
+    await sleep(80);
+    fish.releaseOpens();
+    await tick();
+    expect(fish.sockets[0].sent.map((message) => message.event)).toEqual(['start', 'text', 'flush', 'stop']);
+    fish.sockets[0].receive({ event: 'finish', reason: 'stop' });
+    await expect(utterance.done).resolves.toBe('finished');
+  });
+
   it('does not restart the silence timer on an empty audio message', async () => {
     const fish = fakeFish();
     const mouth = await openMouthWithSilenceLimit(fish.open, options, 40);

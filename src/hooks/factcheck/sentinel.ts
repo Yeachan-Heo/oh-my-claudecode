@@ -119,6 +119,7 @@ export function analyzeLog(logPath: string): SentinelStats {
     stats.total_runs++;
 
     const verdict = extractVerdict(entry);
+    stats.last_verdict = verdict;
     if (verdict === 'PASS') stats.pass_count++;
     else if (verdict === 'WARN') stats.warn_count++;
     else stats.fail_count++;
@@ -174,6 +175,10 @@ export function isUpstreamReady(
     blockers.push(
       `reason_coverage_rate ${reasonRate.toFixed(3)} < min ${policy.min_reason_coverage_rate}`,
     );
+  }
+
+  if (stats.last_verdict === 'FAIL') {
+    blockers.push('latest run is FAIL');
   }
 
   return [blockers.length === 0, blockers];

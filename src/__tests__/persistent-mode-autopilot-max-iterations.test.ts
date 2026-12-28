@@ -82,7 +82,7 @@ async function stateRootOf(world: World): Promise<string> {
 }
 
 // An active autopilot run in the given session, in the state layout the hooks read.
-async function startAutopilot(world: World, sid: string): Promise<string> {
+async function startAutopilot(world: World, sid: string, projectPath = world.projectRoot): Promise<string> {
   const dir = join(await stateRootOf(world), 'state', 'sessions', sid);
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'autopilot-state.json');
@@ -91,7 +91,7 @@ async function startAutopilot(world: World, sid: string): Promise<string> {
     file,
     JSON.stringify({
       session_id: sid,
-      project_path: world.projectRoot,
+      project_path: projectPath,
       active: true,
       phase: 'execution',
       started_at: now,
@@ -114,14 +114,14 @@ async function startMode(world: World, sid: string, fileName: string, state: Rec
 }
 
 // One Stop through the real hook, with the configured inputs on stdin. The environment is isolated from the caller's OMC_* settings.
-function stop(hook: HookCommand, world: World, sid: string, reentry = false): StopOutput {
+function stop(hook: HookCommand, world: World, sid: string, reentry = false, cwd = world.projectRoot): StopOutput {
   const inherited: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && !key.startsWith('OMC_') && key !== 'DISABLE_OMC') inherited[key] = value;
   }
   const out = execFileSync(hook.command, hook.args, {
     input: JSON.stringify({
-      cwd: world.projectRoot,
+      cwd,
       session_id: sid,
       stop_hook_active: reentry,
       last_assistant_message: '',
@@ -315,4 +315,86 @@ describe.each(HOOKS)('autopilot.maxIterations in the Stop hook: %s', (_label, ho
     expect(out.reason).toContain('[TEAM - Phase: team-exec]');
     expect(out.reason).not.toContain('maxIterations reached');
   }, TIMEOUT);
+});
+
+// The autopilot skill writes paused_at before a pause and null on resume. Merges the given fields into the run's state file.
+function setAutopilotField(file: string, fields: Record<string, unknown>): void {
+  const state = JSON.parse(readFileSync(file, 'utf-8')) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...state, ...fields }));
+}
+
+function expectPausedRelease(output: StopOutput): void {
+  expect(output.decision).toBeUndefined();
+  expect(output.continue).toBe(true);
+  expect(output.reason).toBeUndefined();
+  expect(output.systemMessage ?? '').not.toContain('maxIterations');
+}
+
+describe.each(HOOKS)('autopilot paused_at in the Stop hook: %s', (_label, hook) => {
+  const TIMEOUT = 120_000;
+
+  it('a parseable paused_at releases the run on every Stop, and the count stands still', async () => {
+    const world = makeWorld({});
+    const sid = 'pause-releases';
+    const file = await startAutopilot(world, sid);
+    setAutopilotField(file, { paused_at: new Date().toISOString() });
+    for (let i = 0; i < 3; i++) expectPausedRelease(stop(hook(), world, sid));
+    expect(readCount(file)).toBe(0);
+  }, TIMEOUT);
+
+  it('a pause does not use up maxIterations, and resuming continues the count where it stopped', async () => {
+    const world = makeWorld({ project: '{ "autopilot": { "maxIterations": 2 } }' });
+    const sid = 'pause-cap';
+    const file = await startAutopilot(world, sid);
+    expectResumed(stop(hook(), world, sid), 'Iteration 1 of 2');
+    setAutopilotField(file, { paused_at: new Date().toISOString() });
+    for (let i = 0; i < 3; i++) expectPausedRelease(stop(hook(), world, sid));
+    expect(readCount(file)).toBe(1);
+    setAutopilotField(file, { paused_at: null });
+    expectResumed(stop(hook(), world, sid), 'Iteration 2 of 2');
+    expectReleased(stop(hook(), world, sid), 2);
+    expect(readCount(file)).toBe(2);
+  }, TIMEOUT);
+
+  it('a missing, null, empty or non-date paused_at blocks as before', async () => {
+    const world = makeWorld({});
+    const sid = 'pause-not-a-pause';
+    const file = await startAutopilot(world, sid);
+    expectResumed(stop(hook(), world, sid));
+    setAutopilotField(file, { paused_at: null });
+    expectResumed(stop(hook(), world, sid));
+    setAutopilotField(file, { paused_at: 'not a date' });
+    expectResumed(stop(hook(), world, sid));
+    setAutopilotField(file, { paused_at: '' });
+    expectResumed(stop(hook(), world, sid));
+    expect(readCount(file)).toBe(4);
+  }, TIMEOUT);
+
+  it('a pause leaves an active Ralph of the same session to block', async () => {
+    const world = makeWorld({});
+    const sid = 'pause-then-ralph';
+    const file = await startAutopilot(world, sid);
+    setAutopilotField(file, { paused_at: new Date().toISOString() });
+    await startMode(world, sid, 'ralph-state.json', { prompt: 'pause test', iteration: 1, max_iterations: 10 });
+    const out = stop(hook(), world, sid);
+    expect(out.decision).toBe('block');
+    expect(out.reason).toContain('RALPH LOOP');
+    expect(out.reason).not.toContain('Autopilot not complete');
+    expect(readCount(file)).toBe(0);
+  }, TIMEOUT);
+});
+
+describe.each(HOOKS)('autopilot.maxIterations read from the project root: %s', (_label, hook) => {
+  it('a hook run in a subdirectory reads .claude/omc.jsonc of the repository root', async () => {
+    const world = makeWorld({ project: '{ "autopilot": { "maxIterations": 2 } }' });
+    execFileSync('git', ['init', '-q'], { cwd: world.projectRoot });
+    const subdir = join(world.projectRoot, 'src', 'nested');
+    mkdirSync(subdir, { recursive: true });
+    const sid = 'cap-subdir-root';
+    const file = await startAutopilot(world, sid, subdir);
+    expectResumed(stop(hook(), world, sid, false, subdir), 'Iteration 1 of 2');
+    expectResumed(stop(hook(), world, sid, false, subdir), 'Iteration 2 of 2');
+    expectReleased(stop(hook(), world, sid, false, subdir), 2);
+    expect(readCount(file)).toBe(2);
+  }, 120_000);
 });

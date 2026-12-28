@@ -316,6 +316,10 @@ Defaults → User config (~/.config/claude-omc/config.jsonc)
 }
 ```
 
+### Startup codebase map
+
+In the Claude Code plugin, session start adds a codebase map only when the user config file (`~/.config/claude-omc/config.jsonc`) sets `startupCodebaseMap`; without that key the start is unchanged, and standalone installs never build the map. A `startupCodebaseMap` in `.claude/omc.jsonc` does not start the map.
+
 ### Company context via MCP
 
 If your organization exposes internal guidance through a custom MCP server, configure the selected tool in OMC's standard config files:
@@ -454,7 +458,7 @@ To run delegated work on a different model, use one of the supported surfaces (t
 - **Per-agent override**: `"agents": { "planner": { "model": "fable" } }` — precise, applies to a single agent; the resolved tier alias is injected into the Task call automatically in the plugin, unless the hook sees forceInherit (see above).
 - **Everything inherits**: `"routing": { "forceInherit": true }` — the "nuclear option"; see the paragraph above for where it applies. In `omc.jsonc` the plugin hook does not see it.
 
-> ℹ️ `routing.modelAliases` / `OMC_MODEL_ALIAS_OPUS=fable` remaps a tier everywhere it is pinned (e.g. every opus agent resolves to Fable while haiku/sonnet pins stay untouched). It is honored by the SDK-side `enforceModel` API. The plugin hook applies it to `Agent` calls that name no model and have no `agents.<name>.model`, unless the hook sees forceInherit.
+> ℹ️ `routing.modelAliases` / `OMC_MODEL_ALIAS_OPUS=fable` remaps a tier everywhere it is pinned (e.g. every opus agent resolves to Fable while haiku/sonnet pins stay untouched). It is honored by the SDK-side `enforceModel` API. The plugin hook applies it to `Task` and `Agent` calls that name no model and have no `agents.<name>.model`, unless the hook sees forceInherit. An alias of `inherit` sets no model: the call keeps the model of its agent definition.
 
 ### CLAUDE.md configuration
 

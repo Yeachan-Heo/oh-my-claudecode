@@ -282,7 +282,7 @@ const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, "lib",
 const { readStdin } = await import(
   pathToFileURL(join(__dirname, "lib", "stdin.mjs")).href
 );
-const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
+const { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
 
 function readJsonFile(path) {
   try {
@@ -469,11 +469,11 @@ function getOmcUserConfigDir() {
 }
 
 // autopilot.maxIterations from the config files, or null when no file sets a positive integer or the value is 20 or more (the
-// built-in cap of 20 then applies unchanged). The project file (<directory>/.claude/omc.jsonc) wins over the user file, and the
-// first file holding a positive integer decides. A file that cannot be read or parsed sets nothing.
+// built-in cap of 20 then applies unchanged). The project file (<project root>/.claude/omc.jsonc, the project root of <directory>) wins over
+// the user file, and the first file holding a positive integer decides. A file that cannot be read or parsed sets nothing.
 function autopilotIterationCap(directory) {
   const paths = [
-    join(directory, ".claude", "omc.jsonc"),
+    join(projectRootOf(directory) ?? directory, ".claude", "omc.jsonc"),
     join(getOmcUserConfigDir(), "claude-omc", "config.jsonc"),
   ];
   for (const p of paths) {
@@ -1075,6 +1075,12 @@ function isAwaitingConfirmation(state) {
   const timestampMs = new Date(timestamp).getTime();
   const ageMs = Date.now() - timestampMs;
   return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < AWAITING_CONFIRMATION_TTL_MS;
+}
+
+// paused_at (written by the autopilot skill before a pause, set to null on resume): a string that Date.parse reads pauses the run.
+// Missing, null or unparsable means not paused.
+function isAutopilotPaused(state) {
+  return typeof state?.paused_at === "string" && !Number.isNaN(Date.parse(state.paused_at));
 }
 
 function getAutopilotPhase(state) {
@@ -2599,7 +2605,7 @@ async function main() {
         }
       }
 
-      if (currentAutopilot && autopilot.state?.active === true && hasNamedWorkflowMarkers(currentAutopilot)) {
+      if (currentAutopilot && autopilot.state?.active === true && !isAutopilotPaused(currentAutopilot) && hasNamedWorkflowMarkers(currentAutopilot)) {
         // Check if workflow has advanced to a new stage or completed
         const workflowAdvance = advanceWorkflowOnStop(currentAutopilot, data, sessionId);
         if (workflowAdvance) {
@@ -2737,7 +2743,7 @@ async function main() {
           ? autopilot.state?.session_id === sessionId
           : !autopilot.state?.session_id || autopilot.state.session_id === sessionId;
         const hasActiveAutopilotForSession = Boolean(
-          autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) &&
+          autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) && !isAutopilotPaused(autopilot.state) &&
           (!isStaleState(autopilot.state) || autopilot.state.workflow) &&
           isStateForCurrentProject(autopilot.state, directory, autopilot.isGlobal) &&
           autopilotSessionMatches
@@ -3131,7 +3137,7 @@ async function main() {
     }
 
     if (
-      autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) &&
+      autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) && !isAutopilotPaused(autopilot.state) &&
       (!isStaleState(autopilot.state) || autopilot.state.workflow) &&
       isStateForCurrentProject(autopilot.state, directory, autopilot.isGlobal)
     ) {

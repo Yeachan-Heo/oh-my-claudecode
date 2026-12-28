@@ -1,5 +1,6 @@
-import { createServer, request as httpRequest, type Server } from 'node:http';
+import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http';
 import { createConnection } from 'node:net';
+import { Duplex } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { acceptWebSocket, connectWebSocket, websocketAccept, type WsConnection } from '../ws.js';
 import {
@@ -144,10 +145,64 @@ describe('WebSocket framing', () => {
     expect(side.isOpen).toBe(false);
   });
 
+  it('does not announce a close on a connection that is still open after start', async () => {
+    const connection = accept(fakeSocket(), Buffer.alloc(0));
+    const events: string[] = [];
+    connection.on('close', () => events.push('close'));
+    await nextTurn();
+    expect(connection.isOpen).toBe(true);
+    expect(events).toEqual([]);
+  });
+
+  it('delivers the messages that came before the peer ended, then announces the close once', async () => {
+    const socket = fakeSocket();
+    socket.push(null);
+    const connection = accept(socket, Buffer.concat([maskedText('first'), maskedText('second')]));
+    const events: string[] = [];
+    connection.on('message', (text: string) => events.push(`message:${text}`));
+    connection.on('close', () => events.push('close'));
+    await nextTurn();
+    expect(events).toEqual(['message:first', 'message:second', 'close']);
+    expect(connection.isOpen).toBe(false);
+  });
+
   it('refuses a plain ws address that is not loopback, so credentials never travel in clear text', async () => {
     await expect(connectWebSocket('ws://example.com/live')).rejects.toThrow(/wss/);
   });
 });
+
+/** A socket that takes writes and never sends bytes, unless the test pushes some. */
+function fakeSocket(): Duplex {
+  return new Duplex({
+    read() {},
+    write(_chunk, _encoding, callback) {
+      callback();
+    },
+  });
+}
+
+function accept(socket: Duplex, head: Buffer): WsConnection {
+  const request = {
+    headers: { upgrade: 'websocket', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' },
+  } as unknown as IncomingMessage;
+  const connection = acceptWebSocket(request, socket, head);
+  if (!connection) throw new Error('the upgrade request was refused');
+  return connection;
+}
+
+/** One client text frame, masked, for a payload shorter than 126 bytes. */
+function maskedText(text: string): Buffer {
+  const payload = Buffer.from(text, 'utf8');
+  if (payload.length >= 126) throw new Error('maskedText only builds the short form');
+  const key = Buffer.from([1, 2, 3, 4]);
+  const masked = Buffer.from(payload.map((byte, i) => byte ^ key[i % 4]));
+  return Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), key, masked]);
+}
+
+/** Lets the setImmediate that starts a connection run. */
+function nextTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 async function waitFor(check: () => boolean): Promise<void> {
   for (let i = 0; i < 200 && !check(); i += 1) {

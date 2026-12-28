@@ -19,7 +19,7 @@ const group: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/schemas/omc.schema.json',
     },
     {
       id: 'allow-edit',
@@ -37,7 +37,7 @@ const group: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/schemas/omc.schema.json',
     },
     {
       id: 'allow-write',
@@ -55,13 +55,13 @@ const group: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/schemas/omc.schema.json',
     },
     {
       id: 'skill-scan',
       group: 'safety',
       title: 'Scan a downloaded skill before import',
-      summary: 'Runs omc skills scan on a skill downloaded from a URL before the import decision.',
+      summary: 'In /skill setup, the model scans a skill from a URL with omc skills scan before you decide.',
       switch: { kind: 'env', env: 'OMC_SKILL_SCAN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -72,7 +72,7 @@ const group: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'program', anyOf: ['curl'] }],
+      needs: [{ kind: 'program', anyOf: ['curl'] }, { kind: 'program', anyOf: ['omc'] }],
       docs: 'docs/REFERENCE.md',
     },
     {
@@ -102,7 +102,7 @@ const group: GroupFile = {
       id: 'preserve-dirty',
       group: 'safety',
       title: 'Snapshot dirty work before git resets',
-      summary: 'Plugin only: copy uncommitted work to the git directory first; an incomplete copy stops it only with require.',
+      summary: 'Plugin only: before destructive git, copy dirty work into the git dir; require refuses if it is incomplete.',
       switch: {
         kind: 'env',
         env: 'OMC_PRESERVE_DIRTY',
@@ -152,7 +152,7 @@ const group: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'The five rules refuse nothing: a matching call is only logged, even in enforce mode, until you enable that rule with omc tool-policy enable <rule>.',
+          text: 'The five rules are only logged, even in enforce mode, until you enable one with omc tool-policy enable <rule>; a rule that you or a project file enabled keeps refusing. In tool-policy mode observe, enable alone does not start refusing.',
         },
         {
           kind: 'writes-files',
@@ -180,7 +180,12 @@ const group: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'An enabled rule refuses a matching call, or asks first in auto mode.',
+          text: 'An enabled rule refuses a matching Bash or file-tool call (some ask first); Monitor, PowerShell and sandbox commands are not checked.',
+        },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Any enabled Bash rule except the advice one refuses a command that the parser cannot read.',
         },
         {
           kind: 'removes-protection',
@@ -213,7 +218,7 @@ const group: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'SECURITY.md',
     },
     {
       id: 'redact-tool-output',
@@ -335,6 +340,11 @@ const group: GroupFile = {
           when: 'on',
           text: 'Merging a fork writes its changes into the main checkout.',
         },
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'Each snapshot stays as a git ref under refs/omc/sandboxes/ until omc sandbox release and no branch holds it.',
+        },
       ],
       surface: 'cli',
       needs: [{ kind: 'program', anyOf: ['git'] }],
@@ -343,8 +353,8 @@ const group: GroupFile = {
     {
       id: 'policy-file',
       group: 'safety',
-      title: 'Policy file in omc doctor',
-      summary: 'Add the findings of the policy file to the omc doctor report, where a finding counts as a conflict.',
+      title: 'Policy file in omc doctor conflicts',
+      summary: 'Add the findings of the policy file to omc doctor conflicts, where a finding counts as a conflict.',
       switch: { kind: 'env', env: 'OMC_POLICY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -458,7 +468,7 @@ const group: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Sends from a marked session are skipped: notifications, memory publishing, remote memory, the tuner and the JEV judgment point. OMC send tools such as github_publish, telegram_send_file and remote_task are refused, and journal rows are not written. Bash, WebFetch, ssh_exec, team workers and claude -p still send.',
+          text: 'Sends from a marked session are skipped: notifications, memory publishing, remote memory, the tuner and the JEV judgment point. OMC send tools such as github_publish, telegram_send_file and remote_task are refused, and journal rows are not written. Bash, WebFetch, ssh_exec, team workers and claude -p still send. The project memory learns nothing and no crash-log rows are written for the marked session.',
         },
         {
           kind: 'removes-protection',
@@ -566,7 +576,7 @@ const group: GroupFile = {
       id: 'cli-redirection-guard',
       group: 'safety',
       title: 'Redirected omc cancel gets no exemption',
-      summary: 'Treat omc cancel and ultragoal commands with < or > redirects as ordinary Bash calls.',
+      summary: 'Plugin only: omc cancel, state and ultragoal calls with < or > redirects lose their guard exemption.',
       switch: { kind: 'env', env: 'OMC_CLI_REDIRECTION_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -596,7 +606,7 @@ const group: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A Bash command with a syntax error, or over the length limit on Windows, is refused. A Bash, Write, Edit, MultiEdit or NotebookEdit call that deletes, moves, overwrites or truncates a path under /dev is refused; redirects to /dev/null and similar stay allowed. The /dev check has no switch of its own: it runs with OMC_SHELL_CHECKS=1.',
+          text: 'A Bash command with a syntax error, or over the length limit on Windows, is refused. A Bash, Write, Edit, MultiEdit or NotebookEdit call that deletes, moves, overwrites or truncates a path under /dev is refused; redirects to /dev/null and similar stay allowed. Files under /dev/shm stay allowed. On Windows the syntax check runs only for commands over 200 characters. The /dev check has no switch of its own: it runs with OMC_SHELL_CHECKS=1.',
         },
         {
           kind: 'writes-files',
@@ -617,14 +627,14 @@ const group: GroupFile = {
       id: 'session-guard',
       group: 'safety',
       title: 'Freeze writes to one directory',
-      summary: 'Refuse Write and Edit tools outside a folder frozen with /oh-my-claudecode:guard; Bash can still write.',
+      summary: 'Refuse Write and Edit outside a folder frozen with the guard skill; Bash can still write.',
       switch: { kind: 'env', env: 'OMC_SESSION_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Write tools are refused outside the frozen directory. Careful mode asks before destructive Bash commands.',
+          text: 'Write tools are refused outside the frozen directory. Careful mode asks before destructive Bash commands. The skill is /oh-my-claudecode:guard in the plugin and /guard in a standalone install.',
         },
         {
           kind: 'removes-protection',
@@ -804,10 +814,10 @@ const group: GroupFile = {
       id: 'stale-run-watchdog',
       group: 'long-running',
       title: 'Report runs left active after a crash',
-      summary: 'At session start, report unattended runs whose state has stayed active for hours, so you can check them.',
+      summary: 'Plugin only: at session start, tell Claude about unattended runs left active for hours.',
       switch: {
         kind: 'manual',
-        howTo: 'No switch: it runs at every session start. Set OMC_STALE_RUN_HOURS to a positive number of hours to change how long a run may stay idle before it is reported. The default is 2.',
+        howTo: 'No switch: the plugin runs it at every session start. Set OMC_STALE_RUN_HOURS to a positive number of hours to change how long a run may stay idle before it is reported. The default is 2.',
       },
       whenUnset: { state: 'on' },
       effects: [
@@ -856,7 +866,7 @@ const group: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Each judge question is a request to the provider, which may charge.',
+          text: 'Each judged rule sends one request to the provider with all its questions, which may charge.',
         },
       ],
     },
@@ -886,7 +896,7 @@ const group: GroupFile = {
       name: 'OMC_POLICY_SESSION_CHECK',
       feature: 'policy-file',
       title: 'Warn at session start on policy drift',
-      summary: 'Show you a session-start notice when the config differs from the accepted policy state, not the model.',
+      summary: 'Plugin only: at session start, tell you when config differs from the state saved by omc policy accept.',
       switch: { kind: 'env', env: 'OMC_POLICY_SESSION_CHECK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -906,14 +916,14 @@ const group: GroupFile = {
       name: 'OMC_SPEND_MODE',
       feature: 'spend-ceiling',
       title: 'Hard mode for the spend ceiling',
-      summary: 'Refuse every launch with no launch bound or a dollar ceiling, and add a margin to each reserve.',
+      summary: 'Needs a ceiling. Refuse launches with no bound or a dollar ceiling; a subagent at its bound stops.',
       switch: { kind: 'env', env: 'OMC_SPEND_MODE', on: 'hard', off: 'soft' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'In hard mode every launch with no launch bound or with a dollar ceiling is refused, and each reserve adds a margin.',
+          text: 'With a spend ceiling set, hard mode refuses every launch with no launch bound or with a dollar ceiling, adds a margin to each reserve, and stops a subagent at its launch bound.',
         },
       ],
     },
@@ -954,7 +964,7 @@ const group: GroupFile = {
       name: 'OMC_SIGNAL_SELF_CHAT',
       feature: 'signal',
       title: 'Signal self-chat',
-      summary: 'Send only to the linked account and receive only notes to self.',
+      summary: 'Needs OMC_SIGNAL_RECIPIENT equal to OMC_SIGNAL_ACCOUNT, else sends fail. Receive only notes to self.',
       switch: { kind: 'env', env: 'OMC_SIGNAL_SELF_CHAT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -977,6 +987,10 @@ const group: GroupFile = {
     { kind: 'value', name: 'OMC_SMITHERY_API_KEY', feature: 'mcp-registry' },
   ],
   internal: [
+    {
+      name: 'OMC_TOOL_WORKER_SCRIPT',
+      reason: 'Path of another tool-worker bundle that src/tools/run-in-worker.ts:33 loads instead of the bundled one; the code comment says the tests use it, so users leave it unset.',
+    },
     {
       name: 'OMC_NETWORK_ACCESS',
       reason: 'Only written into the permissions snapshot of the team manifest (src/team/runtime-v2.ts); nothing reads it to allow or refuse a call.',

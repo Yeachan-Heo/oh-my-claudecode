@@ -175,7 +175,7 @@ export function startChannelSources(
                     }
                   }
                 }
-                await store.deliver({ eventId: row.eventId, content: row.content, meta: row.meta }, () =>
+                await store.deliver({ eventId: row.eventId, content: row.content, meta: row.meta, reply: row.reply }, () =>
                   sendChannelEvent(server, {
                     source: source.name,
                     content: row.content,
