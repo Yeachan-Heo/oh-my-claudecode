@@ -18,6 +18,7 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
+import { jevProfileSelection } from '../../../scripts/lib/jev-profile.mjs';
 import { endpointProfileText, JEV_DEFAULT_ENDPOINT, NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
 import {
   jevEnvironment,
@@ -356,6 +357,14 @@ function describeFailure(row: LogRow): string {
   return typeof row.reason === 'string' ? row.reason : 'no detail logged';
 }
 
+/**
+ * Whether a key is set in this environment: TYPESAFE_API_KEY, or the key of the endpoint profile, taken with the external LLM switch
+ * off. The switch withholds the key from a remote request, so it does not make the key unset. Only whether it is set is read.
+ */
+export function apiKeyIsSet(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(jevProfileSelection(env, false).key);
+}
+
 export function collectJevStatus(
   env: NodeJS.ProcessEnv = process.env,
   now: number = Date.now(),
@@ -373,7 +382,7 @@ export function collectJevStatus(
   const status: JevStatus = {
     state,
     reason: state === 'off' ? offReason(config, env) : null,
-    apiKey: config.apiKey === null ? 'missing' : 'set',
+    apiKey: apiKeyIsSet(env) ? 'set' : 'missing',
     endpoint: displayEndpoint(config.endpoint, config.apiKey),
     model: {
       requested: config.model,

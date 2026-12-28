@@ -597,7 +597,7 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_WECOM', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'runs-program', when: 'on', text: 'With reply listening on, listens on OMC_WECOM_HOST and OMC_WECOM_PORT for callbacks (127.0.0.1 by default).' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on and OMC_WECOM_TOKEN, OMC_WECOM_ENCODING_AES_KEY and OMC_WECOM_PORT set, listens on OMC_WECOM_HOST and OMC_WECOM_PORT for callbacks (127.0.0.1 by default).' },
         { kind: 'sends-data', when: 'on', text: 'Notifications are posted to WeCom through its API.' },
       ],
       surface: 'session',

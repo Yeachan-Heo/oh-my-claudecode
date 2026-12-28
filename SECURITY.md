@@ -49,7 +49,7 @@ Granular overrides via `~/.config/claude-omc/config.jsonc` (user) or `.claude/om
 
 - The user config file (`claude-omc/config.jsonc` in the config directory) applies to every command and hook.
 - A project file (`.claude/omc.jsonc`) applies only to the directory it is read from. The TypeScript checks (`getSecurityConfig()`) read the process working directory. The scripts (`scripts/lib/external-llm.mjs`) also read `CLAUDE_PROJECT_DIR` and the working directory of the hook payload. A project file in any other directory is not read.
-- `OMC_SECURITY` is read from the process environment only. An `env` block in `settings.json` reaches the processes that Claude Code starts (hooks and tools). `omc jev status` and `omc doctor jev` run from a shell do not see a value that is set only there: they read only the Jev variables of that block (`src/hooks/jev/live-state.ts`). Set the switch in the user config file, which every command reads.
+- `OMC_SECURITY` is read from the process environment. An `env` block in `settings.json` reaches the processes that Claude Code starts (hooks and tools). `omc jev status` and `omc doctor jev` also read `OMC_SECURITY` from that block (`src/hooks/jev/live-state.ts`), so a value set only there counts for them; other commands run from a shell do not see it. Set the switch in the user config file, which every command reads.
 - A change needs a restart of the process that reads it. A process keeps the security config it read first (`getSecurityConfig()` caches it), so a long-running MCP server keeps its old value. The local Jev server (`scripts/jev-local-server.mjs`) checks `disableExternalLLM` once, at start.
 
 ### Precedence
@@ -105,7 +105,7 @@ Set in the user config, in the project file `.claude/omc.jsonc`, or with `OMC_SE
 
 Not covered by this switch:
 
-- `web_search`. Its providers are Brave, Perplexity, Exa, Tavily and SearXNG, and none of them reads the switch. Perplexity is outside this switch: with only `OPENROUTER_API_KEY` set, Perplexity is reached through OpenRouter and asks the model `perplexity/sonar`.
+- `web_search`: Brave, Exa, Tavily and SearXNG do not read the switch. Perplexity does and is refused in both forms (the Search API with `PERPLEXITY_API_KEY`, and OpenRouter with `perplexity/sonar`).
 - The default background `claude` backend described above.
 
 The list above is what the code checks. It is not a guarantee that every outgoing request is covered; check the code before you rely on the switch for a specific call.

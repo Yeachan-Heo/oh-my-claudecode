@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { constants as osConstants, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { absoluteDirRule, parseMaxUsd, runBoardDispatcher, type BoardRunOptions } from '../dispatcher.js';
@@ -104,6 +104,16 @@ async function blockTask(board: Board, taskId: string): Promise<void> {
     const claim = await board.claim(taskId, 'w1');
     if (!claim.ok) throw new Error(`claim refused: ${claim.error}`);
     await board.fail(taskId, { worker: 'w1', token: claim.claimToken }, `attempt ${attempt} failed`);
+  }
+}
+
+/** A process that has exited, or is a zombie waiting for its parent to reap it, is not alive. */
+function processAlive(pid: number): boolean {
+  try {
+    const state = execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', stdio: 'pipe' }).trim();
+    return state !== '' && !state.startsWith('Z');
+  } catch {
+    return false;
   }
 }
 
@@ -439,6 +449,72 @@ setInterval(() => {}, 1000);
 
     expect(code).toBe(0);
     expect(warnedBeforeAsk).toBe(true);
+  }, 60_000);
+
+  it('a stop signal received during verify ends the run before the attempt counts', async () => {
+    writeFakeClaude('');
+    // The verify command sends SIGINT to the run's process, then fails. The gate accepts only a bare name, so it is found on PATH.
+    writeFileSync(join(dir, 'signal-check'), '#!/bin/sh\nkill -INT "$OMC_TEST_RUN_PID"\nexit 1\n');
+    chmodSync(join(dir, 'signal-check'), 0o755);
+    vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH ?? ''}`);
+    vi.stubEnv('OMC_TEST_RUN_PID', String(process.pid));
+    const board = openBoard(dir);
+    await board.addTask({ subject: 'checked', description: '', verify: 'signal-check' });
+
+    expect(await runWith()).toBe(128 + osConstants.signals.SIGINT);
+
+    expect(warned.join('\n')).toContain('stopped by SIGINT; task 1 released');
+    const task = await board.getTask('1');
+    expect(task?.status).toBe('pending');
+    expect(task?.error).toBeUndefined();
+    expect(task?.metadata?.failed_attempts).toBeUndefined();
+  }, 60_000);
+
+  it('a task subject with terminal codes is printed without them', async () => {
+    writeFakeClaude('');
+    await openBoard(dir).addTask({ subject: 'evil\u001b[2Jsubject', description: '' });
+
+    expect(await runWith()).toBe(0);
+
+    expect(printed.join('\n')).toContain('evil [2Jsubject');
+    expect(printed.join('\n')).not.toContain('\u001b');
+  }, 60_000);
+
+  it('a process the session leaves in its group is ended when the session exits', async () => {
+    const pidFile = join(dir, 'leftover.pid');
+    writeFakeClaude(String.raw`
+require('node:child_process').spawn('sh', ['-c', 'echo $$ > leftover.pid; exec sleep 30'], { stdio: 'ignore' }).unref();
+`);
+    await openBoard(dir).addTask({ subject: 'leaves a process', description: '' });
+    try {
+      expect(await runWith()).toBe(0);
+      const pid = Number(readFileSync(pidFile, 'utf8'));
+      await waitUntil(() => !processAlive(pid));
+    } finally {
+      if (existsSync(pidFile)) {
+        try {
+          process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL');
+        } catch {
+          // The process has already ended.
+        }
+      }
+    }
+  }, 60_000);
+
+  it('a lost lease spends the whole budget before the run reports what is left', async () => {
+    writeFakeClaude(String.raw`
+out = '';
+const file = path.join(process.env.FAKE_TASKS_DIR, 'task-1.json');
+const task = JSON.parse(fs.readFileSync(file, 'utf8'));
+task.claim.token = 'stolen';
+fs.writeFileSync(file, JSON.stringify(task));
+setInterval(() => {}, 1000);
+`);
+    await openBoard(dir).addTask({ subject: 'lost lease', description: '' });
+
+    expect(await runWith({ renewEveryMs: 50 })).toBe(1);
+
+    expect(printed).toContain('omc board run: budget left $0.000000');
   }, 60_000);
 
   it('a session whose child keeps stdout open ends once the session has exited', async () => {

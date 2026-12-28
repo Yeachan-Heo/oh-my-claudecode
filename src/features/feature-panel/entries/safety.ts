@@ -97,6 +97,7 @@ const group: GroupFile = {
       surface: 'session',
       needs: [{ kind: 'program', anyOf: ['git'] }],
       docs: 'docs/HOOKS.md#git-guardrails-git-guardrailsmjs',
+      hooks: ['git-guardrails'],
     },
     {
       id: 'preserve-dirty',
@@ -140,6 +141,7 @@ const group: GroupFile = {
       surface: 'session',
       needs: [{ kind: 'program', anyOf: ['git'] }],
       docs: 'docs/HOOKS.md#git-guardrails-git-guardrailsmjs',
+      hooks: ['git-guardrails'],
     },
     {
       id: 'guard-set',

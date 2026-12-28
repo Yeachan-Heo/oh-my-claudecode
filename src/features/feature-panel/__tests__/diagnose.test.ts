@@ -684,6 +684,27 @@ describe('diagnoseFeatureWith', () => {
     ]);
   });
 
+  it('names the value that an env need with values must hold, in the step that sets it', async () => {
+    const mode = feature({ id: 'mode-needs', needs: [{ kind: 'env', anyOf: ['OMC_TEST_MODE'], values: { OMC_TEST_MODE: 'strict' } }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([mode]) }), 'mode-needs', ctxWith());
+    expect(problems(findings)).toContainEqual(
+      expect.objectContaining({
+        message: 'Set OMC_TEST_MODE=strict.',
+        nextStep: 'Set OMC_TEST_MODE=strict in your shell or in settings.json.',
+      }),
+    );
+  });
+
+  it('reports an any need with an unchecked command as unknown, not as a problem', async () => {
+    const gate = feature({
+      id: 'gate-any',
+      needs: [{ kind: 'any', of: [{ kind: 'env', anyOf: ['OMC_TEST_GATE_KEY'] }, { kind: 'command', run: 'omc test gate start' }] }],
+    });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([gate]) }), 'gate-any', ctxWith());
+    expect(findings).toContainEqual(expect.objectContaining({ status: 'unknown', message: expect.stringContaining('OMC_TEST_GATE_KEY') }));
+    expect(problems(findings).filter((finding) => finding.message.includes('OMC_TEST_GATE_KEY'))).toEqual([]);
+  });
+
   it('does not warn a both feature that its hooks alone read, from a value in settings.json, when a command needs it', async () => {
     userSettings({ env: { OMC_TEST_TTL: '30' } });
     const both = feature({ id: 'both-hooks', surface: 'both', needs: [{ kind: 'command', run: 'omc test both start' }] });
@@ -938,6 +959,129 @@ describe('diagnoseFeatureWith', () => {
     const only = problems(findings).find((finding) => finding.message.includes('settings.json only'));
     expect(only?.nextStep).toBe('Set OMC_TEST_KEY in your shell, for example in your shell profile.');
     expect(JSON.stringify(findings)).not.toContain('secret-value-cli-3a8f');
+  });
+
+  it('names the feature that a need on another feature lacks, and how to turn it on', async () => {
+    const other = feature({ id: 'needed-on', switch: { kind: 'env', env: 'OMC_TEST_NEEDED', on: '1', off: '0' } });
+    const needy = feature({ id: 'needy-feature', needs: [{ kind: 'feature', anyOf: ['needed-on'] }] });
+    const missing = await diagnoseFeatureWith(depsWith({ registry: registryOf([needy, other]) }), 'needy-feature', ctxWith());
+    expect(problems(missing)).toEqual([
+      expect.objectContaining({ message: 'Turn on needed-on first.', nextStep: 'Turn on needed-on first: omc features enable needed-on.' }),
+    ]);
+    const present = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_TEST_NEEDED: '1' }, registry: registryOf([needy, other]) }),
+      'needy-feature',
+      ctxWith(),
+    );
+    expect(problems(present)).toEqual([]);
+  });
+
+  it('names the config key that a need lacks, and reads the key from the config file once it is set', async () => {
+    const configured = feature({ id: 'config-need', needs: [{ kind: 'config', file: 'omc-config', path: 'panelTest.enabled' }] });
+    const missing = await diagnoseFeatureWith(depsWith({ registry: registryOf([configured]) }), 'config-need', ctxWith());
+    expect(problems(missing)).toEqual([
+      expect.objectContaining({ message: 'Set panelTest.enabled in the config file.', nextStep: 'Check the config file, then set panelTest.enabled.' }),
+    ]);
+    writeJson(join(configDir, '.omc-config.json'), { panelTest: { enabled: true } });
+    const present = await diagnoseFeatureWith(depsWith({ registry: registryOf([configured]) }), 'config-need', ctxWith());
+    expect(problems(present)).toEqual([]);
+  });
+
+  it('names a platform and a Node version that a feature needs and this machine does not meet', async () => {
+    const other: NodeJS.Platform = process.platform === 'win32' ? 'linux' : 'win32';
+    const needy = feature({ id: 'platform-need', needs: [{ kind: 'platform', os: [other] }, { kind: 'node', major: 999 }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([needy]) }), 'platform-need', ctxWith());
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({ message: `Works only on ${other}.`, nextStep: `Use this feature only on ${other}.` }),
+      expect.objectContaining({ message: 'Needs Node.js 999 or newer.', nextStep: 'Install Node.js 999 or newer.' }),
+    ]);
+  });
+
+  it('sees a Telegram token and chat id that only settings.json holds, for a session feature', async () => {
+    userSettings({ env: { OMC_TELEGRAM_BOT_TOKEN: 'telegram-test-token', OMC_TELEGRAM_CHAT_ID: 'telegram-test-chat' } });
+    const reply = feature({ id: 'reply-telegram', needs: [{ kind: 'check', name: 'telegram-token' }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([reply]) }), 'reply-telegram', ctxWith());
+    expect(problems(findings)).toEqual([]);
+    expect(JSON.stringify(findings)).not.toContain('telegram-test-token');
+  });
+
+  it('sees the Letta credentials that only settings.json holds, for a video provider check', async () => {
+    userSettings({
+      env: { OMC_VIDEO_PROVIDER: 'letta', LETTA_BASE_URL: 'https://letta.test.invalid', LETTA_API_KEY: 'letta-test-placeholder' },
+    });
+    const video = feature({ id: 'video-letta', needs: [{ kind: 'check', name: 'media-provider' }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([video]) }), 'video-letta', ctxWith());
+    expect(problems(findings)).toEqual([]);
+    expect(JSON.stringify(findings)).not.toContain('letta-test-placeholder');
+  });
+
+  it('gives the git guardrail features their own hook, so DISABLE_OMC does not report them', async () => {
+    for (const id of ['git-guardrails', 'preserve-dirty']) {
+      const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '', DISABLE_OMC: '1' } }), id, ctxWith());
+      expect(findings.some((finding) => finding.message.includes('DISABLE_OMC')), id).toBe(false);
+    }
+  });
+
+  it('tells a session that holds an old settings value to start a new session, when CLAUDECODE is set', async () => {
+    userSettings({ env: { OMC_TEST_SWITCH: '0' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_TEST_SWITCH: '1', CLAUDECODE: '1' }, registry: registryOf([feature({ id: 'session-old' })]) }),
+      'session-old',
+      ctxWith(),
+    );
+    const override = problems(findings).find((finding) => finding.message.includes('overrides'));
+    expect(override?.nextStep).toBe('This session still holds the old value; start a new session.');
+  });
+
+  it('says the panel does not know the hooks of a feature without hooks, when OMC_SKIP_HOOKS is set', async () => {
+    const plain = feature({ id: 'plain-skip' });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_SKIP_HOOKS: 'code-pointers' }, registry: registryOf([plain]) }),
+      'plain-skip',
+      ctxWith(),
+    );
+    expect(findings).toContainEqual({
+      status: 'unknown',
+      message: 'OMC_SKIP_HOOKS is set; the panel does not know which hooks belong to this feature.',
+    });
+  });
+
+  it('says DISABLE_OMC stops the hooks of a feature without hooks only as a condition, when it is set', async () => {
+    const plain = feature({ id: 'plain-off' });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', DISABLE_OMC: '1' }, registry: registryOf([plain]) }),
+      'plain-off',
+      ctxWith(),
+    );
+    expect(findings).toContainEqual({
+      status: 'unknown',
+      message: 'DISABLE_OMC is set in the shell. If plain-off uses hooks, that part will not run.',
+      nextStep: 'Unset DISABLE_OMC in the shell.',
+    });
+  });
+
+  it('gives the origin of the state, not of a variable that another layer decided', async () => {
+    userSettings({ env: { OMC_ENABLE_TOOLS: 'git' } });
+    const listed = feature({ id: 'listed-off', switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'git' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_DISABLE_TOOLS: 'git' }, registry: registryOf([listed]) }),
+      'listed-off',
+      ctxWith(),
+    );
+    expect(findings[0]).toEqual(expect.objectContaining({ status: 'ok', message: 'listed-off is off; set in the shell.' }));
+  });
+
+  it('does not read settings.json of the home directory as a project file', async () => {
+    const home = join(root, 'home');
+    process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');
+    writeJson(join(home, '.claude', 'settings.json'), { env: { OMC_TEST_SWITCH: '1' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ cwd: home, registry: registryOf([feature({ id: 'home-user' })]) }),
+      'home-user',
+      ctxWith({ OMC_TEST_SWITCH: '0' }),
+    );
+    expect(problems(findings).find((finding) => finding.message.includes('loaded OMC_TEST_SWITCH'))).toBeDefined();
+    expect(JSON.stringify(findings)).not.toContain('.claude/settings.json');
   });
 
   it('gives every problem a next step across the real registry', async () => {

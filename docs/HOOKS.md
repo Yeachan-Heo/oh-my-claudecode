@@ -152,6 +152,31 @@ Optional, all off by default:
 - `OMC_MEMORY_EXTERNAL_CONFIG` with `"provider": {"type": "claude-mem", ...}`: the claude-mem context endpoint serves the prompt recall and the session start, as untrusted text of at most 6 KB. Addresses follow the same rules as the other providers (https, or http on a literal loopback address). With `disableExternalLLM` in the security configuration no request is made, also to a loopback address, and an off-record session asks nothing at its start. A generic provider of this file (`mem0` or `http`) is searched by the recall hook under `disableExternalLLM` only at a literal `127.0.0.1` or `[::1]`; any other address returns nothing. The `external_memory_*` tools follow the same rule: under `disableExternalLLM` they are registered only for such an address, and a call made after the switch was written is refused without a request. Each call reads the switch from the user config and from the project files of the working directory, of its project root and of `CLAUDE_PROJECT_DIR`.
 - `OMC_MEMORY_REMOTE_INGEST=1` with `OMC_MEMORY_REMOTE_URL` and `OMC_MEMORY_REMOTE_KEY_ENV` (the name of the variable that holds the key): the capture hook sends each tool call, after the private blocks are removed and the secrets masked, to `POST /api/hooks/ingest`. The spool is `.omc/state/memory-remote/spool.jsonl`; a session that is off-record sends and stores nothing. The stored secret literals are masked too, and nothing is queued while the secret store cannot be read or the output of the call is withheld. With `disableExternalLLM` in the security configuration nothing is queued or sent. The same rules hold at the send: an envelope of a session that is off-record by then is removed unsent (one `off_record` row with the count), and the others are masked again. The service answers each envelope of a batch, and the answers are settled as follows. An envelope refused alone (400, 422 or 413) leaves the spool at once, even when no other envelope of its batch was accepted or the budget ends before the first 202. It is written with its body and reason to `.omc/state/memory-remote/dropped.jsonl`, which is private (mode 0600) and keeps the newest 500 rows with a body and the newest 100 rows without one (the pauses and the cap of the spool), each group capped apart, so neither kind pushes out the other. Three refusals in a row with no envelope accepted between them stop the send: the refusals still in the spool stay at its head, nothing is sent for 60 s, doubled at each further stop with no accepted envelope in between, up to 15 min, and one `remote_paused` row is written. The pause resets when an envelope is accepted. The next calls start after the envelopes held at the head, so a permanently bad envelope there does not block them; when a later envelope is accepted, the held ones are settled as refused, with their body and reason. A 429 waits its `Retry-After`, and a failed request keeps the spool for the next call.
 
+## Session advisor (opt-in, OMC_ADVISOR=1)
+
+`scripts/lib/advisor.mjs` reviews the main session while you work. It is off unless `OMC_ADVISOR` is exactly `1`.
+
+**What it does.** `post-tool-verifier.mjs` counts each main-session tool call (calls of subagents are not counted). When a review is due, the hook starts a detached `claude -p` run with OMC hooks disabled. The run reads the new part of the session transcript and writes its notes to the project's advisor inbox. Each note has a severity: `nit`, `concern` or `blocker`. The note text is marked as a model-written review, not a user instruction.
+
+**When it runs.** A review is due once at least one counted call has happened since the last review and either:
+
+- `OMC_ADVISOR_EVERY_TOOLS` counted calls have happened (`0`, the default, turns this count off), or
+- `OMC_ADVISOR_EVERY_MIN` minutes have passed since the last review (`20` by default; the clock starts at the first counted call).
+
+After a failed review, no new review starts for 10 minutes. A session runs one review at a time.
+
+**Delivery.** The next tool call of that session shows the unread notes with its output. A `blocker` note also holds one Stop of the session. With `OMC_ADVISOR_STOP=note` it holds nothing: the blocker is shown in the system message of the next Stop that is released.
+
+**Cost.** Each review is a paid model call, billed to the account the `claude` binary uses. `OMC_ADVISOR_MAX_USD` (default `0.25`) caps one call. `OMC_ADVISOR_SESSION_MAX_USD` caps all reviews of a session: a review starts only when its per-call cap still fits under this limit, next to the cost already spent and the reviews still running. Otherwise no review starts.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_ADVISOR` | (unset, off) | `1` turns the advisor on. Any other value leaves it off. |
+| `OMC_ADVISOR_SESSION_MAX_USD` | (unset, no limit) | Cost limit for all reviews of one session. A value that is not a positive number counts as unset. |
+| `OMC_ADVISOR_STOP` | `block` | `note` shows a blocker in the system message of the next released Stop instead of holding one Stop. Any other value is `block`. |
+
+The full list of advisor variables is in [REFERENCE.md](REFERENCE.md#environment-variables).
+
 ## Five-hour limit guard (opt-in, not part of the plugin hook set)
 
 `tools/five-hour-guard/` holds a guard process and a `PreToolUse` hook for people who run many sessions on one Claude subscription. It works only with a Claude subscription (OAuth login) and only while something keeps OMC's usage cache fresh: the OMC status line with rate limits shown (`elements.rateLimits` is not `false`) or a running `omc wait`; without that the guard holds nothing and says so in its log. The guard reads the five-hour usage that OMC already caches (`.usage-cache-anthropic.json` under `plugins/oh-my-claudecode/` in the Claude Code configuration directory). At a threshold (97 % by default) it writes a pause file, and the hook makes every tool call of every session that loads it wait until the window resets plus a margin. Nothing is denied and no signal is sent, so sessions stay alive and keep their id. A dead guard releases the sessions after a heartbeat deadline, and a missing, unreadable or expired pause file means "not paused" (fail-open).
@@ -221,6 +246,8 @@ Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions 
 Automatic checkpoints are taken from this hook too: before the first write tool of each turn and agent. They are on in a git repository by default, and `OMC_AUTO_CHECKPOINT=0` turns them off. Outside git they need `OMC_AUTO_CHECKPOINT=1`. See [REFERENCE.md](REFERENCE.md#omc-checkpoint).
 Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667): instead of Claude Code's generic native "Agent type not found", the hook returns a precise error naming the Skill tool and the correct identifier, and forbids closest-match agent substitution.
 The exact canonical shipped script runs in the trusted Worker path; untrusted paths, event mismatches, and extra arguments retain the isolated child-process fallback.
+
+**Agent model choice.** An `Agent` or `Task` call with no `model` and no `agents.<name>.model` gets the model alias of its model group (`routing.modelAliases`, `OMC_MODEL_ALIAS_*`); the group is the tier of the agent definition's `model:`. The call keeps the model of its definition and nothing is set when: the bare agent name has its own definition in the project `.claude/agents` or the user agents directory (an `oh-my-claudecode:` name still takes the alias); `routing.forceInherit` is `true` in `.claude/omc.jsonc` or in the user `config.jsonc` (the project file first, and the first file that sets the key wins); or `ANTHROPIC_BASE_URL` is a custom proxy and `OMC_ROUTING_FORCE_INHERIT` is not set. These cases add no refusal. The other forceInherit rules of this hook read only `.omc-config.json` in the Claude config directory and `.omc/config.json` in the working directory: `true` in either file turns them on, even when the other file has no `routing` key, so a project `.omc/config.json` with `forceInherit: true` now refuses an `Agent` call whose model cannot be resolved for the provider. A `forceInherit` in `omc.jsonc` turns on no refusal.
 With `OMC_SHELL_CHECKS=1` it also checks Bash, Monitor (when it carries a command) and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
 With `OMC_ROOT_SEARCH_GUARD=1` it refuses `Grep`, `Glob`, `Bash` and `Monitor` searches that read the filesystem root, the home directory or a directory above it (`scripts/lib/root-search.mjs`; the rule for broad directories is in `scripts/lib/broad-directory.mjs`). A refused Bash or Monitor command can run once with the prefix `OMC_ALLOW_ROOT_SEARCH=1`. Limits: a search that `find -exec`, `xargs` or `env -S` runs, a script run by file name, and a search after a `cd` to a directory the guard cannot name are not read.
 
@@ -1863,8 +1890,10 @@ These keywords inject an inline mode message rather than invoking a skill.
 
 | Keyword | Effect |
 |---------|--------|
-| `deepsearch`, `search the codebase`, `find in codebase` | Activates codebase-focused search mode |
-| `deep-analyze`, `deepanalyze` | Activates deep analysis mode |
+| `deepsearch`, `search (the) codebase`, `search (the) code`, `search (the) files`, `search (the) project`, `find (in) codebase`, `find (in) code`, `find (in) all files` | Activates codebase-focused search mode |
+| `deep analyze`, `deep-analyze`, `deepanalyze` | Activates deep analysis mode |
+
+A single `find`, `analyze` or `think` starts nothing. The hook has no built-in trigger for them.
 
 ### Localized Triggers (Korean / Japanese)
 
@@ -1975,7 +2004,7 @@ The project file is `.claude/omc.jsonc` in the project folder. The user file is 
 
 ### Task-size filter
 
-**What it does:** when a prompt is small, the filter stops `ralph`, `autopilot` and `ralplan` from starting. The model and you are told why, and how to start the mode anyway.
+**What it does:** when a prompt is small, the filter stops `ralph`, `autopilot` and `ralplan` from starting. The model is told why and how to start the mode anyway; you see a message only for a muted slash command.
 
 **How to enable:** in the project file or the user file:
 
@@ -2212,12 +2241,14 @@ Or set `OMC_MAX_BACKGROUND_TASKS=3` in the environment. The variable overrides b
 - An Agent or Task call with `run_in_background: true`.
 - An Agent or Task call with no `run_in_background` field. The host starts such a subagent in the background by default. These calls do not count when they come from inside a subagent, or while `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` is `1` or `true`. An explicit `run_in_background: true` counts in every case.
 - An Agent or Task call with `run_in_background: false` never counts.
+- A call that waits more than 60 seconds for the user's consent: its reservation expires after 60 seconds, but it still gets a running record when its response names the task.
 
 **What does not count:**
 
 - Monitor and every other tool.
 - A command moved to the background after it started. Its first call had no `run_in_background: true`.
 - A call whose response names no task id.
+- An agent resumed with `SendMessage`: `SendMessage` is not counted, so the resumed run takes no slot.
 
 **When a slot is freed:**
 
@@ -2251,7 +2282,7 @@ So a finished command can hold its slot until the next Stop, which comes when th
 
 **What counts as a requirement.** Write Markdown headings (lines starting with `#`) in the prompt. Under a heading:
 
-- A file path, such as `src/app.ts`, becomes a required file. Reading it counts as done.
+- A file path, such as `src/app.ts`, becomes a required file. Reading it counts as done. A path must contain `/`; a relative path without `./` also needs an extension; a bare `README.md` is ignored; a heading is never a path.
 - The words `notepad_read`, `project_memory_read` or a supermemory search become required tool calls. Other tool names are ignored.
 
 Default heading names:
@@ -2285,7 +2316,7 @@ Two variables change how headings and paths are read. Each does nothing unless i
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PROMPT_PREREQUISITES_SKIP_FENCES` | (unset) | `1` ignores a heading inside a fenced code block, so it neither starts nor ends a section. Unset, such a heading counts. Skipping fences can hide a required section: a fence left open hides every later section. |
-| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-word path that starts with `/` and has no extension, such as `/ralph` or `/Makefile`, as a command and not as a required file. Unset, it is a required file. `./Makefile` and paths with more than one segment or an extension are required files either way. |
+| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-word path that starts with `/` and has no extension, such as `/ralph` or `/Makefile`, as a command and not as a required file. Unset, it is required only when a readable file exists at that path. `./Makefile` and paths with more than one segment or an extension are required files either way. |
 
 **Where it works:** the plugin only.
 

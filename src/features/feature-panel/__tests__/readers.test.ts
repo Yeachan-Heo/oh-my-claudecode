@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { autoMemoryDir, autoMemoryProjectOf } from '../../../../scripts/lib/auto-memory-store.mjs';
 // @ts-expect-error the discipline counts are a standalone hook-safe JavaScript module
 import { writeDisciplineConfig } from '../../../../scripts/lib/discipline.mjs';
+import { getNotificationConfig } from '../../../notifications/config.js';
 import { loadSecretsHelper } from '../../../notifications/secrets-helper.js';
 import type { ConfigRead } from '../config-store.js';
 import { checkResult, missingNeeds, type NeedContext } from '../needs.js';
@@ -244,11 +245,26 @@ describe('checks: met, not met, and not checked', () => {
     expect(checkResult('vision-model', checkCtx({ OMC_PROVIDER_PROFILES_FILE: join(root, 'absent.jsonc') })).met).toBe(false);
   });
 
-  it('vision-model is not checked for a profile that extends a catalog provider, and writes nothing', () => {
-    const file = writeProfile(root, { vision: true, extends: 'catalog:acme' });
+  it('vision-model reads the extraModels of a profile that extends a catalog provider, and writes nothing', () => {
+    writeCatalog(root);
+    const withVision = writeProfile(root, { vision: true, extends: 'catalog:acme' });
+    const withoutVision = writeProfile(root, { vision: false, extends: 'catalog:acme' });
     const before = listFiles(root);
-    expect(checkResult('vision-model', checkCtx({ OMC_PROVIDER_PROFILES_FILE: file })).met).toBeNull();
+    expect(checkResult('vision-model', checkCtx({ OMC_PROVIDER_PROFILES_FILE: withVision })).met).toBe(true);
+    expect(checkResult('vision-model', checkCtx({ OMC_PROVIDER_PROFILES_FILE: withoutVision })).met).toBe(false);
     expect(listFiles(root)).toEqual(before);
+    expect(existsSync(join(root, 'state', 'catalog', 'pins.json'))).toBe(false);
+  });
+
+  it('vision-model is not checked for a profile without a model id for opus, which loadProfile rejects', () => {
+    const file = join(root, 'no-opus.jsonc');
+    const profile = {
+      baseUrl: 'https://llm.acme.example/anthropic',
+      models: { sonnet: { id: 'acme-large' } },
+      extraModels: { v: { id: 'acme-vision', vision: true } },
+    };
+    writeFileSync(file, JSON.stringify({ defaultProfile: 'acme', profiles: { acme: profile } }));
+    expect(checkResult('vision-model', checkCtx({ OMC_PROVIDER_PROFILES_FILE: file })).met).toBeNull();
   });
 
   it('media-provider is met by a model with its key, or by a command', () => {
@@ -256,6 +272,14 @@ describe('checks: met, not met, and not checked', () => {
     expect(checkResult('media-provider', checkCtx({ FAL_KEY: 'key' })).met).toBe(true);
     writeConfig({ media: { models: { music: { command: ['make-music'] } } } });
     expect(checkResult('media-provider', checkCtx({})).met).toBe(true);
+  });
+
+  it('media-provider reads OMC_VIDEO_PROVIDER from the layer that sets it, so letta is met when a project file names it', () => {
+    writeConfig({ media: { models: { video: { letta: 'letta-video' } } } });
+    const ctx = checkCtx({ LETTA_BASE_URL: 'https://api.letta.example', LETTA_API_KEY: 'letta-test-key' });
+    expect(checkResult('media-provider', ctx).met).toBe(false);
+    const fromProject = { ...ctx, envValue: (name: string) => (name === 'OMC_VIDEO_PROVIDER' ? 'letta' : ctx.envValue(name)) };
+    expect(checkResult('media-provider', fromProject).met).toBe(true);
   });
 
   it('media-provider is not met by a model without its key, and not met with no config', () => {
@@ -303,6 +327,21 @@ describe('checks: met, not met, and not checked', () => {
     expect(checkResult('browser-found', checkCtx({ XDG_CONFIG_HOME: xdg })).met).toBeNull();
   });
 
+  it('telegram-token check does not warn about an unknown OMC_NOTIFY_PROFILE, while the config reader still does', () => {
+    writeConfig({ notifications: { enabled: true } });
+    vi.stubEnv('OMC_NOTIFY_PROFILE', 'absent-profile');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      checkResult('telegram-token', checkCtx({}));
+      expect(warn).not.toHaveBeenCalled();
+      // Control: without the quiet option the same profile gives the warning.
+      getNotificationConfig('absent-profile', () => ({}));
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('a missing check gives its sentence, and a not-checked one says so', () => {
     writeConfig({});
     expect(missingNeeds([{ kind: 'check', name: 'telegram-token' }], checkCtx({ OMC_SECRETS_HELPER: '1' }))).toEqual([
@@ -312,8 +351,9 @@ describe('checks: met, not met, and not checked', () => {
 });
 
 describe('a panel load writes no file', () => {
-  it('loads with a vision profile and a browser profile, and leaves the directory as it was', () => {
-    const file = writeProfile(root, { vision: true });
+  it('loads with a vision profile that extends a catalog, and a browser profile, and leaves the directory as it was', () => {
+    writeCatalog(root);
+    const file = writeProfile(root, { vision: true, extends: 'catalog:acme' });
     writeUserBrowserConfig({ omc: { browser: 'firefox' } });
     const before = listFiles(root);
     const env = {
@@ -324,6 +364,7 @@ describe('a panel load writes no file', () => {
     };
     loadPanelWith({ ...defaultDeps(), env, cwd: project, home });
     expect(listFiles(root)).toEqual(before);
+    expect(existsSync(join(root, 'state', 'catalog', 'pins.json'))).toBe(false);
   });
 });
 
@@ -371,6 +412,16 @@ function writeProfile(dir: string, options: { vision: boolean; extends?: string 
   const file = join(dir, `providers-${options.vision}-${options.extends ? 'ext' : 'plain'}.jsonc`);
   writeFileSync(file, `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: profile } }, null, 2)}\n`, { mode: 0o600 });
   return file;
+}
+
+/** A stored provider catalog with the `acme` provider that writeProfile's state directory holds. A profile that extends it pins its host on a load. */
+function writeCatalog(dir: string): void {
+  mkdirSync(join(dir, 'state', 'catalog'), { recursive: true });
+  const catalog = {
+    schema: 1,
+    providers: { acme: { wireApi: 'anthropic', baseUrl: 'https://llm.acme.example/anthropic', models: [{ id: 'acme-large' }] } },
+  };
+  writeFileSync(join(dir, 'state', 'catalog', 'providers.json'), JSON.stringify(catalog));
 }
 
 /** The user browser config: `browser.profiles` with the given profiles, written where the panel reads it. */

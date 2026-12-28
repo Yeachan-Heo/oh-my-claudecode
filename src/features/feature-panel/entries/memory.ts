@@ -187,6 +187,11 @@ const memory: GroupFile = {
           mode: 'shadow',
           text: 'Writes a log row for each prompt under the OMC state directory, and adds no note.',
         },
+        {
+          kind: 'sends-data',
+          when: 'off',
+          text: 'With OMC_MEMORY_EXTERNAL_CONFIG set to a claude-mem service, each session start sends it a request, even with recall off.',
+        },
       ],
       surface: 'session',
       needs: [],
@@ -562,10 +567,37 @@ const memory: GroupFile = {
       docs: 'docs/HOOKS.md',
     },
     {
+      id: 'memory-sync-git',
+      group: 'memory',
+      title: 'Sync memory through a git remote',
+      summary: 'Exchange memory bundles with your other devices through a git remote, using omc memory sync --git.',
+      switch: {
+        kind: 'manual',
+        howTo:
+          'No switch. Run omc memory sync --git <remote>. A held device, skill or directive exits 3 and is listed with the command that approves it; --yes approves them and the first push.',
+      },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: "This device's memory bundle is pushed to the git remote, with secrets masked; a remote of this project needs --allow-project-remote, and a remote that is not a private GitHub repository needs --allow-non-private.",
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: "Keeps the sync repository under the OMC state directory and imports the other devices' bundles into the project memory.",
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['git'] }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'alias-resolver',
       group: 'code',
       title: 'Count workflow slash command uses',
-      summary: 'Count alias and workflow slash command uses; no alias in the registry shows a warning today.',
+      summary: 'Count alias and workflow slash command uses. No alias warns today. OMC_WORKFLOW_REGISTRY=1 turns it on too.',
       switch: { kind: 'env', env: 'OMC_ALIAS_RESOLVER_ENABLED', on: '1', off: '0', onAlso: ['true', 'on', 'enabled'], offAlso: ['false', 'off', 'disabled'] },
       whenUnset: { state: 'off' },
       effects: [

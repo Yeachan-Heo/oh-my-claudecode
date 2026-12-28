@@ -10,7 +10,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -438,6 +438,20 @@ describe('the sessions are independent', () => {
     expect(isDenied(pre('tu-a2', 'Bash', bashInput('echo a2'), env))).toBe(true);
     const other = runHook('pre-tool-enforcer.mjs', { session_id: 'other-session', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: bashInput('echo b1'), tool_use_id: 'tu-b1' }, env);
     expect(isDenied(other)).toBe(false);
+  });
+});
+
+describe('without a state file the Stop and SubagentStop hooks settle nothing', () => {
+  it('give the same output with the limit set as without it, and write no state file', () => {
+    expect(stop([], LIMIT(1)).output).toEqual(stop([], {}).output);
+    expect(subagentStop('ag-ns', LIMIT(1), []).output).toEqual(subagentStop('ag-ns', {}, []).output);
+    expect(existsSync(statePath())).toBe(false);
+  });
+
+  it('with a state file, a Stop still drops a bash record the host does not list', () => {
+    writeEntries([{ state: 'running', id: 'bg-gone', kind: 'bash', at: Date.now() }]);
+    stop([], LIMIT(3));
+    expect(entries()).toEqual([]);
   });
 });
 

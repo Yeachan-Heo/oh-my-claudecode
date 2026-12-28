@@ -595,6 +595,59 @@ describe('host-load-gate', () => {
     });
   });
 
+  describe('unreadable gate variables', () => {
+    const cleared = {
+      OMC_HOST_LOAD_GATE: undefined,
+      OMC_HOST_LOAD_GATE_DISABLED: undefined,
+      OMC_HOST_LOAD_THRESHOLD: undefined,
+      OMC_FREE_MEMORY_THRESHOLD: undefined,
+      OMC_MAX_SIBLING_SESSIONS: undefined,
+    };
+
+    function admitWithStderr(vars: Record<string, string | undefined>): ReturnType<typeof vi.spyOn> {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      withEnv({ ...cleared, ...vars }, () => {
+        expect(() => admitHostLoadForStart()).not.toThrow();
+      });
+      return errorSpy;
+    }
+
+    it('names an unknown OMC_HOST_LOAD_GATE value on stderr while the gate stays off', () => {
+      const errorSpy = admitWithStderr({ OMC_HOST_LOAD_GATE: 'enforced' });
+      try {
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy).toHaveBeenCalledWith(
+          'warning: host load gate: ignoring OMC_HOST_LOAD_GATE="enforced" (use off, warn or enforce)',
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('names an unreadable threshold on stderr', () => {
+      const errorSpy = admitWithStderr({ OMC_FREE_MEMORY_THRESHOLD: '2GB' });
+      try {
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy).toHaveBeenCalledWith(
+          'warning: host load gate: ignoring OMC_FREE_MEMORY_THRESHOLD="2GB" (use a non-negative whole number of MB)',
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('writes nothing for an unset variable, for off, or for 0', () => {
+      for (const vars of [{}, { OMC_HOST_LOAD_GATE: 'off' }, { OMC_HOST_LOAD_GATE: '0' }]) {
+        const errorSpy = admitWithStderr(vars);
+        try {
+          expect(errorSpy).not.toHaveBeenCalled();
+        } finally {
+          errorSpy.mockRestore();
+        }
+      }
+    });
+  });
+
   describe('integration with worker launch', () => {
     it('checkHostLoadGate is called before worker spawning', async () => {
       // Import the gate function to verify it's exported and can be imported

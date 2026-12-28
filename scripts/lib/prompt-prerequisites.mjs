@@ -1,6 +1,7 @@
 // Prompt prerequisites (promptPrerequisites.enabled: true in a raw config file). A prompt that starts a run (a mode in executionKeywords;
 // by default ralph and autopilot) saves the files and tool calls it names, once the hook has written the run's state. The requirements last
-// as long as the run's mode is active in the session. The PreToolUse hook advises before a blocking tool. It refuses only when the hook
+// as long as the run's mode is active in the session. The PreToolUse hook advises before a blocking tool and records nothing; the PostToolUse
+// hook records the progress of a call after it succeeded, so a refused or failed call never counts. It refuses only when the hook
 // dispatcher is rolled back for PreToolUse (OMC_HOOK_ROLLBACK) or off (OMC_HOOK_DISPATCHER=off), and only the first REFUSAL_LIMIT times per
 // session. Without the key nothing is written, and the hook loads the built package only when the session has a state file. A missing or
 // unreadable file never blocks. Every read and write of the state runs under the state file's mutation lock.
@@ -207,7 +208,8 @@ function readPlanGoals(file) {
 // finished before this run started, does not end this one.
 function ultragoalRunFinished(run, omcRoot) {
   const planAware = hasPlanId(run.plan_id) || String(process.env.OMC_JEV_STOP_PROGRESS ?? '').trim() === '1';
-  const file = join(ultragoalPlanDir(omcRoot, run.plan_id), 'goals.json');
+  const planDir = planAware ? ultragoalPlanDir(omcRoot, run.plan_id) : join(omcRoot, 'ultragoal');
+  const file = join(planDir, 'goals.json');
   if (!ultragoalPlanTerminal(readPlanGoals(file), planAware)) return false;
   const started = Date.parse(run.started_at);
   try {
@@ -249,9 +251,8 @@ function absoluteReadInput(toolInput, directory) {
   return key ? { ...toolInput, [key]: resolve(directory, toolInput[key]) } : toolInput;
 }
 
-// The decision and the progress of one call, run under the lock. The progress is recorded after the decision, so a blocking call is never
-// the one that satisfies the requirement it is judged by.
-function decideAndRecord({ dist, modeState, config, directory, sessionId, omcRoot, toolName, toolInput, loosen }) {
+// The decision for one call, run under the lock. It reads the progress saved so far and records nothing.
+function decide({ dist, modeState, config, directory, sessionId, omcRoot, toolName, toolInput, loosen }) {
   let state = dist.readPromptPrerequisiteState(directory, sessionId);
   if (!state?.active) return null;
   // The requirements belong to the run that set them. When none of its modes is active in this session any more, the run is over, and so are
@@ -278,14 +279,14 @@ function decideAndRecord({ dist, modeState, config, directory, sessionId, omcRoo
       verdict = { deny: null, advice: adviceText(toolName, remaining) };
     }
   }
-  dist.recordPromptPrerequisiteProgress(directory, sessionId, toolName, absoluteReadInput(toolInput, directory));
   return verdict;
 }
 
 /**
  * The PreToolUse check of one call. Returns null when the call is not concerned, else { deny, advice }: deny is a refusal reason, set only
  * when the dispatcher is rolled back for PreToolUse or off and the session has fewer than REFUSAL_LIMIT refusals; advice is a note for the
- * model for a blocking tool with open prerequisites otherwise. A lock that cannot be taken gives null: the call goes through.
+ * model for a blocking tool with open prerequisites otherwise. A lock that cannot be taken gives null: the call goes through. Nothing is
+ * recorded here: see recordPromptPrerequisiteProgressOnSuccess.
  */
 export async function checkPromptPrerequisites({ omcRoot, directory, sessionId, toolName, toolInput }) {
   const file = stateFileOf(omcRoot, sessionId);
@@ -302,8 +303,24 @@ export async function checkPromptPrerequisites({ omcRoot, directory, sessionId, 
   const cutover = await loadCutover();
   const loosen = cutover ? cutover.shouldLoosenOrdinaryEnforcement('PreToolUse') : true;
   const config = dist.getPromptPrerequisiteConfig({ promptPrerequisites: settings });
-  const locked = modeState.withStateFileMutationLock(file, () => decideAndRecord({
+  const locked = modeState.withStateFileMutationLock(file, () => decide({
     dist, modeState, config, directory, sessionId, omcRoot, toolName, toolInput, loosen,
   }));
   return locked.acquired ? locked.value ?? null : null;
+}
+
+/**
+ * The PostToolUse record of one call that succeeded. PostToolUse does not fire for a refused or failed call, so only a call that ran counts
+ * toward the requirements (a Read that read-budget refused does not). Saves the progress under the state file's lock. The caller checks that
+ * the state file exists before loading this module. A lock that cannot be taken records nothing.
+ */
+export async function recordPromptPrerequisiteProgressOnSuccess({ omcRoot, directory, sessionId, toolName, toolInput }) {
+  const file = stateFileOf(omcRoot, sessionId);
+  if (!file || !existsSync(file)) return;
+  const dist = await loadPrerequisites();
+  const modeState = dist ? await loadModeState() : null;
+  if (!dist || !modeState) return;
+  modeState.withStateFileMutationLock(file, () => {
+    dist.recordPromptPrerequisiteProgress(directory, sessionId, toolName, absoluteReadInput(toolInput, directory));
+  });
 }

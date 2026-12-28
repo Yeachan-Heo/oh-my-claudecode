@@ -623,6 +623,11 @@ cmd_review() {
         fi
     fi
 
+    # The read-only settings reach only the claude this review starts; one started by hand in the worktree has no restriction.
+    if [[ "$review_access" == readonly && ( "$no_claude" == "true" || "$no_tmux" == "true" ) ]]; then
+        log_warn "Claude was not started with the read-only settings; a claude you start by hand in this worktree is not restricted."
+    fi
+
     # A sandboxed backend whose Claude start is not confirmed is recorded as none with that note: the sandbox may still run.
     if [[ "$review_backend" == "cc-sandbox" || "$review_backend" == "container" ]] && [[ "$review_started" -ne 1 ]]; then
         review_backend=none

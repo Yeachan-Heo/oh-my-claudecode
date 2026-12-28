@@ -19,7 +19,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (197 Total)](#skills-197-total)
+- [Skills (198 Total)](#skills-198-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -140,6 +140,13 @@ If both configurations exist, **project-scoped takes precedence** over global:
 ```
 
 For configurable skill reviews in deep-interview, ralplan, and omc-review, see [Quality Gates Configuration](quality-gates-configuration.md).
+
+### Other config keys
+
+- `autoUpgradePrompt` (`.omc-config.json`, default `true`): standalone installs only. `false` makes the update notice passive: it says `To update later, run: omc update`. Marketplace installs ignore it.
+- `bashHistory` (`.omc-config.json`, default `true`): plugin only, not on Windows. Each Bash command that succeeds is appended to `~/.bash_history`. `false`, or `{ "enabled": false }`, stops it.
+- `teleport.symlinkNodeModules` (default `true`): `omc teleport` links the parent repository's `node_modules` into a new worktree when `package.json` matches; `false` installs the dependencies instead.
+- SDK sessions only (`createOmcSession`): `permissions.allowBash`, `permissions.allowEdit` and `permissions.allowWrite` leave their tool out of the pre-approved list when `false`. `features.continuationEnforcement` and `features.autoContextInjection` (both on by default) leave out the continuation prompt and the project context files of the system prompt when `false`. Claude Code ignores all of them. `features.lspTools` is described in [TOOLS.md](TOOLS.md#lsp).
 
 ### Environment Variables
 
@@ -1033,6 +1040,7 @@ OMC_INFER=1 omc infer list --json
 
 ### `omc team` (CLI runtime surface)
 
+- `--auto-merge` (same as `OMC_TEAMS_AUTO_MERGE=1`) enables per-commit auto-merge to the leader branch and auto-rebase of the other workers. Each worker runs in its own git worktree on `omc-team/<team>/<worker>`; a burst of commits coalesces into one merge of HEAD. The leader branch must not be `main` or `master`, and a detached HEAD is refused.
 - With `OMC_SANDBOX_MODE` set, a team worker whose CLI cannot enforce that sandbox refuses to start with an error naming the CLI and the mode; only Codex enforces it. Under `workspace-write`, Codex may write to its working directory and, when the team state directory lies outside it, to that directory (granted with `--add-dir`). No git directory is granted, so a worker cannot commit from its sandbox. With auto-merge, the leader process commits the worker's pending work from a poller (Codex has no commit hook); without auto-merge nothing commits it, and the work stays in the worker's worktree for the leader or the user. A team that combines `OMC_SANDBOX_MODE=workspace-write` with `OMC_TEAM_PR_FLOW=1` or `OMC_TEAM_STACK_BASE=1` refuses to start a Codex worker that gets a worktree, with an error naming the switches.
 
 ```bash
@@ -1221,6 +1229,7 @@ omc session export <id> --format md --out session.md
 - `turns` prints one line per user turn with tool calls and response characters
 - `usage` sums input, output, and cache tokens per model; a repeated message id counts once, with its last row
 - `usage --cost` adds the cost at list prices (`OMC_PRICING_FILE`, else the bundled table); it is not a bill. Each model is named with its provider from the provider profiles file: the one profile whose `models.*.id` is that model, `ambiguous` when several profiles name it, `Anthropic` for a `claude-` id that no profile names, else `unknown`. Only profile names and model ids are read, never keys. An unreadable or invalid profiles file gives `unknown` for every model and one warning; a missing file is no profiles. The cost counts the same rows as the token sums: the last row of each message id
+- `usage --cost` also prints `hook context: N characters` per session: the characters of the hook text that entered the context, counted from the `content` of a `hook_success` and the `hook_additional_context` strings of the session and its subagent transcripts. It is a character count, not tokens or money, and it is 0 when the session has no hook attachment. Without `--cost` the output does not change.
 - `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
 - `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
 - `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out of `timeline`, `turns`, `usage` and `compare`; `export` reads the main transcript only
@@ -1242,7 +1251,7 @@ omc memory recall-log [--tail [count]]
 
 ### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
 
-With the switch on for the project (`omc-setup` asks; `auto-memory.mjs consent on|off` saves the answer for the project of the directory; `OMC_AUTO_MEMORY=1` turns it on for every project, `=0` or `false` off for all), a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call, so at most 9 model calls a day per project (a git repository, its worktrees and its subdirectories are one project). SessionStart starts a rebuild in the background (a main session's startup or resume only, at most one run per local day and project) and injects the summary as the `[AUTO MEMORY]` block. The default background backend is the `claude` child process, and `security.disableExternalLLM` does not change that call. `OMC_BACKGROUND_BACKEND=endpoint` sends the calls to the endpoint profiles instead: under the switch a remote profile is refused, and a `localhost`, `127.0.0.1` or `[::1]` profile is used.
+With the switch on for the project (`omc-setup` asks; `auto-memory.mjs consent on|off` saves the answer for the project of the directory; `OMC_AUTO_MEMORY=1` turns it on for every project, `=0` or `false` off for all), a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call, so at most 9 model calls a day per project (a git repository, its worktrees and its subdirectories are one project). SessionStart starts a rebuild in the background (a main session's startup or resume only, at most one run per local day and project) and injects the summary as the `[AUTO MEMORY]` block. The default background backend is the `claude` child process, and `security.disableExternalLLM` does not change that call. `OMC_BACKGROUND_BACKEND=endpoint` sends the calls to the endpoint profiles instead: under the switch a remote primary profile is refused, and a remote fallback profile is left out; a `localhost`, `127.0.0.1` or `[::1]` primary is used.
 
 - `rebuild [--limit N]` runs one rebuild of this project now. `--limit` is from 1 to 8 (default 8). While the switch is off it exits with code 2 before it starts anything.
 - `gaps` lists the sessions the next rebuild would read (the preview; `omc-setup` shows it before the question).
@@ -1839,7 +1848,7 @@ OMC_CRON=1 omc cron remove disk
 
 ### `omc board` (opt-in)
 
-Off unless `OMC_BOARD=1`: the command is not registered otherwise. A board is a task list under the project's OMC state root (`state/board/tasks/`) that named workers claim, finish and hand back. A board folder that git tracks is refused. Each command prints one line, or JSON with `--json`; a refusal exits 1. Tokens are printed once, by `claim`, and never by `list`.
+Off unless `OMC_BOARD=1`: the command is not registered otherwise. A board is a task list under the project's OMC state root (`state/board/tasks/`) that named workers claim, finish and hand back. A board folder that git tracks is refused. Commands print text lines, or JSON with `--json` (`run` has no `--json`); a refusal exits 1. Tokens are printed once, by `claim`, and never by `list`.
 
 ```bash
 omc board add "fix the parser" [--after <id>] [--verify <cmd>]
@@ -1867,6 +1876,7 @@ omc board run --max-usd <n> [--yes]
 - The claim is renewed every 5 minutes. If a renewal fails, the session is killed and the task is left unfinished.
 - After a session, the dispatcher itself runs the task's verify command in the project folder, with your rights and without a sandbox. That command runs code the session may have changed. A task without a verify command is finished as "submitted, not verified".
 - `SIGHUP`, `SIGINT` and `SIGTERM` kill the session, release the task and exit with 128 plus the signal number. Closing the terminal stops a run also when it was started with `nohup`: the run installs its own `SIGHUP` listener.
+- A signal that arrives while the verify command runs takes effect when the command ends: its result is ignored and the task is released, with no attempt counted.
 - Risk: a run edits the project, runs whatever Bash commands the project's and local rules allow, and runs its verify commands with your rights. Keep the budget small and read the diff afterwards.
 
 ### Non-interactive automation and CI/CD
@@ -1939,9 +1949,9 @@ Exit codes: 0 when the command ran, 1 when the controller refused the step, 4 wh
 
 ### `omc review plan`
 
-`omc review plan [--base REF] [--max-units N] [--json] [--out FILE]` splits the change against the base into review units. It is read-only and reads git.
+`omc review plan [--base REF] [--max-units N] [--json] [--out FILE]` splits the change against the base into review units. It reads git and changes nothing, except the file named by `--out`.
 
-With `OMC_REVIEW_SUGGEST_UNITS=1` the plan also says whether the change is too large for one reader: `suggestUnits` is `true` at 30 or more changed files or 1500 or more changed lines, and `extraPasses` is two per unit. Unset, these keys are absent. The review skill (`skills/review/SKILL.md`) splits the review only when you agree.
+With `OMC_REVIEW_SUGGEST_UNITS=1` the plan also says whether the change is too large for one reader: `suggestUnits` is `true` at 30 or more included changed files or 1500 or more changed lines in them, and `extraPasses` is then two per unit, else 0. Excluded files (lockfiles, binary, generated, vendored, unreadable and OMC state files) are not counted. Unset, these keys are absent. The review skill (`skills/review/SKILL.md`) splits the review only when you agree.
 
 ## CLI Commands: policy and secrets
 
@@ -2207,7 +2217,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (197 Total)
+## Skills (198 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -2356,6 +2366,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `project-journey`         | Project history report, weekly chapters and local year review from commits and owner sessions | `/oh-my-claudecode:project-journey`         |
 | `project-session-manager` | Manage isolated development environments (git worktrees + tmux)                | `/oh-my-claudecode:project-session-manager` |
 | `prompt-craft`            | Prompt-writing rules and a probe that measures how much of a tool prompt its schema implies | `/oh-my-claudecode:prompt-craft` |
+| `provider-add`            | Manual: connects a model provider (link, JSON file or local server) by preview, consent, write, proxy start and one paid smoke test; the user sets the key outside the chat | `/oh-my-claudecode:provider-add` |
 | `psm`                     | Deprecated compatibility alias for `project-session-manager`                    | `/oh-my-claudecode:psm`                     |
 | `ralph`                   | Persistence loop until verified completion                                     | `/oh-my-claudecode:ralph`                   |
 | `ralplan`                 | Consensus planning entrypoint                                                   | `/oh-my-claudecode:ralplan`                 |
@@ -3191,14 +3202,14 @@ Off unless `OMC_PR_WATCH=1`. `omc pr-watch add <pr> [--session id] [--role r]` w
 
 ### Review consent (`psm approve`)
 
-Off unless `OMC_PSM_PR_CONSENT=1` is set for `psm.sh` (the `project-session-manager` skill). With it on, a pull request that is not from a collaborator of the repository, or that the precheck flags, is reviewed read-only unless the user has approved its exact commit and author. A collaborator's pull request that the precheck does not flag is not gated.
+Off unless `OMC_PSM_PR_CONSENT=1` is set for `psm.sh` (the `project-session-manager` skill). With it on, a pull request that is not from a collaborator of the repository, or that the precheck flags, is reviewed read-only unless the user has approved its exact commit and author. A pull request from a branch of the same repository by an owner, member or collaborator that the precheck does not flag is not gated; a pull request from a fork is always gated. The read-only limits of step 1 apply only to the Claude session that `psm.sh` starts. With `--no-claude`, `--no-tmux` or no working tmux none is started, and a `claude` you start yourself in that worktree has none of these limits and loads the pull request's project settings.
 
 1. `OMC_PSM_PR_CONSENT=1 bash <skill directory>/psm.sh review "<repo>#<number>"` runs the precheck, fetches the pull request and creates the review worktree. Without consent the review is read-only: Claude gets only `Read`, `Grep` and `Glob`, no shell, no MCP server and no OMC hooks, and the diff is in `.psm/pr.diff`. No code from the pull request runs.
 2. `psm.sh` prints the head SHA, the precheck reason codes and the approve command, in this form: `OMC_PSM_PR_CONSENT=1 bash <full path to psm.sh> approve "<repo>#<number>" --sha "<40-character SHA>"`.
 3. After checking the pull request, the user types that command in their own terminal. `approve` needs a terminal on stdin, so a pipe or a closed input records nothing. This does not stop a model that has a shell: it can open its own terminal (for example with `tmux`) or append the record to the file itself. `approve` refuses when the pull request head is no longer that SHA, shows the author login and asks `[y/N]`.
 4. A yes appends one line to `~/.psm/review-consents.jsonl`: repository, pull request, SHA, author login and time. A later `review` of that exact commit by that author runs with the consent; the execution boundary is then set by `OMC_PSM_REVIEW_SANDBOX` as usual. A new commit needs a new consent.
 
-The review worktree and its branch are reset to the registered head only when they hold nothing else. If either holds a commit that is not that head, the review stops and removes nothing; `psm.sh` prints the git commands that keep those commits.
+The review worktree and its branch are reset to the registered head only when they hold nothing else. If either holds a commit that is not that head, the review stops and removes nothing; `psm.sh` prints the git commands that keep those commits. Ignored `node_modules` at any depth, and `dist`, `build`, `coverage`, `.turbo`, `.next` and `.omc` at the root, are not user work: git removes them with the worktree.
 
 With the switch on: the review steps 4, 7 and 8 of `SKILL.md` refuse to run (exit 4), so the review goes through `psm.sh review`. `OMC_PSM_REVIEW_ACK` does not apply. `PSM_SKIP_PERMISSIONS=1` is refused for a review without consent.
 

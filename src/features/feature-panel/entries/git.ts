@@ -206,7 +206,7 @@ const file: GroupFile = {
       id: 'pr-watch',
       group: 'git',
       title: 'Wake the session on PR comments',
-      summary: 'Watches the PRs you add with omc pr-watch add and wakes the session on a new review or comment.',
+      summary: 'Plugin only. Watches the PRs you add with omc pr-watch add and wakes the session on a new review or comment.',
       switch: { kind: 'env', env: 'OMC_PR_WATCH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [

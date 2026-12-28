@@ -448,6 +448,70 @@ assert_equals "refuse config.lock: no PR branch is left in the clone" "no" "$(br
 assert_equals "refuse config.lock: extensions.worktreeConfig is not set" "no" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
 
 echo ""
+echo "=== a PR tree that tracks .psm/ is refused before the review context is written ==="
+
+case_dir="$(new_case "tracked-psm")"
+make_pr_repo "$case_dir"
+seed="${case_dir}/seed"
+mkdir -p "${seed}/.psm"
+echo 'tracked by the PR' > "${seed}/.psm/review.md"
+git -C "$seed" add .psm
+git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m 'PR tracks .psm'
+git -C "$seed" push -q "${case_dir}/origin.git" HEAD:refs/pull/1/head
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "tracked .psm: the worktree function fails" "1" "$rc"
+assert_contains "tracked .psm: the result is the refusal" "error|This PR tracks files under .psm/; review refused." "$out"
+assert_equals "tracked .psm: no worktree is left" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+assert_equals "tracked .psm: no PR branch is left in the clone" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
+
+echo ""
+echo "=== a smudge filter with a relative command is refused before the worktree is added ==="
+
+case_dir="$(new_case "relative-filter")"
+make_pr_repo "$case_dir"
+seed="${case_dir}/seed"
+printf 'pr.txt filter=rel\n' > "${seed}/.gitattributes"
+printf '#!/bin/sh\ntouch "%s"\ncat\n' "${case_dir}/filter-ran" > "${seed}/smudge.sh"
+git -C "$seed" add .gitattributes smudge.sh
+git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m 'PR with a filter'
+git -C "$seed" push -q "${case_dir}/origin.git" HEAD:refs/pull/1/head
+git -C "${case_dir}/local" config filter.rel.smudge "sh ./smudge.sh"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "relative filter: the worktree function fails" "1" "$rc"
+assert_contains "relative filter: the result is the refusal" "error|A git filter uses a relative path and would run code from the PR; review refused." "$out"
+assert_equals "relative filter: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+assert_equals "relative filter: no PR branch is fetched" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
+assert_equals "relative filter: the filter does not run" "no" "$(exists "${case_dir}/filter-ran")"
+
+case_dir="$(new_case "absolute-filter")"
+make_pr_repo "$case_dir"
+git -C "${case_dir}/local" config filter.rel.smudge "/bin/cat"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "absolute filter: the worktree function succeeds" "0" "$rc"
+assert_contains "absolute filter: the result is a created record" "created|" "$out"
+
+echo ""
 echo "=== psm.sh review: #1 from the clone reads example/demo; no_claude decides whether claude is sent ==="
 
 case_dir="$(new_case "ref-from-clone")"

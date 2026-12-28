@@ -74,6 +74,8 @@ export interface LiveRest {
   unanswered: string | null;
   /** True: the greeting was not spoken. */
   opening: boolean;
+  /** True: the callee did not hear the last reply, which the next turn says again. Set only when true. */
+  unheard?: boolean;
 }
 
 /** The live session of a fast or stream call: the claude process and the line of the call, held by this process. */
@@ -151,6 +153,8 @@ export interface ConsultInput {
   heard: string | null;
   /** True for the first line of a call, when it has just been answered. Defaults to heard === null. */
   opening?: boolean;
+  /** What the callee heard of the agent's last reply, when it was cut or not heard: '' = nothing. Undefined when there was no such reply. */
+  previousHeard?: string;
   policy: CallPolicy;
   /** The owner's standing instructions. Set only on a turn of a call that fell back to classic from a live mode. */
   instructions?: string;
@@ -351,7 +355,7 @@ export class CallManager implements LiveCallWriter {
   }
 
   /** The callee's words go to the agent, which writes the line. Writes no agent line: the caller decides when it is written. */
-  private async draft(callId: string, heard: string | null, opening: boolean): Promise<string> {
+  private async draft(callId: string, heard: string | null, opening: boolean, previousHeard?: string): Promise<string> {
     let record = this.speakable(callId);
     // The prompt adds the callee's words after the transcript, so the transcript passed on is the one before them.
     const before = record.transcript;
@@ -363,6 +367,7 @@ export class CallManager implements LiveCallWriter {
       transcript: before,
       heard,
       opening,
+      previousHeard,
       policy: record.policy,
       instructions: this.instructionsOf(record),
     });
@@ -399,11 +404,13 @@ export class CallManager implements LiveCallWriter {
    * Starts the call's turn in the background, unless one is already running or waiting to be taken: a repeated webhook starts
    * no second turn. The promise settles once the turn has an outcome and never rejects.
    */
-  startTurn(callId: string, heard: string | null): Promise<void> {
+  startTurn(callId: string, heard: string | null, previousHeard?: string): Promise<void> {
     const current = this.turns.get(callId);
     if (current !== undefined) return current.done;
     const turn: Turn = { done: Promise.resolve() };
-    turn.done = withTurnLimit(this.draft(callId, heard, heard === null), this.turnLimitMs).then(
+    // A turn that says again a reply the callee missed is not an opening, even when it has no callee line.
+    const opening = heard === null && previousHeard === undefined;
+    turn.done = withTurnLimit(this.draft(callId, heard, opening, previousHeard), this.turnLimitMs).then(
       (spoken) => {
         turn.outcome = { spoken };
       },
@@ -550,7 +557,7 @@ export class CallManager implements LiveCallWriter {
 
   /**
    * Moves a live call to classic. One write sets the mode, the fallback and the lines the live session left behind. Then a turn
-   * starts: with the unanswered callee line, or as the opening when the greeting was not spoken. Otherwise the call only listens.
+   * starts: with the unanswered callee line, or as the opening when the greeting was not spoken, or, when the callee did not hear the last reply, to say it again. Otherwise the call only listens.
    * A call that is not fast, or has ended, is returned unchanged.
    */
   fallBackToClassic(callId: string, cause: string): CallRecord {
@@ -565,8 +572,11 @@ export class CallManager implements LiveCallWriter {
       silentRounds: 0,
       transcript: [...record.transcript, ...toUtterances(rest.lines, at)],
     });
-    if (rest.unanswered !== null) void this.startTurn(callId, rest.unanswered);
+    // A reply the callee did not hear is said again: the turn is told so, with the unanswered line or alone.
+    const previousHeard = rest.unheard === true ? '' : undefined;
+    if (rest.unanswered !== null) void this.startTurn(callId, rest.unanswered, previousHeard);
     else if (rest.opening) void this.startTurn(callId, null);
+    else if (previousHeard !== undefined) void this.startTurn(callId, null, previousHeard);
     return next;
   }
 

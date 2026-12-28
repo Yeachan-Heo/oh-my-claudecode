@@ -9,7 +9,7 @@
 
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { findOnPath } from '../../../scripts/lib/browser-detect.mjs';
 import { commandInvocation } from '../../../scripts/lib/windows-shim.mjs';
 import { killProcessTreeSync } from '../../platform/process-utils.js';
@@ -142,11 +142,16 @@ function shellOf(env: NodeJS.ProcessEnv, loaded: ReadonlyMap<string, string>): N
   return shell;
 }
 
+/**
+ * The project settings files of the directory the command runs in. In the home directory the shared file is the user's own
+ * settings.json, so it is not read as a project file.
+ */
 function projectFiles(deps: DiagnoseDeps): Files['project'] {
-  return [
-    { label: LOCAL_SETTINGS, obj: jsonObject(join(deps.cwd, LOCAL_SETTINGS)) },
-    { label: SHARED_SETTINGS, obj: jsonObject(join(deps.cwd, SHARED_SETTINGS)) },
-  ];
+  const user = resolve(getClaudeConfigDir(), USER_SETTINGS);
+  return [LOCAL_SETTINGS, SHARED_SETTINGS]
+    .map((label) => ({ label, path: resolve(deps.cwd, label) }))
+    .filter((file) => file.path !== user)
+    .map((file) => ({ label: file.label, obj: jsonObject(file.path) }));
 }
 
 /** The project files are read only for a feature that the session uses: omc commands read the shell and settings.json, not them. */
@@ -211,6 +216,14 @@ function originOf(found: Found): string {
   }
 }
 
+/**
+ * Whether a found value is the layer that gives the state: the same source, or a project file that holds the shell's value too,
+ * which lookupOf reports as the project's.
+ */
+function decidesState(found: Found, source: Source): boolean {
+  return found.source === source || (found.source === 'project' && source === 'shell');
+}
+
 function needContextOf(run: Run): NeedContext {
   return {
     envValue(name) {
@@ -238,7 +251,7 @@ function stateFindings(run: Run): Finding[] {
   const { entry, view } = run;
   const name = variableOf(entry.switch);
   const found = name === undefined ? undefined : lookupOf(run.files, name);
-  const origin = found === undefined ? SOURCE_TEXT[view.source] : originOf(found);
+  const origin = found === undefined || !decidesState(found, view.source) ? SOURCE_TEXT[view.source] : originOf(found);
   const mode = view.mode === undefined ? '' : `, mode ${view.mode}`;
   switch (view.state) {
     case 'on':
@@ -287,12 +300,12 @@ function conflictFindings(run: Run, name: string): Finding[] {
   const out: Finding[] = [];
   if (found !== undefined && found.source !== 'settings' && user !== undefined && !sameValue(found.value, user.value)) {
     if (found.source === 'shell') {
-      out.push(
-        problem(
-          `${name} is set in the shell and overrides a different value in settings.json.`,
-          `Remove ${name} from the shell, then start a new terminal and Claude Code session. A session that is already running keeps the value it started with.`,
-        ),
-      );
+      // A Claude Code session gets the env of settings.json when it starts, so after a change its shell still holds the old value.
+      const step =
+        files.shell.CLAUDECODE === '1'
+          ? 'This session still holds the old value; start a new session.'
+          : `Remove ${name} from the shell, then start a new terminal and Claude Code session. A session that is already running keeps the value it started with.`;
+      out.push(problem(`${name} is set in the shell and overrides a different value in settings.json.`, step));
     } else {
       const where = whereOf(found);
       out.push(
@@ -327,8 +340,8 @@ function keptUnderDisableOmc(hook: string, files: Files): boolean {
 
 /** One unknown finding for hooks that are switched off: the part of the feature that runs in hooks will not work. */
 function hookOff(entry: FeatureEntry, names: readonly string[], cause: string, step: string): Finding {
-  const which = names.length > 0 ? `the hooks ${names.join(', ')}` : 'its hooks';
-  return unknown(`${cause}, so ${which} do not run. The part of ${entry.title} that runs in hooks will not work.`, step);
+  if (names.length === 0) return unknown(`${cause}. If ${entry.title} uses hooks, that part will not run.`, step);
+  return unknown(`${cause}, so the hooks ${names.join(', ')} do not run. The part of ${entry.title} that runs in hooks will not work.`, step);
 }
 
 /**
@@ -359,7 +372,10 @@ function hookFindings(run: Run): Finding[] {
   }
 
   const skip = lookupOf(files, 'OMC_SKIP_HOOKS');
-  if (skip !== undefined && typeof skip.value === 'string' && hooks.length > 0) {
+  if (skip !== undefined && typeof skip.value === 'string' && skip.value.trim() !== '') {
+    if (hooks.length === 0) {
+      out.push(unknown('OMC_SKIP_HOOKS is set; the panel does not know which hooks belong to this feature.'));
+    }
     const tokens = skip.value.split(',').map((token) => token.trim());
     const matched = hooks.filter((hook) => tokens.includes(hook));
     if (matched.length > 0) {
@@ -576,6 +592,13 @@ function needFindings(run: Run): Finding[] {
       if (need.check !== undefined) out.push(...checkFindings(run, need.check));
       continue;
     }
+    if (need.kind === 'any' && leafNeeds(need).some((leaf) => leaf.kind === 'command')) {
+      // The panel never sees a command as met, so an `any` with one is not known to be missing: the command may hold it.
+      for (const sentence of missingNeeds([need], needContextOf(run))) {
+        out.push(unknown(sentence, stepOf(need, run.entry.surface, sentence)));
+      }
+      continue;
+    }
     for (const sentence of missingNeeds([need], needContextOf(run))) {
       out.push(problem(sentence, stepOf(need, run.entry.surface, sentence)));
     }
@@ -645,7 +668,14 @@ export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: D
 
   const shell = shellOf(deps.env, ctx.loadedFromSettings);
   const model = loadPanelWith({ ...deps, env: shell });
-  if (model.problem !== undefined) {
+  // A broken project settings file is a problem for a session feature; a command-line feature reads no project file.
+  const brokenProjectFile =
+    entry.surface !== 'cli' &&
+    [LOCAL_SETTINGS, SHARED_SETTINGS].some((label) => {
+      const path = resolve(deps.cwd, label);
+      return existsSync(path) && jsonObject(path) === undefined;
+    });
+  if (model.problem !== undefined || brokenProjectFile) {
     return [
       problem(
         'A settings file cannot be read, so the feature cannot be diagnosed yet.',

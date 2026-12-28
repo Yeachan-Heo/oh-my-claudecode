@@ -109,7 +109,7 @@ function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive, w
   }
   if (verdict.verdict !== 'BLOCKED') return null;
   if (reentry) {
-    return release('[OMC] finalize: this stop follows a finalize block and is released. Run `omc finalize check`.');
+    return release('[OMC] finalize: this stop follows a finalize block, so finalize does not block it again. Run `omc finalize check`.');
   }
 
   const head = gitHead(directory);

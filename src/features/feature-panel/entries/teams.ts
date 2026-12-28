@@ -47,7 +47,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'less-context',
         when: 'on',
-        text: 'With OMC_TEAM_WORKER set, SessionStart skips the wiki index, auto memory, observation index, version drift, update and HUD checks, ralph restore, pending tasks, wishes and the what\'s-new notice. Project memory, notepad and guards stay.',
+        text: 'With OMC_TEAM_WORKER set, SessionStart skips the wiki index, auto memory, observation index, version drift, update and HUD checks, ralph restore, pending tasks, wishes, the what\'s-new notice and the startup codebase map. Project memory, notepad and guards stay.',
       },
     ],
     surface: 'session',
@@ -1306,7 +1306,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAMS_REQUIRE_MENTION',
     feature: 'teams',
     title: 'Require a mention in Teams groups',
-    summary: 'Group messages reach the bot only when they mention it; 0 or false lets every group message in.',
+    summary: 'Group messages reach the bot only when they mention it; 0 or false lets allowed senders in without a mention.',
     // notifications/platforms/teams.ts teamsSettings: unset, or any value but 0 and false, requires the mention
     switch: { kind: 'env', env: 'OMC_TEAMS_REQUIRE_MENTION', on: '1', off: '0', onAlso: ['true'], offAlso: ['false'] },
     whenUnset: { state: 'on' },
@@ -1314,7 +1314,7 @@ const settings: SettingEntry[] = [
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'Group messages from anyone reach the bot, not only those that mention it.',
+        text: 'Group and channel messages from senders in OMC_TEAMS_ALLOWED_USERS or the pairing file reach the bot without a mention; other senders stay refused. Direct messages are not affected.',
       },
     ],
   },

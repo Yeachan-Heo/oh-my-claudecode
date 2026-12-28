@@ -146,6 +146,16 @@ describe('keyword-detector task-size filter (taskSizeDetection.enabled)', () => 
     }
   });
 
+  it('starts autopilot after force: on the first or a later line, and not after a bare autopilot', { timeout: SLOW }, () => {
+    const sb = sandbox();
+    const bare = runHook(sb, 'autopilot update the docs typo');
+    expect(autopilotStateFiles(sb, bare.session)).toEqual([]);
+    for (const prompt of ['force: autopilot update the docs typo', 'Task:\nforce: autopilot update the docs typo']) {
+      const run = runHook(sb, prompt);
+      expect(autopilotStateFiles(sb, run.session)).toHaveLength(1);
+    }
+  });
+
   it('runs autopilot for a prompt above the small limit', { timeout: SLOW }, () => {
     const sb = sandbox();
     writeProjectConfig(sb, { taskSizeDetection: { enabled: true } });

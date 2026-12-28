@@ -74,6 +74,16 @@ function modeOnSample(): { feature: string; env: string; on: string } {
   throw new Error('the registry has no env switch whose on value is one of its modes');
 }
 
+/** A sub-switch of a feature that is an env switch with at least two modes: its feature, its name and its modes. */
+function modeSettingSample(): { feature: string; name: string; modes: string[] } {
+  for (const setting of REGISTRY.settings) {
+    if (setting.kind !== 'option' || setting.switch.kind !== 'env') continue;
+    const modes = (setting.switch.modes ?? []).map((mode) => mode.value);
+    if (modes.length >= 2) return { feature: setting.feature, name: setting.name, modes };
+  }
+  throw new Error('the registry has no option with two modes');
+}
+
 /** A setting that the user types: the command must refuse to write it. */
 function valueSetting(): { feature: string; name: string } {
   const setting = REGISTRY.settings.find((candidate) => candidate.kind === 'value');
@@ -258,6 +268,18 @@ describe('omc features', () => {
       stdout = [];
       await run('show', 'jev', '--json');
       expect(stdout.join('\n')).toContain(jev.switch.howTo);
+    });
+
+    it('show of a sub-switch with modes gives its source, its modes, and the modes in its change line', async () => {
+      const sample = modeSettingSample();
+      process.env[sample.name] = sample.modes[0];
+      await run('show', sample.feature);
+      expect(exitCodeNow()).toBe(0);
+      const text = stdout.join('\n');
+      expect(text).toContain(`  ${sample.name}: on, from the shell`);
+      expect(text).toContain(`Mode: ${sample.modes[0]}`);
+      expect(text).toContain(`Modes: ${sample.modes[0]} (`);
+      expect(text).toContain(`Change: omc features set ${sample.feature} ${sample.name} on|off|${sample.modes.join('|')}`);
     });
 
     it('show --json leaves out every revision', async () => {
@@ -808,6 +830,14 @@ describe('omc features', () => {
       expect(exitCodeNow()).toBe(0);
       expect(stdout.join('\n')).toContain('saved to settings.json: OMC_TELEGRAM removed.');
       expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: {} });
+    });
+
+    it('reset previews the code default that the report uses, with the note about the lists', async () => {
+      await run('reset', 'homeassistant');
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain(
+        'Default after reset: off. Also on when homeassistant is listed in OMC_CHANNEL_SOURCES or OMC_ENABLE_TOOLS.',
+      );
     });
 
     it('set writes an option, unset removes it, and the other keys stay', async () => {

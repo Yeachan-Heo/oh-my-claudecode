@@ -97,8 +97,11 @@ describe('parseTeamArgs with a worker limit', () => {
     );
   });
 
-  it('rejects the default of 3 workers when the limit is 2', () => {
-    expect(() => parseTeamArgs(['--task', 'x'], 'claude', 2)).toThrow('Total worker count 3 exceeds maximum 2.');
+  it('starts without a count at the limit when the limit is below the default of 3', () => {
+    const two = parseTeamArgs(['--task', 'x'], 'claude', 2);
+    expect(two.workerCount).toBe(2);
+    expect(two.agentTypes).toHaveLength(2);
+    expect(parseTeamArgs(['--task', 'x'], 'claude', 1).workerCount).toBe(1);
   });
 
   it('accepts a count equal to the limit', () => {

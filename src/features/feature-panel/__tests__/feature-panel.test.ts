@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isAdapterActivated, platformAdapter, platformSwitchName } from '../../../notifications/platforms/registry.js';
 import { ADAPTERS } from '../adapters/index.js';
 import { FEATURE_REGISTRY, buildRegistry, loadedBySettings, variableOf } from '../registry.js';
-import { loadPanelWith, type PanelDeps } from '../panel.js';
+import { applyChangesWith, keepersOf, loadPanelWith, type PanelDeps } from '../panel.js';
 import type { FeatureEntry, FeatureView, GroupFile, SettingEntry, Source, ViewState } from '../types.js';
 
 // The reader's answer is set by each test. `null` means the reader does not know.
@@ -453,5 +453,203 @@ describe('security switches that OMC_SECURITY=strict forces on', () => {
     });
     expect(viewWith(id, {})).toMatchObject({ state: 'off' });
     expect(viewWith(id, { OMC_SECURITY: 'off' })).toMatchObject({ state: 'off' });
+  });
+});
+
+describe('a project settings file that cannot be read', () => {
+  const registry = buildRegistry(sampleFiles([sampleFeature('panel-switch', 'OMC_PANEL_SWITCH')]));
+
+  let home: string;
+  let project: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-broken-project-panel-'));
+    project = join(home, 'project');
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  it('is not a problem of the panel: the switch shows a note, and a change still applies', async () => {
+    writeFileSync(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_PANEL_SWITCH: '1' } }));
+    // A trailing comma makes the project file invalid JSON.
+    writeFileSync(join(project, '.claude', 'settings.local.json'), '{ "env": { "OMC_OTHER": "1", } }');
+    const deps: PanelDeps = { registry, env: {}, cwd: project, home, adapters: ADAPTERS };
+    const model = loadPanelWith(deps);
+    expect(model.problem).toBeUndefined();
+    const view = model.features.find((candidate) => candidate.id === 'panel-switch');
+    expect(view).toMatchObject({
+      state: 'on',
+      source: 'settings',
+      note: expect.stringContaining('A project settings file cannot be read'),
+    });
+    const [result] = await applyChangesWith(deps, [
+      { target: { feature: 'panel-switch' }, to: 'off', expected: view?.revision ?? '' },
+    ]);
+    expect(result).toMatchObject({ status: 'changed' });
+    expect(JSON.parse(readFileSync(join(home, 'claude', 'settings.json'), 'utf8'))).toMatchObject({
+      env: { OMC_PANEL_SWITCH: '0' },
+    });
+  });
+});
+
+describe('a project directory that is the home directory', () => {
+  const registry = buildRegistry(sampleFiles([sampleFeature('home-switch', 'OMC_HOME_SWITCH')]));
+
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-home-project-panel-'));
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  it('reads the user settings file as the user file, not as a project file', () => {
+    writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_HOME_SWITCH: '1' } }));
+    const view = loadPanelWith({ registry, env: {}, cwd: home, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === 'home-switch',
+    );
+    expect(view).toMatchObject({ state: 'on', source: 'settings' });
+  });
+});
+
+describe('a tool group named in capitals', () => {
+  const tool: FeatureEntry = {
+    ...sampleFeature('ssh-tool', undefined),
+    switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'ssh' },
+  };
+  const registry = buildRegistry(sampleFiles([tool]));
+
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-tool-case-panel-'));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  const viewWith = (env: NodeJS.ProcessEnv): FeatureView | undefined =>
+    loadPanelWith({ registry, env, cwd: home, home, adapters: ADAPTERS }).features.find((candidate) => candidate.id === 'ssh-tool');
+
+  it('is off when OMC_DISABLE_TOOLS names it in capitals, as the tool registry reads it', () => {
+    expect(viewWith({ OMC_DISABLE_TOOLS: 'SSH' })).toMatchObject({ state: 'off', note: 'Turned off by OMC_DISABLE_TOOLS.' });
+  });
+
+  it('is on when OMC_ENABLE_TOOLS names it in capitals', () => {
+    expect(viewWith({ OMC_ENABLE_TOOLS: 'SSH' })).toMatchObject({ state: 'on' });
+  });
+});
+
+describe('keepers and refusals that name the layer', () => {
+  const registry = buildRegistry(sampleFiles([sampleFeature('multi', 'OMC_MULTI'), sampleFeature('stored', 'OMC_STORED')]));
+
+  let home: string;
+  let project: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-layers-panel-'));
+    project = join(home, 'project');
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  it('names every layer that holds the state, in the order the layers win', () => {
+    writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_MULTI: '1' } }));
+    writeFileSync(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_MULTI: '1' } }));
+    const deps: PanelDeps = { registry, env: { OMC_MULTI: '1' }, cwd: project, home, adapters: ADAPTERS };
+    expect(keepersOf(deps, { feature: 'multi' }, 'off')).toEqual([
+      { name: 'OMC_MULTI=1', source: 'shell' },
+      { name: 'OMC_MULTI=1', source: 'project' },
+      { name: 'OMC_MULTI=1', source: 'settings', command: 'omc features disable multi' },
+    ]);
+  });
+
+  it('replaces a value in settings.json when only the shell value is custom', async () => {
+    writeFileSync(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_STORED: '1' } }));
+    const deps: PanelDeps = { registry, env: { OMC_STORED: 'false' }, cwd: project, home, adapters: ADAPTERS };
+    const view = loadPanelWith(deps).features.find((candidate) => candidate.id === 'stored');
+    expect(view).toMatchObject({ state: 'custom', source: 'shell' });
+    const [result] = await applyChangesWith(deps, [{ target: { feature: 'stored' }, to: 'off', expected: view?.revision ?? '' }]);
+    expect(result).toMatchObject({ status: 'changed' });
+    expect(JSON.parse(readFileSync(join(home, 'claude', 'settings.json'), 'utf8'))).toMatchObject({ env: { OMC_STORED: '0' } });
+  });
+
+  it('refuses a change over a custom value in settings.json until force is given', async () => {
+    writeFileSync(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_STORED: 'maybe' } }));
+    const deps: PanelDeps = { registry, env: {}, cwd: project, home, adapters: ADAPTERS };
+    const view = loadPanelWith(deps).features.find((candidate) => candidate.id === 'stored');
+    expect(view).toMatchObject({ state: 'custom', source: 'settings' });
+    const expected = view?.revision ?? '';
+    const [refused] = await applyChangesWith(deps, [{ target: { feature: 'stored' }, to: 'off', expected }]);
+    expect(refused).toMatchObject({ status: 'refused' });
+    const [forced] = await applyChangesWith(deps, [{ target: { feature: 'stored' }, to: 'off', expected, force: true }]);
+    expect(forced).toMatchObject({ status: 'changed' });
+  });
+});
+
+describe('keepers that a second source gives', () => {
+  const registry = buildRegistry(sampleFiles([...FEATURE_REGISTRY]));
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-second-keepers-panel-'));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  const depsWith = (env: NodeJS.ProcessEnv): PanelDeps => ({ registry, env, cwd: home, home, adapters: ADAPTERS });
+
+  it('names no list without the item when OMC_HOMEASSISTANT=1 already turns the feature on', () => {
+    expect(keepersOf(depsWith({ OMC_HOMEASSISTANT: '1', OMC_ENABLE_TOOLS: 'code' }), { feature: 'tools-homeassistant' }, 'on')).toEqual([]);
+  });
+
+  it('names only the item of the list, not a value that the reader does not read as on', () => {
+    const keepers = keepersOf(
+      depsWith({ OMC_HOMEASSISTANT: ' 1', OMC_ENABLE_TOOLS: 'homeassistant' }),
+      { feature: 'tools-homeassistant' },
+      'off',
+    );
+    expect(keepers.map((keeper) => keeper.name)).toEqual(['homeassistant in OMC_ENABLE_TOOLS']);
   });
 });

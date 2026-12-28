@@ -1598,8 +1598,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const leadingPrefix = hasDirectInvocationPrefix(text, position);
   if (leadingPrefix && /[$/!:]/.test(text.slice(0, position))) return true;
   const { start: lineStart, end: lineEnd } = getLineBounds(text, position);
-  // $, ! and slash directly before the alias on its line is explicit invocation syntax, also on a later line.
-  if (/^[ \t]*[$/!]$/.test(text.slice(lineStart, position))) return true;
+  // $, ! and slash directly before the alias on its line, and force: opening the line, are explicit invocation syntax, also on a later line.
+  if (/^(?:[ \t]*[$/!]|force:[ \t]*)$/i.test(text.slice(lineStart, position))) return true;
   const headStart = Math.max(lineStart, position - 80);
   const tail = text.slice(headStart, position);
   const afterKeyword = text.slice(position + keywordLength, position + keywordLength + 60);
@@ -1729,6 +1729,8 @@ function hasActionableAutopilotKeyword(text, pattern) {
     const linePrefix = searchText.slice(getLineBounds(searchText, match.index).start, match.index);
     if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^[ \t]*[$/!]$/.test(linePrefix)) return true;
     if (insideWrappedQuote(searchText, match.index)) continue;
+    // A force: opening the line is an invocation too, but not inside a wrapped quote (checked above).
+    if (/^force:[ \t]*$/i.test(linePrefix)) return true;
     // A command that opens its line with a command verb is judged on its own line, so a help question on an
     // earlier line does not veto it; every other mention is judged on a bounded window around it.
     const { start: lineStart, end: lineEnd } = getLineBounds(searchText, match.index);
@@ -2387,8 +2389,8 @@ function offRecordNotInStandalone(prompt) {
   return undefined;
 }
 
-// Defaults of src/config/loader.ts magicKeywords. A configured word equal to a default of its own category adds nothing,
-// so the example copied from the documentation leaves the hook as it was.
+// Defaults of src/config/loader.ts magicKeywords. A configured word equal to a default of its own category adds nothing. Any other
+// word becomes a trigger, including grep and debug from the documented example.
 const MAGIC_KEYWORD_DEFAULTS = {
   search: ['search', 'find', 'locate'],
   analyze: ['analyze', 'investigate', 'examine'],

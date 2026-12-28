@@ -2,6 +2,7 @@
 /* global process, console, setTimeout, clearTimeout */
 import { createRequire } from 'module';
 import { join } from 'path';
+import { existsSync } from 'fs';
 const require = createRequire(import.meta.url);
 import { readStdin } from './lib/stdin.mjs';
 const { roleOf, writeAgentRole } = require('./provider/lib/agent-role.cjs');
@@ -169,17 +170,22 @@ async function saveAgentResult(omcRoot, data, result) {
   } catch { /* fail-open: the stop was answered already */ }
 }
 
-// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs): a stopped agent drops its own
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS): a stopped agent drops its own
 // running record, by its agent_id. A SubagentStop that carries background_tasks also settles the records against the host's list. Called only for a
-// stop that is not blocked. The state file exists only when the limit was set, so nothing is read without it. Fail-open.
+// stop that is not blocked. The library is imported and the limit read only when the session's state file exists: the file is written only once
+// the limit has taken a slot, so without it nothing is settled. Fail-open.
 async function settleBackgroundRecords(data) {
   try {
     const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
     const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
-    const lib = await import('./lib/background-limit.mjs');
-    if (lib.backgroundTaskLimit(cwd, process.env) === null) return;
     const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
     const omcRoot = await resolveOmcStateRoot(cwd);
+    // The file the library keeps (sessionDirPath(omcRoot, sessionId, BACKGROUND_TASKS_FILE)), named here without importing the library.
+    const { sessionDirPath } = await import('./lib/agent-result-store.mjs');
+    const stateFile = sessionDirPath(omcRoot, sessionId, 'background-tasks.json');
+    if (stateFile === undefined || !existsSync(stateFile)) return;
+    const lib = await import('./lib/background-limit.mjs');
+    if (lib.backgroundTaskLimit(cwd, process.env) === null) return;
     lib.releaseAgentRecord({ omcRoot, sessionId, agentId: data.agent_id });
     if (Array.isArray(data.background_tasks)) lib.reconcileWithHost(omcRoot, sessionId, data.background_tasks);
   } catch { /* fail-open */ }

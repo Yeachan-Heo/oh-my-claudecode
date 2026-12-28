@@ -444,7 +444,7 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
 
 ## Other adapters
 
-Each of these is off unless its switch is `1`. Settings are read from the environment. Each section names the variables, what they do, and where the adapter sends and receives. The listener runs only with `OMC_REPLY_ENABLED=true` (or `notifications.reply.enabled: true`), and a reply is injected only into a session that runs in tmux or Herdr.
+Each of these is off unless its switch is `1`. Settings are read from the environment. Each section names the variables, what they do, and where the adapter sends and receives. The listener runs only with `OMC_REPLY_ENABLED=true` (or `notifications.reply.enabled: true`), and a reply is injected only into a session that runs in tmux or Herdr. A `notifications` block in `.omc-config.json`, when present, must also have `enabled: true` for listening: with `enabled: false` there, `OMC_REPLY_ENABLED=true` starts no listener.
 
 ### Nextcloud Talk
 

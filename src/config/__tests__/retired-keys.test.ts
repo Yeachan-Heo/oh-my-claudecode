@@ -166,9 +166,9 @@ describe("retired settings at real session start and in the real CLI", () => {
     NODE_NO_WARNINGS: "1",
   });
 
-  function sessionStartMessage(env: Record<string, string> = {}): string {
+  function sessionStartMessage(env: Record<string, string> = {}, cwd = project): string {
     const result = spawnSync(process.execPath, [SESSION_START], {
-      input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "retired-keys", cwd: project }),
+      input: JSON.stringify({ hook_event_name: "SessionStart", session_id: "retired-keys", cwd }),
       encoding: "utf-8",
       env: { ...baseEnv(), ...env },
       timeout: 15000,
@@ -205,6 +205,15 @@ describe("retired settings at real session start and in the real CLI", () => {
   it("session start does not warn about parallelExecution true", () => {
     writeProjectConfig(`{ "features": { "parallelExecution": true } }`);
     expect(retiredLines(sessionStartMessage())).toHaveLength(0);
+  });
+
+  it("session start outside a repository names a retired setting only when it is set", () => {
+    const loose = join(dir, "loose");
+    mkdirSync(loose, { recursive: true });
+    const lines = retiredLines(sessionStartMessage({ OMC_ROUTING_ENABLED: "true" }, loose));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("OMC_ROUTING_ENABLED");
+    expect(retiredLines(sessionStartMessage({}, loose))).toHaveLength(0);
   });
 
   it("the CLI writes one line to stderr and keeps stdout free of the notice", () => {

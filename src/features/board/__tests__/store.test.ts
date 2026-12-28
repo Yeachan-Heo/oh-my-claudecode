@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -183,6 +183,18 @@ describe('board store', () => {
     await board.addTask({ subject: 'one', description: 'committed by mistake' });
     const taskFile = join(getOmcRoot(dir), 'state', 'board', 'tasks', 'task-1.json');
     execFileSync('git', ['add', '-f', '--', taskFile], { cwd: dir, stdio: 'pipe', windowsHide: true });
+
+    expect(() => openFor()).toThrow('board_tracked_by_git');
+  });
+
+  it('a board reached through a symlink is refused when git tracks its real folder', async () => {
+    const board = openFor();
+    await board.addTask({ subject: 'one', description: 'committed through a link' });
+    const omcRoot = getOmcRoot(dir);
+    const realRoot = join(dir, 'real-omc');
+    renameSync(omcRoot, realRoot);
+    symlinkSync(realRoot, omcRoot);
+    execFileSync('git', ['add', '-f', '--', realRoot], { cwd: dir, stdio: 'pipe', windowsHide: true });
 
     expect(() => openFor()).toThrow('board_tracked_by_git');
   });

@@ -744,7 +744,7 @@
       "type": "object",
       "description": "Task size detection, to prevent over-orchestration for small tasks.",
       "properties": {
-        "enabled": { "type": "boolean", "description": "Default: true." },
+        "enabled": { "type": "boolean", "description": "Default: true. The plugin hook filters only when this is set to true in a config file; the SDK path treats an unset value as true." },
         "smallWordLimit": { "type": "number", "description": "Word count below which a task is small. Default: 50." },
         "largeWordLimit": { "type": "number", "description": "Word count above which a task is large. Default: 200." },
         "suppressHeavyModesForSmallTasks": { "type": "boolean", "description": "Suppress ralph, autopilot, team and ultrawork for small tasks. Default: true." }
@@ -789,7 +789,7 @@
         "disableProjectSkills": { "type": "boolean", "description": "Disable project skills: learned skills in .omc/skills and .agents/skills, and skill MCP servers in .omc/skills and .claude/skills." },
         "disableAutoUpdate": { "type": "boolean", "description": "Disable silent auto-update." },
         "disableRemoteMcp": { "type": "boolean", "description": "Disable remote MCP: Exa and Context7, http and sse MCP servers of skills, and remote URLs in omc mcp add and omc mcp call. Claude Code's own MCP servers are not affected." },
-        "disableExternalLLM": { "type": "boolean", "description": "Disable external LLM use: non-Claude workers and providers, media generation, vision, realtime voice, remote Jev and embedding endpoints, the memory recall judge and reranker at any address but a literal loopback one, and the claude-mem memory provider (refused even at loopback). localhost counts as remote for the Jev and embedding endpoints. The default Claude background backend and web_search are not affected." },
+        "disableExternalLLM": { "type": "boolean", "description": "Disable external LLM use: non-Claude workers and providers, media generation, vision, realtime voice, remote Jev and embedding endpoints, the memory recall judge and reranker at any address but a literal loopback one, and the claude-mem memory provider (refused even at loopback). localhost counts as remote for the Jev and embedding endpoints. The default Claude background backend is not affected; web_search refuses only Perplexity." },
         "hardMaxIterations": {
           "type": "integer",
           "minimum": 0,

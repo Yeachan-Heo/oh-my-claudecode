@@ -287,13 +287,19 @@ function detailsOf(view: FeatureView): FeatureDetails {
   };
 }
 
-function controlLines(control: Control): string[] {
-  const lines = [`State: ${control.state}, from ${SOURCE_TEXT[control.source]}`];
+/** The mode, the modes and the note of a switch, one line each. */
+function modeNoteLines(control: Control): string[] {
+  const lines: string[] = [];
   if (control.mode !== undefined) lines.push(`Mode: ${control.mode}`);
   if (control.modes !== undefined && control.modes.length > 0) {
     lines.push(`Modes: ${control.modes.map((mode) => `${mode.value} (${mode.label})`).join(', ')}`);
   }
   if (control.note !== undefined) lines.push(`Note: ${control.note}`);
+  return lines;
+}
+
+function controlLines(control: Control): string[] {
+  const lines = [`State: ${control.state}, from ${SOURCE_TEXT[control.source]}`, ...modeNoteLines(control)];
   lines.push(`Default: ${defaultText(control.whenUnset)}`);
   if (!control.canToggle && control.howTo !== undefined) lines.push(`How to set it: ${control.howTo}`);
   lines.push(...effectLines(control.effects));
@@ -306,11 +312,13 @@ function settingLines(featureId: string, setting: SettingDetails): string[] {
   }
   const control = setting.control;
   if (control === undefined) throw new Error(`internal: setting ${setting.name} has no switch`);
-  const lines = [`  ${setting.name}: ${control.state}`];
+  const lines = [`  ${setting.name}: ${control.state}, from ${SOURCE_TEXT[control.source]}`];
   if (setting.title !== undefined) lines.push(`    ${setting.title}: ${setting.summary ?? ''}`.trimEnd());
+  lines.push(...modeNoteLines(control).map((line) => `    ${line}`));
   lines.push(...effectLines(control.effects).map((line) => `    ${line}`));
   if (control.canToggle) {
-    lines.push(`    Change: omc features set ${featureId} ${setting.name} on|off`);
+    const values = ['on', 'off', ...(control.modes ?? []).map((mode) => mode.value)];
+    lines.push(`    Change: omc features set ${featureId} ${setting.name} ${values.join('|')}`);
     lines.push(`    Reset: omc features unset ${featureId} ${setting.name}`);
   }
   return lines;
@@ -367,11 +375,17 @@ function effectsOf(intent: Intent): Effect[] {
   );
 }
 
-function previewLines(intent: Intent): string[] {
+/** The default after a reset: the code default that the report also uses, with the note of a switch that depends on something else. */
+function defaultAfterResetText(whenUnset: WhenUnset, codeDefault: 'on' | 'off' | undefined): string {
+  if (codeDefault === undefined) return defaultText(whenUnset);
+  return whenUnset.state === 'depends' ? `${codeDefault}. ${whenUnset.note}` : codeDefault;
+}
+
+function previewLines(intent: Intent, codeDefault: 'on' | 'off' | undefined): string[] {
   const target = intent.to === 'reset' ? 'its default' : intent.to;
   const mode = intent.mode === undefined ? '' : ` (mode ${intent.mode})`;
   const lines = [`Before it is saved: ${intent.label} to ${target}${mode}.`, ...effectLines(effectsOf(intent))];
-  if (intent.to === 'reset') lines.push(`Default after reset: ${defaultText(intent.view.whenUnset)}`);
+  if (intent.to === 'reset') lines.push(`Default after reset: ${defaultAfterResetText(intent.view.whenUnset, codeDefault)}`);
   lines.push(...missingLines(intent.missing));
   return lines;
 }
@@ -486,8 +500,10 @@ function reportKeptBy(deps: PanelDeps, intent: Intent, after: SwitchView, wanted
 
 /** Prints the effects and what is missing, saves the change, then reports what was written and what still holds the state. */
 async function change(intent: Intent): Promise<void> {
-  say(previewLines(intent).join('\n'));
   const deps = commandDeps();
+  // The code default reads no layer, so it is the same before the save and after it.
+  const codeDefault = intent.to === 'reset' ? defaultStateOf(deps, intent.target) : undefined;
+  say(previewLines(intent, codeDefault).join('\n'));
   const name = variableOfSwitch(intent.sw);
   const before = savedValueOf(name);
   const [result] = await applyChangesWith(deps, [
@@ -506,7 +522,7 @@ async function change(intent: Intent): Promise<void> {
   reportWritten(result, intent, fileChangeOf(intent.sw, before, savedValueOf(name)));
   const after = switchAfter(deps, intent.target);
   // The state the change leads to: its own state, or for a reset the code default (unknown when it depends on something else).
-  const wanted = intent.to === 'reset' ? defaultStateOf(deps, intent.target) : intent.to;
+  const wanted = intent.to === 'reset' ? codeDefault : intent.to;
   if (after === undefined || wanted === undefined) return;
   if (after.state !== wanted) {
     reportKeptBy(deps, intent, after, wanted);

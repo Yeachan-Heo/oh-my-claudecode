@@ -75,4 +75,3 @@ The council runner writes `cost_usd` only for claude calls; codex and gemini usa
 - The solo call uses claude's default tool set; only the budget limits it.
 - `code-retry-handler`'s ground truth is marked as a clean baseline with no findings, so every finding it gets is
   a false alarm.
-- `results/` is not in `.gitignore` yet, unlike `benchmarks/harsh-critic/results/`.

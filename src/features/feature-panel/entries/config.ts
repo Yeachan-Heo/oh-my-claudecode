@@ -235,6 +235,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'Plugin hooks set no model, unless Jev model routing is enabled, so each agent keeps its definition model; they refuse an Agent call whose model cannot be resolved for the provider, such as sonnet with no ANTHROPIC_DEFAULT_SONNET_MODEL or OMC_SUBAGENT_MODEL, also on the standard Anthropic provider; a call with no model is refused when the session model has [1m] or the agent definition names a bare Anthropic ID that a tier route covers.',
         },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'routing.modelAliases.* apply only while force-inherit is off.',
+        },
       ],
       surface: 'both',
       needs: [],
@@ -327,7 +332,7 @@ const file: GroupFile = {
       id: 'security-disable-remote-mcp',
       group: 'safety',
       title: 'Block remote MCP servers',
-      summary: 'Refuse remote MCP: omc mcp add, Exa and Context7, and the http or sse skill servers.',
+      summary: 'Refuse remote MCP: omc mcp add, Exa, Context7, http or sse skill servers. Project-file true sets it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableRemoteMcp', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -355,7 +360,7 @@ const file: GroupFile = {
       id: 'security-disable-external-llm',
       group: 'safety',
       title: 'Block external LLM providers',
-      summary: 'Refuse external LLM providers: non-Claude workers, omc ask, media, vision, external memory.',
+      summary: 'Refuse external LLMs: non-Claude workers, omc ask, media, vision, external memory. Project-file true sets it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableExternalLLM', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -470,7 +475,7 @@ const file: GroupFile = {
       id: 'security-restrict-tool-paths',
       group: 'safety',
       title: 'Keep tool paths in the project',
-      summary: 'AST and most OMC file tools refuse paths outside the project. OMC_SECURITY=strict forces it on.',
+      summary: 'AST and most OMC file tools refuse outside-project paths. Project-file true or OMC_SECURITY=strict sets it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.restrictToolPaths', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -487,13 +492,13 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/TOOLS.md',
     },
     {
       id: 'security-python-sandbox',
       group: 'safety',
       title: 'Refuse research_exec',
-      summary: 'Turns off research_exec (Python notebook code), not python_repl. OMC_SECURITY=strict forces it on.',
+      summary: 'Refuses research_exec, which runs Python outside the sandbox with your rights; python_repl is not affected.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.pythonSandbox', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -505,13 +510,13 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/TOOLS.md',
     },
     {
       id: 'security-disable-project-skills',
       group: 'safety',
       title: 'Block project skills',
-      summary: 'Keep OMC from injecting project skills or starting their MCP servers. OMC_SECURITY=strict forces it on.',
+      summary: 'Stops project skills and their MCP servers from loading. Project-file true or OMC_SECURITY=strict sets it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableProjectSkills', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -534,7 +539,7 @@ const file: GroupFile = {
       id: 'security-disable-auto-update',
       group: 'safety',
       title: 'Block silent auto-update',
-      summary: 'Stops the silent update a standalone install runs at session start. OMC_SECURITY=strict forces it on.',
+      summary: 'Stops the silent update a standalone install runs at start. Project-file true or OMC_SECURITY=strict sets it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableAutoUpdate', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -642,7 +647,7 @@ const file: GroupFile = {
       summary: 'Caps, phase skips and pauses that the autopilot skill and the Stop hook read for each run.',
       switch: {
         kind: 'manual',
-        howTo: 'Set the autopilot block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"autopilot": {"maxIterations": 5}}. The keys are listed in skills/autopilot/SKILL.md (Config keys).',
+        howTo: 'Set the autopilot block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"autopilot": {"maxIterations": 5}}. The keys are listed in skills/autopilot/SKILL.md (Config keys). maxIterations takes effect from 1 to 19; 20 or more keeps the built-in cap of 20.',
       },
       whenUnset: { state: 'depends', note: 'Off unless an autopilot key is set in a config file.' },
       effects: [],

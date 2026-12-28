@@ -18,6 +18,7 @@ const RALPH_PROMPT = 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes
 const ULTRAGOAL_PROMPT = 'use ultragoal to fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n';
 const EDIT = { file_path: 'src/notes.md', old_string: 'Notes', new_string: 'Notes!' };
 const ENABLED = { promptPrerequisites: { enabled: true } };
+const AUTOPILOT_PROMPT = 'autopilot fix src/notes.md\n\n## CONTEXT\nRead `src/notes.md` before editing.\n';
 const OFF = { OMC_HOOK_DISPATCHER: 'off' };
 
 interface Sandbox {
@@ -136,6 +137,24 @@ function preTool(
   );
 }
 
+// A PostToolUse call: the tool ran and succeeded (PostToolUse does not fire for a refused or failed call).
+function postTool(
+  sb: Sandbox,
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  extra: Record<string, string> = {},
+  sessionId = SESSION,
+  cwd = sb.project,
+): HookOutput {
+  return runScript(
+    'post-tool-verifier.mjs',
+    { hook_event_name: 'PostToolUse', session_id: sessionId, tool_name: toolName, tool_input: toolInput, tool_response: 'ok' },
+    sb,
+    extra,
+    cwd,
+  );
+}
+
 function denied(out: HookOutput): boolean {
   return out.hookSpecificOutput?.permissionDecision === 'deny';
 }
@@ -237,6 +256,44 @@ describe('prompt prerequisites on the plugin hooks', () => {
     submit(sb);
     expect(stateOf(sb)).toBeDefined();
     preTool(sb, 'Read', { file_path: 'src/notes.md' });
+    postTool(sb, 'Read', { file_path: 'src/notes.md' });
+    const out = preTool(sb, 'Edit', EDIT, OFF);
+    expect(denied(out)).toBe(false);
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  it('does not count a Read that only reached PreToolUse', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb);
+    expect(stateOf(sb)).toBeDefined();
+    preTool(sb, 'Read', { file_path: 'src/notes.md' });
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(true);
+    expect(stateJson(stateOf(sb) as string).completed_file_paths).toEqual([]);
+  });
+
+  // read-budget (warn-then-deny): the first full Read of an over-budget file warns and runs, the next one is refused. The refused Read is never
+  // followed by PostToolUse, so it does not count the file as read.
+  it('does not count a Read that read-budget refuses', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb);
+    expect(stateOf(sb)).toBeDefined();
+    const budget = { OMC_READ_BUDGET_MAX_BYTES: '4' };
+    expect(denied(preTool(sb, 'Read', { file_path: 'src/notes.md' }, budget))).toBe(false);
+    const refused = preTool(sb, 'Read', { file_path: 'src/notes.md' }, budget);
+    expect(denied(refused)).toBe(true);
+    expect(refused.hookSpecificOutput?.permissionDecisionReason).toContain('src/notes.md');
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(true);
+    expect(stateJson(stateOf(sb) as string).completed_file_paths).toEqual([]);
+  });
+
+  it('counts a Read that read-budget let through, once PostToolUse sees it succeed', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb);
+    const budget = { OMC_READ_BUDGET_MAX_BYTES: '4' };
+    const first = preTool(sb, 'Read', { file_path: 'src/notes.md' }, budget);
+    expect(denied(first)).toBe(false);
+    expect(stateJson(stateOf(sb) as string).completed_file_paths).toEqual([]);
+    postTool(sb, 'Read', { file_path: 'src/notes.md' }, budget);
     const out = preTool(sb, 'Edit', EDIT, OFF);
     expect(denied(out)).toBe(false);
     expect(stateOf(sb)).toBeUndefined();
@@ -338,8 +395,8 @@ describe('prompt prerequisites on the plugin hooks', () => {
     submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/a.md`, `src/b.md` and `src/notes.md` before editing.\n');
     expect(stateOf(sb)).toBeDefined();
     await Promise.all([
-      runScriptAsync('pre-tool-enforcer.mjs', { hook_event_name: 'PreToolUse', session_id: SESSION, tool_name: 'Read', tool_input: { file_path: 'src/a.md' } }, sb),
-      runScriptAsync('pre-tool-enforcer.mjs', { hook_event_name: 'PreToolUse', session_id: SESSION, tool_name: 'Read', tool_input: { file_path: 'src/b.md' } }, sb),
+      runScriptAsync('post-tool-verifier.mjs', { hook_event_name: 'PostToolUse', session_id: SESSION, tool_name: 'Read', tool_input: { file_path: 'src/a.md' }, tool_response: 'ok' }, sb),
+      runScriptAsync('post-tool-verifier.mjs', { hook_event_name: 'PostToolUse', session_id: SESSION, tool_name: 'Read', tool_input: { file_path: 'src/b.md' }, tool_response: 'ok' }, sb),
     ]);
     const path = stateOf(sb);
     expect(path).toBeDefined();
@@ -454,6 +511,69 @@ describe('prompt prerequisites on the plugin hooks', () => {
 
     runScript('keyword-detector.mjs', input('autopilot fix src/other.md\n\n## CONTEXT\nRead `src/other.md` before editing.\n'), sb, env);
     expect(stateJson(stateOf(sb) as string).required_file_paths).toEqual([join(sb.project, 'src', 'notes.md')]);
+  });
+
+  // A named run that is paused and invoked again starts its requirements again, from the new prompt, as a new run does.
+  it.skipIf(!NAMED_WORKFLOW_RUNTIME)('saves the prerequisites again when a paused named autopilot workflow resumes', () => {
+    const sb = sandbox({
+      promptPrerequisites: { enabled: true },
+      autopilot: { workflows: { 'release-flow': { version: 1, stages: ['ralplan', 'execution'] } } },
+    });
+    writeFileSync(join(sb.project, 'src', 'other.md'), '# Other\n');
+    const configDir = join(sb.base, 'claude-config');
+    const transcript = join(configDir, 'projects', `${SESSION}.jsonl`);
+    mkdirSync(dirname(transcript), { recursive: true });
+    writeFileSync(transcript, '');
+    const env = { CLAUDE_CONFIG_DIR: configDir };
+    const input = (prompt: string) => ({ hook_event_name: 'UserPromptSubmit', session_id: SESSION, prompt, transcript_path: transcript });
+
+    runScript('keyword-detector.mjs', input('/autopilot --workflow release-flow ship the release\n\n## CONTEXT\nRead `src/notes.md` before editing.\n'), sb, env);
+    const run = stateFileNamed(sb, 'autopilot-state.json') as string;
+    expect(run).toBeDefined();
+    expect(stateOf(sb)).toBeDefined();
+    const paused = JSON.parse(readFileSync(run, 'utf8'));
+    paused.active = false;
+    writeFileSync(run, JSON.stringify(paused, null, 2));
+    rmSync(stateOf(sb) as string);
+    expect(stateOf(sb)).toBeUndefined();
+
+    runScript('keyword-detector.mjs', input('/autopilot --workflow release-flow resume the release\n\n## CONTEXT\nRead `src/other.md` before editing.\n'), sb, env);
+    expect(JSON.parse(readFileSync(run, 'utf8')).active).toBe(true);
+    const path = stateOf(sb);
+    expect(path).toBeDefined();
+    expect(stateJson(path as string).required_file_paths).toEqual([join(sb.project, 'src', 'other.md')]);
+  });
+
+  // activateState keeps an autopilot state it cannot read: no run starts, the file is left as it is, and no error is reported.
+  it('keeps an unreadable autopilot state, starts no run, and saves no prerequisites', () => {
+    const control = sandbox(ENABLED);
+    submit(control, AUTOPILOT_PROMPT);
+    expect(stateFileNamed(control, 'autopilot-state.json')).toBeDefined();
+
+    const sb = sandbox(ENABLED);
+    const dir = join(sb.project, '.omc', 'state', 'sessions', SESSION);
+    mkdirSync(dir, { recursive: true });
+    const unreadable = join(dir, 'autopilot-state.json');
+    writeFileSync(unreadable, '{not json');
+    const out = submit(sb, AUTOPILOT_PROMPT);
+    expect(readFileSync(unreadable, 'utf8')).toBe('{not json');
+    expect(stateOf(sb)).toBeUndefined();
+    expect(JSON.stringify(out)).not.toContain('OMC STATE ERROR');
+  });
+
+  // activateState cannot create the session directory: the write throws, no run starts, and no error is reported.
+  it('starts no run and saves no prerequisites when the session state directory cannot be created', () => {
+    const control = sandbox(ENABLED);
+    submit(control, AUTOPILOT_PROMPT);
+    expect(stateFileNamed(control, 'autopilot-state.json')).toBeDefined();
+
+    const sb = sandbox(ENABLED);
+    mkdirSync(join(sb.project, '.omc', 'state'), { recursive: true });
+    writeFileSync(join(sb.project, '.omc', 'state', 'sessions'), 'a file, not a directory\n');
+    const out = submit(sb, AUTOPILOT_PROMPT);
+    expect(stateFileNamed(sb, 'autopilot-state.json')).toBeUndefined();
+    expect(stateOf(sb)).toBeUndefined();
+    expect(JSON.stringify(out)).not.toContain('OMC STATE ERROR');
   });
 
   it('starts the requirements of a mode that executionKeywords names: ultragoal', () => {
@@ -713,6 +833,18 @@ describe('run requirements end with their run, through the real tools', () => {
     writePlanGoals(sb, true);
     expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(false);
     expect(stateOf(sb)).toBeUndefined();
+  });
+
+  // Without a plan_id the Stop hook reads the legacy goals.json, so a finished plan under plans/ does not end the run.
+  it('keeps the requirements of an ultragoal run without a plan_id when only a plans/ goals.json is finished', () => {
+    const sb = sandbox(ULTRAGOAL_SETTINGS);
+    submit(sb, ULTRAGOAL_PROMPT);
+    expect(stateOf(sb)).toBeDefined();
+    const dir = join(sb.project, '.omc', 'ultragoal', 'plans', 'only-plan');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'goals.json'), JSON.stringify({ goals: [{ status: 'complete' }] }));
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(true);
+    expect(stateOf(sb)).toBeDefined();
   });
 
   // A goals.json finished by an earlier run is older than this run's start: it must not end the new run or its requirements.

@@ -24,7 +24,7 @@ import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { holdsPartOfKey } from '../../../scripts/lib/jev-key-check.mjs';
 import { jevEnvironment, type JevSettingsFile } from '../../hooks/jev/live-state.js';
-import { displayEndpoint, EMPTY_KEY_TEXT, endpointNotUsed, ignoredPointNames, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { apiKeyIsSet, displayEndpoint, EMPTY_KEY_TEXT, endpointNotUsed, ignoredPointNames, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -322,8 +322,9 @@ async function checksOf(config: JevConfig, env: NodeJS.ProcessEnv, fetchFn: type
   ];
   const apiKey = config.apiKey;
   const loopback = isLoopbackJevEndpoint(config.endpoint);
+  // The switch withholds a key that is set: the probe is not sent for that reason, not for a missing key.
   const skip = apiKey === null && !loopback
-    ? 'no key'
+    ? config.endpointProfileReason === 'external_llm_disabled' && apiKeyIsSet(env) ? 'external LLM use is disabled' : 'no key'
     : config.masterOff
       ? 'OMC_JEV=off'
       : enabled.length === 0

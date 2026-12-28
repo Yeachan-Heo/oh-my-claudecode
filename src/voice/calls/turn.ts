@@ -16,9 +16,18 @@ export const POLICY_LINES: Record<CallPolicy, string> = {
   owner: 'You have no tools. Any action needs the owner approval: propose it, do not promise it.',
 };
 
+/** The line that tells the agent what the callee heard of its last reply. The same text as the brief of a live session in fast-agent.ts. */
+function heardOfLastReply(previousHeard: string): string {
+  return `Heard of your last reply: ${previousHeard === '' ? 'nothing' : `"${previousHeard}"`}`;
+}
+
 export function turnPrompt(input: ConsultInput): string {
   const conversation = input.transcript.map((line) => `${line.who}: ${line.text}`);
-  const data = (input.heard === null ? conversation : [...conversation, `callee: ${input.heard}`]).join('\n');
+  const data = [
+    ...conversation,
+    ...(input.previousHeard === undefined ? [] : [heardOfLastReply(input.previousHeard)]),
+    ...(input.heard === null ? [] : [`callee: ${input.heard}`]),
+  ].join('\n');
   const opening = input.opening ?? input.heard === null;
   const situation = opening
     ? 'The call has just been answered. Open the conversation.'

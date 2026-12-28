@@ -16,12 +16,16 @@ describe.skipIf(process.platform === 'win32')('model alias of a model group in t
   let pluginRoot;
   let userConfig;
   let projectConfig;
+  let claudeConfigFile;
+  let workingConfigFile;
 
   beforeAll(() => {
     tmp = makeTmp('agent-model-alias-');
     pluginRoot = join(tmp.dir, 'plugin');
     userConfig = join(tmp.dir, 'xdg', 'claude-omc', 'config.jsonc');
     projectConfig = join(tmp.dir, '.claude', 'omc.jsonc');
+    claudeConfigFile = join(tmp.home, '.claude', '.omc-config.json');
+    workingConfigFile = join(tmp.dir, '.omc', 'config.json');
     // Agent definitions: the group of each call comes from the `model:` line here (plugin root is searched first).
     mkdirSync(join(pluginRoot, 'agents'), { recursive: true });
     writeFileSync(join(pluginRoot, 'agents', 'executor.md'), '---\nname: executor\nmodel: opus\n---\n\nTest agent body.\n');
@@ -40,6 +44,9 @@ describe.skipIf(process.platform === 'win32')('model alias of a model group in t
   beforeEach(() => {
     setConfig(userConfig, undefined);
     setConfig(projectConfig, undefined);
+    setConfig(claudeConfigFile, undefined);
+    setConfig(workingConfigFile, undefined);
+    rmSync(join(tmp.dir, '.claude', 'agents'), { recursive: true, force: true });
   });
 
   // The hook runs on its own: the environment is built from scratch, so no provider or OMC variable leaks in.
@@ -146,6 +153,55 @@ describe.skipIf(process.platform === 'win32')('model alias of a model group in t
       CLAUDE_CODE_USE_VERTEX: '1',
       ANTHROPIC_DEFAULT_FABLE_MODEL: 'vertex_ai/claude-fable-5',
     }).model).toBe('fable');
+  });
+  it('(19) routing.forceInherit in the project omc.jsonc keeps the call on its definition model (no alias)', () => {
+    setConfig(projectConfig, { routing: { forceInherit: true, modelAliases: { opus: 'fable' } } });
+    const r = run(executor);
+    expect(r.model).toBeNull();
+    expect(r.denied).toBe(false);
+  });
+  it('(20) routing.forceInherit in the user omc.jsonc keeps the call on its definition model (no alias)', () => {
+    setConfig(userConfig, { routing: { forceInherit: true } });
+    setConfig(projectConfig, { routing: { modelAliases: { opus: 'fable' } } });
+    expect(run(executor).model).toBeNull();
+  });
+  it('(21) a project omc.jsonc with forceInherit false wins over a user file with true', () => {
+    setConfig(userConfig, { routing: { forceInherit: true } });
+    setConfig(projectConfig, { routing: { forceInherit: false } });
+    expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable' }).model).toBe('fable');
+  });
+  it('(22) a custom ANTHROPIC_BASE_URL keeps the call on its definition model (no alias)', () => {
+    const r = run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable', ANTHROPIC_BASE_URL: 'https://llm-proxy.example.net/v1' });
+    expect(r.model).toBeNull();
+    expect(r.denied).toBe(false);
+  });
+  it('(23) an Anthropic base URL does not stop the alias', () => {
+    expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable', ANTHROPIC_BASE_URL: 'https://api.anthropic.com' }).model).toBe('fable');
+  });
+  it('(24) a bare agent name with its own definition in the project agents directory gets no alias', () => {
+    mkdirSync(join(tmp.dir, '.claude', 'agents'), { recursive: true });
+    writeFileSync(join(tmp.dir, '.claude', 'agents', 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
+    expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable' }).model).toBeNull();
+  });
+  it('(25) the namespaced plugin agent still gets the alias next to a same-named own definition', () => {
+    mkdirSync(join(tmp.dir, '.claude', 'agents'), { recursive: true });
+    writeFileSync(join(tmp.dir, '.claude', 'agents', 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
+    expect(run({ ...executor, subagent_type: 'oh-my-claudecode:executor' }, { OMC_MODEL_ALIAS_OPUS: 'fable' }).model).toBe('fable');
+  });
+  it('(26) routing.forceInherit true in the project .omc/config.json counts when the user file has no routing', () => {
+    setConfig(claudeConfigFile, {});
+    setConfig(workingConfigFile, { routing: { forceInherit: true } });
+    expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable' }).model).toBeNull();
+  });
+  it('(27) routing.forceInherit true in the user .omc-config.json counts when the project file has no routing', () => {
+    setConfig(claudeConfigFile, { routing: { forceInherit: true } });
+    setConfig(workingConfigFile, {});
+    expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable' }).model).toBeNull();
+  });
+  it('(28) without forceInherit in either config.json the alias applies', () => {
+    setConfig(claudeConfigFile, {});
+    setConfig(workingConfigFile, { routing: { forceInherit: false } });
+    expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable' }).model).toBe('fable');
   });
   it('(18) forceInherit on Bedrock: the [1m] session denial still applies with an alias set', () => {
     const r = run(executor, {

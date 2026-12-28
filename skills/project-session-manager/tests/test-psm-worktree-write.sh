@@ -302,7 +302,7 @@ wt="${home}/.psm/worktrees/demo/pr-1"
 
 run_psm_review "$home" "$bin"
 assert_equals "refused review exits 1" "1" "$RUN_RC"
-assert_contains "refused review names the refused file" "Refusing to write .psm/review.md" "$(cat "${home}/stderr")"
+assert_contains "refused review names the tracked .psm" "This PR tracks files under .psm/; review refused." "$(cat "${home}/stderr")"
 if [[ -e "$wt" || -L "$wt" ]]; then
     fail "refused review removes the fresh worktree" "still at $wt"
 else

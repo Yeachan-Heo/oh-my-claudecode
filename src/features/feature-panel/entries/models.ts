@@ -257,6 +257,28 @@ const features: FeatureEntry[] = [
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
+    id: 'provider-outage-fallback',
+    group: 'models',
+    title: 'Fallback profile on provider outage',
+    summary: 'On a provider outage, the account pool also sends requests without thinking blocks to its fallback profile.',
+    switch: {
+      kind: 'manual',
+      howTo:
+        'Set accountPool.fallbackOnOutage to true in the provider profile, next to accountPool.fallbackProfile, which must name another defined profile. Only POST /v1/messages requests of the main account pool take the fallback.',
+    },
+    whenUnset: OFF,
+    effects: [
+      sends(
+        'on',
+        'Requests of an outage go to the fallback profile provider, with the model of the same tier; a request with thinking blocks stays on the main provider.',
+      ),
+      costs('on', "The fallback profile's provider bills the requests it takes."),
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/PROVIDER-WORKERS.md',
+  },
+  {
     id: 'provider-import',
     group: 'models',
     title: 'Import a provider',
@@ -325,7 +347,7 @@ const features: FeatureEntry[] = [
     whenUnset: { state: 'depends', note: 'Off unless the provider profile sets rescue.mode.' },
     effects: [
       sends('on', 'The failing command and its error line are sent to the advisor model.', 'active'),
-      blocks('on', 'Repeated failing checks are denied until the session tries another approach.', 'active'),
+      blocks('on', 'Repeated failing checks are denied until a consultation of the advisor succeeds or a check passes; after three denials the next attempt goes through.', 'active'),
       costs('on', 'Each consultation is a claude call on your own login, with opus by default.', 'active'),
     ],
     surface: 'session',
@@ -481,6 +503,22 @@ const settings: SettingEntry[] = [
   // Codex discovery and the external model defaults.
   val('OMC_CODEX_DISCOVERY_TIMEOUT_MS', 'codex-discovery'),
   val('OMC_CODEX_DEFAULT_MODEL', 'external-models'),
+
+  // Offload (feature tools-offload, which lives in tool-groups.ts).
+  {
+    kind: 'option',
+    name: 'OMC_OFFLOAD_PROFILE',
+    feature: 'tools-offload',
+    title: 'Profile for offload tasks',
+    summary: 'Names the providers.jsonc profile that offload tasks use; unset, the provider tools choose it.',
+    switch: {
+      kind: 'manual',
+      env: 'OMC_OFFLOAD_PROFILE',
+      howTo: 'Set it to a profile name from providers.jsonc. Unset, the profile the provider tools choose is used.',
+    },
+    whenUnset: { state: 'depends', note: 'The profile the provider tools choose, unless set.' },
+    effects: [],
+  },
 
   // Jev (feature jev).
   val('OMC_JEV_PROFILE', JEV_FEATURE),

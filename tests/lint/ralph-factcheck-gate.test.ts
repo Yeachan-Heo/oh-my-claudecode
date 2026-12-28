@@ -54,6 +54,10 @@ describe('ralph skill: Step 7.7 factcheck gate', () => {
     expect(factcheckStep().startsWith(STEP_START + ' ' + GATE_PHRASE)).toBe(true);
   });
 
+  it('names the user config path on Windows', () => {
+    expect(factcheckStep()).toContain('(%APPDATA%\\claude-omc\\config.jsonc on Windows)');
+  });
+
   it('is the only place the skill mentions omc factcheck', () => {
     const step = factcheckStep();
     expect(step).toContain('omc factcheck --claims .omc/state/factcheck/claims.json');

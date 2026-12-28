@@ -626,6 +626,25 @@ check_eq "a fork PR without consent: claude starts with the read-only arguments"
 check_eq "a fork PR without consent: the registry records readonly" readonly "$(registry_access)"
 check_eq "a fork PR without consent: the note names the user, not the model, and the command with quoted reference and SHA" yes "$(grep -qF 'Consent is yours to give' "$OUT" && grep -qF "approve \"o/r#7\" --sha \"$(seed_head)\"" "$OUT" && echo yes || echo no)"
 
+# --- a read-only review without claude or without tmux: the warning says the read-only settings did not reach claude ---
+
+READONLY_WARN='Claude was not started with the read-only settings; a claude you start by hand in this worktree is not restricted.'
+new_fork_case readonly-no-claude
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7 true false
+review_ok "read-only --no-claude: psm review succeeds"
+check_eq "read-only --no-claude: the warning is printed" yes "$(grep -qF -- "$READONLY_WARN" "$OUT" && echo yes || echo no)"
+check_eq "read-only --no-claude: claude is not started" no "$(logged '--strict-mcp-config')"
+
+new_fork_case readonly-no-tmux
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7 false true
+review_ok "read-only --no-tmux: psm review succeeds"
+check_eq "read-only --no-tmux: the warning is printed" yes "$(grep -qF -- "$READONLY_WARN" "$OUT" && echo yes || echo no)"
+
+new_fork_case readonly-with-claude
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7 false false
+review_ok "read-only with claude and tmux: psm review succeeds"
+check_eq "read-only with claude and tmux: no warning is printed" no "$(grep -qF -- "$READONLY_WARN" "$OUT" && echo yes || echo no)"
+
 # --- review, approve, review: the second review recreates the session with the normal arguments ---
 
 new_fork_case approve-cycle

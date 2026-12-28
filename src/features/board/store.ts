@@ -6,6 +6,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -109,7 +110,9 @@ function claimLockPath(paths: BoardPaths, taskId: string): string {
 
 /** The board is refused when git lists a file under it. Outside a repository nothing is tracked. */
 function boardTrackedByGit(paths: BoardPaths): boolean {
-  const run = runGit(paths.cwd, ['ls-files', '-z', '--', paths.root]);
+  // git lists files by their real path, so a board folder reached through a symlink is given its real path.
+  const root = existsSync(paths.root) ? realpathSync(paths.root) : paths.root;
+  const run = runGit(paths.cwd, ['ls-files', '-z', '--', root]);
   return run.status === 0 && run.stdout.length > 0;
 }
 

@@ -2282,6 +2282,8 @@ function startServer(opts, auth, clientToken, onReady) {
           via.commit();
           return goVia(via);
         }
+        // The provider failed on this request and no account is left: its verdict is the failure, not the local answer below.
+        if (watch !== null && providerFailed) reportOutage(watch, 'infra');
         return { status: answerExhausted(res, pick, pool, env, xlate), attempts };
       }
       if (route === mainRoute) onFallback.delete(session ?? '');

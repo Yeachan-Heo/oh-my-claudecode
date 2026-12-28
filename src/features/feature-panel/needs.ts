@@ -50,7 +50,6 @@ const readBrowserProfilesSync: (cwd: string, env: NodeJS.ProcessEnv) => Map<stri
 
 const TELEGRAM_TEXT = 'Add a Telegram bot token and chat id to the notification settings.';
 const VISION_TEXT = 'Set OMC_VISION_MODEL or add a vision model to the provider profile.';
-const VISION_EXTENDS_TEXT = 'Run omc doctor: a provider profile that extends a catalog provider is not read by the panel.';
 const MEDIA_TEXT = 'Add a video or music model to the media config.';
 const BROWSER_CHROME_TEXT = 'Install Chrome, Chromium or Brave, or set CHROME_PATH to a browser executable.';
 const BROWSER_EXECUTABLE_TEXT = 'Set the executablePath of the browser profile to a browser executable.';
@@ -68,8 +67,16 @@ const CHECK_VARIABLES = [
   'OMC_PROVIDER_PROFILE',
   'OMC_PROVIDER_PROFILES_FILE',
   'OMC_VISION_MODEL',
+  'OMC_VIDEO_PROVIDER',
+  'LETTA_BASE_URL',
+  'LETTA_API_KEY',
   'OMC_BROWSER_PROFILE',
   'OMC_REPLY_ENABLED',
+  'OMC_TELEGRAM_BOT_TOKEN',
+  'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN',
+  'OMC_TELEGRAM_CHAT_ID',
+  'OMC_TELEGRAM_NOTIFIER_CHAT_ID',
+  'OMC_TELEGRAM_NOTIFIER_UID',
   SECRETS_HELPER_SWITCH,
   SECRETS_OP_SWITCH,
 ] as const;
@@ -98,7 +105,8 @@ function helperMayAnswer(env: NodeJS.ProcessEnv): boolean {
 
 /** The bot token and the chat id, from the process environment and the config file. With the helper on, a missing value is not checked. */
 function telegramResult(env: NodeJS.ProcessEnv): CheckResult {
-  const config = getNotificationConfig(undefined, () => env);
+  // quiet: an unknown OMC_NOTIFY_PROFILE is reported by the notification commands, not by the panel.
+  const config = getNotificationConfig(undefined, () => env, { quiet: true });
   const { telegramBotToken, telegramChatId } = getReplyListenerPlatformConfig(config);
   if (telegramBotToken && telegramChatId) return { met: true, text: TELEGRAM_TEXT };
   return { met: helperMayAnswer(env) ? null : false, text: TELEGRAM_TEXT };
@@ -118,7 +126,7 @@ function chosenProfileName(doc: ProfilesDocument, env: NodeJS.ProcessEnv): strin
 /**
  * Whether a vision model is set up, by the rule of vision.cjs (visionRef): OMC_VISION_MODEL must name a vision model of the
  * profile; without it, any vision model of the profile does. The file is read as it is, so nothing is pinned or written.
- * A profile that extends a catalog provider is not read: the catalog is needed for the rest of it, and it is not loaded here.
+ * A catalog provider that a profile extends gives it no extra models, so the profile's own extraModels decide.
  */
 function visionResult(env: NodeJS.ProcessEnv): CheckResult {
   let doc: ProfilesDocument | null;
@@ -131,7 +139,12 @@ function visionResult(env: NodeJS.ProcessEnv): CheckResult {
   const chosen = chosenProfileName(doc, env);
   const input = chosen === null ? undefined : doc.profiles[chosen];
   if (input === null || typeof input !== 'object') return { met: null, text: PROFILE_CONFIG_TEXT };
-  if ((input as { extends?: unknown }).extends !== undefined) return { met: null, text: VISION_EXTENDS_TEXT };
+  // loadProfile rejects a profile without `extends` that has no model id for opus or sonnet, so such a file is not judged here.
+  const tiers = (input as { models?: unknown }).models;
+  const idOf = (tier: 'opus' | 'sonnet'): unknown =>
+    tiers !== null && typeof tiers === 'object' ? (tiers as Record<string, { id?: unknown } | undefined>)[tier]?.id : undefined;
+  const hasTierIds = typeof idOf('opus') === 'string' && typeof idOf('sonnet') === 'string';
+  if ((input as { extends?: unknown }).extends === undefined && !hasTierIds) return { met: null, text: PROFILE_CONFIG_TEXT };
   const extra = (input as { extraModels?: unknown }).extraModels;
   const entries = extra !== null && typeof extra === 'object' ? Object.entries(extra as Record<string, unknown>) : [];
   const visionModels = entries
@@ -259,7 +272,7 @@ function missingOf(need: Need, context: NeedContext): string[] {
     case 'config': {
       const read = context.config(need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
-      if (need.path === 'notifications.enabled') {
+      if (need.path === 'notifications.enabled' && need.blockRequired !== true) {
         // getNotificationConfig reads the notifications block first; without one, the environment alone turns notifications on.
         const block = context.config(need.file, 'notifications');
         if (block.ok && (!block.present || !block.value)) return [];
