@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -2844,6 +2844,104 @@ describe('pre-tool-enforcer routing.modelAliases for Task and Agent calls', () =
         session_id: 'session-alias-other-name',
       },
       { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  it('keeps a project agent in a subdirectory of .claude/agents off the group alias', () => {
+    const dir = join(tempDir, '.claude', 'agents', 'team');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'executor.md'), '---\nmodel: haiku\n---\nBody\n');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-subdir-agent',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('keeps a project agent declared by frontmatter name in a subdirectory off the group alias', () => {
+    const dir = join(tempDir, '.claude', 'agents', 'team');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'reviewer.md'), '---\nname: executor\nmodel: haiku\n---\nBody\n');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-subdir-name',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('keeps an agent in an ancestor of the working directory, up to the repository root, off the group alias', () => {
+    mkdirSync(join(tempDir, '.claude', 'agents'), { recursive: true });
+    writeFileSync(join(tempDir, '.claude', 'agents', 'executor.md'), '---\nmodel: haiku\n---\nBody\n');
+    const cwd = join(tempDir, 'pkg', 'app');
+    mkdirSync(cwd, { recursive: true });
+    const output = run(
+      {
+        cwd,
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-ancestor-agent',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('does not count an agent above the repository root', () => {
+    const outer = mkdtempSync(join(tmpdir(), 'pre-tool-enforcer-outer-'));
+    try {
+      const repo = join(outer, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+      mkdirSync(join(outer, '.claude', 'agents'), { recursive: true });
+      writeFileSync(join(outer, '.claude', 'agents', 'executor.md'), '---\nmodel: haiku\n---\nBody\n');
+      const output = run(
+        {
+          cwd: repo,
+          tool_name: 'Agent',
+          toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+          session_id: 'session-alias-above-root',
+        },
+        { OMC_MODEL_ALIAS_SONNET: 'opus' },
+      );
+      expect(updatedModel(output)).toBe('opus');
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
+    }
+  });
+
+  it('does not follow a directory symlink in .claude/agents', () => {
+    const agentsDir = join(tempDir, '.claude', 'agents');
+    mkdirSync(agentsDir, { recursive: true });
+    symlinkSync(agentsDir, join(agentsDir, 'loop'), 'dir');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-symlink-loop',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // opusplan, default and best are Claude's names: a session model with one of them keeps the group alias.
+  it.each(['opusplan', 'default', 'best', 'sonnet[1m]'])('applies the group alias when the session model is %s', (model) => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: `session-alias-claude-name-${model}`,
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', ANTHROPIC_MODEL: model },
     );
     expect(updatedModel(output)).toBe('opus');
   });

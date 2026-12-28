@@ -209,7 +209,7 @@ function isNonClaudeModelName(value) {
   if (!name) return false;
   if (isProviderSpecificModelId(name)) return true;
   const lower = name.toLowerCase();
-  return !lower.includes('claude') && !TIER_ALIASES.has(lower);
+  return !lower.includes('claude') && !CLAUDE_NAMES.has(lower);
 }
 // The model values that identify the provider: the first non-blank of CLAUDE_MODEL and
 // ANTHROPIC_MODEL; with neither, the first non-blank native default of each tier
@@ -240,6 +240,8 @@ function acceptsProxyAnthropicDefaultTierValue(key, value, forNamedGate = false)
     && !isCloudProviderEnv(forNamedGate);
 }
 const TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable']);
+// Claude's own names for the non-Claude test: the tier aliases plus Claude Code's opusplan, default and best.
+const CLAUDE_NAMES = new Set([...TIER_ALIASES, 'opusplan', 'default', 'best']);
 function isTierAlias(modelId) {
   return TIER_ALIASES.has((modelId || '').toLowerCase());
 }
@@ -1057,32 +1059,58 @@ function resolveGroupAliasModel(subagentType, directory) {
   // keeps the call on the model of its definition. OMC_ROUTING_FORCE_INHERIT overrides both.
   if (process.env.OMC_ROUTING_FORCE_INHERIT !== 'false' && omcJsoncForceInherit(directory)) return null;
   if (process.env.OMC_ROUTING_FORCE_INHERIT === undefined && (isCustomBaseUrlEnv() || isNonClaudeSessionModelEnv())) return null;
-  // A bare name with its own definition in the project or the user agents directory is that agent, not the plugin's group.
+  // A bare name with its own definition in an agents directory that counts for it (agentDirsOwnDefinitionScope) is that agent, not the plugin's group.
   if (hasOwnAgentDefinition(subagentType, directory)) return null;
   if ((isBedrockProviderEnv() || isVertexProviderEnv()) && !resolveTierAliasToSafeModel(model, true)) return null;
   return model;
 }
 
-// A bare agent name (no oh-my-claudecode: prefix) with a definition in the project or the user agents directory: a file named
-// <name>.md, or a file whose frontmatter `name:` is that name.
+// A bare agent name (no oh-my-claudecode: prefix) with a definition in an agents directory that counts for it: a file named
+// <name>.md, or a file whose frontmatter `name:` is that name, in that directory or any subdirectory of it.
 function hasOwnAgentDefinition(subagentType, directory) {
   if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return false;
-  return [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]
-    .some((agentsDir) => existsSync(join(agentsDir, `${subagentType}.md`)) || agentFileNamed(agentsDir, subagentType));
+  return agentDirsOwnDefinitionScope(directory).some((agentsDir) => agentDeclaresName(agentsDir, subagentType));
 }
 
-// Whether an .md file in agentsDir declares `name: <name>` in its frontmatter. A directory or file that cannot be read declares nothing.
-function agentFileNamed(agentsDir, name) {
+// The agents directories that count for a bare name: <dir>/.claude/agents in the working directory and in each ancestor up to the
+// repository root, then the user agents directory. Outside a repository only the working directory counts.
+function agentDirsOwnDefinitionScope(directory) {
+  const start = resolve(directory || process.cwd());
+  const root = gitRootOfDirectory(start);
+  const dirs = [join(start, '.claude', 'agents')];
+  let cursor = start;
+  while (root !== null && cursor !== root && dirname(cursor) !== cursor) {
+    cursor = dirname(cursor);
+    dirs.push(join(cursor, '.claude', 'agents'));
+  }
+  dirs.push(join(getClaudeConfigDir(), 'agents'));
+  return dirs;
+}
+
+// The nearest ancestor of start (start itself included) that holds a .git entry, found without spawning git; null outside a repository.
+function gitRootOfDirectory(start) {
+  for (let cursor = start; ; cursor = dirname(cursor)) {
+    if (existsSync(join(cursor, '.git'))) return cursor;
+    if (dirname(cursor) === cursor) return null;
+  }
+}
+
+// Whether agentsDir, or a subdirectory of it, declares <name>: a file <name>.md, or an .md file whose frontmatter `name:` is <name>.
+// Subdirectories are entered only as real directories, so a symlink cannot make a loop. A directory or file that cannot be read declares nothing.
+function agentDeclaresName(agentsDir, name) {
   let entries;
   try {
-    entries = readdirSync(agentsDir);
+    entries = readdirSync(agentsDir, { withFileTypes: true });
   } catch {
     return false;
   }
   return entries.some((entry) => {
-    if (!entry.endsWith('.md')) return false;
+    const path = join(agentsDir, entry.name);
+    if (entry.isDirectory()) return agentDeclaresName(path, name);
+    if (!entry.name.endsWith('.md')) return false;
+    if (entry.name === `${name}.md`) return existsSync(path);
     try {
-      return frontmatterNameOf(stripLeadingUtf8Bom(readFileSync(join(agentsDir, entry), 'utf-8'))) === name;
+      return frontmatterNameOf(stripLeadingUtf8Bom(readFileSync(path, 'utf-8'))) === name;
     } catch {
       return false;
     }

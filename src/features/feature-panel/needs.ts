@@ -16,7 +16,7 @@ import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/se
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ProfilesDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ConfigRead } from './config-store.js';
-import type { CheckName, ConfigFile, Need } from './types.js';
+import type { CheckName, ConfigFile, Need, NeedWhen } from './types.js';
 
 export interface NeedContext {
   /** The value a variable has in the first layer that sets it; undefined when no layer does. */
@@ -247,7 +247,15 @@ export function envNeedNames(need: Extract<Need, { kind: 'env' }>): string[] {
   return need.anyOf.map((name) => (values[name] === undefined ? name : `${name}=${values[name]}`));
 }
 
+/** Whether the condition of a need holds: its variable has the value, or, with `not`, any other value. */
+function whenHolds(when: NeedWhen, context: NeedContext): boolean {
+  const holds = context.envValue(when.env) === when.value;
+  return when.not === true ? !holds : holds;
+}
+
 function missingOf(need: Need, context: NeedContext): string[] {
+  // A need with a condition is not checked while the condition does not hold.
+  if ((need.kind === 'env' || need.kind === 'any') && need.when !== undefined && !whenHolds(need.when, context)) return [];
   switch (need.kind) {
     case 'program': {
       const found = need.anyOf.some((name) => findOnPath(name, context.processEnv) !== null);

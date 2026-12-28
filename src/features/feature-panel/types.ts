@@ -110,13 +110,20 @@ export interface Effect {
   mode?: string;
 }
 
+/** A condition on a need: it is checked only while `env` holds `value`, or, with `not`, only while `env` holds any other value. */
+export interface NeedWhen {
+  env: string;
+  value: string;
+  not?: boolean;
+}
+
 export type Need =
   | { kind: 'program'; anyOf: string[]; minVersion?: string }
   /**
    * One of the names must hold: set to its `values` entry when there is one, otherwise non-empty.
    * `readBy: 'session'`: a hook, skill or script that Claude runs reads the variable from the shell, settings.json or the project settings files, so those count for a command-line feature too.
    */
-  | { kind: 'env'; anyOf: string[]; values?: Record<string, string>; readBy?: 'session' }
+  | { kind: 'env'; anyOf: string[]; values?: Record<string, string>; readBy?: 'session'; when?: NeedWhen }
   | { kind: 'feature'; anyOf: string[] }
   | ({ kind: 'listed' } & ListItem)
   /**
@@ -131,7 +138,7 @@ export type Need =
   | { kind: 'node'; major: number; global?: string }
   | { kind: 'check'; name: CheckName }
   /** One of the needs in `of` must hold. Its sentences are joined into one, with ' Or: ' between the members. */
-  | { kind: 'any'; of: Need[] };
+  | { kind: 'any'; of: Need[]; when?: NeedWhen };
 
 /** The needs that a need stands for: the need itself, or for `any`, the leaves of its members, each in turn. */
 export function leafNeeds(need: Need): Need[] {

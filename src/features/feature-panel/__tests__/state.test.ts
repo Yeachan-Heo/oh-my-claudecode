@@ -928,6 +928,28 @@ describe('missingNeeds', () => {
     ]);
   });
 
+  it('checks only OMC_RUN_BUDGET_TOKENS for budget-enforce in active mode, and the USD limit in the other modes', () => {
+    const budget = REGISTRY.features.find((feature) => feature.id === 'budget-enforce')?.needs ?? [];
+    const env = (values: Record<string, string>) => context({ envValue: (name) => values[name] });
+    expect(missingNeeds(budget, env({ OMC_BUDGET_ENFORCE: 'active', OMC_RUN_BUDGET_USD: '5' }))).toEqual([
+      'Set OMC_RUN_BUDGET_TOKENS.',
+    ]);
+    expect(missingNeeds(budget, env({ OMC_BUDGET_ENFORCE: 'active', OMC_RUN_BUDGET_TOKENS: '1000' }))).toEqual([]);
+    expect(missingNeeds(budget, env({ OMC_BUDGET_ENFORCE: 'hard', OMC_RUN_BUDGET_USD: '5' }))).toEqual([]);
+    expect(missingNeeds(budget, env({ OMC_BUDGET_ENFORCE: 'hard' }))).toEqual([
+      expect.stringContaining('Or: Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.'),
+    ]);
+    expect(missingNeeds(budget, env({}))).toEqual([expect.stringContaining('Or: Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.')]);
+  });
+
+  it('does not check a need whose condition does not hold', () => {
+    const needs = [{ kind: 'env' as const, anyOf: ['OMC_NEED_X'], when: { env: 'OMC_NEED_MODE', value: 'on' } }];
+    expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_NEED_MODE' ? 'off' : undefined) }))).toEqual([]);
+    expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_NEED_MODE' ? 'on' : undefined) }))).toEqual([
+      'Set OMC_NEED_X.',
+    ]);
+  });
+
   it('reports a platform and a Node version that do not match', () => {
     const other = process.platform === 'win32' ? 'linux' : 'win32';
     expect(missingNeeds([{ kind: 'platform', os: [other] }], context())).toEqual([`Works only on ${other}.`]);
