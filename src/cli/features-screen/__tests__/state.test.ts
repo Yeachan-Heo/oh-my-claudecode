@@ -340,6 +340,11 @@ describe('features screen: details', () => {
   });
 });
 
+// Shows a known state from the shell while settings.json holds a value the panel does not know.
+const STORED = feature('stored', 'Stored unknown value', { state: 'off', source: 'shell', storedCustom: true });
+const SHELL_KNOWN = feature('shellknown', 'Shell known value', { state: 'off', source: 'shell' });
+const withFeatures = (...extra: FeatureView[]): PanelModel => sample({ features: [...sample().features, ...extra] });
+
 describe('features screen: collecting changes', () => {
   it('marks a change as waiting, and Space takes it back', () => {
     const driver = new Driver().find('recall').press(' ');
@@ -357,6 +362,34 @@ describe('features screen: collecting changes', () => {
     driver.press(' ', 'down', 'enter', 's');
     expect(driver.text()).toContain('Replaces a value the panel does not know.');
     expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'custom' }, to: 'on', expected: SECRET, force: true }]);
+  });
+
+  it('asks before replacing a value settings.json holds that the shell hides', () => {
+    const driver = new Driver(withFeatures(STORED)).find('stored').press(' ');
+    expect(driver.text()).toContain('Replace the value of Stored unknown value?');
+    expect(flat(driver.text())).toContain('settings.json holds a value the panel does not know. The panel does not show that value and cannot bring it back.');
+    expect(driver.text()).not.toContain('It is set to a value the panel does not know.');
+  });
+
+  it('saves the replacement with force once the user agrees', () => {
+    const driver = new Driver(withFeatures(STORED)).find('stored').press(' ', 'down', 'enter', 's');
+    expect(driver.press('y').saves()[0].changes).toEqual([{ target: { feature: 'stored' }, to: 'on', expected: SECRET, force: true }]);
+  });
+
+  it('leaves no change waiting when the user refuses to replace the hidden value', () => {
+    const driver = new Driver(withFeatures(STORED)).find('stored').press(' ', 'enter');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('keeps the agreed replacement waiting when it picks the state the shell shows', () => {
+    const driver = new Driver(withFeatures(STORED)).find('stored').press('enter', 'enter', 'enter', 'down', 'enter');
+    expect(driver.state.pending.get('feature:stored')).toMatchObject({ to: 'off', force: true });
+  });
+
+  it('asks nothing when the value settings.json holds is known to the panel', () => {
+    const driver = new Driver(withFeatures(SHELL_KNOWN)).find('shellknown').press(' ');
+    expect(driver.text()).not.toContain('Replace the value of');
+    expect(driver.state.pending.get('feature:shellknown')).toMatchObject({ to: 'on', force: false });
   });
 
   it('takes the state the switch already has as no change, so nothing waits for it', () => {

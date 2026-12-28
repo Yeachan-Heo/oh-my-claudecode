@@ -584,10 +584,16 @@ function propose(state: ScreenState, queue: Control[]): ScreenState {
 /** Notes a change. A value the panel does not know is replaced only after its own confirmation. */
 function choose(state: ScreenState, control: Control, to: Change['to'], mode: string | undefined, force: boolean): ScreenState {
   const agreed = force || state.pending.get(control.key)?.force === true;
-  if (control.view.state === 'custom' && !agreed) {
+  // A value held in settings.json that the panel does not know is replaced too, even when another layer (the shell) shows a known state.
+  const unknownStored = control.view.storedCustom === true;
+  if ((control.view.state === 'custom' || unknownStored) && !agreed) {
+    const text =
+      control.view.state === 'custom'
+        ? 'It is set to a value the panel does not know. The panel does not show that value and cannot bring it back.'
+        : 'settings.json holds a value the panel does not know. The panel does not show that value and cannot bring it back.';
     return openMenu(state, {
       title: `Replace the value of ${control.title}?`,
-      text: ['It is set to a value the panel does not know. The panel does not show that value and cannot bring it back.'],
+      text: [text],
       options: [
         { label: 'Keep the value', action: { kind: 'close' } },
         {
@@ -597,8 +603,8 @@ function choose(state: ScreenState, control: Control, to: Change['to'], mode: st
       ],
     });
   }
-  // Picking the state the switch already has is no change, so nothing waits for it.
-  const sameAsNow = to === control.view.state && mode === control.view.mode;
+  // Picking the state the switch already has is no change, so nothing waits for it. Agreeing to replace a stored unknown value always changes the file.
+  const sameAsNow = to === control.view.state && mode === control.view.mode && !unknownStored;
   const changed = sameAsNow ? forget(state, control) : put(state, control, to, mode, agreed);
   return to === 'on' ? propose(changed, [control]) : changed;
 }

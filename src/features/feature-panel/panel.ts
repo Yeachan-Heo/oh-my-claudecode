@@ -25,7 +25,14 @@ import { GROUPS } from './groups.js';
 import { featureChoices, missingNeeds, type NeedContext } from './needs.js';
 import { loadedBySettings, readsSessionLayers, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
 import { READERS, type ReaderOutcome } from './readers.js';
-import { readUserSettingsEnv, revisionOf, writeUserSettingsChanges, type EnvChange, type EnvChangeResult } from '../whats-new/index.js';
+import {
+  readUserSettingsEnv,
+  revisionOf,
+  TOOL_GROUP_VARIABLES,
+  writeUserSettingsChanges,
+  type EnvChange,
+  type EnvChangeResult,
+} from '../whats-new/index.js';
 import type {
   AdapterName,
   Change,
@@ -86,9 +93,6 @@ function itemsOf(text: string): string[] {
     .map((item) => item.trim())
     .filter((item) => item !== '');
 }
-
-/** The variables whose items name tool groups. The tool registry matches a group name without case (scripts/lib/tool-groups.mjs). */
-const TOOL_GROUP_VARIABLES: readonly string[] = ['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS'];
 
 /** The items of a list variable as the code reads them: a tool group is matched without case. */
 function listItemsOf(variable: string, text: string): string[] {
@@ -651,8 +655,11 @@ function isSetOf(sw: Switch, ctx: Ctx): boolean {
   }
 }
 
-function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[]): SwitchView {
-  return { ...resolved, modes: modesOf(sw), whenUnset, effects, canReset: sw.kind !== 'command' };
+/** The view of a switch. `layers` are the session layers `applyWith` reads, so the view shows what a change would refuse. */
+function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[], layers: Layers): SwitchView {
+  const view: SwitchView = { ...resolved, modes: modesOf(sw), whenUnset, effects, canReset: sw.kind !== 'command' };
+  if (resolved.state === 'custom' || !storedCustom(sw, view, layers)) return view;
+  return { ...view, storedCustom: true };
 }
 
 /** A setting of a feature: a value the user types, or an option. `ctx` is the session context; the feature's own context is derived from it. */
@@ -671,6 +678,7 @@ function settingViewOf(setting: SettingEntry, feature: FeatureEntry, ctx: Ctx): 
     setting.switch,
     setting.whenUnset,
     setting.effects,
+    ctx.layers,
   );
   return {
     name: setting.name,
@@ -728,7 +736,7 @@ function buildPanel(deps: PanelDeps): Built {
     const settings = deps.registry.settings.filter((setting) => setting.feature === feature.id);
     const variable = variableOf(feature.switch);
     return {
-      ...switchViewOf(resolved, feature.switch, feature.whenUnset, feature.effects),
+      ...switchViewOf(resolved, feature.switch, feature.whenUnset, feature.effects, ctx.layers),
       id: feature.id,
       title: feature.title,
       summary: feature.summary,
