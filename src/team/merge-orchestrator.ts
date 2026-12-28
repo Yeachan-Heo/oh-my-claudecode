@@ -137,6 +137,8 @@ interface RetiredBaseEvidence {
   baseSha: string;
   originalSha: string;
   ontoSha: string;
+  /** Retirement before a scratch merge; absent for rebase evidence. */
+  kind?: 'rebase' | 'merge';
 }
 
 interface PersistedState {
@@ -157,7 +159,8 @@ function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
   const candidate = value as Partial<RetiredBaseEvidence>;
   return typeof candidate.baseSha === 'string' && OBJECT_SHA.test(candidate.baseSha)
     && typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha)
-    && typeof candidate.ontoSha === 'string' && OBJECT_SHA.test(candidate.ontoSha);
+    && typeof candidate.ontoSha === 'string' && OBJECT_SHA.test(candidate.ontoSha)
+    && (candidate.kind === undefined || candidate.kind === 'rebase' || candidate.kind === 'merge');
 }
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
@@ -816,6 +819,19 @@ export async function startMergeOrchestrator(
     try {
       const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
       const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+      if (pending.kind === 'merge') {
+        const base = resolveMergeRetiredBase(pending, workerSha, leaderSha);
+        if (base) {
+          entry.baseSha = base;
+          entry.retiredBase = undefined;
+          if (config.instanceId) persistState();
+          return true;
+        }
+        // The leader rewound or the worker was published and removed: keep the base unknown for good.
+        entry.retiredBase = undefined;
+        if (config.instanceId) persistState();
+        return false;
+      }
       const resolved = resolveRewrittenBase(pending, workerSha, leaderSha);
       if (resolved.base) {
         entry.baseSha = resolved.base;
@@ -829,6 +845,73 @@ export async function startMergeOrchestrator(
       // Transient Git read failure: keep the evidence for the next poll or drain.
     }
     return false;
+  }
+
+  /**
+   * A base retired before a scratch merge may be reused only while the leader did not rewind,
+   * the base still reaches both tips, and the worker was not published and then removed.
+   */
+  function resolveMergeRetiredBase(
+    evidence: RetiredBaseEvidence,
+    workerSha: string,
+    leaderSha: string,
+  ): string | undefined {
+    if (!isAncestor(evidence.ontoSha, leaderSha)) return undefined;
+    if (!isAncestor(evidence.baseSha, workerSha) || !isAncestor(evidence.baseSha, leaderSha)) return undefined;
+    if (!isAncestor(evidence.originalSha, leaderSha) && workerWasPublishedAndRemoved(evidence, leaderSha)) {
+      return undefined;
+    }
+    return evidence.baseSha;
+  }
+
+  /** True when the leader reflog shows a commit that contained both the merged worker and the old leader tip. */
+  function workerWasPublishedAndRemoved(evidence: RetiredBaseEvidence, leaderSha: string): boolean {
+    try {
+      const entries = gitOutput(
+        config.repoRoot,
+        'reflog',
+        'show',
+        '--format=%H',
+        `refs/heads/${leaderBranchName}`,
+      ).split('\n').filter(Boolean);
+      return entries.some((sha) => {
+        if (sha === leaderSha) return false;
+        try {
+          return isAncestor(evidence.originalSha, sha) && isAncestor(evidence.ontoSha, sha);
+        } catch {
+          return false;
+        }
+      });
+    } catch {
+      // Without a readable reflog we cannot prove the worker was never published and removed.
+      return true;
+    }
+  }
+
+  /** Restore or drop the base retired before a scratch merge once the attempt leaves Git. */
+  function settleMergeBaseAfterAttempt(
+    entry: WorkerEntry,
+    evidence: RetiredBaseEvidence | undefined,
+    publicationUndone: boolean,
+    committed: boolean,
+  ): void {
+    if (committed) return;
+    if (!evidence || publicationUndone) {
+      entry.baseSha = undefined;
+      entry.retiredBase = undefined;
+      return;
+    }
+    try {
+      const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+      const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+      const base = resolveMergeRetiredBase(evidence, workerSha, leaderSha);
+      entry.baseSha = base;
+      entry.retiredBase = undefined;
+    } catch {
+      // A transient Git read failure keeps the persisted evidence for reconcileRetiredBase().
+      entry.baseSha = undefined;
+      entry.retiredBase = evidence;
+    }
   }
 
   async function fanOutRebase(triggeringWorker: string): Promise<void> {
@@ -875,7 +958,7 @@ export async function startMergeOrchestrator(
         const retiredBeforeRebase = other.retiredBase;
         other.baseSha = undefined;
         other.retiredBase = baseBeforeRebase
-          ? { baseSha: baseBeforeRebase, originalSha: tips.workerSha, ontoSha: tips.leaderSha }
+          ? { baseSha: baseBeforeRebase, originalSha: tips.workerSha, ontoSha: tips.leaderSha, kind: 'rebase' }
           : retiredBeforeRebase;
         if (config.instanceId) {
           try {
@@ -992,13 +1075,57 @@ export async function startMergeOrchestrator(
 
   // Workers whose refusal was already logged; the warning is printed once per worker, not per cycle.
   const refusedWorkers = new Set<string>();
+
+  // Every lease is released through this bounded retry so a failed git/ledger write cannot
+  // throw out of a timer or promise, and the same lease is never released twice.
+  const MERGE_LEASE_RELEASE_ATTEMPTS = 4;
+  const pendingLeaseReleases = new Map<string, { attempts: number; timer?: ReturnType<typeof setTimeout> }>();
+  function reportLeaseReleaseFailure(error: unknown): void {
+    try {
+      process.stderr.write(
+        `[team/merge-orchestrator] harness merge lease release failed: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    } catch {
+      // best-effort report
+    }
+  }
+  function releaseLeaseOnce(lease: string): boolean {
+    try {
+      removeHarnessMergeAttributes(config.repoRoot, lease);
+      const pending = pendingLeaseReleases.get(lease);
+      if (pending?.timer !== undefined) clearTimeout(pending.timer);
+      pendingLeaseReleases.delete(lease);
+      return true;
+    } catch (error) {
+      const pending = pendingLeaseReleases.get(lease) ?? { attempts: 0 };
+      pending.attempts += 1;
+      pendingLeaseReleases.set(lease, pending);
+      reportLeaseReleaseFailure(error);
+      return false;
+    }
+  }
+  function scheduleLeaseReleaseRetry(lease: string): void {
+    const pending = pendingLeaseReleases.get(lease);
+    if (!pending || pending.timer !== undefined) return;
+    if (pending.attempts >= MERGE_LEASE_RELEASE_ATTEMPTS) return;
+    pending.timer = setTimeout(() => {
+      pending.timer = undefined;
+      if (!releaseLeaseOnce(lease)) scheduleLeaseReleaseRetry(lease);
+    }, Math.min(Math.max(1, pollIntervalMs), 1_000));
+  }
+  function releaseLeaseWithRetry(lease: string): boolean {
+    if (releaseLeaseOnce(lease)) return true;
+    scheduleLeaseReleaseRetry(lease);
+    return false;
+  }
+
   async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
     // Each attempt holds its own lease, so a merge the drain timeout left running keeps the attributes until it ends.
     const lease = configureHarnessMergeAttributes(config.repoRoot);
     try {
       return await processWorkerLocked(entry, deadline);
     } finally {
-      removeHarnessMergeAttributes(config.repoRoot, lease);
+      releaseLeaseWithRetry(lease);
     }
   }
 
@@ -1033,6 +1160,10 @@ export async function startMergeOrchestrator(
       const wasPaused = entry.rebase !== undefined || isHookPaused(wtPath);
       const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused && entry.retiredBase === undefined;
       if (idle && workerSha === entry.baseSha) return;
+      let mergeBaseEvidence: RetiredBaseEvidence | undefined;
+      let mergeBaseCleared = false;
+      let mergePublicationUndone = false;
+      let mergeCommitted = false;
       try {
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
         if (idle && tips.leaderSha === entry.lastCheckedLeaderSha) return;
@@ -1101,17 +1232,40 @@ export async function startMergeOrchestrator(
 
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
-        // canMerge retires the persisted base before the merge rewrites the branch; a failed merge with the leader
-        // unmoved restores the verified base below so the worker stays eligible.
-        const baseBeforeMerge = entry.baseSha;
+        // canMerge retires the persisted base before the merge rewrites the branch; every exit
+        // goes through settleMergeBaseAfterAttempt() so a forward leader move does not lose the base.
         const result = mergeWorkerBranch(entry.workerBranch, tips.leaderSha, mergerPath, {
           ...tips,
           canMerge: () => {
             if (isHookPaused(wtPath) || rebaseStateDir(wtPath) || !canProcess(entry, deadline)) return false;
             // Git may move the merged tip even if reading the merge result fails.
             if (config.instanceId) {
-              persistState(entry);
+              const previousRetired = entry.retiredBase;
+              if (entry.baseSha) {
+                const evidence: RetiredBaseEvidence = {
+                  baseSha: entry.baseSha,
+                  originalSha: workerSha,
+                  ontoSha: tips.leaderSha,
+                  kind: 'merge',
+                };
+                entry.retiredBase = evidence;
+                try {
+                  persistState(entry);
+                } catch (error) {
+                  entry.retiredBase = previousRetired;
+                  throw error;
+                }
+                mergeBaseEvidence = evidence;
+              } else {
+                try {
+                  persistState(entry);
+                } catch (error) {
+                  entry.retiredBase = previousRetired;
+                  throw error;
+                }
+              }
               entry.baseSha = undefined;
+              mergeBaseCleared = true;
             }
             return true;
           },
@@ -1123,11 +1277,6 @@ export async function startMergeOrchestrator(
         }
         if (!result.success) {
           entry.lastCheckedLeaderSha = tips.leaderSha;
-          // Restored here so the finally block persists it. Ownership is checked before any later await.
-          if (baseBeforeMerge && isCurrentWorker(entry)
-              && gitRevParseHead(config.repoRoot, leaderBranchName) === tips.leaderSha) {
-            entry.baseSha = baseBeforeMerge;
-          }
           const files = result.conflicts.length ? result.conflicts : ['(merge failed after clean check)'];
           await reportMergeConflict(entry, files, 'unknown');
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
@@ -1137,12 +1286,6 @@ export async function startMergeOrchestrator(
         const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, result.mergeCommit);
         if (landed.status === 'moved') return 'worker-base-unknown';
         if (landed.status === 'blocked') {
-          // The scratch merge retired the persisted base before Git ran. Restore it when the leader did not move so a
-          // later poll can retry after the blocker is removed, and let the finally block publish it.
-          if (baseBeforeMerge && isCurrentWorker(entry)
-              && gitRevParseHead(config.repoRoot, leaderBranchName) === tips.leaderSha) {
-            entry.baseSha = baseBeforeMerge;
-          }
           // Count it as a failure so the poll interval backs off while the leader stays blocked.
           entry.consecutiveFailures += 1;
           const key = `${tips.leaderSha}:${workerSha}`;
@@ -1164,9 +1307,13 @@ export async function startMergeOrchestrator(
         // A post-merge hook can undo the merge before Git returns.
         entry.baseSha = undefined;
         const mergedLeaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
-        if (!isAncestor(workerSha, mergedLeaderSha)) return 'worker-base-unknown';
+        if (!isAncestor(workerSha, mergedLeaderSha)) {
+          mergePublicationUndone = true;
+          return 'worker-base-unknown';
+        }
         entry.baseSha = workerSha;
         entry.retiredBase = undefined;
+        mergeCommitted = true;
         entry.consecutiveFailures = 0;
         await logEvent({
           type: 'merge_succeeded',
@@ -1194,7 +1341,12 @@ export async function startMergeOrchestrator(
         });
         return 'worker-base-unknown';
       } finally {
-        if (config.instanceId && bases.get(entry.workerName) !== entry.baseSha && isCurrentWorker(entry)) {
+        if (mergeBaseCleared) {
+          settleMergeBaseAfterAttempt(entry, mergeBaseEvidence, mergePublicationUndone, mergeCommitted);
+        }
+        if (config.instanceId && isCurrentWorker(entry)
+            && (bases.get(entry.workerName) !== entry.baseSha
+              || retired.get(entry.workerName) !== entry.retiredBase)) {
           persistState();
         }
       }
@@ -1263,6 +1415,13 @@ export async function startMergeOrchestrator(
   // share the common git dir (#3224). Taken after the last throw point before the
   // handle is returned, so a failed start cannot leak it; stop() releases it.
   const harnessLease = configureHarnessMergeAttributes(config.repoRoot);
+  let harnessLeaseReleased = false;
+  const releaseHarnessLease = (): boolean => {
+    if (harnessLeaseReleased) return true;
+    if (!releaseLeaseWithRetry(harnessLease)) return false;
+    harnessLeaseReleased = true;
+    return true;
+  };
   let pollTickCount = 0;
   // The timer is referenced on purpose: the poll loop keeps the process alive
   // until drainAndStop clears it, or until a superseding owner takes the service.
@@ -1270,17 +1429,22 @@ export async function startMergeOrchestrator(
     const ownership = serviceOwnership();
     if (ownership === 'lost') {
       clearInterval(interval);
-      // A confirmed loss must not leave this handle's harness lease behind:
-      // drainAndStop may return before its own finally runs.
-      removeHarnessMergeAttributes(config.repoRoot, harnessLease);
+      // A confirmed loss must not leave this handle's harness lease behind, and a failed release
+      // must be retried without throwing out of this timer and killing a replacement owner process.
+      releaseHarnessLease();
       return;
     }
     // An inconclusive read pauses this tick; the next tick verifies ownership again.
     if (ownership !== 'owned') return;
     pollTickCount += 1;
-    void runPollOnce().catch(() => {
-      // Errors bubble up here as a defence; per-worker failures already
-      // emit events and bump consecutiveFailures inside pollOnce().
+    void runPollOnce().catch((error) => {
+      try {
+        process.stderr.write(
+          `[team/merge-orchestrator] poll failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      } catch {
+        // best-effort report
+      }
     });
   }, pollIntervalMs);
 
@@ -1354,7 +1518,7 @@ export async function startMergeOrchestrator(
       clearInterval(interval);
       // A confirmed ownership loss stops cleanly; an inconclusive read must fail so callers retry.
       if (requireKnownOwnership() === 'lost') {
-        removeHarnessMergeAttributes(config.repoRoot, harnessLease);
+        releaseHarnessLease();
         return { unmerged: [] };
       }
 
@@ -1387,7 +1551,7 @@ export async function startMergeOrchestrator(
         }
       } finally {
         // Release the start lease. Merges still running hold their own leases, so the attributes stay until they end.
-        removeHarnessMergeAttributes(config.repoRoot, harnessLease);
+        releaseHarnessLease();
       }
 
       // Audit any unmerged drain residue.

@@ -478,7 +478,11 @@ export function startFallbackPoller(
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
-    watcherRef.current?.close();
+    try {
+      watcherRef.current?.close();
+    } catch {
+      // A watcher that failed to close must not throw out of a timer or event callback.
+    }
   };
 
   const runAutoCommit = (): void => {
@@ -560,19 +564,38 @@ export function startFallbackPoller(
     }
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
-      runAutoCommit();
+      try {
+        runAutoCommit();
+      } catch (error) {
+        try {
+          process.stderr.write(`[worker-commit-cadence] auto-commit failed for ${workerName}: ${error instanceof Error ? error.message : String(error)}\n`);
+        } catch {
+          // best-effort report
+        }
+        scheduleDebounce(retryMs);
+      }
     }, delayMs);
   };
 
   // Watch the worktree root recursively (node:fs.watch with recursive flag).
   // On macOS/Linux this uses FSEvents/inotify.
-  watcherRef.current = fsWatch(worktreePath, { recursive: true }, (eventType, filename) => {
+  const watcher = fsWatch(worktreePath, { recursive: true }, (eventType, filename) => {
     if (stopped) return;
     // Ignore .git internal changes to avoid feedback loops. Compare the first path segment,
     // so `.github/` and `.gitignore` still trigger a commit.
     if (filename && filename.split(/[\\/]/)[0] === '.git') return;
     scheduleDebounce();
   });
+  watcher.on('error', (error) => {
+    if (stopped) return;
+    try {
+      process.stderr.write(`[worker-commit-cadence] watcher failed for ${workerName}: ${error instanceof Error ? error.message : String(error)}\n`);
+    } catch {
+      // best-effort report
+    }
+    stop();
+  });
+  watcherRef.current = watcher;
 
   // Attach first so edits during the handoff share the same debounce as the initial sweep.
   if (initialSweep) scheduleDebounce();
