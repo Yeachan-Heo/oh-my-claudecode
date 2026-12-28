@@ -387,7 +387,7 @@ Parse `{{ARGUMENTS}}` to determine:
    To attach: tmux attach -t psm_omc_pr-123   (or: psm attach omc:pr-123)
    ```
 
-   `<worktree root>` is the configured one: `psm_get_worktree_root` prints it (`defaults.worktree_root` in `~/.psm/projects.json`, `~/.psm/worktrees` when unset; a relative value counts from `$HOME`). Print the path it gives, the same one steps 4, 7 and 8 use. To print it alone:
+   `<worktree root>` is the configured one: `psm_get_worktree_root` prints it (`defaults.worktree_root` in `~/.psm/projects.json`, `~/.psm/worktrees` when unset; a relative value counts from `$HOME`). Print the path it gives, the same one steps 4, 7 and 8 use. Worktrees created earlier under the clone directory by a relative root are not found there: remove each with `git worktree remove <path>`, or set `defaults.worktree_root` to an absolute path where they are. To print it alone:
 
    ```bash
    source "<skill directory>/lib/config.sh" && psm_init >/dev/null && psm_get_worktree_root

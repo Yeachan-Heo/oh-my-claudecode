@@ -931,6 +931,10 @@ root_elsewhere="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.s
 assert_equals "relative root from the case directory is HOME/custom/wt" "${home}/custom/wt" "$root_here"
 assert_equals "relative root from / is HOME/custom/wt" "${home}/custom/wt" "$root_elsewhere"
 
+jq -n '{aliases: {}, defaults: {worktree_root: "D:/psm"}}' > "${home}/.psm/projects.json"
+root_drive="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
+assert_equals "drive-letter root D:/psm is absolute and unchanged" "D:/psm" "$root_drive"
+
 echo "Results: ${PASS} passed, ${FAIL} failed"
 
 if (( FAIL > 0 )); then

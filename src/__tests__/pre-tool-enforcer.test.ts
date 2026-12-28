@@ -2807,7 +2807,12 @@ describe('pre-tool-enforcer routing.modelAliases for Task and Agent calls', () =
         toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
         session_id: 'session-alias-cloud-id',
       },
-      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', ANTHROPIC_MODEL: 'global.anthropic.claude-sonnet-4-6-v1:0' },
+      {
+        OMC_ROUTING_FORCE_INHERIT: undefined,
+        OMC_MODEL_ALIAS_SONNET: 'opus',
+        ANTHROPIC_MODEL: 'global.anthropic.claude-sonnet-4-6-v1:0',
+        ANTHROPIC_DEFAULT_OPUS_MODEL: 'global.anthropic.claude-opus-4-6-v1:0',
+      },
     );
     expect(updatedModel(output)).toBe('opus');
   });

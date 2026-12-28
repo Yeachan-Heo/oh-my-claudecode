@@ -124,11 +124,12 @@ psm_set_project() {
 }
 
 # Get default worktree root. A relative value counts from $HOME, the base of the ~ expansion, so every caller gets the same path.
+# A POSIX path, a drive-letter path (D:/psm, C:\psm) and a UNC path are absolute and returned as they are.
 psm_get_worktree_root() {
     local root=$(jq -r '.defaults.worktree_root // "~/.psm/worktrees"' "$PSM_PROJECTS")
     root="${root/#\~/$HOME}"
     case "$root" in
-        /*) ;;
+        /*|[A-Za-z]:[/\\]*|\\\\*) ;;
         *) root="$HOME/$root" ;;
     esac
     echo "$root"
