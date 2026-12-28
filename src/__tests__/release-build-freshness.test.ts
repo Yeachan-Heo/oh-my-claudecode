@@ -108,6 +108,39 @@ describe('release build freshness check', () => {
     expect(result.stderr).toContain('npm run plugin:shipping:stage');
   });
 
+  it('rejects a commit other than the checked-out HEAD before building', () => {
+    const root = createFixture();
+    const previous = git(root, ['rev-parse', 'HEAD']).trim();
+    writeFileSync(join(root, 'source.txt'), 'v2\n');
+    commit(root, 'newer commit');
+    writeFileSync(join(root, 'dist', 'runtime.js'), 'not rebuilt\n');
+    const result = run(root, '--commit', previous);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`does not match --commit ${previous}`);
+    expect(readFileSync(join(root, 'dist', 'runtime.js'), 'utf8')).toBe('not rebuilt\n');
+  });
+
+  it.each([
+    ['a modified source file', 'source.txt'],
+    ['an untracked source file', 'extra.txt'],
+  ])('rejects a checkout with %s before building', (_label, file) => {
+    const root = createFixture();
+    writeFileSync(join(root, file), 'uncommitted\n');
+    writeFileSync(join(root, 'dist', 'runtime.js'), 'not rebuilt\n');
+    const result = run(root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('requires a clean source checkout');
+    expect(readFileSync(join(root, 'dist', 'runtime.js'), 'utf8')).toBe('not rebuilt\n');
+  });
+
+  it('allows uncommitted changes that are limited to generated files', () => {
+    const root = createFixture();
+    writeFileSync(join(root, 'dist', 'runtime.js'), 'local build output\n');
+    const result = run(root);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('release build freshness verified');
+  });
+
   it('passes again after the refreshed closure is committed', () => {
     const root = createFixture();
     writeFileSync(join(root, 'source.txt'), 'v2\n');
