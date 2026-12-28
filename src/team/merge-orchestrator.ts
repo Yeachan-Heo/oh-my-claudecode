@@ -59,7 +59,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
@@ -153,6 +153,11 @@ interface PersistedState {
 }
 
 const OBJECT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+// Git writes `<reflog action> (start): checkout <onto>` at the start of a rebase. The action prefix is
+// GIT_REFLOG_ACTION-controlled (empty leaves just `(start): ...`), so match only the suffix and read the
+// real target from the entry's new SHA. A rewritten branch whose start text cannot be matched fails closed.
+const REBASE_START_ENTRY = /\(start\): checkout /;
 
 function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -326,6 +331,36 @@ function gitRevParseHead(repoRoot: string, branch: string): string {
   const sha = gitOutput(repoRoot, 'rev-parse', `refs/heads/${branch}`);
   if (!sha) throw new Error(`Could not resolve branch ${branch}`);
   return sha;
+}
+
+interface HeadReflogEntry {
+  oldSha: string;
+  newSha: string;
+  message: string;
+}
+
+/** Raw HEAD reflog of a worktree, or undefined when it is missing, empty, or malformed. */
+function readHeadReflog(worktreePath: string): HeadReflogEntry[] | undefined {
+  try {
+    const reported = gitOutput(worktreePath, 'rev-parse', '--git-path', 'logs/HEAD');
+    if (!reported) return undefined;
+    const logPath = isAbsolute(reported) ? reported : join(worktreePath, reported);
+    const raw = readFileSync(logPath, 'utf-8');
+    const entries: HeadReflogEntry[] = [];
+    for (const rawLine of raw.split('\n')) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (!line) continue;
+      const tab = line.indexOf('\t');
+      const header = tab >= 0 ? line.slice(0, tab) : line;
+      const message = tab >= 0 ? line.slice(tab + 1) : '';
+      const match = /^([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) /.exec(header);
+      if (!match) return undefined;
+      entries.push({ oldSha: match[1], newSha: match[2], message });
+    }
+    return entries;
+  } catch {
+    return undefined;
+  }
 }
 
 function rebaseStateDir(worktreePath: string): string | undefined {
@@ -773,16 +808,60 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Resolve the durable base after a rewrite. A landed rewrite (onto is in the worker's history)
-   * authorizes only onto, and only while it is still in the leader's history; it never falls
-   * back to the pre-rewrite base. The retired base is restored only when onto is not in the
-   * worker's history and the original tip and ancestry still confirm the old base.
+   * The rebase targets Git checked out in the worker worktree after `originalSha` was its tip.
+   * Undefined unless the HEAD reflog is readable and reaches back to originalSha, every recorded
+   * target is an ancestor of the current leader, and a missing start entry leaves originalSha
+   * in the worker tip (a rewrite without a matched start entry stays unknown).
+   */
+  function provenRebaseTargets(
+    worktreePath: string,
+    originalSha: string,
+    workerSha: string,
+    leaderSha: string,
+  ): { targets: string[]; allInLeader: boolean } | undefined {
+    const entries = readHeadReflog(worktreePath);
+    if (!entries || entries.length === 0) return undefined;
+    const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
+    if (boundary < 0) return undefined;
+    const targets: string[] = [];
+    for (let index = boundary; index < entries.length; index += 1) {
+      if (REBASE_START_ENTRY.test(entries[index].message)) targets.push(entries[index].newSha);
+    }
+    try {
+      if (targets.length === 0 && !isAncestor(originalSha, workerSha)) return undefined;
+      let allInLeader = true;
+      for (const target of targets) {
+        if (!isAncestor(target, leaderSha)) allInLeader = false;
+      }
+      return { targets, allInLeader };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Resolve the durable base after a rewrite. A proven landed target in the worker's history
+   * authorizes only that real target, and only while every recorded target is in the
+   * leader's history; it never falls back to a stale snapshot. The retired base is restored
+   * only when the worker tip still contains the original commit and ancestry confirms it.
    */
   function resolveRewrittenBase(
     evidence: { baseSha?: string; originalSha: string; ontoSha?: string },
     workerSha: string,
     leaderSha: string,
+    worktreePath: string,
   ): { base?: string; landedOnto?: string } {
+    const proof = provenRebaseTargets(worktreePath, evidence.originalSha, workerSha, leaderSha);
+    if (!proof) return {};
+    // The last real rebase target still in the worker's history is the base the rewrite landed on.
+    let landed: string | undefined;
+    for (const target of proof.targets) {
+      if (isAncestor(target, workerSha)) landed = target;
+    }
+    if (landed) {
+      return { landedOnto: landed, ...(proof.allInLeader ? { base: landed } : {}) };
+    }
+    if (!proof.allInLeader) return {};
     if (evidence.ontoSha && isAncestor(evidence.ontoSha, workerSha)) {
       return {
         landedOnto: evidence.ontoSha,
@@ -832,7 +911,7 @@ export async function startMergeOrchestrator(
         if (config.instanceId) persistState();
         return false;
       }
-      const resolved = resolveRewrittenBase(pending, workerSha, leaderSha);
+      const resolved = resolveRewrittenBase(pending, workerSha, leaderSha, wtPath);
       if (resolved.base) {
         entry.baseSha = resolved.base;
         if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
@@ -855,16 +934,23 @@ export async function startMergeOrchestrator(
     evidence: RetiredBaseEvidence,
     workerSha: string,
     leaderSha: string,
+    publishedInProcess?: boolean,
   ): string | undefined {
     if (!isAncestor(evidence.ontoSha, leaderSha)) return undefined;
     if (!isAncestor(evidence.baseSha, workerSha) || !isAncestor(evidence.baseSha, leaderSha)) return undefined;
-    if (!isAncestor(evidence.originalSha, leaderSha) && workerWasPublishedAndRemoved(evidence, leaderSha)) {
+    if (!isAncestor(evidence.originalSha, leaderSha)
+        && publishedInProcess !== false
+        && workerWasPublishedAndRemoved(evidence, leaderSha)) {
       return undefined;
     }
     return evidence.baseSha;
   }
 
-  /** True when the leader reflog shows a commit that contained both the merged worker and the old leader tip. */
+  /**
+   * True when the leader reflog shows a commit that contained both the merged worker and the old leader tip,
+   * or when the reflog cannot prove the worker was never published: unreadable, empty (disabled/expired),
+   * or missing the retirement snapshot ontoSha.
+   */
   function workerWasPublishedAndRemoved(evidence: RetiredBaseEvidence, leaderSha: string): boolean {
     try {
       const entries = gitOutput(
@@ -874,6 +960,7 @@ export async function startMergeOrchestrator(
         '--format=%H',
         `refs/heads/${leaderBranchName}`,
       ).split('\n').filter(Boolean);
+      if (!entries.includes(evidence.ontoSha)) return true;
       return entries.some((sha) => {
         if (sha === leaderSha) return false;
         try {
@@ -904,7 +991,8 @@ export async function startMergeOrchestrator(
     try {
       const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
       const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
-      const base = resolveMergeRetiredBase(evidence, workerSha, leaderSha);
+      // This attempt did not commit or publish its merge: do not lose the base when reflogs are off.
+      const base = resolveMergeRetiredBase(evidence, workerSha, leaderSha, false);
       entry.baseSha = base;
       entry.retiredBase = undefined;
     } catch {
@@ -1027,11 +1115,17 @@ export async function startMergeOrchestrator(
         }
 
         const rebased = readTips(other);
-        if (rebased.leaderSha === tips.leaderSha && isAncestor(tips.leaderSha, rebased.workerSha)) {
-          other.baseSha = tips.leaderSha;
-          other.rebaseBaseSha = tips.leaderSha;
+        const rebaseEvidence = other.retiredBase ?? {
+          originalSha: tips.workerSha,
+          ontoSha: tips.leaderSha,
+          ...(baseBeforeRebase ? { baseSha: baseBeforeRebase } : {}),
+        };
+        const resolved = resolveRewrittenBase(rebaseEvidence, rebased.workerSha, rebased.leaderSha, wtPath);
+        if (resolved.base) {
+          other.baseSha = resolved.base;
           other.retiredBase = undefined;
         }
+        if (resolved.landedOnto) other.rebaseBaseSha = resolved.landedOnto;
         observeTip(other, rebased.workerSha);
         other.lastCheckedLeaderSha = undefined;
         // Save only the verified replacement; a failed verification keeps the base retired.
@@ -1355,13 +1449,13 @@ export async function startMergeOrchestrator(
 
   /** Restore or keep the base after a rebase only when the rewrite evidence confirms it. */
   function restoreAbortedRebaseBase(entry: WorkerEntry, rebase: NonNullable<WorkerEntry['rebase']>, workerSha: string): void {
-    if (!rebase.baseSha && !rebase.onto) return;
     try {
       const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
       const resolved = resolveRewrittenBase(
         { baseSha: rebase.baseSha, originalSha: rebase.originalSha, ontoSha: rebase.onto },
         workerSha,
         leaderSha,
+        entry.workerWorktreePath,
       );
       if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
       if (resolved.base) entry.baseSha = resolved.base;
