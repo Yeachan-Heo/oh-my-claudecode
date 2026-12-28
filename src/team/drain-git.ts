@@ -213,6 +213,7 @@ function leaderTrackedPaths(worktree: string, base: string, candidates: string[]
     cwd: worktree, env: checkoutQueryEnv(), encoding: 'utf8', windowsHide: true,
     timeout: Math.min(timeout, remaining(deadline)), killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024,
   });
+  if (queryTimedOut(files)) throw new DrainTimeout();
   if (files.error || files.status !== 0) return undefined;
   return new Set(files.stdout.split('\0'));
 }
@@ -225,25 +226,12 @@ interface LeaderTreeEntry {
 
 function leaderTreeEntries(worktree: string, commit: string, candidates: string[], timeout: number, deadline: number): Map<string, LeaderTreeEntry> | undefined {
   const entries = new Map<string, LeaderTreeEntry>();
-  const chunks: string[][] = [];
-  let chunk: string[] = [];
-  let bytes = 0;
-  for (const name of candidates) {
-    const size = Buffer.byteLength(name) + 1;
-    if (chunk.length > 0 && bytes + size > 20_000) {
-      chunks.push(chunk);
-      chunk = [];
-      bytes = 0;
-    }
-    chunk.push(name);
-    bytes += size;
-  }
-  if (chunk.length > 0) chunks.push(chunk);
-  for (const names of chunks) {
+  for (const names of nameChunks(candidates)) {
     const result = spawnSync('git', ['--literal-pathspecs', 'ls-tree', '-r', '-z', commit, '--', ...names], {
       cwd: worktree, env: checkoutQueryEnv(), encoding: 'utf8', windowsHide: true,
       timeout: Math.min(timeout, remaining(deadline)), killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024,
     });
+    if (queryTimedOut(result)) throw new DrainTimeout();
     if (result.error || result.status !== 0) return undefined;
     for (const entry of result.stdout.split('\0')) {
       if (!entry) continue;
@@ -262,6 +250,7 @@ function leaderHead(worktree: string, timeout: number, deadline: number): string
     cwd: worktree, env: checkoutQueryEnv(), encoding: 'utf8', windowsHide: true,
     timeout: Math.min(timeout, remaining(deadline)), killSignal: 'SIGKILL', maxBuffer: 1024 * 1024,
   });
+  if (queryTimedOut(result)) throw new DrainTimeout();
   if (result.error || result.status !== 0) return undefined;
   return result.stdout.trim().toLowerCase();
 }
@@ -306,11 +295,12 @@ function leaderTrackedCandidates(worktree: string, base: string, commit: string,
 
 function checkoutQueryBuffer(worktree: string, args: string[], env: NodeJS.ProcessEnv, timeout: number, deadline: number): Buffer | undefined {
   const budget = Math.floor(Math.min(timeout, deadline - Date.now()));
-  if (budget <= 0) return undefined;
+  if (budget <= 0) throw new DrainTimeout();
   const result = spawnSync('git', args, {
     cwd: worktree, env: checkoutQueryEnv(env), windowsHide: true,
     timeout: budget, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
   });
+  if (queryTimedOut(result)) throw new DrainTimeout();
   if (result.error || result.status !== 0 || !Buffer.isBuffer(result.stdout)) return undefined;
   return result.stdout;
 }
@@ -418,10 +408,103 @@ function gitBlobOid(content: Buffer, oidLength: number): string {
     .digest('hex');
 }
 
+// A query killed at its limit means the drain budget ran out. A query that
+// fails for any other reason is evidence about the content it read.
+function queryTimedOut(result: { error?: Error }): boolean {
+  return (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
+}
+
+// Split names into argv-sized chunks so long journals stay below platform limits.
+function nameChunks(names: string[]): string[][] {
+  const chunks: string[][] = [];
+  let chunk: string[] = [];
+  let bytes = 0;
+  for (const name of names) {
+    const size = Buffer.byteLength(name) + 1;
+    if (chunk.length > 0 && bytes + size > 20_000) {
+      chunks.push(chunk);
+      chunk = [];
+      bytes = 0;
+    }
+    chunk.push(name);
+    bytes += size;
+  }
+  if (chunk.length > 0) chunks.push(chunk);
+  return chunks;
+}
+
+// Git writes files, then the index, then HEAD. When a ref transaction stops after
+// the index write, HEAD is still base while the index already holds the merge
+// commit. Index entries are compared with base first: a stale index.lock from the
+// killed merge must not block recovery that needs no index write.
+// Git's refusal when the leader changed an index entry or a worktree file. Messages are read under LC_ALL=C.
+const LEADER_CHANGE_REFUSAL = /not uptodate|would be overwritten|unmerged|resolve your current index/i;
+
+// Journaled paths whose index entry differs from base. Undefined when a query fails.
+function leaderWrittenPaths(worktree: string, base: string, names: string[], timeout: number, deadline: number): string[] | undefined {
+  const written: string[] = [];
+  for (const chunk of nameChunks(names)) {
+    const result = spawnSync('git', ['--literal-pathspecs', '-c', 'core.fsmonitor=false', 'diff-index', '--cached', '--no-renames', '--name-only', '-z', base, '--', ...chunk], {
+      cwd: worktree, env: checkoutQueryEnv(), encoding: 'utf8', windowsHide: true,
+      timeout: Math.min(timeout, remaining(deadline)), killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024,
+    });
+    if (queryTimedOut(result)) throw new DrainTimeout();
+    if (result.error || result.status !== 0) return undefined;
+    written.push(...result.stdout.split('\0').filter(Boolean));
+  }
+  return written;
+}
+
+// Runs only when the index already holds the merge commit. One read-tree moves the
+// index and the journaled files back to base together. A refusal caused by leader
+// edits changes nothing and reports the paths as unverified. Any other failure
+// (index.lock, killed process) returns false so the journal and reservation
+// wait for the next start. The read-tree has no timeout: the merge already wrote
+// these same files within its own budget, and an interrupted write would leave
+// them half-restored.
+function restoreWrittenLeaderIndex(worktree: string, base: string, commit: string, names: string[], uncertain: string[]): boolean {
+  const result = spawnSync('git', ['read-tree', '-m', '-u', commit, base], {
+    cwd: worktree, env: checkoutQueryEnv({ LC_ALL: 'C' }), encoding: 'utf8', windowsHide: true,
+    maxBuffer: 1024 * 1024,
+  });
+  if (!result.error && result.status === 0) return true;
+  if (!result.error && result.status !== null && LEADER_CHANGE_REFUSAL.test(result.stderr)) {
+    uncertain.push(...names);
+    return true;
+  }
+  const reason = result.error?.message ?? (result.signal ? `killed by ${result.signal}` : result.stderr.trim().split('\n')[0]);
+  console.warn(`[team/merge-orchestrator] Cannot restore interrupted leader checkout in ${worktree}: ${reason}`);
+  return false;
+}
+
+function warnUnverified(uncertain: string[]): void {
+  const shown = uncertain.slice(0, 20).join(', ');
+  console.warn(`[team/merge-orchestrator] Interrupted leader checkout left unverified paths in place: ${shown}${uncertain.length > 20 ? ` (+${uncertain.length - 20} more)` : ''}`);
+}
+
+// At startup no drain deadline can run out, so only one file's query timing out is
+// a budget event. That file stays unverified and recovery continues.
+function startupFileTimedOut(err: unknown, deadline: number): boolean {
+  return err instanceof DrainTimeout && deadline === Infinity;
+}
+
+// True when a tracked path ends at base content. False leaves it in place as unverified.
+function settleTrackedLeaderPath(worktree: string, base: string, commit: string, name: string, baseEntry: LeaderTreeEntry | undefined, targetEntry: LeaderTreeEntry | undefined, timeout: number, deadline: number): boolean {
+  if ((baseEntry && baseEntry.type !== 'blob') || (targetEntry && targetEntry.type !== 'blob')) return false;
+  const path = checkoutFile(worktree, name);
+  if (!path) return false;
+  const state = readLeaderPathState(path);
+  if (!state || state.kind === 'other') return false;
+  if (matchesLeaderEntry(worktree, base, name, baseEntry, state, timeout, deadline) === true) return true;
+  return matchesLeaderEntry(worktree, commit, name, targetEntry, state, timeout, deadline) === true &&
+    restoreLeaderBase(worktree, name, baseEntry, base, state, timeout, deadline);
+}
+
 // Recover an interrupted fast-forward checkout in the leader worktree. Added
 // files are moved aside and modified, deleted, type or mode-changed tracked
 // paths are restored to base when they match the interrupted checkout state.
-// Anything ambiguous is left in place and reported.
+// Anything ambiguous is left in place and reported. Returns false when the
+// budget runs out, so the caller keeps the journal and reservation for the next start.
 function recoverLeaderCheckout(journal: string, timeout: number, deadline: number): boolean {
   let parsed: unknown;
   try {
@@ -436,18 +519,39 @@ function recoverLeaderCheckout(journal: string, timeout: number, deadline: numbe
       !Array.isArray(candidates) || candidates.some(name => typeof name !== 'string' || !name) ||
       (tracked !== undefined && (!Array.isArray(tracked) || tracked.some(name => typeof name !== 'string' || !name)))) return false;
   if (!lstatSync(worktree, { throwIfNoEntry: false })?.isDirectory()) return true;
-  const names = candidates as string[];
-  const trackedNames = (tracked ?? []) as string[];
+  try {
+    return restoreLeaderCheckout(worktree, base, commit, candidates as string[], (tracked ?? []) as string[], timeout, deadline);
+  } catch (err) {
+    // An exhausted budget keeps the journal for the next start. Mismatched content is reported as uncertain.
+    if (err instanceof DrainTimeout) return false;
+    throw err;
+  }
+}
+
+// Restore journaled paths to base where they still match the interrupted state,
+// and report every path that cannot be proven. Throws DrainTimeout when the drain
+// budget runs out; at startup a single slow file is reported as uncertain instead.
+function restoreLeaderCheckout(worktree: string, base: string, commit: string, names: string[], trackedNames: string[], timeout: number, deadline: number): boolean {
+  if (names.length === 0 && trackedNames.length === 0) return true;
+  const head = leaderHead(worktree, timeout, deadline);
+  if (head === undefined) return false;
+  const atBase = head === base.toLowerCase();
+  const journaled = [...names, ...trackedNames];
+  if (atBase) {
+    const written = leaderWrittenPaths(worktree, base, journaled, timeout, deadline);
+    if (written === undefined) return false;
+    if (written.length > 0) {
+      // The index already holds the merge commit, so the files are at the commit too.
+      const refused: string[] = [];
+      if (!restoreWrittenLeaderIndex(worktree, base, commit, journaled, refused)) return false;
+      if (refused.length > 0) warnUnverified(refused);
+      return true;
+    }
+  }
   const indexTracked = leaderTrackedPaths(worktree, base, names, timeout, deadline);
   if (!indexTracked) return false;
   const untracked = names.filter(name => !indexTracked.has(name));
-  if (untracked.length === 0 && trackedNames.length === 0) return true;
-  let head: string | undefined;
-  if (trackedNames.length > 0) {
-    head = leaderHead(worktree, timeout, deadline);
-    if (head === undefined) return false;
-  }
-  const canRestoreTracked = trackedNames.length > 0 && head === base.toLowerCase();
+  const canRestoreTracked = atBase && trackedNames.length > 0;
   const baseEntries = canRestoreTracked
     ? leaderTreeEntries(worktree, base, trackedNames, timeout, deadline) : new Map<string, LeaderTreeEntry>();
   if (!baseEntries) return false;
@@ -458,46 +562,33 @@ function recoverLeaderCheckout(journal: string, timeout: number, deadline: numbe
   const proven: string[] = [];
   const uncertain: string[] = [];
   for (const name of untracked) {
-    if (Date.now() >= deadline) {
+    remaining(deadline);
+    try {
+      const entry = commitEntries.get(name);
+      if (!entry || entry.type !== 'blob') continue;
+      const path = checkoutFile(worktree, name);
+      if (!path) continue;
+      const state = readLeaderPathState(path);
+      if (!state || (state.kind !== 'file' && state.kind !== 'symlink')) continue;
+      const matched = matchesLeaderEntry(worktree, commit, name, entry, state, timeout, deadline);
+      if (matched === true) proven.push(name);
+      else uncertain.push(name);
+    } catch (err) {
+      if (!startupFileTimedOut(err, deadline)) throw err;
       uncertain.push(name);
-      continue;
     }
-    const entry = commitEntries.get(name);
-    if (!entry || entry.type !== 'blob') continue;
-    const path = checkoutFile(worktree, name);
-    if (!path) continue;
-    const state = readLeaderPathState(path);
-    if (!state || (state.kind !== 'file' && state.kind !== 'symlink')) continue;
-    const matched = matchesLeaderEntry(worktree, commit, name, entry, state, timeout, deadline);
-    if (matched === true) proven.push(name);
-    else uncertain.push(name);
   }
   if (canRestoreTracked) {
     for (const name of trackedNames) {
-      if (Date.now() >= deadline) {
-        uncertain.push(name);
-        continue;
+      remaining(deadline);
+      let settled: boolean;
+      try {
+        settled = settleTrackedLeaderPath(worktree, base, commit, name, baseEntries.get(name), commitEntries.get(name), timeout, deadline);
+      } catch (err) {
+        if (!startupFileTimedOut(err, deadline)) throw err;
+        settled = false;
       }
-      const baseEntry = baseEntries.get(name);
-      const targetEntry = commitEntries.get(name);
-      if ((baseEntry && baseEntry.type !== 'blob') || (targetEntry && targetEntry.type !== 'blob')) {
-        uncertain.push(name);
-        continue;
-      }
-      const path = checkoutFile(worktree, name);
-      if (!path) {
-        uncertain.push(name);
-        continue;
-      }
-      const state = readLeaderPathState(path);
-      if (!state || state.kind === 'other') {
-        uncertain.push(name);
-        continue;
-      }
-      if (matchesLeaderEntry(worktree, base, name, baseEntry, state, timeout, deadline) === true) continue;
-      if (matchesLeaderEntry(worktree, commit, name, targetEntry, state, timeout, deadline) === true &&
-          restoreLeaderBase(worktree, name, baseEntry, base, state, timeout, deadline)) continue;
-      uncertain.push(name);
+      if (!settled) uncertain.push(name);
     }
   } else if (trackedNames.length > 0 && head !== commit.toLowerCase()) {
     uncertain.push(...trackedNames);
@@ -505,10 +596,7 @@ function recoverLeaderCheckout(journal: string, timeout: number, deadline: numbe
   try {
     setAsideCheckout(worktree, proven, deadline);
   } finally {
-    if (uncertain.length > 0) {
-      const shown = uncertain.slice(0, 20).join(', ');
-      console.warn(`[team/merge-orchestrator] Interrupted leader checkout left unverified paths in place: ${shown}${uncertain.length > 20 ? ` (+${uncertain.length - 20} more)` : ''}`);
-    }
+    if (uncertain.length > 0) warnUnverified(uncertain);
   }
   return true;
 }

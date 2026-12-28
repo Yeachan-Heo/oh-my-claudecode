@@ -975,4 +975,205 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(0);
     expect(readFileSync(join(repoRoot, 'a-tracked.txt'), 'utf8')).toBe('changed one\r\nchanged two\r\n');
   }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('recovers a leader index left at the merge commit by a hung prepared ref hook', async () => {
+    const { repoRoot, leaderBranch } = config;
+    commit(repoRoot, 'gone.txt', 'gone\n');
+    const base = fixture.getBranchSha(leaderBranch);
+    config.drainTimeoutMs = 3000;
+    const worker = fixture.workers[0];
+    git(worker.worktreePath, 'reset', '--hard', leaderBranch);
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
+    git(worker.worktreePath, 'rm', '-q', 'gone.txt');
+    git(worker.worktreePath, 'commit', '-qm', 'Remove gone file');
+    const sha = await fixture.commitFile(worker.name, 'pending.txt', 'pending work\n');
+    const marker = join(repoRoot, '..', 'prepared-hook-started');
+    vi.stubEnv('OMC_TEST_HOOK_STARTED', marker);
+    const hook = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] || exit 0',
+      'while read -r old new name; do',
+      `  if [ "$name" = "refs/heads/${leaderBranch}" ] && [ "$old" != "$new" ]; then`,
+      '    touch "$OMC_TEST_HOOK_STARTED"',
+      '    sleep 5',
+      '  fi',
+      'done',
+    ].join('\n'));
+
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: worker.name, reason: 'drain-timeout' }] });
+    expect(existsSync(marker)).toBe(true);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+
+    unlinkSync(hook);
+    config.drainTimeoutMs = 10_000;
+    const restarted = await start();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('# test repo\n');
+    expect(readFileSync(join(repoRoot, 'gone.txt'), 'utf8')).toBe('gone\n');
+    expect(existsSync(join(repoRoot, 'pending.txt'))).toBe(false);
+    expect(git(repoRoot, 'status', '--porcelain', '--', '.', ':(exclude).omc')).toBe('');
+
+    await restarted.registerWorker(worker.name, base);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('# worker edit\n');
+    expect(existsSync(join(repoRoot, 'gone.txt'))).toBe(false);
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('keeps an interrupted leader checkout journal when recovery runs out of budget and finishes on retry', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const initial = await start();
+    const merger = initial.getState().mergerWorktreePath;
+    await drain(initial);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const names = Array.from({ length: 40 }, (_, index) => `tracked-${String(index).padStart(2, '0')}.txt`);
+    for (const file of names) writeFileSync(join(repoRoot, file), `base ${file}\n`);
+    git(repoRoot, 'add', '--', ...names);
+    git(repoRoot, 'commit', '-qm', 'Add tracked files');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    for (const file of names) writeFileSync(join(repoRoot, file), `changed ${file}\n`);
+    git(repoRoot, 'commit', '-qam', 'Change tracked files');
+    const commit = git(repoRoot, 'rev-parse', 'HEAD');
+    // Interrupted after the index write: HEAD and index at base, files at the merge commit.
+    git(repoRoot, 'reset', '-q', base);
+
+    const scratchName = 'omc-drain-ABC123';
+    const scratch = join(dir, scratchName);
+    const lock = join(dir, 'index.lock');
+    const owner = spawnSync('git', ['--version']).pid;
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: owner, name: scratchName }));
+    writeFileSync(join(scratch, 'git-pid'), String(owner));
+    writeFileSync(join(scratch, 'index'), readFileSync(join(dir, 'index')));
+    const journal = JSON.stringify({ worktree: repoRoot, base, commit, candidates: [], tracked: names });
+    writeFileSync(join(scratch, 'leader-checkout.json'), journal);
+    linkSync(join(scratch, 'owner'), lock);
+    // Read from inside the clock mock: a file moved aside for its restore counts as not yet restored.
+    const restoredCount = () => names.filter(file => {
+      try {
+        return readFileSync(join(repoRoot, file), 'utf8') === `base ${file}\n`;
+      } catch {
+        return false;
+      }
+    }).length;
+
+    // The budget expires once 20 files are back at base, in the middle of the restore loop.
+    const now = Date.now();
+    const deadline = now + 60_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => (restoredCount() >= 20 ? deadline + 1 : now));
+    try {
+      recoverDrainReservation(dir, `refs/heads/${leaderBranch}`, deadline);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(restoredCount()).toBeGreaterThan(0);
+    expect(restoredCount()).toBeLessThan(names.length);
+    expect(readFileSync(join(scratch, 'leader-checkout.json'), 'utf8')).toBe(journal);
+    expect(existsSync(lock)).toBe(true);
+
+    recoverDrainReservation(dir, `refs/heads/${leaderBranch}`);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(scratch)).toBe(false);
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    for (const file of names) expect(readFileSync(join(repoRoot, file), 'utf8')).toBe(`base ${file}\n`);
+    expect(git(repoRoot, 'status', '--porcelain', '--', ...names)).toBe('');
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('leaves the index and every journaled file untouched when the leader edits a path without staging it', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const initial = await start();
+    const merger = initial.getState().mergerWorktreePath;
+    await drain(initial);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    writeFileSync(join(repoRoot, 'lead.txt'), 'lead base\n');
+    writeFileSync(join(repoRoot, 'other.txt'), 'other base\n');
+    git(repoRoot, 'add', 'lead.txt', 'other.txt');
+    git(repoRoot, 'commit', '-qm', 'Add tracked files');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    writeFileSync(join(repoRoot, 'lead.txt'), 'lead commit\n');
+    writeFileSync(join(repoRoot, 'other.txt'), 'other commit\n');
+    git(repoRoot, 'commit', '-qam', 'Change tracked files');
+    const commitSha = git(repoRoot, 'rev-parse', 'HEAD');
+    // Interrupted state: HEAD at base, index and files at the merge commit.
+    git(repoRoot, 'reset', '-q', '--soft', base);
+    // The leader edits lead.txt after the interruption without staging it.
+    writeFileSync(join(repoRoot, 'lead.txt'), 'leader edit\n');
+    const indexBefore = git(repoRoot, 'ls-files', '-s');
+
+    const scratchName = 'omc-drain-ABC123';
+    const scratch = join(dir, scratchName);
+    const lock = join(dir, 'index.lock');
+    const owner = spawnSync('git', ['--version']).pid;
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: owner, name: scratchName }));
+    writeFileSync(join(scratch, 'git-pid'), String(owner));
+    writeFileSync(join(scratch, 'index'), readFileSync(join(dir, 'index')));
+    writeFileSync(join(scratch, 'leader-checkout.json'), JSON.stringify({
+      worktree: repoRoot, base, commit: commitSha, candidates: [], tracked: ['lead.txt', 'other.txt'],
+    }));
+    linkSync(join(scratch, 'owner'), lock);
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let warnings = '';
+    try {
+      recoverDrainReservation(dir, `refs/heads/${leaderBranch}`);
+    } finally {
+      warnings = warn.mock.calls.flat().join('\n');
+      warn.mockRestore();
+    }
+
+    expect(git(repoRoot, 'ls-files', '-s')).toBe(indexBefore);
+    expect(readFileSync(join(repoRoot, 'lead.txt'), 'utf8')).toBe('leader edit\n');
+    expect(readFileSync(join(repoRoot, 'other.txt'), 'utf8')).toBe('other commit\n');
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(existsSync(lock)).toBe(false);
+    expect(warnings).toContain('lead.txt');
+    expect(warnings).toContain('other.txt');
+  }, 30000);
+
+  it.skipIf(process.platform !== 'linux')('restores the index and both journaled files to base when a smudge filter is slow', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const initial = await start();
+    const merger = initial.getState().mergerWorktreePath;
+    await drain(initial);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    // The smudge filter takes 6 s, so the restore runs well past a short budget.
+    git(repoRoot, 'config', 'filter.slow.smudge', 'sleep 6; cat');
+    git(repoRoot, 'config', 'filter.slow.clean', 'cat');
+    writeFileSync(join(repoRoot, '.gitattributes'), 'slow.txt filter=slow\n');
+    writeFileSync(join(repoRoot, 'plain.txt'), 'plain base\n');
+    writeFileSync(join(repoRoot, 'slow.txt'), 'slow base\n');
+    git(repoRoot, 'add', '--', '.gitattributes', 'plain.txt', 'slow.txt');
+    git(repoRoot, 'commit', '-qm', 'Add tracked files');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    writeFileSync(join(repoRoot, 'plain.txt'), 'plain commit\n');
+    writeFileSync(join(repoRoot, 'slow.txt'), 'slow commit\n');
+    git(repoRoot, 'commit', '-qam', 'Change tracked files');
+    const commit = git(repoRoot, 'rev-parse', 'HEAD');
+    // Interrupted after the index write: HEAD at base, index and files at the merge commit.
+    git(repoRoot, 'reset', '-q', '--soft', base);
+
+    const scratchName = 'omc-drain-ABC123';
+    const scratch = join(dir, scratchName);
+    const lock = join(dir, 'index.lock');
+    const owner = spawnSync('git', ['--version']).pid;
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: owner, name: scratchName }));
+    writeFileSync(join(scratch, 'git-pid'), String(owner));
+    writeFileSync(join(scratch, 'index'), readFileSync(join(dir, 'index')));
+    writeFileSync(join(scratch, 'leader-checkout.json'), JSON.stringify({
+      worktree: repoRoot, base, commit, candidates: [], tracked: ['plain.txt', 'slow.txt'],
+    }));
+    linkSync(join(scratch, 'owner'), lock);
+
+    recoverDrainReservation(dir, `refs/heads/${leaderBranch}`, Date.now() + 60_000);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(scratch)).toBe(false);
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(git(repoRoot, 'diff-index', '--cached', '--name-only', base)).toBe('');
+    expect(readFileSync(join(repoRoot, 'plain.txt'), 'utf8')).toBe('plain base\n');
+    expect(readFileSync(join(repoRoot, 'slow.txt'), 'utf8')).toBe('slow base\n');
+    expect(git(repoRoot, 'status', '--porcelain', '--', 'plain.txt', 'slow.txt')).toBe('');
+  }, 30000);
 });
