@@ -358,16 +358,17 @@ const HOOKS_PATH_KEY = 'core.hookspath';
 const OPTIONAL_PATH_PREFIX = ':(optional)';
 
 /**
- * A relative core.hooksPath such as .git/hooks means the leader checkout's own
- * Git directory. Forwarded to the scratch merger, where .git is a file, it would
- * find no hooks; turn it into the absolute path it has in the leader checkout.
- * Compare real paths so a symlinked checkout path still matches the resolved Git
- * directory, but keep a hooks directory that is a symlink outside the Git
- * directory: that path is still inside the Git directory as configured.
- * Versioned paths (.husky) stay relative so the checkout that runs the hook
- * resolves them, and a linked worktree keeps native resolution (no `.git/hooks`).
+ * A relative private path such as .git/hooks or .git/merge-attrs means the
+ * leader checkout's own Git directory. Forwarded to the scratch merger, where
+ * .git is a file, it would find no file; turn it into the absolute path it has
+ * in the leader checkout. Compare real paths so a symlinked checkout path still
+ * matches the resolved Git directory, but keep a directory that is a symlink
+ * outside the Git directory: that path is still inside the Git directory as
+ * configured. Versioned paths (.husky, merge.attrs) stay relative so the
+ * checkout that runs Git resolves them, and a linked worktree keeps native
+ * resolution (no `.git/hooks`).
  */
-function absoluteLeaderHooksPath(cwd: string, value: string): string | undefined {
+function absoluteLeaderPrivatePath(cwd: string, value: string): string | undefined {
   if (!value || isAbsolute(value)) return undefined;
   const resolved = resolve(cwd, value);
   let gitDir: string;
@@ -384,7 +385,30 @@ function absoluteLeaderHooksPath(cwd: string, value: string): string | undefined
   return resolved;
 }
 
-type LeaderPathKind = 'config-path' | 'hooks-path' | 'program-path' | 'signing-key';
+function leaderTracksPath(cwd: string, path: string): boolean {
+  try {
+    gitOutput(cwd, 'ls-files', '--error-unmatch', '--', path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A relative working-tree config path (attributes, excludes or template). An
+ * untracked or ignored file exists only in the leader checkout, so it must be
+ * resolved there; a versioned path stays relative so the candidate checkout
+ * resolves it (a worker can update a tracked attributes or template file).
+ */
+function absoluteLeaderTreePath(cwd: string, path: string): string | undefined {
+  const privatePath = absoluteLeaderPrivatePath(cwd, path);
+  if (privatePath !== undefined) return privatePath;
+  const resolved = resolve(cwd, path);
+  if (existsSync(resolved) && !leaderTracksPath(cwd, path)) return resolved;
+  return undefined;
+}
+
+type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key';
 
 /**
  * Git settings forwarded by readMergeConfig() whose values are paths or
@@ -397,8 +421,8 @@ type LeaderPathKind = 'config-path' | 'hooks-path' | 'program-path' | 'signing-k
  */
 function leaderPathKind(key: string, gpgFormat: string): LeaderPathKind | undefined {
   if (key === HOOKS_PATH_KEY) return 'hooks-path';
-  if (key === 'core.attributesfile' || key === 'core.excludesfile' || key === 'commit.template'
-    || key === 'gpg.ssh.allowedsignersfile' || key === 'gpg.ssh.revocationfile') return 'config-path';
+  if (key === 'core.attributesfile' || key === 'core.excludesfile' || key === 'commit.template') return 'tree-path';
+  if (key === 'gpg.ssh.allowedsignersfile' || key === 'gpg.ssh.revocationfile') return 'leader-path';
   if (key === 'gpg.program' || /^gpg\.(?:[^.]+\.)?program$/.test(key)) return 'program-path';
   if (key === 'user.signingkey' && gpgFormat === 'ssh') return 'signing-key';
   return undefined;
@@ -433,9 +457,14 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string): str
   const path = value.slice(optional.length);
   if (!path || isAbsolute(path) || gitExpandsConfigPath(path)) return undefined;
   if (kind === 'hooks-path') {
-    const absolute = absoluteLeaderHooksPath(cwd, path);
+    const absolute = absoluteLeaderPrivatePath(cwd, path);
     return absolute === undefined ? undefined : `${optional}${absolute}`;
   }
+  if (kind === 'tree-path') {
+    const absolute = absoluteLeaderTreePath(cwd, path);
+    return absolute === undefined ? undefined : `${optional}${absolute}`;
+  }
+  // Verification and program settings must never read the worker's copy.
   return `${optional}${resolve(cwd, path)}`;
 }
 
@@ -445,10 +474,10 @@ function readMergeConfig(cwd: string): string[] {
   let settings: string[];
   try {
     settings = gitOutput(cwd, 'config', '--null', '--get-regexp',
-      '^(core\.(hookspath|attributesfile|autocrlf|eol|safecrlf)|commit\.gpgsign|gpg\..*|' +
-      'filter\..+\.(clean|smudge|process|required)|' +
-      'user\.(signingkey|useconfigonly)|(user|author|committer)\.(name|email)|' +
-      'merge\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\.(driver|recursive)))$')
+      '^(core\\.(hookspath|attributesfile|autocrlf|eol|safecrlf)|commit\\.gpgsign|gpg\\..*|' +
+      'filter\\..+\\.(clean|smudge|process|required)|' +
+      'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
+      'merge\\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\\.(driver|recursive)))$')
       .split('\0').filter(Boolean).map(setting => setting.replace('\n', '='));
   } catch (err) {
     if ((err as { status?: number }).status === 1) return []; // No matching keys.
@@ -468,6 +497,95 @@ function readMergeConfig(cwd: string): string[] {
     const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1));
     return resolved === undefined ? setting : `${keyText}=${resolved}`;
   });
+}
+
+interface MergeSignaturePolicy {
+  verify: boolean;
+  gpg: string[];
+}
+
+function gitConfigBoolean(value: string | undefined): boolean {
+  if (value === undefined) return true; // Implicit boolean key.
+  const normalized = value.trim().toLowerCase();
+  return !(normalized === '' || normalized === 'false' || normalized === 'no' || normalized === 'off' || normalized === '0');
+}
+
+/**
+ * Verification policy of the effective leader merge settings, including the
+ * leader's branch merge options (passed to the scratch merge as branch.HEAD
+ * options) and every gpg.* setting verification depends on. Read again before
+ * publication so a hook that changes the policy during the scratch merge
+ * cannot publish an unverified worker behind --no-verify-signatures.
+ */
+function mergeSignaturePolicy(settings: string[], mergeOptions: string): MergeSignaturePolicy {
+  let verify = false;
+  const gpg: string[] = [];
+  for (const setting of settings) {
+    const separator = setting.indexOf('=');
+    const key = separator < 0 ? setting : setting.slice(0, separator);
+    const canonical = canonicalConfigKey(key);
+    if (canonical === 'merge.verifysignatures') {
+      verify = gitConfigBoolean(separator < 0 ? undefined : setting.slice(separator + 1));
+    } else if (canonical.startsWith('gpg.')) {
+      gpg.push(setting);
+    }
+  }
+  for (const option of mergeOptions.trim().split(/\s+/).filter(Boolean)) {
+    if (option === '--verify-signatures') verify = true;
+    else if (option === '--no-verify-signatures') verify = false;
+  }
+  return { verify, gpg };
+}
+
+function signatureSettingsSnapshot(settings: string[]): string {
+  const grouped = new Map<string, string[]>();
+  for (const setting of settings) {
+    const separator = setting.indexOf('=');
+    const key = separator < 0 ? setting : setting.slice(0, separator);
+    const value = separator < 0 ? '' : setting.slice(separator + 1);
+    const canonical = canonicalConfigKey(key);
+    const values = grouped.get(canonical) ?? [];
+    values.push(value);
+    grouped.set(canonical, values);
+  }
+  return JSON.stringify(
+    [...grouped.entries()].sort(([left], [right]) => left.localeCompare(right)),
+  );
+}
+
+/** Verify the worker tip with Git's signature check, without running any hooks. */
+function verifyWorkerSignature(context: string, settings: string[], workerSha: string): boolean {
+  try {
+    execFileSync('git', [...mergeConfigArgs(context, settings), 'verify-commit', workerSha], {
+      cwd: context,
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the effective leader policy right now requires a fresh signature
+ * check of `workerSha`: verification is on and either it was off for the
+ * scratch merge or its gpg.* settings changed after that merge.
+ */
+function publicationSignatureRejected(
+  repoRoot: string,
+  leaderBranch: string,
+  detachedFallback: string,
+  scratch: MergeSignaturePolicy,
+  workerSha: string,
+): boolean {
+  const context = leaderConfigContext(repoRoot, leaderBranch, detachedFallback);
+  const settings = readMergeConfig(context);
+  const mergeOptions = gitOutput(context, 'config', '--default', '', '--get', `branch.${leaderBranch}.mergeOptions`);
+  const policy = mergeSignaturePolicy(settings, mergeOptions);
+  return policy.verify
+    && (!scratch.verify || signatureSettingsSnapshot(scratch.gpg) !== signatureSettingsSnapshot(policy.gpg))
+    && !verifyWorkerSignature(context, policy.gpg, workerSha);
 }
 
 /**
@@ -673,6 +791,7 @@ function leaderWorktreePath(repoRoot: string, leaderBranch: string): string | un
 type LeaderAdvance =
   | { status: 'advanced'; rejectedHookTip?: string; checkoutRequired?: boolean }
   | { status: 'moved' }
+  | { status: 'signature-rejected' }
   | { status: 'blocked'; worktreePath?: string; detail: string };
 
 function gitErrorText(err: unknown): string {
@@ -808,7 +927,6 @@ function fastForwardLeaderWorktree(
     const hookArgs: string[] = [];
     if (suppressHooks) {
       suppressedHooks = createPostMergeSuppressedHookDir();
-      hookArgs.push('-c', `core.hooksPath=${suppressedHooks}`);
       // Config-defined hooks (hook.<name>.event) ignore core.hooksPath.
       // Remove only their post-merge event so other events still run.
       const hookOverrides = postMergeHookConfigOverrides(leaderWt);
@@ -816,6 +934,8 @@ function fastForwardLeaderWorktree(
       if (Object.keys(hookOverrides.env).length > 0) {
         mergeEnv = { ...process.env, ...hookOverrides.env };
       }
+      // Keep our own override last so the hook wrapper can drop only it.
+      hookArgs.push('-c', `core.hooksPath=${suppressedHooks}`);
     }
     before = leaderCheckoutState(leaderWt);
     if (mergeEnv) {
@@ -859,6 +979,7 @@ function advanceLeader(
   hookConfig: string[] = [],
   publishedTree = repoRoot,
   workerSha?: string,
+  verifyBeforePublish?: () => boolean,
 ): LeaderAdvance {
   let leaderWt: string | undefined;
   try {
@@ -879,6 +1000,7 @@ function advanceLeader(
   // Read the ref again right before the update: a reset during the merge must not be carried forward.
   if (gitRevParseHead(repoRoot, leaderBranch) !== leaderSha) return { status: 'moved' };
   if (leaderWt) {
+    if (verifyBeforePublish?.()) return { status: 'signature-rejected' };
     const landed = fastForwardLeaderWorktree(leaderWt, leaderBranch, mergeCommit);
     return landed.status === 'advanced' ? { status: 'advanced', checkoutRequired: true } : landed;
   }
@@ -886,7 +1008,10 @@ function advanceLeader(
   // Without a leader checkout, run post-merge against the candidate tree and
   // publish its valid result in the same compare-and-swap. The hook sees the
   // old leader ref; a refused publication leaves the leader untouched for retry.
+  if (verifyBeforePublish?.()) return { status: 'signature-rejected' };
   runPostMergeHook(publishedTree, hookConfig);
+  // The post-merge hook can change repository config before the ref update.
+  if (verifyBeforePublish?.()) return { status: 'signature-rejected' };
   let hookTip: string | undefined;
   try {
     hookTip = gitOutput(publishedTree, 'rev-parse', '--verify', 'HEAD^{commit}');
@@ -1842,9 +1967,11 @@ export async function startMergeOrchestrator(
         mergeConfig = readMergeConfig(configContext);
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
+        const mergeOptions = gitOutput(configContext, 'config', '--default', '', '--get', `branch.${leaderBranchName}.mergeOptions`);
+        const scratchSignature = mergeSignaturePolicy(mergeConfig, mergeOptions);
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
-          mergeOptions: gitOutput(configContext, 'config', '--default', '', '--get', `branch.${leaderBranchName}.mergeOptions`),
+          mergeOptions,
           mergeConfig,
           canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
             && !gitOutput(mergerPath, 'branch', '--show-current')
@@ -1895,13 +2022,22 @@ export async function startMergeOrchestrator(
         }
 
         // Candidate merge hooks can change repository config before post-merge runs.
-        const hookConfig = leaderMergeConfig(config.repoRoot, leaderBranchName, mergerPath);
+        const publicationContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        const hookConfig = readMergeConfig(publicationContext);
+        const verifyBeforePublish = () => publicationSignatureRejected(
+          config.repoRoot, leaderBranchName, mergerPath, scratchSignature, tips.workerSha,
+        );
         const landed = advanceLeader(
-          config.repoRoot, leaderBranchName, tips.leaderSha, candidate, hookConfig, mergerPath, tips.workerSha,
+          config.repoRoot, leaderBranchName, tips.leaderSha, candidate, hookConfig, mergerPath, tips.workerSha, verifyBeforePublish,
         );
         if (landed.status === 'moved') {
           await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: 'Leader or worker tip changed.' });
           return 'worker-base-unknown';
+        }
+        if (landed.status === 'signature-rejected') {
+          entry.lastCheckedLeaderSha = tips.leaderSha;
+          await reportMergeConflict(entry, ['(merge failed after clean check)'], 'unknown');
+          return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
         }
         if (landed.status === 'blocked') {
           return reportLeaderBlocked(entry, tips.leaderSha, workerSha, landed.detail, landed.worktreePath);

@@ -15,7 +15,7 @@ const sshSigningAvailable = hasSshKeygen();
 
 describe('auto-merge leader path settings', () => {
   const context = useMergeFixture();
-  const { start, events, ancestryStatus, leaderPolicy } = context;
+  const { start, events, ancestryStatus, leaderPolicy, commit, installGitHook } = context;
   let fixture: typeof context.fixture;
   let config: typeof context.config;
 
@@ -222,6 +222,88 @@ describe('auto-merge leader path settings', () => {
       expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
       expect(ancestryStatus(sha)).toBe(0);
       expect(readFileSync(marker, 'utf-8')).toContain('call');
+    },
+  );
+
+  it('reads a tracked relative core.attributesFile from the candidate tree', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'shared.txt'), 'base\n');
+    writeFileSync(join(repoRoot, 'merge.attrs'), 'shared.txt omcattr=leader\n');
+    git(repoRoot, 'add', 'shared.txt', 'merge.attrs');
+    git(repoRoot, 'commit', '-m', 'base files');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.attributesFile', 'merge.attrs');
+    const seen = join(repoRoot, '..', 'tracked-attr-seen');
+    installGitHook('pre-merge-commit', [
+      'seen=$(git check-attr omcattr -- shared.txt)',
+      `printf '%s' "$seen" > ${JSON.stringify(seen)}`,
+      `[ "$seen" = "shared.txt: omcattr: worker" ] || exit 1`,
+    ].join('\n'));
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'merge.attrs', 'shared.txt omcattr=worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(seen, 'utf-8')).toBe('shared.txt: omcattr: worker');
+  });
+
+  it('applies an untracked relative core.attributesFile from the leader checkout', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'shared.txt'), 'base\n');
+    git(repoRoot, 'add', 'shared.txt');
+    git(repoRoot, 'commit', '-m', 'base file');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(repoRoot, 'local.attrs'), 'shared.txt omcattr=local\n');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.attributesFile', 'local.attrs');
+    const seen = join(repoRoot, '..', 'untracked-attr-seen');
+    installGitHook('pre-merge-commit', [
+      'seen=$(git check-attr omcattr -- shared.txt)',
+      `printf '%s' "$seen" > ${JSON.stringify(seen)}`,
+      `[ "$seen" = "shared.txt: omcattr: local" ] || exit 1`,
+    ].join('\n'));
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(seen, 'utf-8')).toBe('shared.txt: omcattr: local');
+  });
+
+  it.skipIf(!sshSigningAvailable)(
+    'keeps an unmerged worker that adds its own key to a tracked relative allowedSignersFile',
+    async () => {
+      const { repoRoot, leaderBranch } = config;
+      const worker = fixture.workers[0];
+      const { key, pub } = createKey(repoRoot, 'worker-key');
+      const other = createKey(repoRoot, 'other-key');
+      commit(repoRoot, 'allowed_signers', `test@example.com ${other.pub}\n`);
+      const base = git(repoRoot, 'rev-parse', 'HEAD');
+      git(worker.worktreePath, 'reset', '--hard', base);
+      configureSshFormat(repoRoot, key);
+      git(repoRoot, 'config', '--file', leaderPolicy(), 'gpg.ssh.allowedSignersFile', 'allowed_signers');
+      git(repoRoot, 'config', '--file', leaderPolicy(), 'merge.verifySignatures', 'true');
+      const handle = await start();
+      await handle.registerWorker(worker.name, base);
+      await fixture.commitFile(worker.name, 'allowed_signers', `test@example.com ${other.pub}\ntest@example.com ${pub}\n`);
+      git(worker.worktreePath, 'commit', '--amend', '--no-edit', '-S');
+      const sha = fixture.getBranchSha(worker.branch);
+
+      await handle.pollOnce();
+
+      expect(ancestryStatus(sha)).toBe(1);
+      expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+      expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
     },
   );
 

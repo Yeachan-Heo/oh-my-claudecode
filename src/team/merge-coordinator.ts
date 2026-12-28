@@ -482,6 +482,10 @@ interface PinnedMergeTarget {
   canMerge: () => boolean;
 }
 
+function gitConfigParameterWord(text: string): string {
+  return `'${text.replace(/['!]/g, char => (char === "'" ? "'\\''" : "'\\!'"))}'`;
+}
+
 /**
  * Create a temporary hooks directory whose wrappers forward every configured
  * hook except `post-merge` to the hook resolved for the checkout Git runs it
@@ -496,16 +500,35 @@ export function createPostMergeSuppressedHookDir(): string {
     const executableCheck = process.platform === 'win32'
       ? '[ -f "$hook" ] || exit 0'
       : '[ -f "$hook" ] && [ -x "$hook" ] || exit 0';
+    // Git exports -c settings to hooks in GIT_CONFIG_PARAMETERS. Git 2.31+
+    // quotes key and value separately ('key'='value'); older Git quotes the
+    // whole word ('key=value'). Match the exact encoded form of our own last
+    // override and drop only it, leaving the user's other -c settings intact.
+    const overrideNew = `'core.hooksPath'=${gitConfigParameterWord(hooksDir)}`;
+    const overrideOld = gitConfigParameterWord(`core.hooksPath=${hooksDir}`);
+    const hooksDirLiteral = shellQuote(hooksDir);
+    const hooksDirPosixLiteral = shellQuote(hooksDir.replace(/\\/g, '/'));
     for (const name of CANDIDATE_HOOK_NAMES) {
       const wrapper = join(hooksDir, name);
-      // Drop only the final -c override so child Git commands see the original hooksPath.
       writeFileSync(wrapper, [
         '#!/bin/sh',
-        `GIT_CONFIG_PARAMETERS=\${GIT_CONFIG_PARAMETERS%"'core.hooksPath'="*}`,
+        `omc_hooks_dir=${hooksDirLiteral}`,
+        `omc_hooks_dir_posix=${hooksDirPosixLiteral}`,
+        `omc_override_new=${shellQuote(overrideNew)}`,
+        `omc_override_old=${shellQuote(overrideOld)}`,
+        'case "$GIT_CONFIG_PARAMETERS" in',
+        '  "$omc_override_new"|"$omc_override_old") unset GIT_CONFIG_PARAMETERS ;;',
+        '  *" $omc_override_new") GIT_CONFIG_PARAMETERS=${GIT_CONFIG_PARAMETERS%" $omc_override_new"} ;;',
+        '  *" $omc_override_old") GIT_CONFIG_PARAMETERS=${GIT_CONFIG_PARAMETERS%" $omc_override_old"} ;;',
+        'esac',
         `hook=$(git rev-parse --git-path ${shellQuote(`hooks/${name}`)}) || { echo "omc: failed to resolve hook ${name}" >&2; exit 1; }`,
         `case "$hook" in ''|*'`,
         `'*) echo "omc: unusable hook path for ${name}: $hook" >&2; exit 1 ;; esac`,
         `case "$hook" in /*|[A-Za-z]:*) ;; *) hook="$PWD/$hook" ;; esac`,
+        'case "$hook" in',
+        '  "$omc_hooks_dir"|"$omc_hooks_dir"/*|"$omc_hooks_dir_posix"|"$omc_hooks_dir_posix"/*|"$0")',
+        `    echo "omc: refusing to run hook wrapper as ${name}: $hook" >&2; exit 1 ;;`,
+        'esac',
         executableCheck,
         'exec "$hook" "$@"',
         '',
@@ -614,7 +637,6 @@ export function mergeWorkerBranch(
       ? { ...process.env, OMC_TEAM_MERGE_TARGET_BRANCH: baseBranch }
       : process.env;
     if (candidateHooks) {
-      mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
       // Config-defined hooks (hook.<name>.event) are not under core.hooksPath.
       // Remove only their post-merge event so other events still run.
       const hookOverrides = postMergeHookConfigOverrides(repoRoot, mergeConfig);
@@ -622,6 +644,8 @@ export function mergeWorkerBranch(
       if (Object.keys(hookOverrides.env).length > 0) {
         mergeEnv = { ...mergeEnv, ...hookOverrides.env };
       }
+      // Keep our own override last so the hook wrapper can drop only it.
+      mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
     }
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true,
