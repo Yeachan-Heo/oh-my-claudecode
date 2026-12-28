@@ -746,7 +746,6 @@ describe('commit watcher + auto-merge', () => {
         .filter(({ args }) => args.includes('--no-ff') || args.includes('--ff-only') || (args[0] === 'checkout' && args.includes('--detach')))
         .map(({ args }) => args.at(-1));
       expect(sequence).toEqual([
-        cfg.leaderBranch,
         leaderHeadSha, 'a-1', 'merged-a-1',
         'merged-a-1', 'b-1', 'merged-b-1',
       ]);
@@ -815,7 +814,7 @@ describe('commit watcher + auto-merge', () => {
         const workerSha = merge.c.args.at(-1);
         const sequence = calls.slice(0, merge.index + 1);
         expect(sequence.some((c) => c.args.includes('merge-tree') && c.args.at(-1) === workerSha)).toBe(true);
-        expect(sequence.some((c) => c.args.includes('checkout') && c.args.includes('--detach'))).toBe(true);
+        expect(sequence.some((c) => c.args[0] === 'read-tree')).toBe(true);
         expect(calls.slice(0, fastForward.index + 1).filter(
           (c) => c.args.includes('merge') && c.args.includes('--no-ff'),
         )).toHaveLength(i / 2 + 1);

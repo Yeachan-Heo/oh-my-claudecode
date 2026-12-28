@@ -27,6 +27,20 @@ describe.skipIf(!SHA256_SUPPORTED)('auto-merge in a SHA-256 repository', () => {
     ({ fixture, config } = context);
   });
 
+  it('passes a zero old id matching the SHA-256 hash length to post-checkout on merger creation', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const log = join(repoRoot, '..', 'sha256-post-checkout.log');
+    installGitHook('post-checkout', [
+      'case "$1" in *[!0]*) exit 0;; esac',
+      `echo "$1 $2 $3" >> ${JSON.stringify(log)}`,
+    ].join('\n'));
+    const head = git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`);
+
+    await start();
+
+    expect(readFileSync(log, 'utf8')).toBe(`${'0'.repeat(64)} ${head} 1\n`);
+  });
+
   it('leaves an added file when the fast-forward is refused', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
