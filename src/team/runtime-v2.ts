@@ -291,12 +291,13 @@ import {
 
 import {
   decideDeadOwnerActiveFences,
-  inspectServiceOwnerGroup,
-  ownerTeamTreePaths,
-  parseRecoveryIntent,
   requestOwnerShutdown,
-  resolveRuntimeCliPath,
   retireServiceOwnerGroupUnderLock,
+} from "./runtime-owner-shutdown.js";
+import { inspectServiceOwnerGroup, ownerTeamTreePaths } from "./runtime-owner-process-tree.js";
+import {
+  parseRecoveryIntent,
+  resolveRuntimeCliPath,
   startServiceOwner,
   teamRecoveryState,
   type RecoverDeadWorkerOwnerInput,

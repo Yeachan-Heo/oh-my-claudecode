@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { requestOwnerShutdown, startServiceOwner } from '../runtime-owner-client.js';
+import { requestOwnerShutdown } from '../runtime-owner-shutdown.js';
+import { startServiceOwner } from '../runtime-owner-client.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, publishOwnerEpoch } from '../team-owner-epoch.js';

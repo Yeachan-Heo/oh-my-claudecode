@@ -17,7 +17,7 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped } from '../runtime-owner-client.js';
+import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped } from '../runtime-owner-process-tree.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 
 const startedPids: number[] = [];

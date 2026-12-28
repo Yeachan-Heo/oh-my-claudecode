@@ -18,7 +18,8 @@ import { waitForSentinelReadiness } from './sentinel-gate.js';
 import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop, type AutoMergeServiceInput } from './runtime-v2.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
-import { processOwnerShutdown, type StartupOwnerInput, parseRecoveryIntent, setRuntimeOwnerDispatch, type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
+import { processOwnerShutdown } from './runtime-owner-shutdown.js';
+import { type StartupOwnerInput, parseRecoveryIntent, setRuntimeOwnerDispatch, type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
 import {
   isValidTeamInstanceId,
   isValidTmuxServerIdentity,

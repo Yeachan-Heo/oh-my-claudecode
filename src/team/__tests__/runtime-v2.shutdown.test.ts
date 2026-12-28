@@ -19,7 +19,8 @@ import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance
 import * as teamInstanceModule from '../team-instance.js';
 import * as processIdentityLockModule from '../process-identity-lock.js';
 import * as processUtilsModule from '../../platform/process-utils.js';
-import { requestOwnerShutdown, resolveRuntimeCliPath, startServiceOwner } from '../runtime-owner-client.js';
+import { requestOwnerShutdown } from '../runtime-owner-shutdown.js';
+import { resolveRuntimeCliPath, startServiceOwner } from '../runtime-owner-client.js';
 import { absPath, canonicalTeamOmcRoot, TeamPaths, teamStateRoot } from '../state-paths.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readRevisionedTeamConfig, readShutdownAck } from '../monitor.js';

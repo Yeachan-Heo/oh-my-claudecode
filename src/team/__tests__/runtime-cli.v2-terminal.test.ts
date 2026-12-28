@@ -8,7 +8,7 @@ import { monitorTeamV2, shutdownTeamV2, startTeamV2, type TeamSnapshotV2 } from 
 import { waitForSentinelReadiness } from '../sentinel-gate.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { publishOwnerEpoch } from '../team-owner-epoch.js';
-import { requestOwnerShutdown } from '../runtime-owner-client.js';
+import { requestOwnerShutdown } from '../runtime-owner-shutdown.js';
 import { createTeamInstanceBinding, reserveTeamInstance } from '../team-instance.js';
 import { readTeamEvents } from '../events.js';
 import * as tmux from '../tmux-session.js';

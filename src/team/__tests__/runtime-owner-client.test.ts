@@ -7,7 +7,9 @@ import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { canonicalRecoveryPayloadHash, readRecoveryOutcome, readRecoveryRequestReservation, reserveRecoveryRequest, writeRecoveryFinal } from '../recovery-request-store.js';
-import { startServiceOwner, processOwnerShutdown, requestOwnerShutdown, createRecoveryOwnerClient, isExpectedRecoveryOwnerSuccessor, recoveryOwnerBootstrapTestHooks, requestRuntimeOwnerRecovery, setRuntimeOwnerDispatch, withRecoveryAdmissionLock, type RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
+import { processOwnerShutdown, requestOwnerShutdown } from '../runtime-owner-shutdown.js';
+import { recoveryOwnerBootstrapTestHooks } from '../runtime-owner-bootstrap-candidates.js';
+import { startServiceOwner, createRecoveryOwnerClient, isExpectedRecoveryOwnerSuccessor, requestRuntimeOwnerRecovery, setRuntimeOwnerDispatch, withRecoveryAdmissionLock, type RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
 import type { RecoverDeadWorkerV2Result } from '../types.js';
 import { absPath, canonicalTeamStatePath, TeamPaths } from '../state-paths.js';
 

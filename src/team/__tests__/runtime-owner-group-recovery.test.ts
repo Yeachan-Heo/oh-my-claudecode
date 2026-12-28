@@ -11,12 +11,10 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { requestOwnerShutdown, retireServiceOwnerGroupUnderLock } from '../runtime-owner-shutdown.js';
+import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped } from '../runtime-owner-process-tree.js';
 import {
   createRecoveryOwnerClient,
-  inspectServiceOwnerGroup,
-  isServiceOwnerGroupConfirmedStopped,
-  requestOwnerShutdown,
-  retireServiceOwnerGroupUnderLock,
 } from '../runtime-owner-client.js';
 import { canonicalRecoveryPayloadHash, reserveRecoveryRequest } from '../recovery-request-store.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
