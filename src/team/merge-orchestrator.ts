@@ -691,6 +691,33 @@ function fastForwardLeaderWorktree(
         preconditionProblem = 'its index flags could not be read before the merge';
       }
     }
+    if (!preconditionProblem) {
+      try {
+        const deleted = gitNulPaths(leaderWt, 'diff-files', '--diff-filter=D', '--name-only');
+        if (deleted.length > 0) {
+          preconditionProblem = `its worktree had unstaged deletions before the merge: ${deleted.join(', ')}`;
+        }
+      } catch {
+        preconditionProblem = 'its worktree deletions could not be read before the merge';
+      }
+    }
+    if (!preconditionProblem) {
+      try {
+        const raw = gitNulPaths(leaderWt, '-c', 'core.fileMode=true', 'diff-files', '--raw');
+        const modeChanged: string[] = [];
+        for (let i = 0; i + 1 < raw.length; i += 2) {
+          const [oldMode, newMode] = raw[i].replace(/^:/, '').split(' ');
+          if (oldMode?.startsWith('100') && newMode?.startsWith('100') && oldMode !== newMode) {
+            modeChanged.push(raw[i + 1]);
+          }
+        }
+        if (modeChanged.length > 0) {
+          preconditionProblem = `its worktree had unstaged executable-mode changes before the merge: ${modeChanged.join(', ')}`;
+        }
+      } catch {
+        preconditionProblem = 'its worktree mode changes could not be read before the merge';
+      }
+    }
     const hookArgs: string[] = [];
     if (suppressHooks) {
       suppressedHooks = createPostMergeSuppressedHookDir();

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
@@ -365,6 +365,60 @@ describe('auto-merge leader rollback', () => {
 
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(git(repoRoot, 'merge-base', '--is-ancestor', workerSha, `refs/heads/${leaderBranch}`)).toBe('');
+  });
+
+  it('skips rollback for an unstaged deletion the merge also makes and reports it', async () => {
+    const base = baseWithCandidate();
+    const { repoRoot } = config;
+    rmSync(join(repoRoot, 'delete.txt'));
+    const { before, after } = await publishWithRejectingHook(base);
+
+    expect(after.ref).toBe(base);
+    expect(after.head).toBe(base);
+    expect(before.files['delete.txt']).toBeNull();
+    expect(after.files['delete.txt']).toBeNull();
+    expect(existsSync(join(repoRoot, 'delete.txt'))).toBe(false);
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expect(String(blocked?.reason)).toContain('Rollback skipped');
+    expect(String(blocked?.reason)).toContain('unstaged deletions');
+    expect(String(blocked?.reason)).toContain('delete.txt');
+    expect(String(blocked?.reason)).toContain(`git -C ${repoRoot} status`);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it.skipIf(process.platform === 'win32')('skips rollback for an unstaged executable-mode change with core.fileMode false', async () => {
+    const base = baseWithCandidate();
+    const { repoRoot } = config;
+    git(repoRoot, 'config', 'core.fileMode', 'false');
+    chmodSync(join(repoRoot, 'mode.sh'), 0o755);
+    const { after } = await publishWithRejectingHook(base);
+
+    expect(after.ref).toBe(base);
+    expect(after.head).toBe(base);
+    expect(after.files['mode.sh']).toEqual({ content: '#!/bin/sh\n', executable: true });
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expect(String(blocked?.reason)).toContain('Rollback skipped');
+    expect(String(blocked?.reason)).toContain('executable-mode changes');
+    expect(String(blocked?.reason)).toContain('mode.sh');
+    expect(String(blocked?.reason)).toContain(`git -C ${repoRoot} status`);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('rolls back a rejected fast-forward when the leader checkout is clean', async () => {
+    const base = baseWithCandidate();
+    const { repoRoot } = config;
+    const { before, after } = await publishWithRejectingHook(base);
+
+    expect(after).toEqual(before);
+    expect(after.ref).toBe(base);
+    expect(after.head).toBe(base);
+    expect(after.status).toBe('');
+    expect(after.files['README.md']).toEqual({ content: '# base\n', executable: false });
+    expect(after.files['delete.txt']).toEqual({ content: 'delete me\n', executable: false });
+    expect(existsSync(join(repoRoot, 'added.txt'))).toBe(false);
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expect(String(blocked?.reason)).not.toContain('Rollback skipped');
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
   it.skipIf(process.platform === 'win32')('leaves an unchanged submodule alone on rollback', async () => {
