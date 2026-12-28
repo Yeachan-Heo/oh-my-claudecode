@@ -197,6 +197,75 @@ describe('retired rebase base evidence survives a transient metadata read failur
     expect(persisted.verified?.bases?.[worker.name]).toBeUndefined();
   }, 30_000);
 
+  it('promotes a published worker tip so a later leader rewind cannot republish removed work', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `published-rewind-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = fixture.repoRoot;
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader');
+    const leaderBeforeMerge = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const publishedSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+    // The owner published this merge and exited before saving the replacement base.
+    git(repoRoot, 'merge', '--no-ff', '-m', 'merge worker', publishedSha);
+    const mergedLeader = fixture.getBranchSha(fixture.leaderBranch);
+    // The worker commits again before the successor reconciles the retired base.
+    const newerWorkerSha = await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
+    const instanceId = randomUUID();
+    const stateDir = join(repoRoot, '.omc', 'state', 'team', teamName);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'auto-merge-state.json'), JSON.stringify({
+      lastShas: { [worker.name]: publishedSha },
+      verified: {
+        instanceId,
+        leaderBranch: fixture.leaderBranch,
+        bases: {},
+        retiredBases: {
+          [worker.name]: {
+            baseSha: base, originalSha: publishedSha, ontoSha: leaderBeforeMerge, kind: 'merge',
+          },
+        },
+      },
+    }));
+    // Block the next leader advance with a dirty leader worktree so the recovered base stays.
+    writeFileSync(join(repoRoot, 'README.md'), '# local edit\n');
+    const handle = await startMergeOrchestrator({
+      teamName,
+      instanceId,
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 5_000,
+    });
+    active = handle;
+    await handle.registerWorker(worker.name);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(mergedLeader);
+    const persisted = JSON.parse(readFileSync(
+      join(stateDir, 'auto-merge-state.json'), 'utf-8',
+    )) as { verified?: { bases?: Record<string, string> } };
+    expect(persisted.verified?.bases?.[worker.name]).toBe(publishedSha);
+
+    // The blocker clears and the leader is rewound to before publication.
+    git(repoRoot, 'checkout', '--', 'README.md');
+    git(repoRoot, 'reset', '--hard', leaderBeforeMerge);
+    await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(leaderBeforeMerge);
+    expect(isAncestorOfLeader(publishedSha)).toBe(false);
+    expect(isAncestorOfLeader(newerWorkerSha)).toBe(false);
+  }, 30_000);
+
   it('verifies persisted retired-base evidence after a restart before merging', async () => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);

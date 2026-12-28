@@ -520,11 +520,24 @@ export function inspectServiceOwnerGroup(
       if (strict) {
         if (!bootId) return { status: 'unknown' };
         const observed = observeProcessIdentity({ pid, process_started_at: serviceOwnerStartedAt! });
-        // Unknown or unreadable identity must fail closed; a different incarnation
-        // at this PID proves the old group is gone and must not be signalled.
+        // Unknown or unreadable identity must fail closed. `dead` also covers an owner
+        // that exited between the stat read and this probe (ESRCH), whose group may still
+        // hold Git/hook descendants; only a different incarnation proves the old group gone.
         if (observed === 'unknown') return { status: 'unknown' };
-        if (observed === 'dead') return { status: 'stopped' };
-        if (!terminal) {
+        if (observed === 'dead') {
+          let currentStat: ReturnType<typeof readLinuxProcStat>;
+          try {
+            currentStat = readLinuxProcStat(pid);
+          } catch {
+            return { status: 'unknown' };
+          }
+          if (currentStat) {
+            if (currentStat.startTicks !== strict.ticks) return { status: 'stopped' };
+            return { status: 'unknown' };
+          }
+          leaderStat = null;
+        }
+        if (leaderStat && !terminal) {
           if (leaderStat.pgid !== pid) return { status: 'unknown', pids: [pid] };
           return { status: 'ours-running', pids: [pid], leaderAlive: true };
         }
@@ -567,14 +580,25 @@ export function inspectServiceOwnerGroup(
       if (observed === 'unknown') return { status: 'unknown' };
       // XNU forkproc() refuses a PID while it is still in pghash or the session
       // table, so a different incarnation at this PID proves the old group is gone.
-      if (observed === 'dead') return { status: 'stopped' };
-      const leader = inspectDarwinLeader(pid);
-      if (leader.status === 'unknown') return { status: 'unknown', pids: [pid] };
-      if (leader.status === 'gone') {
-        alive = 'gone';
-      } else if (leader.status === 'live') {
-        if (leader.pgid !== pid) return { status: 'unknown', pids: [pid] };
-        return { status: 'ours-running', pids: [pid], leaderAlive: true };
+      // An exited owner's group can survive, so scan it unless a PID still exists.
+      if (observed === 'dead') {
+        try {
+          process.kill(pid, 0);
+          return { status: 'stopped' };
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return { status: 'unknown' };
+          alive = 'gone';
+        }
+      }
+      if (alive === 'alive') {
+        const leader = inspectDarwinLeader(pid);
+        if (leader.status === 'unknown') return { status: 'unknown', pids: [pid] };
+        if (leader.status === 'gone') {
+          alive = 'gone';
+        } else if (leader.status === 'live') {
+          if (leader.pgid !== pid) return { status: 'unknown', pids: [pid] };
+          return { status: 'ours-running', pids: [pid], leaderAlive: true };
+        }
       }
     }
     const group = inspectOwnerGroup(pid);

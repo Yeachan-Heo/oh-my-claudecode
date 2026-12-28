@@ -1,7 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const fault = vi.hoisted(() => ({ path: '', code: 'EACCES' }));
+const fault = vi.hoisted(() => ({
+  path: '', code: 'EACCES', procStatPath: '', procStatContent: '',
+}));
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -9,6 +12,11 @@ vi.mock('node:fs', async (importOriginal) => {
   return {
     ...actual,
     readFileSync: ((...args: Parameters<typeof realReadFileSync>) => {
+      if (fault.procStatPath && String(args[0]) === fault.procStatPath) {
+        const content = fault.procStatContent;
+        fault.procStatPath = '';
+        return content;
+      }
       if (fault.path && String(args[0]) === fault.path) {
         throw Object.assign(new Error(`${fault.code}: simulated /proc read failure`), { code: fault.code });
       }
@@ -25,6 +33,8 @@ const startedPids: number[] = [];
 afterEach(() => {
   fault.path = '';
   fault.code = 'EACCES';
+  fault.procStatPath = '';
+  fault.procStatContent = '';
   for (const pid of startedPids.splice(0)) {
     try {
       process.kill(pid, 'SIGKILL');
@@ -42,12 +52,15 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<vo
   }
 }
 
-async function spawnDeadLeaderWithLiveChild(): Promise<{
+interface LeaderChildFixture {
+  leader: ChildProcess;
   leaderPid: number;
   childPid: number;
   leaderStart: string;
   leaderStrict: string;
-}> {
+}
+
+async function spawnLeaderWithLiveChild(): Promise<LeaderChildFixture> {
   const script = `
     const { spawn } = require('node:child_process');
     const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
@@ -81,6 +94,10 @@ async function spawnDeadLeaderWithLiveChild(): Promise<{
   const leaderStart = currentProcessStartIdentity(leaderPid);
   const leaderStrict = currentStrictProcessStartIdentity(leaderPid);
   if (!leaderStart || !leaderStrict) throw new Error('fixture process identity unavailable');
+  return { leader, leaderPid, childPid, leaderStart, leaderStrict };
+}
+
+async function killAndReapLeader(leader: ChildProcess, leaderPid: number): Promise<void> {
   const exit = new Promise<void>(resolve => leader.once('exit', () => resolve()));
   process.kill(leaderPid, 'SIGKILL');
   await exit;
@@ -92,6 +109,17 @@ async function spawnDeadLeaderWithLiveChild(): Promise<{
       return true;
     }
   });
+}
+
+async function spawnDeadLeaderWithLiveChild(): Promise<{
+  leaderPid: number;
+  childPid: number;
+  leaderStart: string;
+  leaderStrict: string;
+}> {
+  const fixture = await spawnLeaderWithLiveChild();
+  await killAndReapLeader(fixture.leader, fixture.leaderPid);
+  const { leaderPid, childPid, leaderStart, leaderStrict } = fixture;
   return { leaderPid, childPid, leaderStart, leaderStrict };
 }
 
@@ -124,6 +152,24 @@ describe('service owner group inspection tolerates unreadable /proc entries', ()
       fault.path = `/proc/${childPid}/stat`;
       fault.code = 'EIO';
       expect(inspectServiceOwnerGroup(leaderPid, leaderStart, leaderStrict)).toEqual({ status: 'unknown' });
+      expect(isServiceOwnerGroupConfirmedStopped(leaderPid, leaderStart, leaderStrict)).toBe(false);
+      expect(() => process.kill(childPid, 0)).not.toThrow();
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'scans the surviving group when the owner disappears between stat and identity probe',
+    async () => {
+      const { leader, leaderPid, childPid, leaderStart, leaderStrict } = await spawnLeaderWithLiveChild();
+      const liveStat = readFileSync(`/proc/${leaderPid}/stat`, 'utf8');
+      await killAndReapLeader(leader, leaderPid);
+      // The first stat read still sees the owner; the identity probe that follows observes ESRCH.
+      fault.procStatPath = `/proc/${leaderPid}/stat`;
+      fault.procStatContent = liveStat;
+      expect(inspectServiceOwnerGroup(leaderPid, leaderStart, leaderStrict)).toEqual({
+        status: 'ours-running', pids: [childPid], leaderAlive: false,
+      });
       expect(isServiceOwnerGroupConfirmedStopped(leaderPid, leaderStart, leaderStrict)).toBe(false);
       expect(() => process.kill(childPid, 0)).not.toThrow();
     },
