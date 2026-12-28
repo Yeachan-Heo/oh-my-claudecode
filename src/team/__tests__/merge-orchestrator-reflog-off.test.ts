@@ -2,8 +2,8 @@
 // has no HEAD reflog. Within this process the unchanged leader tip is still proof.
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -41,6 +41,53 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     } catch {
       return false;
     }
+  }
+
+  function disableHeadReflogs(repoRoot: string): void {
+    git(repoRoot, 'config', 'core.logAllRefUpdates', 'false');
+    git(repoRoot, 'reflog', 'expire', '--expire=now', '--all');
+    for (const cwd of [repoRoot, ...fixture.workers.map((worker) => worker.worktreePath)]) {
+      const reported = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
+      rmSync(isAbsolute(reported) ? reported : join(cwd, reported), { force: true });
+    }
+  }
+
+  function writeRetiredRebaseState(input: {
+    repoRoot: string;
+    teamName: string;
+    instanceId: string;
+    leaderBranch: string;
+    workerName: string;
+    baseSha: string;
+    originalSha: string;
+    ontoSha: string;
+  }): void {
+    const stateDir = join(input.repoRoot, '.omc', 'state', 'team', input.teamName);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'auto-merge-state.json'), JSON.stringify({
+      lastShas: { [input.workerName]: input.originalSha },
+      verified: {
+        instanceId: input.instanceId,
+        leaderBranch: input.leaderBranch,
+        bases: {},
+        retiredBases: {
+          [input.workerName]: {
+            baseSha: input.baseSha,
+            originalSha: input.originalSha,
+            ontoSha: input.ontoSha,
+            kind: 'rebase',
+          },
+        },
+      },
+    }));
+  }
+
+  function persistedState(repoRoot: string, teamName: string): {
+    verified?: { bases?: Record<string, string>; retiredBases?: Record<string, unknown> };
+  } {
+    return JSON.parse(readFileSync(
+      join(repoRoot, '.omc', 'state', 'team', teamName, 'auto-merge-state.json'), 'utf-8',
+    )) as { verified?: { bases?: Record<string, string>; retiredBases?: Record<string, unknown> } };
   }
 
   it('keeps a rebased peer mergeable when HEAD reflogs are disabled', async () => {
@@ -86,5 +133,182 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     expect(persisted.verified?.bases?.['worker-2']).toBe(fixture.getBranchSha(worker2Branch));
     expect(persisted.verified?.retiredBases?.['worker-2']).toBeUndefined();
     expect(isAncestor(repoRoot, fixture.getBranchSha(worker1Branch), leaderSha(repoRoot, fixture.leaderBranch))).toBe(true);
+  }, 30_000);
+
+  it('restores a refused no-reflog rebase base and merges the worker edits committed before the next poll', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `no-reflog-refused-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 2, teamName });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    disableHeadReflogs(repoRoot);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const handle = await startMergeOrchestrator({
+      teamName,
+      instanceId: randomUUID(),
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 5_000,
+    });
+    active = handle;
+    await handle.registerWorker('worker-1', base);
+    await handle.registerWorker('worker-2', base);
+    const worker1Sha = await fixture.commitFile('worker-1', 'w1.txt', 'one\n');
+    const worker2Sha = await fixture.commitFile('worker-2', 'w2.txt', 'two\n');
+    const worker2 = fixture.workers[1]!;
+    // Git refuses the fan-out rebase before writing any state while tracked edits are unstaged.
+    writeFileSync(join(worker2.worktreePath, 'README.md'), '# unstaged edit\n');
+
+    await handle.pollOnce();
+    expect(isAncestor(repoRoot, worker1Sha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(true);
+    expect(fixture.getBranchSha(worker2.branch)).toBe(worker2Sha);
+    const afterRefusal = persistedState(repoRoot, teamName);
+    expect([base, worker2Sha]).toContain(afterRefusal.verified?.bases?.['worker-2']);
+    expect(afterRefusal.verified?.retiredBases?.['worker-2']).toBeUndefined();
+
+    // The worker commits its remaining edits on top of the original tip before the next poll.
+    git(worker2.worktreePath, 'add', 'README.md');
+    git(worker2.worktreePath, 'commit', '-qm', 'commit remaining edits');
+    const worker2FinalSha = git(worker2.worktreePath, 'rev-parse', 'HEAD');
+
+    for (let attempt = 0; attempt < 4 && !isAncestor(repoRoot, worker2FinalSha, leaderSha(repoRoot, fixture.leaderBranch)); attempt += 1) {
+      await handle.pollOnce();
+    }
+    expect(isAncestor(repoRoot, worker2FinalSha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(true);
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual([]);
+  }, 30_000);
+
+  it('restores a refused no-reflog rebase base after an owner restarts with the original tip unchanged', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `no-reflog-restart-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    disableHeadReflogs(repoRoot);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader advance');
+    const leader = leaderSha(repoRoot, fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const originalSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker result\n');
+    const instanceId = randomUUID();
+    writeRetiredRebaseState({
+      repoRoot, teamName, instanceId, leaderBranch: fixture.leaderBranch,
+      workerName: worker.name, baseSha: base, originalSha, ontoSha: leader,
+    });
+    const handle = await startMergeOrchestrator({
+      teamName,
+      instanceId,
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 5_000,
+    });
+    active = handle;
+    await handle.registerWorker(worker.name);
+    await handle.pollOnce();
+    expect(isAncestor(repoRoot, originalSha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(true);
+    const recovered = persistedState(repoRoot, teamName);
+    expect(recovered.verified?.retiredBases?.[worker.name]).toBeUndefined();
+    await handle.drainAndStop();
+    active = undefined;
+  }, 30_000);
+
+  it('does not restore a refused no-reflog rebase base after the worker tip moved before reconciliation', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `no-reflog-moved-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    disableHeadReflogs(repoRoot);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader advance');
+    const leader = leaderSha(repoRoot, fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const originalSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker result\n');
+    // The worker committed again on top of the original tip before the successor reconciled.
+    const movedSha = await fixture.commitFile(worker.name, 'remaining.txt', 'remaining edits\n');
+    const instanceId = randomUUID();
+    writeRetiredRebaseState({
+      repoRoot, teamName, instanceId, leaderBranch: fixture.leaderBranch,
+      workerName: worker.name, baseSha: base, originalSha, ontoSha: leader,
+    });
+    const handle = await startMergeOrchestrator({
+      teamName,
+      instanceId,
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 5_000,
+    });
+    active = handle;
+    await handle.registerWorker(worker.name);
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+    expect(leaderSha(repoRoot, fixture.leaderBranch)).toBe(leader);
+    expect(isAncestor(repoRoot, movedSha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
+    expect(persistedState(repoRoot, teamName).verified?.bases?.[worker.name]).toBeUndefined();
+  }, 30_000);
+
+  it('does not restore a refused no-reflog rebase base after the leader rewound past the recorded onto', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `no-reflog-rewind-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    disableHeadReflogs(repoRoot);
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader advance');
+    const leader = leaderSha(repoRoot, fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    const originalSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker result\n');
+    // The leader is rewound to the base after the retired rebase was recorded onto the advance.
+    git(repoRoot, 'reset', '--hard', base);
+    const instanceId = randomUUID();
+    writeRetiredRebaseState({
+      repoRoot, teamName, instanceId, leaderBranch: fixture.leaderBranch,
+      workerName: worker.name, baseSha: base, originalSha, ontoSha: leader,
+    });
+    const handle = await startMergeOrchestrator({
+      teamName,
+      instanceId,
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 5_000,
+    });
+    active = handle;
+    await handle.registerWorker(worker.name);
+    const drained = await handle.drainAndStop();
+    active = undefined;
+    expect(drained.unmerged).toEqual([{ workerName: worker.name, reason: 'worker-base-unknown' }]);
+    expect(leaderSha(repoRoot, fixture.leaderBranch)).toBe(base);
+    expect(isAncestor(repoRoot, originalSha, leaderSha(repoRoot, fixture.leaderBranch))).toBe(false);
+    expect(persistedState(repoRoot, teamName).verified?.bases?.[worker.name]).toBeUndefined();
   }, 30_000);
 });

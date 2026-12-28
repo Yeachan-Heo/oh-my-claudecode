@@ -923,7 +923,13 @@ export async function startMergeOrchestrator(
    * only when the worker tip still contains the original commit and ancestry confirms it.
    */
   function resolveRewrittenBase(
-    evidence: { baseSha?: string; originalSha: string; ontoSha?: string; observedOnto?: string },
+    evidence: {
+      baseSha?: string;
+      originalSha: string;
+      ontoSha?: string;
+      observedOnto?: string;
+      rebaseStarted?: boolean;
+    },
     workerSha: string,
     leaderSha: string,
     worktreePath: string,
@@ -935,13 +941,28 @@ export async function startMergeOrchestrator(
       // state directory after an actual rewrite, validated against both tips. An aborted or
       // quit rebase leaves originalSha in place and must not be accepted here.
       const observed = evidence.observedOnto;
-      if (!observed || workerSha === evidence.originalSha) return {};
+      if (observed) {
+        if (workerSha === evidence.originalSha) return {};
+        try {
+          if (!isAncestor(observed, workerSha) || !isAncestor(observed, leaderSha)) return {};
+        } catch {
+          return {};
+        }
+        return { landedOnto: observed, base: observed };
+      }
+      // A refused rebase never started and wrote no state. Restore the retired base only
+      // while the worker tip is still the original commit, no rebase was observed, and
+      // the base and recorded onto still reach both tips.
+      if (evidence.rebaseStarted || !evidence.baseSha || !evidence.ontoSha
+          || workerSha !== evidence.originalSha) return {};
       try {
-        if (!isAncestor(observed, workerSha) || !isAncestor(observed, leaderSha)) return {};
+        if (!isAncestor(evidence.baseSha, workerSha)
+            || !isAncestor(evidence.baseSha, leaderSha)
+            || !isAncestor(evidence.ontoSha, leaderSha)) return {};
       } catch {
         return {};
       }
-      return { landedOnto: observed, base: observed };
+      return { base: evidence.baseSha };
     }
     const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha);
     if (!proof) return {};
@@ -1008,7 +1029,7 @@ export async function startMergeOrchestrator(
         ? entry.rebase.onto
         : undefined;
       const resolved = resolveRewrittenBase(
-        { ...pending, ...(observedOnto ? { observedOnto } : {}) },
+        { ...pending, ...(observedOnto ? { observedOnto } : {}), ...(entry.rebase ? { rebaseStarted: true } : {}) },
         workerSha,
         leaderSha,
         wtPath,
@@ -1249,7 +1270,12 @@ export async function startMergeOrchestrator(
           ontoSha: tips.leaderSha,
           ...(baseBeforeRebase ? { baseSha: baseBeforeRebase } : {}),
         };
-        const resolved = resolveRewrittenBase(rebaseEvidence, rebased.workerSha, rebased.leaderSha, wtPath);
+        const resolved = resolveRewrittenBase(
+          { ...rebaseEvidence, rebaseStarted: true },
+          rebased.workerSha,
+          rebased.leaderSha,
+          wtPath,
+        );
         if (resolved.base) {
           other.baseSha = resolved.base;
           other.retiredBase = undefined;
@@ -1616,6 +1642,7 @@ export async function startMergeOrchestrator(
           originalSha: rebase.originalSha,
           ...(entry.retiredBase?.ontoSha ? { ontoSha: entry.retiredBase.ontoSha } : {}),
           ...(rebase.onto ? { observedOnto: rebase.onto } : {}),
+          rebaseStarted: true,
         },
         workerSha,
         leaderSha,
