@@ -59,7 +59,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
@@ -149,7 +149,14 @@ interface WorkerEntry {
   /** `${leaderSha}:${workerSha}` of the last leader-sync refusal reported to the leader inbox. */
   leaderBlockedKey?: string;
   consecutiveFailures: number;
+  /** Fan-out rebase failures and the poll cycle before retrying this receiver. */
+  fanOutFailures?: number;
+  fanOutRetryAt?: number;
   publicationBlocker?: string;
+}
+
+interface LeaderFetchCycle {
+  leaderFetched: boolean;
 }
 
 type PendingPublication = WorkerTips & { candidate: string; receiverBases?: Record<string, string>; checkoutRequired?: boolean };
@@ -160,6 +167,10 @@ interface WorkerTips {
 }
 
 type PendingReason = 'publication-blocked' | 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'leader-blocked' | 'drain-timeout';
+
+function backoffTicks(failures: number): number {
+  return Math.min(30, Math.pow(2, failures));
+}
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
@@ -281,6 +292,16 @@ function createMutex(): <T>(fn: () => Promise<T>) => Promise<T> {
 // ---------------------------------------------------------------------------
 // Git helpers (all sync; mockable via vi.mock('node:child_process'))
 // ---------------------------------------------------------------------------
+
+function hasUncommittedTrackedChanges(worktreePath: string): boolean {
+  try {
+    gitOutput(worktreePath, 'diff-index', '--quiet', 'HEAD', '--');
+    return false;
+  } catch (err) {
+    if ((err as { status?: number }).status === 1) return true;
+    throw err;
+  }
+}
 
 function gitOutput(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
@@ -577,19 +598,37 @@ function runPostMergeHook(cwd: string, settings: string[]): void {
     }
     return;
   }
+  // Native Git supplies the repository-local hook environment. This is the
+  // exact set a post-merge hook sees in a linked worktree (GIT_DIR points at
+  // the worktree's git dir, GIT_PREFIX at the cwd relative to its root, and
+  // PATH starts with Git's exec path); keep child Git commands in this worktree.
   let hookPath: string;
+  let gitDir: string;
+  let execPath: string;
+  let prefix: string;
   try {
     hookPath = gitOutput(cwd, ...configArgs, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/post-merge');
+    gitDir = gitOutput(cwd, ...configArgs, 'rev-parse', '--absolute-git-dir');
+    execPath = gitOutput(cwd, ...configArgs, '--exec-path');
+    prefix = gitOutput(cwd, ...configArgs, 'rev-parse', '--show-prefix');
   } catch {
     return;
   }
   const stat = statSync(hookPath, { throwIfNoEntry: false });
   if (!stat?.isFile() || (process.platform !== 'win32' && !(stat.mode & 0o111))) return;
+  const inheritedPath = process.env.PATH ?? '';
+  const env = {
+    ...process.env,
+    GIT_DIR: gitDir,
+    GIT_PREFIX: prefix,
+    GIT_EXEC_PATH: execPath,
+    PATH: inheritedPath ? `${execPath}${delimiter}${inheritedPath}` : execPath,
+  };
   try {
     if (process.platform === 'win32') {
-      execFileSync('sh', [hookPath, '0'], { cwd, stdio: 'pipe', windowsHide: true });
+      execFileSync('sh', [hookPath, '0'], { cwd, stdio: 'pipe', windowsHide: true, env });
     } else {
-      execFileSync(hookPath, ['0'], { cwd, stdio: 'pipe', windowsHide: true });
+      execFileSync(hookPath, ['0'], { cwd, stdio: 'pipe', windowsHide: true, env });
     }
   } catch {
     // A post-merge hook cannot change the result of the merge.
@@ -897,6 +936,7 @@ export async function startMergeOrchestrator(
   let stopped = false;
   let polling = false;
   let paused = false;
+  let pollCycleCount = 0;
 
   function persistState(): void {
     const payload: PersistedState = {
@@ -1078,7 +1118,24 @@ export async function startMergeOrchestrator(
     return changed;
   }
 
-  async function fanOutRebase(triggeringWorker: string, receiverBases?: Record<string, string>): Promise<void> {
+  function resetFanOutRetry(workerName: string): void {
+    const receiver = workers.get(workerName);
+    if (!receiver) return;
+    receiver.fanOutFailures = 0;
+    receiver.fanOutRetryAt = undefined;
+  }
+
+  function fetchLeaderOnce(worktreePath: string, cycle: LeaderFetchCycle): void {
+    if (cycle.leaderFetched) return;
+    cycle.leaderFetched = true;
+    fetchLeaderBranch(worktreePath, leaderBranchName);
+  }
+
+  async function fanOutRebase(
+    triggeringWorker: string,
+    receiverBases?: Record<string, string>,
+    cycle: LeaderFetchCycle = { leaderFetched: false },
+  ): Promise<void> {
     for (const other of workers.values()) {
       if (stopped || !ownsService()) return;
       if (other.workerName === triggeringWorker) continue;
@@ -1101,6 +1158,7 @@ export async function startMergeOrchestrator(
           disposition = 'unknown';
         }
         if (disposition === 'drop') {
+          resetFanOutRetry(other.workerName);
           if (trackedBases) delete trackedBases[other.workerName];
           if (retireReceiver(other.workerName)) persistState();
           continue;
@@ -1108,6 +1166,7 @@ export async function startMergeOrchestrator(
         if (disposition === 'unknown') continue;
         if (!other.baseSha) other.baseSha = savedBase;
       }
+      if ((other.fanOutRetryAt ?? 0) > pollCycleCount) continue;
       let pausedHere = false;
       let rebaseActive = false;
       try {
@@ -1127,18 +1186,20 @@ export async function startMergeOrchestrator(
           status = workerStatus(other, tips, savedBase);
         }
         if (status === 'unknown' && savedBase) {
+          resetFanOutRetry(other.workerName);
           if (trackedBases) delete trackedBases[other.workerName];
           if (retireReceiver(other.workerName)) persistState();
           continue;
         }
         if (status !== 'integrated' && status !== 'eligible') continue;
-        await logEvent({ type: 'rebase_triggered', worker: other.workerName });
-
         if (!canProcess(other) || isHookPaused(wtPath) || rebaseStateDir(wtPath)) continue;
+        // Rebase refuses a dirty worktree: check locally before pausing cadence or contacting origin.
+        if (hasUncommittedTrackedChanges(wtPath)) continue;
+        await logEvent({ type: 'rebase_triggered', worker: other.workerName });
         await pauseHookViaSentinel(wtPath);
         pausedHere = true;
         if (!canProcess(other)) continue;
-        fetchLeaderBranch(wtPath, leaderBranchName);
+        fetchLeaderOnce(wtPath, cycle);
         if (!canProcess(other) || !isHookPaused(wtPath) || rebaseStateDir(wtPath) || !tipsMatch(other, tips)
             || gitOutput(wtPath, 'symbolic-ref', '--quiet', 'HEAD') !== `refs/heads/${other.workerBranch}`) {
           continue;
@@ -1151,8 +1212,10 @@ export async function startMergeOrchestrator(
           const stateDir = rebaseStateDir(wtPath);
           rebaseActive = Boolean(stateDir);
           if (!stateDir) {
-            // git refused to start the rebase (e.g. dirty worktree): no conflict to report.
+            // git refused to start the rebase: no conflict to report.
             const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+            other.fanOutFailures = (other.fanOutFailures ?? 0) + 1;
+            other.fanOutRetryAt = pollCycleCount + backoffTicks(other.fanOutFailures);
             await logEvent({
               type: 'rebase_start_failed',
               worker: other.workerName,
@@ -1190,6 +1253,7 @@ export async function startMergeOrchestrator(
           });
           await appendToInbox(config.teamName, other.workerName, message, config.cwd).catch(() => undefined);
           await logEvent({ type: 'rebase_conflict', worker: other.workerName, data: { conflictingFiles } });
+          resetFanOutRetry(other.workerName);
           if (retireReceiver(other.workerName)) persistState();
           continue;
         }
@@ -1200,12 +1264,15 @@ export async function startMergeOrchestrator(
           other.baseSha = tips.leaderSha;
           other.rebaseBaseSha = tips.leaderSha;
         }
+        resetFanOutRetry(other.workerName);
         if (retireReceiver(other.workerName)) persistState();
         observeTip(other, rebased.workerSha);
         other.lastCheckedLeaderSha = undefined;
         await logEvent({ type: 'rebase_succeeded', worker: other.workerName });
       } catch {
-        // A ref, worktree, or sentinel check failed. Continue with the other workers.
+        // A ref, worktree, or sentinel check failed. Back off this receiver and continue with the others.
+        other.fanOutFailures = (other.fanOutFailures ?? 0) + 1;
+        other.fanOutRetryAt = pollCycleCount + backoffTicks(other.fanOutFailures);
       } finally {
         if (pausedHere && !rebaseActive && canProcess(other)) {
           try {
@@ -1284,6 +1351,7 @@ export async function startMergeOrchestrator(
     tips: WorkerTips,
     candidate: string,
     deadline?: number,
+    cycle: LeaderFetchCycle = { leaderFetched: false },
   ): Promise<PendingReason | undefined> {
     // A hook may amend the merge, replacing its SHA while retaining both histories.
     const published = gitRevParseHead(config.repoRoot, leaderBranchName);
@@ -1301,7 +1369,7 @@ export async function startMergeOrchestrator(
     entry.publicationBlocker = undefined;
     if (retrying && deadline === undefined) {
       const before = Object.keys(pending.receiverBases ?? {}).length;
-      await fanOutRebase(entry.workerName, pending.receiverBases);
+      await fanOutRebase(entry.workerName, pending.receiverBases, cycle);
       if (!canProcess(entry)) return 'drain-timeout';
       const remaining = Object.keys(pending.receiverBases ?? {}).length;
       if (!remaining) pendingFanOut.delete(entry.workerName);
@@ -1321,7 +1389,7 @@ export async function startMergeOrchestrator(
       if (!isAncestor(current.workerSha, current.leaderSha)) return 'worker-base-unknown';
       entry.baseSha = current.workerSha;
     } else if (!retrying) {
-      await fanOutRebase(entry.workerName);
+      await fanOutRebase(entry.workerName, undefined, cycle);
       const currentPending = pendingFanOut.get(entry.workerName);
       if (currentPending && Object.keys(currentPending.receiverBases ?? {}).length === 0) {
         pendingFanOut.delete(entry.workerName);
@@ -1333,11 +1401,15 @@ export async function startMergeOrchestrator(
 
   // Workers whose refusal was already logged; the warning is printed once per worker, not per cycle.
   const refusedWorkers = new Set<string>();
-  async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
+  async function processWorker(
+    entry: WorkerEntry,
+    deadline?: number,
+    cycle: LeaderFetchCycle = { leaderFetched: false },
+  ): Promise<PendingReason | undefined> {
     // Each attempt holds its own lease, so a merge the drain timeout left running keeps the attributes until it ends.
     const lease = configureHarnessMergeAttributes(config.repoRoot);
     try {
-      return await processWorkerLocked(entry, deadline);
+      return await processWorkerLocked(entry, deadline, cycle);
     } finally {
       removeHarnessMergeAttributes(config.repoRoot, lease);
     }
@@ -1354,7 +1426,11 @@ export async function startMergeOrchestrator(
     return leaderWt ? leaderBlocker(leaderWt) : undefined;
   }
 
-  async function processWorkerLocked(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
+  async function processWorkerLocked(
+    entry: WorkerEntry,
+    deadline?: number,
+    cycle: LeaderFetchCycle = { leaderFetched: false },
+  ): Promise<PendingReason | undefined> {
     return mutex(async () => {
       if (!canProcess(entry, deadline)) return 'drain-timeout';
       // The worker can rewrite its .git file; host git in its worktree would then read a foreign repository's config and hooks.
@@ -1396,7 +1472,7 @@ export async function startMergeOrchestrator(
             }
             if (!leaderWt || gitOutput(leaderWt, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
           }
-          const result = await finishPublication(entry, pending, pending.candidate);
+          const result = await finishPublication(entry, pending, pending.candidate, undefined, cycle);
           if (workerSha === pending.workerSha || !canProcess(entry)) return result;
           // A blocked receiver must not prevent publication of newer sender work.
           if (gitRevParseHead(config.repoRoot, entry.workerBranch) !== workerSha) return 'worker-base-unknown';
@@ -1439,9 +1515,9 @@ export async function startMergeOrchestrator(
         if (!canProcess(entry, deadline)) return 'drain-timeout';
 
         // The conflict preview reads attributes from the merger worktree.
-        const configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
-        const mergeConfig = readMergeConfig(configContext);
-        const conversions = conversionArgs(mergerPath, mergeConfig);
+        const setupContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        const setupConfig = readMergeConfig(setupContext);
+        const conversions = conversionArgs(mergerPath, setupConfig);
         let leaderWtBefore: string | undefined;
         try {
           leaderWtBefore = leaderWorktreePath(config.repoRoot, leaderBranchName);
@@ -1456,6 +1532,9 @@ export async function startMergeOrchestrator(
           gitOutput(mergerPath, ...conversions, 'read-tree', '--reset', '-u', tips.leaderSha);
         }
 
+        // Checkout can run a hook that changes repository config.
+        let configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        let mergeConfig = readMergeConfig(configContext);
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
         const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath, mergeConfig);
         if (conflicts.length > 0) {
@@ -1468,11 +1547,14 @@ export async function startMergeOrchestrator(
         }
         if (status === 'unknown') return 'worker-base-unknown';
 
-        fetchLeaderBranch(mergerPath, leaderBranchName);
+        fetchLeaderOnce(mergerPath, cycle);
         if (rebaseStateDir(wtPath)) return 'rebase-in-progress';
         if (isHookPaused(wtPath) || !tipsMatch(entry, tips)) return 'worker-base-unknown';
         if (!canProcess(entry, deadline)) return 'drain-timeout';
 
+        // The conflict preview and fetch can run hooks that change repository config.
+        configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
+        mergeConfig = readMergeConfig(configContext);
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
@@ -1527,8 +1609,10 @@ export async function startMergeOrchestrator(
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
         }
 
+        // Candidate merge hooks can change repository config before post-merge runs.
+        const hookConfig = leaderMergeConfig(config.repoRoot, leaderBranchName, mergerPath);
         const landed = advanceLeader(
-          config.repoRoot, leaderBranchName, tips.leaderSha, candidate, mergeConfig, mergerPath, tips.workerSha,
+          config.repoRoot, leaderBranchName, tips.leaderSha, candidate, hookConfig, mergerPath, tips.workerSha,
         );
         if (landed.status === 'moved') {
           await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: 'Leader or worker tip changed.' });
@@ -1569,7 +1653,7 @@ export async function startMergeOrchestrator(
           return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
         }
-        return await finishPublication(entry, tips, candidate, deadline);
+        return await finishPublication(entry, tips, candidate, deadline, cycle);
       } catch (err) {
         entry.consecutiveFailures += 1;
         await logEvent({
@@ -1615,12 +1699,14 @@ export async function startMergeOrchestrator(
   async function runPollOnce(): Promise<void> {
     if (stopped || paused || polling || !ownsService()) return;
     polling = true;
+    pollCycleCount += 1;
+    const cycle: LeaderFetchCycle = { leaderFetched: false };
     try {
       for (const entry of workers.values()) {
         if (stopped || !ownsService()) break;
         // Cap per-worker exponential backoff so failures never starve a worker.
-        const skipModulo = Math.min(30, Math.pow(2, entry.consecutiveFailures));
-        if (pollTickCount % skipModulo === 0) await processWorker(entry);
+        const skipModulo = backoffTicks(entry.consecutiveFailures);
+        if (pollTickCount % skipModulo === 0) await processWorker(entry, undefined, cycle);
       }
     } finally {
       polling = false;

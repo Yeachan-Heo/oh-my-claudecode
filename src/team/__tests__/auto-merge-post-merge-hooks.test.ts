@@ -395,6 +395,44 @@ describe('auto-merge post-merge hooks', () => {
     expect(readFileSync(hook + '.calls', 'utf8').trim().split('\n')).toHaveLength(1);
   });
 
+  it('gives the legacy post-merge fallback the linked worktree hook environment', async () => {
+    const { repoRoot } = config;
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    const hook = installGitHook('post-merge', [
+      '[ -n "$GIT_DIR" ] || exit 1',
+      'printf "%s" "$GIT_DIR" > "$0.git_dir"',
+      'git rev-parse --show-toplevel > "$0.toplevel"',
+      'git rev-parse --absolute-git-dir > "$0.child_git_dir"',
+    ].join('\n'));
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).stdout.trim();
+    const shimDir = join(repoRoot, '..', 'old-git-env-shim');
+    mkdirSync(shimDir);
+    writeFileSync(join(shimDir, 'git'), [
+      '#!/bin/sh',
+      `real_git=${JSON.stringify(realGit)}`,
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "hook" ]; then',
+      '    echo "git: \'hook\' is not a git command. See \'git --help\'." >&2',
+      '    exit 1',
+      '  fi',
+      'done',
+      'exec "$real_git" "$@"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    vi.stubEnv('PATH', `${shimDir}:${process.env.PATH ?? ''}`);
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    const mergerPath = handle.getState().mergerWorktreePath;
+    const worktreeGitDir = git(mergerPath, 'rev-parse', '--absolute-git-dir');
+    expect(readFileSync(hook + '.git_dir', 'utf8')).toBe(worktreeGitDir);
+    expect(readFileSync(hook + '.child_git_dir', 'utf8').trim()).toBe(worktreeGitDir);
+    expect(readFileSync(hook + '.toplevel', 'utf8').trim()).toBe(mergerPath);
+  });
+
   it('updates a leader checkout created by the ref-only post-merge hook', async () => {
     const { repoRoot, leaderBranch } = config;
     commit(repoRoot, 'counter.txt', '0\n');
