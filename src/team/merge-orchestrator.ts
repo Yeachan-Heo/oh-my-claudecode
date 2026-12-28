@@ -57,7 +57,7 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -408,76 +408,55 @@ function isInsidePath(root: string, candidate: string): boolean {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-function resolveSymlinkTarget(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    try {
-      const target = readlinkSync(path);
-      return isAbsolute(target) ? resolve(target) : resolve(dirname(path), target);
-    } catch {
-      return path;
-    }
-  }
-}
-
 /**
- * Clean path with filesystem symlink resolution, matching the path Git and the
- * operating system open (`link/..` is the parent of the link target). The
- * relative form is defined only while a relative path stays inside the
- * checkout: a parent segment above the root is outside it even if later
- * segments return, as Git pathspecs treat it.
+ * A config path without `.`, `..` and repeated separators. The filesystem
+ * resolves `link/..` to the parent of the link target, so a symlink is followed
+ * where a parent segment leaves it and kept otherwise: a program can depend on
+ * the name it is started with. `tracked` holds the names Git may know the path
+ * by inside the checkout: as written, and with every symlink followed. A
+ * relative path that leaves the checkout has none, even if it returns later.
  */
-function cleanCheckoutPath(cwd: string, path: string): { absolute: string; relativePath?: string } {
-  const root = safeRealpath(cwd);
+function cleanCheckoutPath(cwd: string, path: string): { absolute: string; tracked: string[] } {
+  const roots = [resolve(cwd), safeRealpath(cwd)];
+  const insideRoot = (candidate: string): boolean => roots.some(root => isInsidePath(root, candidate));
   const absoluteInput = isAbsolute(path);
-  let current = absoluteInput ? parse(path).root : root;
-  const remainder = absoluteInput ? path.slice(current.length) : path;
+  let current = absoluteInput ? parse(path).root : roots[0];
   let stayedInside = true;
-  for (const part of remainder.split(/[\\/]+/)) {
+  for (const part of path.slice(absoluteInput ? current.length : 0).split(process.platform === 'win32' ? /[\\/]+/ : /\/+/)) {
     if (!part || part === '.') continue;
-    if (part === '..') {
-      current = dirname(current);
-      if (!absoluteInput && !isInsidePath(root, current)) stayedInside = false;
-      continue;
-    }
-    const next = join(current, part);
-    let symlink = false;
-    try {
-      symlink = lstatSync(next).isSymbolicLink();
-    } catch {
-      symlink = false;
-    }
-    current = symlink ? resolveSymlinkTarget(next) : next;
-    if (!absoluteInput && !isInsidePath(root, current)) stayedInside = false;
+    current = part === '..' ? dirname(safeRealpath(current)) : join(current, part);
+    if (!absoluteInput && !insideRoot(current)) stayedInside = false;
   }
-  if (!stayedInside || !isInsidePath(root, current)) return { absolute: current };
-  const relativePath = relative(root, current);
-  if (!relativePath) return { absolute: current };
-  return { absolute: current, relativePath: relativePath.split(sep).join('/') };
+  if (!stayedInside) return { absolute: current, tracked: [] };
+  const tracked = [current, safeRealpath(current)].flatMap((candidate) => {
+    const root = roots.find(value => isInsidePath(value, candidate));
+    const name = root === undefined ? '' : relative(root, candidate).split(sep).join('/');
+    return name ? [name] : [];
+  });
+  return { absolute: current, tracked: [...new Set(tracked)] };
 }
 
 function leaderTracksPath(cwd: string, path: string): boolean {
-  const { relativePath } = cleanCheckoutPath(cwd, path);
-  if (!relativePath) return false;
-  try {
-    gitOutput(cwd, 'ls-files', '--error-unmatch', '--', relativePath);
-    return true;
-  } catch {
-    return false;
-  }
+  return cleanCheckoutPath(cwd, path).tracked.some((name) => {
+    try {
+      gitOutput(cwd, 'ls-files', '--error-unmatch', '--', name);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 function treeTracksPath(cwd: string, tree: string | undefined, path: string): boolean {
   if (!tree) return false;
-  const { relativePath } = cleanCheckoutPath(cwd, path);
-  if (!relativePath) return false;
-  try {
-    gitOutput(cwd, 'cat-file', '-e', `${tree}:${relativePath}`);
-    return true;
-  } catch {
-    return false;
-  }
+  return cleanCheckoutPath(cwd, path).tracked.some((name) => {
+    try {
+      gitOutput(cwd, 'cat-file', '-e', `${tree}:${name}`);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /**
@@ -820,7 +799,7 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
   if (kind === 'program-path') {
     const optional = value.startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
     const path = value.slice(optional.length);
-    if (!path || !hasPathSeparator(path) || gitExpandsConfigPath(path)) return undefined;
+    if (!path || isAbsolute(path) || !hasPathSeparator(path) || gitExpandsConfigPath(path)) return undefined;
     return `${optional}${cleanCheckoutPath(cwd, path).absolute}`;
   }
   if (kind === 'default-key-command') {
@@ -850,11 +829,12 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
     if (privatePath !== undefined) return `${optional}${privatePath}`;
     const resolved = cleanCheckoutPath(cwd, path);
     const tracked = leaderTracksPath(cwd, path) || treeTracksPath(cwd, incomingTree, path);
-    if (tracked && resolved.relativePath !== undefined) return `${optional}${resolved.relativePath}`;
+    if (tracked) return `${optional}${resolved.tracked[0]}`;
     if (!tracked && existsSync(resolved.absolute)) return `${optional}${resolved.absolute}`;
     return undefined;
   }
   // Verification and program settings must never read the worker's copy.
+  if (isAbsolute(path)) return undefined;
   return `${optional}${cleanCheckoutPath(cwd, path).absolute}`;
 }
 

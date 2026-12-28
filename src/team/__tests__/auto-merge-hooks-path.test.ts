@@ -218,9 +218,12 @@ describe('auto-merge leader hooksPath', () => {
     await refusesWorkerHookAt(hooksPath());
   });
 
-  it.skipIf(process.platform === 'win32')(
-    'resolves a symlinked directory before parent segments through the link',
-    async () => {
+  it.skipIf(process.platform === 'win32').each([
+    ['link/../.hooks', 'deep/.hooks'],
+    ['link/.hooks', 'deep/sub/.hooks'],
+  ])(
+    'finds the incoming hook of %s through the symlink, in %s',
+    async (hooksPath, hooksDir) => {
       const { repoRoot, leaderBranch } = config;
       const worker = fixture.workers[0];
       mkdirSync(join(repoRoot, 'tools'), { recursive: true });
@@ -230,19 +233,19 @@ describe('auto-merge leader hooksPath', () => {
       symlinkSync('deep/sub', join(repoRoot, 'link'));
       git(repoRoot, 'add', '--', 'tools/keep.txt', 'deep/sub/keep.txt', 'link');
       git(repoRoot, 'commit', '-m', 'add symlinked directory');
-      mkdirSync(join(repoRoot, '.hooks'), { recursive: true });
-      git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', 'link/../.hooks');
+      mkdirSync(join(repoRoot, hooksDir), { recursive: true });
+      git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', hooksPath);
       const marker = join(repoRoot, '..', 'symlink-hook.log');
       const handle = await start();
       await handle.registerWorker(worker.name);
-      mkdirSync(join(worker.worktreePath, 'deep', '.hooks'), { recursive: true });
-      writeFileSync(join(worker.worktreePath, 'deep', '.hooks', 'pre-merge-commit'), [
+      mkdirSync(join(worker.worktreePath, hooksDir), { recursive: true });
+      writeFileSync(join(worker.worktreePath, hooksDir, 'pre-merge-commit'), [
         '#!/bin/sh',
         `echo ran >> ${JSON.stringify(marker)}`,
         'exit 1',
         '',
       ].join('\n'), { mode: 0o755 });
-      git(worker.worktreePath, 'add', '--', 'deep/.hooks/pre-merge-commit');
+      git(worker.worktreePath, 'add', '--', `${hooksDir}/pre-merge-commit`);
       git(worker.worktreePath, 'commit', '-m', 'add hook behind symlink');
       const sha = fixture.getBranchSha(worker.branch);
 
