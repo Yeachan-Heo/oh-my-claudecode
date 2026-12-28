@@ -1233,13 +1233,14 @@ function handlerAssignments(commands) {
   }
 }
 
+// In an action every NAME=value word counts, wherever it stands: a group, a function or a condition can hold the export or eval that assigns it.
 // An action can set another trap or run eval, and an eval can set a trap, so those texts are read as well, under the budget of this check. Past the budget or the
 // depth limit every NAME=value of the text counts: that may only add assignments.
 function handlerAssignmentsAt(commands, depth, handler) {
   return commands.flatMap((words) => {
-    const own = handler ? assigningWords(words).map(assignmentOf) : [];
+    const own = handler ? words.filter(isAssignment).map(assignmentOf) : [];
     const command = commandStart(words);
-    const text = command?.trap || runsInShell(words) ? command?.text : undefined;
+    const text = command?.text;
     if (!text) return own;
     activeBudget.remaining -= text.length;
     if (depth >= GIT_ALIAS_DEPTH || activeBudget.remaining < 0) return [...own, ...(text.match(/[A-Za-z_]\w*\+?=[^\s;&|'"\\]*/g) ?? []).map(assignmentOf)];

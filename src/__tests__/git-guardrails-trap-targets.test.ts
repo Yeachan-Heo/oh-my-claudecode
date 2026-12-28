@@ -207,6 +207,10 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     ["sub=merge; trap 'p=gh' DEBUG; $p pr $sub 1", 'merge'],
     ["sub=push; trap 'p=echo; trap p=git DEBUG' DEBUG; :; $p $sub origin main", 'push'],
     [`sub=push; eval "trap 'p=git' DEBUG"; :; $p $sub origin main`, 'push'],
+    ["sub=push; trap 'p=echo; { export p=git; }' DEBUG; $p $sub origin main", 'push'],
+    ["sub=push; trap 'p=echo; if true; then declare -g p=git; fi' DEBUG; $p $sub origin main", 'push'],
+    [`sub=push; trap 'p=echo; function f { eval ":;p=git"; }; f' DEBUG; $p $sub origin main`, 'push'],
+    [`sub=push; trap 'p=echo; f() { command eval ":;p=git"; }; f' DEBUG; $p $sub origin main`, 'push'],
     [`sub=push; trap '${'eval '.repeat(120)}p=git' DEBUG; :; $p $sub origin main`, 'push'],
   ])('reads the program a trap action assigns in the delivery check: %s', (command, kind) => {
     expect(deliveryTargets(command, root).map((target: { stage: string }) => target.stage)).toEqual([kind]);
