@@ -69,12 +69,12 @@ describe('auto-merge large leader checkout', () => {
     expect(git(repoRoot, 'status', '--porcelain', '--', LONG_DIR)).toBe('');
   }, 120_000);
 
-  it.skipIf(process.platform === 'win32')('rolls back a rejected merge of many long paths', async () => {
+  it.skipIf(process.platform === 'win32')('leaves a rejected merge of many long paths in the checkout', async () => {
     expect(totalPathArgumentBytes()).toBeGreaterThan(2 * 1024 * 1024);
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
     const base = git(repoRoot, 'rev-parse', 'HEAD');
-    commitLongFiles(repoRoot, worker.branch, base);
+    const workerSha = commitLongFiles(repoRoot, worker.branch, base);
     const marker = join(repoRoot, '.git', 'hook-refused');
     installGitHook('reference-transaction', [
       '[ "$1" = prepared ] || exit 0',
@@ -93,11 +93,15 @@ describe('auto-merge large leader checkout', () => {
 
     expect(existsSync(marker)).toBe(true);
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(git(repoRoot, 'status', '--porcelain', '--', LONG_DIR)).toBe('');
-    expect(existsSync(join(repoRoot, LONG_DIR, 'file-0000'))).toBe(false);
+    expect(existsSync(join(repoRoot, LONG_DIR, 'file-0000'))).toBe(true);
+    expect(readFileSync(join(repoRoot, LONG_DIR, 'file-0000'), 'utf8')).toBe('long file\n');
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${workerSha}^{tree}`));
     const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).toContain('refused');
-    expect(String(blocked?.reason)).not.toContain('Rollback skipped');
+    const reason = String(blocked?.reason);
+    expect(reason).toContain('refused');
+    expect(reason).toContain('leader branch did not move');
+    expect(reason).toContain('nothing was undone');
+    expect(reason).toContain(`git -C ${repoRoot} status`);
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   }, 120_000);
 });

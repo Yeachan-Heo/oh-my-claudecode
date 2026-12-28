@@ -400,10 +400,13 @@ describe('auto-merge publication', () => {
     await handle.pollOnce();
     expect(existsSync(lock)).toBe(true);
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(readFileSync(path, 'utf8')).toBe(mode === 'late with edit' ? 'local\n' : original);
+    expect(readFileSync(path, 'utf8')).toBe(mode === 'existing'
+      ? original
+      : mode === 'late with edit' ? 'local\n' : 'worker\n');
     rmSync(lock);
     if (mode === 'late with edit') return;
-    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', 'HEAD^{tree}'));
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse',
+      mode === 'late' ? `${sha}^{tree}` : 'HEAD^{tree}'));
     rmSync(join(repoRoot, 'fixture-hooks', 'post-index-change'), { force: true });
     expect(await drain(handle)).toEqual({ unmerged: [] });
     expect(ancestryStatus(sha)).toBe(0);

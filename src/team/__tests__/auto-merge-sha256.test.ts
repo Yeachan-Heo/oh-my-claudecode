@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
@@ -27,7 +27,7 @@ describe.skipIf(!SHA256_SUPPORTED)('auto-merge in a SHA-256 repository', () => {
     ({ fixture, config } = context);
   });
 
-  it('rolls back an added file when the fast-forward is refused', async () => {
+  it('leaves an added file when the fast-forward is refused', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
     const base = git(repoRoot, 'rev-parse', 'HEAD');
@@ -49,11 +49,16 @@ describe.skipIf(!SHA256_SUPPORTED)('auto-merge in a SHA-256 repository', () => {
     await handle.pollOnce();
 
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(existsSync(join(repoRoot, 'added.txt'))).toBe(false);
-    expect(git(repoRoot, 'status', '--porcelain', '--', 'added.txt')).toBe('');
+    expect(existsSync(join(repoRoot, 'added.txt'))).toBe(true);
+    expect(readFileSync(join(repoRoot, 'added.txt'), 'utf8')).toBe('added\n');
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${worker.branch}^{tree}`));
+    expect(git(repoRoot, 'status', '--porcelain', '--', 'added.txt')).toContain('added.txt');
     expect(events()).toContainEqual(expect.objectContaining({ type: 'leader_blocked' }));
     const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).toContain('refused');
-    expect(String(blocked?.reason)).not.toContain('Rollback skipped');
+    const reason = String(blocked?.reason);
+    expect(reason).toContain('refused');
+    expect(reason).toContain('leader branch did not move');
+    expect(reason).toContain('nothing was undone');
+    expect(reason).toContain(`git -C ${repoRoot} status`);
   });
 });

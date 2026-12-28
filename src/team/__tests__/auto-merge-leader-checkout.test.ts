@@ -1,14 +1,24 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { spawnSync, execFileSync } from 'node:child_process';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 const TRACKED = ['README.md', 'delete.txt', 'mode.sh', 'added.txt'] as const;
 
-describe('auto-merge leader rollback', () => {
+function expectLeftoverReason(reason: unknown, repoRoot: string): void {
+  const text = String(reason);
+  expect(text).toContain('leader branch did not move');
+  expect(text).toContain('Merged changes from ');
+  expect(text).toContain("may be left in the leader's files and index");
+  expect(text).toContain('nothing was undone');
+  expect(text).toContain('retried on the next poll');
+  expect(text).toContain(`git -C ${repoRoot} status`);
+}
+
+describe('auto-merge leader checkout after a refused fast-forward', () => {
   const context = useMergeFixture();
-  const { start, events, installGitHook } = context;
+  const { start, events, installGitHook, ancestryStatus } = context;
   let fixture: typeof context.fixture;
   let config: typeof context.config;
 
@@ -49,6 +59,10 @@ describe('auto-merge leader rollback', () => {
     ].join('\n'));
   }
 
+  function acceptLeaderFastForward(repoRoot: string): void {
+    writeFileSync(join(repoRoot, 'fixture-hooks', 'reference-transaction'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  }
+
   function leaderState() {
     const { repoRoot, leaderBranch } = config;
     return {
@@ -76,7 +90,52 @@ describe('auto-merge leader rollback', () => {
     return { before, after: leaderState(), repoRoot, worker };
   }
 
-  it('skips rollback for identical staged content and reports the checkout', async () => {
+  function setupCleanFilterCandidate(): string {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const filterScript = join(repoRoot, '..', 'strip-filter.sh');
+    writeFileSync(filterScript, "#!/bin/sh\nsed '/^# local:/d'\n", { mode: 0o755 });
+    git(repoRoot, 'config', 'filter.strip.clean', `sh ${filterScript}`);
+    git(repoRoot, 'config', 'filter.strip.smudge', 'cat');
+    writeFileSync(join(repoRoot, '.gitattributes'), 'data.txt filter=strip\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(worker.worktreePath, 'data.txt'), 'candidate\n');
+    git(worker.worktreePath, 'add', 'data.txt');
+    git(worker.worktreePath, 'commit', '-m', 'candidate data');
+    return base;
+  }
+
+  it('leaves merged changes in a clean leader checkout and reports them', async () => {
+    const base = baseWithCandidate();
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const workerSha = git(worker.worktreePath, 'rev-parse', 'HEAD');
+    const { before, after } = await publishWithRejectingHook(base);
+
+    expect(before.files['README.md']).toEqual({ content: '# base\n', executable: false });
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
+    expect(after.ref).toBe(base);
+    expect(after.head).toBe(base);
+    expect(after.files['README.md']).toEqual({ content: 'worker readme\n', executable: false });
+    expect(after.files['delete.txt']).toBeNull();
+    expect(after.files['added.txt']).toEqual({ content: 'added\n', executable: false });
+    if (process.platform !== 'win32') {
+      expect(after.files['mode.sh']).toEqual({ content: '#!/bin/sh\n', executable: true });
+      expect(after.index).toContain('100755');
+    }
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${worker.branch}^{tree}`));
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expect(String(blocked?.reason)).toContain('refused refs/heads/');
+    expectLeftoverReason(blocked?.reason, repoRoot);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(workerSha)).toBe(1);
+  });
+
+  it('preserves identical staged content and reports the checkout', async () => {
     const base = baseWithCandidate();
     const { repoRoot } = config;
     const worker = fixture.workers[0];
@@ -89,13 +148,11 @@ describe('auto-merge leader rollback', () => {
     expect(after.files['README.md']).toEqual({ content: 'worker readme\n', executable: false });
     expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${worker.branch}^{tree}`));
     const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).toContain('Rollback skipped');
-    expect(String(blocked?.reason)).toContain(repoRoot);
-    expect(String(blocked?.reason)).toContain(`git -C ${repoRoot} status`);
+    expectLeftoverReason(blocked?.reason, repoRoot);
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
-  it('leaves staged content and a later edit untouched when the rollback is skipped', async () => {
+  it('leaves staged content and a later edit untouched when the fast-forward is refused', async () => {
     const base = baseWithCandidate();
     const { repoRoot } = config;
     const worker = fixture.workers[0];
@@ -108,10 +165,8 @@ describe('auto-merge leader rollback', () => {
     expect(after.head).toBe(base);
     expect(after.files['README.md']?.content).toBe('edited after staging\n');
     expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${worker.branch}^{tree}`));
-    expect(events()).toContainEqual(expect.objectContaining({
-      type: 'leader_blocked',
-      reason: expect.stringContaining('Rollback skipped'),
-    }));
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 
   it.each(['unstaged', 'untracked'])('preserves identical %s leader content at a merged path', async blocker => {
@@ -123,10 +178,12 @@ describe('auto-merge leader rollback', () => {
 
     expect(after).toEqual(before);
     expect(after.ref).toBe(base);
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'leader_blocked' }));
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expect(String(blocked?.reason)).not.toContain('Merged changes from ');
+    expect(String(blocked?.reason)).not.toContain('nothing was undone');
   });
 
-  it('skips rollback for a staged deletion the merge also makes', async () => {
+  it('preserves a staged deletion the merge also makes', async () => {
     const base = baseWithCandidate();
     const { repoRoot } = config;
     git(repoRoot, 'rm', 'delete.txt');
@@ -136,13 +193,11 @@ describe('auto-merge leader rollback', () => {
     expect(after.head).toBe(base);
     expect(after.files['delete.txt']).toBeNull();
     expect(after.index).not.toContain('delete.txt');
-    expect(events()).toContainEqual(expect.objectContaining({
-      type: 'leader_blocked',
-      reason: expect.stringContaining('Rollback skipped'),
-    }));
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 
-  it.skipIf(process.platform === 'win32')('skips rollback for a staged executable mode change', async () => {
+  it.skipIf(process.platform === 'win32')('preserves a staged executable mode change', async () => {
     const base = baseWithCandidate();
     const { repoRoot } = config;
     chmodSync(join(repoRoot, 'mode.sh'), 0o755);
@@ -153,22 +208,25 @@ describe('auto-merge leader rollback', () => {
     expect(after.head).toBe(base);
     expect(after.files['mode.sh']).toEqual({ content: '#!/bin/sh\n', executable: true });
     expect(after.index).toContain('100755');
-    expect(events()).toContainEqual(expect.objectContaining({
-      type: 'leader_blocked',
-      reason: expect.stringContaining('Rollback skipped'),
-    }));
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 
-  it.skipIf(process.platform === 'win32')('restores the previous mode after a rejected fast-forward', async () => {
+  it.skipIf(process.platform === 'win32')('leaves the merged executable mode in place after a rejected fast-forward', async () => {
     const base = baseWithCandidate();
+    const { repoRoot } = config;
     const { before, after } = await publishWithRejectingHook(base);
 
-    expect(after).toEqual(before);
-    expect(after.files['mode.sh']).toEqual({ content: '#!/bin/sh\n', executable: false });
-    expect(after.index).toContain('100644');
+    expect(before.files['mode.sh']).toEqual({ content: '#!/bin/sh\n', executable: false });
+    expect(after.ref).toBe(base);
+    expect(after.head).toBe(base);
+    expect(after.files['mode.sh']).toEqual({ content: '#!/bin/sh\n', executable: true });
+    expect(after.index).toContain('100755');
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 
-  it('leaves a user edit made while the hook runs untouched and blocks the checkout', async () => {
+  it('leaves a user edit made while the hook runs untouched and reports it', async () => {
     const base = baseWithCandidate();
     const { after, repoRoot } = await publishWithRejectingHook(
       base,
@@ -180,81 +238,14 @@ describe('auto-merge leader rollback', () => {
     expect(after.files['README.md']).toEqual({ content: 'user edit during hook\n', executable: false });
     expect(after.status).toContain('README.md');
     const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).toContain('Rollback skipped');
-    expect(String(blocked?.reason)).toContain(repoRoot);
+    expect(String(blocked?.reason)).toContain('refused refs/heads/');
+    expectLeftoverReason(blocked?.reason, repoRoot);
     const inbox = readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md'), 'utf8');
     expect(inbox).toContain('left exactly as Git left them');
+    expect(inbox).toContain('nothing was undone');
   });
 
-  function installPreconditionFailureShim(repoRoot: string): () => void {
-    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).stdout.trim();
-    const shimDir = join(repoRoot, '..', 'precondition-shim');
-    mkdirSync(shimDir);
-    writeFileSync(join(shimDir, 'git'), [
-      '#!/bin/sh',
-      `real_git=${JSON.stringify(realGit)}`,
-      'is_diff=0; cached=0; quiet=0',
-      'for arg in "$@"; do',
-      '  case "$arg" in',
-      '    diff) is_diff=1 ;;',
-      '    --cached) cached=1 ;;',
-      '    --quiet) quiet=1 ;;',
-      '  esac',
-      'done',
-      'if [ "$is_diff" = 1 ] && [ "$cached" = 1 ] && [ "$quiet" = 1 ]; then',
-      '  echo "simulated precondition check failure" >&2',
-      '  exit 2',
-      'fi',
-      'exec "$real_git" "$@"',
-      '',
-    ].join('\n'), { mode: 0o755 });
-    const originalPath = process.env.PATH;
-    vi.stubEnv('PATH', `${shimDir}:${originalPath ?? ''}`);
-    return () => vi.stubEnv('PATH', originalPath ?? '');
-  }
-
-  it('still publishes when the pre-merge index precondition check fails', async () => {
-    const base = baseWithCandidate();
-    const { repoRoot } = config;
-    const worker = fixture.workers[0];
-    const workerSha = git(worker.worktreePath, 'rev-parse', 'HEAD');
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    const restorePath = installPreconditionFailureShim(repoRoot);
-    try {
-      await handle.pollOnce();
-    } finally {
-      restorePath();
-    }
-
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
-    expect(git(repoRoot, 'merge-base', '--is-ancestor', workerSha, `refs/heads/${config.leaderBranch}`)).toBe('');
-  });
-
-  it('skips rollback and reports when the precondition check fails and the hook rejects', async () => {
-    const base = baseWithCandidate();
-    const { repoRoot } = config;
-    const worker = fixture.workers[0];
-    const handle = await start();
-    await handle.registerWorker(worker.name, base);
-    rejectLeaderFastForward();
-    const restorePath = installPreconditionFailureShim(repoRoot);
-    try {
-      await handle.pollOnce();
-    } finally {
-      restorePath();
-    }
-
-    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('worker readme\n');
-    const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).toContain('Rollback skipped');
-    expect(String(blocked?.reason)).toContain('could not be completed');
-    expect(String(blocked?.reason)).toContain(`git -C ${repoRoot} status`);
-    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
-  });
-
-  it('does not delete through a symlink ancestor created by a rejecting hook', async () => {
+  it('leaves a hook-created symlink and its external files untouched', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     mkdirSync(join(worker.worktreePath, 'generated'), { recursive: true });
@@ -275,27 +266,13 @@ describe('auto-merge leader rollback', () => {
     expect(readFileSync(join(external, 'new.txt'), 'utf8')).toBe('candidate\n');
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
     const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).toContain('Rollback skipped');
-    expect(String(blocked?.reason)).toContain(repoRoot);
-    expect(String(blocked?.reason)).toContain(`git -C ${repoRoot} diff --cached`);
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 
-  it('keeps a hook edit removed by a clean filter', async () => {
+  it('keeps a hook edit hidden by a clean filter', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
-    const filterScript = join(repoRoot, '..', 'strip-filter.sh');
-    writeFileSync(filterScript, "#!/bin/sh\nsed '/^# local:/d'\n", { mode: 0o755 });
-    git(repoRoot, 'config', 'filter.strip.clean', `sh ${filterScript}`);
-    git(repoRoot, 'config', 'filter.strip.smudge', 'cat');
-    writeFileSync(join(repoRoot, '.gitattributes'), 'data.txt filter=strip\n');
-    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
-    git(repoRoot, 'add', '.gitattributes', 'data.txt');
-    git(repoRoot, 'commit', '-m', 'base data');
-    const base = git(repoRoot, 'rev-parse', 'HEAD');
-    git(worker.worktreePath, 'reset', '--hard', base);
-    writeFileSync(join(worker.worktreePath, 'data.txt'), 'candidate\n');
-    git(worker.worktreePath, 'add', 'data.txt');
-    git(worker.worktreePath, 'commit', '-m', 'candidate data');
+    const base = setupCleanFilterCandidate();
     const handle = await start();
     await handle.registerWorker(worker.name, base);
     rejectLeaderFastForward("    printf '# local: hook\\n' >> data.txt");
@@ -305,8 +282,33 @@ describe('auto-merge leader rollback', () => {
     expect(readFileSync(join(repoRoot, 'data.txt'), 'utf8')).toBe('candidate\n# local: hook\n');
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
     const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).toContain('Rollback skipped');
-    expect(String(blocked?.reason)).toContain('data.txt');
+    expectLeftoverReason(blocked?.reason, repoRoot);
+  });
+
+  it('keeps a staged hook edit hidden by a clean filter and publishes on retry', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const base = setupCleanFilterCandidate();
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    rejectLeaderFastForward([
+      "    printf '# local: hook\\n' >> data.txt",
+      '    git add data.txt',
+    ].join('\n'));
+
+    await handle.pollOnce();
+
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(git(repoRoot, 'show', ':data.txt')).toBe('candidate');
+    expect(readFileSync(join(repoRoot, 'data.txt'), 'utf8')).toBe('candidate\n# local: hook\n');
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expectLeftoverReason(blocked?.reason, repoRoot);
+
+    acceptLeaderFastForward(repoRoot);
+    await handle.pollOnce();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).not.toBe(base);
+    expect(readFileSync(join(repoRoot, 'data.txt'), 'utf8')).toBe('candidate\n# local: hook\n');
   });
 
   it('keeps a hook edit to an added file when the hook changes the filters', async () => {
@@ -340,34 +342,42 @@ describe('auto-merge leader rollback', () => {
     expect(hashOf('candidate\n# local: hook\n')).not.toBe(cleaned);
     expect(readFileSync(join(repoRoot, 'data.txt'), 'utf8')).toBe('candidate\n# local: hook\n');
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(events()).toContainEqual(expect.objectContaining({
-      type: 'leader_blocked',
-      reason: expect.stringContaining('Rollback skipped'),
-    }));
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 
-  it('publishes on the next poll after a skipped rollback once the hook accepts', async () => {
+  it('publishes on the next poll from the left-over checkout once the hook accepts', async () => {
     const base = baseWithCandidate();
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
     const workerSha = git(worker.worktreePath, 'rev-parse', 'HEAD');
-    writeFileSync(join(repoRoot, 'README.md'), 'worker readme\n');
-    git(repoRoot, 'add', 'README.md');
     const handle = await start();
     await handle.registerWorker(worker.name, base);
     rejectLeaderFastForward();
 
     await handle.pollOnce();
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
+    expect(readFileSync(join(repoRoot, 'README.md'), 'utf8')).toBe('worker readme\n');
+    expect(existsSync(join(repoRoot, 'delete.txt'))).toBe(false);
+    expect(readFileSync(join(repoRoot, 'added.txt'), 'utf8')).toBe('added\n');
+    if (process.platform !== 'win32') {
+      expect((statSync(join(repoRoot, 'mode.sh')).mode & 0o100) !== 0).toBe(true);
+    }
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${worker.branch}^{tree}`));
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expectLeftoverReason(blocked?.reason, repoRoot);
 
-    writeFileSync(join(repoRoot, 'fixture-hooks', 'reference-transaction'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    acceptLeaderFastForward(repoRoot);
     await handle.pollOnce();
 
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(git(repoRoot, 'merge-base', '--is-ancestor', workerSha, `refs/heads/${leaderBranch}`)).toBe('');
+    expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`));
+    expect(git(repoRoot, 'status', '--porcelain', '--', ...TRACKED)).toBe('');
   });
 
-  it('skips rollback for an unstaged deletion the merge also makes and reports it', async () => {
+  it('preserves an unstaged deletion the merge also makes', async () => {
     const base = baseWithCandidate();
     const { repoRoot } = config;
     rmSync(join(repoRoot, 'delete.txt'));
@@ -378,15 +388,11 @@ describe('auto-merge leader rollback', () => {
     expect(before.files['delete.txt']).toBeNull();
     expect(after.files['delete.txt']).toBeNull();
     expect(existsSync(join(repoRoot, 'delete.txt'))).toBe(false);
-    const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).toContain('Rollback skipped');
-    expect(String(blocked?.reason)).toContain('unstaged deletions');
-    expect(String(blocked?.reason)).toContain('delete.txt');
-    expect(String(blocked?.reason)).toContain(`git -C ${repoRoot} status`);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'leader_blocked' }));
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
-  it.skipIf(process.platform === 'win32')('skips rollback for an unstaged executable-mode change with core.fileMode false', async () => {
+  it.skipIf(process.platform === 'win32')('preserves an unstaged executable-mode change with core.fileMode false', async () => {
     const base = baseWithCandidate();
     const { repoRoot } = config;
     git(repoRoot, 'config', 'core.fileMode', 'false');
@@ -396,54 +402,26 @@ describe('auto-merge leader rollback', () => {
     expect(after.ref).toBe(base);
     expect(after.head).toBe(base);
     expect(after.files['mode.sh']).toEqual({ content: '#!/bin/sh\n', executable: true });
-    const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).toContain('Rollback skipped');
-    expect(String(blocked?.reason)).toContain('executable-mode changes');
-    expect(String(blocked?.reason)).toContain('mode.sh');
-    expect(String(blocked?.reason)).toContain(`git -C ${repoRoot} status`);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'leader_blocked' }));
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
-  it.skipIf(process.platform === 'win32')('does not skip rollback for a mode difference when running on win32', async () => {
+  it('does not claim changes were left when Git refuses before touching the checkout', async () => {
     const base = baseWithCandidate();
     const { repoRoot } = config;
-    git(repoRoot, 'config', 'core.fileMode', 'false');
-    chmodSync(join(repoRoot, 'mode.sh'), 0o755);
-    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
-    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
-    try {
-      const { after } = await publishWithRejectingHook(base);
-
-      expect(after.ref).toBe(base);
-      expect(after.head).toBe(base);
-      expect(after.status).toBe('');
-      expect(after.files['README.md']).toEqual({ content: '# base\n', executable: false });
-      expect(after.files['mode.sh']).toEqual({ content: '#!/bin/sh\n', executable: false });
-      const blocked = events().find(event => event.type === 'leader_blocked');
-      expect(String(blocked?.reason)).not.toContain('Rollback skipped');
-    } finally {
-      if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
-    }
-  });
-
-  it('rolls back a rejected fast-forward when the leader checkout is clean', async () => {
-    const base = baseWithCandidate();
-    const { repoRoot } = config;
+    writeFileSync(join(repoRoot, 'README.md'), 'local edit\n');
     const { before, after } = await publishWithRejectingHook(base);
 
     expect(after).toEqual(before);
     expect(after.ref).toBe(base);
-    expect(after.head).toBe(base);
-    expect(after.status).toBe('');
-    expect(after.files['README.md']).toEqual({ content: '# base\n', executable: false });
-    expect(after.files['delete.txt']).toEqual({ content: 'delete me\n', executable: false });
-    expect(existsSync(join(repoRoot, 'added.txt'))).toBe(false);
     const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).not.toContain('Rollback skipped');
+    expect(String(blocked?.reason)).toMatch(/local changes|overwritten|untracked/i);
+    expect(String(blocked?.reason)).not.toContain('Merged changes from ');
+    expect(String(blocked?.reason)).not.toContain('nothing was undone');
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
-  it.skipIf(process.platform === 'win32')('leaves an unchanged submodule alone on rollback', async () => {
+  it.skipIf(process.platform === 'win32')('preserves a submodule bump and a hook edit after a rejected fast-forward', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const subrepo = join(repoRoot, '..', 'subrepo');
@@ -482,7 +460,6 @@ describe('auto-merge leader rollback', () => {
     expect(readFileSync(join(repoRoot, 'sub', 'local.txt'), 'utf8')).toBe('keep\n');
     expect(git(join(repoRoot, 'sub'), 'rev-parse', 'HEAD')).toBe(first);
     const blocked = events().find(event => event.type === 'leader_blocked');
-    expect(String(blocked?.reason)).toContain('Rollback skipped');
-    expect(String(blocked?.reason)).toContain(`git -C ${repoRoot} status`);
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 });

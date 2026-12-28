@@ -59,7 +59,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
@@ -324,17 +324,6 @@ function gitOutput(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
-function gitNulPaths(cwd: string, ...args: string[]): string[] {
-  const output = execFileSync('git', [...args, '-z'], {
-    cwd,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-    maxBuffer: GIT_OUTPUT_MAX_BUFFER,
-  });
-  return output.split('\0').filter(Boolean);
-}
-
 function isDetachedHead(cwd: string): boolean {
   try {
     gitOutput(cwd, 'symbolic-ref', '--quiet', 'HEAD');
@@ -352,11 +341,35 @@ function currentBranch(cwd: string): string | undefined {
   }
 }
 
+const HOOKS_PATH_SETTING = 'core.hookspath=';
+
+/**
+ * A relative core.hooksPath such as .git/hooks means the leader checkout's own
+ * Git directory. Forwarded to the scratch merger, where .git is a file, it would
+ * find no hooks; turn it into the absolute path it has in the leader checkout.
+ * Versioned paths (.husky) stay relative so the checkout that runs the hook
+ * resolves them, and a linked worktree keeps native resolution (no `.git/hooks`).
+ */
+function absoluteLeaderHooksPath(cwd: string, value: string): string | undefined {
+  if (!value || isAbsolute(value)) return undefined;
+  const resolved = resolve(cwd, value);
+  let gitDir: string;
+  try {
+    gitDir = resolve(gitOutput(cwd, 'rev-parse', '--absolute-git-dir'));
+  } catch {
+    return undefined;
+  }
+  const pathInGitDir = relative(gitDir, resolved);
+  if (pathInGitDir === '..' || pathInGitDir.startsWith(`..${sep}`) || isAbsolute(pathInGitDir)) return undefined;
+  return resolved;
+}
+
 // Detached HEAD skips onbranch includes. Share only merge-related settings
 // in Git's config order, leaving credentials and worktree routing local.
 function readMergeConfig(cwd: string): string[] {
+  let settings: string[];
   try {
-    return gitOutput(cwd, 'config', '--null', '--get-regexp',
+    settings = gitOutput(cwd, 'config', '--null', '--get-regexp',
       '^(core\\.(hookspath|attributesfile|autocrlf|eol|safecrlf)|commit\\.gpgsign|gpg\\..*|' +
       'filter\\..+\\.(clean|smudge|process|required)|' +
       'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
@@ -366,6 +379,12 @@ function readMergeConfig(cwd: string): string[] {
     if ((err as { status?: number }).status === 1) return []; // No matching keys.
     throw err;
   }
+  return settings.map(setting => {
+    if (!setting.toLowerCase().startsWith(HOOKS_PATH_SETTING)) return setting;
+    const value = setting.slice(HOOKS_PATH_SETTING.length);
+    const absolute = absoluteLeaderHooksPath(cwd, value);
+    return absolute === undefined ? setting : `${setting.slice(0, HOOKS_PATH_SETTING.length)}${absolute}`;
+  });
 }
 
 /**
@@ -656,6 +675,17 @@ function runPostMergeHook(cwd: string, settings: string[]): void {
   }
 }
 
+/** Git refused before changing the checkout (or left it matching the old leader). */
+function leaderCheckoutChanged(leaderWt: string, leaderSha: string): boolean {
+  try {
+    gitOutput(leaderWt, 'diff', '--cached', '--quiet', leaderSha, '--');
+    gitOutput(leaderWt, 'diff', '--quiet', '--');
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Fast-forward an existing leader checkout from `leaderSha` to `mergeCommit`.
  * `merge --ff-only` refuses when local changes overlap the merge or when HEAD is not an ancestor of
@@ -663,6 +693,10 @@ function runPostMergeHook(cwd: string, settings: string[]): void {
  * On success it refreshes the checkout's files and index. With `suppressHooks`, only `post-merge` is
  * suppressed during the fast-forward (used when post-merge already ran against the candidate in the
  * scratch tree); every other configured hook still runs and can refuse the leader update.
+ * A failed fast-forward never undoes what Git wrote: a hook that rejects the ref after the files and
+ * index changed leaves the merged changes there, exactly as Git itself does, and the retry uses that
+ * checkout as it stands. The blocked detail names the commit that may remain when the checkout changed
+ * or the state cannot be determined.
  */
 function fastForwardLeaderWorktree(
   leaderWt: string,
@@ -672,53 +706,9 @@ function fastForwardLeaderWorktree(
   suppressHooks = false,
 ): LeaderAdvance {
   let suppressedHooks: string | undefined;
-  let preconditionProblem: string | undefined;
   try {
     const lock = gitOutput(leaderWt, 'rev-parse', '--path-format=absolute', '--git-path', `refs/heads/${leaderBranch}.lock`);
     if (existsSync(lock)) return { status: 'blocked', worktreePath: leaderWt, detail: `Leader ref is locked: ${lock}` };
-    try {
-      gitOutput(leaderWt, 'diff', '--cached', '--quiet', leaderSha, '--');
-    } catch {
-      preconditionProblem = `its index did not match ${leaderSha} before the merge, or that check could not be completed`;
-    }
-    if (!preconditionProblem) {
-      try {
-        const entries = gitOutput(leaderWt, 'ls-files', '-v', '--sparse', '-z').split('\0').filter(Boolean);
-        if (!entries.every(entry => entry[0] === 'H' || entry[0] === 'S')) {
-          preconditionProblem = 'its index had assume-unchanged or other special entries before the merge';
-        }
-      } catch {
-        preconditionProblem = 'its index flags could not be read before the merge';
-      }
-    }
-    if (!preconditionProblem) {
-      try {
-        const deleted = gitNulPaths(leaderWt, 'diff-files', '--diff-filter=D', '--name-only');
-        if (deleted.length > 0) {
-          preconditionProblem = `its worktree had unstaged deletions before the merge: ${deleted.join(', ')}`;
-        }
-      } catch {
-        preconditionProblem = 'its worktree deletions could not be read before the merge';
-      }
-    }
-    // Windows cannot read an executable bit, so core.fileMode=true reports every 100755 file as changed.
-    if (!preconditionProblem && process.platform !== 'win32') {
-      try {
-        const raw = gitNulPaths(leaderWt, '-c', 'core.fileMode=true', 'diff-files', '--raw');
-        const modeChanged: string[] = [];
-        for (let i = 0; i + 1 < raw.length; i += 2) {
-          const [oldMode, newMode] = raw[i].replace(/^:/, '').split(' ');
-          if (oldMode?.startsWith('100') && newMode?.startsWith('100') && oldMode !== newMode) {
-            modeChanged.push(raw[i + 1]);
-          }
-        }
-        if (modeChanged.length > 0) {
-          preconditionProblem = `its worktree had unstaged executable-mode changes before the merge: ${modeChanged.join(', ')}`;
-        }
-      } catch {
-        preconditionProblem = 'its worktree mode changes could not be read before the merge';
-      }
-    }
     const hookArgs: string[] = [];
     if (suppressHooks) {
       suppressedHooks = createPostMergeSuppressedHookDir();
@@ -726,51 +716,13 @@ function fastForwardLeaderWorktree(
     }
     gitOutput(leaderWt, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
   } catch (err) {
-    // Git can write the candidate before locking the ref. Undo only an exact clean
-    // checkout, using a two-tree merge so Git still protects concurrent edits.
     const mergeError = gitErrorText(err);
-    const inspect = `Inspect the leader checkout at \`${leaderWt}\` with \`git -C ${leaderWt} status\` and \`git -C ${leaderWt} diff --cached\` before retrying.`;
-    const skipRollback = (reason: string): string =>
-      `Rollback skipped for the leader checkout at \`${leaderWt}\`: ${reason}. The index and files were left exactly as Git left them. ${inspect}`;
-    let rollbackNote = '';
-    if (preconditionProblem) {
-      rollbackNote = skipRollback(preconditionProblem);
-    } else {
-      try {
-        const materializedSkip = gitOutput(leaderWt, 'ls-files', '-v', '--sparse', '-z').split('\0').filter(Boolean)
-          .filter(entry => entry[0] === 'S')
-          .map(entry => entry.slice(2))
-          .filter(path => existsSync(join(leaderWt, path)));
-        if (materializedSkip.length > 0) {
-          rollbackNote = skipRollback(`skip-worktree paths are present in the checkout: ${materializedSkip.join(', ')}`);
-        } else {
-          gitOutput(leaderWt, 'diff', '--cached', '--quiet', mergeCommit, '--');
-          gitOutput(leaderWt, 'diff', '--quiet', '--');
-          if (gitOutput(leaderWt, 'branch', '--show-current') !== leaderBranch || gitOutput(leaderWt, 'rev-parse', 'HEAD') !== leaderSha) {
-            rollbackNote = skipRollback('the checked-out branch or HEAD changed during the merge');
-          } else {
-            // Never overwrite a removed path that a hook or concurrent process recreated
-            // (even as an ignored file): it is untracked in the candidate index.
-            // Also treat an untracked ancestor of a restored path as a collision.
-            const restored = gitNulPaths(leaderWt, 'diff-tree', '-r', '--diff-filter=A', '--name-only', '--no-renames', mergeCommit, leaderSha);
-            const untracked = [
-              ...gitNulPaths(leaderWt, 'ls-files', '--others', '--exclude-standard'),
-              ...gitNulPaths(leaderWt, 'ls-files', '--others', '--ignored', '--exclude-standard'),
-            ];
-            const collides = restored.filter(path => untracked.some(other =>
-              other === path || other.startsWith(`${path}/`) || path.startsWith(`${other}/`)));
-            if (collides.length > 0) {
-              rollbackNote = skipRollback(`restoring ${collides.join(', ')} would overwrite an untracked path`);
-            } else {
-              gitOutput(leaderWt, 'read-tree', '-m', '-u', mergeCommit, leaderSha);
-            }
-          }
-        }
-      } catch (rollbackErr) {
-        rollbackNote = skipRollback(`the checkout did not match the candidate after the failed fast-forward (${gitErrorText(rollbackErr)})`);
-      }
-    }
-    const detail = `${mergeError}${rollbackNote ? `\n${rollbackNote}` : ''}`;
+    const preflight = /local changes|would be overwritten|untracked|commit your changes|not possible to fast-forward|no merge base/i.test(mergeError);
+    const leftover = preflight || !leaderCheckoutChanged(leaderWt, leaderSha) ? '' :
+      `\nThe leader branch did not move. Merged changes from ${mergeCommit} may be left in the leader's files and index; ` +
+      `the files and index were left exactly as Git left them and nothing was undone. ` +
+      `The merge is retried on the next poll. Inspect the leader checkout at \`${leaderWt}\` with \`git -C ${leaderWt} status\`.`;
+    const detail = `${mergeError}${leftover}`;
     return {
       status: 'blocked',
       worktreePath: leaderWt,

@@ -1,0 +1,100 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { git, useMergeFixture } from './helpers/merge-fixture.js';
+
+function writeHook(repoRoot: string, name: string, lines: string[]): string {
+  const hooksDir = join(repoRoot, '.git', 'hooks');
+  mkdirSync(hooksDir, { recursive: true });
+  const path = join(hooksDir, name);
+  writeFileSync(path, ['#!/bin/sh', ...lines, ''].join('\n'), { mode: 0o755 });
+  return path;
+}
+
+describe('auto-merge leader hooksPath', () => {
+  const context = useMergeFixture();
+  const { start, events, ancestryStatus, leaderPolicy } = context;
+  let fixture: typeof context.fixture;
+  let config: typeof context.config;
+
+  beforeEach(() => {
+    ({ fixture, config } = context);
+  });
+
+  it('blocks publication when a shared pre-merge-commit rejects through a branch-conditioned relative hooksPath', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.git/hooks');
+    const log = join(repoRoot, '..', 'pre-merge.log');
+    writeHook(repoRoot, 'pre-merge-commit', [
+      `echo call >> ${JSON.stringify(log)}`,
+      'echo "shared pre-merge validator refused" >&2',
+      'exit 1',
+    ]);
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('runs a shared post-merge hook exactly once through a branch-conditioned relative hooksPath', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.git/hooks');
+    const log = join(repoRoot, '..', 'post-merge.log');
+    writeHook(repoRoot, 'post-merge', [`echo call >> ${JSON.stringify(log)}`]);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('runs a shared post-merge hook once for ref-only publication with a relative hooksPath', async () => {
+    const { repoRoot } = config;
+    git(repoRoot, 'config', 'core.hooksPath', '.git/hooks');
+    const log = join(repoRoot, '..', 'ref-only-post-merge.log');
+    writeHook(repoRoot, 'post-merge', [`echo call >> ${JSON.stringify(log)}`]);
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('keeps native no-hook behaviour when the leader checkout is a linked worktree', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.git/hooks');
+    const log = join(repoRoot, '..', 'linked-post-merge.log');
+    writeHook(repoRoot, 'post-merge', [`echo call >> ${JSON.stringify(log)}`]);
+    git(repoRoot, 'checkout', '--detach');
+    const leaderWt = join(repoRoot, '..', 'linked-leader');
+    git(repoRoot, 'worktree', 'add', leaderWt, leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(existsSync(log)).toBe(false);
+  });
+});

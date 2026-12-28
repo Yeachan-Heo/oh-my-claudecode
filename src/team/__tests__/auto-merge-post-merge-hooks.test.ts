@@ -640,7 +640,6 @@ describe('auto-merge post-merge hooks', () => {
     git(worker.worktreePath, 'commit', '-m', 'add rejecting reference hook');
     const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
     git(repoRoot, 'checkout', '--detach');
-    const oldTree = git(repoRoot, 'rev-parse', `${base}^{tree}`);
     const handle = await start();
     await handle.registerWorker(worker.name, base);
 
@@ -648,10 +647,9 @@ describe('auto-merge post-merge hooks', () => {
     expect(ancestryStatus(sha)).toBe(1);
     expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
     expect(git(leaderWt, 'rev-parse', 'HEAD')).toBe(base);
-    expect(git(leaderWt, 'write-tree')).toBe(oldTree);
-    expect(git(leaderWt, 'status', '--porcelain')).toBe('');
-    expect(existsSync(join(leaderWt, 'result.txt'))).toBe(false);
-    expect(existsSync(join(leaderWt, '.githooks', 'reference-transaction'))).toBe(false);
+    expect(git(leaderWt, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${sha}^{tree}`));
+    expect(readFileSync(join(leaderWt, 'result.txt'), 'utf8')).toBe('worker');
+    expect(existsSync(join(leaderWt, '.githooks', 'reference-transaction'))).toBe(true);
     expect(readFileSync(join(leaderWt, 'leader.txt'), 'utf8')).toBe('leader\n');
     expect(readFileSync(postLog, 'utf8')).toBe('call\n');
     expect(readFileSync(refLog, 'utf8')).toBe(`refused refs/heads/${leaderBranch}\n`);

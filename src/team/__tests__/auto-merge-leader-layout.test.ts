@@ -1,10 +1,20 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
-describe('auto-merge leader layout rollback', () => {
+function expectLeftoverReason(reason: unknown, repoRoot: string): void {
+  const text = String(reason);
+  expect(text).toContain('leader branch did not move');
+  expect(text).toContain('Merged changes from ');
+  expect(text).toContain("may be left in the leader's files and index");
+  expect(text).toContain('nothing was undone');
+  expect(text).toContain('retried on the next poll');
+  expect(text).toContain(`git -C ${repoRoot} status`);
+}
+
+describe('auto-merge leader layout after a refused fast-forward', () => {
   const context = useMergeFixture();
   const { start, drain, events, installGitHook } = context;
   let fixture: typeof context.fixture;
@@ -105,7 +115,7 @@ describe('auto-merge leader layout rollback', () => {
     expect(git(repoRoot, 'status', '--porcelain', '--', 'entry', 'target', '.gitmodules')).toBe('');
   });
 
-  it('restores a file replaced by a directory when the fast-forward is refused', async () => {
+  it('leaves a file replaced by a directory as Git left it and reports it', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const base = commitBase(() => writeFileSync(join(repoRoot, 'entry'), 'file\n'));
@@ -113,7 +123,7 @@ describe('auto-merge leader layout rollback', () => {
     git(worker.worktreePath, 'rm', '--', 'entry');
     mkdirSync(join(worker.worktreePath, 'entry'));
     writeFileSync(join(worker.worktreePath, 'entry', 'child.txt'), 'child\n');
-    workerCommit(worker.worktreePath, 'file to directory');
+    const candidate = workerCommit(worker.worktreePath, 'file to directory');
     const handle = await start();
     await handle.registerWorker(worker.name, base);
     rejectLeaderFastForward();
@@ -121,14 +131,13 @@ describe('auto-merge leader layout rollback', () => {
     await handle.pollOnce();
 
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(lstatSync(join(repoRoot, 'entry')).isFile()).toBe(true);
-    expect(readFileSync(join(repoRoot, 'entry'), 'utf8')).toBe('file\n');
-    expect(existsSync(join(repoRoot, 'entry', 'child.txt'))).toBe(false);
-    expect(git(repoRoot, 'status', '--porcelain', '--', 'entry', 'target', '.gitmodules')).toBe('');
+    expect(lstatSync(join(repoRoot, 'entry')).isDirectory()).toBe(true);
+    expect(readFileSync(join(repoRoot, 'entry', 'child.txt'), 'utf8')).toBe('child\n');
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${candidate}^{tree}`));
     const blocked = events().find(event => event.type === 'leader_blocked');
     const reason = String(blocked?.reason);
     expect(reason).toContain('refused refs/heads/');
-    expect(reason).not.toContain('Rollback skipped');
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 
   it('publishes a directory replaced by a file', async () => {
@@ -153,7 +162,7 @@ describe('auto-merge leader layout rollback', () => {
     expect(git(repoRoot, 'status', '--porcelain', '--', 'entry', 'target', '.gitmodules')).toBe('');
   });
 
-  it('restores a directory replaced by a file when the fast-forward is refused', async () => {
+  it('leaves a directory replaced by a file as Git left it and reports it', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const base = commitBase(() => {
@@ -163,7 +172,7 @@ describe('auto-merge leader layout rollback', () => {
     git(worker.worktreePath, 'reset', '--hard', base);
     rmSync(join(worker.worktreePath, 'entry'), { recursive: true });
     writeFileSync(join(worker.worktreePath, 'entry'), 'file\n');
-    workerCommit(worker.worktreePath, 'directory to file');
+    const candidate = workerCommit(worker.worktreePath, 'directory to file');
     const handle = await start();
     await handle.registerWorker(worker.name, base);
     rejectLeaderFastForward();
@@ -171,13 +180,13 @@ describe('auto-merge leader layout rollback', () => {
     await handle.pollOnce();
 
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(lstatSync(join(repoRoot, 'entry')).isDirectory()).toBe(true);
-    expect(readFileSync(join(repoRoot, 'entry', 'child.txt'), 'utf8')).toBe('child\n');
-    expect(git(repoRoot, 'status', '--porcelain', '--', 'entry', 'target', '.gitmodules')).toBe('');
+    expect(lstatSync(join(repoRoot, 'entry')).isFile()).toBe(true);
+    expect(readFileSync(join(repoRoot, 'entry'), 'utf8')).toBe('file\n');
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${candidate}^{tree}`));
     const blocked = events().find(event => event.type === 'leader_blocked');
     const reason = String(blocked?.reason);
     expect(reason).toContain('refused refs/heads/');
-    expect(reason).not.toContain('Rollback skipped');
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 
   it.skipIf(process.platform === 'win32')('publishes a symlink replaced by a directory', async () => {
@@ -205,7 +214,7 @@ describe('auto-merge leader layout rollback', () => {
     expect(git(repoRoot, 'status', '--porcelain', '--', 'entry', 'target', '.gitmodules')).toBe('');
   });
 
-  it.skipIf(process.platform === 'win32')('restores a symlink replaced by a directory when the fast-forward is refused', async () => {
+  it.skipIf(process.platform === 'win32')('leaves a symlink replaced by a directory as Git left it and reports it', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const base = commitBase(() => {
@@ -218,7 +227,7 @@ describe('auto-merge leader layout rollback', () => {
     rmSync(join(worker.worktreePath, 'target'), { recursive: true });
     mkdirSync(join(worker.worktreePath, 'entry'));
     writeFileSync(join(worker.worktreePath, 'entry', 'child.txt'), 'child\n');
-    workerCommit(worker.worktreePath, 'symlink to directory');
+    const candidate = workerCommit(worker.worktreePath, 'symlink to directory');
     const handle = await start();
     await handle.registerWorker(worker.name, base);
     rejectLeaderFastForward();
@@ -226,14 +235,14 @@ describe('auto-merge leader layout rollback', () => {
     await handle.pollOnce();
 
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(lstatSync(join(repoRoot, 'entry')).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(join(repoRoot, 'entry'))).toBe('target');
-    expect(readFileSync(join(repoRoot, 'target', 'kept.txt'), 'utf8')).toBe('kept\n');
-    expect(git(repoRoot, 'status', '--porcelain', '--', 'entry', 'target', '.gitmodules')).toBe('');
+    expect(lstatSync(join(repoRoot, 'entry')).isDirectory()).toBe(true);
+    expect(readFileSync(join(repoRoot, 'entry', 'child.txt'), 'utf8')).toBe('child\n');
+    expect(existsSync(join(repoRoot, 'target'))).toBe(false);
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${candidate}^{tree}`));
     const blocked = events().find(event => event.type === 'leader_blocked');
     const reason = String(blocked?.reason);
     expect(reason).toContain('refused refs/heads/');
-    expect(reason).not.toContain('Rollback skipped');
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 
   it.skipIf(process.platform === 'win32')('publishes a submodule replaced by a directory', async () => {
@@ -272,8 +281,6 @@ describe('auto-merge leader layout rollback', () => {
     const blocked = events().find(event => event.type === 'leader_blocked');
     const reason = String(blocked?.reason);
     expect(reason).toContain('refused refs/heads/');
-    expect(reason).toContain('Rollback skipped');
-    expect(reason).toContain('entry');
-    expect(reason).toContain(`git -C ${repoRoot} status`);
+    expectLeftoverReason(blocked?.reason, repoRoot);
   });
 });
