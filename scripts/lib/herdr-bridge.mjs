@@ -601,7 +601,7 @@ function readTeamTasks(teamDir) {
 /**
  * A team is over when its tasks are settled: none pending, blocked or in progress, and no failed task with retries left. A team with no
  * task records yet is not over. The runtime's own phase (inferPhase in src/team/phase-controller.ts) is not stored on disk, so the rule
- * is derived here from the same task records and the same retry defaults (retryCount 0, maxRetries 3): a failed task without retry metadata
+ * is derived here from the same task records and the same retry defaults (retryCount 0, maxRetries 3 outside strict mode): outside strict mode a failed task without retry metadata
  * still has retries left. With OMC_TEAM_PHASE_STRICT_FAILURES=1 the rule follows the strict rules of phase-controller: only a task with
  * status failed can have retries left, so a permanentlyFailed task never keeps the team open.
  */
@@ -611,8 +611,9 @@ function teamIsOver(tasks, strict) {
     if (task.status === 'pending' || task.status === 'blocked' || task.status === 'in_progress') return false;
     const meta = task.metadata ?? {};
     const failed = task.status === 'failed' || (!strict && task.status === 'completed' && meta.permanentlyFailed === true);
-    // Strict phase-controller metadata defaults a missing maxRetries to 0, so a failed task without retry data has none left.
-    const retriesLeft = (meta.retryCount ?? 0) < (meta.maxRetries ?? (strict ? 0 : 3));
+    // Strict phase-controller metadata takes maxRetries only when it is a finite number, else 0, so a failed task without valid retry data has none left.
+    const maxRetries = strict ? (Number.isFinite(meta.maxRetries) ? meta.maxRetries : 0) : (meta.maxRetries ?? 3);
+    const retriesLeft = (meta.retryCount ?? 0) < maxRetries;
     if (failed && retriesLeft) return false;
   }
   return true;

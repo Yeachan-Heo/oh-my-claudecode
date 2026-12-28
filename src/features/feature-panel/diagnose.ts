@@ -280,7 +280,7 @@ function customStep(run: Run): string {
   if (view.howTo !== undefined) return view.howTo;
   if (!view.canToggle) return 'Fix the file that holds the switch, then run: omc features list.';
   // A command adapter's custom state comes from the file or state it reads, not from the switch variable.
-  if (entry.switch.kind === 'command' && view.note !== undefined) {
+  if (entry.switch.kind === 'command' && (view.source === 'other-file' || view.source === 'registration')) {
     return 'Fix the file or state named above, then run: omc features list.';
   }
   const name = variableOf(entry.switch);
