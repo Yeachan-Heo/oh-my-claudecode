@@ -483,6 +483,134 @@ describe('auto-merge publication signature verification', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
+  function configureWorkerSshSigning(repoRoot: string): void {
+    const signingKey = join(repoRoot, '.git', 'worker-key');
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', signingKey], { stdio: 'pipe' });
+    const allowed = join(repoRoot, '.git', 'allowed_signers');
+    writeFileSync(allowed, `test@example.com ${readFileSync(signingKey + '.pub', 'utf-8').trim()}\n`);
+    git(repoRoot, 'config', 'gpg.format', 'ssh');
+    git(repoRoot, 'config', 'user.signingKey', signingKey);
+    git(repoRoot, 'config', 'gpg.ssh.allowedSignersFile', allowed);
+  }
+
+  function installFakeSshVerifier(repoRoot: string, body: string[]): { armed: string; ran: string } {
+    const armed = join(repoRoot, '.git', 'verifier-armed');
+    const ran = join(repoRoot, '.git', 'verifier-ran');
+    const program = join(repoRoot, '.git', 'fake-gpg-ssh');
+    writeFileSync(program, [
+      '#!/bin/sh',
+      `if [ -f ${JSON.stringify(armed)} ]; then`,
+      `  rm -f ${JSON.stringify(armed)}`,
+      ...body,
+      `  : > ${JSON.stringify(ran)}`,
+      'fi',
+      'echo \'Good "git" signature for test@example.com with ED25519 key SHA256:test\'',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', 'gpg.ssh.program', program);
+    installGitHook('pre-merge-commit', [
+      `: > ${JSON.stringify(armed)}`,
+      'git config --local merge.verifySignatures true',
+    ].join('\n'));
+    return { armed, ran };
+  }
+
+  it.skipIf(!sshSigningAvailable)('does not publish a worker reset by the signature verifier', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    configureWorkerSshSigning(repoRoot);
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+    git(worker.worktreePath, 'commit', '--amend', '--no-edit', '-S');
+    const sha = fixture.getBranchSha(worker.branch);
+    const { ran } = installFakeSshVerifier(repoRoot, [
+      `  git -C ${JSON.stringify(worker.worktreePath)} reset --hard ${base} >/dev/null 2>&1`,
+    ]);
+
+    await handle.pollOnce();
+
+    expect(existsSync(ran)).toBe(true);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'result.txt'))).toBe(false);
+    expect(fixture.getBranchSha(worker.branch)).toBe(base);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
+  it.skipIf(!sshSigningAvailable)('publishes the pinned commit when the worker adds a commit during verification', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    configureWorkerSshSigning(repoRoot);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+    git(worker.worktreePath, 'commit', '--amend', '--no-edit', '-S');
+    const sha = fixture.getBranchSha(worker.branch);
+    const { ran } = installFakeSshVerifier(repoRoot, [
+      `  printf 'extra\\n' > ${JSON.stringify(join(worker.worktreePath, 'extra.txt'))}`,
+      `  git -C ${JSON.stringify(worker.worktreePath)} add extra.txt`,
+      `  git -C ${JSON.stringify(worker.worktreePath)} commit -m extra >/dev/null 2>&1`,
+    ]);
+
+    await handle.pollOnce();
+
+    expect(existsSync(ran)).toBe(true);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, 'result.txt'), 'utf-8')).toBe('worker\n');
+    expect(existsSync(join(repoRoot, 'extra.txt'))).toBe(false);
+    expect(fixture.getBranchSha(worker.branch)).not.toBe(sha);
+  });
+
+  it.skipIf(!sshSigningAvailable)('publishes nothing when the signature verifier pauses the worker', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    configureWorkerSshSigning(repoRoot);
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+    git(worker.worktreePath, 'commit', '--amend', '--no-edit', '-S');
+    const sha = fixture.getBranchSha(worker.branch);
+    const { ran } = installFakeSshVerifier(repoRoot, [
+      `  : > ${JSON.stringify(join(worker.worktreePath, '.hook-paused'))}`,
+    ]);
+
+    await handle.pollOnce();
+
+    expect(existsSync(ran)).toBe(true);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'result.txt'))).toBe(false);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
+  it.skipIf(!sshSigningAvailable)('publishes nothing when the signature verifier starts a worker rebase', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    configureWorkerSshSigning(repoRoot);
+    const base = fixture.getBranchSha(leaderBranch);
+    const rebaseDir = git(worker.worktreePath, 'rev-parse', '--git-path', 'rebase-merge');
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+    git(worker.worktreePath, 'commit', '--amend', '--no-edit', '-S');
+    const sha = fixture.getBranchSha(worker.branch);
+    const { ran } = installFakeSshVerifier(repoRoot, [
+      `  mkdir -p ${JSON.stringify(rebaseDir)}`,
+    ]);
+
+    await handle.pollOnce();
+
+    expect(existsSync(ran)).toBe(true);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'result.txt'))).toBe(false);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
   it('accepts an OpenPGP-signed worker with unknown trust when gpg.minTrustLevel is undefined', async (ctx) => {
     if (!gpgAvailable) ctx.skip('gpg is not installed for OpenPGP trust verification');
     const { repoRoot } = config;

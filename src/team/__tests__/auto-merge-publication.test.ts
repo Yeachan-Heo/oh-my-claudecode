@@ -570,6 +570,64 @@ describe('auto-merge publication', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
+  it('does not publish a worker reset by a filter during publication status', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const workerBase = git(worker.worktreePath, 'rev-parse', 'HEAD');
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    commit(repoRoot, '.gitattributes', 'README.md filter=reset\n');
+    commit(repoRoot, 'leader.txt', 'leader\n');
+    const leaderBefore = fixture.getBranchSha(leaderBranch);
+    const marker = join(repoRoot, '.git', 'status-filter-worker-reset');
+    const filter = join(repoRoot, '.git', 'reset-worker-filter.sh');
+    writeFileSync(filter, [
+      '#!/bin/sh',
+      `if [ "$PWD" = ${JSON.stringify(repoRoot)} ] && [ ! -e ${JSON.stringify(marker)} ]; then`,
+      `  : > ${JSON.stringify(marker)}`,
+      `  git -C ${JSON.stringify(worker.worktreePath)} reset --hard ${workerBase} >/dev/null 2>&1`,
+      'fi',
+      'cat',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', 'filter.reset.clean', filter);
+    git(repoRoot, 'config', 'filter.reset.smudge', 'cat');
+    git(repoRoot, 'config', 'filter.reset.required', 'true');
+    writeFileSync(join(repoRoot, 'README.md'), '# test repo\n');
+
+    await handle.pollOnce();
+
+    expect(existsSync(marker)).toBe(true);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderBefore);
+    expect(fixture.getBranchSha(worker.branch)).toBe(workerBase);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
+  it('does not publish a worker reset by the post-merge hook before ref-only publication', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    git(repoRoot, 'checkout', '--detach');
+    const base = fixture.getBranchSha(leaderBranch);
+    const workerBase = git(worker.worktreePath, 'rev-parse', 'HEAD');
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+    installGitHook('post-merge', [
+      'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX',
+      `git -C ${JSON.stringify(worker.worktreePath)} reset --hard ${workerBase} >/dev/null 2>&1`,
+    ].join('\n'));
+
+    await handle.pollOnce();
+
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'result.txt'))).toBe(false);
+    expect(fixture.getBranchSha(worker.branch)).toBe(workerBase);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
   it('reads merge configuration in the target leader context when repoRoot is on another branch', async () => {
     const { repoRoot, leaderBranch } = config;
     const policy = join(repoRoot, '.git', 'parked-policy');

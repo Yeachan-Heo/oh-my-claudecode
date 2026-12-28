@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
@@ -176,4 +176,82 @@ describe('auto-merge leader hooksPath', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(existsSync(log)).toBe(false);
   });
+
+  async function refusesWorkerHookAt(hooksPath: string): Promise<void> {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, 'tools'), { recursive: true });
+    writeFileSync(join(repoRoot, 'tools', 'keep.txt'), 'keep\n');
+    git(repoRoot, 'add', '--', 'tools/keep.txt');
+    git(repoRoot, 'commit', '-m', 'add tools');
+    mkdirSync(join(repoRoot, '.hooks'), { recursive: true });
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', hooksPath);
+    const marker = join(repoRoot, '..', 'normalized-hook.log');
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    mkdirSync(join(worker.worktreePath, '.hooks'), { recursive: true });
+    writeFileSync(join(worker.worktreePath, '.hooks', 'pre-merge-commit'), [
+      '#!/bin/sh',
+      `echo ran >> ${JSON.stringify(marker)}`,
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(worker.worktreePath, 'add', '--', '.hooks/pre-merge-commit');
+    git(worker.worktreePath, 'commit', '-m', 'add pre-merge-commit hook');
+    const sha = fixture.getBranchSha(worker.branch);
+
+    await handle.pollOnce();
+
+    expect(readFileSync(marker, 'utf8')).toBe('ran\n');
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).not.toBe(sha);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  }
+
+  it.each([
+    ['parent segments', () => 'tools/../.hooks'],
+    ['leading dot', () => './tools/../.hooks'],
+    ['repeated slashes', () => './/tools//..//.hooks'],
+    ['trailing slash', () => 'tools/../.hooks/'],
+    ['absolute path into the checkout', () => `${config.repoRoot.replace(/\\/g, '/')}/tools/../.hooks`],
+  ])('normalizes %s before probing the incoming tree', async (_label, hooksPath) => {
+    await refusesWorkerHookAt(hooksPath());
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'resolves a symlinked directory before parent segments through the link',
+    async () => {
+      const { repoRoot, leaderBranch } = config;
+      const worker = fixture.workers[0];
+      mkdirSync(join(repoRoot, 'tools'), { recursive: true });
+      writeFileSync(join(repoRoot, 'tools', 'keep.txt'), 'keep\n');
+      mkdirSync(join(repoRoot, 'deep', 'sub'), { recursive: true });
+      writeFileSync(join(repoRoot, 'deep', 'sub', 'keep.txt'), 'keep\n');
+      symlinkSync('deep/sub', join(repoRoot, 'link'));
+      git(repoRoot, 'add', '--', 'tools/keep.txt', 'deep/sub/keep.txt', 'link');
+      git(repoRoot, 'commit', '-m', 'add symlinked directory');
+      mkdirSync(join(repoRoot, '.hooks'), { recursive: true });
+      git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', 'link/../.hooks');
+      const marker = join(repoRoot, '..', 'symlink-hook.log');
+      const handle = await start();
+      await handle.registerWorker(worker.name);
+      mkdirSync(join(worker.worktreePath, 'deep', '.hooks'), { recursive: true });
+      writeFileSync(join(worker.worktreePath, 'deep', '.hooks', 'pre-merge-commit'), [
+        '#!/bin/sh',
+        `echo ran >> ${JSON.stringify(marker)}`,
+        'exit 1',
+        '',
+      ].join('\n'), { mode: 0o755 });
+      git(worker.worktreePath, 'add', '--', 'deep/.hooks/pre-merge-commit');
+      git(worker.worktreePath, 'commit', '-m', 'add hook behind symlink');
+      const sha = fixture.getBranchSha(worker.branch);
+
+      await handle.pollOnce();
+
+      expect(readFileSync(marker, 'utf8')).toBe('ran\n');
+      expect(ancestryStatus(sha)).toBe(1);
+      expect(fixture.getBranchSha(leaderBranch)).not.toBe(sha);
+      expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    },
+  );
 });

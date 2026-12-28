@@ -57,9 +57,9 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
@@ -403,9 +403,65 @@ function absoluteLeaderPrivatePath(cwd: string, value: string): string | undefin
   return resolved;
 }
 
-function leaderTracksPath(cwd: string, path: string): boolean {
+function isInsidePath(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function resolveSymlinkTarget(path: string): string {
   try {
-    gitOutput(cwd, 'ls-files', '--error-unmatch', '--', path);
+    return realpathSync(path);
+  } catch {
+    try {
+      const target = readlinkSync(path);
+      return isAbsolute(target) ? resolve(target) : resolve(dirname(path), target);
+    } catch {
+      return path;
+    }
+  }
+}
+
+/**
+ * Clean path with filesystem symlink resolution, matching the path Git and the
+ * operating system open (`link/..` is the parent of the link target). The
+ * relative form is defined only while a relative path stays inside the
+ * checkout: a parent segment above the root is outside it even if later
+ * segments return, as Git pathspecs treat it.
+ */
+function cleanCheckoutPath(cwd: string, path: string): { absolute: string; relativePath?: string } {
+  const root = safeRealpath(cwd);
+  const absoluteInput = isAbsolute(path);
+  let current = absoluteInput ? parse(path).root : root;
+  const remainder = absoluteInput ? path.slice(current.length) : path;
+  let stayedInside = true;
+  for (const part of remainder.split(/[\\/]+/)) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      current = dirname(current);
+      if (!absoluteInput && !isInsidePath(root, current)) stayedInside = false;
+      continue;
+    }
+    const next = join(current, part);
+    let symlink = false;
+    try {
+      symlink = lstatSync(next).isSymbolicLink();
+    } catch {
+      symlink = false;
+    }
+    current = symlink ? resolveSymlinkTarget(next) : next;
+    if (!absoluteInput && !isInsidePath(root, current)) stayedInside = false;
+  }
+  if (!stayedInside || !isInsidePath(root, current)) return { absolute: current };
+  const relativePath = relative(root, current);
+  if (!relativePath) return { absolute: current };
+  return { absolute: current, relativePath: relativePath.split(sep).join('/') };
+}
+
+function leaderTracksPath(cwd: string, path: string): boolean {
+  const { relativePath } = cleanCheckoutPath(cwd, path);
+  if (!relativePath) return false;
+  try {
+    gitOutput(cwd, 'ls-files', '--error-unmatch', '--', relativePath);
     return true;
   } catch {
     return false;
@@ -413,11 +469,11 @@ function leaderTracksPath(cwd: string, path: string): boolean {
 }
 
 function treeTracksPath(cwd: string, tree: string | undefined, path: string): boolean {
-  if (!tree || isAbsolute(path)) return false;
-  const normalized = path.split(/[\\/]+/).filter(part => part && part !== '.').join('/');
-  if (!normalized) return false;
+  if (!tree) return false;
+  const { relativePath } = cleanCheckoutPath(cwd, path);
+  if (!relativePath) return false;
   try {
-    gitOutput(cwd, 'cat-file', '-e', `${tree}:${normalized}`);
+    gitOutput(cwd, 'cat-file', '-e', `${tree}:${relativePath}`);
     return true;
   } catch {
     return false;
@@ -425,15 +481,15 @@ function treeTracksPath(cwd: string, tree: string | undefined, path: string): bo
 }
 
 /**
- * A relative working-tree config path (attributes, excludes or template). An
- * untracked or ignored file exists only in the leader checkout, so it must be
- * resolved there; a versioned path stays relative so the candidate checkout
- * resolves it (a worker can update a tracked attributes or template file).
+ * A working-tree config path (attributes, excludes or template). An untracked
+ * or ignored file exists only in the leader checkout, so it must be resolved
+ * there; a versioned path stays relative so the candidate checkout resolves it
+ * (a worker can update a tracked attributes or template file).
  */
 function absoluteLeaderTreePath(cwd: string, path: string, incomingTree?: string): string | undefined {
   const privatePath = absoluteLeaderPrivatePath(cwd, path);
   if (privatePath !== undefined) return privatePath;
-  const resolved = resolve(cwd, path);
+  const resolved = cleanCheckoutPath(cwd, path).absolute;
   if (existsSync(resolved) && !leaderTracksPath(cwd, path) && !treeTracksPath(cwd, incomingTree, path)) return resolved;
   return undefined;
 }
@@ -764,8 +820,8 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
   if (kind === 'program-path') {
     const optional = value.startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
     const path = value.slice(optional.length);
-    if (!path || isAbsolute(path) || !hasPathSeparator(path) || gitExpandsConfigPath(path)) return undefined;
-    return `${optional}${resolve(cwd, path)}`;
+    if (!path || !hasPathSeparator(path) || gitExpandsConfigPath(path)) return undefined;
+    return `${optional}${cleanCheckoutPath(cwd, path).absolute}`;
   }
   if (kind === 'default-key-command') {
     if (!commandMentionsLeaderPath(cwd, value, incomingTree)) return undefined;
@@ -784,17 +840,22 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
   }
   if (kind === 'signing-key') {
     if (value.startsWith('ssh-') || value.startsWith('key::') || isAbsolute(value) || gitExpandsConfigPath(value)) return undefined;
-    return resolve(cwd, value);
+    return cleanCheckoutPath(cwd, value).absolute;
   }
   const optional = value.startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
   const path = value.slice(optional.length);
-  if (!path || isAbsolute(path) || gitExpandsConfigPath(path)) return undefined;
+  if (!path || gitExpandsConfigPath(path)) return undefined;
   if (kind === 'hooks-path' || kind === 'tree-path') {
-    const absolute = absoluteLeaderTreePath(cwd, path, incomingTree);
-    return absolute === undefined ? undefined : `${optional}${absolute}`;
+    const privatePath = absoluteLeaderPrivatePath(cwd, path);
+    if (privatePath !== undefined) return `${optional}${privatePath}`;
+    const resolved = cleanCheckoutPath(cwd, path);
+    const tracked = leaderTracksPath(cwd, path) || treeTracksPath(cwd, incomingTree, path);
+    if (tracked && resolved.relativePath !== undefined) return `${optional}${resolved.relativePath}`;
+    if (!tracked && existsSync(resolved.absolute)) return `${optional}${resolved.absolute}`;
+    return undefined;
   }
   // Verification and program settings must never read the worker's copy.
-  return `${optional}${resolve(cwd, path)}`;
+  return `${optional}${cleanCheckoutPath(cwd, path).absolute}`;
 }
 
 // Detached HEAD skips onbranch includes. Share only merge-related settings
@@ -1065,7 +1126,7 @@ function leaderMergeOptions(cwd: string, mergeOptions: string, incomingTree?: st
   let changed = false;
   const parsed = parseMergeOptions(options, (name, negated, value) => {
     if (negated || (name !== 'file' && name !== 'F') || value === undefined) return;
-    if (!value.text || value.text === '-' || isAbsolute(value.text)) return;
+    if (!value.text || value.text === '-') return;
     const resolved = absoluteLeaderTreePath(cwd, value.text, incomingTree);
     if (resolved === undefined) return;
     options[value.tokenIndex] = `${value.prefix}${resolved}`;
@@ -1365,6 +1426,7 @@ function leaderWorktreePath(repoRoot: string, leaderBranch: string): string | un
 type LeaderAdvance =
   | { status: 'advanced'; rejectedHookTip?: string; checkoutRequired?: boolean }
   | { status: 'moved' }
+  | { status: 'rebase-in-progress' }
   | { status: 'signature-rejected' }
   | { status: 'blocked'; worktreePath?: string; detail: string };
 
@@ -1599,6 +1661,7 @@ function fastForwardLeaderWorktree(
   mergeCommit: string,
   leaderSha: string,
   suppressHooks = false,
+  revalidateWorker?: () => LeaderAdvance | undefined,
 ): LeaderAdvance {
   let suppressedHooks: string | undefined;
   let mergeEnv: NodeJS.ProcessEnv | undefined;
@@ -1623,6 +1686,8 @@ function fastForwardLeaderWorktree(
     // `git status` can run clean/smudge filters; revalidate the pinned tip before merging.
     const rechecked = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
     if (rechecked) return rechecked;
+    const workerBlocked = revalidateWorker?.();
+    if (workerBlocked) return workerBlocked;
     if (mergeEnv) {
       gitOutputWithEnv(leaderWt, mergeEnv, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
     } else {
@@ -1665,6 +1730,7 @@ function advanceLeader(
   publishedTree = repoRoot,
   workerSha?: string,
   verifyBeforePublish?: () => boolean,
+  revalidateWorker?: () => LeaderAdvance | undefined,
 ): LeaderAdvance {
   let leaderWt: string | undefined;
   try {
@@ -1691,7 +1757,9 @@ function advanceLeader(
     // Signature verification runs a configured gpg program; the leader can change under it.
     const verified = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
     if (verified) return verified;
-    const landed = fastForwardLeaderWorktree(repoRoot, leaderWt, leaderBranch, mergeCommit, leaderSha);
+    const landed = fastForwardLeaderWorktree(
+      repoRoot, leaderWt, leaderBranch, mergeCommit, leaderSha, false, revalidateWorker,
+    );
     return landed.status === 'advanced' ? { status: 'advanced', checkoutRequired: true } : landed;
   }
 
@@ -1740,9 +1808,13 @@ function advanceLeader(
     ? { status: 'advanced', checkoutRequired: false }
     : { status: 'advanced', rejectedHookTip, checkoutRequired: false };
   if (leaderWtAfter) {
-    const landed = fastForwardLeaderWorktree(repoRoot, leaderWtAfter, leaderBranch, finalTip, leaderSha, true);
+    const landed = fastForwardLeaderWorktree(
+      repoRoot, leaderWtAfter, leaderBranch, finalTip, leaderSha, true, revalidateWorker,
+    );
     return landed.status === 'advanced' ? { ...advanced, checkoutRequired: true } : landed;
   }
+  const workerBlocked = revalidateWorker?.();
+  if (workerBlocked) return workerBlocked;
   try {
     gitOutput(repoRoot, 'update-ref', '-m', 'omc auto-merge', `refs/heads/${leaderBranch}`, finalTip, leaderSha);
     return advanced;
@@ -2057,6 +2129,30 @@ export async function startMergeOrchestrator(
   function tipsMatch(entry: WorkerEntry, tips: WorkerTips): boolean {
     const current = readTips(entry);
     return current.workerSha === tips.workerSha && current.leaderSha === tips.leaderSha;
+  }
+
+  function workerPublicationBlocker(entry: WorkerEntry, tips: WorkerTips): LeaderAdvance | undefined {
+    let liveWorkerSha: string;
+    try {
+      liveWorkerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+    } catch {
+      return { status: 'moved' };
+    }
+    try {
+      if (!isAncestor(tips.workerSha, liveWorkerSha)) return { status: 'moved' };
+    } catch {
+      return { status: 'moved' };
+    }
+    try {
+      if (rebaseStateDir(entry.workerWorktreePath)) return { status: 'rebase-in-progress' };
+    } catch {
+      return { status: 'moved' };
+    }
+    if (isHookPaused(entry.workerWorktreePath)) return { status: 'rebase-in-progress' };
+    if (withdrawalDisposition(entry, { workerSha: liveWorkerSha, leaderSha: tips.leaderSha }) === 'blocked') {
+      return { status: 'moved' };
+    }
+    return undefined;
   }
 
   function observeTip(entry: WorkerEntry, workerSha: string): boolean {
@@ -2829,12 +2925,14 @@ export async function startMergeOrchestrator(
           config.repoRoot, leaderBranchName, mergerPath, tips.workerSha,
         );
         const landed = advanceLeader(
-          config.repoRoot, leaderBranchName, tips.leaderSha, candidate, hookConfig, mergerPath, tips.workerSha, verifyBeforePublish,
+          config.repoRoot, leaderBranchName, tips.leaderSha, candidate, hookConfig, mergerPath, tips.workerSha,
+          verifyBeforePublish, () => workerPublicationBlocker(entry, tips),
         );
         if (landed.status === 'moved') {
           await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: 'Leader or worker tip changed.' });
           return 'worker-base-unknown';
         }
+        if (landed.status === 'rebase-in-progress') return 'rebase-in-progress';
         if (landed.status === 'signature-rejected') {
           return rejectSignature();
         }
