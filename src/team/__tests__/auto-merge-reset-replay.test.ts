@@ -409,6 +409,20 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(await drain(restarted)).toEqual({ unmerged: [] });
   });
 
+  it('recovers after the leader rewinds below the withdrawal base and the worker resets onto it', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, receiver, receiverSha, leader } = await withdrawReceiverPublication();
+    git(repoRoot, 'reset', '--hard', `${leader}^`);
+    const rewound = fixture.getBranchSha(leaderBranch);
+    git(receiver.worktreePath, 'reset', '--hard', rewound);
+    const after = await fixture.commitFile(receiver.name, 'after-replacement.txt', 'replacement work\n');
+
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+
+    assertReplacementPublished(after, rewound, receiverSha);
+    expect(ancestryStatus(leader)).toBe(1);
+  });
+
   it('keeps the fence when the withdrawn tip stays in the worker history merged with the leader', async () => {
     const { leaderBranch } = config;
     const { handle, receiver, receiverSha, leader } = await withdrawReceiverPublication();

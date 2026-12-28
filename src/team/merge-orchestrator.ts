@@ -127,7 +127,7 @@ export interface OrchestratorHandle {
 
 interface WithdrawnRecord {
   tip: string;
-  /** Leader tip when the publication was withdrawn; undefined keeps the fence. */
+  /** Leader tip when the publication was withdrawn; without it only a worker holding the leader tip recovers. */
   base?: string;
 }
 
@@ -1810,7 +1810,6 @@ export async function startMergeOrchestrator(
     } catch {
       if (!isMissingObject(withdrawn.tip)) return 'blocked';
     }
-    if (!withdrawn.base) return 'blocked';
     let commonBase: string;
     try {
       commonBase = gitOutput(config.repoRoot, 'merge-base', '--', tips.workerSha, tips.leaderSha);
@@ -1819,7 +1818,9 @@ export async function startMergeOrchestrator(
     }
     if (!commonBase) return 'blocked';
     try {
-      if (!isAncestor(withdrawn.base, commonBase)) return 'blocked';
+      // A worker holding the whole leader tip needs no recorded base, so a later leader rewind can recover.
+      if (commonBase !== tips.leaderSha
+        && (!withdrawn.base || !isAncestor(withdrawn.base, commonBase))) return 'blocked';
     } catch {
       return 'blocked';
     }
@@ -1828,7 +1829,7 @@ export async function startMergeOrchestrator(
       const shared = gitOutput(config.repoRoot, 'merge-base', '--all', '--', withdrawn.tip, tips.workerSha);
       for (const base of shared ? shared.split('\n').filter(Boolean) : []) {
         try {
-          if (!isAncestor(base, withdrawn.base)) {
+          if (!isAncestor(base, tips.leaderSha)) {
             withdrawnGone = false;
             break;
           }
