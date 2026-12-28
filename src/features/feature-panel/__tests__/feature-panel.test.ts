@@ -19,8 +19,11 @@ vi.mock('../readers.js', async (importOriginal) => {
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 
 const CODE_FILE = /\.(ts|tsx|mjs|cjs|js)$/;
-// A skill reads its switches in its shell scripts and in SKILL.md, where the agent runs printenv.
-const SKILL_FILE = /\.(sh|md)$/;
+// The shell scripts of a skill are code: a switch named in one counts as a literal read, like a source file.
+const SHELL_FILE = /\.sh$/;
+// The SKILL.md files are documentation. A switch counts there only when the agent reads it, with printenv or a shell expansion,
+// so their text is kept apart in skillTexts and matched by a read pattern, not by the bare name.
+const SKILL_DOC = /\.md$/;
 
 // Source files that production code is made of: tests and this feature's own files do not count.
 function productionFiles(dir: string, accepted: RegExp): string[] {
@@ -55,8 +58,9 @@ describe('feature registry', () => {
   it('names only switches that production code reads as literals in src/, scripts/ or skills/', () => {
     const sources = [
       ...['src', 'scripts'].flatMap((dir) => productionFiles(join(REPO_ROOT, dir), CODE_FILE)),
-      ...productionFiles(join(REPO_ROOT, 'skills'), SKILL_FILE),
+      ...productionFiles(join(REPO_ROOT, 'skills'), SHELL_FILE),
     ].map((file) => readFileSync(file, 'utf8'));
+    const skillTexts = productionFiles(join(REPO_ROOT, 'skills'), SKILL_DOC).map((file) => readFileSync(file, 'utf8'));
     // The switch of a platform is OMC_<ID>, which isAdapterActivated reads through platformSwitchName, not as a literal.
     const platformReads = sources.some((text) => /\b(?:isAdapterActivated|platformSwitchName)\(/.test(text));
     for (const feature of FEATURE_REGISTRY) {
@@ -73,7 +77,12 @@ describe('feature registry', () => {
         continue;
       }
       const literal = new RegExp(`\\b${env}\\b`);
-      expect(sources.some((text) => literal.test(text)), env).toBe(true);
+      // A SKILL.md reads the switch as `printenv ENV`, `$ENV` or `${ENV`; a bare mention in the text does not count.
+      const skillRead = new RegExp(`(?:printenv\\s+|\\$\\{?)${env}\\b`);
+      expect(
+        sources.some((text) => literal.test(text)) || skillTexts.some((text) => skillRead.test(text)),
+        env,
+      ).toBe(true);
     }
   }, 120_000);
 
