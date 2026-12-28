@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global console, process */
+/* global console, performance, process */
 import { readSessionEndFrame } from './lib/stdin.mjs';
 import { recordSessionEnded } from './lib/coordinator-events.mjs';
 import { startObserverInBackground } from './lib/observer-launch.mjs';
@@ -13,6 +13,9 @@ import { clearDeckEntry } from './lib/deck-events.mjs';
 import { recordTurnEnd } from './lib/session-recover.mjs';
 
 const fallback = { continue: true, suppressOutput: true };
+
+// When this process began. A turn that started after it belongs to a session that resumed while this hook was still running.
+const hookStartedAt = performance.timeOrigin;
 
 // Reasons of a SessionEnd that the user caused. Esc cancels a turn without a Stop hook, so these ends close the turn here.
 const USER_ENDED_REASONS = new Set(['clear', 'logout', 'prompt_input_exit', 'resume']);
@@ -48,7 +51,7 @@ export async function runSessionEndHook() {
     console.error('[session-end] Team leader transition marker not recorded:', error?.message ?? error);
   }
   if (USER_ENDED_REASONS.has(frame.value.reason)) {
-    try { recordTurnEnd(await resolveOmcStateRoot(frame.value.cwd), frame.value.session_id); } catch { /* the turn record is advisory */ }
+    try { recordTurnEnd(await resolveOmcStateRoot(frame.value.cwd), frame.value.session_id, hookStartedAt); } catch { /* the turn record is advisory */ }
   }
   // The Stream Deck entry of a session that ends is removed: no prompt of it can be answered any more.
   clearDeckEntry(frame.value.session_id);

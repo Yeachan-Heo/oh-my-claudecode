@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../../../cli/commands/memory-bundle.js';
 import { skillPathOf } from '../collect.js';
-import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
+import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { deletePage, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
@@ -16,6 +16,16 @@ import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 const CONCEPT_DIRS = ['notes', 'directives', 'wiki', 'skills'];
+
+/** Whether the file system of `dir` is case-insensitive: a name in other case finds the file. */
+function isCaseInsensitive(dir: string): boolean {
+  writeFileSync(join(dir, 'case-probe.md'), '');
+  const found = existsSync(join(dir, 'CASE-PROBE.md'));
+  rmSync(join(dir, 'case-probe.md'));
+  return found;
+}
+
+const CASE_INSENSITIVE = isCaseInsensitive(tempDir('omc-bundle-case-probe-'));
 
 /** Concept files of a bundle directory as paths relative to it, e.g. `notes/note-ab12.md`. */
 function conceptFiles(dir: string): string[] {
@@ -514,6 +524,247 @@ describe('omc memory export, lint and import', () => {
     expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
     expect(logged.join('\n')).toContain('removed 2');
     expect(await readAllPages(dest)).toHaveLength(0);
+  });
+
+  it('with --prune, skips a notepad that cannot be read, warns about it, leaves it on disk, and still writes the journal', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-unreadable-notepad-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    expect(deletePage(src, 'alpha.md')).toBeTruthy();
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    // A folder where the notepad file is: it exists, and reading it as text fails.
+    const notepad = join(getOmcRoot(dest), 'notepad.md');
+    mkdirSync(notepad, { recursive: true });
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(1);
+    expect(logged.join('\n')).toContain('removed 1');
+    expect(errored.join('\n')).toContain('notepad cannot be read');
+    expect(existsSync(notepad)).toBe(true);
+    expect((await readAllPages(dest)).map((entry) => entry.filename)).not.toContain('alpha.md');
+    const journal = JSON.parse(readFileSync(join(getOmcRoot(dest), 'state', 'memory-import', 'bundles.json'), 'utf8')) as Record<string, Array<{ id: string }>>;
+    expect(Object.values(journal).flat().map((entry) => entry.id)).not.toContain('alpha');
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('with --prune, keeps a skill file that cannot be read, warns about it, and does not remove it', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-unreadable-skill-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    rmSync(join(src, '.omc', 'skills', 'review.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const skill = join(dest, '.omc', 'skills', 'review.md');
+    chmodSync(skill, 0o000);
+    try {
+      logged.length = 0;
+      expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(1);
+      expect(logged.join('\n')).toContain('removed 0');
+      expect(errored.join('\n')).toContain('.omc/skills/review.md cannot be read');
+    } finally {
+      chmodSync(skill, 0o644);
+    }
+    expect(readFileSync(skill, 'utf8')).toBe('# review\n\nCheck the diff first.\n');
+  });
+
+  it('warns when a skill the earlier import wrote is at another location in the bundle, and keeps its old file', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.omc', 'skills', 'a', 'b.md'), '# a b\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-moved-skill-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    rmSync(join(src, '.omc', 'skills', 'a'), { recursive: true });
+    writeText(join(src, '.omc', 'skills', 'a--b.md'), '# a b\n');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    errored.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(1);
+    expect(errored.join('\n')).toContain('skill .omc/skills/a/b.md moved to .omc/skills/a--b.md');
+    expect(readFileSync(join(dest, '.omc', 'skills', 'a', 'b.md'), 'utf8')).toBe('# a b\n');
+  });
+
+  it.skipIf(CASE_INSENSITIVE)('on a case-sensitive file system, prunes the old name of a skill the source renamed in case', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.omc', 'skills', 'deploy.md'), '# deploy\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-case-skill-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    rmSync(join(src, '.omc', 'skills', 'deploy.md'));
+    writeText(join(src, '.omc', 'skills', 'Deploy.md'), '# deploy\n');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 1');
+    expect(existsSync(join(dest, '.omc', 'skills', 'deploy.md'))).toBe(false);
+    expect(readFileSync(join(dest, '.omc', 'skills', 'Deploy.md'), 'utf8')).toBe('# deploy\n');
+  });
+
+  it.skipIf(!CASE_INSENSITIVE)('on a case-insensitive file system, keeps the file the bundle names in another case, since both names are one file', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.omc', 'skills', 'deploy.md'), '# deploy\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-case-skill-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    rmSync(join(src, '.omc', 'skills', 'deploy.md'));
+    writeText(join(src, '.omc', 'skills', 'Deploy.md'), '# deploy\n');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(1);
+    expect(logged.join('\n')).toContain('removed 0');
+    expect(errored.join('\n')).toContain('was not removed');
+    expect(readFileSync(join(dest, '.omc', 'skills', 'deploy.md'), 'utf8')).toBe('# deploy\n');
+  });
+
+  const journalOf = (root: string): Array<{ kind: string; id: string }> =>
+    Object.values(JSON.parse(readFileSync(join(getOmcRoot(root), 'state', 'memory-import', 'bundles.json'), 'utf8')) as Record<string, Array<{ kind: string; id: string }>>).flat();
+
+  it('does not overwrite a wiki page whose frontmatter is broken, warns, and keeps its bytes through a later prune import', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-broken-page-');
+    const page = join(getOmcRoot(dest), 'wiki', 'alpha.md');
+    const broken = '---\ntitle: Alpha\ntags: [mine]\nText typed by hand, the closing fence is missing\n';
+    writeText(page, broken);
+
+    errored.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(1);
+    expect(errored.join('\n')).toContain('wiki page alpha.md was not imported');
+    expect(readFileSync(page, 'utf8')).toBe(broken);
+
+    expect(deletePage(src, 'alpha.md')).toBeTruthy();
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(readFileSync(page, 'utf8')).toBe(broken);
+    expect(journalOf(dest).map((entry) => entry.id)).not.toContain('alpha');
+  });
+
+  it('with --prune, keeps a wiki page that has become unreadable, warns about it, and removes it once it reads again', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-unreadable-wiki-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    const page = join(getOmcRoot(dest), 'wiki', 'alpha.md');
+    const original = readFileSync(page, 'utf8');
+    writeFileSync(page, 'Broken by hand, no frontmatter\n');
+    expect(deletePage(src, 'alpha.md')).toBeTruthy();
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    logged.length = 0;
+    errored.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(1);
+    expect(logged.join('\n')).toContain('removed 0');
+    expect(errored.join('\n')).toContain('wiki page alpha.md cannot be read');
+    expect(readFileSync(page, 'utf8')).toBe('Broken by hand, no frontmatter\n');
+    expect(journalOf(dest).map((entry) => entry.id)).toContain('alpha');
+
+    writeFileSync(page, original);
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 1');
+    expect(existsSync(page)).toBe(false);
+  });
+
+  it('with --prune, keeps the notes of an earlier import while the project memory file cannot be read, and warns', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-unreadable-memory-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    const notes = journalOf(dest).filter((entry) => entry.kind === 'note').length;
+    expect(notes).toBeGreaterThan(0);
+    await writeProjectMemory(src, [], []);
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const memoryFile = getMemoryPath(dest);
+    writeFileSync(memoryFile, '{ not json');
+
+    errored.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(1);
+    expect(errored.join('\n')).toContain('the project memory file cannot be read');
+    expect(readFileSync(memoryFile, 'utf8')).toBe('{ not json');
+    expect(journalOf(dest).filter((entry) => entry.kind === 'note')).toHaveLength(notes);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('with --prune, a skill folder that cannot be read keeps the journal entries of its skills, and removes them once it reads again', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.omc', 'skills', 'sub', 'x.md'), '# x\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-unreadable-folder-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    rmSync(join(src, '.omc', 'skills', 'sub'), { recursive: true });
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const folder = join(dest, '.omc', 'skills', 'sub');
+    chmodSync(folder, 0o000);
+    try {
+      logged.length = 0;
+      errored.length = 0;
+      expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(1);
+      expect(logged.join('\n')).toContain('removed 0');
+      expect(errored.join('\n')).toContain('.omc/skills/sub cannot be read');
+      expect(journalOf(dest).map((entry) => entry.id)).toContain('omc--skills--sub--x');
+    } finally {
+      chmodSync(folder, 0o755);
+    }
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 1');
+    expect(existsSync(join(folder, 'x.md'))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('with --prune, removes a skill it kept while the file could not be read, once the file reads again', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-unreadable-prune-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    rmSync(join(src, '.omc', 'skills', 'review.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const skill = join(dest, '.omc', 'skills', 'review.md');
+    chmodSync(skill, 0o000);
+    try {
+      logged.length = 0;
+      errored.length = 0;
+      expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(1);
+      expect(logged.join('\n')).toContain('removed 0');
+      expect(errored.join('\n')).toContain('.omc/skills/review.md cannot be read');
+    } finally {
+      chmodSync(skill, 0o644);
+    }
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 1');
+    expect(existsSync(skill)).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('imports past a skill of the bundle that cannot be read in the project, warns, and keeps the file', async () => {
+    await fixtureProject(src);
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-unreadable-bundle-skill-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    writeText(join(src, '.omc', 'skills', 'review.md'), '# changed in source\n');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const skill = join(dest, '.omc', 'skills', 'review.md');
+    chmodSync(skill, 0o000);
+    try {
+      errored.length = 0;
+      expect(await memoryImportCommand(bundle, { project: dest })).toBe(1);
+      expect(errored.join('\n')).toContain('skill .omc/skills/review.md was not imported: it cannot be read');
+    } finally {
+      chmodSync(skill, 0o644);
+    }
+    expect(readFileSync(skill, 'utf8')).toBe('# review\n\nCheck the diff first.\n');
   });
 
   it('exports the skills the learner reads, nested and in .agents/skills, and imports them into the skills folder', async () => {

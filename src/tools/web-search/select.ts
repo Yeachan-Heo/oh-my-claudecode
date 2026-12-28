@@ -4,6 +4,7 @@
  * the first one is raised.
  */
 
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { searchBrave } from './providers/brave.js';
 import { searchExa } from './providers/exa.js';
 import { searchPerplexity } from './providers/perplexity.js';
@@ -57,7 +58,12 @@ export async function webSearch(req: WebSearchRequest, ctx: ProviderContext): Pr
     return { provider: provider.id, rows: await provider.search(req, ctx) };
   }
 
-  const candidates = PROVIDERS.filter((provider) => provider.configured(ctx.env));
+  let candidates = PROVIDERS.filter((provider) => provider.configured(ctx.env));
+  // Perplexity sends the query to a remote service. With external models disabled it is tried only when it is the
+  // sole configured provider, so the refusal does not hide the error of another provider.
+  if (isExternalLLMDisabled() && candidates.length > 1) {
+    candidates = candidates.filter((provider) => provider.id !== 'perplexity');
+  }
   if (candidates.length === 0) {
     throw new WebSearchError('select', `No web search provider is configured. Set one of: ${PROVIDERS.map((p) => p.setup).join('; ')}.`);
   }

@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,6 +19,7 @@ import {
   zaloPersonalSettings,
   type ZcaModule,
 } from "../../platforms/zalo-personal.js";
+import { writePairingQr } from "../../platforms/pairing-qr.js";
 import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
 
 let dir: string;
@@ -127,7 +128,7 @@ function fakeBaileys(options: { autoOpen?: boolean; saveCreds?: () => Promise<vo
       return socket;
     },
     useMultiFileAuthState: async () => ({ state: {}, saveCreds: options.saveCreds ?? (async () => undefined) }),
-    DisconnectReason: { loggedOut: 401, restartRequired: 515 },
+    DisconnectReason: { loggedOut: 401, restartRequired: 515, forbidden: 403, multideviceMismatch: 411 },
   };
   return { module, sockets, sent };
 }
@@ -231,7 +232,7 @@ describe("whatsapp over Baileys (fake module)", () => {
 
 describe("whatsapp reconnect (fake timers)", () => {
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   });
 
   afterEach(() => {
@@ -240,6 +241,7 @@ describe("whatsapp reconnect (fake timers)", () => {
 
   /** Lets the promise callbacks queued by the adapter run; the clock does not move. */
   const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const closeWith = (statusCode: number) => ({ connection: "close", lastDisconnect: { error: { output: { statusCode } } } });
 
   it("doubles the reconnect pause from one second and caps it at one minute", () => {
     expect([0, 1, 2, 3].map((failures) => whatsAppReconnectDelay(failures))).toEqual([1000, 2000, 4000, 8000]);
@@ -303,7 +305,179 @@ describe("whatsapp reconnect (fake timers)", () => {
     await vi.advanceTimersByTimeAsync(120_000);
     await settle();
     expect(fake.sockets).toHaveLength(1);
-    expect(logs.some((line) => line.includes("logged out") && line.includes("pair again"))).toBe(true);
+    expect(logs.some((line) => line.includes("logged out") && line.includes("restart the reply listener"))).toBe(true);
+  });
+
+  it("keeps growing the pause after a connection that closes before it stayed open for a minute", async () => {
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-short-open"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", closeWith(440));
+    await settle();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    fake.sockets[1].emit("connection.update", { connection: "open" });
+    await vi.advanceTimersByTimeAsync(1000);
+    fake.sockets[1].emit("connection.update", closeWith(440));
+    await settle();
+    await vi.advanceTimersByTimeAsync(1999);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    expect(logs.filter((line) => line.includes("reconnecting in")).map((line) => line.slice(line.indexOf("reconnecting in")))).toEqual([
+      "reconnecting in 1 s",
+      "reconnecting in 2 s",
+    ]);
+    controller.abort();
+    await run;
+  });
+
+  it("starts the pause again at one second after a connection that stayed open for a minute", async () => {
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-stable"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", closeWith(440));
+    await settle();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    fake.sockets[1].emit("connection.update", { connection: "open" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    fake.sockets[1].emit("connection.update", closeWith(440));
+    await settle();
+    await vi.advanceTimersByTimeAsync(999);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    expect(logs.filter((line) => line.includes("reconnecting in")).map((line) => line.slice(line.indexOf("reconnecting in")))).toEqual([
+      "reconnecting in 1 s",
+      "reconnecting in 1 s",
+    ]);
+    controller.abort();
+    await run;
+  });
+
+  it("opens the next socket at once only for the first restart request of a series", async () => {
+    const fake = fakeBaileys();
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-restart-series"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", closeWith(515));
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    fake.sockets[1].emit("connection.update", closeWith(515));
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    fake.sockets[2].emit("connection.update", closeWith(515));
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1999);
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(fake.sockets).toHaveLength(4);
+    controller.abort();
+    await run;
+  });
+
+  it("pauses before a restart request that follows a connection which opened but did not stay open for a minute", async () => {
+    const fake = fakeBaileys();
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-restart-opened"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", closeWith(515));
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    fake.sockets[1].emit("connection.update", { connection: "open" });
+    await vi.advanceTimersByTimeAsync(1000);
+    fake.sockets[1].emit("connection.update", closeWith(515));
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(999);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    controller.abort();
+    await run;
+  });
+
+  it("opens the next socket at once after a restart request that follows a connection which stayed open for a minute", async () => {
+    const fake = fakeBaileys();
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-restart-stable"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", closeWith(515));
+    await settle();
+    fake.sockets[1].emit("connection.update", { connection: "open" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    fake.sockets[1].emit("connection.update", closeWith(515));
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    controller.abort();
+    await run;
+  });
+
+  it.each([403, 411])("does not reconnect after status %i and logs it", async (statusCode) => {
+    const fake = fakeBaileys();
+    const logs: string[] = [];
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, `wa-stop-${statusCode}`), homeChannel: undefined },
+      onMessage: noop,
+      signal: new AbortController().signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", closeWith(statusCode));
+    await run;
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    expect(fake.sockets).toHaveLength(1);
+    expect(logs.some((line) => line.startsWith("ERROR:") && line.includes(`status ${statusCode}`))).toBe(true);
   });
 });
 
@@ -530,6 +704,38 @@ describe("zalo personal pairing and listener errors (fake zca-js)", () => {
     expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(false);
   });
 
+  it("saves each QR image for the owner to scan, asks for a new one when it expires, and removes it after the login", async () => {
+    const authDir = join(dir, "zalo-qr");
+    const qrFile = join(authDir, "pairing-qr.png");
+    const fake = fakeZca();
+    const seen: string[] = [];
+    const logs: string[] = [];
+    const image = (text: string) => ({ image: Buffer.from(text).toString("base64") });
+    fake.module.Zalo.prototype.loginQR = async function (_options?: unknown, callback?: (event: unknown) => unknown) {
+      callback?.({ type: 0, data: image("png-1") });
+      seen.push(readFileSync(qrFile, "utf-8"));
+      await new Promise<void>((resolve) => callback?.({ type: 1, data: null, actions: { retry: () => resolve() } }));
+      callback?.({ type: 0, data: image("png-2") });
+      seen.push(readFileSync(qrFile, "utf-8"));
+      callback?.({ type: 4, data: { imei: "imei-1", cookie: [], userAgent: "ua" } });
+      return { listener: { on: noop, start: noop, stop: noop }, sendMessage: async () => ({}) };
+    };
+    const controller = new AbortController();
+    const run = runZaloPersonalInbound({
+      settings: zaloPersonalSettings({ OMC_ZALO_PERSONAL_AUTH_DIR: authDir }),
+      onMessage: noop,
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+      loadModule: async () => fake.module,
+    });
+    await vi.waitFor(() => expect(existsSync(join(authDir, "credentials.json"))).toBe(true));
+    expect(seen).toEqual(["png-1", "png-2"]);
+    expect(logs.filter((line) => line.includes(qrFile))).toHaveLength(2);
+    expect(existsSync(qrFile)).toBe(false);
+    controller.abort();
+    await run;
+  });
+
   it("asks for a new code when the first one expires and pairs with the second", async () => {
     const authDir = join(dir, "zalo-expired");
     const fake = fakeZca(undefined, { expireFirst: true });
@@ -624,6 +830,33 @@ describe("whatsapp chats, reconnect pause and pairing file", () => {
     expect(existsSync(join(authDir, "pairing-qr.txt"))).toBe(false);
   });
 
+  it("keeps the newest pairing code when the drawing of an older code ends last", async () => {
+    const authDir = join(dir, "wa-qr-order");
+    const fake = fakeBaileys();
+    const drawings = new Map<string, (text: string) => void>();
+    const renderQr = (data: string) => new Promise<string>((resolve) => drawings.set(data, resolve));
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir, homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+      renderQr,
+    });
+    await tick();
+    fake.sockets[0].emit("connection.update", { qr: "2@first" });
+    fake.sockets[0].emit("connection.update", { qr: "2@second" });
+    await vi.waitFor(() => expect(drawings.has("2@second")).toBe(true));
+    drawings.get("2@second")?.("second-code");
+    await vi.waitFor(() => expect(readFileSync(join(authDir, "pairing-qr.txt"), "utf-8")).toBe("second-code"));
+    drawings.get("2@first")?.("first-code");
+    await tick();
+    expect(readFileSync(join(authDir, "pairing-qr.txt"), "utf-8")).toBe("second-code");
+    controller.abort();
+    await run;
+  });
+
   it("opens the next socket at once after a scan, and pauses when the restart request repeats", async () => {
     const authDir = join(dir, "wa-restart");
     const fake = fakeBaileys();
@@ -711,29 +944,40 @@ describe("whatsapp chats, reconnect pause and pairing file", () => {
     expect(fake.sockets).toHaveLength(1);
   });
 
-  it("starts the reconnect pause again at one second after a connection that opened", async () => {
-    const fake = fakeBaileys();
-    const logs: string[] = [];
+  it("runs the credential writes one after another and opens no socket after a restart before they settle", async () => {
+    const writes: Array<() => void> = [];
+    let saves = 0;
+    const saveCreds = () =>
+      new Promise<void>((resolve) => {
+        saves++;
+        writes.push(resolve);
+      });
+    const fake = fakeBaileys({ saveCreds });
     const controller = new AbortController();
     const run = runWhatsAppInbound({
-      settings: { authDir: join(dir, "wa-reset"), homeChannel: undefined },
+      settings: { authDir: join(dir, "wa-creds-order"), homeChannel: undefined },
       onMessage: noop,
       signal: controller.signal,
-      log: (message) => logs.push(message),
+      log: noop,
       loadModule: async () => fake.module,
+      renderQr: drawQr,
     });
     await tick();
-    fake.sockets[0].emit("connection.update", closed);
-    for (let i = 0; i < 100 && fake.sockets.length < 2; i++) await tick(50);
-    fake.sockets[1].emit("connection.update", { connection: "open" });
-    fake.sockets[1].emit("connection.update", closed);
+    fake.sockets[0].emit("creds.update", {});
+    fake.sockets[0].emit("creds.update", {});
     await tick();
+    expect(saves).toBe(1);
+    fake.sockets[0].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 515 } } } });
+    await tick();
+    expect(fake.sockets).toHaveLength(1);
+    writes[0]();
+    await tick();
+    expect(saves).toBe(2);
+    expect(fake.sockets).toHaveLength(1);
+    writes[1]();
+    await vi.waitFor(() => expect(fake.sockets).toHaveLength(2));
     controller.abort();
     await run;
-    expect(logs.filter((line) => line.includes("reconnecting in"))).toEqual([
-      "WARN: WhatsApp connection closed (status 500); reconnecting in 1 s",
-      "WARN: WhatsApp connection closed (status 500); reconnecting in 1 s",
-    ]);
   });
 });
 
@@ -894,6 +1138,19 @@ describe("zalo personal pairing stops at any point (scripted zca-js)", () => {
     expect(fake.aborts).toBe(1);
     await expect(run).resolves.toBeUndefined();
     expect(existsSync(join(authDir, "pairing-qr.png"))).toBe(false);
+  });
+});
+
+describe("pairing QR file", () => {
+  it("sets owner-only mode on an existing file that others could read", () => {
+    const authDir = join(dir, "qr-existing-mode");
+    mkdirSync(authDir, { recursive: true });
+    const file = join(authDir, "pairing-qr.txt");
+    writeFileSync(file, "old-code", { mode: 0o644 });
+    chmodSync(file, 0o644);
+    writePairingQr(file, "new-code");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(readFileSync(file, "utf-8")).toBe("new-code");
   });
 });
 

@@ -83,7 +83,7 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
       if (receiver === undefined) {
         receiver = startIngress({
           port: config.port,
-          routes: webhookRoutes(config, env, manager, provider),
+          routes: webhookRoutes(config, env, manager),
           upgrade:
             config.provider === 'twilio'
               ? mediaUpgradeHandler({ manager, settings: realtimeSettings(config, env, options.connect) })
@@ -186,7 +186,7 @@ function realtimeSettings(config: CallsConfig, env: NodeJS.ProcessEnv, connect: 
 }
 
 /** The provider webhooks of the configured provider. Each one checks its own signature, so none needs the bearer token. */
-function webhookRoutes(config: CallsConfig, env: NodeJS.ProcessEnv, manager: CallManager, provider: CallProvider): IngressRoute[] {
+function webhookRoutes(config: CallsConfig, env: NodeJS.ProcessEnv, manager: CallManager): IngressRoute[] {
   const publicBaseUrl = config.publicBaseUrl ?? '';
   switch (config.provider) {
     case 'mock':
@@ -218,7 +218,7 @@ function webhookRoutes(config: CallsConfig, env: NodeJS.ProcessEnv, manager: Cal
           auth: 'signature',
           body: 'raw',
           handle: (body, request) =>
-            handleTelnyxWebhook({ manager, provider, publicKey, language: config.language }, request, body as string),
+            handleTelnyxWebhook({ manager, publicKey, language: config.language }, request, body as string),
         },
       ];
     }
