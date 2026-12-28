@@ -6,11 +6,12 @@
  * Values from files never reach a message or a result: an unknown value shows as `other` or `custom`, nothing more.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { bashInterceptRules } from '../../../scripts/lib/bash-intercept.mjs';
 import { TIGHTENING_FLAGS } from '../../lib/security-config.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { ADAPTERS } from './adapters/index.js';
 import {
   configFileExists,
@@ -85,18 +86,35 @@ function itemsOf(text: string): string[] {
     .filter((item) => item !== '');
 }
 
+/** The variables whose items name tool groups. The tool registry matches a group name without case (scripts/lib/tool-groups.mjs). */
+const TOOL_GROUP_VARIABLES: readonly string[] = ['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS'];
+
+/** The items of a list variable as the code reads them: a tool group is matched without case. */
+function listItemsOf(variable: string, text: string): string[] {
+  const items = itemsOf(text);
+  return TOOL_GROUP_VARIABLES.includes(variable) ? items.map((item) => item.toLowerCase()) : items;
+}
+
+/** Whether a value of a list variable names the item. A value that is not text names nothing. */
+function listedIn(variable: string, item: string, value: unknown): boolean {
+  return typeof value === 'string' && listItemsOf(variable, value).includes(item);
+}
+
 interface Lookup {
   value: unknown;
   source: Source;
 }
 
 /**
- * The layers that decide a variable: the shell, the project files, the user settings. `problem` names the first file that
- * cannot be read; it never quotes the file.
+ * The layers that decide a variable: the shell, the project files, the user settings. `problem` names the user settings file when it
+ * cannot be read, `projectProblem` the first project file that cannot be read; neither quotes the file.
  */
 interface Layers {
   problem?: string;
+  projectProblem?: string;
   lookup(name: string): Lookup | undefined;
+  /** Every layer that sets the name, in the order they win. */
+  all(name: string): Lookup[];
   user(name: string): unknown;
 }
 
@@ -112,9 +130,24 @@ function projectEnv(path: string): { env: Record<string, unknown>; problem?: str
   return typeof env === 'object' && env !== null && !Array.isArray(env) ? { env: env as Record<string, unknown> } : { env: {} };
 }
 
+/** The location a path names: its real place when it exists, so that a link to a user file is that user file. */
+function locationOf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 function layersOf(deps: PanelDeps): { session: Layers; command: Layers } {
-  const local = projectEnv(join(deps.cwd, '.claude', 'settings.local.json'));
-  const project = projectEnv(join(deps.cwd, '.claude', 'settings.json'));
+  // In a project directory that is the home directory, the user settings file is also the project file: it is the user file, read once.
+  const userFile = locationOf(join(getClaudeConfigDir(), 'settings.json'));
+  const projectFile = (name: string): { env: Record<string, unknown>; problem?: string } => {
+    const path = join(deps.cwd, '.claude', name);
+    return locationOf(path) === userFile ? { env: {} } : projectEnv(path);
+  };
+  const local = projectFile('settings.local.json');
+  const project = projectFile('settings.json');
   const cache = new Map<string, unknown>();
   let userProblem: string | undefined;
   const user = (name: string): unknown => {
@@ -132,17 +165,26 @@ function layersOf(deps: PanelDeps): { session: Layers; command: Layers } {
   // The first read of the user file decides whether it can be read at all.
   user('OMC_PANEL_PROBE');
   // An omc command reads the shell and the user settings only; the project files are read for the session layers.
-  const lookupIn = (name: string, withProject: boolean): Lookup | undefined => {
-    if (Object.hasOwn(deps.env, name)) return { value: deps.env[name], source: 'shell' };
-    if (withProject && Object.hasOwn(local.env, name)) return { value: local.env[name], source: 'project' };
-    if (withProject && Object.hasOwn(project.env, name)) return { value: project.env[name], source: 'project' };
+  const allIn = (name: string, withProject: boolean): Lookup[] => {
+    const found: Lookup[] = [];
+    if (Object.hasOwn(deps.env, name)) found.push({ value: deps.env[name], source: 'shell' });
+    if (withProject && Object.hasOwn(local.env, name)) found.push({ value: local.env[name], source: 'project' });
+    if (withProject && Object.hasOwn(project.env, name)) found.push({ value: project.env[name], source: 'project' });
     const value = user(name);
-    return value === undefined ? undefined : { value, source: 'settings' };
+    if (value !== undefined) found.push({ value, source: 'settings' });
+    return found;
   };
-  const problem = userProblem ?? local.problem ?? project.problem;
+  const problem = userProblem;
+  const projectProblem = local.problem ?? project.problem;
   return {
-    session: { problem, lookup: (name) => lookupIn(name, true), user },
-    command: { problem, lookup: (name) => lookupIn(name, false), user },
+    session: {
+      problem,
+      projectProblem,
+      lookup: (name) => allIn(name, true)[0],
+      all: (name) => allIn(name, true),
+      user,
+    },
+    command: { problem, lookup: (name) => allIn(name, false)[0], all: (name) => allIn(name, false), user },
   };
 }
 
@@ -205,6 +247,15 @@ const PROJECT_NOTE = 'omc commands do not read the project settings file; they r
 function withProjectNote(surface: FeatureEntry['surface'], resolved: Resolved): Resolved {
   if (surface !== 'both' || resolved.source !== 'project') return resolved;
   return { ...resolved, note: resolved.note === undefined ? PROJECT_NOTE : `${resolved.note} ${PROJECT_NOTE}` };
+}
+
+const PROJECT_PROBLEM_NOTE = 'A project settings file cannot be read, so its values are not seen.';
+
+/** A session switch says so when a project file cannot be read: the file may hold the value that the switch shows. */
+function withProjectProblemNote(layers: Layers, resolved: Resolved): Resolved {
+  if (layers.projectProblem === undefined) return resolved;
+  const note = `${PROJECT_PROBLEM_NOTE} ${layers.projectProblem}`;
+  return { ...resolved, note: resolved.note === undefined ? note : `${resolved.note} ${note}` };
 }
 
 /**
@@ -348,7 +399,7 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
   const revision = revisionOf(ctx.layers.user(sw.env));
   if (sw.env === 'OMC_ENABLE_TOOLS') {
     const disabled = ctx.layers.lookup('OMC_DISABLE_TOOLS');
-    if (disabled !== undefined && typeof disabled.value === 'string' && itemsOf(disabled.value).includes(sw.item)) {
+    if (disabled !== undefined && listedIn('OMC_DISABLE_TOOLS', sw.item, disabled.value)) {
       // The disabled list wins over the enabled one; the note says so, and the panel may still write the item.
       return { state: 'off', source: disabled.source, note: DISABLED_NOTE, canToggle: true, revision };
     }
@@ -359,7 +410,7 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
     return { state: (sw.unsetItems ?? []).includes(sw.item) ? 'on' : 'off', source: 'default', canToggle: true, revision };
   }
   if (typeof found.value !== 'string') return { state: 'custom', source: found.source, canToggle: true, revision };
-  const own: Resolved = { state: itemsOf(found.value).includes(sw.item) ? 'on' : 'off', source: found.source, canToggle: true, revision };
+  const own: Resolved = { state: listedIn(sw.env, sw.item, found.value) ? 'on' : 'off', source: found.source, canToggle: true, revision };
   return withSecondSource(own, reader, sw.env, ctx);
 }
 
@@ -562,7 +613,10 @@ function settingViewOf(setting: SettingEntry, feature: FeatureEntry, ctx: Ctx): 
     return { name: setting.name, kind: 'value', isSet: valueCtx.layers.lookup(setting.name) !== undefined };
   }
   const control = switchViewOf(
-    withProjectNote(feature.surface, resolveSwitch(setting.switch, setting.whenUnset, undefined, featureCtx)),
+    withProjectNote(
+      feature.surface,
+      withProjectProblemNote(featureCtx.layers, resolveSwitch(setting.switch, setting.whenUnset, undefined, featureCtx)),
+    ),
     setting.switch,
     setting.whenUnset,
     setting.effects,
@@ -598,7 +652,10 @@ function buildPanel(deps: PanelDeps): Built {
       resolved: withUnloadedNote(
         feature,
         featureCtx,
-        withProjectNote(feature.surface, resolveSwitch(feature.switch, feature.whenUnset, feature.reader, featureCtx)),
+        withProjectNote(
+          feature.surface,
+          withProjectProblemNote(featureCtx.layers, resolveSwitch(feature.switch, feature.whenUnset, feature.reader, featureCtx)),
+        ),
       ),
     };
   });
@@ -677,14 +734,31 @@ function resolveTarget(target: Change['target'], model: PanelModel, registry: Re
   return { ok: true, label: name, sw: setting.switch, view: control };
 }
 
+/**
+ * Whether the value that a change replaces is custom. For an env or list switch that is the value in settings.json, the file the panel
+ * writes: a shell or project value is named in the note of the switch, and does not decide the refusal. Other switches keep the state
+ * of their view.
+ */
+function storedCustom(sw: Switch, view: SwitchView, layers: Layers): boolean {
+  if (sw.kind === 'env') {
+    const stored = layers.user(sw.env);
+    return stored !== undefined && classify(stored, sw).state === 'custom';
+  }
+  if (sw.kind === 'list') {
+    const stored = layers.user(sw.env);
+    return stored !== undefined && typeof stored !== 'string';
+  }
+  return view.state === 'custom';
+}
+
 /** The reason a change is not made on the current state, or undefined when it may run. */
-function blockOf(change: Change, label: string, sw: Switch, view: SwitchView): string | undefined {
+function blockOf(change: Change, label: string, sw: Switch, view: SwitchView, custom: boolean): string | undefined {
   if (change.expected !== view.revision) return `${label} was changed after it was read; it was not changed.`;
   if (!view.canToggle) {
     return view.howTo === undefined ? `${label} cannot be switched from here.` : `${label} is switched by hand: ${view.howTo}`;
   }
   if (change.to === 'reset' && sw.kind === 'command') return `${label} has no reset; switch it on or off.`;
-  if (view.state === 'custom' && change.force !== true) {
+  if (custom && change.force !== true) {
     return `${label} is set to another value; it was not changed. Run again with --force to replace it.`;
   }
   if (change.to === 'on' && change.mode !== undefined && !(modesOf(sw) ?? []).some((mode) => mode.value === change.mode)) {
@@ -755,44 +829,59 @@ function keeperOf(registry: Registry, name: string, source: Source, variable: st
   return command === undefined ? { name, source } : { name, source, command };
 }
 
-/** The keepers of an env switch: its variable, in the layer that sets it, when it holds the state the change does not ask for. */
+/**
+ * The keepers of an env switch: its variable in every layer that holds the state the switch has, when that state is not the one the
+ * change asks for.
+ */
 function envKeepers(registry: Registry, variable: string, onOff: OnOff, wanted: 'on' | 'off', layers: Layers): Keeper[] {
   const found = layers.lookup(variable);
   if (found === undefined) return [];
   const state = classify(found.value, onOff).state;
-  // A value the registry does not know keeps the state away from `off` too: it is named without its value.
-  if (wanted === 'off' && state === 'off') return [];
-  if (wanted === 'on' && state === 'on') return [];
-  // A known value is named, so the user sees which one holds the state; a value the registry does not know is not printed.
-  const shown = state === 'custom' ? variable : `${variable}=${String(found.value)}`;
-  return [keeperOf(registry, shown, found.source, variable)];
+  if (state === wanted) return [];
+  return layers.all(variable).flatMap((layer) => {
+    const layerState = classify(layer.value, onOff).state;
+    if (layerState !== state) return [];
+    // A known value is named, so the user sees which one holds the state; a value the registry does not know is not printed.
+    const shown = layerState === 'custom' ? variable : `${variable}=${String(layer.value)}`;
+    return [keeperOf(registry, shown, layer.source, variable)];
+  });
 }
 
-/** The keepers of the switch itself: its own variable or list item, in the layer that sets it. */
-function ownKeepers(registry: Registry, sw: Switch, wanted: 'on' | 'off', layers: Layers): Keeper[] {
+/**
+ * The keepers of a list switch: its item in every layer that lists it when the change asks it off, else the list without it in every
+ * layer that sets the variable. The second, when the second source turns the feature on, keeps nothing off.
+ */
+function listKeepers(registry: Registry, sw: ListSwitch, wanted: 'on' | 'off', layers: Layers, alreadyOn: boolean): Keeper[] {
+  const keepers: Keeper[] = [];
+  const found = layers.lookup(sw.env);
+  if (found !== undefined) {
+    const listed = listedIn(sw.env, sw.item, found.value);
+    const keeps = wanted === 'off' ? listed : !listed && !alreadyOn;
+    for (const layer of keeps ? layers.all(sw.env) : []) {
+      if (listedIn(sw.env, sw.item, layer.value) !== listed) continue;
+      const name = listed ? `${sw.item} in ${sw.env}` : `${sw.env} without ${sw.item}`;
+      keepers.push(keeperOf(registry, name, layer.source, sw.env, listed ? sw.item : undefined));
+    }
+  }
+  // The disabled list wins over the enabled one: each layer that lists the item in OMC_DISABLE_TOOLS keeps it off.
+  if (wanted === 'on' && sw.env === 'OMC_ENABLE_TOOLS') {
+    for (const layer of layers.all('OMC_DISABLE_TOOLS')) {
+      if (!listedIn('OMC_DISABLE_TOOLS', sw.item, layer.value)) continue;
+      keepers.push(keeperOf(registry, `${sw.item} in OMC_DISABLE_TOOLS`, layer.source, 'OMC_DISABLE_TOOLS'));
+    }
+  }
+  return keepers;
+}
+
+/** The keepers of the switch itself: its own variable or list item, in the layers that set it. */
+function ownKeepers(registry: Registry, sw: Switch, wanted: 'on' | 'off', layers: Layers, alreadyOn: boolean): Keeper[] {
   switch (sw.kind) {
     case 'env':
       return envKeepers(registry, sw.env, sw, wanted, layers);
     case 'command':
       return sw.env === undefined ? [] : envKeepers(registry, sw.env.env, sw.env, wanted, layers);
-    case 'list': {
-      const found = layers.lookup(sw.env);
-      const listed = found !== undefined && typeof found.value === 'string' && itemsOf(found.value).includes(sw.item);
-      const keepers: Keeper[] = [];
-      if (wanted === 'off' && found !== undefined && listed) {
-        keepers.push(keeperOf(registry, `${sw.item} in ${sw.env}`, found.source, sw.env, sw.item));
-      }
-      if (wanted === 'on' && found !== undefined && !listed) {
-        keepers.push(keeperOf(registry, `${sw.env} without ${sw.item}`, found.source, sw.env));
-      }
-      if (wanted === 'on' && sw.env === 'OMC_ENABLE_TOOLS') {
-        const disabled = layers.lookup('OMC_DISABLE_TOOLS');
-        if (disabled !== undefined && typeof disabled.value === 'string' && itemsOf(disabled.value).includes(sw.item)) {
-          keepers.push(keeperOf(registry, `${sw.item} in OMC_DISABLE_TOOLS`, disabled.source, 'OMC_DISABLE_TOOLS'));
-        }
-      }
-      return keepers;
-    }
+    case 'list':
+      return listKeepers(registry, sw, wanted, layers, alreadyOn);
     default:
       return [];
   }
@@ -811,7 +900,9 @@ function secondKeepers(registry: Registry, reader: AlsoOnReader, own: string | u
     const found = ctx.layers.lookup(variable);
     if (found === undefined || typeof found.value !== 'string') continue;
     const list = isListVariable(registry, variable);
-    for (const item of itemsOf(found.value)) {
+    // Only a list is split into items; any other value is read whole, as the code reads it.
+    const items = list ? listItemsOf(variable, found.value) : [found.value];
+    for (const item of items) {
       const alone = read({
         env: {},
         lookup: (name) => (name === variable ? { value: item, source: found.source } : undefined),
@@ -835,8 +926,9 @@ export function keepersOf(deps: PanelDeps, target: Change['target'], wanted: 'on
   const subject = subjectOf(target, deps.registry);
   if (subject === undefined) return [];
   const ctx = contextFor(subject.surface, contextOf(deps));
-  const own = ownKeepers(deps.registry, subject.sw, wanted, ctx.layers);
   const ownVariable = variableOf(subject.sw);
+  const alreadyOn = ownVariable !== undefined && secondOn(subject.reader, ownVariable, ctx) !== undefined;
+  const own = ownKeepers(deps.registry, subject.sw, wanted, ctx.layers, alreadyOn);
   const second = wanted === 'off' && isAlsoOnReader(subject.reader) ? secondKeepers(deps.registry, subject.reader, ownVariable, ctx) : [];
   return [...own, ...second];
 }
@@ -882,7 +974,7 @@ async function applyWith(
   onResult: ((result: ChangeResult) => void) | undefined,
   shouldStop: (() => boolean) | undefined,
 ): Promise<ChangeResult[]> {
-  const { model } = buildPanel(deps);
+  const { model, ctx } = buildPanel(deps);
   const results: Array<ChangeResult | undefined> = changes.map(() => undefined);
   const finish = (index: number, status: ChangeResult['status'], message: string): void => {
     const result: ChangeResult = { target: changes[index].target, status, message };
@@ -903,7 +995,7 @@ async function applyWith(
       return;
     }
     const { label, sw, view } = resolution;
-    const block = blockOf(change, label, sw, view);
+    const block = blockOf(change, label, sw, view, storedCustom(sw, view, ctx.layers));
     if (block !== undefined) {
       finish(index, 'refused', block);
       return;
@@ -1047,8 +1139,8 @@ async function applyWith(
 
 /**
  * Applies a batch of changes and returns one result per change, in order. `onResult` is called as each result is known. A change
- * is made only when the revision it was made on still matches (`expected`) and its state allows it: a `custom` value needs
- * `force`. Nothing runs after a failed write to settings.json or a config file. `shouldStop` is asked before each command: once it
+ * is made only when the revision it was made on still matches (`expected`) and its state allows it: a custom value in settings.json
+ * needs `force`. Nothing runs after a failed write to settings.json or a config file. `shouldStop` is asked before each command: once it
  * says yes, the commands that did not start are skipped, and each skipped command names the variable that is already saved.
  */
 export function applyChanges(

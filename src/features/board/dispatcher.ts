@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { constants as osConstants } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate as immediate } from 'node:timers/promises';
 import {
   afkFeedbackCommands,
   prepareRalphSkill,
@@ -109,6 +110,12 @@ interface RunningSession {
   kill(reason: string): void;
 }
 
+/** Control characters become spaces, so text from a task never carries terminal codes onto the screen. */
+// eslint-disable-next-line no-control-regex -- the control characters are what this removes
+export function terminalText(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+}
+
 /** A positive budget in USD from the command line, or null. */
 export function parseMaxUsd(raw: string): number | null {
   const text = raw.trim();
@@ -188,7 +195,7 @@ async function dispatch(options: BoardRunOptions, env: RunEnv): Promise<number> 
   }
   env.print(`omc board run: budget $${options.maxUsd}, ${tasks.length} task(s):`);
   for (const task of tasks) {
-    env.print(`  ${task.id}  ${task.status}  ${task.subject}`);
+    env.print(`  ${task.id}  ${task.status}  ${terminalText(task.subject)}`);
     env.print(`      verify: ${task.verify ?? '(none: finished as submitted, not verified)'}`);
   }
   if (tasks.some((task) => task.verify !== undefined)) {
@@ -300,20 +307,25 @@ async function runTask(ctx: RunContext, task: SnapshotTask): Promise<Stop | unde
 
   const sessionBudget = ctx.state.remaining;
   const sessionId = randomUUID();
-  ctx.print(`task ${task.id} started: ${task.subject} (session ${sessionId}, budget $${sessionBudget.toFixed(6)})`);
+  ctx.print(`task ${task.id} started: ${terminalText(task.subject)} (session ${sessionId}, budget $${sessionBudget.toFixed(6)})`);
   const { run, lost } = await runSession(ctx, task, lease, sessionId, sessionBudget);
+  ctx.state.remaining = Math.max(0, ctx.state.remaining - (sessionCostUsd(run.stdout) ?? sessionBudget));
   if (lost !== undefined) {
     // The session is already killed. The task is not finished: its claim is not ours any more, or the lease cannot be renewed.
     await releaseHeld(ctx, task, lease);
     return { exitCode: 1, error: `lost the lease on task ${task.id} (${lost}); the session is stopped and the task is not finished` };
   }
-  ctx.state.remaining = Math.max(0, ctx.state.remaining - (sessionCostUsd(run.stdout) ?? sessionBudget));
   const signalAfterSession = ctx.state.interrupted;
   if (signalAfterSession !== undefined) return stopForSignal(ctx, task, lease, signalAfterSession);
   if (run.failure !== undefined) return failTask(ctx, task, lease, `session failed: ${run.failure}`);
 
   for (const command of task.commands) {
     const check = runFeedbackCommand(command, ctx.cwd);
+    // The command blocks the loop, so a stop signal received meanwhile is handled only after two turns of the loop.
+    await immediate();
+    await immediate();
+    const signalAfterVerify = ctx.state.interrupted;
+    if (signalAfterVerify !== undefined) return stopForSignal(ctx, task, lease, signalAfterVerify);
     if (check.exitCode !== 0) return failTask(ctx, task, lease, `verify failed: ${command}`);
   }
   if (task.commands.length === 0) return finishTask(ctx, task, lease, 'submitted, not verified');
@@ -513,6 +525,14 @@ function startSession(
     });
     child.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
       if (failure === undefined && code !== 0) failure = `${bin} exited with ${code ?? `signal ${signal}`}`;
+      // Kill the rest of the session's process group. Its id stays taken while a member lives, so the signal cannot reach another group.
+      if (process.platform !== 'win32' && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          // The group has no member left.
+        }
+      }
       // 'close' waits for stdout to end, and a child of the session can keep it open: settle after a grace period.
       graceTimer = setTimeout(settle, STDOUT_GRACE_MS);
     });

@@ -246,6 +246,8 @@ Runs on all tool calls (`matcher: "*"`). Enforces agent permission restrictions 
 Automatic checkpoints are taken from this hook too: before the first write tool of each turn and agent. They are on in a git repository by default, and `OMC_AUTO_CHECKPOINT=0` turns them off. Outside git they need `OMC_AUTO_CHECKPOINT=1`. See [REFERENCE.md](REFERENCE.md#omc-checkpoint).
 Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667): instead of Claude Code's generic native "Agent type not found", the hook returns a precise error naming the Skill tool and the correct identifier, and forbids closest-match agent substitution.
 The exact canonical shipped script runs in the trusted Worker path; untrusted paths, event mismatches, and extra arguments retain the isolated child-process fallback.
+
+**Agent model choice.** An `Agent` or `Task` call with no `model` and no `agents.<name>.model` gets the model alias of its model group (`routing.modelAliases`, `OMC_MODEL_ALIAS_*`); the group is the tier of the agent definition's `model:`. The call keeps the model of its definition and nothing is set when: the bare agent name has its own definition in the project `.claude/agents` or the user agents directory (an `oh-my-claudecode:` name still takes the alias); `routing.forceInherit` is `true` in `.claude/omc.jsonc` or in the user `config.jsonc` (the project file first, and the first file that sets the key wins); or `ANTHROPIC_BASE_URL` is a custom proxy and `OMC_ROUTING_FORCE_INHERIT` is not set. These cases add no refusal. The other forceInherit rules of this hook read only `.omc-config.json` in the Claude config directory and `.omc/config.json` in the working directory: `true` in either file turns them on, even when the other file has no `routing` key, so a project `.omc/config.json` with `forceInherit: true` now refuses an `Agent` call whose model cannot be resolved for the provider. A `forceInherit` in `omc.jsonc` turns on no refusal.
 With `OMC_SHELL_CHECKS=1` it also checks Bash, Monitor (when it carries a command) and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
 With `OMC_ROOT_SEARCH_GUARD=1` it refuses `Grep`, `Glob`, `Bash` and `Monitor` searches that read the filesystem root, the home directory or a directory above it (`scripts/lib/root-search.mjs`; the rule for broad directories is in `scripts/lib/broad-directory.mjs`). A refused Bash or Monitor command can run once with the prefix `OMC_ALLOW_ROOT_SEARCH=1`. Limits: a search that `find -exec`, `xargs` or `env -S` runs, a script run by file name, and a search after a `cd` to a directory the guard cannot name are not read.
 
@@ -1888,8 +1890,10 @@ These keywords inject an inline mode message rather than invoking a skill.
 
 | Keyword | Effect |
 |---------|--------|
-| `deepsearch`, `search the codebase`, `find in codebase` | Activates codebase-focused search mode |
-| `deep-analyze`, `deepanalyze` | Activates deep analysis mode |
+| `deepsearch`, `search (the) codebase`, `search (the) code`, `search (the) files`, `search (the) project`, `find (in) codebase`, `find (in) code`, `find (in) all files` | Activates codebase-focused search mode |
+| `deep analyze`, `deep-analyze`, `deepanalyze` | Activates deep analysis mode |
+
+A single `find`, `analyze` or `think` starts nothing. The hook has no built-in trigger for them.
 
 ### Localized Triggers (Korean / Japanese)
 
@@ -2000,7 +2004,7 @@ The project file is `.claude/omc.jsonc` in the project folder. The user file is 
 
 ### Task-size filter
 
-**What it does:** when a prompt is small, the filter stops `ralph`, `autopilot` and `ralplan` from starting. The model and you are told why, and how to start the mode anyway.
+**What it does:** when a prompt is small, the filter stops `ralph`, `autopilot` and `ralplan` from starting. The model is told why and how to start the mode anyway; you see a message only for a muted slash command.
 
 **How to enable:** in the project file or the user file:
 
@@ -2276,7 +2280,7 @@ So a finished command can hold its slot until the next Stop, which comes when th
 
 **What counts as a requirement.** Write Markdown headings (lines starting with `#`) in the prompt. Under a heading:
 
-- A file path, such as `src/app.ts`, becomes a required file. Reading it counts as done.
+- A file path, such as `src/app.ts`, becomes a required file. Reading it counts as done. A path must contain `/`; a relative path without `./` also needs an extension; a bare `README.md` is ignored; a heading is never a path.
 - The words `notepad_read`, `project_memory_read` or a supermemory search become required tool calls. Other tool names are ignored.
 
 Default heading names:
@@ -2310,7 +2314,7 @@ Two variables change how headings and paths are read. Each does nothing unless i
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PROMPT_PREREQUISITES_SKIP_FENCES` | (unset) | `1` ignores a heading inside a fenced code block, so it neither starts nor ends a section. Unset, such a heading counts. Skipping fences can hide a required section: a fence left open hides every later section. |
-| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-word path that starts with `/` and has no extension, such as `/ralph` or `/Makefile`, as a command and not as a required file. Unset, it is a required file. `./Makefile` and paths with more than one segment or an extension are required files either way. |
+| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-word path that starts with `/` and has no extension, such as `/ralph` or `/Makefile`, as a command and not as a required file. Unset, it is required only when a readable file exists at that path. `./Makefile` and paths with more than one segment or an extension are required files either way. |
 
 **Where it works:** the plugin only.
 

@@ -1,7 +1,7 @@
 // Registry of the child processes OMC starts. With OMC_PROCESS_REGISTRY=1, registerOwned writes one 0600 record per process under
 // the global state dir; listOwned reads the records whatever the switch says. A record keeps the pid and its start identity, the pid
 // and start identity of the process that registered it, the kind, the group flag and the time. It keeps no command line, prompt or
-// environment. Nothing here signals a process: listOwned only reads and classifies.
+// environment. Nothing here ends a process: listOwned reads and classifies, and the group probe sends signal 0 only.
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -48,12 +48,23 @@ function readRecord(path) {
   return value;
 }
 
-// running: the process and the one that registered it are alive. orphan: the process lives on, its registering process is gone.
-// gone: the pid no longer holds that process (it ended, or another process has the pid). unknown: an identity cannot be read now
-// or was not recorded, so neither is confirmed.
+// Whether a process group still has a member, probed with signal 0. Windows has no such groups here, so the probe is never made there.
+function groupAlive(pid) {
+  if (process.platform === 'win32') return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+// running: the process and the one that registered it are alive. orphan: the process lives on, its registering process is gone,
+// or a group leader has ended while another member of its group lives on. gone: the pid no longer holds that process (it ended, or
+// another process has the pid). unknown: an identity cannot be read now or was not recorded, so neither is confirmed.
 function classify(record) {
   const current = processStartIdentity(record.pid);
-  if (current === 'absent') return 'gone';
+  if (current === 'absent') return record.group && groupAlive(record.pid) ? 'orphan' : 'gone';
   if (current === null || record.processStart === null) return 'unknown';
   if (current !== record.processStart) return 'gone';
   const parent = processStartIdentity(record.parentPid);
@@ -89,7 +100,7 @@ export function registerOwned({ pid, kind, group }) {
     const dir = registryDir();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeFileSync(join(dir, `${id}.json`), `${JSON.stringify(record)}\n`, { flag: 'wx', mode: 0o600 });
-    return { id, pid };
+    return { id, pid, group: record.group };
   } catch {
     return null;
   }
@@ -101,6 +112,8 @@ export function registerOwned({ pid, kind, group }) {
  */
 export function unregisterOwned(registration) {
   if (!registration || !UUID.test(registration.id)) return;
+  // A group whose leader has ended may still have members: its record stays, and then reads as orphan.
+  if (registration.group && groupAlive(registration.pid)) return;
   try {
     unlinkSync(join(registryDir(), `${registration.id}.json`));
   } catch {

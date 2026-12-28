@@ -91,6 +91,29 @@ describe('owned process registry', () => {
     expect(listOwned().processes).toEqual([expect.objectContaining({ pid, parentPid, state: 'orphan' })]);
   });
 
+  it.skipIf(process.platform === 'win32')('keeps the record of a group whose leader ended while a member lives on, as orphan', async () => {
+    const leader = spawn(process.execPath, ['-e', "const { spawn } = require('child_process'); const member = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); console.log(member.pid);"], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const pid = leader.pid as number;
+    const registration = registerOwned({ pid, kind: 'test', group: true });
+    let out = '';
+    leader.stdout?.setEncoding('utf8');
+    leader.stdout?.on('data', (chunk: string) => { out += chunk; });
+    try {
+      await once(leader, 'close');
+      expect(Number(out.trim())).toBeGreaterThan(0);
+      expect(registration).not.toBeNull();
+
+      unregisterOwned(registration);
+      expect(listOwned().processes).toEqual([expect.objectContaining({ pid, group: true, state: 'orphan' })]);
+    } finally {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        // The group has already ended.
+      }
+    }
+  });
+
   it('marks a record whose pid now belongs to another process as gone, and never ends that process', () => {
     const child = sleeper();
     const pid = child.pid as number;

@@ -335,11 +335,36 @@ export function hostLoadGateMode(): HostLoadGateMode {
 }
 
 /**
+ * The text for a gate variable that is set but cannot be read as its kind, or null. The gate then uses the default for it.
+ */
+function unreadableGateEnv(key: string, read: (key: string) => number | null, use: string): string | null {
+  const raw = process.env[key]?.trim();
+  if (!raw || read(key) !== null) return null;
+  return `ignoring ${key}="${raw}" (use ${use})`;
+}
+
+/** One line per unreadable gate variable. off and 0 are valid switch values and are not reported. */
+function unreadableGateEnvWarnings(): string[] {
+  const declared = process.env['OMC_HOST_LOAD_GATE']?.trim();
+  const switchText = declared && !['off', '0', 'warn', 'enforce'].includes(declared.toLowerCase())
+    ? `ignoring OMC_HOST_LOAD_GATE="${declared}" (use off, warn or enforce)`
+    : null;
+  return [
+    switchText,
+    unreadableGateEnv('OMC_HOST_LOAD_THRESHOLD', parseFloatEnv, 'a non-negative number'),
+    unreadableGateEnv('OMC_FREE_MEMORY_THRESHOLD', parseIntEnv, 'a non-negative whole number of MB'),
+    unreadableGateEnv('OMC_MAX_SIBLING_SESSIONS', parseIntEnv, 'a non-negative whole number'),
+  ].filter((line): line is string => line !== null);
+}
+
+/**
  * Applies the gate to a team start. Call it before any state, lock, pane, or spend reservation is made.
  * off: returns without measuring the host. warn: writes one line to stderr when the host is saturated.
  * enforce: throws host_load_gate_refused with the reason.
+ * In every mode, a gate variable that is set but unreadable gets one stderr line naming it.
  */
 export function admitHostLoadForStart(): void {
+  for (const warning of unreadableGateEnvWarnings()) console.error(`warning: host load gate: ${warning}`);
   const mode = hostLoadGateMode();
   if (mode === 'off') return;
   const config = parseGateConfig();

@@ -157,6 +157,21 @@ describe('config-store', () => {
     expect(readConfigKey('omc-config', 'nested.only')).toEqual({ ok: true, present: false });
   });
 
+  it('removing a key keeps the comments beside the other keys', () => {
+    const file = fileOf('omc-jsonc');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '{\n  "a": 1, // note\n  "b": 2\n}\n');
+
+    expect(removeConfigKey('omc-jsonc', 'b', { present: true, value: 2 }).status).toBe('changed');
+    expect(readFileSync(file, 'utf8')).toBe('{\n  "a": 1 // note\n}\n');
+
+    writeFileSync(file, '{\n  "a": 1, // note\n  "b": 2\n}\n');
+    expect(removeConfigKey('omc-jsonc', 'a', { present: true, value: 1 }).status).toBe('changed');
+    expect(readFileSync(file, 'utf8')).toContain('// note');
+    expect(readConfigKey('omc-jsonc', 'a')).toEqual({ ok: true, present: false });
+    expect(readConfigKey('omc-jsonc', 'b')).toEqual({ ok: true, present: true, value: 2 });
+  });
+
   it('writes the global config at the OMC_HOME path', () => {
     const file = fileOf('global');
 

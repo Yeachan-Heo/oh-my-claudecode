@@ -7,7 +7,7 @@
 
 import { createInterface } from 'node:readline/promises';
 import { Command } from 'commander';
-import { listBoardTaskIds, parseMaxUsd, runBoardDispatcher } from '../../features/board/dispatcher.js';
+import { listBoardTaskIds, parseMaxUsd, runBoardDispatcher, terminalText } from '../../features/board/dispatcher.js';
 import { openBoard, type AddTaskInput, type Board, type BoardLease } from '../../features/board/store.js';
 import type { TeamTaskV2 } from '../../team/types.js';
 import { afkFeedbackCommands } from './ralph.js';
@@ -25,7 +25,7 @@ function printedTask(task: TeamTaskV2): PrintedTask {
 }
 
 function taskLine(task: PrintedTask): string {
-  return `${task.id}  ${task.status}  ${task.owner ?? '-'}  ${task.subject}`;
+  return `${task.id}  ${task.status}  ${task.owner ?? '-'}  ${terminalText(task.subject)}`;
 }
 
 /** Sets the exit code to 1 and reports the refusal: a JSON object with --json, else one line on stderr with `text`. */

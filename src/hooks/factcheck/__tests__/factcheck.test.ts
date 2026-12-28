@@ -5,6 +5,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { homedir, tmpdir } from 'os';
@@ -302,6 +303,42 @@ describe('Factcheck Guard review findings', () => {
 
     claims.commands_executed = [`rm -rf ${worktree}/.omc/state`];
     expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
+  it('project under .omc/: a command naming the project root and then a shell separator is not forbidden', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [`ls ${worktree}; true`, `ls ${worktree} && true`, `ls ${worktree} | wc -l`];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+  });
+
+  it('project under .omc/: a command that climbs out of the project with .. still names its .omc/ and is FAIL', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [`rm ${worktree}/../w2/a`];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
+  it('run from the .omc/ directory of a git project: the project is its git root, so a relative path into .omc/ is FAIL', () => {
+    const repo = join(tempDir, 'repo');
+    const state = join(repo, '.omc', 'state');
+    mkdirSync(state, { recursive: true });
+    execFileSync('git', ['init', '-q', repo], { stdio: 'ignore' });
+    writeFileSync(join(state, 'x.json'), '{}');
+    const policy = defaultPolicy();
+    policy.forbidden_path_prefixes = [];
+    const claims = baseClaims();
+    claims.files_modified = ['x.json'];
+
+    const result = runChecks(claims, 'quick', policy, state);
+
+    expect(result.mismatches.some(
+      m => m.check === 'H' && m.detail === 'Forbidden path fragment: x.json',
+    )).toBe(true);
   });
 
   it.runIf(process.platform === 'win32')('a backslash path under a forbidden fragment is FAIL, as its slash spelling is', () => {
@@ -695,6 +732,22 @@ describe('Factcheck Guard review findings', () => {
     policy.forbidden_path_prefixes = [`${forbidden}/`];
     const claims = baseClaims();
     claims.files_created = [join(link, 'new.txt')];
+
+    const result = runChecks(claims, 'declared', policy, tempDir);
+
+    expect(result.mismatches.some(
+      m => m.check === 'H' && m.detail.includes('Forbidden path prefix'),
+    )).toBe(true);
+  });
+
+  it('a claimed path with a trailing separator names the dangling link it is written with', () => {
+    const forbidden = join(tempDir, 'forbidden');
+    const link = join(tempDir, 'link');
+    symlinkSync(forbidden, link);
+    const policy = defaultPolicy();
+    policy.forbidden_path_prefixes = [`${forbidden}/`];
+    const claims = baseClaims();
+    claims.files_created = [`${link}/`];
 
     const result = runChecks(claims, 'declared', policy, tempDir);
 

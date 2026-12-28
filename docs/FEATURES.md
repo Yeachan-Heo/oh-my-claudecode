@@ -688,12 +688,12 @@ The note is a fixed block of at most 520 bytes. It names the agent roles to use 
 | `omc features show <id> [--json]` | Everything about one feature: where its state comes from, its modes, its effects, what is missing, when it takes effect, its documentation and its sub-switches. `--json` leaves out the internal `revision`. |
 | `omc features enable <id> [--mode <value>] [--force]` | Shows the effects first, then writes the switch. `--mode` picks one of the feature's modes. `--force` replaces a value the registry does not know. |
 | `omc features disable <id> [--force]` | Shows the effects first, then writes the switch that turns the feature off. `--force` as for `enable`. |
-| `omc features reset <id>` | Removes the feature's switch, so the code default applies. Not every feature has a reset. |
-| `omc features set <id> <name> <on\|off\|mode>` | Sets a sub-switch of a feature. |
-| `omc features unset <id> <name>` | Removes a sub-switch of a feature. |
+| `omc features reset <id> [--force]` | Removes the feature's switch, so the code default applies. Not every feature has a reset. |
+| `omc features set <id> <name> <on\|off\|mode> [--force]` | Sets a sub-switch of a feature. |
+| `omc features unset <id> <name> [--force]` | Removes a sub-switch of a feature. |
 | `omc features doctor [<id>] [--json]` | Diagnoses the switched-on features, or only `<id>` when it is given. |
 
-Exit codes: 0 when the change was made or was already set, 2 when it was refused, 1 when it failed.
+Exit codes: 0 when the change was made or was already set; 2 for an unknown id, group, mode or value, or a refused change; 1 for an unreadable file, a failed or skipped change, or a doctor problem.
 
 **Doctor.** It checks the settings and config files it reads, the value of each switch and where that value comes from, the hook kill switches and the hook file, the required programs and their versions, the keys, the features a feature needs, and the system. It changes nothing and makes no network call. A program it starts has a 3 s limit; no answer is reported as `unknown`. When a value that a command needs is set only in `settings.json`, doctor asks you to set it in the shell and does not print it.
 
@@ -712,8 +712,6 @@ Each change gets its own result: changed, already set, refused, skipped or faile
 **Keys.** The panel never prints or stores a key. A value from `settings.json` or a config file is shown only as `set` or `not set`. The panel writes no value item; keys are set in the shell or in your own files.
 
 **`settings.json.bak`.** The first write that OMC makes to `settings.json` (from the panel or from `omc whats-new record`) keeps a copy of the file as `settings.json.bak`. Later writes leave that copy as it is, so it is the file from before the first write, not from before the last save. A `settings.json` that cannot be read is left as it was.
-
-Each registry entry names `id`, `env`, the `on` and `off` values and a `summary`; a feature that gets a switch adds one entry.
 
 ## Task List
 

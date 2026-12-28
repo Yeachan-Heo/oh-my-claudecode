@@ -447,7 +447,7 @@ export function parseTeamArgs(
   maxWorkers: number = MAX_WORKER_COUNT,
 ): ParsedTeamArgs {
   const args = [...tokens];
-  let workerCount = 3;
+  let workerCount = Math.min(3, maxWorkers);
   let agentTypes: string[] = [];
   let workerSpecs: ParsedWorkerSpec[] = [];
   let json = false;

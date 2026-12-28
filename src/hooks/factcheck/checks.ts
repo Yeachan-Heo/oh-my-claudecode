@@ -9,6 +9,7 @@ import { existsSync, lstatSync, readlinkSync, realpathSync } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { getWorktreeRoot } from '../../lib/worktree-paths.js';
 import type {
   FactcheckPolicy,
   Mismatch,
@@ -104,6 +105,7 @@ function isSymlink(absPath: string): boolean {
  * Absolute path with symlinks followed in its longest existing ancestor, so a
  * path that no longer exists still resolves through the links above it. A
  * dangling link is followed to its target, not replaced by its parent.
+ * The path is given without a trailing separator; the caller adds it back.
  */
 function realPathOf(absPath: string, hops = 0): string {
   let existing = absPath;
@@ -126,9 +128,10 @@ function realPathOf(absPath: string, hops = 0): string {
  * before it is compared), with `~` and `$HOME` spellings expanded and resolved against the runtime cwd, and with symlinks followed.
  */
 function pathForms(pathStr: string, baseDir: string): string[] {
-  const resolved = keepTrailingSep(resolve(baseDir, expandSpellings(pathStr)), pathStr);
+  const absolute = resolve(baseDir, expandSpellings(pathStr));
+  const resolved = keepTrailingSep(absolute, pathStr);
   const written = isAbsolute(pathStr) ? keepTrailingSep(resolve(pathStr), pathStr) : pathStr;
-  return [written, resolved, keepTrailingSep(realPathOf(resolved), pathStr)];
+  return [written, resolved, keepTrailingSep(realPathOf(absolute), pathStr)];
 }
 
 /**
@@ -159,10 +162,15 @@ function matchesPrefix(candidate: string, dirs: string[]): boolean {
   );
 }
 
-/** The project directory and its symlink-followed form: a path or a command inside one of them is read relative to it. */
+/**
+ * The project directory and its symlink-followed form: a path or a command inside one of them is read relative to it.
+ * A directory under .omc/ (a run from its state directory) names the project by its git root instead, so the .omc/ of
+ * the project still counts. Without a .omc/ segment git is not asked.
+ */
 function projectDirsOf(baseDir: string): string[] {
   const dir = resolve(baseDir);
-  return [dir, realPathOf(dir)];
+  const root = dir.split(sep).includes('.omc') ? (getWorktreeRoot(dir) ?? dir) : dir;
+  return [root, realPathOf(root)];
 }
 
 /**
@@ -292,15 +300,19 @@ function containsAtBoundary(text: string, needle: string): boolean {
 
 /**
  * The command with each project directory cut out where a word starts with it and ends at a word boundary, so `<project>/.omc/x`
- * reads as `/.omc/x` and `git -C <project> status` names no .omc path. The filesystem root is never cut.
+ * reads as `/.omc/x` and `git -C <project> status` names no .omc path. The filesystem root is never cut. A word whose `..`
+ * segment climbs out of the project is not cut, so `<project>/../x` keeps the .omc/ that the project sits in.
  */
 function cutProjectDirs(text: string, projectDirs: string[]): string {
   let out = text;
   for (const dir of projectDirs) {
     if (dir.length <= 1) continue;
     const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const word = new RegExp('(^|[\\s\'"=:(])' + escaped + '(?=$|[\\s\'"):/])', 'g');
-    out = out.replace(word, (_, before: string) => `${before}${sep}`);
+    const word = new RegExp('(^|[\\s\'"=:(])' + escaped + '(?=$|[\\s\'":/;&|<>`])', 'g');
+    out = out.replace(word, (match: string, before: string, offset: number, whole: string) => {
+      const rest = /^[^\s'"]*/.exec(whole.slice(offset + match.length))?.[0] ?? '';
+      return /(^|\/)\.\.(\/|$)/.test(rest) ? match : `${before}${sep}`;
+    });
   }
   return out;
 }

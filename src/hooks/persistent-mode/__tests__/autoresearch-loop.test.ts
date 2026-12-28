@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, it, expect, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -32,6 +32,7 @@ describe.each(['plugin', 'template'])('autoresearch continuous loop (%s)', (entr
 
   const counterPath = () => join(dirname(resolveSessionStatePaths('autoresearch', sessionId, repo).sessionScoped), 'autoresearch-loop.json');
   const readCounter = () => JSON.parse(readFileSync(counterPath(), 'utf8')) as Record<string, unknown>;
+  const loopCounterFiles = () => (readdirSync(repo, { recursive: true }) as string[]).filter((name) => name.endsWith('autoresearch-loop.json'));
 
   beforeAll(async () => {
     vi.stubEnv('OMC_STATE_DIR', undefined);
@@ -232,6 +233,18 @@ describe.each(['plugin', 'template'])('autoresearch continuous loop (%s)', (entr
     await writeMission({}, true);
     expect(reentry().shouldBlock).toBe(true);
     expect(readCounter()).toMatchObject({ mission_slug: 'missions-demo', blocks: 1 });
+  });
+
+  it('releases a re-entrant Stop on a shared mission that another session owns, and writes no counter', async () => {
+    await writeMission({ session_id: 'another-session' }, true);
+    expect(reentry().shouldBlock).toBe(false);
+    expect(loopCounterFiles()).toEqual([]);
+  });
+
+  it("releases a re-entrant Stop when the session id is '../x', and writes no counter", async () => {
+    await writeMission({}, true);
+    expect(reentry(LOOP_ON, { session_id: '../x' }).shouldBlock).toBe(false);
+    expect(loopCounterFiles()).toEqual([]);
   });
 
   it('leaves the loop counter as it is when a discipline block goes out on a re-entrant Stop', async () => {

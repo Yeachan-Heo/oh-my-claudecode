@@ -2523,8 +2523,8 @@ function loadDisabledKeywords(directory) {
 }
 
 
-// Defaults of src/config/loader.ts magicKeywords. A configured word equal to a default of its own category adds nothing,
-// so the example copied from the documentation leaves the hook as it was.
+// Defaults of src/config/loader.ts magicKeywords. A configured word equal to a default of its own category adds nothing. Any other
+// word becomes a trigger, including grep and debug from the documented example.
 const MAGIC_KEYWORD_DEFAULTS = {
   search: ['search', 'find', 'locate'],
   analyze: ['analyze', 'investigate', 'examine'],
@@ -3332,7 +3332,7 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
-        // A new named autopilot run starts here, so it saves the prompt's prerequisites. A resumed run starts nothing.
+        // A new named autopilot run starts here, so it saves the prompt's prerequisites.
         await startPromptPrerequisites(directory, sessionId, prompt, ['autopilot']);
         commitWorkContextNote();
         console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));

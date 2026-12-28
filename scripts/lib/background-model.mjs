@@ -54,7 +54,8 @@ function claudeCallOf(call) {
 /**
  * The pool of the endpoint backend: [primary, fallback]. Throws a ProviderCallError: `fatal` when the registry is missing or
  * broken, `refused` when a profile of the pool sends to a remote address without remoteOk (a summary of a session leaves the
- * machine then, so the call does not start), and `refused` for any remote profile while security.disableExternalLLM is set.
+ * machine then, so the call does not start). While security.disableExternalLLM is set, a remote fallback is left out of the pool, so
+ * nothing leaves the machine; a remote primary is refused, as no local primary stands in for it.
  * `projectDir` is the project whose .claude/omc.jsonc may set that switch; the process working directory is always read too.
  */
 export function endpointPoolOf(env = process.env, onWarning, projectDir) {
@@ -65,17 +66,25 @@ export function endpointPoolOf(env = process.env, onWarning, projectDir) {
     throw new ProviderCallError('fatal', error instanceof EndpointProfileError ? error.message : 'endpoint profiles file is broken');
   }
   if (!registry?.primary) throw new ProviderCallError('fatal', 'no endpoint profile: set OMC_ENDPOINT_PROFILES_FILE with a primary profile');
-  const pool = poolOf(registry, onWarning);
-  for (const profile of pool) {
-    if (isLocalEndpoint(profile.baseUrl)) continue;
-    if (externalLlmDisabled(projectDir, env)) {
-      throw new ProviderCallError('refused', `endpoint profile "${profile.name}" sends to a remote address; security.disableExternalLLM is set`);
+  const disabled = externalLlmDisabled(projectDir, env);
+  const usable = [];
+  for (const profile of poolOf(registry, onWarning)) {
+    if (isLocalEndpoint(profile.baseUrl)) {
+      usable.push(profile);
+      continue;
+    }
+    if (disabled) {
+      if (profile.role === 'primary') {
+        throw new ProviderCallError('refused', `endpoint profile "${profile.name}" sends to a remote address; security.disableExternalLLM is set`);
+      }
+      continue;
     }
     if (!profile.remoteOk) {
       throw new ProviderCallError('refused', `endpoint profile "${profile.name}" sends to a remote address; set remoteOk to allow it`);
     }
+    usable.push(profile);
   }
-  return pool;
+  return usable;
 }
 
 /** Why the background calls cannot run with this environment (the endpoint backend only), or undefined when they can. */

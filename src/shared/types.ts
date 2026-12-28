@@ -278,7 +278,7 @@ export interface PluginConfig {
 
   // Prompt prerequisite gating for execution modes (issue #1859)
   promptPrerequisites?: {
-    /** Enable parsing + blocking gate injection for prerequisite sections. Default: true */
+    /** Enable parsing + blocking gate injection for prerequisite sections. The plugin hooks act only when this is true in a config file. */
     enabled?: boolean;
     /** Extensible heading aliases grouped by semantic section kind. */
     sectionNames?: {

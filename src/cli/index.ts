@@ -2852,6 +2852,11 @@ factcheckCmd
 Examples:
   $ omc factcheck readiness`)
   .action(() => {
+    if (factcheckCmd.opts().claims) {
+      console.error('omc factcheck: --claims does not go with readiness');
+      process.exitCode = 1;
+      return;
+    }
     process.exitCode = factcheckReadinessCommand();
   });
 

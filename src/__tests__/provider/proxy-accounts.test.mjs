@@ -1228,4 +1228,56 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(logOf(c)).toContain('outage: 3 requests failed in a row');
     expect(benchRows(c, 'fallback_profile')).toHaveLength(0);
   });
+
+  // Alpha's key is refused by Node, as in OUT-13, and the breaker opens on the third request. 61 s later the probe has no session, so it
+  // starts on alpha: the refused key is no verdict, and beta's 200 decides the probe.
+  it('(OUT-16) a probe whose first account has a refused key is decided by the next account', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-probe-invalid', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(502);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+
+    await sleep(61_000);
+    fake.answer = () => OK;
+    const betaBefore = fake.count('beta');
+    expect((await call(c, { session: null, body: FALLBACK_BODY })).status).toBe(200);
+    expect(fake.count('alpha')).toBe(0);
+    expect(fake.count('beta')).toBe(betaBefore + 1);
+    expect(backup.seen).toHaveLength(1);
+    expect(logOf(c)).toContain('outage: the main provider answers again; requests go to the main provider');
+  }, 120_000);
+
+  // Three requests with a thinking history get 529 and a 2 s pause (retry-after). In the pause a fourth request takes alpha and gets a
+  // quota answer, which benches it. A thinking history is not sent to the fallback, so each request then ends locally with no account
+  // left: that end is the provider's failure, and the three failures open the breaker. The quota answer's verdict came before them.
+  it('(OUT-17) a request that got 529 and finds no account left after its pause counts the failure as its verdict', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-pause', ['alpha'], OUTAGE_POOL), backup);
+    const thinking = '{"model":"acme-large","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"THINK","signature":"FAKE-SIGNATURE"}]},{"role":"user","content":"hi"}]}';
+    fake.answer = (record) => {
+      if (record.body.includes('THINK')) return { status: 529, headers: { 'retry-after': '2' }, body: OVERLOADED.body };
+      if (record.body.includes('QUOTA')) return RATE_LIMIT('251000');
+      return OK;
+    };
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+
+    const paused = ['a1', 'a2', 'a3'].map((session) => call(c, { session, body: thinking }));
+    expect(await waitFor(() => fake.seen.length === 3)).toBeTruthy();
+    expect((await call(c, { session: 'b', body: withText('QUOTA') })).status).toBe(200);
+    expect(fake.seen.some((r) => r.body.includes('QUOTA'))).toBe(true);
+
+    const answers = await Promise.all(paused);
+    expect(answers.map((answer) => answer.status)).not.toContain(200);
+    expect(backup.seen.some((r) => r.body.includes('THINK'))).toBe(false);
+    expect(logOf(c)).toContain('outage: 3 requests failed in a row');
+  }, 30_000);
 });

@@ -8,7 +8,7 @@
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, constants as fsConstants } from 'fs';
 import { dirname, join } from 'path';
 import { isDeepStrictEqual } from 'util';
-import { applyEdits, modify } from 'jsonc-parser';
+import { applyEdits, createScanner, findNodeAtLocation, modify, parseTree, SyntaxKind, type Edit } from 'jsonc-parser';
 import { acquireFileLockSync, releaseFileLockSync } from '../../lib/file-lock.js';
 import {
   atomicReplaceUserFileSync,
@@ -145,9 +145,9 @@ function writeLocked(
     return { status: 'failed', message: `${label}: a parent key is not an object; nothing was written` };
   }
 
-  const edits = modify(doc.source, keys, next.present ? next.value : undefined, {
-    formattingOptions: { insertSpaces: true, tabSize: 2, eol: doc.eol },
-  });
+  const edits = next.present
+    ? modify(doc.source, keys, next.value, { formattingOptions: { insertSpaces: true, tabSize: 2, eol: doc.eol } })
+    : removalEdits(doc.source, keys);
   const updated = applyEdits(doc.source, edits);
   const content = doc.bom ? `\uFEFF${updated}` : updated;
   if (loaded === null) {
@@ -156,6 +156,63 @@ function writeLocked(
     atomicReplaceUserFileSync(target, content, loaded.snapshot);
   }
   return { status: 'changed', message: `${label}: written` };
+}
+
+/**
+ * The edits that remove one key: its property and one comma beside it. `modify` would also cut the comments between the keys
+ * (the one after the previous key, say), so the removal is computed here. A line that the removal leaves blank goes too.
+ */
+function removalEdits(source: string, keys: string[]): Edit[] {
+  const root = parseTree(source);
+  const property = root === undefined ? undefined : findNodeAtLocation(root, keys)?.parent;
+  const siblings = property?.parent?.children;
+  if (property === undefined || siblings === undefined) throw new Error('internal: the key to remove is not in the file');
+
+  const index = siblings.indexOf(property);
+  const start = property.offset;
+  const end = start + property.length;
+  let comma: number | undefined;
+  if (index < siblings.length - 1) comma = commaOffset(source, end);
+  else if (index > 0) comma = commaOffset(source, siblings[index - 1].offset + siblings[index - 1].length);
+
+  // A comma on the same line as the key goes with it; a comma on another line gets its own edit.
+  let from = start;
+  let to = end;
+  let sameSpan = false;
+  if (comma !== undefined && comma >= end && isBlank(source, end, comma)) {
+    to = comma + 1;
+    sameSpan = true;
+  } else if (comma !== undefined && comma < start && isBlank(source, comma + 1, start)) {
+    from = comma;
+    sameSpan = true;
+  }
+
+  const lineStart = source.lastIndexOf('\n', from - 1) + 1;
+  const newline = source.indexOf('\n', to);
+  const lineEnd = newline === -1 ? source.length : newline;
+  if (isBlank(source, lineStart, from) && isBlank(source, to, lineEnd)) {
+    from = lineStart;
+    to = Math.min(lineEnd + 1, source.length);
+  }
+
+  const edits: Edit[] = [{ offset: from, length: to - from, content: '' }];
+  if (comma !== undefined && !sameSpan) edits.push({ offset: comma, length: 1, content: '' });
+  return edits;
+}
+
+/** The offset of the first comma after `from`. Comments are scanned as tokens, so a comma inside one is not taken. */
+function commaOffset(source: string, from: number): number {
+  const scanner = createScanner(source, false);
+  scanner.setPosition(from);
+  for (let token = scanner.scan(); token !== SyntaxKind.EOF; token = scanner.scan()) {
+    if (token === SyntaxKind.CommaToken) return scanner.getTokenOffset();
+  }
+  throw new Error('internal: no comma beside the key');
+}
+
+/** True when the text between two offsets is only spaces, tabs and a carriage return. */
+function isBlank(source: string, from: number, to: number): boolean {
+  return /^[ \t\r]*$/.test(source.slice(from, to));
 }
 
 interface LoadedFile {

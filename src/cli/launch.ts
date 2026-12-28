@@ -2218,15 +2218,6 @@ export async function launchCommand(args: string[]): Promise<void> {
   // Extract OMC-specific --headroom flag: the session goes through the local Headroom proxy.
   // Nothing is written to settings.json; the variables reach tmux panes via TMUX_ENV_FORWARD.
   const { headroomEnabled, remainingArgs: argsAfterHeadroom } = extractHeadroomFlag(profileFlag.remainingArgs);
-  if (headroomEnabled) {
-    const headroom = await resolveHeadroomLaunch(withLoadedSwitches(loaded, process.env));
-    if (!headroom.ok) {
-      console.error(`[omc] ${headroom.message}`);
-      process.exit(1);
-    }
-    Object.assign(process.env, headroom.env);
-    console.error(`[omc] ${headroom.notice}`);
-  }
 
   const cwd = process.cwd();
 
@@ -2250,6 +2241,17 @@ export async function launchCommand(args: string[]): Promise<void> {
     console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
     process.exit(1);
   }
+  // Without --profile the switches of the default settings.json apply to the gate; a --profile launch reads its own folder.
+  if (headroomEnabled) {
+    const headroom = await resolveHeadroomLaunch(profileDir === undefined ? withLoadedSwitches(loaded, process.env) : process.env);
+    if (!headroom.ok) {
+      console.error(`[omc] ${headroom.message}`);
+      process.exit(1);
+    }
+    Object.assign(process.env, headroom.env);
+    console.error(`[omc] ${headroom.notice}`);
+  }
+
   const launchConfigDir = prepareOmcLaunchConfigDir(profileDir);
   if (isDefaultClaudeConfigDirPath(launchConfigDir)) {
     delete process.env.CLAUDE_CONFIG_DIR;

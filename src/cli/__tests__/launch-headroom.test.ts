@@ -101,6 +101,14 @@ function writeState(pid: number, port: number): void {
   writeFileSync(headroomStatePath(), JSON.stringify({ pid, port }));
 }
 
+/** Loads the modules again: the switches of a settings.json written by the test are read when settings-env.ts loads. */
+async function importLaunchFromSettings() {
+  vi.resetModules();
+  const launch = await import('../launch.js');
+  const settings = await import('../settings-env.js');
+  return { launch, settings };
+}
+
 describe('extractHeadroomFlag', () => {
   it('reports the flag as enabled and strips it, keeping every other argument', () => {
     expect(extractHeadroomFlag(['--headroom', '-p', 'x'])).toEqual({ headroomEnabled: true, remainingArgs: ['-p', 'x'] });
@@ -252,7 +260,7 @@ describe('launchCommand with --headroom', () => {
   let root: string;
   let savedEnv: Record<string, string | undefined>;
   let proxies: ChildProcess[];
-  const KEYS = [...SAVED_ENV_KEYS, 'CLAUDE_CONFIG_DIR', 'CLAUDECODE', 'OMC_TEAM_MULTIPLEXER'] as const;
+  const KEYS = [...SAVED_ENV_KEYS, 'CLAUDE_CONFIG_DIR', 'CLAUDECODE', 'OMC_TEAM_MULTIPLEXER', 'OMC_PROFILES_DIR'] as const;
 
   beforeEach(() => {
     savedEnv = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
@@ -307,6 +315,39 @@ describe('launchCommand with --headroom', () => {
     expect(errors.mock.calls.map((call) => call.join(' ')).join('\n')).toContain('not running');
     expect(claudeCalls).toEqual([]);
     expect(process.env.ANTHROPIC_BASE_URL).toBeUndefined();
+  });
+
+  it('a --profile launch does not take the gate switch from the default settings.json', async () => {
+    mkdirSync(join(root, 'claude'), { recursive: true });
+    writeFileSync(join(root, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_HEADROOM: '1' } }));
+    mkdirSync(join(root, 'profiles', 'x'), { recursive: true });
+    process.env.OMC_PROFILES_DIR = join(root, 'profiles');
+    delete process.env.OMC_HEADROOM;
+    const { launch, settings } = await importLaunchFromSettings();
+    expect(settings.loadedFromSettings.get('OMC_HEADROOM')).toBe('1');
+    const exit = vi.spyOn(process, 'exit').mockImplementation((code) => {
+      throw new Error(`exit ${code}`);
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(launch.launchCommand(['--headroom', '--profile', 'x', 'hello'])).rejects.toThrow('exit 1');
+
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(errors.mock.calls.map((call) => call.join(' ')).join('\n')).toContain('--headroom needs OMC_HEADROOM=1');
+    expect(claudeCalls).toEqual([]);
+  });
+
+  it('claude started by launch gets no switch that only the default settings.json sets', async () => {
+    mkdirSync(join(root, 'claude'), { recursive: true });
+    writeFileSync(join(root, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_HEADROOM: '1' } }));
+    delete process.env.OMC_HEADROOM;
+    const { launch, settings } = await importLaunchFromSettings();
+    expect(settings.loadedFromSettings.get('OMC_HEADROOM')).toBe('1');
+
+    await launch.launchCommand(['hello']);
+
+    expect(claudeCalls).toHaveLength(1);
+    expect(claudeCalls[0].env.OMC_HEADROOM).toBeUndefined();
   });
 });
 

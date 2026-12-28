@@ -207,7 +207,8 @@ function readPlanGoals(file) {
 // finished before this run started, does not end this one.
 function ultragoalRunFinished(run, omcRoot) {
   const planAware = hasPlanId(run.plan_id) || String(process.env.OMC_JEV_STOP_PROGRESS ?? '').trim() === '1';
-  const file = join(ultragoalPlanDir(omcRoot, run.plan_id), 'goals.json');
+  const planDir = planAware ? ultragoalPlanDir(omcRoot, run.plan_id) : join(omcRoot, 'ultragoal');
+  const file = join(planDir, 'goals.json');
   if (!ultragoalPlanTerminal(readPlanGoals(file), planAware)) return false;
   const started = Date.parse(run.started_at);
   try {

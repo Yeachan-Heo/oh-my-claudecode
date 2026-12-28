@@ -207,6 +207,19 @@ describe('omc factcheck', () => {
     });
   });
 
+  it('--claims with the readiness subcommand is refused with exit 1, and readiness does not run', async () => {
+    const { buildProgram } = await import('../../index.js');
+    try {
+      await buildProgram().parseAsync(['node', 'omc', 'factcheck', '--claims', 'claims.json', 'readiness'], { from: 'node' });
+
+      expect(process.exitCode).toBe(1);
+      expect(errorSpy).toHaveBeenCalledWith('omc factcheck: --claims does not go with readiness');
+      expect(logSpy).not.toHaveBeenCalledWith(expect.stringContaining('sentinel'));
+    } finally {
+      process.exitCode = undefined;
+    }
+  });
+
   describe('sentinelLogPath', () => {
     it('uses sentinel_stop.jsonl in the project when that file exists', () => {
       const inProject = join(project, 'sentinel_stop.jsonl');

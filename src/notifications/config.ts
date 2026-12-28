@@ -701,10 +701,12 @@ export function deliveryEnvironmentKeys(env: NodeJS.ProcessEnv = process.env): s
  * @param profileName - Optional profile name (overrides OMC_NOTIFY_PROFILE env var)
  * @param environment - Where the platform secrets come from. The default adds the secrets helper, which starts a program
  *   when OMC_SECRETS_HELPER=1; a caller that must start no program passes the process environment.
+ * @param options - `quiet` drops the warning for a profile that is not found; the config is the same either way.
  */
 export function getNotificationConfig(
   profileName?: string,
   environment: () => NodeJS.ProcessEnv = secretsEnvironment,
+  options: { quiet?: boolean } = {},
 ): NotificationConfig | null {
   const raw = readRawConfig();
   const effectiveProfile = profileName || process.env.OMC_NOTIFY_PROFILE;
@@ -722,9 +724,11 @@ export function getNotificationConfig(
       return applyHookAndEnvMerge(profileConfig, environment());
     }
     // Profile requested but not found — warn and fall through to default
-    console.warn(
-      `[notifications] Profile "${effectiveProfile}" not found, using default`,
-    );
+    if (!options.quiet) {
+      console.warn(
+        `[notifications] Profile "${effectiveProfile}" not found, using default`,
+      );
+    }
   }
 
   // Priority 2: Explicit notifications config in .omc-config.json

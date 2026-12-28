@@ -2387,8 +2387,8 @@ function offRecordNotInStandalone(prompt) {
   return undefined;
 }
 
-// Defaults of src/config/loader.ts magicKeywords. A configured word equal to a default of its own category adds nothing,
-// so the example copied from the documentation leaves the hook as it was.
+// Defaults of src/config/loader.ts magicKeywords. A configured word equal to a default of its own category adds nothing. Any other
+// word becomes a trigger, including grep and debug from the documented example.
 const MAGIC_KEYWORD_DEFAULTS = {
   search: ['search', 'find', 'locate'],
   analyze: ['analyze', 'investigate', 'examine'],

@@ -211,6 +211,28 @@ describe('omc memory subcommands', () => {
     expect(text).toContain('vectors: off');
   });
 
+  it('status names the security switch when a remote embedder is blocked by disableExternalLLM', async () => {
+    mkdirSync(join(root, '.claude'), { recursive: true });
+    writeFileSync(join(root, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    process.env.OMC_EMBED_URL = 'https://embed.example.com';
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    const out = capture();
+
+    await memoryStatusCommand(root, out.logger);
+
+    expect(out.lines).toContain('vectors: off (security.disableExternalLLM blocks the remote embedder)');
+  });
+
+  it('status does not name the security switch for a remote embedder when the switch is not set', async () => {
+    process.env.OMC_EMBED_URL = 'https://embed.example.com';
+    process.env.OMC_EMBED_MODEL = 'model-one';
+    const out = capture();
+
+    await memoryStatusCommand(root, out.logger);
+
+    expect(out.lines.join('\n')).not.toContain('blocks the remote embedder');
+  });
+
   it('search --json covers notes as well as wiki pages, and reports the kind of each hit', async () => {
     page('deploy-notes.md', []);
     await saveProjectMemory(root, {

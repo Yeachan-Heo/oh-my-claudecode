@@ -39,7 +39,7 @@ import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-re
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
-import { resolveConfiguredAgentModel, resolveConfiguredModelAlias } from './lib/agent-model-config.mjs';
+import { resolveConfiguredAgentModel, resolveConfiguredModelAlias, stripJsoncComments } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
@@ -143,8 +143,7 @@ function hasNormalClaudeActiveModel() {
   return getActiveModelIds().some(isNormalClaudeModelId);
 }
 function isConfigForceInheritProxyEnv() {
-  const config = loadOmcConfig();
-  return config.routing?.forceInherit === true && !hasNormalClaudeActiveModel();
+  return routingForceInheritInConfigFiles() && !hasNormalClaudeActiveModel();
 }
 // A base URL is Anthropic's when its host is anthropic.com or ends in .anthropic.com: the host
 // is parsed (scheme optional, port and credentials ignored) and compared without case, never
@@ -171,9 +170,13 @@ function isNonClaudeProviderEnv(forNamedGate = false) {
     const modelId = process.env.CLAUDE_MODEL || process.env.ANTHROPIC_MODEL || '';
     if (modelId && !modelId.toLowerCase().includes('claude')) return true;
   }
-  const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
+  if (isCustomBaseUrlEnv()) return true;
   return isConfigForceInheritProxyEnv();
+}
+// A custom ANTHROPIC_BASE_URL: not Anthropic's, not the account pool gateway and not a transparent loopback proxy.
+function isCustomBaseUrlEnv() {
+  const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
+  return Boolean(baseUrl) && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl);
 }
 // The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
 // http://127.0.0.1:<that port> (the same rule as isAccountPoolGateway in scripts/provider/lib/env.cjs).
@@ -1039,10 +1042,44 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
 function resolveGroupAliasModel(subagentType, directory) {
   const group = normalizeToCcAlias(readAgentDefinitionModel(subagentType));
   if (!group) return null;
+  // A bare name with its own definition in the project or the user agents directory is that agent, not the plugin's group.
+  if (hasOwnAgentDefinition(subagentType, directory)) return null;
+  // routing.forceInherit in omc.jsonc, or the automatic forceInherit of a custom ANTHROPIC_BASE_URL (not overridden by
+  // OMC_ROUTING_FORCE_INHERIT), keeps the call on the model of its definition.
+  if (omcJsoncForceInherit(directory)) return null;
+  if (process.env.OMC_ROUTING_FORCE_INHERIT === undefined && isCustomBaseUrlEnv()) return null;
   const model = resolveConfiguredModelAlias(group, directory);
   if (!model || model === 'inherit' || !isTierAlias(model)) return null;
   if ((isBedrockProviderEnv() || isVertexProviderEnv()) && !resolveTierAliasToSafeModel(model, true)) return null;
   return model;
+}
+
+// A bare agent name (no oh-my-claudecode: prefix) with a definition in the project or the user agents directory.
+function hasOwnAgentDefinition(subagentType, directory) {
+  if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return false;
+  return [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]
+    .some((agentsDir) => existsSync(join(agentsDir, `${subagentType}.md`)));
+}
+
+// routing.forceInherit as omc.jsonc sets it: the project file first, then the user file (config.jsonc), and the first file
+// that sets it wins, as for the model aliases. Read once per Agent/Task call, by resolveGroupAliasModel.
+function omcJsoncForceInherit(directory) {
+  const userFile = join(process.platform === 'win32'
+    ? (process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'))
+    : (process.env.XDG_CONFIG_HOME || join(homedir(), '.config')), 'claude-omc', 'config.jsonc');
+  for (const path of [join(directory || process.cwd(), '.claude', 'omc.jsonc'), userFile]) {
+    const value = readJsoncObject(path)?.routing?.forceInherit;
+    if (typeof value === 'boolean') return value;
+  }
+  return false;
+}
+
+function readJsoncObject(path) {
+  try {
+    return JSON.parse(stripJsoncComments(readFileSync(path, 'utf-8')));
+  } catch {
+    return null;
+  }
 }
 
 const PARENT_MESSAGE_MAX_CHARS = 4000;
@@ -2682,7 +2719,7 @@ function getSkillProtectionLevel(skillName, rawSkillName) {
   return SKILL_PROTECTION_MAP[normalized] || 'none';
 }
 
-// Load OMC config to check forceInherit setting (issues #1135, #1201)
+// Load OMC config: the first readable of the two config.json files (the hooks' config readers below check both).
 function loadOmcConfig() {
   const configPaths = [
     join(getClaudeConfigDir(), '.omc-config.json'),
@@ -2698,11 +2735,18 @@ function loadOmcConfig() {
   return {};
 }
 
+// routing.forceInherit true in either config.json: the user file in the Claude config directory and the project file in the
+// working directory. Each file is read on its own, so a file without routing does not hide the other one. The same files as
+// readRoutingForceInheritFromConfig in session-start.mjs.
+function routingForceInheritInConfigFiles() {
+  return [join(getClaudeConfigDir(), '.omc-config.json'), join(process.cwd(), '.omc', 'config.json')]
+    .some((path) => readJsonFile(path)?.routing?.forceInherit === true);
+}
+
 // Check if forceInherit is enabled via config or env var
 function isForceInheritEnabled() {
   if (process.env.OMC_ROUTING_FORCE_INHERIT === 'true') return true;
-  const config = loadOmcConfig();
-  return config.routing?.forceInherit === true;
+  return routingForceInheritInConfigFiles();
 }
 
 // Opt-in skill states (OMC_SKILL_STATES=1, scripts/lib/skill-states.mjs). A skill that is off for this user is left out of

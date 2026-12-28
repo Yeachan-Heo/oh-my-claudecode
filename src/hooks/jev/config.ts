@@ -72,8 +72,8 @@ import { join } from 'node:path';
 import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { externalLlmDisabled } from '../../../scripts/lib/external-llm.mjs';
 import { jevProfileSelection } from '../../../scripts/lib/jev-profile.mjs';
-import { isExternalLLMDisabled } from '../../lib/security-config.js';
 
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 
@@ -199,7 +199,7 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
       }
     }
   }
-  const selected = jevProfileSelection(env, isExternalLLMDisabled());
+  const selected = jevProfileSelection(env, externalLlmDisabled(process.cwd(), env));
   return {
     apiKey: selected.key || null,
     masterOff,
@@ -235,7 +235,7 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (mes
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
     pointExcerptChars,
-    model: jevProfileSelection(env, isExternalLLMDisabled()).model,
+    model: jevProfileSelection(env, externalLlmDisabled(process.cwd(), env)).model,
     logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),
