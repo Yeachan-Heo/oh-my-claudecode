@@ -180,6 +180,7 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
       journalMaxBytes: 8 * 1024 * 1024,
       sharedDir: null,
       fallbackProfile: null,
+      fallbackOnOutage: false,
     });
   });
 
@@ -280,5 +281,19 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     const result = codeOf(() => profile.loadProfile(env));
     expect(result).toMatchObject({ code: 'bad_field', exit: 2 });
     expect(result.message).toContain('accountPool.fallbackProfile');
+  });
+
+  it('accountPool.fallbackOnOutage is false when the field is absent, and true loads with a fallbackProfile', () => {
+    const plain = withFallback(join(tmp.dir, 'outage-default'), { enabled: true, fallbackProfile: 'backup' });
+    expect(profile.loadProfile(plain).profile.accountPool.fallbackOnOutage).toBe(false);
+    const on = withFallback(join(tmp.dir, 'outage-on'), { enabled: true, fallbackProfile: 'backup', fallbackOnOutage: true });
+    expect(profile.loadProfile(on).profile.accountPool.fallbackOnOutage).toBe(true);
+  });
+
+  it('accountPool.fallbackOnOutage true without a fallbackProfile is a bad_field error with exit 2 that names the field', () => {
+    const env = withFallback(join(tmp.dir, 'outage-no-fallback'), { enabled: true, fallbackOnOutage: true });
+    const result = codeOf(() => profile.loadProfile(env));
+    expect(result).toMatchObject({ code: 'bad_field', exit: 2 });
+    expect(result.message).toContain('accountPool.fallbackOnOutage');
   });
 });

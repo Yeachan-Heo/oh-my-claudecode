@@ -26,7 +26,7 @@ const SUBJECT_CHARS = 60;
 export const SAVE_SUBJECT = 'chore(omc): save uncommitted changes';
 
 function git(cwd, args, input, timeout = GIT.timeout) {
-  return execFileSync('git', args, { ...GIT, timeout, cwd, input });
+  return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], { ...GIT, timeout, cwd, input });
 }
 
 /** Timeout for the next git call: what is left of the Stop budget, never more than the default. */
@@ -49,7 +49,7 @@ export function repoRoot(cwd, budget) {
  * addition in the status, so the entries are kept whole here; fileEntries drops the directories.
  */
 function statusEntries(root, budget) {
-  const raw = git(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
+  const raw = git(root, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--', '.', OMC_STATE_EXCLUDE], undefined, timeFor(budget));
   return raw
     .split('\0')
     .filter((field) => field)

@@ -1176,7 +1176,7 @@ describe('the page is checked in site/, and the staging folder ignores itself', 
     expect(result.exitCode).toBe(2);
     expect(seen).toEqual([{ folder: 'site', gitignore: '*\n', index: true }]);
     expect(fetchFn).not.toHaveBeenCalled();
-    expect(readdirSync(join(root, '.omc')).filter((name) => name.startsWith('publish-'))).toEqual([]);
+    expect(readdirSync(join(root, '.omc')).filter((name) => name.startsWith('publish-'))).toEqual(['publish-preview-session-abc']);
   });
 
   it('refuses a page that the check finds a credential in, without --yes: exit 1 and no request', async () => {
@@ -1216,9 +1216,16 @@ describe('the staging folder', () => {
     expect(staged()).toEqual([]);
   });
 
-  it('is removed when consent is refused', async () => {
+  it('keeps the page for review when consent is not given, and removes it at the publish', async () => {
     const result = await run(CLOUD_ENV, refusedFetch(), false);
     expect(result.exitCode).toBe(2);
+    expect(staged()).toEqual(['publish-preview-session-abc']);
+    const page = join(root, '.omc', 'publish-preview-session-abc', 'site', 'index.html');
+    expect(result.lines).toContain(`Preview: ${page}`);
+    expect(readFileSync(page, 'utf8')).toContain('&lt;script&gt;');
+    expect(readFileSync(page, 'utf8')).not.toContain('sk-ant-api03');
+
+    expect((await run(CLOUD_ENV, cloudflareFake({ projectStatus: 200 }).fetchFn, true)).exitCode).toBe(0);
     expect(staged()).toEqual([]);
   });
 });

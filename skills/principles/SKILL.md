@@ -1,6 +1,6 @@
 ---
 name: principles
-description: "Twenty-four engineering principles in five groups, mapped to the lane carrying each — premise testing, root causes, honest verification, domain modeling, convergence, context discipline. For design, debugging, or delegation briefs."
+description: "Twenty-four engineering principles for design, debugging, or delegation briefs."
 aliases: []
 metadata:
   credits:

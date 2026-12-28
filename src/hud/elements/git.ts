@@ -38,7 +38,7 @@ const worktreeCache = new Map<string, CacheEntry<WorktreeDetection>>();
 const statusCache = new Map<string, CacheEntry<GitStatusCounts | null>>();
 
 function git(args: string[], cwd?: string): string {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], {
     cwd,
     encoding: 'utf-8',
     timeout: 1000,

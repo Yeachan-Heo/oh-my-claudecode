@@ -12,10 +12,11 @@
 
 import console from 'node:console';
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { refuseLinkAt } from './lib/atomic-write.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -259,8 +260,12 @@ function main(argv) {
   });
   if (!values.in || !values.out) throw new Error('usage: cluster-colors.mjs --in <colors.json> --out <clusters.json> [--k 8]');
   const result = clusterColors(valuesOf(JSON.parse(readFileSync(values.in, 'utf8'))), { k: Number(values.k) });
-  mkdirSync(dirname(values.out), { recursive: true });
-  writeFileSync(values.out, `${JSON.stringify(result, null, 2)}\n`);
+  const out = resolve(values.out);
+  const outRoot = dirname(out);
+  // A linked folder above the output file is allowed. A linked output file is refused before it is written.
+  mkdirSync(outRoot, { recursive: true });
+  refuseLinkAt(out);
+  writeFileSync(out, `${JSON.stringify(result, null, 2)}\n`);
   console.log(`colours: ${result.input}, skipped: ${result.skipped}, clusters: ${result.clusters.length}`);
 }
 

@@ -6,6 +6,8 @@
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { whatsNewNotice } from './lib/whats-new-notice.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { stripJsoncComments } from './lib/agent-model-config.mjs';
 
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
@@ -25,6 +27,8 @@ const { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } = await i
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
+// Windows relay: a detached, hidden node process runs `omc update --background` through the shell (see startSilentAutoUpdateInBackground).
+const UPDATE_BACKGROUND_FLAG = '--run-silent-update';
 
 // Import timeout-protected stdin reader (prevents hangs on Linux/Windows, see issue #240, #524)
 let readStdin;
@@ -706,6 +710,78 @@ async function runUpdateChecks() {
   return updateInfo;
 }
 
+// Standalone silent update. The hook starts `omc update --background` detached only when the user wrote silentAutoUpdate: true in
+// the OMC config. Every gate is read raw, as in scripts/lib/external-llm.mjs. The CLI repeats the opt-in and security checks and
+// takes the update lock (src/features/auto-update.ts), so two sessions never install at once.
+
+// Mirrors hasEnabledOmcPlugin() in src/installer/index.ts. This .mjs ships without dist and cannot import that TypeScript function.
+// With the plugin enabled, the plugin updates OMC, so this hook starts nothing.
+function omcPluginEnabled() {
+  if (process.env.CLAUDE_PLUGIN_ROOT?.trim()) return true;
+  const settings = readJsonFile(join(configDir, 'settings.json'));
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return false;
+  const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const isOmc = (id) => id.toLowerCase().includes('oh-my-claudecode');
+  if (isObject(settings.enabledPlugins)) {
+    const omcValues = Object.entries(settings.enabledPlugins).filter(([id]) => isOmc(id)).map(([, value]) => value);
+    if (omcValues.length > 0 && omcValues.every((value) => value === false)) return false;
+  }
+  for (const candidate of [settings.enabledPlugins, settings.plugins]) {
+    if (Array.isArray(candidate)) {
+      if (candidate.some((plugin) => typeof plugin === 'string' && isOmc(plugin))) return true;
+    } else if (isObject(candidate)) {
+      if (Object.entries(candidate).some(([id, value]) => isOmc(id) && value !== false)) return true;
+    }
+  }
+  return false;
+}
+
+// The OMC hook switches: DISABLE_OMC=1|true, or OMC_SKIP_HOOKS with the token session-start (read as the other templates read them).
+function updateHookSwitchedOff() {
+  const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((s) => s.trim());
+  return process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true' || skipHooks.includes('session-start');
+}
+
+// A security file that exists but cannot be parsed blocks the update: its disableAutoUpdate cannot be read. A missing file says nothing.
+function autoUpdateDisabledInConfig(projectDir) {
+  if (process.env.OMC_SECURITY === 'strict') return true;
+  const xdgConfig = process.platform === 'win32'
+    ? process.env.APPDATA || join(homedir(), 'AppData', 'Roaming')
+    : process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  return [join(xdgConfig, 'claude-omc', 'config.jsonc'), join(projectDir, '.claude', 'omc.jsonc')].some((path) => {
+    if (!existsSync(path)) return false;
+    try {
+      return JSON.parse(stripJsoncComments(readFileSync(path, 'utf-8')))?.security?.disableAutoUpdate === true;
+    } catch {
+      return true;
+    }
+  });
+}
+
+// The CLI allows one check per 24 h after lastCheckAt in .omc-version.json. The hook checks that first, so a session does not start
+// a process that would only exit. The CLI checks it again under the lock.
+function updateCheckedWithinDay() {
+  const lastCheckAt = Date.parse(readJsonFile(join(configDir, '.omc-version.json'))?.lastCheckAt);
+  return Number.isFinite(lastCheckAt) && Date.now() - lastCheckAt < 24 * 60 * 60 * 1000;
+}
+
+function startSilentAutoUpdateInBackground(projectDir) {
+  try {
+    if (updateHookSwitchedOff()) return;
+    if (readJsonFile(join(configDir, '.omc-config.json'))?.silentAutoUpdate !== true) return;
+    if (omcPluginEnabled() || autoUpdateDisabledInConfig(projectDir) || updateCheckedWithinDay()) return;
+    // Windows: npm installs omc as omc.cmd, which only the shell starts, so a detached node process (hidden, windowsHide) runs it through
+    // the flag below and outlives this hook. Not checked on Windows.
+    const child = process.platform === 'win32'
+      ? spawn(process.execPath, [__filename, UPDATE_BACKGROUND_FLAG], { detached: true, stdio: 'ignore', windowsHide: true })
+      : spawn('omc', ['update', '--background'], { detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The update is best-effort and must never change hook output.
+  }
+}
+
 // Refresh the update caches in a detached child so a slow or unreachable
 // registry cannot delay the SessionStart response (the hook budget is 5s).
 function refreshUpdateCacheInBackground() {
@@ -776,6 +852,28 @@ function isTruthyProviderFlag(value) {
   return normalized === '1' || normalized === 'true';
 }
 
+// Mirrors isTransparentLoopbackProxyUrl in scripts/lib/provider-env-helpers.mjs: change them together.
+function isTransparentLoopbackProxyUrl(baseUrl, env = process.env) {
+  if (env.OMC_PROXY_TRANSPARENT !== '1') return false;
+  const raw = env.OMC_ALLOW_LOOPBACK_PROXY_PORT || '';
+  if (!/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  if (!(port >= 1 && port <= 65535)) return false;
+  let parsed;
+  try {
+    parsed = new URL(String(baseUrl));
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:') return false;
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname !== '127.0.0.1' && hostname !== 'localhost') return false;
+  if (parsed.port !== String(port)) return false;
+  if (parsed.username || parsed.password) return false;
+  const pathLower = parsed.pathname.toLowerCase();
+  return !['/metadata', '/meta-data', '/latest/meta-data', '/computeMetadata'].some((dangerous) => pathLower.startsWith(dangerous));
+}
+
 // The first non-blank of CLAUDE_MODEL and ANTHROPIC_MODEL, trimmed ('' when neither is set).
 function getSessionModelId() {
   return [process.env.CLAUDE_MODEL, process.env.ANTHROPIC_MODEL].map((v) => (v || '').trim()).find(Boolean) || '';
@@ -844,7 +942,7 @@ async function shouldEmitModelRoutingOverride(directory) {
   if (modelId && !modelId.toLowerCase().includes('claude')) return true;
 
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) return true;
+  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
 
   return false;
 }
@@ -899,7 +997,7 @@ function formatUpdateNoticeForUser(updateInfo, options = {}) {
   const currentVersion = updateInfo?.currentVersion || 'unknown';
   const action = options.autoUpgradePrompt === false
     ? 'To update later, run: omc update'
-    : 'Run /update to upgrade now, or use /plugin install oh-my-claudecode';
+    : 'Run omc update to upgrade now, or use /plugin install oh-my-claudecode';
   return `[OMC UPDATE AVAILABLE] oh-my-claudecode v${latestVersion} is available (current: v${currentVersion}). ${action}`;
 }
 
@@ -955,6 +1053,8 @@ function buildSessionStartAdditionalContext(messages) {
 // `omc operate` finds the session behind a tmux pane through this marker. The same marker is written by
 // scripts/session-start.mjs; a standalone install gets it from this template. Only file writes: no process starts here.
 const SESSION_STARTED_MARKER_FILE = 'session-started.json';
+// Start time of the last SessionStart, read by the session-end manifest to tell a resumed session from a repeated end.
+const LAST_START_FILE = 'last-start.json';
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const TMUX_PANE_PATTERN = /^%\d+$/;
 const LINUX_BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
@@ -981,11 +1081,13 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
     mkdirSync(dir, { recursive: true });
     const tmuxPane = process.env.TMUX_PANE ?? '';
     const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
+    const startedAt = new Date().toISOString();
+    atomicWriteFileSync(join(dir, LAST_START_FILE), JSON.stringify({ session_id: sessionId, started_at: startedAt }));
     writeFileSync(
       join(dir, SESSION_STARTED_MARKER_FILE),
       JSON.stringify({
         session_id: sessionId,
-        started_at: new Date().toISOString(),
+        started_at: startedAt,
         cwd: directory,
         pid: process.pid,
         boot_id: readLinuxBootId(),
@@ -1180,6 +1282,7 @@ async function main() {
       } catch {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
+      startSilentAutoUpdateInBackground(rawDirectory);
       refreshUpdateCacheInBackground();
       const beadsContext = await beadsDetectMessage({ cwd: rawDirectory, env: process.env }).catch(() => null);
       if (beadsContext) {
@@ -1192,6 +1295,10 @@ async function main() {
       }
       console.log(JSON.stringify({ continue: true }));
       return;
+    }
+    // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited). Only inside a workspace: a null directory never reaches it.
+    if ((data.session_id || data.sessionId) && process.env.OMC_OPENCLAW === '1') {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('session-start', { sessionId: data.session_id || data.sessionId, projectPath: directory }), () => {});
     }
     const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const omcRoot = await resolveOmcStateRoot(directory);
@@ -1258,6 +1365,7 @@ async function main() {
       } catch { /* non-fatal */ }
     }
 
+    startSilentAutoUpdateInBackground(directory);
     const updateInfo = await runUpdateChecks();
     if (updateInfo) {
       const configPath = join(getClaudeConfigDir(), '.omc-config.json');
@@ -1465,6 +1573,11 @@ ${agentsContent}
 
 if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
   refreshUpdateCacheAndExit();
+} else if (process.argv[2] === UPDATE_BACKGROUND_FLAG) {
+  // Relay started by startSilentAutoUpdateInBackground on Windows. The arguments are constants; the shell starts omc.cmd.
+  const child = spawn('omc', ['update', '--background'], { stdio: 'ignore', windowsHide: true, shell: process.platform === 'win32' });
+  child.on('error', () => process.exit(0));
+  child.on('exit', () => process.exit(0));
 } else if (process.argv[2] === DEFERRED_TOOL_FAILURE_CLEANUP_FLAG) {
   const omcRoot = process.argv[3];
   if (!omcRoot) {

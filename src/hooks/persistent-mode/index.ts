@@ -24,10 +24,12 @@ import {
   clearModeStateFile,
   clearStateFileLockedIf,
   canClearStateForSession,
+  getStateSessionOwner,
   readModeState,
   readModeStateWithMeta,
   recoverEmergencyStateFile,
   writeModeState,
+  writeStateFileLockedIf,
   withStateFileMutationLock,
   type ModeStateCleanupSnapshot,
 } from '../../lib/mode-state-io.js';
@@ -59,8 +61,6 @@ import {
   restoreVerificationRequestIfAbsent,
   type VerificationState,
 } from '../ralph/index.js';
-import { applyRalphVerdictShadow } from '../ralph/jev-shadow.js';
-import type { UserStory } from '../ralph/prd.js';
 import { StopContext, isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
 import {
   isAutopilotActive,
@@ -78,6 +78,8 @@ import type { AutopilotState } from '../autopilot/types.js';
 import { checkResearchGate } from '../../../scripts/lib/research-gate.mjs';
 
 export interface ToolErrorState {
+  /** 2 for a repeated-failure series state (post-tool-use-failure hook); absent for the plain error. */
+  version?: number;
   tool_name: string;
   tool_input_preview?: string;
   error: string;
@@ -570,9 +572,20 @@ function resolveToolErrorStatePath(directory: string, sessionId?: string): strin
     : resolveSessionStatePaths('last-tool-error', undefined, directory, { fileName: 'last-tool-error.json' }).legacy;
 }
 
+// Failure-series window and nudge threshold: the same rule as scripts/lib/jev-failure-signature.mjs (SERIES_WINDOW_MS,
+// nudgeThreshold). Keep the two in step.
+const SERIES_WINDOW_MS = 30 * 60 * 1000;
+const DEFAULT_SERIES_NUDGE_THRESHOLD = 3;
+
+function seriesNudgeThreshold(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number.parseInt(String(env.OMC_JEV_FAILURE_SERIES_NUDGE ?? ''), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SERIES_NUDGE_THRESHOLD;
+}
+
 /**
  * Read the last tool error recorded for this session.
- * Returns null if file doesn't exist or error is stale (>60 seconds old).
+ * Returns null if file doesn't exist or error is stale. A failure series (version 2) at the nudge
+ * threshold stays readable for the series window; any other error for 60 seconds.
  */
 export function readLastToolError(directory: string, sessionId?: string): ToolErrorState | null {
   try {
@@ -588,13 +601,15 @@ export function readLastToolError(directory: string, sessionId?: string): ToolEr
       return null;
     }
 
-    // Check staleness - errors older than 60 seconds are ignored
+    // Check staleness - plain errors older than 60 seconds are ignored, series states older than the series window
     const parsedTime = new Date(toolError.timestamp).getTime();
     if (!Number.isFinite(parsedTime)) {
       return null;
     }
     const age = Date.now() - parsedTime;
-    if (age > 60000) {
+    const seriesWindow = toolError.version === 2 && Number(toolError.retry_count) >= seriesNudgeThreshold();
+    const maxAgeMs = seriesWindow ? SERIES_WINDOW_MS : 60000;
+    if (age > maxAgeMs) {
       return null;
     }
 
@@ -775,6 +790,32 @@ export function shouldSendIdleNotification(
   return true;
 }
 
+function repoStateCooldownFields(repoState?: IdleNotificationRepoState | null): IdleNotificationCooldownRecord {
+  return repoState ? { repoSignature: repoState.signature, backlogZero: repoState.backlogZero } : {};
+}
+
+/**
+ * Merge the given fields into the cooldown record of the session and, when the repo state has a zero backlog, into the
+ * global record too. Stored fields the caller does not set are kept, so a write of one kind never drops the other.
+ */
+function writeIdleNotificationCooldownFields(
+  stateDir: string,
+  sessionId: string | undefined,
+  fields: IdleNotificationCooldownRecord,
+  repoState?: IdleNotificationRepoState | null,
+): void {
+  const cooldownPath = getIdleNotificationCooldownPath(stateDir, sessionId);
+  const globalPath = getGlobalIdleNotificationCooldownPath(stateDir);
+  try {
+    atomicWriteJsonSync(cooldownPath, { ...readIdleNotificationCooldownRecord(cooldownPath), ...fields });
+    if (repoState?.backlogZero && cooldownPath !== globalPath) {
+      atomicWriteJsonSync(globalPath, { ...readIdleNotificationCooldownRecord(globalPath), ...fields });
+    }
+  } catch {
+    // ignore write errors
+  }
+}
+
 /**
  * Record that the session-idle notification was sent at the current timestamp.
  */
@@ -783,22 +824,24 @@ export function recordIdleNotificationSent(
   sessionId?: string,
   repoState?: IdleNotificationRepoState | null,
 ): void {
-  const cooldownPath = getIdleNotificationCooldownPath(stateDir, sessionId);
-  try {
-    const record: IdleNotificationCooldownRecord = {
-      lastSentAt: new Date().toISOString(),
-    };
-    if (repoState) {
-      record.repoSignature = repoState.signature;
-      record.backlogZero = repoState.backlogZero;
-    }
-    atomicWriteJsonSync(cooldownPath, record);
-    if (repoState?.backlogZero && cooldownPath !== getGlobalIdleNotificationCooldownPath(stateDir)) {
-      atomicWriteJsonSync(getGlobalIdleNotificationCooldownPath(stateDir), record);
-    }
-  } catch {
-    // ignore write errors
-  }
+  writeIdleNotificationCooldownFields(
+    stateDir,
+    sessionId,
+    { lastSentAt: new Date().toISOString(), ...repoStateCooldownFields(repoState) },
+    repoState,
+  );
+}
+
+/**
+ * Record the repo state of an OpenClaw stop wake, without lastSentAt: the session-idle notification keeps its own cooldown.
+ */
+export function recordRepoStateSent(
+  stateDir: string,
+  sessionId?: string,
+  repoState?: IdleNotificationRepoState | null,
+): void {
+  if (!repoState) return;
+  writeIdleNotificationCooldownFields(stateDir, sessionId, repoStateCooldownFields(repoState), repoState);
 }
 
 /** Max bytes to read from the tail of a transcript for architect approval detection. */
@@ -886,29 +929,47 @@ type TranscriptContentBlock = {
   content?: unknown;
 };
 
+/** Who sent a message that arrived on its own, as Claude Code stamps it. */
+type TranscriptMessageOrigin = {
+  handback?: boolean;
+  senderTaskId?: string;
+  handbackReportText?: string;
+  handbackNote?: string;
+  flagged?: unknown;
+};
+
 type TranscriptApprovalEntry = {
   timestamp?: string;
   message?: {
     content?: TranscriptContentBlock[] | string;
   };
+  toolUseResult?: {
+    agentId?: string;
+    handback?: string;
+  };
+  origin?: TranscriptMessageOrigin;
+  attachment?: {
+    origin?: TranscriptMessageOrigin;
+  };
 };
 
 type ReviewerApprovalPath = 'architect' | 'critic' | 'codex';
 
-/** One reviewer-authored tool result, with the transcript time it landed. */
+/** One reviewer-authored tool result or hand-back, with when its reviewer was spawned. */
 type ReviewerOutput = {
   text: string;
-  at: number | null;
+  spawnedAt: number | null;
 };
 
 const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent', 'proxy_Agent']);
 const REVIEWER_COMMAND_TOOL_NAMES = new Set(['Bash', 'proxy_Bash']);
 /**
  * Cheap line filter before JSON.parse. Reviewer attribution needs a Task
- * tool_use, a codex command, or the tool_result that answers one; everything
- * else in a multi-megabyte transcript is skipped without parsing.
+ * tool_use, a codex command, the tool_result that answers one, or the message
+ * that hands a subagent's report back; everything else in a multi-megabyte
+ * transcript is skipped without parsing.
  */
-const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt'];
+const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt', '"handbackReportText"'];
 
 function normalizeReviewerPath(subagentType: unknown): ReviewerApprovalPath | null {
   if (typeof subagentType !== 'string') {
@@ -1053,12 +1114,11 @@ function matchesVerificationReviewerPath(
 }
 
 /**
- * Reviewer-authored tool results in the scanned window, in transcript order.
- *
- * Approval and rejection both have to be attributed to the reviewer that the
- * current verification request spawned — a stale verdict left anywhere else in
- * the transcript must not decide the current story. Attribution lives here so
- * the two callers cannot drift apart.
+ * Reviewer-authored tool results and hand-backs in the scanned window, in
+ * transcript order. Each output carries the time its reviewer was spawned, so a
+ * caller can tell which request the reviewer answers. A stale verdict left
+ * anywhere else in the transcript must not decide the current story. Attribution
+ * lives here so the two callers cannot drift apart.
  */
 function collectReviewerOutputs(
   transcriptPath: string,
@@ -1076,7 +1136,10 @@ function collectReviewerOutputs(
     return [];
   }
 
-  const reviewerToolUses = new Map<string, ReviewerApprovalPath>();
+  // tool_use id -> spawn time of the reviewer it started (null when untimed).
+  const reviewerToolUses = new Map<string, number | null>();
+  // reviewer agent id -> spawn time of that reviewer.
+  const reviewerAgentIds = new Map<string, number | null>();
   const outputs: ReviewerOutput[] = [];
 
   for (const line of splitTranscriptLines(transcriptPath, content, maxBytes)) {
@@ -1091,20 +1154,40 @@ function collectReviewerOutputs(
       continue;
     }
 
+    const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
+    const at = Number.isFinite(parsedAt) ? parsedAt : null;
+
+    // A hand-back arrives as its own message, whose origin Claude Code stamps.
+    // A flag or a note there means its safety review did not pass the report.
+    // It only counts when a reviewer this transcript spawned sent it. Approval
+    // is then bound by the request-id tag; rejection by the caller's spawn time.
+    const origin = entry.attachment?.origin ?? entry.origin;
+    if (origin?.handback === true) {
+      const text = origin.handbackReportText;
+      const spawnedAt = origin.senderTaskId ? reviewerAgentIds.get(origin.senderTaskId) : undefined;
+      if (
+        !('flagged' in origin) &&
+        !origin.handbackNote &&
+        spawnedAt !== undefined &&
+        verificationState?.request_id &&
+        typeof text === 'string'
+      ) {
+        outputs.push({ text, spawnedAt });
+      }
+      continue;
+    }
+
     const blocks = entry.message?.content;
     if (!Array.isArray(blocks)) {
       continue;
     }
-
-    const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
-    const at = Number.isFinite(parsedAt) ? parsedAt : null;
 
     for (const block of blocks) {
       if (block?.type === 'tool_use' && block.id && block.name) {
         if (REVIEWER_TASK_TOOL_NAMES.has(block.name)) {
           const reviewerPath = normalizeReviewerPath((block.input as Record<string, unknown> | undefined)?.subagent_type);
           if (reviewerPath && matchesVerificationReviewerPath(reviewerPath, verificationState)) {
-            reviewerToolUses.set(block.id, reviewerPath);
+            reviewerToolUses.set(block.id, at);
           }
           continue;
         }
@@ -1112,7 +1195,7 @@ function collectReviewerOutputs(
         if (REVIEWER_COMMAND_TOOL_NAMES.has(block.name)) {
           const command = (block.input as Record<string, unknown> | undefined)?.command;
           if (isCodexReviewerCommand(command) && matchesVerificationReviewerPath('codex', verificationState)) {
-            reviewerToolUses.set(block.id, 'codex');
+            reviewerToolUses.set(block.id, at);
           }
         }
 
@@ -1123,13 +1206,22 @@ function collectReviewerOutputs(
         continue;
       }
 
-      if (!reviewerToolUses.has(block.tool_use_id)) {
+      const spawnedAt = reviewerToolUses.get(block.tool_use_id);
+      if (spawnedAt === undefined) {
+        continue;
+      }
+
+      if (entry.toolUseResult?.agentId) {
+        reviewerAgentIds.set(entry.toolUseResult.agentId, spawnedAt);
+      }
+      // Handed back: read from its own message above, never from this result.
+      if (entry.toolUseResult?.handback) {
         continue;
       }
 
       const text = extractTranscriptText(block.content);
       if (text) {
-        outputs.push({ text, at });
+        outputs.push({ text, spawnedAt });
       }
     }
   }
@@ -1292,8 +1384,9 @@ function checkArchitectApprovalInTranscript(
 /**
  * Check for architect rejection in session transcript.
  *
- * A rejection is only accepted from the reviewer that the active verification
- * request spawned, and only from a turn at or after that request was created.
+ * A rejection is only accepted from a reviewer that the active verification
+ * request spawned, meaning one spawned at or after that request was created.
+ * Hand-backs are matched the same way; their wording never names the request.
  * `detectArchitectRejection()` matches loose wording without any correlation,
  * so reading raw transcript text would let a previous story's rejection mark
  * the story now under review as incomplete.
@@ -1342,9 +1435,10 @@ function checkArchitectRejectionInTranscript(
         (content) => hasRejectionSignal(content),
       );
       for (const output of outputs) {
-        // An output with no timestamp cannot be placed relative to the request,
-        // so it is not treated as this request's verdict.
-        if (sinceMs !== null && (output.at === null || output.at < sinceMs)) {
+        // Only a reviewer spawned at or after this request was created can answer
+        // it. A reviewer spawned earlier answered an older request, and a spawn
+        // without a timestamp cannot be placed, so neither decides this one.
+        if (sinceMs !== null && (output.spawnedAt === null || output.spawnedAt < sinceMs)) {
           continue;
         }
         const result = detectArchitectRejection(output.text);
@@ -1357,23 +1451,6 @@ function checkArchitectRejectionInTranscript(
     }
   }
   return { rejected: false, feedback: '' };
-}
-
-/**
- * Bounded criteria excerpt for the ralph-verdict Jev shadow point: the story
- * under review's acceptance criteria, or every PRD story's criteria for
- * completion-scope verification. The resolver bounds the string before
- * send/log.
- */
-function verificationCriteriaExcerpt(
-  workingDir: string,
-  sessionId: string | undefined,
-  story?: UserStory | null,
-): string {
-  const criteria = story?.acceptanceCriteria
-    ?? readPrd(workingDir, sessionId)?.userStories.flatMap(s => s.acceptanceCriteria)
-    ?? [];
-  return criteria.join('; ');
 }
 
 /**
@@ -1494,22 +1571,6 @@ async function checkRalphLoop(
     if (sessionId) {
       // Check for architect approval
       if (checkArchitectApprovalInTranscript(sessionId, verificationState, transcriptPath)) {
-        // Jev ralph-verdict shadow: the detected approval is the twin;
-        // in active mode, use Jev's verdict instead.
-        const verdict = await applyRalphVerdictShadow({
-          verdict: true,
-          prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
-          claim: verificationState.completion_claim,
-          criticMode: verificationState.critic_mode,
-        });
-        if (!verdict) {
-          // Jev active-mode override: completion verdict is false, continue loop
-          return {
-            shouldBlock: true,
-            message: '[jev-verdict] completion criteria not met; continuing iteration',
-            mode: 'ralph',
-          } as PersistentModeResult;
-        }
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
           const consumed = consumeStoryArchitectApproval(
             workingDir,
@@ -1616,22 +1677,6 @@ async function checkRalphLoop(
         ? checkArchitectRejectionInTranscript(sessionId, verificationState, transcriptPath)
         : { rejected: false, feedback: '' };
       if (verificationState && rejection.rejected) {
-        // Jev ralph-verdict shadow: the detected rejection is the twin;
-        // in active mode, use Jev's verdict instead.
-        const verdict = await applyRalphVerdictShadow({
-          verdict: false,
-          prdContext: verificationCriteriaExcerpt(workingDir, sessionId, verifiedStory),
-          claim: verificationState.completion_claim,
-          criticMode: verificationState.critic_mode,
-        });
-        if (verdict) {
-          // Jev active-mode override: completion verdict is true, exit loop
-          return {
-            shouldBlock: false,
-            message: '[jev-verdict] completion criteria met; exiting iteration',
-            mode: 'none',
-          } as PersistentModeResult;
-        }
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
           markStoryIncomplete(workingDir, verificationState.story_id, rejection.feedback, sessionId);
         }
@@ -2194,6 +2239,7 @@ interface AutoresearchStopState {
   session_id?: string;
   current_phase?: string;
   updated_at?: string;
+  last_checked_at?: string;
   started_at?: string;
   completed_at?: string;
   max_runtime_ms?: number;
@@ -2221,40 +2267,100 @@ function getAutoresearchDeadlineMs(state: AutoresearchStopState): number | null 
   return null;
 }
 
+// The autoresearch state a Stop acts on. Autoresearch predates session-scoped state files: strict sessioned reads come
+// first, then a narrow legacy bridge for matching or unbound state. sourceSessionId is unset when the legacy file was read.
+function readAutoresearchStopState(
+  workingDir: string,
+  sessionId?: string,
+): { state: AutoresearchStopState | null; sourceSessionId?: string } {
+  const state = readModeState<AutoresearchStopState>('autoresearch', workingDir, sessionId);
+  if (state || !sessionId) {
+    return { state, sourceSessionId: sessionId };
+  }
+
+  const legacyEnvelope = readModeStateWithMeta<Record<string, unknown>>('autoresearch', workingDir);
+  const legacyState = legacyEnvelope && canClearStateForSession(legacyEnvelope, sessionId)
+    ? (() => {
+      const { _meta: _, ...payload } = legacyEnvelope;
+      return payload as unknown as AutoresearchStopState;
+    })()
+    : null;
+  if (legacyState && (!legacyState.session_id || legacyState.session_id === sessionId)) {
+    return { state: legacyState };
+  }
+  return { state: null, sourceSessionId: sessionId };
+}
+
+// The file the state was loaded from: the session file for a session's own state, else the legacy file.
+function autoresearchStatePath(workingDir: string, sourceSessionId?: string): string {
+  const paths = resolveSessionStatePaths('autoresearch', sourceSessionId, workingDir);
+  return sourceSessionId ? paths.sessionScoped : paths.legacy;
+}
+
+// A mission is stale only when it carries timestamps and they are old.
+function isStaleAutoresearch(state: AutoresearchStopState): boolean {
+  const record = state as unknown as Record<string, unknown>;
+  const hasTimestampFields = ['updated_at', 'started_at'].some((key) =>
+    typeof record[key] === 'string' && String(record[key]).length > 0,
+  );
+  return hasTimestampFields && isStaleState(state);
+}
+
+// complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1. Unset, they keep
+// blocking the stop as on dev, where only completed, cancelled, failed and stopped are terminal.
+function isTerminalAutoresearchPhase(currentPhase: unknown): boolean {
+  const phase = typeof currentPhase === 'string' ? currentPhase.trim().toLowerCase() : '';
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === '1';
+  return phase === 'completed'
+    || phase === 'cancelled'
+    || phase === 'failed'
+    || phase === 'stopped'
+    || (inactiveFallthrough && (phase === 'complete' || phase === 'canceled'));
+}
+
+// Stamps last_checked_at on the file a live mission was loaded from, so isStaleState() keeps it while the loop runs.
+// The predicate re-reads the file under its lock. Best-effort: a failed or skipped write never changes the Stop answer.
+function touchAutoresearchHeartbeat(path: string, loaded: AutoresearchStopState): void {
+  try {
+    const owner = getStateSessionOwner(loaded as unknown as Record<string, unknown>);
+    writeStateFileLockedIf(
+      path,
+      (current) => current.active === true
+        && current.mission_slug === loaded.mission_slug
+        && getStateSessionOwner(current) === owner
+        && !isTerminalAutoresearchPhase(current.current_phase),
+      (current) => ({ ...current, last_checked_at: new Date().toISOString() }),
+    );
+  } catch {
+    // Best-effort: the Stop answer does not depend on the heartbeat.
+  }
+}
+
+// Keeps a live mission's heartbeat fresh while a Stop releases for pending owned async work. Another session's state, a
+// stale, expired, terminal or cancelled mission is left alone.
+function refreshAutoresearchHeartbeat(workingDir: string, sessionId: string | undefined, cancelInProgress: boolean): void {
+  try {
+    const { state, sourceSessionId } = readAutoresearchStopState(workingDir, sessionId);
+    if (!state || !state.active || cancelInProgress) return;
+    if (sessionId && state.session_id && state.session_id !== sessionId) return;
+    if (isStaleAutoresearch(state) || isTerminalAutoresearchPhase(state.current_phase)) return;
+    const deadlineMs = getAutoresearchDeadlineMs(state);
+    if (deadlineMs != null && Date.now() >= deadlineMs) return;
+    touchAutoresearchHeartbeat(autoresearchStatePath(workingDir, sourceSessionId), state);
+  } catch {
+    // Best-effort: the release does not depend on the heartbeat.
+  }
+}
+
 async function checkAutoresearch(
   sessionId?: string,
   directory?: string,
   cancelInProgress?: boolean
 ): Promise<PersistentModeResult | null> {
   const workingDir = resolveToWorktreeRoot(directory);
-  let stateSourceSessionId = sessionId;
-  let state = readModeState<AutoresearchStopState>('autoresearch', workingDir, sessionId);
+  const { state, sourceSessionId: stateSourceSessionId } = readAutoresearchStopState(workingDir, sessionId);
 
-  // Autoresearch predates session-scoped state files. Preserve strict sessioned reads
-  // first, then allow a narrow legacy/shared bridge only for matching or unbound state.
-  if (!state && sessionId) {
-    const legacyEnvelope = readModeStateWithMeta<Record<string, unknown>>('autoresearch', workingDir);
-    const legacyState = legacyEnvelope && canClearStateForSession(legacyEnvelope, sessionId)
-      ? (() => {
-        const { _meta: _, ...payload } = legacyEnvelope;
-        return payload as unknown as AutoresearchStopState;
-      })()
-      : null;
-    if (legacyState && (!legacyState.session_id || legacyState.session_id === sessionId)) {
-      state = legacyState;
-      stateSourceSessionId = undefined;
-    }
-  }
-
-  const stateRecord = state as Record<string, unknown> | null;
-  const hasTimestampFields = Boolean(
-    stateRecord
-    && ['updated_at', 'started_at'].some((key) =>
-      typeof stateRecord[key] === 'string' && String(stateRecord[key]).length > 0,
-    ),
-  );
-
-  if (!state || !state.active || (hasTimestampFields && isStaleState(state))) {
+  if (!state || !state.active || isStaleAutoresearch(state)) {
     return null;
   }
 
@@ -2270,19 +2376,7 @@ async function checkAutoresearch(
     });
   }
 
-  const phase = typeof state.current_phase === 'string'
-    ? state.current_phase.trim().toLowerCase()
-    : '';
-  // complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1. Unset, they keep
-  // blocking the stop as on dev, where only completed, cancelled, failed and stopped are terminal.
-  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === '1';
-  if (
-    phase === 'completed'
-    || phase === 'cancelled'
-    || phase === 'failed'
-    || phase === 'stopped'
-    || (inactiveFallthrough && (phase === 'complete' || phase === 'canceled'))
-  ) {
+  if (isTerminalAutoresearchPhase(state.current_phase)) {
     const terminal: PersistentModeResult = {
       shouldBlock: false,
       message: '',
@@ -2319,6 +2413,7 @@ async function checkAutoresearch(
     ? state.mission_slug
     : 'unknown-mission';
 
+  touchAutoresearchHeartbeat(autoresearchStatePath(workingDir, stateSourceSessionId), state);
   return {
     shouldBlock: true,
     message: `<autoresearch-continuation>
@@ -2653,6 +2748,7 @@ async function resolvePersistentModeBlock(
   // Code will notify on background completion or resume via ScheduleWakeup.
   // Do not convert that waiting window into a Ralph/persistent-mode stall loop.
   if (hasPendingOwnedAsyncWork(workingDir, sessionId)) {
+    refreshAutoresearchHeartbeat(workingDir, sessionId, cancelInProgress);
     return {
       shouldBlock: false,
       message: '',

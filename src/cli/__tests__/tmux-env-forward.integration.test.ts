@@ -12,11 +12,11 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { wrapWithLoginShell, quoteShellArg } from '../tmux-utils.js';
-import { buildEnvExportPrefix, buildSensitiveEnvFilePrefix } from '../launch.js';
+import { buildEnvExportPrefix, buildSensitiveEnvFilePrefix, buildTmuxClaudeCommand } from '../launch.js';
 
 function isTmuxAvailable(): boolean {
   try {
@@ -28,6 +28,37 @@ function isTmuxAvailable(): boolean {
 }
 
 const HAS_TMUX = isTmuxAvailable();
+
+// Runs the real launch command through /bin/sh and the user's login shell, without tmux.
+describe.skipIf(process.platform === 'win32')('launch command keeps RC-file values', () => {
+  it('unsets stale inherited values before the RC file runs', () => {
+    const home = mkdtempSync(join(tmpdir(), 'omc-rc-home-'));
+    const bin = join(home, 'bin');
+    const path = `${bin}:/usr/bin:/bin`;
+    const savedEnv = { ...process.env };
+    try {
+      mkdirSync(bin);
+      writeFileSync(join(bin, 'claude'), '#!/bin/sh\nprintf "base=%s\\n" "$ANTHROPIC_BASE_URL"\n');
+      chmodSync(join(bin, 'claude'), 0o755);
+      writeFileSync(join(home, '.bashrc'), 'export ANTHROPIC_BASE_URL=from-rc\n');
+
+      // The launcher's environment lacks ANTHROPIC_BASE_URL; the reused pane still carries a stale value.
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.assign(process.env, { HOME: home, SHELL: '/bin/bash', PATH: path });
+      const command = buildTmuxClaudeCommand([]);
+
+      const output = execFileSync('/bin/sh', ['-c', command], {
+        env: { HOME: home, SHELL: '/bin/bash', PATH: path, ANTHROPIC_BASE_URL: 'stale-from-pane' },
+        encoding: 'utf8',
+      });
+      expect(output.trim()).toBe('base=from-rc');
+    } finally {
+      for (const name of Object.keys(process.env)) delete process.env[name];
+      Object.assign(process.env, savedEnv);
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
 
 describe.skipIf(!HAS_TMUX)('tmux env forwarding — integration', () => {
   const SESSION_NAME = `omc-env-test-${Date.now()}`;

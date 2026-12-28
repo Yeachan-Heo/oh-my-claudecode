@@ -9,7 +9,7 @@ import { spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { buildOptInTools } from '../../src/tools/opt-in-tools.js';
 import { extractFrame } from '../../src/tools/media-frames.js';
 import { mediaFrameTool } from '../../src/tools/media-tools.js';
@@ -299,6 +299,128 @@ describe('media understanding hook: video', () => {
     const result = runHook(`mira ${paths.video}`);
     expect(result.status).toBe(0);
     expect(contextOf(result.stdout).split('ffmpeg not found').length - 1).toBe(1);
+  });
+});
+
+describe('media understanding hook: video speech', () => {
+  const REMOTE = 'https://stt.example.test/v1/audio/transcriptions';
+  const WITH_AUDIO = ['  Duration: 00:00:10.00, start: 0.000000', '  Stream #0:0: Video: h264', '  Stream #0:1: Audio: aac'];
+  const SILENT = ['  Duration: 00:00:20.00, start: 0.000000', '  Stream #0:0: Video: h264'];
+  const ffmpegLog = () => join(paths.dir, 'ffmpeg.log');
+  const requestLog = () => join(paths.dir, 'requests.log');
+
+  /** A fake ffmpeg: its banner is printed on stderr, a sheet or a WAV is written to the last argument. */
+  function fakeFfmpeg(banner: string[], wavBody = 'echo wav > "$last"'): void {
+    const lines = banner.map((line) => `echo '${line}' 1>&2`).join('\n');
+    fake('ffmpeg', `for a in "$@"; do echo "$a" >> "${ffmpegLog()}"; done\n${lines}\n` +
+      `last=""\nfor a in "$@"; do last="$a"; done\ncase "$last" in *.png) echo png > "$last";; *.wav) ${wavBody};; esac\nexit 0`);
+  }
+
+  /** The hook's fetch is a stub that logs each request URL and answers with `text`, so no network is used. */
+  function remoteStub(text: string): Record<string, string> {
+    const stub = join(paths.dir, 'fetch-stub.mjs');
+    writeFileSync(
+      stub,
+      `import { appendFileSync } from 'fs';\n` +
+        `globalThis.fetch = async (url) => {\n` +
+        `  appendFileSync(${JSON.stringify(requestLog())}, String(url) + '\\n');\n` +
+        `  return new Response(JSON.stringify({ text: ${JSON.stringify(text)} }), { status: 200 });\n` +
+        `};\n`,
+    );
+    return { NODE_OPTIONS: `--import=${pathToFileURL(stub).href}` };
+  }
+
+  const requests = () => (existsSync(requestLog()) ? readFileSync(requestLog(), 'utf8').split('\n').filter(Boolean).length : 0);
+
+  it('gives today\'s text and today\'s upload with the switches unset: no speech, and the audio goes to the endpoint once', () => {
+    fakeFfmpeg(WITH_AUDIO);
+    const env = { OMC_VOICE_STT_URL: REMOTE, ...remoteStub('remote words') };
+    const video = contextOf(runHook(`mira ${paths.video}`, env).stdout);
+    expect(video).toContain('contact sheet (16 frames, 4x4)');
+    expect(video).not.toContain('[Video speech]');
+    expect(readFileSync(ffmpegLog(), 'utf8')).not.toContain('-vn');
+    expect(requests()).toBe(0);
+    const audio = contextOf(runHook(`przeczytaj ${paths.audio}`, env).stdout);
+    expect(audio).toContain('remote words');
+    expect(readFileSync(requestLog(), 'utf8').trim()).toBe(REMOTE);
+  });
+
+  it('adds the transcript below the contact sheet with OMC_MEDIA_VIDEO_SPEECH=1', () => {
+    fakeFfmpeg(WITH_AUDIO);
+    fakeRecognizer('whisper', 'ala ma kota');
+    const context = contextOf(runHook(`mira ${paths.video}`, { OMC_MEDIA_VIDEO_SPEECH: '1' }).stdout);
+    expect(context).toContain('contact sheet (16 frames, 4x4)');
+    expect(context).toContain('[Video speech]');
+    expect(context.indexOf('[Video speech]')).toBeGreaterThan(context.indexOf('contact sheet (16 frames, 4x4)'));
+    expect(context).toContain('ala ma kota');
+    expect(calls('whisper')).toBe(1);
+  });
+
+  it('says a silent video has no audio track, keeps the sheet and runs no recognizer', () => {
+    fakeFfmpeg(SILENT);
+    fakeRecognizer('whisper', 'ala ma kota');
+    const context = contextOf(runHook(`mira ${paths.video}`, { OMC_MEDIA_VIDEO_SPEECH: '1' }).stdout);
+    expect(context).toContain('contact sheet (16 frames, 4x4)');
+    expect(context).toContain('[Video speech] the video has no audio track');
+    expect(calls('whisper')).toBe(0);
+  });
+
+  it('sends no request for audio or video without OMC_MEDIA_REMOTE=1, and names that switch', () => {
+    fakeFfmpeg(WITH_AUDIO);
+    const env = {
+      OMC_MEDIA_VIDEO_SPEECH: '1',
+      OMC_MEDIA_ASK_REMOTE: '1',
+      OMC_VOICE_STT_URL: REMOTE,
+      ...remoteStub('never sent'),
+    };
+    const video = contextOf(runHook(`mira ${paths.video}`, env).stdout);
+    expect(video).toContain('OMC_MEDIA_REMOTE=1');
+    const audio = contextOf(runHook(`przeczytaj ${paths.audio}`, env).stdout);
+    expect(audio).toContain('OMC_MEDIA_REMOTE=1');
+    expect(requests()).toBe(0);
+    expect(video + audio).not.toContain('never sent');
+  });
+
+  it('sends the video audio to the remote recognizer once with OMC_MEDIA_REMOTE=1', () => {
+    fakeFfmpeg(WITH_AUDIO);
+    const env = {
+      OMC_MEDIA_VIDEO_SPEECH: '1',
+      OMC_MEDIA_ASK_REMOTE: '1',
+      OMC_MEDIA_REMOTE: '1',
+      OMC_VOICE_STT_URL: REMOTE,
+      ...remoteStub('remote words'),
+    };
+    const context = contextOf(runHook(`mira ${paths.video}`, env).stdout);
+    expect(context).toContain('remote words');
+    expect(requests()).toBe(1);
+  });
+
+  it('sends the audio file to the remote recognizer once with OMC_MEDIA_REMOTE=1', () => {
+    fakeFfmpeg(WITH_AUDIO);
+    const env = { OMC_MEDIA_ASK_REMOTE: '1', OMC_MEDIA_REMOTE: '1', OMC_VOICE_STT_URL: REMOTE, ...remoteStub('remote words') };
+    const context = contextOf(runHook(`przeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('remote words');
+    expect(requests()).toBe(1);
+  });
+
+  it('keeps the contact sheet and says so when the deadline stops the speech', () => {
+    // The WAV run sleeps past the deadline; the hook kills it there, and the sheet made before it stays in the context.
+    fakeFfmpeg(WITH_AUDIO, `exec ${SLEEP} 10`);
+    const result = runHook(`mira ${paths.video}`, { OMC_MEDIA_VIDEO_SPEECH: '1', OMC_MEDIA_DEADLINE_MS: '2000' });
+    expect(result.status).toBe(0);
+    const context = contextOf(result.stdout);
+    expect(context).toContain('contact sheet (16 frames, 4x4)');
+    expect(context).toContain('deadline reached');
+    expect(result.elapsed).toBeLessThan(10_000);
+  });
+
+  it('keeps the contact sheet when the speech fails, with the failure in one line', () => {
+    // No recognizer is on the PATH and no remote one is set.
+    fakeFfmpeg(WITH_AUDIO);
+    const context = contextOf(runHook(`mira ${paths.video}`, { OMC_MEDIA_VIDEO_SPEECH: '1' }).stdout);
+    expect(context).toContain('contact sheet (16 frames, 4x4)');
+    expect(context.split('[Video speech] transcription failed').length - 1).toBe(1);
+    expect(context).not.toContain('OMC_MEDIA_REMOTE=1');
   });
 });
 

@@ -79,9 +79,9 @@ describe("fable routing doc contract (issue #3738)", () => {
     expect(section).toContain('"agents": { "planner": { "model": "fable" } }');
     expect(section).toContain("forceInherit");
     expect(section).toContain("| — | fable |");
-    // The modelAliases caveat must stay: it is SDK-side only and must stay clearly
-    // scoped away from plugin sessions so users do not pick a silent no-op.
+    // The modelAliases note says where each path applies it: the SDK (enforceModel) and the plugin hook for
+    // Agent calls without a model, unless the hook sees forceInherit (scripts/pre-tool-enforcer.mjs, resolveGroupAliasModel).
     expect(section).toContain("honored by the SDK-side `enforceModel` API");
-    expect(section).toContain("plugin hook path does not apply it");
+    expect(section).toContain("unless the hook sees forceInherit");
   });
 });

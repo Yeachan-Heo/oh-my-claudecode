@@ -261,7 +261,8 @@ function removePidFile(config: Required<DaemonConfig>): void {
 }
 
 /**
- * Check if daemon is currently running
+ * Check if daemon is currently running.
+ * Read-only: a stale PID file is left in place; startDaemon overwrites it.
  */
 export function isDaemonRunning(config?: DaemonConfig): boolean {
   const cfg = getConfig(config);
@@ -271,13 +272,7 @@ export function isDaemonRunning(config?: DaemonConfig): boolean {
     return false;
   }
 
-  if (!isProcessAlive(pid)) {
-    // Stale PID file, clean up
-    removePidFile(cfg);
-    return false;
-  }
-
-  return true;
+  return isProcessAlive(pid);
 }
 
 /**

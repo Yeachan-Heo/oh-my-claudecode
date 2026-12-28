@@ -15,6 +15,7 @@ const DEFAULT_SEPARATOR = '\n\n---\n\n';
 /**
  * Inject pending context into an array of output parts.
  * Finds the first text part and prepends the context to it.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function injectPendingContext(
   collector: ContextCollector,
@@ -58,6 +59,7 @@ export function injectPendingContext(
 
 /**
  * Inject pending context into a raw text string.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function injectContextIntoText(
   collector: ContextCollector,
@@ -100,6 +102,7 @@ export function injectContextIntoText(
 /**
  * Create a hook handler for context injection.
  * This is a factory function for creating Claude Code compatible hooks.
+ * @deprecated Context injector exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function createContextInjectorHook(collector: ContextCollector) {
   return {

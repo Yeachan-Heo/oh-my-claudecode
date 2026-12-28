@@ -155,6 +155,40 @@ describe('channel source durable redelivery', () => {
       rmSync(omcRoot, { recursive: true, force: true });
     }
   });
+
+  it('still redelivers an event whose reply cannot be restored', async () => {
+    const omcRoot = mkdtempSync(join(tmpdir(), 'omc-channel-restore-'));
+    try {
+      let started = false;
+      registerChannelSource('restore-probe', () => {
+        started = true;
+      }, {
+        durable: true,
+        singleton: true,
+        restoreReply: () => {
+          throw new Error('bad reply');
+        },
+      });
+      const pending = new PendingChannelStore(join(omcRoot, 'state', 'channel', 'restore-probe'));
+      pending.append({ eventId: 'p1', content: 'pending', meta: { chat_id: 'c1' }, reply: { to: 'someone' } });
+      const server = createChannelServer();
+      const notification = vi.spyOn(server, 'notification').mockResolvedValue(undefined);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const plan = planChannelSources(['restore-probe'], { omcRoot, owner });
+      const runtime = startChannelSources(server, plan, { allowedSenders: new Set() });
+      await waitFor(() => started);
+
+      expect(notification).toHaveBeenCalledTimes(1);
+      expect(notification.mock.calls[0][0]).toMatchObject({
+        params: { meta: { chat_id: 'c1', event_id: 'p1', redelivery: '1' } },
+      });
+      await runtime.close();
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(omcRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('channel source emit', () => {

@@ -72,6 +72,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
   let tmp;
   let starter;
   let signalStarter;
+  let selfSignalStarter;
   let counter = 0;
   beforeAll(() => {
     tmp = makeTmp('provider-launch-');
@@ -92,6 +93,9 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     signalStarter = join(tmp.dir, 'fake-signal-starter');
     writeFileSync(signalStarter, `#!/bin/bash\nprintf '%s' $$ > "$HOME/signal.pid"\nexec sleep 30\n`, { mode: 0o755 });
     chmodSync(signalStarter, 0o755);
+    selfSignalStarter = join(tmp.dir, 'fake-self-signal-starter');
+    writeFileSync(selfSignalStarter, `#!/bin/bash\nprintf '%s' $$ > "$HOME/selfsignal.pid"\nkill -TERM "$PPID"\nexec sleep 30\n`, { mode: 0o755 });
+    chmodSync(selfSignalStarter, 0o755);
   });
   afterAll(() => tmp.cleanup());
 
@@ -199,7 +203,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(u.env.OMC_PROVIDER).toBe('acme');
     expect(u.env.OMC_PROVIDER_SETTINGS_FILE).toBe(file);
     expect(u.env.PATH.startsWith(`${shims}:`)).toBe(true);
-    expect(u.hooks.PreToolUse.some((h) => h.matcher === 'Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob' && h.hooks[0].command.includes('provider-bash-guard'))).toBe(true);
+    expect(u.hooks.PreToolUse.some((h) => h.matcher === 'Bash|Monitor|PowerShell|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|mcp__.*' && h.hooks[0].command.includes('provider-bash-guard'))).toBe(true);
     expect('permissions' in u).toBe(false);
   });
 
@@ -357,23 +361,10 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     }
   });
 
-  // Jev switches of the profile (launch.*): both are off by default.
+  // Jev switch of the profile (launch.disableJevInPrintMode): off by default.
   describe('Jev switches', () => {
-    const switches = { launch: { disableJevInPrintMode: true, jevWithoutCompaction: true } };
-    const current = 'all:active,compaction:active,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active';
-    const afterwards = 'all:active,compaction:off,tool-gate:off,intent:off,panel:off,slop-warning:off,task-size:shadow,session-routing:active';
-
-    it('(14) the copy has OMC_JEV with compaction:off (inherited from the process env, the other entries as in the input); a value from the --settings file is transformed too; the process env wins over the file; inherited off stays off; empty: no entry', async () => {
-      const f = fixture(switches);
-      const r = await f.run(bg(f, 'p'), { OMC_JEV: current });
-      expect(r.status, r.stderr).toBe(0);
-      expect(f.copyOf(r).env.OMC_JEV).toBe(afterwards);
-      const withFile = fixture(switches, { settingsBody: { env: { SESSION_ROLE: 'lane', OMC_JEV: 'all:shadow,compaction:active' } } });
-      expect(withFile.copyOf(await withFile.run(bg(withFile, 'p'))).env.OMC_JEV).toBe('all:shadow,compaction:off');
-      expect(withFile.copyOf(await withFile.run(bg(withFile, 'p'), { OMC_JEV: 'all:active' })).env.OMC_JEV).toBe('all:active,compaction:off');
-      expect(f.copyOf(await f.run(bg(f, 'p'), { OMC_JEV: 'off' })).env.OMC_JEV).toBe('off');
-      expect('OMC_JEV' in f.copyOf(await f.run(bg(f, 'p'), { OMC_JEV: '' })).env).toBe(false);
-    });
+    const switches = { launch: { disableJevInPrintMode: true } };
+    const current = 'all:active,compaction:active,tool-gate:off,intent:off,panel:off,simplifier-trigger:off,content-rule-judge:shadow,session-routing:active';
 
     it('(14b) -p without an inherited value: OMC_JEV=off in the env block of the copy and in the child env; the arguments with -p untouched', async () => {
       const f = fixture(switches);
@@ -399,10 +390,11 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
       expect(r.omcjev).toBe('off');
     });
 
-    it('(14e) without -p: an inherited all:active gives a copy with compaction:off and a child env with the inherited value unchanged', async () => {
+    it('(14e) without -p: an inherited all:active reaches the child env unchanged and the copy gets no OMC_JEV (the switch acts only with -p)', async () => {
       const f = fixture(switches);
       const r = await f.run(bg(f, 'prompt'), { OMC_JEV: 'all:active' });
-      expect(f.copyOf(r).env.OMC_JEV).toBe('all:active,compaction:off');
+      expect(r.status, r.stderr).toBe(0);
+      expect('OMC_JEV' in f.copyOf(r).env).toBe(false);
       expect(r.omcjev).toBe('all:active');
     });
 
@@ -512,6 +504,23 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
         try { process.kill(Number(readFileSync(join(f.env.HOME, 'signal.pid'), 'utf8')), 'SIGKILL'); } catch { /* gone */ }
       }
     });
+  });
+
+  it('(16d) a signal sent by the starter while the launcher is still starting is forwarded and the slot is released', async () => {
+    const f = fixture({ limits: { maxSessions: 2, slotWaitMs: 15000 } });
+    const slots = join(f.dir, 'state', 'slots');
+    const slotFiles = () => (existsSync(slots) ? readdirSync(slots).filter((n) => /^slot-/.test(n)) : []);
+    const child = spawn(process.execPath, [LAUNCH, ...bg(f, 'p')], { env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: selfSignalStarter }, stdio: 'ignore' });
+    const closed = new Promise((done) => child.on('close', (c) => done(c)));
+    try {
+      expect(await closed).toBe(143);
+      expect(slotFiles().length).toBe(0);
+      const starterPid = Number(readFileSync(join(f.env.HOME, 'selfsignal.pid'), 'utf8'));
+      expect(await waitProcessGone(starterPid), 'the starter is still alive').toBe(true);
+    } finally {
+      try { child.kill('SIGKILL'); } catch { /* gone */ }
+      try { process.kill(Number(readFileSync(join(f.env.HOME, 'selfsignal.pid'), 'utf8')), 'SIGKILL'); } catch { /* gone */ }
+    }
   });
 
   it('(23) the launcher holds a slot during the session and releases it when the starter ends; a busy slot (limit 1, a live foreign owner, no wait): exit 3, starter not called; a bad limit value: exit 2, starter not called', async () => {

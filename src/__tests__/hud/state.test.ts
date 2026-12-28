@@ -35,7 +35,7 @@ describe("readHudConfig", () => {
   });
 
   it("returns the parsed settings beside the config, from one read of the file", () => {
-    const settings = { env: { OMC_JEV: "skill-trigger:active" }, omcHud: { preset: "focused" } };
+    const settings = { env: { OMC_JEV: "content-rule-judge:active" }, omcHud: { preset: "focused" } };
     mockExistsSync.mockImplementation((path) => String(path).endsWith("settings.json"));
     mockReadFileSync.mockReturnValue(JSON.stringify(settings));
 
@@ -49,7 +49,7 @@ describe("readHudConfig", () => {
   });
 
   it("keeps the settings object when settings.json has no omcHud key", () => {
-    const settings = { env: { OMC_JEV: "skill-trigger:active" } };
+    const settings = { env: { OMC_JEV: "content-rule-judge:active" } };
     mockExistsSync.mockImplementation((path) => String(path).endsWith("settings.json"));
     mockReadFileSync.mockReturnValue(JSON.stringify(settings));
 
@@ -125,6 +125,28 @@ describe("readHudConfig", () => {
       const config = readHudConfig();
 
       expect(config.elements.callCountsFormat).toBe("emoji");
+    });
+
+    it("reads modelBrackets from settings.json", () => {
+      mockExistsSync.mockImplementation((path) => {
+        const s = String(path);
+        return /[\/]Users[\/]testuser[\/]\.claude[\/]settings\.json$/.test(
+          s,
+        );
+      });
+      mockReadFileSync.mockReturnValue(
+        JSON.stringify({
+          omcHud: {
+            elements: {
+              modelBrackets: false,
+            },
+          },
+        }),
+      );
+
+      const config = readHudConfig();
+
+      expect(config.elements.modelBrackets).toBe(false);
     });
 
     it("falls back to legacy hud-config.json when settings.json has no omcHud", () => {

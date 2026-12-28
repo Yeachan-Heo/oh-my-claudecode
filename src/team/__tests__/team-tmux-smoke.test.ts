@@ -14,7 +14,7 @@ import { readTeamConfig } from '../monitor.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
 import { observeProcessIdentity } from '../team-owner-epoch.js';
 import type { TeamEvent } from '../types.js';
-import { observeTmuxServerIdentity, paneHasActiveTask, paneLooksReady } from '../tmux-session.js';
+import { createTeamSession, observeTmuxServerIdentity, paneHasActiveTask, paneLooksReady, TeamSessionCreationError } from '../tmux-session.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { isTmuxAvailable, tmuxCmdAsync } from '../../cli/tmux-utils.js';
 import { isProcessAlive } from '../../platform/process-utils.js';
@@ -40,6 +40,7 @@ const FAKE_PROVIDER_SCENARIO = process.env.OMC_FAKE_PROVIDER_SCENARIO;
 const STOP_SCENARIOS: Record<string, { reason: string; step: string }> = {
   'claude-bypass-permissions': { reason: 'claude_bypass_permissions_consent_required', step: 'await-bypass-answer' },
   'claude-onboarding': { reason: 'claude_onboarding_required', step: 'await-onboarding-answer' },
+  'claude-trust': { reason: 'claude_directory_consent_required', step: 'await-trust-answer' },
 };
 const STOP_SCENARIO = FAKE_PROVIDER_SCENARIO && Object.hasOwn(STOP_SCENARIOS, FAKE_PROVIDER_SCENARIO)
   ? STOP_SCENARIOS[FAKE_PROVIDER_SCENARIO]
@@ -147,6 +148,14 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     await mkdir(SMOKE_CACHE, { recursive: true });
     for (const entry of await readdir(REPO_ROOT)) {
       if (['bridge', 'node_modules', '.git'].includes(entry)) continue;
+      if (entry === 'skills') {
+        // The guard runtime requires the principles file to resolve inside its package.
+        const skills = join(SMOKE_CACHE, entry);
+        await rm(skills, { recursive: true, force: true });
+        await mkdir(join(skills, 'principles'), { recursive: true });
+        await link(join(REPO_ROOT, entry, 'principles', 'SKILL.md'), join(skills, 'principles', 'SKILL.md'));
+        continue;
+      }
       await rm(join(SMOKE_CACHE, entry), { force: true });
       await symlink(join(REPO_ROOT, entry), join(SMOKE_CACHE, entry));
     }
@@ -229,7 +238,7 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
       TEMP: privateTmp,
       TMP: privateTmp,
       PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
-      SHELL: '/bin/sh',
+      SHELL: '/bin/bash',
       TMUX: undefined,
       TMUX_PANE: undefined,
       PSMUX_SESSION: undefined,
@@ -300,6 +309,25 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     await rm(runRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     if (leftovers.length > 0) throw new Error(`smoke cleanup left live resources:\n${leftovers.join('\n')}`);
   });
+
+  it('expires the private server after post-start identity capture fails', async () => {
+    // Fail only the explicit socket probe. Let the installed tmux choose
+    // between the delayed reset and the legacy bootstrap session.
+    await writeExecutable(join(binDir, 'tmux'), [
+      '#!/bin/sh',
+      'case " $* " in *" -S "*" display-message -p #{socket_path}"*) exit 1 ;; esac',
+      `export PATH=${shellQuote(savedEnv.get('PATH') ?? '')}`,
+      'exec tmux "$@"',
+    ]);
+
+    const result = await createTeamSession('expiry', 0, cwd).catch((error: unknown) => error);
+    expect.assert(result instanceof TeamSessionCreationError);
+    expect(result.message).toBe('tmux_creation_cleanup_unverified:tmux_server_identity_unavailable');
+    const socket = result.creationEvidence?.socketPath;
+    expect.assert(socket, 'Missing private tmux socket');
+    expect(await socketRefusesConnections(socket)).toBe(false);
+    await waitFor('private server to expire', () => socketRefusesConnections(socket), refused => refused, 22_000);
+  }, 30_000);
 
   it.runIf(STOP_SCENARIO)('fails the start at a first-run screen without sending it a key', async () => {
     const startedAt = Date.now();
@@ -583,9 +611,8 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     await withKilledWorkerTeam(async team => {
       const result = await team.recover('smoke-recover-1');
       expect(result, `${JSON.stringify(result)}\n${await team.diagnostics()}`).toMatchObject({ outcome: 'recovered' });
-      // Recovery succeeds only once the replacement shows its idle prompt
-      // (claude-trust: after the trust dialog is answered), not while it is
-      // still blocked at startup.
+      // Recovery succeeds only once the replacement shows its idle prompt,
+      // not while it is still blocked at startup.
       const [, replacementPid] = await providerPids();
       expect(await stepsOfProvider(replacementPid!), await team.diagnostics()).toContain('idle-prompt');
     });

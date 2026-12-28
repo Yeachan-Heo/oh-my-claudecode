@@ -26,7 +26,7 @@
  *   model-routing defaults to 12000 and loop-continuation to 2000; both ignore
  *   OMC_JEV_EXCERPT_CHARS; set the point's own variable to change them.
  *   Points with their own default (POINT_DEFAULT_EXCERPT_CHARS: model-routing,
- *   task-size, skill-trigger, intent, learner-extraction, loop-continuation)
+ *   intent, learner-extraction, loop-continuation)
  *   ignore OMC_JEV_EXCERPT_CHARS; set the point's own variable to change them.
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
@@ -71,7 +71,9 @@ import { join } from 'node:path';
 
 import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { externalLlmDisabled } from '../../../scripts/lib/external-llm.mjs';
 import { jevProfileSelection } from '../../../scripts/lib/jev-profile.mjs';
 
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
@@ -86,9 +88,7 @@ const MAX_LOG_MB = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MB);
 export const ACTIVATED_POINTS: ReadonlySet<string> = new Set<string>();
 
 /**
- * Points that `all` and `all:active` never enable: they send more than the
- * bounded excerpts of the other points (`compaction` sends tool results and
- * user messages from the conversation), or are asked outside the hooks' own
+ * Points that `all` and `all:active` never enable: they are asked outside the hooks' own
  * judgment path (`delegation` of a coordinator session, `session-routing` of
  * scripts/jev-session.mjs), so each needs its own entry in OMC_JEV.
  */
@@ -200,7 +200,7 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
       }
     }
   }
-  const selected = jevProfileSelection(env);
+  const selected = jevProfileSelection(env, isExternalLLMDisabled() || externalLlmDisabled(process.cwd(), env));
   return {
     apiKey: selected.key || null,
     masterOff,
@@ -236,7 +236,7 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (mes
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
     pointExcerptChars,
-    model: jevProfileSelection(env).model,
+    model: jevProfileSelection(env, isExternalLLMDisabled() || externalLlmDisabled(process.cwd(), env)).model,
     logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),
@@ -250,19 +250,17 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (mes
  * (scripts/persistent-mode.mjs) sends the last assistant message, which it
  * already bounds to 2000 characters, and a 200-character cut keeps only its
  * opening. Here the state carries the continuation message only.
- * compaction judges tool results by their start and end and the user's last
- * messages (hooks/jev-compaction.mjs bounds them itself, at most 4000
- * characters). task-size, skill-trigger and intent judge the user's prompt and
+ * intent judges the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
  * loop-continuation. The values are the registry's (scripts/lib/jev-points.mjs), which
- * hooks/jev-compaction.mjs and scripts/jev-resolve.mjs read as well.
+ * scripts/jev-resolve.mjs reads as well.
  */
 export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
 /**
  * Excerpt limit for one point: its own variable, else the point's default
- * (POINT_DEFAULT_EXCERPT_CHARS: model-routing, task-size, skill-trigger, intent, learner-extraction, loop-continuation, compaction), else OMC_JEV_EXCERPT_CHARS.
+ * (POINT_DEFAULT_EXCERPT_CHARS: model-routing, intent, learner-extraction, loop-continuation), else OMC_JEV_EXCERPT_CHARS.
  * The global variable does not apply to a point with its own default.
  */
 export function excerptCharsFor(point: string, config: JevConfig): number {
@@ -315,6 +313,8 @@ export function endpointProfileText(reason: string): string {
       return 'the endpoint profiles file or the profile is invalid';
     case 'key_pool_ambiguous':
       return 'the profile has no keySlots and two or more OMC_ENDPOINT_KEY_n are set';
+    case 'external_llm_disabled':
+      return 'external LLM use is disabled (security.disableExternalLLM or OMC_SECURITY=strict) and the endpoint is not a literal loopback address';
     default:
       return `the profile cannot be used (${reason})`;
   }

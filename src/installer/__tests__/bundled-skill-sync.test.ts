@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -12,7 +14,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
+import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 
 const SAVED_ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_PLUGIN_ROOT', 'OMC_DEV'] as const;
 const ORIG_ENV: Record<(typeof SAVED_ENV_KEYS)[number], string | undefined> = {
@@ -130,14 +133,30 @@ describe('install() bundled skill destination collisions', () => {
     expectCollisionWarning(logs, targetDir);
   });
 
-  it('force-copies bundled content and writes the marker into an existing real skill directory', async () => {
+  // The marker holds a header line, then one `<sha256>  <path>` line per file OMC placed.
+  function markerEntries(markerPath: string): string[] {
+    return readFileSync(markerPath, 'utf8').split('\n').slice(1).filter(Boolean).sort();
+  }
+
+  function bundledMarkerEntries(bundledDir: string): string[] {
+    return (readdirSync(bundledDir, { recursive: true }) as string[])
+      .filter((relativePath) => lstatSync(join(bundledDir, relativePath)).isFile())
+      .map((relativePath) => {
+        const digest = createHash('sha256').update(readFileSync(join(bundledDir, relativePath), 'utf8').replace(/\r\n/g, '\n')).digest('hex');
+        return `${digest}  ${relativePath.replace(/\\/g, '/')}`;
+      })
+      .sort();
+  }
+
+  it('force-copies bundled content into an existing OMC-managed skill directory', async () => {
     const targetDir = skillTarget(COLLIDING_SKILL);
     mkdirSync(targetDir, { recursive: true });
-    writeFileSync(join(targetDir, 'SKILL.md'), 'stale bundled content\n');
+    const staleContent = 'stale bundled content\n';
+    writeFileSync(join(targetDir, '.omc-managed'), `omc-managed\n${createHash('sha256').update(staleContent).digest('hex')}  SKILL.md\n`);
+    writeFileSync(join(targetDir, 'SKILL.md'), staleContent);
     writeFileSync(join(targetDir, 'stale-user-file.txt'), 'preserved by directory merge\n');
 
     const { result } = await installBundledSkills();
-    const { getRuntimePackageRoot } = await freshInstaller();
     const bundledContent = readFileSync(
       join(getRuntimePackageRoot(), 'skills', COLLIDING_SKILL, 'SKILL.md'),
       'utf8',
@@ -146,7 +165,54 @@ describe('install() bundled skill destination collisions', () => {
     expect(result.success).toBe(true);
     expect(result.installedSkills).toContain(`${COLLIDING_SKILL}/SKILL.md`);
     expect(readFileSync(join(targetDir, 'SKILL.md'), 'utf8')).toBe(bundledContent);
-    expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+    expect(readFileSync(join(targetDir, 'stale-user-file.txt'), 'utf8')).toBe('preserved by directory merge\n');
+    expect(markerEntries(join(targetDir, '.omc-managed'))).toEqual(bundledMarkerEntries(join(getRuntimePackageRoot(), 'skills', COLLIDING_SKILL)));
+  });
+
+  it('replaces a read-only OMC-owned file with stale content and restores the bundled mode', async () => {
+    const { chmodSync, statSync } = await import('node:fs');
+    const targetDir = skillTarget(COLLIDING_SKILL);
+    mkdirSync(targetDir, { recursive: true });
+    const staleContent = 'stale read-only bundled content\n';
+    writeFileSync(join(targetDir, '.omc-managed'), `omc-managed\n${createHash('sha256').update(staleContent).digest('hex')}  SKILL.md\n`);
+    writeFileSync(join(targetDir, 'SKILL.md'), staleContent);
+    chmodSync(join(targetDir, 'SKILL.md'), 0o444);
+
+    const { result } = await installBundledSkills();
+    const bundledPath = join(getRuntimePackageRoot(), 'skills', COLLIDING_SKILL, 'SKILL.md');
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(targetDir, 'SKILL.md'), 'utf8')).toBe(readFileSync(bundledPath, 'utf8'));
+    expect(statSync(join(targetDir, 'SKILL.md')).mode & 0o777).toBe(statSync(bundledPath).mode & 0o777);
+  });
+
+  it('skips a user-owned skill directory byte-for-byte and warns', async () => {
+    const targetDir = skillTarget(COLLIDING_SKILL);
+    const userContent = 'user-owned skill, not the bundled copy\n';
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(join(targetDir, 'SKILL.md'), userContent);
+
+    const { result, logs } = await installBundledSkills();
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(targetDir, 'SKILL.md'), 'utf8')).toBe(userContent);
+    expect(existsSync(join(targetDir, '.omc-managed'))).toBe(false);
+    expect(result.installedSkills).not.toContain(`${COLLIDING_SKILL}/SKILL.md`);
+    expect(existsSync(join(configDir, '.omc-backups'))).toBe(false);
+    expectCollisionWarning(logs, targetDir);
+  });
+
+  it('adds only the marker when the skill directory already matches the bundled copy', async () => {
+    await installBundledSkills();
+    const targetDir = skillTarget(COLLIDING_SKILL);
+    rmSync(join(targetDir, '.omc-managed'));
+
+    const { result, logs } = await installBundledSkills();
+
+    expect(result.success).toBe(true);
+    expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
+    expect(logs.split('\n').some(line => line.includes('Backed up'))).toBe(false);
+    expect(markerEntries(join(targetDir, '.omc-managed'))).toEqual(bundledMarkerEntries(join(getRuntimePackageRoot(), 'skills', COLLIDING_SKILL)));
   });
 
   it('provisions the shared script helpers so copied standalone skill scripts run', async () => {
@@ -195,8 +261,6 @@ describe('install() bundled skill destination collisions', () => {
     symlinkSync(external, join(libDir, 'state-root.mjs'));
 
     const { result } = await installBundledSkills();
-    const { getRuntimePackageRoot } = await freshInstaller();
-
     expect(result.success).toBe(true);
     expect(lstatSync(join(libDir, 'state-root.mjs')).isSymbolicLink()).toBe(false);
     expect(readFileSync(external, 'utf8')).toBe('user-owned helper target\n');
@@ -205,10 +269,41 @@ describe('install() bundled skill destination collisions', () => {
     );
   });
 
+  it('provisions every module that the copied skill scripts import', async () => {
+    const { result } = await installBundledSkills();
+    expect(result.success).toBe(true);
+
+    const relativeImport = /(?:^\s*(?:(?:import|export)\b[^'"]*?\bfrom|import|\}\s*from)\s*|\bimport\(\s*)['"](\.{1,2}\/[^'"]+)['"]/gm;
+    const skillsDir = join(configDir, 'skills');
+    const pending = readdirSync(skillsDir, { recursive: true, encoding: 'utf8' })
+      .filter((file) => /\.(?:mjs|cjs|js)$/.test(file))
+      .map((file) => join(skillsDir, file));
+    const seen = new Set(pending);
+    const missing: string[] = [];
+    for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
+      for (const [, specifier] of readFileSync(file, 'utf8').matchAll(relativeImport)) {
+        const target = join(dirname(file), specifier);
+        if (!existsSync(target)) {
+          missing.push(`${relative(configDir, file)} -> ${specifier}`);
+        } else if (!seen.has(target)) {
+          seen.add(target);
+          pending.push(target);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+
+    const draft = join(configDir, 'draft.md');
+    writeFileSync(draft, '## Summary\n');
+    const lint = spawnSync(process.execPath, [join(skillsDir, 'issue-create', 'scripts', 'diag.mjs'), '--lint-draft', draft], {
+      encoding: 'utf8',
+    });
+    expect(lint.stderr).toBe('');
+    expect(lint.stdout).toContain('missing: ');
+  });
+
   it('records the installed package root beside the standalone script helpers', async () => {
     const { result } = await installBundledSkills();
-    const { getRuntimePackageRoot } = await freshInstaller();
-
     expect(result.success).toBe(true);
     const record = join(configDir, 'scripts', 'lib', 'omc-package-root.json');
     expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({ packageRoot: getRuntimePackageRoot() });
@@ -223,8 +318,6 @@ describe('install() bundled skill destination collisions', () => {
     symlinkSync(external, record);
 
     const { result } = await installBundledSkills();
-    const { getRuntimePackageRoot } = await freshInstaller();
-
     expect(result.success).toBe(true);
     expect(lstatSync(record).isSymbolicLink()).toBe(false);
     expect(readFileSync(external, 'utf8')).toBe('user-owned record target\n');

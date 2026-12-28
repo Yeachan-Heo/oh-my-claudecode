@@ -1,10 +1,27 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { existsSync } from 'fs';
 import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { teamCommand, parseTeamArgs, buildStartupTasks, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
+import { teamCommand, parseTeamArgs, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
+
+const autoMergeMocks = vi.hoisted(() => ({
+  startTeamV2: vi.fn(),
+  monitorTeamV2: vi.fn(),
+  handOffAutoMergeService: vi.fn(),
+}));
+
+// Only the three runtime calls the start path makes are replaced; the rest of the module stays real.
+vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/runtime-v2.js')>();
+  return {
+    ...actual,
+    startTeamV2: autoMergeMocks.startTeamV2,
+    monitorTeamV2: autoMergeMocks.monitorTeamV2,
+    handOffAutoMergeService: autoMergeMocks.handOffAutoMergeService,
+  };
+});
 
 /** Helper: capture console.log output during a callback */
 async function captureLog(fn: () => Promise<void>): Promise<string[]> {
@@ -36,6 +53,82 @@ async function initTeamState(teamName: string, wd: string): Promise<void> {
     tmux_session: 'test-session:0',
   }));
 }
+
+/** Env the auto-merge start path reads; cleared for each test and restored after it. */
+function autoMergeEnvNames(): string[] {
+  return [
+    'OMC_TEAMS_AUTO_MERGE',
+    'OMC_TEAM_WORKER',
+    'OMX_TEAM_WORKER',
+    'OMC_RUNTIME_V2',
+    ...Object.keys(process.env).filter(name => name.startsWith('OMC_SPEND_CEILING_')),
+  ];
+}
+
+describe('omc team --auto-merge hand-off', () => {
+  const FAKE_RUNTIME = {
+    teamName: 'auto-merge-team',
+    sessionName: 'auto-merge-session',
+    instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    config: { worker_count: 1 },
+    startupFailures: [],
+  };
+  let wd: string;
+  let previousCwd: string;
+  let previousEnv: Map<string, string | undefined>;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(async () => {
+    wd = await mkdtemp(join(tmpdir(), 'omc-team-auto-merge-'));
+    execFileSync('git', ['init', '-q'], { cwd: wd, stdio: 'pipe' });
+    execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/feature/auto-merge'], { cwd: wd, stdio: 'pipe' });
+    previousCwd = process.cwd();
+    process.chdir(wd);
+    previousEnv = new Map();
+    for (const name of autoMergeEnvNames()) {
+      previousEnv.set(name, process.env[name]);
+      delete process.env[name];
+    }
+    autoMergeMocks.startTeamV2.mockResolvedValue(FAKE_RUNTIME);
+    autoMergeMocks.monitorTeamV2.mockResolvedValue(null);
+    autoMergeMocks.handOffAutoMergeService.mockResolvedValue({ ready: true });
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    for (const [name, value] of previousEnv) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    vi.clearAllMocks();
+    await rm(wd, { recursive: true, force: true }).catch(() => {});
+    process.exitCode = 0;
+  });
+
+  it('hands the auto-merge service off once, with the team name, cwd, and instance id', async () => {
+    await teamCommand(['1:claude', 'fix login bug', '--auto-merge']);
+
+    expect(autoMergeMocks.handOffAutoMergeService).toHaveBeenCalledTimes(1);
+    expect(autoMergeMocks.handOffAutoMergeService).toHaveBeenCalledWith(
+      FAKE_RUNTIME.teamName,
+      process.cwd(),
+      FAKE_RUNTIME.instanceId,
+    );
+    expect(process.exitCode ?? 0).toBe(0);
+  });
+
+  it('does not hand off the auto-merge service without --auto-merge', async () => {
+    await teamCommand(['1:claude', 'fix login bug']);
+
+    expect(autoMergeMocks.startTeamV2).toHaveBeenCalledTimes(1);
+    expect(autoMergeMocks.handOffAutoMergeService).not.toHaveBeenCalled();
+  });
+});
 
 describe('team state from a subdirectory of the repository root', () => {
   it('a name occupied at the repository root is not offered when the team is named from a subdirectory', async () => {
@@ -774,54 +867,82 @@ describe('parseTeamArgs comma-separated multi-type specs', () => {
   it('throws on total count exceeding maximum', () => {
     expect(() => parseTeamArgs(['15:codex,10:gemini', 'big task'])).toThrow('exceeds maximum');
   });
+
+  it('uses the configured default agent type for a bare count and a role-only spec', () => {
+    const bare = parseTeamArgs(['3', 'draft launch plan'], 'codex');
+    expect(bare.workerCount).toBe(3);
+    expect(bare.agentTypes).toEqual(['codex', 'codex', 'codex']);
+
+    const roleOnly = parseTeamArgs(['2:architect', 'draft launch plan'], 'codex');
+    expect(roleOnly.agentTypes).toEqual(['codex', 'codex']);
+    expect(roleOnly.role).toBe('architect');
+    expect(roleOnly.workerSpecs).toEqual([
+      { agentType: 'codex', role: 'architect' },
+      { agentType: 'codex', role: 'architect' },
+    ]);
+
+    const comma = parseTeamArgs(['1,1:gemini', 'draft launch plan'], 'codex');
+    expect(comma.agentTypes).toEqual(['codex', 'gemini']);
+  });
+
+  it('keeps an explicit agent type over the configured default', () => {
+    const parsed = parseTeamArgs(['2:claude', 'draft launch plan'], 'codex');
+    expect(parsed.agentTypes).toEqual(['claude', 'claude']);
+  });
+
+  it('keeps claude for a bare count when no default agent type is given', () => {
+    const parsed = parseTeamArgs(['2', 'draft launch plan']);
+    expect(parsed.agentTypes).toEqual(['claude', 'claude']);
+  });
 });
 
 
-describe('buildStartupTasks', () => {
-  it('adds owner-aware fanout for explicit per-worker roles', () => {
-    const parsed = parseTeamArgs(['1:codex:architect,1:gemini:writer', 'draft launch plan']);
-    expect(buildStartupTasks(parsed)).toEqual([
+describe('buildTeamLaunchTasks per-worker fanout', () => {
+  const launchTasks = (args: string[]) => {
+    const parsed = parseTeamArgs(args);
+    return buildTeamLaunchTasks(parsed, splitTaskString(parsed.task), parsed.workerCount);
+  };
+
+  it('labels each subject with its explicit per-worker role', () => {
+    expect(launchTasks(['1:codex:architect,1:gemini:writer', 'draft launch plan'])).toEqual([
       {
         subject: 'Worker 1 (architect): draft launch plan',
         description: 'draft launch plan',
         owner: 'worker-1',
+        role: 'architect',
       },
       {
         subject: 'Worker 2 (writer): draft launch plan',
         description: 'draft launch plan',
         owner: 'worker-2',
+        role: 'writer',
       },
     ]);
   });
 
-  it('keeps simple fanout unchanged when no explicit roles are provided', () => {
-    const parsed = parseTeamArgs(['2:codex', 'fix tests']);
-    expect(buildStartupTasks(parsed)).toEqual([
-      { subject: 'Worker 1: fix tests', description: 'fix tests' },
-      { subject: 'Worker 2: fix tests', description: 'fix tests' },
+  it('gives a narrow role-free task owners and no role or delegation plan', () => {
+    expect(launchTasks(['2:codex', 'fix tests'])).toEqual([
+      { subject: 'Worker 1: fix tests', description: 'fix tests', owner: 'worker-1' },
+      { subject: 'Worker 2: fix tests', description: 'fix tests', owner: 'worker-2' },
     ]);
   });
 
-  it('attaches delegation evidence guard plans for broad startup tasks', () => {
-    const parsed = parseTeamArgs(['2:codex', 'investigate flaky runtime behavior']);
-    expect(buildStartupTasks(parsed)).toEqual([
+  it('attaches delegation evidence guard plans for broad tasks', () => {
+    const guard = expect.objectContaining({
+      mode: 'auto',
+      required_parallel_probe: true,
+      skip_allowed_reason_required: true,
+    });
+    expect(launchTasks(['2:codex', 'investigate flaky runtime behavior'])).toEqual([
       expect.objectContaining({
         subject: 'Worker 1: investigate flaky runtime behavior',
         description: 'investigate flaky runtime behavior',
-        delegation: expect.objectContaining({
-          mode: 'auto',
-          required_parallel_probe: true,
-          skip_allowed_reason_required: true,
-        }),
+        delegation: guard,
       }),
       expect.objectContaining({
         subject: 'Worker 2: investigate flaky runtime behavior',
         description: 'investigate flaky runtime behavior',
-        delegation: expect.objectContaining({
-          mode: 'auto',
-          required_parallel_probe: true,
-          skip_allowed_reason_required: true,
-        }),
+        delegation: guard,
       }),
     ]);
   });

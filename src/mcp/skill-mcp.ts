@@ -5,7 +5,8 @@
  *
  * Declarations come from the builtin skills, from the user's skills (CLAUDE_CONFIG_DIR/skills) and from the project's
  * skills (.omc/skills, .claude/skills). A project skill is used only with OMC_TRUST_PROJECT_TOOLS=1 and project skills
- * trusted (OMC_TRUST_PROJECT_SKILLS not 0 or false).
+ * trusted (OMC_TRUST_PROJECT_SKILLS not 0 or false). disableProjectSkills skips project skills even then, and disableRemoteMcp
+ * refuses http and sse servers before they are dialed.
  */
 
 import { existsSync, readFileSync } from 'fs';
@@ -28,6 +29,7 @@ import {
 } from './skill-mcp-oauth.js';
 import type { SkillMcpConfig, SkillMcpServerConfig } from '../features/builtin-skills/types.js';
 import { trustProjectSkills } from '../hooks/learner/constants.js';
+import { getSecurityConfig, isRemoteMcpDisabled } from '../lib/security-config.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { childEnv } from '../utils/windows-search.js';
 import { getProjectOmcDir } from '../lib/worktree-paths.js';
@@ -123,7 +125,7 @@ function projectSkillsDirs(cwd: string): string[] {
  * has the name, the error says so.
  */
 export function skillMcpServers(skill: string, cwd: string = process.cwd()): SkillMcpConfig {
-  const projectTrusted = process.env.OMC_TRUST_PROJECT_TOOLS === '1' && trustProjectSkills();
+  const projectTrusted = process.env.OMC_TRUST_PROJECT_TOOLS === '1' && trustProjectSkills(cwd);
   let skippedProject = false;
   for (const dir of projectSkillsDirs(cwd)) {
     const metadata = skillFileMetadata(dir, skill);
@@ -142,7 +144,9 @@ export function skillMcpServers(skill: string, cwd: string = process.cwd()): Ski
   if (builtinServers) return builtinServers;
   if (skippedProject) {
     throw new LocalError(
-      `project skill not trusted: ${skill} (set OMC_TRUST_PROJECT_TOOLS=1 to use the MCP servers of project skills)`,
+      getSecurityConfig(cwd).disableProjectSkills
+        ? `project skill not used: ${skill} (disableProjectSkills is set)`
+        : `project skill not trusted: ${skill} (set OMC_TRUST_PROJECT_TOOLS=1 to use the MCP servers of project skills)`,
     );
   }
   throw new LocalError(`no skill named ${skill} declares MCP servers`);
@@ -151,7 +155,14 @@ export function skillMcpServers(skill: string, cwd: string = process.cwd()): Ski
 function resolveServer(skill: string, server: string): SkillMcpServerConfig {
   const servers = skillMcpServers(skill);
   if (!Object.hasOwn(servers, server)) throw new LocalError(`skill ${skill} has no MCP server ${server}`);
-  return servers[server];
+  const config = servers[server];
+  // A http or sse server is a connection out, so it is refused here, before any transport is created.
+  if (config.type !== 'stdio' && isRemoteMcpDisabled()) {
+    throw new LocalError(
+      `skill ${skill} server ${server} is a remote ${config.type} server, and remote MCP servers are disabled (disableRemoteMcp); nothing was connected.`,
+    );
+  }
+  return config;
 }
 
 /** The environment of a stdio server: only PATH and HOME from this process, then the variables the skill lists. */
@@ -373,10 +384,28 @@ const skillMcpListTool: ToolDef = {
     if (!parsed.success) return invalidArgs(parsed.error);
     const { skill, server } = parsed.data;
     try {
-      const listed = await withServer(skill, server, (client) =>
-        client.listTools(undefined, { timeout: LIST_LIMIT_MS }),
-      );
-      const tools = listed.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+      const tools = await withServer(skill, server, async (client) => {
+        // The listing budget starts once the connection is ready, so startup retries do not consume it.
+        const deadline = Date.now() + LIST_LIMIT_MS;
+        const remaining = (): number => {
+          const ms = deadline - Date.now();
+          if (ms <= 0) throw new Error(`no answer within ${LIST_LIMIT_MS / 1000} s`);
+          return ms;
+        };
+        const listed: Array<{ name: string; description?: string; inputSchema: unknown }> = [];
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined;
+        do {
+          const page = await client.listTools(cursor === undefined ? undefined : { cursor }, { timeout: remaining() });
+          listed.push(...page.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })));
+          cursor = page.nextCursor;
+          if (cursor) {
+            if (seenCursors.has(cursor)) throw new Error('listTools returned a repeated cursor');
+            seenCursors.add(cursor);
+          }
+        } while (cursor);
+        return listed;
+      });
       const text = JSON.stringify({ tools }, null, 2);
       return { content: [{ type: 'text', text: frameServerResult(text, 'skill_mcp_list') }] };
     } catch (error) {

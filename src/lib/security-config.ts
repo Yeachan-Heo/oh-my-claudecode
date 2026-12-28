@@ -201,7 +201,11 @@ export function isRemoteMcpDisabled(): boolean {
   return getSecurityConfig().disableRemoteMcp;
 }
 
-/** Convenience: are external LLM providers disabled? */
-export function isExternalLLMDisabled(): boolean {
-  return getSecurityConfig().disableExternalLLM;
+/**
+ * Whether security.disableExternalLLM is set: by the process configuration (cached, as before), or with `projectDir`
+ * by the project file of that directory.
+ */
+export function isExternalLLMDisabled(projectDir?: string): boolean {
+  if (getSecurityConfig().disableExternalLLM) return true;
+  return projectDir !== undefined && getSecurityConfig(projectDir).disableExternalLLM;
 }

@@ -9,6 +9,8 @@ import { getProcessStartIdentitySync } from '../platform/process-utils.js';
 import { afterAll, describe, expect, it } from 'vitest';
 import { copyHookLibDir } from './helpers/hook-lib.js';
 import { isUnderspecifiedForExecution } from '../hooks/keyword-detector/index.js';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+import { answerAsk, captureAsk, sharedProjectDir, stampAskOwner } from '../../scripts/lib/wishlist.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const NODE = process.execPath;
@@ -17,6 +19,8 @@ const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'keyword-detector-template-'));
 const TEMPLATE_PATH = join(TEMPLATE_ROOT, 'hooks', 'keyword-detector.mjs');
 copyHookLibDir(join(TEMPLATE_ROOT, 'hooks', 'lib'));
 cpSync(join(root, 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), { recursive: true });
+// The standalone install places bundled skills at <config>/skills, two levels above hooks/lib.
+cpSync(join(root, 'skills'), join(TEMPLATE_ROOT, 'skills'), { recursive: true });
 provisionStandaloneStateLockBridge(root, join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
 afterAll(() => rmSync(TEMPLATE_ROOT, { recursive: true, force: true }));
 
@@ -1766,6 +1770,25 @@ describe('keyword-detector.mjs #4551 regression tests', () => {
         rmSync(cwd, { recursive: true, force: true });
       }
     });
+
+    it('keeps a /ralph that leads only after inline code is removed awaiting confirmation', () => {
+      // Keyword detection reads the prompt without the inline code and finds ralph;
+      // the confirmation is read from the raw prompt, which does not start with the command.
+      const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralph-inline-code-'));
+      const sessionId = 'session-ralph-inline-code-confirmation';
+      try {
+        execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+
+        runKeywordDetector('`reference.txt` /ralph fix this in src/app.ts', cwd, sessionId);
+
+        const state = readRalphState(cwd, sessionId);
+        expect(state).not.toBeNull();
+        expect(state!.awaiting_confirmation).toBe(true);
+        expect(state!.invocation_source).toBeUndefined();
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    });
   });
 });
 
@@ -1911,7 +1934,10 @@ const PROSE_AFTER_DECLARATION_WORD = [
   'of', 'for', 'us', 'that', 'these', 'those', 'your', 'my', 'our', 'in', 'on', 'with', 'at', 'by', 'from', 'is', 'are', 'and', 'or', 'you', 'we', 'about',
 ];
 
-describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
+describe.each([
+  ['script', SCRIPT_PATH],
+  ['template', TEMPLATE_PATH],
+])('%s keyword-detector: ralph RALPLAN gate (issue #997)', (_label, detectorPath) => {
   function ralphStatePresent(cwd: string, sessionId: string): boolean {
     return existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'));
   }
@@ -1924,7 +1950,7 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
         mkdirSync(join(cwd, '.claude'));
         writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ keywordDetector: { disabled } }));
       }
-      const context = runKeywordDetector(prompt, cwd, sessionId).hookSpecificOutput?.additionalContext ?? '';
+      const context = runKeywordDetector(prompt, cwd, sessionId, {}, detectorPath).hookSpecificOutput?.additionalContext ?? '';
       return {
         context,
         ralphState: ralphStatePresent(cwd, sessionId),
@@ -1974,6 +2000,14 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(ralphState).toBe(true);
   });
 
+  it('keeps ralph for an anchored ralph prompt', () => {
+    const { context, ralphState } = detectInFreshRepo('ralph fix src/app.ts', 'session-ralph-gate-anchored');
+
+    expect(context).not.toContain('RALPLAN GATE');
+    expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(true);
+  });
+
   it('drops ultragoal from the redirect and arms no ultragoal state', () => {
     const { context, ralphState, ultragoalState } = detectInFreshRepo('ralph: run ultragoal to fix this', 'session-ralph-gate-ultragoal');
 
@@ -1981,6 +2015,19 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
     expect(ralphState).toBe(false);
     expect(ultragoalState).toBe(false);
+  });
+
+  it('does not start ultragoal for a maintenance request that only names it', () => {
+    const { context, ultragoalState } = detectInFreshRepo('rename the ultragoal settings label in src/ui.ts', 'session-ultragoal-mention');
+
+    expect(context).not.toContain('[MAGIC KEYWORD: ULTRAGOAL]');
+    expect(ultragoalState).toBe(false);
+  });
+
+  it('starts ultragoal for an explicit invocation', () => {
+    const { context } = detectInFreshRepo('use ultragoal to finish this', 'session-ultragoal-explicit');
+
+    expect(context).toContain('[MAGIC KEYWORD: ULTRAGOAL]');
   });
 
   it('keeps ralph for a backtick-quoted path, as for the same prompt without backticks', () => {
@@ -2002,7 +2049,7 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
       execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
       mkdirSync(join(cwd, '.omc'));
       writeFileSync(join(cwd, '.omc', 'config.json'), JSON.stringify({ skills: { disabled: ['ralplan'] } }));
-      const context = runKeywordDetector('ralph fix this', cwd, 'session-gate-skill-off').hookSpecificOutput?.additionalContext ?? '';
+      const context = runKeywordDetector('ralph fix this', cwd, 'session-gate-skill-off', {}, detectorPath).hookSpecificOutput?.additionalContext ?? '';
       expect(context).not.toContain('MAGIC KEYWORD');
       expect(context).not.toContain('Redirecting');
       expect(context).toContain('[RALPLAN GATE] Planning is disabled.');
@@ -2538,5 +2585,57 @@ describe('keyword-detector quota horizon (OMC_QUOTA_HORIZON=1)', () => {
     const cwd = quotaFixture();
     writeHudCache(cwd, 's1', 95, 42);
     expect(contextOf(runKeywordDetector('hello there', cwd, 's1', {}))).toBe('');
+  });
+});
+
+describe('keyword-detector Polish paths and quotes', () => {
+  it('strips a path with Polish letters in its directories and file name, so a mode word in the name starts nothing', () => {
+    const output = runKeywordDetector('Otwórz docs/zażółć/deepanalyze.md');
+    const context = output.hookSpecificOutput?.additionalContext ?? '';
+
+    expect(context).not.toContain('<analyze-mode>');
+  });
+
+  it('does not start a mode for a command quoted with the Polish low-high quotation marks', () => {
+    const output = runKeywordDetector('Please fix the typo in „запусти ralph”');
+    const context = output.hookSpecificOutput?.additionalContext ?? '';
+
+    expect(context).not.toContain('[MAGIC KEYWORD');
+  });
+});
+
+describe('keyword-detector hand-over of an answer with a systemMessage', () => {
+  it('keeps the systemMessage when an answer to an agent question is handed over', async () => {
+    const sessionId = 'session-ask-systemmessage';
+    const project = mkdtempSync(join(tmpdir(), 'keyword-detector-ask-project-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'keyword-detector-ask-state-'));
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'pipe' });
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ taskSizeDetection: { enabled: true } }));
+
+      // The hook resolves the same root: the inline resolver with OMC_STATE_DIR set (CLAUDE_PLUGIN_ROOT is empty in the hook run).
+      process.env.OMC_STATE_DIR = stateDir;
+      const omcRoot = await resolveOmcStateRoot(sharedProjectDir(project), true);
+      const { ask_id: askId } = captureAsk(omcRoot, { question: 'Keep the old API?', assumption: 'Keep it; the change is additive' }) as { ask_id: string };
+      stampAskOwner(omcRoot, askId, { session_id: sessionId, agent_id: null });
+      answerAsk(omcRoot, askId, 'Keep it.');
+
+      // A muted slash prints its task-size note as systemMessage through a console.log wrapper, which must survive the answer hand-over.
+      const output = runKeywordDetector('/autopilot fix the typo in the README', project, sessionId, {
+        OMC_STATE_DIR: stateDir,
+        OMC_WISHLIST: '1',
+        OMC_SLASH_SEED_AFTER_FILTERS: '1',
+      }) as { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };
+
+      expect(output.hookSpecificOutput?.additionalContext).toContain('[OMC ANSWERS]');
+      expect(output.systemMessage).toContain('[TASK-SIZE: SMALL] /autopilot runs as a skill');
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      rmSync(project, { recursive: true, force: true });
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 });

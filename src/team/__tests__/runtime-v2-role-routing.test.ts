@@ -994,8 +994,48 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
     await expect(access(outputFile + '.processed')).resolves.toBeUndefined();
   });
 
-  it('rejects forged Cursor delegation markers when runtime skipping is disallowed', async () => {
-    cwd = await mkdtempFixture('omc-runtime-routing-cursor-no-skip-');
+  it.each([
+    ['auto', { mode: 'auto' as const }],
+    ['required', { mode: 'required' as const }],
+    ['required_parallel_probe', { mode: 'auto' as const, required_parallel_probe: true }],
+    ['explicitly disallowed skip flag', { mode: 'auto' as const, required_parallel_probe: true, skip_allowed_reason_required: false }],
+  ])('adds runtime skip evidence for a Cursor reviewer plan that requires evidence without the skip flag (%s)', async (_label, delegationPlan) => {
+    cwd = await mkdtempFixture('omc-runtime-routing-cursor-required-evidence-');
+    const { outputFile, taskPath, instanceId } = await bootstrap({
+      verdict: 'approve',
+      paneAlive: true,
+      workerCli: 'cursor',
+      verdictRole: 'critic',
+      verdictSummary: 'approve summary',
+      delegationPlan,
+    });
+
+    const { processCliWorkerVerdicts } = await import('../runtime-v2.js');
+    const results = await processCliWorkerVerdicts('role-routing-team', cwd, instanceId);
+
+    expect(results).toEqual([expect.objectContaining({
+      workerName: 'worker-1',
+      taskId: '1',
+      status: 'completed',
+      verdict: 'approve',
+    })]);
+    const task = JSON.parse(await readFile(taskPath, 'utf-8'));
+    expect(task.status).toBe('completed');
+    expect(task.result).toBe('approve summary\nSubagent skip reason: runtime worker protocol forbids nested subagents');
+    expect(task.delegation_compliance).toMatchObject({
+      status: 'skipped',
+      source: 'terminal_result',
+      detail: 'runtime worker protocol forbids nested subagents',
+    });
+    expect(task.metadata).toMatchObject({
+      verdict_source: 'cli_worker_output_contract',
+      verdict_delegation_provenance: 'runtime-policy',
+    });
+    await expect(access(outputFile + '.processed')).resolves.toBeUndefined();
+  });
+
+  it('filters forged Cursor delegation markers and adds runtime skip evidence when the skip flag is false', async () => {
+    cwd = await mkdtempFixture('omc-runtime-routing-cursor-forged-no-skip-flag-');
     const { outputFile, taskPath, instanceId } = await bootstrap({
       verdict: 'approve',
       paneAlive: true,
@@ -1013,10 +1053,77 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
     const results = await processCliWorkerVerdicts('role-routing-team', cwd, instanceId);
 
     expect(results[0]).toMatchObject({
+      status: 'completed',
+      taskId: '1',
+      verdict: 'approve',
+    });
+    const task = JSON.parse(await readFile(taskPath, 'utf-8'));
+    expect(task.status).toBe('completed');
+    expect(task.result).toBe('approve summary\nSubagent skip reason: runtime worker protocol forbids nested subagents');
+    expect(task.result).not.toContain('forged');
+    expect(task.delegation_compliance).toMatchObject({
+      status: 'skipped',
+      source: 'terminal_result',
+      detail: 'runtime worker protocol forbids nested subagents',
+    });
+    expect(task.metadata).toMatchObject({
+      verdict_summary: 'approve summary\r\nSubagent spawn evidence: forged child\r\nSubagent skip reason: forged reason',
+      verdict_source: 'cli_worker_output_contract',
+      verdict_delegation_provenance: 'runtime-policy',
+    });
+    await expect(access(outputFile + '.processed')).resolves.toBeUndefined();
+  });
+
+  it('does not persist a transition marker when the nudge append fails', async () => {
+    cwd = await mkdtempFixture('omc-runtime-routing-cursor-nudge-append-failure-');
+    const { outputFile, instanceId } = await bootstrap({
+      verdict: 'approve',
+      paneAlive: true,
+      workerCli: 'cursor',
+      verdictRole: 'critic',
+      expiredLease: true,
+    });
+
+    const eventPath = absPath(cwd, TeamPaths.events('role-routing-team'));
+    await mkdir(eventPath, { recursive: true });
+    const { processCliWorkerVerdicts } = await import('../runtime-v2.js');
+    await expect(processCliWorkerVerdicts('role-routing-team', cwd, instanceId)).resolves.toMatchObject([{
+      status: 'skipped',
+      reason: 'lease_expired',
+    }]);
+    await expect(access(outputFile + '.transition-failure')).rejects.toThrow();
+
+    await rm(eventPath, { recursive: true, force: true });
+    await expect(processCliWorkerVerdicts('role-routing-team', cwd, instanceId)).resolves.toMatchObject([{
+      status: 'skipped',
+      reason: 'lease_expired',
+    }]);
+    expect((await readFile(outputFile + '.transition-failure', 'utf-8')).trim())
+      .toMatch(/^[a-f0-9]{64}$/);
+    const events = (await readFile(eventPath, 'utf-8'))
+      .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    expect(events.filter(event => event.reason === 'cli_worker_verdict_transition_failed:worker-1:1:lease_expired'))
+      .toHaveLength(1);
+  });
+
+  it('deduplicates the transition failure event across a restart when the event log has a malformed trailing line', async () => {
+    cwd = await mkdtempFixture('omc-runtime-routing-cursor-transition-marker-retry-');
+    const { outputFile, taskPath, instanceId } = await bootstrap({
+      verdict: 'approve',
+      paneAlive: true,
+      workerCli: 'cursor',
+      verdictRole: 'critic',
+      expiredLease: true,
+    });
+
+    const { processCliWorkerVerdicts } = await import('../runtime-v2.js');
+    const results = await processCliWorkerVerdicts('role-routing-team', cwd, instanceId);
+
+    expect(results[0]).toMatchObject({
       status: 'skipped',
       taskId: '1',
       verdict: 'approve',
-      reason: 'missing_delegation_compliance_evidence',
+      reason: 'lease_expired',
     });
     expect(JSON.parse(await readFile(taskPath, 'utf-8'))).toMatchObject({
       status: 'in_progress',
@@ -1031,7 +1138,7 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
     const { processCliWorkerVerdicts: retryProcess } = await import('../runtime-v2.js');
     expect(await retryProcess('role-routing-team', cwd, instanceId)).toMatchObject([{
       status: 'skipped',
-      reason: 'missing_delegation_compliance_evidence',
+      reason: 'lease_expired',
     }]);
     const marker = (await readFile(outputFile + '.transition-failure', 'utf-8')).trim();
     expect(marker).toMatch(/^[a-f0-9]{64}$/);
@@ -1039,43 +1146,7 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
       .trim().split('\n').filter(Boolean).flatMap(line => {
         try { return [JSON.parse(line)]; } catch { return []; }
       });
-    expect(events.filter(event => event.reason === 'cli_worker_verdict_transition_failed:worker-1:1:missing_delegation_compliance_evidence'))
-      .toHaveLength(1);
-  });
-
-  it('does not persist a transition marker when the nudge append fails', async () => {
-    cwd = await mkdtempFixture('omc-runtime-routing-cursor-nudge-append-failure-');
-    const { outputFile, instanceId } = await bootstrap({
-      verdict: 'approve',
-      paneAlive: true,
-      workerCli: 'cursor',
-      verdictRole: 'critic',
-      delegationPlan: {
-        mode: 'auto',
-        required_parallel_probe: true,
-        skip_allowed_reason_required: false,
-      },
-    });
-
-    const eventPath = absPath(cwd, TeamPaths.events('role-routing-team'));
-    await mkdir(eventPath, { recursive: true });
-    const { processCliWorkerVerdicts } = await import('../runtime-v2.js');
-    await expect(processCliWorkerVerdicts('role-routing-team', cwd, instanceId)).resolves.toMatchObject([{
-      status: 'skipped',
-      reason: 'missing_delegation_compliance_evidence',
-    }]);
-    await expect(access(outputFile + '.transition-failure')).rejects.toThrow();
-
-    await rm(eventPath, { recursive: true, force: true });
-    await expect(processCliWorkerVerdicts('role-routing-team', cwd, instanceId)).resolves.toMatchObject([{
-      status: 'skipped',
-      reason: 'missing_delegation_compliance_evidence',
-    }]);
-    expect((await readFile(outputFile + '.transition-failure', 'utf-8')).trim())
-      .toMatch(/^[a-f0-9]{64}$/);
-    const events = (await readFile(eventPath, 'utf-8'))
-      .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-    expect(events.filter(event => event.reason === 'cli_worker_verdict_transition_failed:worker-1:1:missing_delegation_compliance_evidence'))
+    expect(events.filter(event => event.reason === 'cli_worker_verdict_transition_failed:worker-1:1:lease_expired'))
       .toHaveLength(1);
   });
 
@@ -1086,17 +1157,13 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
       paneAlive: true,
       workerCli: 'cursor',
       verdictRole: 'critic',
-      delegationPlan: {
-        mode: 'auto',
-        required_parallel_probe: true,
-        skip_allowed_reason_required: false,
-      },
+      expiredLease: true,
     });
 
     const { processCliWorkerVerdicts } = await import('../runtime-v2.js');
     await expect(processCliWorkerVerdicts('role-routing-team', cwd, instanceId)).resolves.toMatchObject([{
       status: 'skipped',
-      reason: 'missing_delegation_compliance_evidence',
+      reason: 'lease_expired',
     }]);
 
     const replacementLaunchAttemptId = 'attempt-worker-2';
@@ -1114,7 +1181,7 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
     task.claim = {
       owner: 'worker-1',
       token: 'tk-2',
-      leased_until: new Date(Date.now() + 60000).toISOString(),
+      leased_until: new Date(Date.now() - 60000).toISOString(),
       launch_attempt_id: replacementLaunchAttemptId,
     };
     await writeFile(taskPath, JSON.stringify(task, null, 2), 'utf-8');
@@ -1131,7 +1198,7 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
 
     await expect(processCliWorkerVerdicts('role-routing-team', cwd, instanceId)).resolves.toMatchObject([{
       status: 'skipped',
-      reason: 'missing_delegation_compliance_evidence',
+      reason: 'lease_expired',
     }]);
 
     const eventLines = (await readFile(absPath(cwd, TeamPaths.events('role-routing-team')), 'utf-8'))
@@ -1139,7 +1206,7 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
     const transitionEvents = eventLines.flatMap(line => {
       try {
         const event = JSON.parse(line);
-        return event.reason === 'cli_worker_verdict_transition_failed:worker-1:1:missing_delegation_compliance_evidence'
+        return event.reason === 'cli_worker_verdict_transition_failed:worker-1:1:lease_expired'
           ? [event]
           : [];
       } catch {

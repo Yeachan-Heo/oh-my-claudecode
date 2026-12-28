@@ -106,8 +106,9 @@ psm_parse_ref() {
         # Detect repo from current directory
         if git rev-parse --git-dir > /dev/null 2>&1; then
             local remote_url=$(git remote get-url origin 2>/dev/null)
-            if [[ "$remote_url" =~ github\.com[:/]([^/]+)/([^/.]+) ]]; then
-                repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+            # Repository names may contain dots; only the .git suffix is dropped.
+            if [[ "$remote_url" =~ github\.com[:/]([^/]+)/([^/]+) ]]; then
+                repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
                 local_path=$(git rev-parse --show-toplevel)
                 alias=$(psm_find_alias_for_repo "$repo")
             fi

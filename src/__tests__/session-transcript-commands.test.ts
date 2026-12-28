@@ -10,6 +10,7 @@ import { sessionUsageCommand } from '../cli/commands/session-usage.js';
 import { sessionCompareCommand } from '../cli/commands/session-compare.js';
 import { sessionExportCommand } from '../cli/commands/session-export.js';
 import { readTranscript } from '../../scripts/lib/transcript-reader.mjs';
+import { readUsageRows, scanSessionUsage, sumRows } from '../../scripts/lib/usage-ledger.mjs';
 
 // A mode change is faked: a test may run as root, where chmod never fails, so fchmod fails on request.
 const fsFault = vi.hoisted(() => ({ fchmod: false }));
@@ -46,12 +47,17 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-session-commands-'));
   process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
   process.env.OMC_STATE_DIR = join(root, 'omc-state');
+  delete process.env.OMC_PRICING_FILE;
+  // A missing file by default, so a developer's own profiles file never reaches these tests.
+  process.env.OMC_PROVIDER_PROFILES_FILE = join(root, 'providers.jsonc');
   projectDir = join(root, 'claude', 'projects', encodeProjectPath(repoRoot));
 });
 
 afterEach(() => {
   delete process.env.CLAUDE_CONFIG_DIR;
   delete process.env.OMC_STATE_DIR;
+  delete process.env.OMC_PRICING_FILE;
+  delete process.env.OMC_PROVIDER_PROFILES_FILE;
   // Windows can throw ENOTEMPTY on rmdir while handles linger; retry as the other session suites do.
   rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
@@ -68,7 +74,7 @@ function prompt(sessionId: string, ts: string, value: string): Row {
 }
 
 interface AssistantOptions {
-  usage?: Record<string, number>;
+  usage?: Record<string, unknown>;
   model?: string;
   isSidechain?: boolean;
 }
@@ -311,6 +317,10 @@ describe('omc session turns', () => {
 
 const USAGE_A = { input_tokens: 10, output_tokens: 5, cache_creation_input_tokens: 2, cache_read_input_tokens: 100 };
 
+function attachmentRow(sessionId: string, ts: string, attachment: Record<string, unknown>): Row {
+  return { type: 'attachment', sessionId, cwd: repoRoot, timestamp: ts, attachment };
+}
+
 function usageRows(sessionId = SESSION): Row[] {
   return [
     prompt(sessionId, '2026-03-09T10:00:00.000Z', 'count tokens'),
@@ -340,6 +350,38 @@ interface UsageTotalsJson {
 
 interface UsageJson {
   sessions: Array<{ sessionId: string; models: Record<string, UsageTotalsJson>; subagents: UsageTotalsJson | null }>;
+}
+
+interface CostJson {
+  models: Record<string, number | null>;
+  subagents: Record<string, { tokens: UsageTotalsJson; usd: number | null }>;
+  providers: Record<string, string>;
+  total: number;
+  partial: boolean;
+}
+
+// The cost of the first session of a --cost JSON run: null when the session has no usage rows.
+function firstCostOf(logger: Logger): CostJson | null {
+  return (JSON.parse(String(logger.log.mock.calls[0][0])) as { sessions: Array<{ cost: CostJson | null }> }).sessions[0].cost;
+}
+
+// Points OMC_PRICING_FILE at a pricing file of the given prices (model -> rates per million tokens).
+function pricingFileOf(prices: Record<string, unknown>): void {
+  const file = join(root, 'prices.json');
+  writeFileSync(file, JSON.stringify(prices), 'utf-8');
+  process.env.OMC_PRICING_FILE = file;
+}
+
+// Points OMC_PROVIDER_PROFILES_FILE at a profiles file with the given text.
+function profilesFileOf(text: string): void {
+  const file = join(root, 'providers.jsonc');
+  writeFileSync(file, text, 'utf-8');
+  process.env.OMC_PROVIDER_PROFILES_FILE = file;
+}
+
+// Everything the command printed, on either stream.
+function outputOf(logger: Logger): string {
+  return [...logger.log.mock.calls, ...logger.error.mock.calls].map((call) => String(call[0])).join('\n');
 }
 
 describe('omc session usage', () => {
@@ -474,6 +516,314 @@ describe('omc session usage', () => {
     const logger = newLogger();
     expect(await sessionUsageCommand({ session: SESSION, since: 'soon', workingDirectory: repoRoot }, logger)).toBe(1);
     expect(logger.error.mock.calls[0][0]).toContain('Invalid --since');
+  });
+
+  it('keeps the last row of a repeated message id, in usage and in compare', async () => {
+    const tokensWithOutput = (output: number) => ({ input_tokens: 10, output_tokens: output, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 });
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'count'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'same', [text('draft')], { usage: tokensWithOutput(1) }),
+      assistant(SESSION, '2026-03-09T10:00:02.000Z', 'same', [text('final')], { usage: tokensWithOutput(50) }),
+    ]);
+    writeJsonl(join(projectDir, 'session-b.jsonl'), [prompt('session-b', '2026-03-09T10:00:00.000Z', 'b one')]);
+
+    const usageLogger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true }, usageLogger)).toBe(0);
+    const parsed = JSON.parse(String(usageLogger.log.mock.calls[0][0])) as UsageJson;
+    expect(parsed.sessions[0].models['model-a'].output_tokens).toBe(50);
+
+    const compareLogger = newLogger();
+    expect(await sessionCompareCommand(SESSION, 'session-b', { workingDirectory: repoRoot, json: true }, compareLogger)).toBe(0);
+    const rows = (JSON.parse(String(compareLogger.log.mock.calls[0][0])) as { rows: Array<{ metric: string; a: number }> }).rows;
+    expect(rows.find((row) => row.metric === 'tokens')?.a).toBe(60);
+  });
+
+  it('totals equal scanSessionUsage plus sumRows on the same transcripts', async () => {
+    const transcript = join(projectDir, `${SESSION}.jsonl`);
+    writeJsonl(transcript, usageRows());
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-scan1.jsonl'), [
+      assistant(SESSION, '2026-03-09T10:00:07.000Z', 's1', [text('sub')], {
+        isSidechain: true, model: 'model-c', usage: { input_tokens: 3, output_tokens: 1, cache_creation_input_tokens: 2, cache_read_input_tokens: 4 },
+      }),
+      assistant(SESSION, '2026-03-09T10:00:08.000Z', 's1', [text('sub again')], {
+        isSidechain: true, model: 'model-c', usage: { input_tokens: 3, output_tokens: 9, cache_creation_input_tokens: 2, cache_read_input_tokens: 4 },
+      }),
+    ]);
+    const stateRoot = join(root, 'ledger');
+    expect(scanSessionUsage({ stateRoot, key: SESSION, transcriptPath: transcript })).not.toBeNull();
+    const ledger = sumRows(readUsageRows(stateRoot, { key: SESSION }));
+
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true }, logger)).toBe(0);
+    const session = (JSON.parse(String(logger.log.mock.calls[0][0])) as UsageJson).sessions[0];
+    const totals = [...Object.values(session.models), ...(session.subagents ? [session.subagents] : [])];
+    const sum = (field: keyof UsageTotalsJson): number => totals.reduce((acc, item) => acc + item[field], 0);
+    expect(sum('input_tokens')).toBe(ledger.input);
+    expect(sum('output_tokens')).toBe(ledger.output);
+    expect(sum('cache_creation_input_tokens')).toBe(ledger.cacheCreation);
+    expect(sum('cache_read_input_tokens')).toBe(ledger.cacheRead);
+  });
+
+  it('prices a cache write by its TTL: the 5-minute part at the 5-minute rate, the rest at the 1-hour rate', async () => {
+    pricingFileOf({ 'model-a': { input: 2, output: 10, cacheWrite: 4, cacheWrite5m: 2.5, cacheRead: 0.1 } });
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'cache'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'c1', [text('cached')], {
+        usage: {
+          input_tokens: 1000, output_tokens: 500, cache_creation_input_tokens: 1000, cache_read_input_tokens: 2000,
+          cache_creation: { ephemeral_5m_input_tokens: 400, ephemeral_1h_input_tokens: 600 },
+        },
+      }),
+    ]);
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    // Per million tokens: 1000 input at 2, 500 output at 10, 400 writes at 2.5, 600 writes at 4, 2000 reads at 0.1.
+    // (2000 + 5000 + 1000 + 2400 + 200) / 1e6 = 0.0106
+    const cost = firstCostOf(logger) as CostJson;
+    expect(cost.models['model-a']).toBeCloseTo(0.0106, 12);
+    expect(cost.total).toBeCloseTo(0.0106, 12);
+    expect(cost.partial).toBe(false);
+  });
+
+  it('shows a model without a price as no price, never 0, and marks the total partial', async () => {
+    pricingFileOf({ 'model-a': { input: 2, output: 10, cacheWrite: 4, cacheWrite5m: 2.5, cacheRead: 0.1 } });
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    const cost = firstCostOf(logger) as CostJson;
+    expect(cost.models['model-b']).toBeNull();
+    expect(cost.partial).toBe(true);
+    // Main model-a: msg-1 (10 in at 2, 5 out at 10, 2 writes at 4, 100 reads at 0.1) = 88 and msg-2 (1 in, 2 out, 3 reads) = 22.3, per million.
+    expect(cost.models['model-a']).toBeCloseTo(0.0001103, 12);
+    // The sidechain row (1000 input at 2) is a subagent row of model-a.
+    expect(cost.subagents['model-a'].usd).toBeCloseTo(0.002, 12);
+    expect(cost.total).toBeCloseTo(0.0021103, 12);
+
+    const textLogger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, cost: true }, textLogger)).toBe(0);
+    const out = String(textLogger.log.mock.calls[0][0]);
+    expect(out).toContain('model-b: no price');
+    expect(out).toContain('partial');
+    expect(out).toContain('not a bill');
+  });
+
+  it('prices a row without tokens at 0 whatever its model, and it does not make the total partial', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'nothing'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'z1', [text('none')], {
+        model: 'model-zero', usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      }),
+    ]);
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    const cost = firstCostOf(logger) as CostJson;
+    expect(cost.models['model-zero']).toBe(0);
+    expect(cost.partial).toBe(false);
+    expect(cost.total).toBe(0);
+  });
+
+  it('prices each subagent model on its own, with its tokens', async () => {
+    pricingFileOf({ 'model-c': { input: 1, output: 5, cacheWrite: 2, cacheRead: 0.1 } });
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [prompt(SESSION, '2026-03-09T10:00:00.000Z', 'subs')]);
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-scan1.jsonl'), [
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'a1', [text('one')], {
+        isSidechain: true, model: 'model-c', usage: { input_tokens: 3, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      }),
+    ]);
+    writeJsonl(join(projectDir, SESSION, 'subagents', 'agent-scan2.jsonl'), [
+      assistant(SESSION, '2026-03-09T10:00:02.000Z', 'a2', [text('two')], {
+        isSidechain: true, model: 'model-d', usage: { input_tokens: 4, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      }),
+    ]);
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    const cost = firstCostOf(logger) as CostJson;
+    // model-c: (3 * 1 + 1 * 5) / 1e6 = 0.000008.
+    expect(cost.subagents['model-c']).toEqual({
+      tokens: { input_tokens: 3, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      usd: expect.any(Number),
+    });
+    expect(cost.subagents['model-c'].usd).toBeCloseTo(0.000008, 12);
+    expect(cost.subagents['model-d']).toEqual({
+      tokens: { input_tokens: 4, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      usd: null,
+    });
+    expect(cost.partial).toBe(true);
+    expect(cost.total).toBeCloseTo(0.000008, 12);
+  });
+
+  it('adds no cost or hookChars key to the JSON without --cost, and both with it', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const plain = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true }, plain)).toBe(0);
+    const plainSession = (JSON.parse(String(plain.log.mock.calls[0][0])) as { sessions: Array<Record<string, unknown>> }).sessions[0];
+    expect(Object.keys(plainSession).sort()).toEqual(['models', 'sessionId', 'subagents']);
+
+    const priced = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, priced)).toBe(0);
+    const pricedSession = (JSON.parse(String(priced.log.mock.calls[0][0])) as { sessions: Array<Record<string, unknown>> }).sessions[0];
+    expect(Object.keys(pricedSession).sort()).toEqual(['cost', 'hookChars', 'models', 'sessionId', 'subagents']);
+  });
+
+  it('gives cost null and says no data for a session without usage rows', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [prompt(SESSION, '2026-03-09T10:00:00.000Z', 'no tokens here')]);
+    const json = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, json)).toBe(0);
+    expect(firstCostOf(json)).toBeNull();
+
+    const textLogger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, cost: true }, textLogger)).toBe(0);
+    expect(String(textLogger.log.mock.calls[0][0])).toContain('cost: no data');
+  });
+
+  it('names the provider of a model by the one profile that names its id, a profile with two tiers of one id counting once', async () => {
+    profilesFileOf('{"profiles": {"acme": {"models": {"sonnet": {"id": "model-a"}, "opus": {"id": "model-a"}}}}}');
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    expect(firstCostOf(logger)?.providers).toMatchObject({ 'model-a': 'acme', 'model-b': 'unknown' });
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('names a model ambiguous when two profiles name its id', async () => {
+    profilesFileOf('{"profiles": {"acme": {"models": {"sonnet": {"id": "model-a"}}}, "other": {"models": {"opus": {"id": "model-a"}}}}}');
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    expect(firstCostOf(logger)?.providers).toMatchObject({ 'model-a': 'ambiguous' });
+  });
+
+  it('names a model no profile names Anthropic when its id starts with claude-, and unknown otherwise', async () => {
+    profilesFileOf('{"profiles": {"acme": {"models": {"sonnet": {"id": "model-z"}}}}}');
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'two models'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [text('one')], { model: 'claude-fixture-1', usage: USAGE_A }),
+      assistant(SESSION, '2026-03-09T10:00:02.000Z', 'm2', [text('two')], { model: 'model-a', usage: USAGE_A }),
+    ]);
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    expect(firstCostOf(logger)?.providers).toEqual({ 'claude-fixture-1': 'Anthropic', 'model-a': 'unknown' });
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('--cost counts hook context once: a hook_success with JSON stdout and empty content adds nothing, and its additional context counts once', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      ...usageRows(),
+      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_success', content: '', stdout: '{"hookSpecificOutput":{"additionalContext":"xyz"}}\n' }),
+      attachmentRow(SESSION, '2026-03-09T10:00:08.000Z', { type: 'hook_additional_context', content: ['xyz'] }),
+    ]);
+    const json = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, json)).toBe(0);
+    const parsed = JSON.parse(String(json.log.mock.calls[0][0])) as { sessions: Array<{ hookChars: number }> };
+    expect(parsed.sessions[0].hookChars).toBe(3);
+    const text = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, cost: true }, text)).toBe(0);
+    expect(outputOf(text)).toContain('hook context: 3 characters');
+  });
+
+  it('--cost counts the content of a hook_success and the strings of a hook_additional_context, and no other attachment', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      ...usageRows(),
+      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_success', content: 'abcd', stdout: '{"continue":true}\n' }),
+      attachmentRow(SESSION, '2026-03-09T10:00:08.000Z', { type: 'hook_additional_context', content: ['xyz', 'pq'] }),
+      attachmentRow(SESSION, '2026-03-09T10:00:09.000Z', { type: 'file', content: 'not hook text' }),
+    ]);
+    const json = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, json)).toBe(0);
+    const parsed = JSON.parse(String(json.log.mock.calls[0][0])) as { sessions: Array<{ hookChars: number }> };
+    expect(parsed.sessions[0].hookChars).toBe(9);
+  });
+
+  it('readTranscript gives hook entries only with withHooks', async () => {
+    const file = join(projectDir, `${SESSION}.jsonl`);
+    writeJsonl(file, [
+      ...usageRows(),
+      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_success', content: 'abcd', stdout: '' }),
+    ]);
+    const plain = await readTranscript(file);
+    expect(plain.entries.some((entry) => entry.kind === 'hook')).toBe(false);
+    const hooked = await readTranscript(file, { withHooks: true });
+    expect(hooked.entries.filter((entry) => entry.kind === 'hook').map((entry) => entry.chars)).toEqual([4]);
+  });
+
+  it('without --cost the JSON has no hookChars and the text has no hook line; a session with no hook attachment counts 0', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      ...usageRows(),
+      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_success', content: 'abcd', stdout: '' }),
+    ]);
+    const plain = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true }, plain)).toBe(0);
+    const parsed = JSON.parse(String(plain.log.mock.calls[0][0])) as { sessions: Array<Record<string, unknown>> };
+    expect(parsed.sessions[0]).not.toHaveProperty('hookChars');
+    expect(outputOf(plain)).not.toContain('hook context');
+
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const none = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, none)).toBe(0);
+    const withCost = JSON.parse(String(none.log.mock.calls[0][0])) as { sessions: Array<{ hookChars: number }> };
+    expect(withCost.sessions[0].hookChars).toBe(0);
+  });
+
+  it('a missing profiles file is no profiles: no warning, and a claude- id is still Anthropic', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      prompt(SESSION, '2026-03-09T10:00:00.000Z', 'one model'),
+      assistant(SESSION, '2026-03-09T10:00:01.000Z', 'm1', [text('one')], { model: 'claude-fixture-1', usage: USAGE_A }),
+    ]);
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    expect(firstCostOf(logger)?.providers).toEqual({ 'claude-fixture-1': 'Anthropic' });
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('an inline key in a valid profiles file reaches neither the output nor an error', async () => {
+    const key = 'sk-test-INLINE-KEY-0001';
+    profilesFileOf(`{"profiles": {"acme": {"accounts": [{"apiKey": "${key}"}], "apiKey": "${key}", "models": {"sonnet": {"id": "model-a"}}}}}`);
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const json = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, json)).toBe(0);
+    expect(firstCostOf(json)?.providers).toMatchObject({ 'model-a': 'acme' });
+    const text = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, cost: true }, text)).toBe(0);
+    expect(outputOf(json)).not.toContain(key);
+    expect(outputOf(text)).not.toContain(key);
+    expect(json.error).not.toHaveBeenCalled();
+  });
+
+  it('a broken profiles file gives unknown and one warning, and its inline key reaches neither output nor error', async () => {
+    const key = 'sk-test-INLINE-KEY-0002';
+    // A missing closing brace: JSON.parse fails, and its message would quote the file.
+    profilesFileOf(`{"profiles": {"acme": {"apiKey": "${key}", "models": {"sonnet": {"id": "model-a"}}}`);
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    const json = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, json)).toBe(0);
+    expect(firstCostOf(json)?.providers).toEqual({ 'model-a': 'unknown', 'model-b': 'unknown' });
+    expect(json.error).toHaveBeenCalledTimes(1);
+    expect(json.error).toHaveBeenCalledWith(expect.stringContaining('provider profiles file'));
+    expect(outputOf(json)).not.toContain(key);
+
+    const text = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, cost: true }, text)).toBe(0);
+    expect(text.error).toHaveBeenCalledTimes(1);
+    expect(outputOf(text)).not.toContain(key);
+  });
+
+  it('a profiles path that cannot be read gives unknown for every model and one warning for the whole run', async () => {
+    mkdirSync(join(root, 'providers-dir'));
+    process.env.OMC_PROVIDER_PROFILES_FILE = join(root, 'providers-dir');
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
+    writeJsonl(join(projectDir, 'session-b.jsonl'), [
+      prompt('session-b', '2026-03-09T10:00:00.000Z', 'second'),
+      assistant('session-b', '2026-03-09T10:00:01.000Z', 'b1', [text('ok')], { usage: USAGE_A }),
+    ]);
+    const logger = newLogger();
+    expect(await sessionUsageCommand({ workingDirectory: repoRoot, json: true, cost: true }, logger)).toBe(0);
+    const parsed = JSON.parse(String(logger.log.mock.calls[0][0])) as { sessions: Array<{ cost: CostJson }> };
+    expect(parsed.sessions.length).toBeGreaterThan(1);
+    for (const session of parsed.sessions) {
+      for (const provider of Object.values(session.cost.providers)) expect(provider).toBe('unknown');
+    }
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('provider profiles file'));
   });
 });
 

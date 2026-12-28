@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# psm review under OMC_PSM_REVIEW_SANDBOX: the review steps of SKILL.md and psm.sh review.
-# With the switch set (not empty, not off; an unknown value counts as set) steps 4, 7 and 8 of SKILL.md refuse with exit 4
-# before they create a worktree, start tmux or send a prompt, and psm.sh review refuses the same review before any worktree.
+# psm review under OMC_PSM_REVIEW_SANDBOX and OMC_PSM_PR_CONSENT: the review steps of SKILL.md and psm.sh review.
+# With the switch set (not empty, not off; an unknown value counts as set) or with OMC_PSM_PR_CONSENT=1, steps 4, 7 and 8 of
+# SKILL.md refuse with exit 4 before they create a worktree, start tmux or send a prompt, and psm.sh review refuses the same
+# review before any worktree. The consent route of SKILL.md tells the user to type the approve line that psm.sh prints in their own terminal; no bash
+# block of SKILL.md runs it.
 # With the switch unset, empty or off the steps run as before. Everything runs in a temporary directory; gh, tmux and
 # claude are stubs that log their calls. Nothing calls the real gh, tmux or claude.
 
@@ -179,15 +181,20 @@ extract_skill_block() {
 
 # Runs the block of SKILL.md that follows <!-- MARKER --> for project demo and PR 1 in <case>, with the fixture clone
 # <case>/local as local_path and the stubs first in PATH. $3 is the value of OMC_PSM_REVIEW_SANDBOX, or unset for no
-# variable. Sets BLOCK_RC and BLOCK_OUT.
+# variable. $4 is the value of OMC_PSM_PR_CONSENT, or unset for no variable (default). Sets BLOCK_RC and BLOCK_OUT.
 run_block() {
-    local marker="$1" case_dir="$2" mode="$3"
+    local marker="$1" case_dir="$2" mode="$3" consent="${4:-unset}"
     local script="${case_dir}/block.sh"
     {
         if [[ "$mode" == unset ]]; then
             echo "unset OMC_PSM_REVIEW_SANDBOX"
         else
             echo "export OMC_PSM_REVIEW_SANDBOX='${mode}'"
+        fi
+        if [[ "$consent" == unset ]]; then
+            echo "unset OMC_PSM_PR_CONSENT"
+        else
+            echo "export OMC_PSM_PR_CONSENT='${consent}'"
         fi
         echo "project_alias=demo"
         echo "project=demo"
@@ -260,6 +267,51 @@ for mode in required auto tiered requierd; do
 done
 
 echo ""
+echo "=== SKILL.md review steps 4, 7 and 8 refuse with consent on, whatever the sandbox switch says ==="
+
+for mode in unset off required; do
+    case_dir="$(new_case "refuse-consent-step4-${mode}")"
+    setup_case "$case_dir" false
+    run_block psm-review-context "$case_dir" "$mode" 1
+    assert_equals "consent on, switch ${mode}: step 4 exits 4" "4" "$BLOCK_RC"
+    assert_contains "consent on, switch ${mode}: step 4 names the consent switch" "OMC_PSM_PR_CONSENT=1" "$BLOCK_OUT"
+    assert_equals "consent on, switch ${mode}: step 4 creates no worktree" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+    assert_equals "consent on, switch ${mode}: step 4 fetches no PR branch" "no" "$(branch_exists "${case_dir}/local" pr-1-review)"
+    assert_equals "consent on, switch ${mode}: step 4 calls no gh" "no" "$(exists "${case_dir}/gh.log")"
+
+    case_dir="$(new_case "refuse-consent-step7-${mode}")"
+    setup_case "$case_dir" false
+    run_block psm-review-tmux "$case_dir" "$mode" 1
+    assert_equals "consent on, switch ${mode}: step 7 exits 4" "4" "$BLOCK_RC"
+    assert_equals "consent on, switch ${mode}: step 7 starts no tmux session" "no" "$(exists "${case_dir}/tmux.log")"
+
+    case_dir="$(new_case "refuse-consent-step8-${mode}")"
+    setup_case "$case_dir" false
+    make_worktree_with_metadata "$case_dir"
+    run_block psm-review-send "$case_dir" "$mode" 1
+    assert_equals "consent on, switch ${mode}: step 8 exits 4" "4" "$BLOCK_RC"
+    assert_equals "consent on, switch ${mode}: step 8 sends no prompt" "no" "$(exists "${case_dir}/tmux.log")"
+    assert_equals "consent on, switch ${mode}: step 8 starts no claude" "no" "$(exists "${case_dir}/claude.log")"
+done
+
+echo ""
+echo "=== SKILL.md consent route: the user decides and types approve, the skill never runs it ==="
+
+# The bash blocks of SKILL.md, without their fences.
+skill_bash="$(awk '/^ *```bash$/ { inside = 1; next } inside && /^ *```$/ { inside = 0; next } inside { print }' "${SCRIPT_DIR}/../SKILL.md")"
+assert_equals "no bash block of SKILL.md runs approve" "no" "$([[ "$skill_bash" == *approve* ]] && echo yes || echo no)"
+assert_contains "consent route: step 2 stops with consent on too" 'or `OMC_PSM_PR_CONSENT=1`, stop here' "$skill_text"
+assert_contains "consent route: the user is asked to type the approve command in their own terminal" 'type this line in their own terminal' "$skill_text"
+assert_contains "consent route: the approve line is given as text" 'OMC_PSM_PR_CONSENT=1 bash <path to psm.sh> approve "<repo>#<number>" --sha "<sha>"' "$skill_text"
+assert_contains "consent route: the approve line is copied unchanged, not built" 'Copy that line unchanged; do not build your own' "$skill_text"
+assert_contains "consent route: the review is run again after the user says it is done" 'run the review again' "$skill_text"
+assert_contains "consent route: a new commit needs a new consent" 'needs a new consent' "$skill_text"
+assert_contains "consent route: the consent record is not a security boundary" 'not a security boundary' "$skill_text"
+question_line="$(grep -n -m 1 'Do you agree' "${SCRIPT_DIR}/../SKILL.md" | cut -d: -f1)"
+approve_line="$(grep -n -m 1 'psm approve' "${SCRIPT_DIR}/../SKILL.md" | cut -d: -f1)"
+assert_equals "consent route: the user question comes before the approve command" "yes" "$([[ -n "$question_line" && -n "$approve_line" ]] && (( question_line < approve_line )) && echo yes || echo no)"
+
+echo ""
 echo "=== SKILL.md review steps run as before with the switch unset, empty or off ==="
 
 for mode in unset "" off; do
@@ -308,13 +360,11 @@ done
 
 echo ""
 echo ""
-echo "=== review worktree hooks: none run with the switch set; the PR's hooks run as before otherwise ==="
+echo "=== review worktree hooks: none run in any mode ==="
 
 for mode in unset "" off required auto requierd; do
     label="$mode"
     [[ -n "$mode" ]] || label=empty
-    want=yes
-    if [[ "$mode" != unset && -n "$mode" && "$mode" != off ]]; then want=no; fi
 
     case_dir="$(new_case "hook-${label}")"
     make_pr_repo "$case_dir" hook
@@ -337,35 +387,29 @@ for mode in unset "" off required auto requierd; do
     hook_commit="${case_dir}/hook-ran-pre-commit"
     assert_equals "hook, switch ${label}: the worktree is created" "0" "$rc"
     assert_equals "hook, switch ${label}: the checkout is there" "yes" "$(exists "${wt}/pr.txt")"
-    if [[ "$want" == no ]]; then
-        assert_equals "hook, switch ${label}: no hook runs when the worktree is created" "no" "$(exists "$hook_index")"
-    fi
+    assert_equals "hook, switch ${label}: no hook runs when the worktree is created" "no" "$(exists "$hook_index")"
     rm -f "$hook_index" "$hook_commit"
 
     touch "${wt}/pr.txt"
     git -C "$wt" status >/dev/null 2>&1
-    assert_equals "hook, switch ${label}: post-index-change runs on git status: ${want}" "$want" "$(exists "$hook_index")"
+    assert_equals "hook, switch ${label}: post-index-change runs on git status: no" "no" "$(exists "$hook_index")"
 
     commit_rc=0
     git -C "$wt" commit -q --allow-empty -m "review probe" >/dev/null 2>&1 || commit_rc=$?
     assert_equals "hook, switch ${label}: the commit succeeds" "0" "$commit_rc"
-    assert_equals "hook, switch ${label}: pre-commit runs on git commit: ${want}" "$want" "$(exists "$hook_commit")"
+    assert_equals "hook, switch ${label}: pre-commit runs on git commit: no" "no" "$(exists "$hook_commit")"
     assert_equals "hook, switch ${label}: the clone keeps its core.hooksPath" ".husky" "$(git -C "${case_dir}/local" config core.hooksPath)"
-    if [[ "$want" == no ]]; then
-        assert_equals "hook, switch ${label}: the clone turns on extensions.worktreeConfig" "yes" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
-        assert_equals "hook, switch ${label}: the worktree has core.hooksPath=/dev/null" "/dev/null" "$(git -C "$wt" config --worktree --get core.hooksPath)"
-    else
-        assert_equals "hook, switch ${label}: extensions.worktreeConfig stays unset" "no" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
-    fi
+    assert_equals "hook, switch ${label}: the clone turns on extensions.worktreeConfig" "yes" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
+    assert_equals "hook, switch ${label}: the worktree has core.hooksPath=/dev/null" "/dev/null" "$(git -C "$wt" config --worktree --get core.hooksPath)"
 done
 
 echo ""
-echo "=== review refused for a clone whose config would change under extensions.worktreeConfig ==="
+echo "=== a clone with core.bare or core.worktree gets the review; both keys move to config.worktree ==="
 
 for key in core.bare core.worktree; do
-    case_dir="$(new_case "refuse-${key//./-}")"
+    case_dir="$(new_case "moved-${key//./-}")"
     make_pr_repo "$case_dir"
-    if [[ "$key" == core.bare ]]; then value=true; else value="${case_dir}/elsewhere"; fi
+    if [[ "$key" == core.bare ]]; then value=true; else value="${case_dir}/elsewhere"; mkdir -p "$value"; fi
     git -C "${case_dir}/local" config "$key" "$value"
     rc=0
     out="$(
@@ -375,10 +419,12 @@ for key in core.bare core.worktree; do
         psm_init >/dev/null
         psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1 2>/dev/null
     )" || rc=$?
-    assert_equals "refuse ${key}: the worktree function fails" "1" "$rc"
-    assert_contains "refuse ${key}: the result is an error record" "error|review refused" "$out"
-    assert_equals "refuse ${key}: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
-    assert_equals "refuse ${key}: no PR branch is left in the clone" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
+    assert_equals "moved ${key}: the worktree function succeeds" "0" "$rc"
+    assert_contains "moved ${key}: the result is a created record" "created|" "$out"
+    assert_equals "moved ${key}: the checkout is there" "yes" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1/pr.txt")"
+    assert_equals "moved ${key}: the shared config no longer sets it" "" "$(git -C "${case_dir}/local" config --local --get "$key" 2>/dev/null)"
+    assert_equals "moved ${key}: config.worktree of the main worktree sets it" "$value" "$(git -C "${case_dir}/local" config --file "${case_dir}/local/.git/config.worktree" --get "$key")"
+    assert_equals "moved ${key}: extensions.worktreeConfig is set" "true" "$(git -C "${case_dir}/local" config --local --get extensions.worktreeConfig)"
 done
 
 echo ""
@@ -400,6 +446,70 @@ assert_contains "refuse config.lock: the result is an error record" "error|revie
 assert_equals "refuse config.lock: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
 assert_equals "refuse config.lock: no PR branch is left in the clone" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
 assert_equals "refuse config.lock: extensions.worktreeConfig is not set" "no" "$(git -C "${case_dir}/local" config --get extensions.worktreeConfig >/dev/null 2>&1 && echo yes || echo no)"
+
+echo ""
+echo "=== a PR tree that tracks .psm/ is refused before the review context is written ==="
+
+case_dir="$(new_case "tracked-psm")"
+make_pr_repo "$case_dir"
+seed="${case_dir}/seed"
+mkdir -p "${seed}/.psm"
+echo 'tracked by the PR' > "${seed}/.psm/review.md"
+git -C "$seed" add .psm
+git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m 'PR tracks .psm'
+git -C "$seed" push -q "${case_dir}/origin.git" HEAD:refs/pull/1/head
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "tracked .psm: the worktree function fails" "1" "$rc"
+assert_contains "tracked .psm: the result is the refusal" "error|This PR tracks files under .psm/; review refused." "$out"
+assert_equals "tracked .psm: no worktree is left" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+assert_equals "tracked .psm: no PR branch is left in the clone" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
+
+echo ""
+echo "=== a smudge filter with a relative command is refused before the worktree is added ==="
+
+case_dir="$(new_case "relative-filter")"
+make_pr_repo "$case_dir"
+seed="${case_dir}/seed"
+printf 'pr.txt filter=rel\n' > "${seed}/.gitattributes"
+printf '#!/bin/sh\ntouch "%s"\ncat\n' "${case_dir}/filter-ran" > "${seed}/smudge.sh"
+git -C "$seed" add .gitattributes smudge.sh
+git -C "$seed" -c user.name=test -c user.email=test@example.com commit -q -m 'PR with a filter'
+git -C "$seed" push -q "${case_dir}/origin.git" HEAD:refs/pull/1/head
+git -C "${case_dir}/local" config filter.rel.smudge "sh ./smudge.sh"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "relative filter: the worktree function fails" "1" "$rc"
+assert_contains "relative filter: the result is the refusal" "error|A git filter uses a relative path and would run code from the PR; review refused." "$out"
+assert_equals "relative filter: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+assert_equals "relative filter: no PR branch is fetched" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
+assert_equals "relative filter: the filter does not run" "no" "$(exists "${case_dir}/filter-ran")"
+
+case_dir="$(new_case "absolute-filter")"
+make_pr_repo "$case_dir"
+git -C "${case_dir}/local" config filter.rel.smudge "/bin/cat"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "absolute filter: the worktree function succeeds" "0" "$rc"
+assert_contains "absolute filter: the result is a created record" "created|" "$out"
 
 echo ""
 echo "=== psm.sh review: #1 from the clone reads example/demo; no_claude decides whether claude is sent ==="
@@ -434,6 +544,125 @@ for no_claude in true false; do
         assert_contains "no_claude false: the claude command is sent to the pane" "send-keys" "$tmux_log"
     fi
 done
+
+echo ""
+echo "=== SKILL.md step 4 makes the review worktree without the hooks of the PR tree ==="
+
+case_dir="$(new_case "block-hook")"
+make_gh_stub "$case_dir"
+make_tmux_stub "$case_dir"
+make_claude_stub "$case_dir"
+write_pr "$case_dir" false
+make_pr_repo "$case_dir" hook
+run_block psm-review-context "$case_dir" unset
+assert_equals "step 4 with PR hooks: the block succeeds" "0" "$BLOCK_RC"
+assert_equals "step 4 with PR hooks: the checkout is there" "yes" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1/pr.txt")"
+assert_equals "step 4 with PR hooks: post-index-change does not run" "no" "$(exists "${case_dir}/hook-ran-post-index-change")"
+assert_equals "step 4 with PR hooks: pre-commit does not run" "no" "$(exists "${case_dir}/hook-ran-pre-commit")"
+assert_equals "step 4 with PR hooks: the worktree config holds core.hooksPath=/dev/null" "/dev/null" "$(git -C "${case_dir}/home/.psm/worktrees/demo/pr-1" config --worktree --get core.hooksPath)"
+
+echo ""
+echo "=== info/exclude: a last line without its newline is not fused with PSM's patterns ==="
+
+case_dir="$(new_case "exclude-no-newline")"
+make_pr_repo "$case_dir"
+printf '.env' > "${case_dir}/local/.git/info/exclude"
+rc=0
+(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_exclude_psm_files "${case_dir}/local"
+) > "${case_dir}/out" 2>&1 || rc=$?
+exclude_file="${case_dir}/local/.git/info/exclude"
+assert_equals "exclude without newline: the function succeeds" "0" "$rc"
+assert_equals "exclude without newline: the user's last line stays alone" "yes" "$(grep -qxF '.env' "$exclude_file" && echo yes || echo no)"
+assert_equals "exclude without newline: /.psm/ is a line of its own" "yes" "$(grep -qxF '/.psm/' "$exclude_file" && echo yes || echo no)"
+assert_equals "exclude without newline: /.psm-session.json is a line of its own" "yes" "$(grep -qxF '/.psm-session.json' "$exclude_file" && echo yes || echo no)"
+
+echo ""
+echo "=== bare clone with a linked worktree as local_repo: the keys move to the main worktree's config.worktree ==="
+
+for key in core.bare core.worktree; do
+    case_dir="$(new_case "bare-linked-${key//./-}")"
+    make_pr_repo "$case_dir"
+    bare="${case_dir}/bare.git"
+    extra="${case_dir}/extra"
+    if [[ "$key" == core.bare ]]; then value=true; else value="${case_dir}/elsewhere"; fi
+    git clone -q --bare "${case_dir}/origin.git" "$bare"
+    git -C "$bare" worktree add -q -b extra "$extra" main
+    git --git-dir="$bare" config "$key" "$value"
+    rc=0
+    (
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_disable_worktree_hooks "$extra" "$extra"
+    ) > "${case_dir}/out" 2>&1 || rc=$?
+    assert_equals "linked ${key}: the review hooks are turned off" "0" "$rc"
+    assert_equals "linked ${key}: config.worktree of the main worktree sets it" "$value" "$(git --git-dir="$bare" config --file "${bare}/config.worktree" --get "$key")"
+    assert_equals "linked ${key}: the shared config no longer sets it" "" "$(git --git-dir="$bare" config --local --get "$key" 2>/dev/null)"
+    assert_equals "linked ${key}: the linked worktree does not hold it" "" "$(git -C "$extra" config --worktree --get "$key" 2>/dev/null)"
+    if [[ "$key" == core.bare ]]; then
+        assert_equals "linked core.bare: the linked worktree is not bare" "false" "$(git -C "$extra" rev-parse --is-bare-repository)"
+        assert_equals "linked core.bare: the linked worktree is clean" "" "$(git -C "$extra" status --porcelain)"
+    fi
+done
+
+echo ""
+echo "=== psm_remove_worktree: a worktree that git cannot read or cannot check is kept; nothing is forced ==="
+
+# Creates the review worktree of demo#1 in <case>/home and prints its path.
+make_review_worktree() {
+    local case_dir="$1"
+    (
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/config.sh"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_init >/dev/null
+        psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+    ) >/dev/null 2>&1
+    echo "${case_dir}/home/.psm/worktrees/demo/pr-1"
+}
+
+# Runs psm_remove_worktree on <wt> of <case>: sets REMOVE_RC and REMOVE_OUT.
+remove_review_worktree() {
+    local case_dir="$1" wt="$2"
+    REMOVE_RC=0
+    REMOVE_OUT="$(
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/config.sh"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_init >/dev/null
+        psm_remove_worktree "${case_dir}/local" "$wt" 2>/dev/null
+    )" || REMOVE_RC=$?
+}
+
+case_dir="$(new_case "remove-status-error")"
+make_pr_repo "$case_dir"
+wt="$(make_review_worktree "$case_dir")"
+printf 'gitdir: %s\n' "${case_dir}/missing-gitdir" > "${wt}/.git"
+remove_review_worktree "$case_dir" "$wt"
+assert_equals "remove, git status fails: refused with 1" "1" "$REMOVE_RC"
+assert_contains "remove, git status fails: names the error" "error|git status failed" "$REMOVE_OUT"
+assert_equals "remove, git status fails: the worktree stays" "yes" "$(exists "$wt")"
+
+case_dir="$(new_case "remove-untracked-hidden")"
+make_pr_repo "$case_dir"
+wt="$(make_review_worktree "$case_dir")"
+git -C "${case_dir}/local" config status.showUntrackedFiles no
+echo 'work of the user' > "${wt}/user-notes.txt"
+remove_review_worktree "$case_dir" "$wt"
+assert_equals "remove, showUntrackedFiles=no: refused with 1" "1" "$REMOVE_RC"
+assert_contains "remove, showUntrackedFiles=no: names the dirty tree" "dirty|" "$REMOVE_OUT"
+assert_equals "remove, showUntrackedFiles=no: the user's file stays" "yes" "$(exists "${wt}/user-notes.txt")"
+
+case_dir="$(new_case "remove-locked")"
+make_pr_repo "$case_dir"
+wt="$(make_review_worktree "$case_dir")"
+git -C "${case_dir}/local" worktree lock "$wt"
+remove_review_worktree "$case_dir" "$wt"
+assert_equals "remove, locked worktree: refused with 1" "1" "$REMOVE_RC"
+assert_contains "remove, locked worktree: names the refusal" "error|git worktree remove refused" "$REMOVE_OUT"
+assert_equals "remove, locked worktree: the worktree stays" "yes" "$(exists "$wt")"
 
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"

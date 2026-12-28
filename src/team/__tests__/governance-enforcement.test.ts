@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
-import { dirname, join } from 'path';
+import { delimiter, dirname, join } from 'path';
 import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { containerNameFor } from '../container-launch.js';
+import { clearResolvedPathCache } from '../model-contract.js';
 
 const tmuxMocks = vi.hoisted(() => {
   const tmuxServerIdentity = {
@@ -50,6 +51,18 @@ describe('team governance enforcement', () => {
 
   function teamStatePath(teamName: string, ...segments: string[]): string {
     return join(getOmcRoot(cwd), 'state', 'team', teamName, ...segments);
+  }
+
+  // The fake docker lives in <cwd>/bin; that directory goes first on PATH so the runtime resolves it, and PATH is restored after the test.
+  function putFakeDockerBinOnPath(): void {
+    const previousPath = process.env.PATH;
+    clearResolvedPathCache();
+    process.env.PATH = `${join(cwd, 'bin')}${delimiter}${previousPath ?? ''}`;
+    onTestFinished(() => {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      clearResolvedPathCache();
+    });
   }
 
   beforeEach(async () => {
@@ -224,6 +237,7 @@ describe('team governance enforcement', () => {
     const teamName = 'container-shutdown-team';
     const binding = createTeamInstanceBinding({ teamName, cwd });
     await reserveTeamInstance({ teamName, cwd, instanceId: binding.instance_id });
+    putFakeDockerBinOnPath();
     // Fake docker on disk: it appends its argv to a log, so the test sees exactly which runtime calls shutdown made.
     const dockerLog = join(cwd, 'docker.log');
     const fakeDocker = join(cwd, 'bin', 'docker');
@@ -291,6 +305,7 @@ describe('team governance enforcement', () => {
     await mkdir(pkg, { recursive: true });
     const binding = createTeamInstanceBinding({ teamName, cwd });
     await reserveTeamInstance({ teamName, cwd, instanceId: binding.instance_id });
+    putFakeDockerBinOnPath();
     const dockerLog = join(cwd, 'docker.log');
     const fakeDocker = join(cwd, 'bin', 'docker');
     await mkdir(dirname(fakeDocker), { recursive: true });

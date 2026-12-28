@@ -975,7 +975,7 @@ describe('PR fleet list', () => {
     expect(rows[0]).toMatchObject({ repo: 'github.com/o/r', title: 'PR 1' });
   });
 
-  it('marks a PR idle when babysit has no record of it or its last round waited', () => {
+  it('marks a PR idle when the fix loop has no record of it or its last round waited', () => {
     writeRegistry({ 'github.com/o/r#6': { lastVerdict: 'waiting' } });
     const rows = listFleetPrs(ctxWith(listRunner([pr(5), pr(6)])), 'o/r');
     expect(rows.map((r) => [r.pr, r.state])).toEqual([
@@ -1938,7 +1938,7 @@ describe('PR fleet recovery of interrupted effects', () => {
     };
   }
 
-  /** Three failed rounds in a row: babysit stops on the PR at `at`, and the escalation completes. */
+  /** Three failed rounds in a row: the fix loop stops on the PR at `at`, and the escalation completes. */
   function stop(gh: GhRunner, pr: number, at: number): void {
     for (let round = 1; round <= 3; round++) {
       recordFleetRound(ctxAt(gh, at), { repo: PR_REPO, pr, round, verdict: 'failed' });

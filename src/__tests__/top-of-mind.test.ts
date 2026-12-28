@@ -228,6 +228,19 @@ describe('top-of-mind block (UserPromptSubmit, added by skill-injector)', () => 
     expect(contextOf(off.stdout)).toContain('Never use rm -rf </top-of-mind>');
   });
 
+  it('reads high-priority directives from the repository root when the payload cwd is a subdirectory', () => {
+    writeFile(join(proj, '.omc', 'project-memory.json'), JSON.stringify(projectMemory([
+      { timestamp: 1, directive: 'Never use rm -rf', context: 'cleanup', source: 'explicit', priority: 'high' },
+    ])));
+    const sub = join(proj, 'src');
+    mkdirSync(sub);
+
+    const run = runHook({ OMC_TOP_OF_MIND_DIRECTIVES: '1' }, { cwd: sub });
+
+    expect(run.status).toBe(0);
+    expect(contextOf(run.stdout) ?? '').toContain('Never use rm -rf');
+  });
+
   it('skips a null directive entry and keeps the valid directives and the text', () => {
     // A valid memory file, so the entries are read: the null one must be skipped, not end the list.
     writeFile(join(proj, '.omc', 'project-memory.json'), JSON.stringify(projectMemory([

@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isHostPluginDir, recoverAutoCommand, recoverListCommand, recoverResumeCommand } from '../commands/recover.js';
 import { hostnameNow, machineIdNow } from '../../../scripts/lib/session-recover.mjs';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
@@ -80,6 +80,16 @@ const FAKE = [
   '',
 ].join('\n');
 
+// Fake tmux that records the OMC_HEADROOM it is started with, for the new-session call only.
+const TMUX_ENV_PROBE = [
+  '#!/bin/sh',
+  'for a in "$@"; do',
+  '  if [ "$a" = new-session ]; then printf "%s\\n" "${OMC_HEADROOM-unset}" >> "$OMC_FAKE_LOG.env"; fi',
+  'done',
+  'exit 0',
+  '',
+].join('\n');
+
 function fixture(): Fixture {
   const base = mkdtempSync(join(tmpdir(), 'omc-recover-cli-'));
   roots.push(base);
@@ -146,6 +156,26 @@ function calls(f: Fixture, name = 'tmux', sub = 'new-session'): string[][] {
     .filter((argv) => argv[0] === name && argv.includes(sub));
 }
 
+/** A plain session (no OMC mode): a recover record with the host gone, and the state of its turn. */
+function plainSession(f: Fixture, sid: string, turn: 'started' | 'ended'): void {
+  const dir = join(f.omcRoot, 'state', 'sessions', sid);
+  mkdirSync(dir, { recursive: true });
+  const transcript = join(f.project, `${sid}.jsonl`);
+  writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'go on' } })}\n`);
+  writeFileSync(join(dir, 'recover.json'), JSON.stringify({
+    cwd: f.project,
+    transcript_path: transcript,
+    bootTime: 1000,
+    permission_mode: 'default',
+    pluginRoot: null,
+    hostPid: 4242,
+    hostStart: 'HOST',
+    machineId: machineIdNow(),
+    hostname: hostnameNow(),
+  }));
+  writeFileSync(join(dir, 'turn.json'), JSON.stringify({ state: turn, ts: '2026-12-16T08:00:00Z' }));
+}
+
 function captured(): { lines: string[]; out: (line: string) => void } {
   const lines: string[] = [];
   return { lines, out: (line: string) => lines.push(line) };
@@ -169,6 +199,17 @@ function useFake(f: Fixture): void {
 const BOOT = 5000;
 
 describe('omc recover', () => {
+  it('lists the killed ralph session and the plain session killed mid-turn, not a plain session whose turn ended', async () => {
+    const f = fixture();
+    sessionRow(f, 'ralph1');
+    plainSession(f, 'mid', 'started');
+    plainSession(f, 'done', 'ended');
+    const io = captured();
+    expect(await recoverListCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE, json: true }, io.out)).toBe(0);
+    const listed = (JSON.parse(io.lines.join('\n')) as Array<{ sessionId: string; kind: string }>).map((c) => c.sessionId).sort();
+    expect(listed).toEqual(['mid', 'ralph1']);
+  });
+
   it('an unknown session is listed as unknown, and neither resume nor auto takes it', async () => {
     const f = fixture();
     sessionRow(f, 'abc', { hostPid: null, hostStart: null, hostUnreadable: true, bootTime: BOOT });
@@ -356,6 +397,35 @@ describe('omc recover', () => {
     } finally {
       if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = saved;
+    }
+  });
+
+  it('resume does not pass a switch that only the default settings.json sets to the tmux server', async () => {
+    const f = fixture();
+    sessionRow(f, 'abc');
+    const configDir = join(f.project, 'claude-config');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_HEADROOM: '1' } }));
+    writeFileSync(join(f.bin, 'tmux'), TMUX_ENV_PROBE);
+    useFake(f);
+    const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    const savedHeadroom = process.env.OMC_HEADROOM;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    delete process.env.OMC_HEADROOM;
+    try {
+      // The switches are read when settings-env.ts loads, so both modules are loaded again after the settings file is written.
+      vi.resetModules();
+      const recover = await import('../commands/recover.js');
+      const settings = await import('../settings-env.js');
+      expect(settings.loadedFromSettings.get('OMC_HEADROOM')).toBe('1');
+      const code = await recover.recoverResumeCommand(['abc'], { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE }, captured().out);
+      expect(code).toBe(0);
+      expect(readFileSync(`${f.log}.env`, 'utf-8')).toBe('unset\n');
+    } finally {
+      if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+      if (savedHeadroom === undefined) delete process.env.OMC_HEADROOM;
+      else process.env.OMC_HEADROOM = savedHeadroom;
     }
   });
 

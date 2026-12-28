@@ -95,10 +95,7 @@ const KEYWORD_SKIP_PREDICATES: Partial<Record<KeywordType, (text: string) => boo
   'deep-interview': (text) => OUROBOROS_BRAND_AT_START.test(text),
 };
 
-/**
- * Priority order for keyword detection. The skill-trigger criteria list in the
- * judgment-point registry is checked against it (points-registry-parity test).
- */
+/** Priority order for keyword detection. */
 export const KEYWORD_PRIORITY: KeywordType[] = [
   'cancel', 'ralph', 'autopilot', 'team',
   'ralplan', 'tdd', 'code-review', 'security-review',
@@ -356,7 +353,7 @@ export const NON_LATIN_SCRIPT_PATTERN =
  * avoids the class drifting across its repeated uses below.
  */
 const PATH_SEGMENT_CHARS =
-  '[\\w.\\-\\u3000-\\u9FFF\\uAC00-\\uD7AF\\u0400-\\u04FF\\u0600-\\u06FF\\u0900-\\u097F\\u0E00-\\u0E7F\\u1000-\\u109F]';
+  '[\\w.\\-\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u024F\\u3000-\\u9FFF\\uAC00-\\uD7AF\\u0400-\\u04FF\\u0600-\\u06FF\\u0900-\\u097F\\u0E00-\\u0E7F\\u1000-\\u109F]';
 
 /**
  * File-path matcher used by sanitizeForKeywordDetection. Requires at least one
@@ -446,7 +443,7 @@ const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|‘[^’\n]{1,400}’/g;
+  /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|„[^”\n]{1,400}”|‘[^’\n]{1,400}’/g;
 const REFERENCE_META_PATTERNS: RegExp[] = [
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
@@ -966,8 +963,8 @@ function hasExplicitAutopilotInvocationContext(
   const leadingPrefix = hasDirectInvocationPrefix(text, position);
   if (leadingPrefix && /[$/!:]/.test(text.slice(0, position))) return true;
   const { start: lineStart, end: lineEnd } = getLineBounds(text, position);
-  // $, ! and slash directly before the alias on its line is explicit invocation syntax, also on a later line.
-  if (/^[ \t]*[$/!]$/.test(text.slice(lineStart, position))) return true;
+  // $, ! and slash directly before the alias on its line, and force: opening the line, are explicit invocation syntax, also on a later line.
+  if (/^(?:[ \t]*[$/!]|force:[ \t]*)$/i.test(text.slice(lineStart, position))) return true;
   const headStart = Math.max(lineStart, position - 80);
   const tail = text.slice(headStart, position);
   const afterKeyword = text.slice(position + keywordLength, position + keywordLength + 60);
@@ -1087,9 +1084,9 @@ function findActionableAutopilotAliasMatch(
 
     const keyword = match[0];
     if (!hasExplicitAutopilotInvocationContext(text, match.index, keyword.length, keyword)) continue;
-    // A namespaced or $ / ! / slash-prefixed command is unambiguous, whatever surrounds it.
+    // A namespaced or $ / ! / slash / force:-prefixed command is unambiguous, whatever surrounds it.
     const linePrefix = text.slice(getLineBounds(text, match.index).start, match.index);
-    if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^[ \t]*[$/!]$/.test(linePrefix)) {
+    if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^(?:[ \t]*[$/!]|force:[ \t]*)$/i.test(linePrefix)) {
       return { keyword, position: match.index };
     }
     // A command that opens its line with a command verb is judged on its own line, so a help question on an
@@ -1289,8 +1286,6 @@ export interface TaskSizeFilterOptions {
   largeWordLimit?: number;
   /** Suppress heavy modes for small tasks. Default: true */
   suppressHeavyModesForSmallTasks?: boolean;
-  /** Jev-provided task size result (used in active mode). Overrides heuristic if provided. */
-  jevTaskSizeResult?: TaskSizeResult;
 }
 
 /**
@@ -1318,7 +1313,6 @@ export function getAllKeywordsWithSizeCheck(
     smallWordLimit = 50,
     largeWordLimit = 200,
     suppressHeavyModesForSmallTasks = true,
-    jevTaskSizeResult,
   } = options;
 
   // Claude Code handles ultrathink natively. Keep it out of bridge routing
@@ -1326,11 +1320,11 @@ export function getAllKeywordsWithSizeCheck(
   const keywords = getAllKeywords(text).filter(keyword => keyword !== 'ultrathink');
 
   if (!enabled || !suppressHeavyModesForSmallTasks || keywords.length === 0) {
-    return { keywords, taskSizeResult: jevTaskSizeResult ?? null, suppressedKeywords: [] };
+    return { keywords, taskSizeResult: null, suppressedKeywords: [] };
   }
 
   const thresholds: TaskSizeThresholds = { smallWordLimit, largeWordLimit };
-  const taskSizeResult = jevTaskSizeResult ?? classifyTaskSize(text, thresholds);
+  const taskSizeResult = classifyTaskSize(text, thresholds);
 
   // Only suppress heavy modes for small tasks
   if (taskSizeResult.size !== 'small') {

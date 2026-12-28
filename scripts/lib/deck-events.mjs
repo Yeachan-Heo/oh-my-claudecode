@@ -7,7 +7,8 @@
  * remove it when the session moves on. `omc deck reply` reads it before it sends any key to the cmux surface.
  *
  * One file holds one pending action per session: a second request in the same session replaces the first. Text in an
- * entry goes through the secret mask (maskSecrets). The host PID comes from resolveHostPid.
+ * entry goes through the secret mask (maskSecrets) and the stored secret literals together, so every character either one
+ * covers is masked. The host PID comes from resolveHostPid.
  */
 import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -16,6 +17,8 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { maskSecrets } from './jev-mask.mjs';
+import { loadSecretLiterals } from './secret-literals.mjs';
+import { SECRET_MASK, secretLiteralParts } from './secret-mask.mjs';
 import { resolveHostPid } from './session-owner.mjs';
 
 export const DECK_KINDS = ['permission', 'question', 'idle'];
@@ -75,9 +78,95 @@ export function isDeckEntry(value) {
   );
 }
 
-/** Text as the operator compares it on a screen: secrets masked, runs of whitespace collapsed, ends trimmed. */
-export function deckMatchText(text) {
-  return maskSecrets(String(text)).replace(/\s+/g, ' ').trim();
+// The spans of the stored secret literals that do not touch an [REDACTED] token the hook already wrote. A token stays whole,
+// so a stored value such as `CTED` cannot cut into it.
+function withoutTokenOverlaps(text, parts) {
+  if (parts.length === 0) return parts;
+  const tokens = [];
+  for (let at = text.indexOf(SECRET_MASK); at !== -1; at = text.indexOf(SECRET_MASK, at + SECRET_MASK.length)) {
+    tokens.push([at, at + SECRET_MASK.length]);
+  }
+  if (tokens.length === 0) return parts;
+  const kept = [];
+  let tokenAt = 0;
+  for (const part of parts) {
+    const [from, to] = part;
+    while (tokenAt < tokens.length && tokens[tokenAt][1] <= from) tokenAt++;
+    if (tokenAt < tokens.length && from < tokens[tokenAt][1] && to > tokens[tokenAt][0]) continue;
+    kept.push(part);
+  }
+  return kept;
+}
+
+// Collapse every whitespace run to one space and keep the original span of each collapsed character.
+const WHITESPACE = /\s/;
+function collapseWhitespaceWithMap(text) {
+  let collapsed = '';
+  const starts = [];
+  const ends = [];
+  for (let i = 0; i < text.length;) {
+    if (WHITESPACE.test(text[i])) {
+      let end = i + 1;
+      while (end < text.length && WHITESPACE.test(text[end])) end++;
+      collapsed += ' ';
+      starts.push(i);
+      ends.push(end);
+      i = end;
+    } else {
+      collapsed += text[i];
+      starts.push(i);
+      ends.push(i + 1);
+      i++;
+    }
+  }
+  return { text: collapsed, starts, ends };
+}
+
+// Stored literal spans for a deck question and for screen matching: the literal pass sees whitespace equivalence (every
+// whitespace run is one space, line wraps included), and the spans map back to the original text, so line breaks outside a
+// masked span stay in place.
+function whitespaceStoredLiteralParts(text, literals) {
+  if (literals.length === 0) return [];
+  const normalizedLiterals = literals
+    .filter((literal) => typeof literal === 'string' && literal.length > 0)
+    .map((literal) => literal.replace(/\s+/g, ' '));
+  const collapsed = collapseWhitespaceWithMap(text);
+  if (collapsed.text.length === 0) return [];
+  const parts = [];
+  for (const [from, to, replacement] of secretLiteralParts(collapsed.text, normalizedLiterals)) {
+    if (from >= to) continue;
+    parts.push([collapsed.starts[from], collapsed.ends[to - 1], replacement]);
+  }
+  return withoutTokenOverlaps(text, parts);
+}
+
+/**
+ * Text with the credential patterns and the stored secret literals masked on the original text and their union replaced
+ * once. The stored literals match with whitespace equivalence, both for the question written to disk and for the screen it
+ * is compared with. Finding both sets of matches before masking keeps a stored literal inside a credential field name (PASS
+ * in PASSWORD=...) from hiding the value, and keeps a credential replacement from breaking a stored literal that holds a
+ * separator and leaving its tail behind. Existing [REDACTED] tokens stay intact: a stored literal that touches one is left
+ * out, so a stored value such as `CTED` cannot cut into a token the hook already masked.
+ */
+function maskDeckSource(source, literals) {
+  const parts = whitespaceStoredLiteralParts(source, literals);
+  return parts.length === 0 ? maskSecrets(source) : maskSecrets(source, { extraParts: parts });
+}
+
+// Masked question text, or null when the secret store cannot be read: a question whose stored literal masking is
+// unavailable is refused, not persisted with its raw text. Credential patterns alone do not cover a stored value.
+function maskDeckQuestion(text) {
+  const source = String(text);
+  const { literals, notice } = loadSecretLiterals();
+  if (notice !== '') return null;
+  return maskDeckSource(source, literals);
+}
+
+/** Text as the operator compares it on a screen: secrets masked (stored literals included, with whitespace equivalence across line wraps), whitespace collapsed, ends trimmed. */
+export function deckMatchText(text, options = {}) {
+  const source = String(text);
+  const masked = options.literals === false ? maskSecrets(source) : maskDeckSource(source, loadSecretLiterals().literals);
+  return masked.replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -95,9 +184,9 @@ function deckInputDigest(toolInput) {
 }
 
 /**
- * Writes the entry of a session while deck.enabled is on. Returns the entry as written, or null when the switch is off or
- * the session id is not safe. `toolUseId` is the id of the tool call that waits, when the host passes one. `toolInput` is
- * the input of that call: only its digest is kept.
+ * Writes the entry of a session while deck.enabled is on. Returns the entry as written, or null when the switch is off, the
+ * session id is not safe, or a question cannot be masked because the secret store is unreadable. `toolUseId` is the id of
+ * the tool call that waits, when the host passes one. `toolInput` is the input of that call: only its digest is kept.
  */
 export function writeDeckEntry({
   sessionId,
@@ -111,6 +200,9 @@ export function writeDeckEntry({
   if (!deckEnabled()) return null;
   const path = deckEntryPath(sessionId);
   if (!path || !DECK_KINDS.includes(kind)) return null;
+  const hasQuestion = typeof question === 'string' && question !== '';
+  const maskedQuestion = hasQuestion ? maskDeckQuestion(question) : null;
+  if (hasQuestion && maskedQuestion === null) return null;
   const entry = {
     id: randomUUID(),
     kind,
@@ -118,7 +210,7 @@ export function writeDeckEntry({
     tool_name: toolName,
     tool_use_id: typeof toolUseId === 'string' && toolUseId !== '' ? toolUseId : null,
     tool_input_digest: deckInputDigest(toolInput),
-    question: typeof question === 'string' && question !== '' ? maskSecrets(question).slice(0, QUESTION_MAX_CHARS) : null,
+    question: maskedQuestion === null ? null : maskedQuestion.slice(0, QUESTION_MAX_CHARS),
     cmux: cmuxVariables(env),
     host_pid: resolveHostPid(env),
     created_at: new Date().toISOString(),

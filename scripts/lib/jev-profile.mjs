@@ -4,8 +4,9 @@
  * taken while the shared breaker of the primary endpoint is open. Without these variables the answer is the environment
  * as before. (OMC_JEV_PROFILE is not used here: it already selects a set of judgment points.)
  *
- * resolveJevProfile is pure: the caller reads the registry text and says whether the breaker is open. The hooks module
- * (hooks/jev-compaction.mjs) carries a copy of it, because it may import no other file; a test pins both to the same answers.
+ * resolveJevProfile is pure: the caller reads the registry text, says whether the breaker is open and whether external LLM use
+ * is disabled (security.disableExternalLLM, read by the caller). Under that switch a remote address is refused: no key, and the
+ * reason is external_llm_disabled. A literal loopback address is never refused.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { endpointProfilesFilePath, keysFor, registryProfile } from './endpoint-profiles.mjs';
@@ -19,6 +20,8 @@ const nonEmpty = (value) => {
   const text = String(value ?? '').trim();
   return text || undefined;
 };
+
+const EXTERNAL_LLM_DISABLED = 'external_llm_disabled';
 
 // One named profile as a selection: {endpoint, model, key, profile} or {reason} when it cannot be used.
 function pick(env, registryText, name, role) {
@@ -41,12 +44,8 @@ function pick(env, registryText, name, role) {
   return { endpoint: profile.baseUrl, model: profile.model, key: keys[0]?.value, profile: name };
 }
 
-/**
- * The endpoint, model and key the Jev requests use: {endpoint, model, key, profile?, reason?}. `profile` is set when a
- * registry profile was chosen; `reason` when a named profile could not be used (the default then stands).
- * With OMC_JEV_FALLBACK_PROFILE and breakerOpen the fallback is tried first; a fallback that cannot be used leaves the primary.
- */
-export function resolveJevProfile(env, registryText, breakerOpen) {
+// The choice without the external LLM switch (see resolveJevProfile).
+function chooseJevProfile(env, registryText, breakerOpen) {
   const base = {
     endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
     model: String(env.OMC_JEV_MODEL ?? '').trim() || JEV_DEFAULT_MODEL,
@@ -66,6 +65,18 @@ export function resolveJevProfile(env, registryText, breakerOpen) {
   const chosen = pick(env, registryText, primary, 'primary');
   // A named profile that cannot be used sends no key: the default endpoint must not get the Jev key for a text meant for the profile.
   return chosen.profile ? chosen : { ...base, key: undefined, reason: chosen.reason };
+}
+
+/**
+ * The endpoint, model and key the Jev requests use: {endpoint, model, key, profile?, reason?}. `profile` is set when a
+ * registry profile was chosen; `reason` when a named profile could not be used (the default then stands).
+ * With OMC_JEV_FALLBACK_PROFILE and breakerOpen the fallback is tried first; a fallback that cannot be used leaves the primary.
+ * With externalDisabled a remote address gets no key and reason external_llm_disabled, whichever profile or the default it is.
+ */
+export function resolveJevProfile(env, registryText, breakerOpen, externalDisabled) {
+  const chosen = chooseJevProfile(env, registryText, breakerOpen);
+  if (!externalDisabled || chosen.reason || isLoopbackJevEndpoint(chosen.endpoint)) return chosen;
+  return { ...chosen, key: undefined, reason: EXTERNAL_LLM_DISABLED };
 }
 
 /** The variables of a chosen profile for the rest of a request: the address, the model and the key. */
@@ -94,10 +105,10 @@ export function jevRegistryText(env) {
  * The selection the requests use for the shared breaker's actual state: the primary, or the fallback while the breaker of the
  * primary endpoint and key is open. Every gate and the resolver take their selection from here, so they agree.
  */
-export function selectJevProfile(env, registryText) {
-  const primary = resolveJevProfile(env, registryText, false);
+export function selectJevProfile(env, registryText, externalDisabled) {
+  const primary = resolveJevProfile(env, registryText, false, externalDisabled);
   if (!nonEmpty(env.OMC_JEV_FALLBACK_PROFILE) || !primaryBreakerOpen(env, primary)) return primary;
-  const fallback = resolveJevProfile(env, registryText, true);
+  const fallback = resolveJevProfile(env, registryText, true, externalDisabled);
   // A fallback with no key is not taken: the primary stays, and its open breaker holds the requests back with the pause notice.
   return fallback.reason || jevSelectionUsable(fallback) ? fallback : primary;
 }
@@ -118,15 +129,15 @@ export function jevSelectionUsable(chosen) {
 
 /**
  * Whether a request may be sent with these variables, under the selection of the shared breaker's actual state (selectJevProfile).
- * Without profile variables this is the environment's own key or loopback endpoint.
+ * Without profile variables this is the environment's own key or loopback endpoint. With externalDisabled a remote address is never usable.
  */
-export function jevSelectionMayAsk(env) {
+export function jevSelectionMayAsk(env, externalDisabled) {
   const needsFile = Boolean(nonEmpty(env.OMC_JEV_ENDPOINT_PROFILE) || nonEmpty(env.OMC_JEV_FALLBACK_PROFILE));
-  return jevSelectionUsable(selectJevProfile(env, needsFile ? jevRegistryText(env) : undefined));
+  return jevSelectionUsable(selectJevProfile(env, needsFile ? jevRegistryText(env) : undefined, externalDisabled));
 }
 
 /** The selection without the breaker (the TypeScript side, which reads no shared breaker). */
-export function jevProfileSelection(env) {
+export function jevProfileSelection(env, externalDisabled) {
   const needsFile = Boolean(nonEmpty(env.OMC_JEV_ENDPOINT_PROFILE) || nonEmpty(env.OMC_JEV_FALLBACK_PROFILE));
-  return resolveJevProfile(env, needsFile ? jevRegistryText(env) : undefined, false);
+  return resolveJevProfile(env, needsFile ? jevRegistryText(env) : undefined, false, externalDisabled);
 }

@@ -9,12 +9,15 @@
 
 import { Command, Option } from 'commander';
 import chalk from 'chalk';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import {
   claudeMcpConfigHasServer,
   findUnifiedMcpEntryLocations,
   type UnifiedMcpEntryLocation,
   type UnifiedMcpRegistryEntry,
 } from '../../installer/mcp-registry.js';
+import { commandExists } from '../../tools/lsp/servers.js';
 import { defaultIntakeRunner, type IntakeRunner } from './intake.js';
 import { hasMcpServer, removeMcpServer, setMcpServer, type McpServerScope } from './mcp-registry.js';
 
@@ -23,6 +26,7 @@ const MOBILE_PACKAGE = '@qwen-code/mobile-mcp';
 const MOBILE_PACKAGE_VERSION = '0.1.5';
 const MOBILE_SERVER_NAME = 'mobile';
 const COORDINATE_SPACE_ENV = 'MOBILE_MCP_COORDINATE_SPACE';
+const ANDROID_TOOLS_URL = 'https://developer.android.com/tools/releases/platform-tools';
 
 export interface MobileEnableOptions {
   scope?: McpServerScope;
@@ -79,6 +83,50 @@ function alreadyConfiguredMessage(scope: McpServerScope, locations: UnifiedMcpEn
   return lines.join('\n');
 }
 
+/** The adb inside the platform-tools folder of an SDK root, or null when that root has none. */
+function sdkRootAdb(sdkRoot: string, host: NodeJS.Platform): string | null {
+  const adb = join(sdkRoot, 'platform-tools', host === 'win32' ? 'adb.exe' : 'adb');
+  return existsSync(adb) ? adb : null;
+}
+
+/** adb in the default SDK folder that the server checks when ANDROID_HOME is unset, or null. */
+function defaultSdkAdb(host: NodeJS.Platform): string | null {
+  if (host === 'win32' && process.env.LOCALAPPDATA) {
+    return sdkRootAdb(join(process.env.LOCALAPPDATA, 'Android', 'Sdk'), host);
+  }
+  if (host === 'darwin' && process.env.HOME) {
+    return sdkRootAdb(join(process.env.HOME, 'Library', 'Android', 'sdk'), host);
+  }
+  return null;
+}
+
+/**
+ * Why enable cannot run on this host, or null when the mobile server can find a tool. The order follows getAdbPath in the
+ * server (lib/android.js): $ANDROID_HOME alone when it is set, since the server never falls back to PATH then; otherwise the
+ * default SDK folder (%LOCALAPPDATA% on Windows, ~/Library on macOS); otherwise PATH. The server does not read
+ * $ANDROID_SDK_ROOT. On macOS, xcrun on PATH is enough for the simulators.
+ */
+function missingToolReason(host: NodeJS.Platform): string | null {
+  const androidHome = process.env.ANDROID_HOME;
+  const androidFound = androidHome
+    ? sdkRootAdb(androidHome, host) !== null
+    : defaultSdkAdb(host) !== null || commandExists('adb');
+  if (androidFound) return null;
+  if (host === 'darwin' && commandExists('xcrun')) return null;
+
+  if (androidHome) {
+    return `ANDROID_HOME is set to ${androidHome}, but it has no platform-tools/adb, and the mobile server uses ANDROID_HOME instead of PATH. Point ANDROID_HOME at an SDK with platform-tools, or unset it and put adb on PATH.`;
+  }
+  const sdkRootPath = process.env.ANDROID_SDK_ROOT ? sdkRootAdb(process.env.ANDROID_SDK_ROOT, host) : null;
+  if (sdkRootPath) {
+    return `adb was found only at ${sdkRootPath}. The mobile server does not read ANDROID_SDK_ROOT, so put ${dirname(sdkRootPath)} on PATH.`;
+  }
+  const install = `Install Android SDK Platform Tools (${ANDROID_TOOLS_URL}) and put its folder on PATH.`;
+  return host === 'darwin'
+    ? `Neither adb nor xcrun was found on PATH. For Android, ${install} For iOS simulators, install Xcode and its command line tools.`
+    : `adb was not found on PATH. ${install}`;
+}
+
 /** Exit 0 from the runner means the tool answers on this host. */
 function toolAnswers(runner: IntakeRunner, cmd: string, args: string[]): boolean {
   return runner(cmd, args, { cwd: process.cwd() }).status === 0;
@@ -129,10 +177,17 @@ function printFailure(error: unknown): number {
   return 1;
 }
 
-/** Adds the server to the scope; an existing entry is replaced only with --force. Returns the exit code. */
-export async function runMobileEnable(options: MobileEnableOptions): Promise<number> {
+/**
+ * Adds the server to the scope; an existing entry is replaced only with --force. Refuses, and writes nothing, when the host
+ * lacks the tool the server needs. Returns the exit code.
+ */
+export async function runMobileEnable(options: MobileEnableOptions, host: NodeJS.Platform = process.platform): Promise<number> {
   const scope = options.scope ?? 'project';
   try {
+    const missing = missingToolReason(host);
+    if (missing) {
+      throw new Error(`${missing} Nothing was changed.`);
+    }
     // A user-scope entry is looked for in every file the add would touch, as `omc mcp add` does, so an own mobile entry is not replaced silently.
     const locations = scope === 'user' ? findUnifiedMcpEntryLocations(MOBILE_SERVER_NAME) : [];
     const configured = scope === 'user' ? locations.length > 0 : hasMcpServer(scope, MOBILE_SERVER_NAME);

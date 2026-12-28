@@ -19,6 +19,7 @@ import { appendFileSync, mkdirSync, readFileSync, statSync } from "fs";
 import { basename, dirname, join } from "path";
 import { acquireFileLock, lockPathFor, releaseFileLock, withFileLockSync } from "../../lib/file-lock.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
+import { larkProviderEnabled, notificationApp, resolveLarkProfiles, type LarkAppCredentials } from "../../notifications/lark-profiles.js";
 import {
   FeishuApiError,
   getTenantToken,
@@ -551,17 +552,33 @@ function runtimeEnv(): ReviewNotifyEnv {
   if (process.env.OMC_REVIEW_NOTIFY !== "1") throw new ReviewNotifyError("review-notify is off; set OMC_REVIEW_NOTIFY=1");
   const stateDir = getOmcRoot();
   const config = loadReviewNotifyConfig(join(stateDir, "review-notify.json"));
-  const appId = process.env.OMC_FEISHU_APP_ID;
-  const appSecret = process.env.OMC_FEISHU_APP_SECRET;
-  if (!appId || !appSecret) throw new ReviewNotifyError("OMC_FEISHU_APP_ID and OMC_FEISHU_APP_SECRET are required");
   return {
     stateDir,
     config,
-    feishu: { appId, appSecret, domain: process.env.OMC_FEISHU_DOMAIN?.trim() === "lark" ? "lark" : "feishu" },
+    feishu: feishuSenderFromEnv(process.env),
     now: new Date(),
     readPullRequest: readPullRequestWithGh,
     runBeforeSend: runBeforeSendCommand,
   };
+}
+
+/**
+ * The Feishu app that sends the reviewer notification: the steward when OMC_FEISHU_STEWARD_APP_ID is set, otherwise
+ * the assistant from OMC_FEISHU_APP_ID.
+ */
+export function feishuSenderFromEnv(env: NodeJS.ProcessEnv): ReviewNotifyEnv["feishu"] {
+  const assistantId = env.OMC_FEISHU_APP_ID;
+  const assistantSecret = env.OMC_FEISHU_APP_SECRET;
+  const assistant = assistantId && assistantSecret ? { appId: assistantId, appSecret: assistantSecret } : undefined;
+  let sender: LarkAppCredentials | undefined;
+  try {
+    // The steward app belongs to the Lark provider: with the switch off the assistant app alone is read, as before
+    sender = notificationApp(larkProviderEnabled(env) ? resolveLarkProfiles(env, assistant) : { assistant });
+  } catch (error) {
+    throw new ReviewNotifyError(error instanceof Error ? error.message : String(error));
+  }
+  if (!sender) throw new ReviewNotifyError("OMC_FEISHU_APP_ID and OMC_FEISHU_APP_SECRET are required");
+  return { appId: sender.appId, appSecret: sender.appSecret, domain: env.OMC_FEISHU_DOMAIN?.trim() === "lark" ? "lark" : "feishu" };
 }
 
 function parseReviewRequest(text: string): ReviewRequest {

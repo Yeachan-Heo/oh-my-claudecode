@@ -7,6 +7,7 @@ import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } fr
 import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { getSessionFile, uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { redactImportedText } from '../session-import/redact.js';
+import { isHookAttachment } from '../../../scripts/lib/transcript-reader.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath, isTruncatedProjectDirectory } from '../../utils/encode-project-path.js';
 import { CLAUDE_DEFAULT_CONTEXT_LIMIT } from '../../hooks/preemptive-compaction/constants.js';
@@ -18,7 +19,6 @@ const LARGE_LINE_BYTES = 16 * 1024;
 const ERROR_RATE_WARN = 0.2;
 const IDLE_GAP_WARN_MINUTES = 45;
 const HOOK_CHAR_DENSITY_WARN = 0.25;
-const HOOK_ATTACHMENT_TYPES = new Set(['hook_additional_context', 'hook_success']);
 const IMMATERIAL_RESULT_CHARS = 16;
 const ACTION_TARGET_CHARS = 60;
 const REPEATED_ACTION_MIN = 3;
@@ -251,7 +251,7 @@ function updateContextEstimate(stats: MutableSessionStats, record: Record<string
       const usage = (message as Record<string, unknown>).usage;
       if (usage !== null && typeof usage === 'object' && usage !== undefined) {
         // With an advisor call the top-level fields are the sum of several model iterations, so the window is that of the last
-        // `message` iteration (as tools/diagnostics/compaction_window_drops.py reads it); otherwise the top-level fields.
+        // `message` iteration; otherwise the top-level fields.
         const iterations = (usage as Record<string, unknown>).iterations;
         const lastMessage = Array.isArray(iterations)
           ? iterations.filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object' && (item as Record<string, unknown>).type === 'message').at(-1)
@@ -260,7 +260,7 @@ function updateContextEstimate(stats: MutableSessionStats, record: Record<string
         const parts = [usageRecord.input_tokens, usageRecord.cache_read_input_tokens, usageRecord.cache_creation_input_tokens]
           .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
         // A usage block without any input count (e.g. output_tokens only) says nothing about the context.
-        // A window of 0 is no measurement either (compaction_window_drops.py skips such a call): it must not replace the last estimate.
+        // A window of 0 is no measurement either: it must not replace the last estimate.
         const window = parts.reduce((sum, value) => sum + value, 0);
         if (window > 0) inputValue = window;
       }
@@ -294,12 +294,6 @@ function newHygiene(): MutableHygiene {
     toolResultIds: new Set(),
     actionCounts: new Map(),
   };
-}
-
-function isHookAttachment(record: Record<string, unknown>): boolean {
-  if (record.type !== 'attachment' || !record.attachment || typeof record.attachment !== 'object') return false;
-  const type = (record.attachment as Record<string, unknown>).type;
-  return typeof type === 'string' && HOOK_ATTACHMENT_TYPES.has(type);
 }
 
 // The repetition key is the hash of the full target and its scope, so long commands with a common prefix stay apart. The label
@@ -666,7 +660,7 @@ export async function generateSessionFrictionReportWithMatchCount(
       sessions: sessionReports.length,
       transcriptBytes: sessionReports.reduce((sum, session) => sum + session.transcriptBytes, 0),
       transcriptLines: sessionReports.reduce((sum, session) => sum + session.transcriptLines, 0),
-      toolCalls: sessionReports.reduce((sum, session) => sum + session.toolCalls + session.replayToolCalls, 0),
+      toolCalls: sessionReports.reduce((sum, session) => sum + Math.max(session.toolCalls, session.replayToolCalls), 0),
       errorResults: sessionReports.reduce((sum, session) => sum + session.errorResults + session.replayAgentsFailed, 0),
       criticalSignals,
       warningSignals,

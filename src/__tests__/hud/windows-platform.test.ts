@@ -214,7 +214,7 @@ describe('Windows HUD Platform Fixes (#739)', () => {
       expect(getGitBranch(cwd)).toBe('feature/space;name\\branch');
       expect(execFileSync).toHaveBeenCalledWith(
         'git',
-        ['branch', '--show-current'],
+        ['-c', 'core.fsmonitor=false', 'branch', '--show-current'],
         {
           cwd,
           encoding: 'utf-8',
