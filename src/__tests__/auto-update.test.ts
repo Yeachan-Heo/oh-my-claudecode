@@ -18,6 +18,14 @@ vi.mock('../installer/index.js', async () => {
   };
 });
 
+// silentAutoUpdate takes the update lock before every run. This file mocks fs, so the real lock would fail under it; the handle
+// below passes, and the tests here keep their assertions unchanged.
+vi.mock('../lib/file-lock.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/file-lock.js')>()),
+  acquireFileLock: async () => ({ fd: -1, path: 'silent-update-test.lock' }),
+  releaseFileLock: () => undefined,
+}));
+
 const mockedExistsSync = vi.hoisted(() => vi.fn<typeof import('fs').existsSync>());
 
 vi.mock('fs', async () => {

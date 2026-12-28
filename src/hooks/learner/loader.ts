@@ -9,7 +9,7 @@ import { createHash } from 'crypto';
 import { relative, normalize } from 'path';
 import { findSkillFiles } from './finder.js';
 import { parseSkillFile } from './parser.js';
-import { DEBUG_ENABLED, trustProjectSkills } from './constants.js';
+import { DEBUG_ENABLED, projectSkillsDisabledBySecurity, trustProjectSkills } from './constants.js';
 import type { LearnedSkill, SkillMetadata } from './types.js';
 
 /**
@@ -27,7 +27,13 @@ export function loadAllSkills(
   projectRoot: string | null,
   options?: { scope?: 'project' | 'user' | 'all' }
 ): LearnedSkill[] {
-  const candidates = findSkillFiles(projectRoot, options);
+  let scope = options?.scope ?? 'all';
+  if (projectSkillsDisabledBySecurity(projectRoot ?? undefined)) {
+    // Project skills are off: their directories are not scanned, and a project-only request gets nothing.
+    if (scope === 'project') return [];
+    scope = 'user';
+  }
+  const candidates = findSkillFiles(projectRoot, { scope });
   const seenIds = new Map<string, LearnedSkill>();
 
   for (const candidate of candidates) {
@@ -87,7 +93,7 @@ export function findMatchingSkills(
   projectRoot: string | null,
   limit: number = 5
 ): LearnedSkill[] {
-  const skills = loadAllSkills(projectRoot, { scope: trustProjectSkills() ? 'all' : 'user' });
+  const skills = loadAllSkills(projectRoot, { scope: trustProjectSkills(projectRoot ?? undefined) ? 'all' : 'user' });
   const messageLower = message.toLowerCase();
 
   const scored = skills.map(skill => {

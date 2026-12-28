@@ -1029,6 +1029,7 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
   'OMC_PROXY_TRANSPARENT',
+  'OMC_WORKER_LEAN_START',
 ] as const;
 
 // The loopback proxy of `omc --headroom` is not an account session: a Claude worker keeps its marker and port

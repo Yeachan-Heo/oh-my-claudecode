@@ -24,7 +24,7 @@ import { readFileSync, mkdirSync, existsSync, unlinkSync } from 'fs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import process from 'node:process';
@@ -182,12 +182,35 @@ Perform a focused security review of the relevant changes or target area. Check 
 ---
 `;
 
+// Added for a custom magicKeywords.ultrathink word only: no built-in ultrathink trigger exists in this hook.
+// Same instructions as src/features/magic-keywords.ts.
+const ULTRATHINK_MESSAGE = `<ultrathink-mode>
+[ULTRATHINK MODE - EXTENDED REASONING ACTIVATED]
+
+## Deep Thinking Instructions
+- Take your time to think through this problem thoroughly
+- Consider multiple approaches before settling on a solution
+- Identify edge cases, risks, and potential issues
+- Think step-by-step through complex logic
+- Question your assumptions
+- Consider what could go wrong
+- Evaluate trade-offs between different solutions
+- Look for patterns from similar problems
+
+IMPORTANT: Do not rush. Quality of reasoning matters more than speed.
+Use maximum cognitive effort before responding.
+</ultrathink-mode>
+
+---
+`;
+
 const MODE_MESSAGE_KEYWORDS = new Map([
   ['deepsearch', SEARCH_MESSAGE],
   ['analyze', ANALYZE_MESSAGE],
   ['tdd', TDD_MESSAGE],
   ['code-review', CODE_REVIEW_MESSAGE],
   ['security-review', SECURITY_REVIEW_MESSAGE],
+  ['ultrathink', ULTRATHINK_MESSAGE],
 ]);
 
 // Completion criteria per workflow on knowledge work (OMC_KNOWLEDGE_GATES=1). The idea follows claude-octopus (MIT),
@@ -2058,8 +2081,13 @@ async function activateState(directory, prompt, stateName, sessionId, options = 
   try {
     mkdirSync(dirname(writePath), { recursive: true });
     let workflowIntegrityFailure = false;
+    // The existing state was kept, not written: a named workflow run owns it, or it is unreadable. The mode then starts no run here.
+    let stateNotWritten = false;
     const locked = withStateFileLockSync(writePath, () => {
-      if (!recoverEmergencyStateFile(writePath)) return;
+      if (!recoverEmergencyStateFile(writePath)) {
+        stateNotWritten = true;
+        return;
+      }
       // A legacy autopilot activation must never replace named state. Own
       // markers are authoritative even when their values are falsy.
       if (stateName === 'autopilot' && existsSync(writePath)) {
@@ -2067,18 +2095,21 @@ async function activateState(directory, prompt, stateName, sessionId, options = 
           const current = JSON.parse(readFileSync(writePath, 'utf8'));
           if (hasWorkflowMarker(current)) {
             if (!hasValidWorkflowDescriptor(current, sessionId)) workflowIntegrityFailure = true;
+            stateNotWritten = true;
             return;
           }
         } catch {
           // A malformed existing state is not safe to replace while serialized.
+          stateNotWritten = true;
           return;
         }
       }
       atomicWriteFileSync(writePath, JSON.stringify(state, null, 2));
     });
     if (!locked.acquired) return getStateFileLockFailureMessage();
-    return workflowIntegrityFailure ? 'workflow_descriptor_integrity_failed' : null;
-  } catch { return null; }
+    if (workflowIntegrityFailure) return 'workflow_descriptor_integrity_failed';
+    return stateNotWritten ? 'state_not_written' : null;
+  } catch { return 'state_not_written'; }
 }
 
 function retireStaleWorkflowCancelSignal(statePath, workflowRunId) {
@@ -2491,6 +2522,55 @@ function loadDisabledKeywords(directory) {
 }
 
 
+// Defaults of src/config/loader.ts magicKeywords. A configured word equal to a default of its own category adds nothing,
+// so the example copied from the documentation leaves the hook as it was.
+const MAGIC_KEYWORD_DEFAULTS = {
+  search: ['search', 'find', 'locate'],
+  analyze: ['analyze', 'investigate', 'examine'],
+  ultrathink: ['ultrathink', 'think', 'reason', 'ponder'],
+};
+
+/**
+ * Custom magicKeywords words per category, read from the raw config files the way loadDisabledKeywords reads them: the
+ * project `.claude/omc.jsonc` first, then the user config. A value that is not an array counts as unset for that layer.
+ * Non-string entries and the category's defaults are dropped; the rest are lowercased.
+ * @param {string} directory project working directory
+ * @returns {{ search: string[], analyze: string[], ultrathink: string[] }}
+ */
+function loadCustomMagicKeywords(directory) {
+  const configs = [
+    loadJsoncConfig(join(directory || process.cwd(), '.claude', 'omc.jsonc')),
+    loadJsoncConfig(join(getOmcUserConfigDir(), 'claude-omc', 'config.jsonc')),
+  ];
+  const custom = { search: [], analyze: [], ultrathink: [] };
+  for (const category of Object.keys(custom)) {
+    const words = configs.map((config) => config?.magicKeywords?.[category]).find(Array.isArray);
+    if (!words) continue;
+    custom[category] = words
+      .filter((word) => typeof word === 'string')
+      .map((word) => word.trim().toLowerCase())
+      .filter((word) => word !== '' && !MAGIC_KEYWORD_DEFAULTS[category].includes(word));
+  }
+  return custom;
+}
+
+/**
+ * Whole-word pattern for custom words. Each side follows its own edge character: an edge that is an ASCII letter, digit or underscore keeps \b, so a word next to
+ * Hangul, Chinese or Japanese text still matches as the built-in words do; any other edge (a non-ASCII letter such as the "ź" of "znajdź", or ASCII punctuation such as the "#" of "#deep" or the "+" of "c++") uses
+ * the Unicode letter test, since \b sees only ASCII letters. Returns null when there are no words.
+ * @param {string[]} words lowercased custom words
+ * @returns {RegExp | null}
+ */
+function customMagicKeywordPattern(words) {
+  if (words.length === 0) return null;
+  const alternatives = words.map((word) => {
+    const start = /^[A-Za-z0-9_]/.test(word) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
+    const end = /[A-Za-z0-9_]$/.test(word) ? '\\b' : '(?![\\p{L}\\p{N}_])';
+    return `${start}${escapeRegExp(word)}${end}`;
+  }).join('|');
+  return new RegExp(`(?:${alternatives})`, 'iu');
+}
+
 /**
  * Create a compact skill invocation guide without inlining SKILL.md bodies.
  * Full skill text remains available by path, avoiding UserPromptSubmit token blowups.
@@ -2693,6 +2773,48 @@ function attachSystemMessage(text) {
   };
 }
 
+const ALIAS_FLAG_ON = ['1', 'true', 'on', 'enabled'];
+
+/**
+ * Alias warning (src/workflow/alias-resolver.ts, registry in src/workflow/registry.ts). The dist modules load only when
+ * OMC_ALIAS_RESOLVER_ENABLED or OMC_WORKFLOW_REGISTRY is 1, true, on or enabled. Each module reads its own variable: 0
+ * turns it off. Only a slash command is resolved, by its first word. A name without the oh-my-claudecode: or omc: prefix that
+ * the user defined as a command or skill is theirs and gets no warning. An off-record session writes nothing. The state goes
+ * to the repository root, the root the rest of this hook uses.
+ *
+ * No alias in the current table shows a warning: release (no `omc release` command) and psm (kept by the owner) are listed
+ * in UNWARNED_ALIASES in alias-resolver.ts. Today the only effect with the variable on is the alias-use counter in the state.
+ * The warning path stays for an alias that has a real replacement. A shown warning joins the single JSON this hook prints,
+ * as systemMessage, once per session. Any failure leaves the hook unchanged.
+ */
+async function attachAliasWarning(prompt, sessionId, directory) {
+  const flagOn = (name) => ALIAS_FLAG_ON.includes(String(process.env[name] ?? '').trim().toLowerCase());
+  if (!flagOn('OMC_ALIAS_RESOLVER_ENABLED') && !flagOn('OMC_WORKFLOW_REGISTRY')) return;
+  const token = /^\s*\//.test(prompt) ? prompt.trim().split(/\s+/, 1)[0] : '';
+  if (!token) return;
+  try {
+    const { offRecordEverSync } = await import('./lib/off-record-gate.mjs');
+    if (offRecordEverSync(sessionId)) return;
+    const worktree = await import('../dist/lib/worktree-paths.js');
+    // Same root as resolveDistStateRoot in lib/state-root.mjs, so the alias state sits in the one .omc tree of the repository.
+    const root = (process.env.OMC_STATE_DIR ? worktree.getGitTopLevel(directory) : worktree.getWorktreeRoot(directory)) ?? directory;
+    const prefixed = /^\/(?:oh-my-claudecode|omc):/i.test(token);
+    const bare = token.replace(/^\/(?:(?:oh-my-claudecode|omc):)?/i, '');
+    if (!prefixed && userDefinedCommandOrSkill(bare, [directory, root])) return;
+    const { resolveWorkflowInputWithWarning } = await import('../dist/workflow/alias-resolver.js');
+    const { registryAliasLookup } = await import('../dist/workflow/registry.js');
+    const { warningToEmit } = resolveWorkflowInputWithWarning(token, sessionId || undefined, root, registryAliasLookup);
+    if (warningToEmit) attachSystemMessage(warningToEmit);
+  } catch { /* the warning never breaks the hook */ }
+}
+
+/** True when the user (project or Claude config dir) defined a command or skill with this bare name. */
+function userDefinedCommandOrSkill(name, projectRoots) {
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) return false;
+  return [...projectRoots.map((root) => join(root, '.claude')), getClaudeConfigDir()].some((base) =>
+    existsSync(join(base, 'commands', `${name}.md`)) || existsSync(join(base, 'skills', name, 'SKILL.md')));
+}
+
 /**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true. A message for the user joins the single JSON this hook prints, as systemMessage
@@ -2886,6 +3008,117 @@ async function askAnswerNotice(directory, sessionId) {
   }
 }
 
+// Task-size filter, mirroring getAllKeywordsWithSizeCheck in src/hooks/keyword-detector/index.ts (src/hooks/bridge.ts calls it). It applies only when a raw config file sets
+// taskSizeDetection.enabled to true: the project file decides first, then the user file. The classifier is the built module, so
+// without dist every prompt passes. A prompt starting with `force:` or `!` passes. A prompt starting with `/` passes too, unless
+// OMC_SLASH_SEED_AFTER_FILTERS=1 and the slash is an explicit ralph or autopilot (omc: and oh-my-claudecode: prefixes count).
+// quick:, simple: and tiny: classify as small through the module. The text classified has code blocks and inline code removed,
+// as the bridge does. A prompt that the Ralph gate redirects is not filtered (see main).
+const SLASH_SEED_WORKFLOW_PATTERN = /^\/(?:omc:|oh-my-claudecode:)?(ralph|autopilot)(?=\s|$|:)/i;
+
+// Mirrors removeCodeBlocks in src/hooks/keyword-detector/index.ts: fenced blocks and inline code are dropped before the size count.
+function removeCodeBlocksForSize(text) {
+  return text.replace(/```[\s\S]*?```/g, '').replace(/~~~[\s\S]*?~~~/g, '').replace(/`[^`]+`/g, '');
+}
+
+function taskSizeSettings(directory) {
+  const sections = [
+    join(directory || process.cwd(), '.claude', 'omc.jsonc'),
+    join(getOmcUserConfigDir(), 'claude-omc', 'config.jsonc'),
+  ].map((path) => loadJsoncConfig(path)?.taskSizeDetection)
+    .filter((section) => section !== null && typeof section === 'object' && !Array.isArray(section));
+  const decisive = sections.find((section) => typeof section.enabled === 'boolean');
+  if (decisive?.enabled !== true) return null;
+  // The user section comes first, so the project section wins key by key.
+  return Object.assign({}, ...sections.reverse());
+}
+
+// A configured limit must be a finite number of zero or more; anything else keeps the default of DEFAULT_THRESHOLDS.
+const taskSizeLimit = (value, fallback) => (Number.isFinite(value) && value >= 0 ? value : fallback);
+
+async function loadTaskSizeDetector() {
+  try {
+    return await import(pathToFileURL(join(_omcRoot, 'dist', 'hooks', 'task-size-detector', 'index.js')).href);
+  } catch {
+    return null;
+  }
+}
+
+// Same threshold as STALE_STATE_THRESHOLD_MS in scripts/persistent-mode.mjs.
+const TASK_SIZE_STATE_STALE_MS = 2 * 60 * 60 * 1000;
+
+// Mirrors isStaleState in scripts/persistent-mode.mjs: the newest of last_checked_at, updated_at and started_at decides, and a state
+// older than the threshold is stale. Workflow states are exempt, as in the Stop hook.
+function stateIsLive(state) {
+  if (state.workflow) return true;
+  const times = [state.last_checked_at, state.updated_at, state.started_at]
+    .filter((value) => typeof value === 'string' && value.length > 0)
+    .map((value) => new Date(value).getTime())
+    .filter(Number.isFinite);
+  if (times.length === 0) return false;
+  return Date.now() - Math.max(...times) <= TASK_SIZE_STATE_STALE_MS;
+}
+
+// True while this session's own state of the mode is active and not stale: the filter never mutes a run that is already going on.
+async function modeStateActive(directory, sessionId, name) {
+  try {
+    if (!sessionId || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) return false;
+    const { readPath } = await resolveSessionStatePathsForHook(directory, name, sessionId);
+    const state = JSON.parse(readFileSync(readPath, 'utf8'));
+    return state?.active === true && state.session_id === sessionId && stateIsLive(state);
+  } catch {
+    return false;
+  }
+}
+
+// The filter for this prompt: { reason, slashName, muted } when a small classification mutes some of the matched modes, otherwise
+// null. `muted` holds the matched heavy modes with no active state of this session; slashName is set when the prompt is an explicit
+// slash the filter applies to. Fails open.
+async function taskSizeFilter(prompt, directory, sessionId, names) {
+  try {
+    const settings = taskSizeSettings(directory);
+    if (!settings || settings.suppressHeavyModesForSmallTasks === false) return null;
+    const trimmed = prompt.trim();
+    if (RALPH_GATE_BYPASS_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return null;
+    const slash = process.env.OMC_SLASH_SEED_AFTER_FILTERS === '1' ? SLASH_SEED_WORKFLOW_PATTERN.exec(trimmed) : null;
+    if (trimmed.startsWith('/') && !slash) return null;
+    const detector = await loadTaskSizeDetector();
+    if (!detector) return null;
+    const result = detector.classifyTaskSize(removeCodeBlocksForSize(prompt), {
+      smallWordLimit: taskSizeLimit(settings.smallWordLimit, 50),
+      largeWordLimit: taskSizeLimit(settings.largeWordLimit, 200),
+    });
+    if (result.size !== 'small') return null;
+    const muted = new Set();
+    for (const name of names) {
+      if (detector.isHeavyMode(name) && !(await modeStateActive(directory, sessionId, name))) muted.add(name);
+    }
+    if (muted.size === 0) return null;
+    return { reason: result.reason, slashName: slash ? slash[1].toLowerCase() : null, muted };
+  } catch {
+    return null;
+  }
+}
+
+// The note for the model. A muted slash still runs as a skill, so its note says that and how to start the mode with its state.
+function taskSizeNote(names, reason, slashName) {
+  if (slashName) {
+    return `[TASK-SIZE: SMALL] /${slashName} runs as a skill, but the hooks did not start the state of ${names.join(', ')}: the prompt is small (${reason}).\n` +
+      `The Stop hook does not hold this run. To start it with its state, send the task without the slash, prefixed with \`force:\`, for example \`force: ${slashName} <task>\`.`;
+  }
+  return `[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ${names.join(', ')}.\n` +
+    `Reason: ${reason}\n` +
+    `To run ${names.join(', ')} anyway, prefix the prompt with \`force:\` or \`!\`.`;
+}
+
+// Saves the prompt's prerequisites for the runs that start (promptPrerequisites.enabled: true). Fail-open; without the key it writes nothing.
+async function startPromptPrerequisites(directory, sessionId, prompt, keywords) {
+  try {
+    const { activatePromptPrerequisites } = await import('./lib/prompt-prerequisites.mjs');
+    await activatePromptPrerequisites({ directory, sessionId, prompt, keywords });
+  } catch { /* fail-open: a prerequisite never breaks the hook */ }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -2969,6 +3202,12 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+    // A cancel ends this session's prompt prerequisites before any early return below. Without the key there is no state file, and nothing is read.
+    try {
+      const { endPromptPrerequisitesOnExit } = await import('./lib/prompt-prerequisites.mjs');
+      await endPromptPrerequisitesOnExit({ omcRoot, directory, sessionId, prompt });
+    } catch { /* fail-open: the exit never breaks the hook */ }
+    await attachAliasWarning(prompt, sessionId, directory);
     // The off-record switch is written here; the session's later hooks read it. A failed write never breaks the hook.
     const recordCommand = offRecordCommand(prompt);
     // A near miss of the command (`omc: off-record.`) records nothing, so it is said out loud like an off command that recorded nothing.
@@ -3079,6 +3318,8 @@ async function main() {
         const resumedPrompt = resumeWorkflowProfile(directory, sessionId, workflowInvocation.workflowName, omcRoot);
         if (resumedPrompt === false) throw new Error('workflow_descriptor_integrity_failed');
         if (resumedPrompt) {
+          // A paused named run is active again: it saves the prompt's prerequisites as a new start does.
+          await startPromptPrerequisites(directory, sessionId, prompt, ['autopilot']);
           commitWorkContextNote();
           console.log(JSON.stringify(createHookOutput(workContextNoteText + resumedPrompt)));
           return;
@@ -3088,6 +3329,8 @@ async function main() {
         if (!stagePrompt) {
           throw new Error('Could not persist workflow state.');
         }
+        // A new named autopilot run starts here, so it saves the prompt's prerequisites. A resumed run starts nothing.
+        await startPromptPrerequisites(directory, sessionId, prompt, ['autopilot']);
         commitWorkContextNote();
         console.log(JSON.stringify(createHookOutput(workContextNoteText + stagePrompt)));
       } catch (error) {
@@ -3125,6 +3368,8 @@ async function main() {
         )));
         return;
       }
+      // The explicit /ralplan run is started here, so it saves the prompt's prerequisites like the keyword path does.
+      await startPromptPrerequisites(directory, sessionId, prompt, ['ralplan']);
       commitWorkContextNote();
       console.log(JSON.stringify(createHookOutput(
         workContextNoteText +
@@ -3219,6 +3464,17 @@ async function main() {
       matches.push({ name: 'analyze', args: '' });
     }
 
+    // Custom magicKeywords words join the built-in trigger of their mode. Code blocks and inline code do not count,
+    // as in src/features/magic-keywords.ts. keywordDetector.disabled still applies below, by mode name.
+    const customMagicKeywords = loadCustomMagicKeywords(directory);
+    const customPromptText = cleanPrompt.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`]+`/g, ' ');
+    for (const [category, name] of [['search', 'deepsearch'], ['analyze', 'analyze'], ['ultrathink', 'ultrathink']]) {
+      const pattern = customMagicKeywordPattern(customMagicKeywords[category]);
+      if (pattern && hasActionableKeyword(customPromptText, pattern)) {
+        matches.push({ name, args: '' });
+      }
+    }
+
     // Wiki keywords
     if (hasActionableKeyword(cleanPrompt, /\b(wiki(?:\s+(?:this|add|lint|query))?)\b/i)) {
       matches.push({ name: 'wiki', args: '' });
@@ -3239,6 +3495,8 @@ async function main() {
       }
     }
 
+    // The task-size filter decides on the matched keywords; a muted mode starts nothing, and that includes its prerequisites (below).
+    const sizeFilter = await taskSizeFilter(prompt, directory, sessionId, uniqueMatches.map((m) => m.name));
     // Resolve conflicts
     let resolved = resolveConflicts(uniqueMatches);
     if (NO_IMPLEMENT_PATTERN.test(cleanPrompt) && !/^\s*\//.test(prompt)) {
@@ -3263,6 +3521,17 @@ async function main() {
     if (ralphGated) {
       resolved = ralphGated.matches;
       hookNotes.push(`${ralphGated.note}\n\n`);
+    }
+    // The task-size filter stands after the Ralph gate: a gated prompt keeps what the gate made of it.
+    if (!ralphGated && sizeFilter) {
+      const dropped = resolved.map((m) => m.name).filter((name) => sizeFilter.muted.has(name));
+      if (dropped.length > 0) {
+        resolved = resolved.filter((m) => !sizeFilter.muted.has(m.name));
+        const note = taskSizeNote(dropped, sizeFilter.reason, sizeFilter.slashName);
+        hookNotes.push(`${note}\n\n`);
+        // A muted slash still runs as a skill, so the user is told here too; the note above tells the model the same.
+        if (sizeFilter.slashName) attachSystemMessage(note);
+      }
     }
 
     // Import flow tracer once (best-effort)
@@ -3400,6 +3669,7 @@ async function main() {
     const stateModes = isPastedEchoPrompt
       ? []
       : resolved.filter(m => ['ralph', 'ultragoal', 'autopilot', 'ralplan'].includes(m.name));
+    const activatedModes = [];
     for (const mode of stateModes) {
       const activationError = await activateState(directory, prompt, mode.name, sessionId, {
         // Only a slash command at the start of the raw prompt counts as the user's
@@ -3413,6 +3683,7 @@ async function main() {
         console.log(JSON.stringify(createHookOutput('workflow_descriptor_integrity_failed')));
         return;
       }
+      if (activationError === 'state_not_written') continue;
       if (activationError) {
         console.log(JSON.stringify(createHookOutput(
           hookNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
@@ -3420,7 +3691,13 @@ async function main() {
         commitHookNotes();
         return;
       }
+      activatedModes.push(mode.name);
     }
+
+    // The prompt's prerequisites are saved only for the runs whose state the loop above has written, so the state of the run exists when the
+    // first tool call is checked. A mode whose state was kept (a named workflow run) starts nothing. A ralph the gate redirected or the size
+    // filter dropped is not in stateModes and starts nothing either.
+    await startPromptPrerequisites(directory, sessionId, prompt, activatedModes);
 
     // Record mode changes to flow trace
     if (tracer) {

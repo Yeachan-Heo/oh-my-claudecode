@@ -42,9 +42,23 @@ export interface BudgetPlan {
   paused: boolean;
 }
 
+/** The token counts of one message, named as the usage ledger names them. */
+export interface CostRow {
+  model: string | null;
+  input: number;
+  output: number;
+  cacheCreation: number;
+  cacheRead: number;
+  cacheCreation5m: number;
+}
+
+/** USD of one message at list prices, or null when its model has no price. */
+export type CostOf = (row: CostRow) => number | null;
+
 interface UsageLedgerModule {
   usageSummary(options: { stateRoot: string; prices?: Record<string, unknown> | null; nowMs?: number; sinceMs?: number | null }): UsageSummary;
   pricesFor(pricingFile: string | undefined): Record<string, unknown>;
+  costOf(row: CostRow, prices: Record<string, unknown>): number | null;
 }
 
 /** The spend ceiling of OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD, as `omc budget status` shows it. */
@@ -119,6 +133,13 @@ export async function usageSummaryOf(stateRoot: string, options: { pricingFile?:
   const ledger = await usageLedger();
   const prices = ledger.pricesFor(options.pricingFile || undefined);
   return ledger.usageSummary({ stateRoot, prices, nowMs: options.nowMs ?? Date.now() });
+}
+
+/** Prices of a message at the list prices of OMC_PRICING_FILE, else the bundled Anthropic table. Throws on a malformed pricing file. */
+export async function costOfLoaderOf(): Promise<CostOf> {
+  const ledger = await usageLedger();
+  const prices = ledger.pricesFor(process.env.OMC_PRICING_FILE || undefined);
+  return (row) => ledger.costOf(row, prices);
 }
 
 export async function readBudgetPlanOf(stateRoot: string): Promise<BudgetPlan | null> {

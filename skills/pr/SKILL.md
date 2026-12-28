@@ -59,6 +59,16 @@ Run the ADR test on the diff itself — the same three questions launch applies 
 
 Terms come from `GLOSSARY.md` where a glossary exists (legacy yards not yet migrated keep it in `CONTEXT.md`). The PR is read outside the session; the glossary is the only vocabulary the reader shares with it.
 
+## Mode `--to-merge <nr>`
+
+Runs only when the user passes `--to-merge <nr>`. It never merges on its own.
+
+1. Draft the PR text with the template above and show it.
+2. Check the pull request head locally (`git rev-parse HEAD` must equal the head of the pull request) and review that head. Record the review as the merge-gate skill describes.
+3. Run the gate with checks: `node ${CLAUDE_SKILL_DIR}/../merge-gate/scripts/merge-gate.mjs <nr> --checks`. Show its `decision`, `reasons` and `checks`.
+4. Ask the user whether to merge. Stop there and wait for the answer.
+5. Only after a yes, and only with `OMC_PR_MERGE=1`: `OMC_PR_MERGE=1 node ${CLAUDE_SKILL_DIR}/../merge-gate/scripts/merge-gate.mjs <nr> --checks --execute`. Without a yes, do not run step 5.
+
 ## Triggers
 
 - launch Phase 5, when the platform reviews through PRs: the completion report carries a PR body drafted by this skill.

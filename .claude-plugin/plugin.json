@@ -82,6 +82,7 @@
     "./skills/execute/",
     "./skills/external-context/",
     "./skills/extragoal/",
+    "./skills/features/",
     "./skills/figma/",
     "./skills/figure-it-out/",
     "./skills/find-simplifications/",

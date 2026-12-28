@@ -1,10 +1,11 @@
 /**
  * The reply listener's start of inbound adapters. pollLoop reads the daemon config (getReplyListenerConfig), then starts
  * each active adapter that takes input. The relay adapter starts only when its switch is on, a relay-only daemon starts
- * the relay alone, and without a daemon config the daemon stops before any adapter starts.
+ * the relay alone, and without a daemon config the daemon stops before any adapter starts. The scheduled chat turns run
+ * on the daemon's tick only when the daemon is not relay-only.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerPlatform } from "../platforms/registry.js";
@@ -112,5 +113,78 @@ describe("reply listener starts the relay adapter", () => {
     }
     expect(relayInbound).not.toHaveBeenCalled();
     expect(chatInbound).not.toHaveBeenCalled();
+  });
+});
+
+// A due job of a switched-on chat adapter is sent on the scheduled tick (60 s) while the group persona is on. The tick is
+// a fake interval, advanced by the test; the poll loop and the job run use real timers.
+describe("reply listener runs the scheduled chat turns", () => {
+  const sent: string[] = [];
+  const savedPath = process.env.PATH;
+  let channelCron: typeof import("../channel-cron.js");
+  let chatState: typeof import("../chat-state.js");
+  let cronRoom: string;
+
+  beforeAll(async () => {
+    // Loaded after beforeAll set OMC_HOME: the state paths of these modules are read at load.
+    channelCron = await import("../channel-cron.js");
+    chatState = await import("../chat-state.js");
+    mkdirSync(join(dir, "cron-bin"), { recursive: true });
+    writeFileSync(join(dir, "cron-bin", "claude"), `#!/bin/sh\necho "scheduled answer"\n`, { mode: 0o755 });
+    registerPlatform({
+      id: "scheduled-chat",
+      canColdSend: true,
+      send: async () => ({ platform: "scheduled-chat", success: true }),
+      sendToChat: async (_chat, text) => {
+        sent.push(text);
+        return { platform: "scheduled-chat", success: true };
+      },
+    });
+  });
+
+  beforeEach(() => {
+    sent.length = 0;
+    process.env.PATH = `${join(dir, "cron-bin")}:${savedPath}`;
+    process.env.OMC_SCHEDULED_CHAT = "1";
+    process.env.OMC_CHANNEL_GROUP_PERSONA = "1";
+    config.reply = replyConfig;
+    rmSync(logFile, { force: true });
+    cronRoom = join(dir, "state", "channels", "scheduled-chat", chatState.chatDirName("room-1"));
+    rmSync(join(dir, "state", "channels", "scheduled-chat"), { recursive: true, force: true });
+    mkdirSync(cronRoom, { recursive: true });
+    // Due at once: the yearly job of January 1st, last due in 2021.
+    channelCron.addChatJob(cronRoom, "room-1", "0 0 1 1 *", "yearly summary", new Date(2020, 0, 2));
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    process.env.PATH = savedPath;
+    delete process.env.OMC_SCHEDULED_CHAT;
+    delete process.env.OMC_CHANNEL_GROUP_PERSONA;
+  });
+
+  // The poll loop logs its prune after the adapters and the scheduled turns are started.
+  const startDaemon = async (): Promise<void> => {
+    void reply.pollLoop();
+    await vi.waitFor(() => expect(readFileSync(logFile, "utf-8")).toMatch(/Pruned stale registry entries|Failed to prune/));
+  };
+
+  it("sends the due job on the tick when the daemon is not relay-only", async () => {
+    await startDaemon();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(60_000);
+    await vi.waitFor(() => expect(sent).toEqual(["scheduled answer"]), { timeout: 5_000 });
+  });
+
+  it("sends nothing on the tick when the daemon is relay-only", async () => {
+    config.reply = { ...replyConfig, relayOnly: true, routes: [] };
+    await startDaemon();
+    // No tick is registered: the only fake interval of a daemon is the scheduled turns' tick.
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(60_000);
+    // A run started by the tick would send within this window; the test above sends on the same tick.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(sent).toEqual([]);
   });
 });

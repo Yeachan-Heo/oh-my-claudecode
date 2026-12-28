@@ -628,12 +628,22 @@ describe('run.cjs trusted hook Worker selection', () => {
     }
   });
 
-  it('budgetGuardPreCheck exits only for OMC_BUDGET_ENFORCE=off outside stop-primary', () => {
+  it('budgetGuardPreCheck runs budget-guard only when it has a job', () => {
     const target = '/plugin/scripts/budget-guard.mjs';
+    // No positive token limit: the hook exits here, persistent-mode keeps the ledger.
+    expect(runCjsModule.budgetGuardPreCheck(target, {})).toBe(0);
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_BUDGET_ENFORCE: 'shadow' })).toBe(0);
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_RUN_BUDGET_TOKENS: '0' })).toBe(0);
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_RUN_BUDGET_TOKENS: 'abc' })).toBe(0);
+    // A positive token limit: the hook enforces it.
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_RUN_BUDGET_TOKENS: '1000' })).toBeNull();
+    // OMC_STOP_PRIMARY=1 runs it through the dispatcher, even with the enforcement off.
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_STOP_PRIMARY: '1' })).toBeNull();
     expect(runCjsModule.budgetGuardPreCheck(target, { OMC_BUDGET_ENFORCE: 'off' })).toBe(0);
     expect(runCjsModule.budgetGuardPreCheck(target, { OMC_BUDGET_ENFORCE: 'off', OMC_STOP_PRIMARY: '1' })).toBeNull();
-    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_BUDGET_ENFORCE: 'shadow' })).toBeNull();
-    expect(runCjsModule.budgetGuardPreCheck(target, {})).toBeNull();
+    // With persistent-mode or stop-continuation skipped, budget-guard keeps the ledger.
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_SKIP_HOOKS: 'persistent-mode' })).toBeNull();
+    expect(runCjsModule.budgetGuardPreCheck(target, { OMC_SKIP_HOOKS: 'auto-commit, stop-continuation' })).toBeNull();
   });
 
   it('codeSimplifierPreCheck follows readGlobalOmcConfig without OMC_HOME', async () => {
@@ -709,7 +719,7 @@ describe('run.cjs trusted hook Worker selection', () => {
     const omcHome = join(root, 'omc-home');
     mkdirSync(omcHome, { recursive: true });
     writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled: true } }));
-    expect(run(target, { CLAUDE_PLUGIN_ROOT: root, OMC_HOME: omcHome, OMC_BUDGET_ENFORCE: 'shadow' })).toMatchObject({ status: 0, stdout: 'child' });
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root, OMC_HOME: omcHome, OMC_BUDGET_ENFORCE: 'shadow', OMC_RUN_BUDGET_TOKENS: '1000' })).toMatchObject({ status: 0, stdout: 'child' });
   });
 
   it('keeps the real budget-guard exit code 2 and stderr when it blocks', () => {

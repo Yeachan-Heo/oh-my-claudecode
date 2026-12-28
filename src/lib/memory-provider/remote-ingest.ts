@@ -19,7 +19,7 @@ import { offRecordMarkedSync, offRecordSwitchOn } from '../../../scripts/lib/off
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
-import { getSecurityConfig } from '../security-config.js';
+import { isExternalLLMDisabled } from '../security-config.js';
 import { atomicWriteFileSync } from '../atomic-write.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync, type FileLockHandle } from '../file-lock.js';
 import { getOmcRoot, getWorktreeRoot } from '../worktree-paths.js';
@@ -463,7 +463,7 @@ export async function flushRemoteSpool(
   deadline: number,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
-  if (getSecurityConfig(root).disableExternalLLM) return;
+  if (isExternalLLMDisabled(root)) return;
   const secrets = loadSecretLiterals();
   if (secrets.notice !== '' || secrets.withheld !== '') return;
   const state = readRemoteState(root);
@@ -533,7 +533,7 @@ export async function captureRemoteEvent(input: {
     // spool of the repository and names the same project.
     const root = getWorktreeRoot(input.root) ?? input.root;
     // The security policy that keeps data on this machine queues nothing.
-    if (getSecurityConfig(root).disableExternalLLM) return;
+    if (isExternalLLMDisabled(root)) return;
     // As the other captures: nothing while the stored secrets cannot be read or the output of the call is withheld.
     const secrets = loadSecretLiterals((input.payload as { tool_input?: unknown } | null)?.tool_input);
     if (secrets.notice !== '' || secrets.withheld !== '') return;

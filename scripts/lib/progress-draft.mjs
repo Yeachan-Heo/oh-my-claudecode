@@ -15,10 +15,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isOffRecordEgress, offRecordMarkerExists } from './off-record-gate.mjs';
 
-const DIST = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist');
-const { getOmcRoot } = await import(pathToFileURL(join(DIST, 'lib', 'worktree-paths.js')).href);
-const { getGlobalOmcStateRoot } = await import(pathToFileURL(join(DIST, 'utils', 'paths.js')).href);
-const { redactTokens } = await import(pathToFileURL(join(DIST, 'notifications', 'redact.js')).href);
+// Literal dist paths, checked by scripts/plugin-shipping-surface.mjs.
+const PACKAGE_ROOT = dirname(fileURLToPath(import.meta.url));
+const { getOmcRoot } = await import(pathToFileURL(join(PACKAGE_ROOT, '..', '..', 'dist', 'lib', 'worktree-paths.js')).href);
+const { getGlobalOmcStateRoot } = await import(pathToFileURL(join(PACKAGE_ROOT, '..', '..', 'dist', 'utils', 'paths.js')).href);
+const { redactTokens } = await import(pathToFileURL(join(PACKAGE_ROOT, '..', '..', 'dist', 'notifications', 'redact.js')).href);
 
 export const CHANNEL_STREAM_FLAGS = ['progress', 'blocks', 'typing'];
 export const PROGRESS_ROW_MAX_BYTES = 2048;

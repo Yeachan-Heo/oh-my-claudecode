@@ -89,7 +89,7 @@ import {
   DEFAULT_TEAM_TRANSPORT_POLICY,
   getConfigGovernance,
 } from "./governance.js";
-import { inferPhase } from "./phase-controller.js";
+import { inferPhase, toPhaseableTaskMetadata } from "./phase-controller.js";
 import type {
   TeamConfig,
   TeamManifestV2,
@@ -302,6 +302,7 @@ import {
   taskRecoveryClaimTokenHash,
 } from "./task-recovery-checkpoint.js";
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
+import { admitHostLoadForStart } from "../lib/host-load-gate.js";
 import {
   completionMetadataFor,
   teamAdoptRecoveryReservations,
@@ -9041,6 +9042,8 @@ export function resolveTeamStartupPlan(
 export async function startTeamV2(
   config: StartTeamV2Config,
 ): Promise<TeamRuntimeV2> {
+  // First, so a refused start leaves no state, pane, lock, or reservation behind.
+  admitHostLoadForStart();
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
   // Decided once at team start and stored in the team config: worker processes never receive OMC_TEAM_TRACK_RECORD.
   const trackRecordEnabled = isTeamRoutingEnabled();
@@ -11326,11 +11329,16 @@ export async function monitorTeamV2(
     );
   }
 
-  // Infer phase from task distribution
+  // Infer phase from task distribution. Task metadata reaches inferPhase only
+  // under the strict-failures switch once every task is terminal.
+  const strictFailures = process.env.OMC_TEAM_PHASE_STRICT_FAILURES === "1";
   const phase = inferPhase(
     allTasks.map((t) => ({
       status: t.status,
-      metadata: undefined,
+      metadata:
+        strictFailures && allTasksTerminal
+          ? toPhaseableTaskMetadata(t.metadata)
+          : undefined,
     })),
   );
 

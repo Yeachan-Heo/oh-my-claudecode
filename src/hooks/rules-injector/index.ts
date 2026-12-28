@@ -50,6 +50,8 @@ export async function loadMediaUnderstanding() {
     transcribeQueued: stt.transcribeQueued,
     mediaSettings: frames.mediaSettings,
     writeContactSheet: frames.writeContactSheet,
+    extractAudio: frames.extractAudio,
+    speechEnv: frames.speechEnv,
   };
 }
 

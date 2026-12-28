@@ -6,9 +6,9 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { win32 } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { quoteForCmd } from '../cli/tmux-utils.js';
 import type { AcpAgentSpec } from './config.js';
 import { PermissionGate, type PermissionContext, type PermissionParams } from './permissions.js';
@@ -17,6 +17,7 @@ import { AcpError, JsonRpcPeer, maxMessageBytes } from './jsonrpc.js';
 const PROTOCOL_VERSION = 1;
 const STDERR_TAIL_CHARS = 2000;
 const KILL_ESCALATION_MS = 2000;
+const METHOD_NOT_FOUND = -32601;
 
 /** Base environment names passed to an adapter; LC_* and XDG_* prefixes pass too. The Windows names are needed to start a command there. */
 const BASE_ENV_NAMES = [
@@ -82,6 +83,45 @@ function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
  */
 export function adapterStartDir(spec: AcpAgentSpec, projectCwd: string | undefined, home: string): string | undefined {
   return spec.origin === 'default' ? home : projectCwd;
+}
+
+/**
+ * Whether `command` names a file the adapter can start: a path (relative to startDir), or a name on PATH. On win32 the PATHEXT
+ * extensions count, and the extensionless name is the last candidate. `isFile` is injected for tests.
+ */
+export function programOnPath(
+  command: string,
+  startDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  isFile: (file: string) => boolean = isRegularFile,
+): boolean {
+  const paths = platform === 'win32' ? win32 : posix;
+  const candidates = (base: string): string[] => {
+    if (platform !== 'win32') return [base];
+    const extensions = (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+    const known = extensions.map((extension) => extension.toLowerCase());
+    if (known.includes(paths.extname(base).toLowerCase())) return [base];
+    return [...extensions.map((extension) => base + extension), base];
+  };
+  if (paths.isAbsolute(command) || command.includes('/') || command.includes('\\')) {
+    return candidates(paths.resolve(startDir, command)).some(isFile);
+  }
+  for (const entry of (env.PATH ?? env.Path ?? '').split(platform === 'win32' ? ';' : ':')) {
+    // An empty POSIX entry means the start directory; an empty Windows entry is not a search directory.
+    if (entry === '' && platform === 'win32') continue;
+    const dir = entry === '' ? startDir : paths.resolve(startDir, entry);
+    if (candidates(paths.join(dir, command)).some(isFile)) return true;
+  }
+  return false;
+}
+
+function isRegularFile(file: string): boolean {
+  try {
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -250,12 +290,21 @@ export function withAdapterStderr(error: unknown, stderr: string): unknown {
   return new AcpError(error.code, `${error.message} (adapter stderr: ${tail})`);
 }
 
+/** The parts of a session/new, session/load or session/resume result that the client reads. */
+interface SessionResult {
+  sessionId?: string;
+  configOptions?: Array<{ id: string; category?: string }> | null;
+}
+
 interface InitializeResult {
   protocolVersion?: number;
   agentCapabilities?: { loadSession?: boolean };
 }
 
 export class AcpConnection {
+  /** The config options of the latest session result, read only when the agent has no session/set_model. */
+  private configOptions: SessionResult['configOptions'];
+
   private constructor(
     private readonly child: ChildProcess,
     private readonly peer: JsonRpcPeer,
@@ -270,6 +319,14 @@ export class AcpConnection {
     // Read before the spawn: an invalid limit (ACP_CONFIG_INVALID) must not leave an adapter running.
     const limit = maxMessageBytes(env);
     const startDir = adapterStartDir(options.spec, options.cwd, env.HOME ?? homedir());
+    // A missing program is reported here: on Windows the start through cmd.exe reports it only on stderr, not as an 'error' event.
+    const program = process.platform === 'win32' ? unquoteForCmd(options.spec.command) : options.spec.command;
+    if (!programOnPath(program, startDir ?? process.cwd(), env)) {
+      throw new AcpError(
+        'ACP_ADAPTER_FAILED',
+        `"${options.spec.command}" is not on PATH. Install it, or set another command for this alias under acp.agents in the user config.`,
+      );
+    }
     let invocation: AdapterInvocation;
     try {
       invocation = resolveAdapterInvocation(options.spec.command, options.spec.args, process.platform, env, existsSync, startDir);
@@ -359,10 +416,11 @@ export class AcpConnection {
   }
 
   async newSession(cwd: string): Promise<string> {
-    const result = (await this.peer.request('session/new', { cwd, mcpServers: [] })) as { sessionId?: string };
+    const result = (await this.peer.request('session/new', { cwd, mcpServers: [] })) as SessionResult;
     if (typeof result?.sessionId !== 'string') {
       throw new AcpError('ACP_PROTOCOL', 'session/new returned no sessionId');
     }
+    this.configOptions = result.configOptions;
     return result.sessionId;
   }
 
@@ -372,14 +430,16 @@ export class AcpConnection {
    */
   async resumeSession(sessionId: string, cwd: string): Promise<string> {
     const params = { sessionId, cwd, mcpServers: [] };
-    if (this.protocolVersion >= 2) await this.peer.request('session/resume', params);
-    else if (this.loadSession) await this.peer.request('session/load', params);
+    let result: unknown;
+    if (this.protocolVersion >= 2) result = await this.peer.request('session/resume', params);
+    else if (this.loadSession) result = await this.peer.request('session/load', params);
     else {
       throw new AcpError(
         'ACP_RESUME_UNSUPPORTED',
         `ACP_RESUME_UNSUPPORTED: the agent (protocol ${this.protocolVersion}) cannot resume session ${sessionId}: it does not advertise loadSession`,
       );
     }
+    this.configOptions = (result as SessionResult | null)?.configOptions;
     return sessionId;
   }
 
@@ -392,9 +452,17 @@ export class AcpConnection {
     return result?.stopReason ?? 'end_turn';
   }
 
+  /**
+   * session/set_model. An agent without that method (OpenCode 2) gets the model as its model config option, when the session offered one.
+   * A model the agent rejects is an error; it is not retried with the other method.
+   */
   async setModel(sessionId: string, modelId: string): Promise<void> {
     try {
-      await this.peer.request('session/set_model', { sessionId, modelId });
+      await this.peer.request('session/set_model', { sessionId, modelId }).catch((error: unknown) => {
+        const configId = this.configOptions?.find((option) => option.category === 'model' || option.id === 'model')?.id;
+        if (!(error instanceof AcpError) || error.rpcCode !== METHOD_NOT_FOUND || configId === undefined) throw error;
+        return this.peer.request('session/set_config_option', { sessionId, configId, value: modelId });
+      });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new AcpError('ACP_MODEL_UNSUPPORTED', `Model option "${modelId}" is not supported by this agent: ${reason}`);

@@ -104,6 +104,27 @@ describe('external memory in runRecall', () => {
     expect(await externalSessionStartText(root, { ...env, OMC_MEMORY_EXTERNAL_CONFIG: outside })).toContain('earlier work');
   });
 
+  it('sends nothing to claude-mem at session start from a subdirectory when the switch is in the repository root', async () => {
+    service = await startFakeService(() => ({ status: 200, body: JSON.stringify({ context: 'earlier work' }) }));
+    const config = JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: service.origin, tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+      scope: { userId: SCOPE_USER },
+      autoRecall: { repositoryRoot: root },
+    });
+    const file = path.join(home, 'external-memory.json');
+    await fsp.writeFile(file, config);
+    const sub = path.join(root, 'packages', 'app');
+    await fsp.mkdir(sub, { recursive: true });
+    const env = { OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: file };
+    expect(await externalSessionStartText(sub, env)).toContain('earlier work');
+
+    await fsp.mkdir(path.join(root, '.claude'), { recursive: true });
+    await fsp.writeFile(path.join(root, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const requestsBefore = service.requests.length;
+    expect(await externalSessionStartText(sub, env)).toBeNull();
+    expect(service.requests).toHaveLength(requestsBefore);
+  });
+
   it('does not search for past wording that appears only in a pasted host block under the default gate', async () => {
     service = await startFakeService(() => ({ status: 200, body: sevenResults() }));
     const env = { ...ON, ...writeProviderFiles(root, service.origin) };

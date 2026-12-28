@@ -725,6 +725,20 @@ describe('model-contract', () => {
       expect(getWorkerEnv('my-team', 'worker-1', 'codex', session).OMC_PROXY_TRANSPARENT).toBeUndefined();
     });
 
+    it('passes OMC_WORKER_LEAN_START to a Claude worker only, and no other variable', () => {
+      const lead = { OMC_WORKER_LEAN_START: '1', OMC_WORKER_LEAN_START_EXTRA: 'should-not-be-forwarded' };
+      const claude = getWorkerEnv('my-team', 'worker-1', 'claude', lead);
+      expect(claude.OMC_WORKER_LEAN_START).toBe('1');
+      expect(claude.OMC_WORKER_LEAN_START_EXTRA).toBeUndefined();
+      const codex = getWorkerEnv('my-team', 'worker-1', 'codex', lead);
+      expect(codex.OMC_WORKER_LEAN_START).toBeUndefined();
+      expect(codex.OMC_WORKER_LEAN_START_EXTRA).toBeUndefined();
+    });
+
+    it('leaves OMC_WORKER_LEAN_START absent from a Claude worker when the lead does not set it', () => {
+      expect(getWorkerEnv('my-team', 'worker-1', 'claude', {})).not.toHaveProperty('OMC_WORKER_LEAN_START');
+    });
+
     it('without the account pool marker, a Claude worker gets none of the gateway keys, even when the lead carries them (a corporate proxy header stays with the lead)', () => {
       const lead = {
         ANTHROPIC_BASE_URL: 'https://proxy.corp.example/anthropic',

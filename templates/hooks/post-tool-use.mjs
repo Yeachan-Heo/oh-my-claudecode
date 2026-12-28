@@ -22,6 +22,7 @@ const __dirname = dirname(__filename);
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { atomicWriteFileSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { clearFailureSeriesOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-failure-series.mjs')).href);
 
 // The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
 // empty or with the secrets group off, nothing is masked and the hook answers as it always did. With the group on and no usable
@@ -337,6 +338,15 @@ function conflictHintFor(toolName, toolInput, cwd) {
   return `Merge conflict markers: ${blocks.length} ${word} in ${shown}, at ${ranges}${more}. ${next}`;
 }
 
+// The string values of a tool input, masked the way the PostToolUseFailure template masks them before it keys the call (the same form).
+function maskInputStrings(toolInput, mask) {
+  if (typeof toolInput === 'string') return mask(toolInput);
+  if (!toolInput || typeof toolInput !== 'object') return toolInput;
+  return Object.fromEntries(
+    Object.entries(toolInput).map(([key, value]) => [key, typeof value === 'string' ? mask(value) : value]),
+  );
+}
+
 async function main() {
   try {
     const input = await readStdin();
@@ -379,6 +389,19 @@ async function main() {
     if (process.env.OMC_RESEARCH_GATE === '1') {
       const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
       await syncResearchGateMarker(directory, sessionId, toolName, toolInput);
+    }
+
+    // Repeated-failure series (on unless OMC_JEV_FAILURE_SERIES=0): a successful call ends the series of its own command; the other
+    // series stay. The call key is built from the masked name and input, as the failure hook stores it. Best-effort: the series stays on error.
+    if (String(process.env.OMC_JEV_FAILURE_SERIES ?? '').trim() !== '0' && toolName) {
+      try {
+        await clearFailureSeriesOnSuccess(
+          directory,
+          sessionId || process.env.OMC_SESSION_ID,
+          secrets.mask(toolName),
+          maskInputStrings(data.tool_input, secrets.mask),
+        );
+      } catch { /* the series stays as it is */ }
     }
 
     // Handle Skill("...:ralph") invocations so ralph handoffs activate persistent states.

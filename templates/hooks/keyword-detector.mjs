@@ -124,6 +124,28 @@ NEVER stop at first result - be exhaustive.
 ---
 `;
 
+// Added for a custom magicKeywords.ultrathink word only: no built-in ultrathink trigger exists in this hook.
+// Same instructions as src/features/magic-keywords.ts.
+const ULTRATHINK_MESSAGE = `<ultrathink-mode>
+[ULTRATHINK MODE - EXTENDED REASONING ACTIVATED]
+
+## Deep Thinking Instructions
+- Take your time to think through this problem thoroughly
+- Consider multiple approaches before settling on a solution
+- Identify edge cases, risks, and potential issues
+- Think step-by-step through complex logic
+- Question your assumptions
+- Consider what could go wrong
+- Evaluate trade-offs between different solutions
+- Look for patterns from similar problems
+
+IMPORTANT: Do not rush. Quality of reasoning matters more than speed.
+Use maximum cognitive effort before responding.
+</ultrathink-mode>
+
+---
+`;
+
 // Extract prompt from various JSON structures
 function extractPrompt(input) {
   try {
@@ -2364,6 +2386,55 @@ function offRecordNotInStandalone(prompt) {
   return undefined;
 }
 
+// Defaults of src/config/loader.ts magicKeywords. A configured word equal to a default of its own category adds nothing,
+// so the example copied from the documentation leaves the hook as it was.
+const MAGIC_KEYWORD_DEFAULTS = {
+  search: ['search', 'find', 'locate'],
+  analyze: ['analyze', 'investigate', 'examine'],
+  ultrathink: ['ultrathink', 'think', 'reason', 'ponder'],
+};
+
+/**
+ * Custom magicKeywords words per category, read from the raw config files the way loadDisabledKeywords reads them: the
+ * project `.claude/omc.jsonc` first, then the user config. A value that is not an array counts as unset for that layer.
+ * Non-string entries and the category's defaults are dropped; the rest are lowercased.
+ * @param {string} directory project working directory
+ * @returns {{ search: string[], analyze: string[], ultrathink: string[] }}
+ */
+function loadCustomMagicKeywords(directory) {
+  const configs = [
+    loadJsoncConfig(join(directory || process.cwd(), '.claude', 'omc.jsonc')),
+    loadJsoncConfig(join(getOmcUserConfigDir(), 'claude-omc', 'config.jsonc')),
+  ];
+  const custom = { search: [], analyze: [], ultrathink: [] };
+  for (const category of Object.keys(custom)) {
+    const words = configs.map((config) => config?.magicKeywords?.[category]).find(Array.isArray);
+    if (!words) continue;
+    custom[category] = words
+      .filter((word) => typeof word === 'string')
+      .map((word) => word.trim().toLowerCase())
+      .filter((word) => word !== '' && !MAGIC_KEYWORD_DEFAULTS[category].includes(word));
+  }
+  return custom;
+}
+
+/**
+ * Whole-word pattern for custom words. Each side follows its own edge character: an edge that is an ASCII letter, digit or underscore keeps \b, so a word next to
+ * Hangul, Chinese or Japanese text still matches as the built-in words do; any other edge (a non-ASCII letter such as the "ź" of "znajdź", or ASCII punctuation such as the "#" of "#deep" or the "+" of "c++") uses
+ * the Unicode letter test, since \b sees only ASCII letters. Returns null when there are no words.
+ * @param {string[]} words lowercased custom words
+ * @returns {RegExp | null}
+ */
+function customMagicKeywordPattern(words) {
+  if (words.length === 0) return null;
+  const alternatives = words.map((word) => {
+    const start = /^[A-Za-z0-9_]/.test(word) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
+    const end = /[A-Za-z0-9_]$/.test(word) ? '\\b' : '(?![\\p{L}\\p{N}_])';
+    return `${start}${escapeRegExp(word)}${end}`;
+  }).join('|');
+  return new RegExp(`(?:${alternatives})`, 'iu');
+}
+
 // Main
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
@@ -2605,6 +2676,17 @@ async function main() {
       matches.push({ name: 'analyze', args: '' });
     }
 
+    // Custom magicKeywords words join the built-in trigger of their mode. Code blocks and inline code do not count,
+    // as in src/features/magic-keywords.ts. keywordDetector.disabled still applies below, by mode name.
+    const customMagicKeywords = loadCustomMagicKeywords(directory);
+    const customPromptText = cleanPrompt.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`]+`/g, ' ');
+    for (const [category, name] of [['search', 'deepsearch'], ['analyze', 'analyze'], ['ultrathink', 'ultrathink']]) {
+      const pattern = customMagicKeywordPattern(customMagicKeywords[category]);
+      if (pattern && hasActionableKeyword(customPromptText, pattern)) {
+        matches.push({ name, args: '' });
+      }
+    }
+
     // Drop user-disabled keywords, then pass through if nothing is left.
     const disabledKeywords = loadDisabledKeywords(directory);
     const enabledMatches = disabledKeywords.size > 0
@@ -2678,6 +2760,7 @@ async function main() {
       ['tdd', TDD_MESSAGE],
       ['code-review', CODE_REVIEW_MESSAGE],
       ['security-review', SECURITY_REVIEW_MESSAGE],
+      ['ultrathink', ULTRATHINK_MESSAGE],
     ]) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {

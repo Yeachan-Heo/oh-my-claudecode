@@ -50,6 +50,8 @@ export interface OutboxInput {
   createdAt: string;
   /** Relay deliveries: the 0600 file that holds the bearer secret, read at send time (the secret is never queued). */
   bearerFile?: string;
+  /** Set for a webhook body template: the body is sent as written, with no created_at or sent_at added. */
+  exactBody?: true;
   body: Record<string, unknown>;
 }
 
@@ -272,6 +274,7 @@ function isEntry(value: unknown): value is OutboxEntry {
     (entry.method === "POST" || entry.method === "PUT") &&
     (entry.secretEnv === null || typeof entry.secretEnv === "string") &&
     (entry.bearerFile === undefined || (typeof entry.bearerFile === "string" && entry.bearerFile !== "")) &&
+    (entry.exactBody === undefined || entry.exactBody === true) &&
     Array.isArray(entry.sessionIds) &&
     entry.sessionIds.every((id) => typeof id === "string") &&
     typeof entry.body === "object" &&
@@ -357,8 +360,8 @@ export function signBody(secret: string, rawBody: string): string {
 }
 
 /**
- * One signed POST (or PUT). The body gets sent_at, so the signed bytes carry the
- * send time. A secret adds X-Hub-Signature-256 over those bytes.
+ * One signed POST (or PUT). Unless exactBody is set, the body gets sent_at, so the
+ * signed bytes carry the send time. A secret adds X-Hub-Signature-256 over those bytes.
  */
 export async function postDelivery(input: {
   id: string;
@@ -367,10 +370,13 @@ export async function postDelivery(input: {
   headers: Record<string, string>;
   body: Record<string, unknown>;
   createdAt: string;
+  exactBody?: boolean;
   secret?: string;
   fetchImpl?: typeof fetch;
 }): Promise<Response> {
-  const raw = JSON.stringify({ ...input.body, created_at: input.createdAt, sent_at: new Date().toISOString() });
+  const raw = input.exactBody
+    ? JSON.stringify(input.body)
+    : JSON.stringify({ ...input.body, created_at: input.createdAt, sent_at: new Date().toISOString() });
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...input.headers,
@@ -410,6 +416,7 @@ async function deliver(entry: OutboxEntry, fetchImpl: typeof fetch): Promise<Del
       headers,
       body: entry.body,
       createdAt: entry.createdAt,
+      exactBody: entry.exactBody,
       secret,
       fetchImpl,
     });

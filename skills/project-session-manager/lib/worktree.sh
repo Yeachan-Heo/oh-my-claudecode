@@ -441,6 +441,31 @@ psm_remove_worktree() {
     return 0
 }
 
+# Removes the review worktree of one PR and its local review branch, so the next fetch takes the PR head as it is now. A
+# worktree that psm_remove_worktree keeps (dirty, locked or unreadable) stops the reset before the branch is touched.
+# Usage: psm_reset_review_worktree <local_repo> <worktree_path> <pr_number>
+psm_reset_review_worktree() {
+    local local_repo="$1"
+    local worktree_path="$2"
+    local pr_number="$3"
+    local branch="psm-pr-${pr_number}-review"
+
+    if [[ ! "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error|Invalid PR number for the review reset: ${pr_number}" >&2
+        return 1
+    fi
+    if [[ -d "$worktree_path" ]]; then
+        psm_remove_worktree "$local_repo" "$worktree_path" || return 1
+    fi
+    if git -C "$local_repo" show-ref --verify --quiet "refs/heads/${branch}"; then
+        git -C "$local_repo" branch -D "$branch" >/dev/null 2>&1 || {
+            echo "error|could not delete branch ${branch}" >&2
+            return 1
+        }
+    fi
+    return 0
+}
+
 # Prints a directory's path with symlinks resolved (pwd -P); the path as given when it is missing.
 # Usage: psm_resolve_dir <dir>
 psm_resolve_dir() {

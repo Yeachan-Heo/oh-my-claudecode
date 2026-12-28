@@ -99,6 +99,14 @@ describe('offload_task registration', () => {
     expect(offloadTool().category).toBe('offload');
   });
 
+  it('names the two built-in tasks in the description', () => {
+    const entry = buildListToolsResponse('', buildAllTools({ OMC_ENABLE_TOOLS: 'offload' })).tools.find(
+      (t) => t.name === 'offload_task',
+    );
+    expect(entry?.description).toContain('"summary"');
+    expect(entry?.description).toContain('"log-digest"');
+  });
+
   it('is hidden when OMC_DISABLE_TOOLS names the offload group', () => {
     const names = buildListToolsResponse('offload', buildAllTools({ OMC_ENABLE_TOOLS: 'offload' })).tools.map((t) => t.name);
     expect(names).not.toContain('offload_task');
@@ -122,6 +130,7 @@ describe('offload_task handler', () => {
     const text = result.content[0].text;
     expect(text).toContain('SUMMARY-TEXT');
     expect(text).toContain('UNTRUSTED CLI RESPONSE (offload_task:sum)');
+    expect(text).not.toContain('sent to:');
     const lines = text.trimEnd().split('\n');
     expect(lines[lines.length - 1]).toBe('worker: in 11 / out 2 tokens');
     expect(seen).toHaveLength(before + 1);
@@ -151,6 +160,15 @@ describe('offload_task handler', () => {
       if (savedRoot === undefined) delete process.env.OMC_PROVIDER_FILE_ROOT;
       else process.env.OMC_PROVIDER_FILE_ROOT = savedRoot;
     }
+  }, SLOW);
+
+  it('a built-in task prints the sent-to line right before the cost line', async () => {
+    const result = await offloadTool().handler({ task: 'summary', text: 'What is the package name?', files: ['package.json'] });
+    expect(result.isError).toBeFalsy();
+    const lines = result.content[0].text.trimEnd().split('\n');
+    expect(lines[lines.length - 2]).toBe(`sent to: 127.0.0.1:${(server.address() as AddressInfo).port} (small-model)`);
+    expect(lines[lines.length - 1]).toBe('worker: in 11 / out 2 tokens');
+    expect(result.content[0].text).not.toContain(KEY);
   }, SLOW);
 
   it('refuses a file outside the project as an error result, with no provider call', async () => {

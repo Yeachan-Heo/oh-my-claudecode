@@ -1,5 +1,5 @@
 /**
- * `omc memory export|lint|import` - the portable memory bundle (features/memory-bundle). Each command returns its exit code.
+ * `omc memory export|lint|import|sync|sync-status` - the portable memory bundle (features/memory-bundle). Each command returns its exit code.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -17,8 +17,11 @@ import {
   previewCodexMemory,
   isConceptPath,
   lintBundle,
+  memorySyncStatus,
   readBundleDir,
+  redact,
   syncMemory,
+  syncMemoryGit,
   type UnreadableEntry,
   unreadableEntryNote,
   watchRootsFromEnv,
@@ -338,13 +341,35 @@ export async function memoryImportCommand(target: string, options: MemoryImportO
 
 export interface MemorySyncOptions {
   project?: string;
-  dir: string;
+  /** The shared folder: exactly one of `dir` and `git` is given. */
+  dir?: string;
+  /** A git remote name of the project, or an address. */
+  git?: string;
   push?: boolean;
   pull?: boolean;
+  yes?: boolean;
+  allowProjectRemote?: boolean;
+  allowNonPrivate?: boolean;
 }
 
-/** `omc memory sync --dir <folder> [--push|--pull]`: both directions when neither is given. Exit 2 when a bundle was rejected. */
+const SYNC_USAGE = 'memory sync: give exactly one of --dir <folder> or --git <remote>';
+
+/**
+ * `omc memory sync --dir <folder> [--push|--pull]` or `omc memory sync --git <remote> [--yes]`. Without a flag both directions run for --dir.
+ * Exit 1 for a usage error, 2 when a bundle was rejected, 3 when approval is needed for --git.
+ */
 export async function memorySyncCommand(options: MemorySyncOptions): Promise<number> {
+  if (options.git !== undefined) {
+    if (options.dir !== undefined) {
+      console.error(SYNC_USAGE);
+      return 1;
+    }
+    return memorySyncGitCommand({ ...options, git: options.git });
+  }
+  if (options.dir === undefined) {
+    console.error(SYNC_USAGE);
+    return 1;
+  }
   try {
     const both = options.push !== true && options.pull !== true;
     const report = await syncMemory({
@@ -367,6 +392,66 @@ export async function memorySyncCommand(options: MemorySyncOptions): Promise<num
   }
 }
 
+/**
+ * `omc memory sync --git <remote>`: the memory sync through a git remote. Held devices, skills and directives are listed with the command
+ * that approves them. The address is printed without its credentials.
+ */
+async function memorySyncGitCommand(options: MemorySyncOptions & { git: string }): Promise<number> {
+  if (options.push === true || options.pull === true) {
+    console.error('memory sync: --push and --pull work only with --dir');
+    return 1;
+  }
+  const address = redact(options.git);
+  try {
+    const report = await syncMemoryGit({
+      projectRoot: projectRootOf(options.project),
+      remote: options.git,
+      yes: options.yes === true,
+      allowProjectRemote: options.allowProjectRemote === true,
+      allowNonPrivate: options.allowNonPrivate === true,
+    });
+    const print = report.code === 0 ? console.log : console.error;
+    print(`remote ${address}`);
+    for (const message of report.messages) print(message);
+    for (const line of report.held) print(`held: ${line}`);
+    if (report.held.length > 0 || report.files.length > 0) print(`to approve, run the same command with --yes`);
+    for (const line of report.approved) console.log(`approved: ${line}`);
+    for (const entry of report.rejected) console.error(`rejected ${entry.device}: ${entry.reason}`);
+    if (report.pushed) console.log('pushed');
+    return report.code;
+  } catch (error) {
+    console.error(redact(`memory sync failed: ${errorMessage(error)}`));
+    return 1;
+  }
+}
+
+export interface MemorySyncStatusOptions {
+  project?: string;
+  json?: boolean;
+}
+
+/** `omc memory sync-status [--json]`: the state of the git sync, read locally. It makes no network exchange and works before the first sync. */
+export function memorySyncStatusCommand(options: MemorySyncStatusOptions): number {
+  try {
+    const status = memorySyncStatus(projectRootOf(options.project));
+    if (options.json === true) {
+      console.log(JSON.stringify(status, null, 2));
+      return 0;
+    }
+    console.log(`sync repository: ${status.initialised ? status.repo : 'none yet'}`);
+    console.log(`last exchange: ${status.lastExchange ?? 'none'}`);
+    console.log(`devices: ${status.devices.join(', ') || 'none'}`);
+    console.log(`approved devices: ${status.approvedDevices.join(', ') || 'none'}`);
+    for (const line of status.held) console.log(`held: ${line}`);
+    console.log(`conflicts: ${status.conflicts}`);
+    console.log(`unsent changes: ${status.unsentChanges ? 'yes' : 'no'}`);
+    return 0;
+  } catch (error) {
+    console.error(`memory sync-status failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
 /** Registers `omc memory export|lint|import` under the memory command. */
 export function registerMemoryBundleCommands(memoryCmd: Command): void {
   memoryCmd
@@ -381,13 +466,26 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
 
   memoryCmd
     .command('sync')
-    .description('Exchange memory bundles with the other devices through a shared folder you sync yourself')
-    .requiredOption('--dir <folder>', 'The shared folder')
-    .option('--push', 'Only write this device bundle')
-    .option('--pull', 'Only import the other devices bundles')
+    .description('Exchange memory bundles with the other devices: through a shared folder (--dir) or a git remote (--git)')
+    .option('--dir <folder>', 'The shared folder you sync yourself')
+    .option('--git <remote>', 'A git remote of the project, or an address: the memory sync through its refs/omc/memory')
+    .option('--push', 'Only write this device bundle (with --dir)')
+    .option('--pull', 'Only import the other devices bundles (with --dir)')
+    .option('--yes', 'Approve the held devices, skills and directives, and the first push (with --git)')
+    .option('--allow-project-remote', 'Allow an address that is a remote of this project (with --git)')
+    .option('--allow-non-private', 'Allow an address that is public or not confirmed private on GitHub (with --git)')
     .option('--project <dir>', 'Project directory (default: the current one)')
     .action(async (options: MemorySyncOptions) => {
       process.exitCode = await memorySyncCommand(options);
+    });
+
+  memoryCmd
+    .command('sync-status')
+    .description('Show the git sync state: last exchange, devices, conflicts, held items, unsent changes. Makes no network exchange')
+    .option('--json', 'Print the state as JSON')
+    .option('--project <dir>', 'Project directory (default: the current one)')
+    .action((options: MemorySyncStatusOptions) => {
+      process.exitCode = memorySyncStatusCommand(options);
     });
 
   memoryCmd

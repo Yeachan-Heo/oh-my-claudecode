@@ -61,7 +61,11 @@ Keep each sub-agent brief under ~400 words and pointed at one axis. Aggregate wi
 
 ## Review units (opt-in with `--units`)
 
-Only when the invocation includes `--units`, and only for a change too large for one reader, run `omc review plan --base <ref> --json` (read-only). It lists at most six units with their files, the excluded files with their reason, and `wrapperSignal`. Give each unit its own error pass and design pass, using [units](references/units.md); report them apart from the two axes above. Angle 1d (language pitfalls) and angle 1e (wrapper routing) run in this mode only; angle 1e runs when `wrapperSignal` is not explicitly `false`; see [angles](references/angles.md). Without `--units` the review is the two-axis pass above, with no unit passes and no angles 1d or 1e.
+Only when the invocation includes `--units`, or the user agrees to the suggestion below, and only for a change too large for one reader, run `omc review plan --base <ref> --json` (read-only). It lists at most six units with their files, the excluded files with their reason, and `wrapperSignal`. Give each unit its own error pass and design pass, using [units](references/units.md); report them apart from the two axes above. Angle 1d (language pitfalls) and angle 1e (wrapper routing) run in this mode only; angle 1e runs when `wrapperSignal` is not explicitly `false`; see [angles](references/angles.md). Without `--units` the review is the two-axis pass above, with no unit passes and no angles 1d or 1e.
+
+Suggestion (only when the environment sets `OMC_REVIEW_SUGGEST_UNITS=1`; otherwise skip this paragraph): run the same plan command without `--units` and read its `suggestUnits` key. When it is `true`, tell the user the change is too large for one reader and that unit mode adds `extraPasses` passes, then ask whether to run them. Without a yes, do the two-axis review above as written. When the key is `false` or absent, do the two-axis review and do not ask.
+
+In unit mode, save the diff the plan read once, before any reviewer starts: `git diff "$(git merge-base <base> HEAD)" > <file>` from the repository root, and note `git rev-parse HEAD` as the head. Every unit reviewer reads that saved diff, and it wins over a later version of a file. Untracked files are not in the diff: have the reviewer read each one named in the plan directly. The report follows the reporting rule in [units](references/units.md).
 
 ## Rules
 - Separate lanes: the reviewer must not be the author's same active context.

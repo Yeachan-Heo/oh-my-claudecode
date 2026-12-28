@@ -1070,20 +1070,23 @@ describe("delegation routing deprecation warnings", () => {
     restore(saved);
   });
 
-  it("warns when env delegation default provider is deprecated", () => {
+  it("warns when env delegation default provider is deprecated", async () => {
     process.env.OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER = "gemini";
+    // Fresh module: the notice is printed once per process, so earlier tests must not consume it.
+    vi.resetModules();
+    const { loadConfig: loadFresh } = await import("../loader.js");
 
-    loadConfig();
+    loadFresh();
 
     expect(consoleWarnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("delegationRouting to Codex/Gemini is deprecated"),
+      expect.stringContaining("OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER"),
     );
     expect(consoleWarnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("Use /team for Codex/Gemini CLI workers instead."),
+      expect.stringContaining("Codex and Gemini routes already fell back to Claude Task"),
     );
   });
 
-  it("warns when project config uses deprecated delegation role provider", () => {
+  it("warns when project config uses deprecated delegation role provider", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "omc-delegation-routing-warning-"));
 
     try {
@@ -1105,10 +1108,15 @@ describe("delegation routing deprecation warnings", () => {
       );
 
       process.chdir(tempDir);
-      loadConfig();
+      vi.resetModules();
+      const { loadConfig: loadFresh } = await import("../loader.js");
+      loadFresh();
 
       expect(consoleWarnSpy).toHaveBeenCalledWith(
-        expect.stringContaining("delegationRouting to Codex/Gemini is deprecated"),
+        expect.stringContaining("delegationRouting.roles"),
+      );
+      expect(consoleWarnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Codex and Gemini routes already fell back to Claude Task"),
       );
     } finally {
       rmSync(tempDir, { recursive: true, force: true });

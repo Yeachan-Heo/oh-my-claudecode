@@ -90,7 +90,9 @@ describe('verify-pr container', () => {
 
   it('starts the container detached, so the start call returns while the container keeps running', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
-    expect(runArgs().slice(0, 2)).toEqual(['run', '-d']);
+    const args = runArgs();
+    expect(args).toContain('-d');
+    expect(args.indexOf('-d')).toBeLessThan(args.indexOf('node:22-bookworm'));
   });
 
   it('mounts only the PR clone, read-write, and nothing else', () => {
@@ -126,14 +128,29 @@ describe('verify-pr container', () => {
   });
 
   it('adds --http-proxy=false to a podman run only, so the host proxy does not reach the container', () => {
-    // The fake docker script logs every call under any name, so a podman link to it records podman runs.
-    symlinkSync(join(binDir, 'docker'), join(binDir, 'podman'));
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
     expect(runArgs()).not.toContain('--http-proxy=false');
     rmSync(join(binDir, 'docker.log'), { force: true });
     startContainer({ context: context(), runtime: 'podman', uid: 1000, gid: 1000 });
     expect(runArgs()).toContain('--http-proxy=false');
   });
+
+  it('maps the caller uid with keep-id in a podman container', () => {
+    startContainer({ context: context(), runtime: 'podman', uid: 1000, gid: 1000 });
+    expect(runArgs()).toContain('--userns=keep-id');
+  });
+
+  it('does not ask podman to keep the uid of a root caller', () => {
+    startContainer({ context: context(), runtime: 'podman', uid: 0, gid: 0 });
+    expect(runArgs()).not.toContain('--userns=keep-id');
+  });
+
+  it('removes the container and reports a run that does not return in time', () => {
+    expect(() => startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000, image: 'omc-test/stuck-pull', runTimeoutMs: 5000 }))
+      .toThrow(/did not finish within 5s.*docker pull omc-test\/stuck-pull/);
+    expect(readDockerCalls(binDir).map((call) => call.args.slice(0, 2))).toContainEqual(['rm', '-f']);
+    expect(existsSync(join(roundDir, 'boundary-gate.json'))).toBe(false);
+  }, 20_000);
 
   it('keeps secrets out of the docker client process environment', () => {
     startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });

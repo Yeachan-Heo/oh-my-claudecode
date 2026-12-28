@@ -11,7 +11,6 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import {
   addMediaFile,
   loadMediaDeps,
-  mediaDistRootOf,
   mediaStoreDir,
   readMediaEntries,
   recallMedia,
@@ -432,11 +431,6 @@ describe('recall of a handle when one copy has changed', () => {
 });
 
 describe('media deps', () => {
-  it('finds the dist/ folder of the package from scripts/lib and from the bundled bridge/ folder', () => {
-    expect(mediaDistRootOf(join(REPO_ROOT, 'scripts', 'lib'))).toBe(join(REPO_ROOT, 'dist'));
-    expect(mediaDistRootOf(join(REPO_ROOT, 'bridge'))).toBe(join(REPO_ROOT, 'dist'));
-  });
-
   it('loads the speech function and the selector from a package laid out as the bundled bridge/ folder', async () => {
     const pkg = join(base, 'pkg');
     mkdirSync(join(pkg, 'scripts', 'provider', 'lib'), { recursive: true });
