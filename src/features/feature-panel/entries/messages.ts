@@ -221,7 +221,7 @@ const group: GroupFile = {
       surface: 'session',
       needs: [
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
-        { kind: 'feature', anyOf: ['telegram', 'discord', 'slack', 'webhook', 'feishu', 'relay', 'ntfy', 'irc', 'mattermost', 'matrix', 'signal', 'simplex', 'sms', 'line', 'google-chat', 'raft', 'buzz', 'dingtalk', 'wecom', 'weixin', 'nextcloud-talk', 'synology-chat', 'zalo-bot', 'teams', 'clickclack', 'twitch', 'nostr', 'qqbot', 'whatsapp', 'zalo-personal', 'tlon'] },
+        { kind: 'feature', anyOf: ['telegram', 'discord', 'slack', 'webhook', 'feishu', 'relay', 'ntfy', 'irc', 'mattermost', 'matrix', 'signal', 'simplex', 'sms', 'line', 'google-chat', 'raft', 'buzz', 'dingtalk', 'wecom', 'weixin', 'nextcloud-talk', 'synology-chat', 'zalo-bot', 'teams', 'clickclack', 'twitch', 'nostr', 'qqbot', 'whatsapp', 'whatsapp-cloud', 'zalo-personal', 'tlon'] },
       ],
       docs: 'docs/NOTIFICATIONS.md',
     },
@@ -237,7 +237,7 @@ const group: GroupFile = {
       surface: 'both',
       needs: [
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
-        { kind: 'feature', anyOf: ['telegram', 'discord', 'slack', 'webhook', 'feishu', 'relay', 'ntfy', 'irc', 'mattermost', 'matrix', 'signal', 'simplex', 'sms', 'line', 'google-chat', 'raft', 'buzz', 'dingtalk', 'wecom', 'weixin', 'nextcloud-talk', 'synology-chat', 'zalo-bot', 'teams', 'clickclack', 'twitch', 'nostr', 'qqbot', 'whatsapp', 'zalo-personal', 'tlon'] },
+        { kind: 'feature', anyOf: ['telegram', 'discord', 'slack', 'webhook', 'feishu', 'relay', 'ntfy', 'irc', 'mattermost', 'matrix', 'signal', 'simplex', 'sms', 'line', 'google-chat', 'raft', 'buzz', 'dingtalk', 'wecom', 'weixin', 'nextcloud-talk', 'synology-chat', 'zalo-bot', 'teams', 'clickclack', 'twitch', 'nostr', 'qqbot', 'whatsapp', 'whatsapp-cloud', 'zalo-personal', 'tlon'] },
       ],
       docs: 'docs/HOOKS.md',
     },
@@ -253,7 +253,7 @@ const group: GroupFile = {
       surface: 'session',
       needs: [
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
-        { kind: 'feature', anyOf: ['telegram', 'discord', 'slack', 'webhook', 'feishu', 'relay', 'ntfy', 'irc', 'mattermost', 'matrix', 'signal', 'simplex', 'sms', 'line', 'google-chat', 'raft', 'buzz', 'dingtalk', 'wecom', 'weixin', 'nextcloud-talk', 'synology-chat', 'zalo-bot', 'teams', 'clickclack', 'twitch', 'nostr', 'qqbot', 'whatsapp', 'zalo-personal', 'tlon'] },
+        { kind: 'feature', anyOf: ['telegram', 'discord', 'slack', 'webhook', 'feishu', 'relay', 'ntfy', 'irc', 'mattermost', 'matrix', 'signal', 'simplex', 'sms', 'line', 'google-chat', 'raft', 'buzz', 'dingtalk', 'wecom', 'weixin', 'nextcloud-talk', 'synology-chat', 'zalo-bot', 'teams', 'clickclack', 'twitch', 'nostr', 'qqbot', 'whatsapp', 'whatsapp-cloud', 'zalo-personal', 'tlon'] },
       ],
       docs: 'docs/NOTIFICATIONS.md',
     },
@@ -269,7 +269,7 @@ const group: GroupFile = {
       surface: 'session',
       needs: [
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
-        { kind: 'feature', anyOf: ['telegram', 'discord', 'slack', 'webhook', 'feishu', 'relay', 'ntfy', 'irc', 'mattermost', 'matrix', 'signal', 'simplex', 'sms', 'line', 'google-chat', 'raft', 'buzz', 'dingtalk', 'wecom', 'weixin', 'nextcloud-talk', 'synology-chat', 'zalo-bot', 'teams', 'clickclack', 'twitch', 'nostr', 'qqbot', 'whatsapp', 'zalo-personal', 'tlon'] },
+        { kind: 'feature', anyOf: ['telegram', 'discord', 'slack', 'webhook', 'feishu', 'relay', 'ntfy', 'irc', 'mattermost', 'matrix', 'signal', 'simplex', 'sms', 'line', 'google-chat', 'raft', 'buzz', 'dingtalk', 'wecom', 'weixin', 'nextcloud-talk', 'synology-chat', 'zalo-bot', 'teams', 'clickclack', 'twitch', 'nostr', 'qqbot', 'whatsapp', 'whatsapp-cloud', 'zalo-personal', 'tlon'] },
       ],
       docs: 'docs/HOOKS.md',
     },
@@ -317,7 +317,7 @@ const group: GroupFile = {
         { kind: 'program', anyOf: ['tmux', 'herdr'] },
         {
           kind: 'feature',
-          anyOf: ['telegram', 'discord', 'slack', 'feishu', 'relay', 'ntfy', 'irc', 'mattermost', 'matrix', 'signal', 'simplex', 'sms', 'line', 'google-chat', 'raft', 'buzz', 'dingtalk', 'wecom', 'weixin', 'nextcloud-talk', 'synology-chat', 'zalo-bot', 'teams', 'clickclack', 'twitch', 'nostr', 'qqbot', 'whatsapp', 'zalo-personal', 'tlon'],
+          anyOf: ['telegram', 'discord', 'slack', 'feishu', 'relay', 'ntfy', 'irc', 'mattermost', 'matrix', 'signal', 'simplex', 'sms', 'line', 'google-chat', 'raft', 'buzz', 'dingtalk', 'wecom', 'weixin', 'nextcloud-talk', 'synology-chat', 'zalo-bot', 'teams', 'clickclack', 'twitch', 'nostr', 'qqbot', 'whatsapp', 'whatsapp-cloud', 'zalo-personal', 'tlon'],
         },
       ],
       docs: 'docs/NOTIFICATIONS.md#replies',
@@ -791,6 +791,28 @@ const group: GroupFile = {
       docs: 'docs/NOTIFICATIONS.md#whatsapp-baileys',
     },
     {
+      id: 'whatsapp-cloud',
+      group: 'messages',
+      title: 'WhatsApp Cloud notifications',
+      summary: 'Send notices to WhatsApp via the Meta Cloud API; replies arrive by webhook when reply listening is on.',
+      // notifications/platforms/registry.ts isAdapterActivated: OMC_WHATSAPP_CLOUD === "1"
+      switch: { kind: 'env', env: 'OMC_WHATSAPP_CLOUD', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        { kind: 'sends-data', when: 'on', text: 'Text messages and approval buttons are posted to the home number through the Meta Graph API.' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on, listens on OMC_WHATSAPP_CLOUD_HOST and OMC_WHATSAPP_CLOUD_PORT (127.0.0.1:8652) for webhook calls from Meta.' },
+        { kind: 'writes-files', when: 'on', text: 'With OMC_CHANNEL_MEDIA=1, files from allowed senders are saved to the global notify/whatsapp-cloud-inbox folder.' },
+      ],
+      surface: 'session',
+      needs: [
+        { kind: 'env', anyOf: ['OMC_WHATSAPP_CLOUD_PHONE_NUMBER_ID'] },
+        { kind: 'env', anyOf: ['OMC_WHATSAPP_CLOUD_ACCESS_TOKEN'] },
+        { kind: 'env', anyOf: ['OMC_WHATSAPP_CLOUD_HOME_CHANNEL'] },
+        { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
+      ],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'zalo-personal',
       group: 'messages',
       title: 'Zalo personal notifications',
@@ -1113,6 +1135,51 @@ const group: GroupFile = {
     },
     {
       kind: 'value',
+      name: 'OMC_WHATSAPP_CLOUD_ACCESS_TOKEN',
+      feature: 'whatsapp-cloud',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_WHATSAPP_CLOUD_API_VERSION',
+      feature: 'whatsapp-cloud',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_WHATSAPP_CLOUD_APP_SECRET',
+      feature: 'whatsapp-cloud',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_WHATSAPP_CLOUD_HOME_CHANNEL',
+      feature: 'whatsapp-cloud',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_WHATSAPP_CLOUD_HOST',
+      feature: 'whatsapp-cloud',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_WHATSAPP_CLOUD_PHONE_NUMBER_ID',
+      feature: 'whatsapp-cloud',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_WHATSAPP_CLOUD_PORT',
+      feature: 'whatsapp-cloud',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_WHATSAPP_CLOUD_VERIFY_TOKEN',
+      feature: 'whatsapp-cloud',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_WHATSAPP_CLOUD_WABA_ID',
+      feature: 'whatsapp-cloud',
+    },
+    {
+      kind: 'value',
       name: 'OMC_CHANNEL_ALLOWED_SENDERS',
       feature: 'channel',
     },
@@ -1431,6 +1498,27 @@ const group: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'writes-files', when: 'on', text: 'Feishu messages routed to a pane are first written to an owner-only inbox folder in the OMC state directory.' },
+      ],
+    },
+    {
+      kind: 'value',
+      name: 'OMC_CHANNEL_GROUP_ADMINS',
+      feature: 'reply-enabled',
+    },
+    {
+      kind: 'option',
+      name: 'OMC_CHANNEL_GROUP_PERSONA',
+      feature: 'reply-enabled',
+      title: 'Group chat persona',
+      summary: 'Answer chat messages in one Claude session per chat, within a daily run budget.',
+      // notifications/group-persona.ts groupPersonaEnabled: OMC_CHANNEL_GROUP_PERSONA === "1"
+      switch: { kind: 'env', env: 'OMC_CHANNEL_GROUP_PERSONA', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        { kind: 'costs-money', when: 'on', text: 'Each chat message that no reply or route covers is one Claude run.' },
+        { kind: 'runs-program', when: 'on', text: 'The reply listener starts claude --print for each such message.' },
+        { kind: 'sends-data', when: 'on', text: 'Each answer is sent back to the chat it came from.' },
+        { kind: 'writes-files', when: 'on', text: 'Each chat keeps its session records and work folder in the OMC state directory.' },
       ],
     },
     {

@@ -480,6 +480,22 @@ const memory: GroupFile = {
       docs: 'docs/HOOKS.md',
     },
     {
+      id: 'message-ref',
+      group: 'memory',
+      title: 'Reply references by ID',
+      summary: 'Point a prompt at an earlier assistant reply as #<id>; a prompt of #? lists the recent reply IDs.',
+      // scripts/skill-injector.mjs: OMC_MESSAGE_REF === "1", unless the hook token message-ref is skipped
+      switch: { kind: 'env', env: 'OMC_MESSAGE_REF', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        { kind: 'blocks', when: 'on', text: 'A prompt that is exactly #? is blocked, and the reply list is shown instead of going to the model.' },
+      ],
+      surface: 'session',
+      needs: [],
+      docs: 'docs/HOOKS.md',
+      hooks: ['message-ref'],
+    },
+    {
       id: 'account-pool',
       group: 'models',
       title: 'Route sessions through the account pool',

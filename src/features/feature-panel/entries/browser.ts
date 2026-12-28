@@ -367,8 +367,8 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      // The provider secrets and calls.json (publicBaseUrl) are needed for a real provider only; the mock provider needs neither.
-      needs: [{ kind: 'feature', anyOf: ['tools-voice'] }],
+      // `omc voice serve` runs with OMC_VOICE_CALL=1 alone. The provider secrets and calls.json (publicBaseUrl) are needed for a real provider only; the mock provider needs neither.
+      needs: [],
       docs: 'docs/TOOLS.md#voice-calls',
     },
     {
