@@ -924,7 +924,6 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       let totalReplacements = 0;
       let searchedFiles = 0;
       let timeLimited = false;
-      let writtenFiles = 0;
       const failed: { file: string; message: string }[] = [];
       const unchanged: { file: string; message: string }[] = [];
       const fallbackFiles: string[] = [];
@@ -1067,7 +1066,6 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
               if (atomicReplaceUserFileSync(filePath, newContent, snapshot).fallback) {
                 fallbackFiles.push(filePath);
               }
-              writtenFiles += 1;
             } catch (error) {
               // A write failure is reported, not counted as a replacement.
               failed.push({
@@ -1124,11 +1122,26 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           ? `\n\n... and ${totalReplacements - changes.length} more changes`
           : "";
 
+      // An apply that the budget stopped leaves the files the scan did not reach unchanged. The scan reached a file when it
+      // searched it, match or not. A listing cut short has no known total, so the count is given only for the listed files.
+      const unreached: string[] = [];
+      if (!dryRun && timeLimitReached) {
+        const notReached = searched.length - searchedFiles;
+        if (notReached > 0) {
+          unreached.push(
+            scope.truncated
+              ? `Left unchanged ${notReached} listed file(s) the time limit did not reach.`
+              : `Left unchanged ${notReached} of ${searched.length} file(s) in ${path}: the time limit did not reach them.`,
+          );
+        }
+        if (scope.truncated) {
+          unreached.push("The listing was cut short, so the files it did not list were left unchanged too; their number is unknown.");
+        }
+      }
+
       const notices = [
         ...(timeLimitReached ? [searchedFilesLine(scope, searchedFiles, true, language, path)] : []),
-        ...(timeLimitReached && !dryRun && writtenFiles < files.length
-          ? [`Left unchanged ${files.length - writtenFiles} of ${files.length} file(s) in ${path}: the time limit stopped the run.`]
-          : []),
+        ...unreached,
         ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
         ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
         ...unchanged.map((f) => `Left unchanged ${f.file}: ${f.message}`),

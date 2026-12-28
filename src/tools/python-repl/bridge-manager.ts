@@ -83,8 +83,10 @@ export function trackOwnedBridgeSession(sessionId: string): void {
 // =============================================================================
 
 /**
- * Resolve the path to gyoshu_bridge.py relative to this module.
- * The bridge script is at: <package-root>/bridge/gyoshu_bridge.py
+ * Resolve the path to gyoshu_bridge.py. The first match wins:
+ * 1. OMC_BRIDGE_SCRIPT, when set.
+ * 2. gyoshu_bridge.py beside this module (the source tree; the bundled CJS module sits in bridge/).
+ * 3. <package-root>/bridge/gyoshu_bridge.py, the copy an installed plugin ships.
  *
  * Handles both ESM and CJS contexts (for bundled MCP server).
  */

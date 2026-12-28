@@ -256,4 +256,44 @@ describe('ast_grep_replace time budget reporting', () => {
     expect(contents.filter((content) => content.includes('bar(1)'))).toHaveLength(2);
     expect(contents.filter((content) => content.includes('foo(1)'))).toHaveLength(1);
   });
+
+  it('does not count a file the scan reached without a match as left unchanged', async () => {
+    // One file matches and two do not. Whatever order the files are listed in, the cut-off leaves one file unreached.
+    const write = (): void => {
+      writeFileSync(join(project, 'f0000.ts'), 'export const one = foo(1);\n', 'utf-8');
+      writeFileSync(join(project, 'f0001.ts'), 'export const value = 1;\n', 'utf-8');
+      writeFileSync(join(project, 'f0002.ts'), 'export const value = 2;\n', 'utf-8');
+    };
+    write();
+    let calls = 0;
+    await replace('foo($A)', 'bar($A)', { now: () => { calls += 1; return 0; } }, false);
+    write();
+
+    let ticks = 0;
+    const text = await replace('foo($A)', 'bar($A)', {
+      timeBudgetMs: 1000,
+      now: () => (ticks += 1) < calls ? 0 : 1001,
+    }, false);
+
+    expect(text).toContain('PARTIALLY APPLIED');
+    expect(text).toContain(`Searched 2 of 3 typescript file(s) in ${project}`);
+    expect(text).toContain('Left unchanged 1 of 3 file(s)');
+    expect(text).not.toContain('Left unchanged 2 of 3');
+  });
+
+  it('says the listing was cut short instead of giving a total when the walk stops an apply', async () => {
+    writeMany(3, 'export const one = foo(1);\n');
+    // The walk stops after its first entry, so one file is listed, searched and changed.
+    let ticks = 0;
+    const text = await replace('foo($A)', 'bar($A)', {
+      timeBudgetMs: 1000,
+      now: () => ((ticks += 1) <= 3 ? 0 : 600),
+    }, false);
+
+    expect(text).toContain('PARTIALLY APPLIED');
+    expect(text).toContain('The listing was cut short');
+    expect(text).not.toMatch(/Left unchanged \d+ of \d+/);
+    const contents = readdirSync(project).map((name) => readFileSync(join(project, name), 'utf-8'));
+    expect(contents.filter((content) => content.includes('bar(1)'))).toHaveLength(1);
+  });
 });
