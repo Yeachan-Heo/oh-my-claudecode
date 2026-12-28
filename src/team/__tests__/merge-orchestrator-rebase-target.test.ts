@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
 import {
@@ -292,7 +292,7 @@ describe('auto-merge rebase target proof', () => {
     expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, rebasedWorker2Sha)).toBe(true);
   }, 30_000);
 
-  it('restores the base when an aborted rebase returns to the same worker tip', async () => {
+  it.each(['returning to refs/heads/worker', 'updating HEAD'])('restores the base when an aborted rebase returns to the same worker tip (%s)', async (abortText) => {
     const teamName = `rebase-abort-same-tip-${randomUUID().slice(0, 12)}`;
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
@@ -311,6 +311,11 @@ describe('auto-merge rebase target proof', () => {
     const foreign = createForeignCommit(repoRoot, base, 'worker.txt', 'foreign conflict\n');
     abortRebase(worker.worktreePath, foreign);
     expect(git(worker.worktreePath, 'rev-parse', 'HEAD')).toBe(originalSha);
+    // Git versions word this entry differently.
+    const headLog = resolve(worker.worktreePath, git(worker.worktreePath, 'rev-parse', '--git-path', 'logs/HEAD'));
+    const log = readFileSync(headLog, 'utf-8');
+    expect(log).toMatch(/\(abort\): .*/);
+    writeFileSync(headLog, log.replace(/\(abort\): .*/g, `(abort): ${abortText}`));
 
     const instanceId = randomUUID();
     const stateDir = join(repoRoot, '.omc', 'state', 'team', teamName);

@@ -178,7 +178,8 @@ function parseRebaseReflogPhase(message: string): RebaseReflogPhase {
     const text = message.slice(colon + 1);
     if (!text.startsWith(' ')) return 'ambiguous';
     if (phase === 'start') return text.startsWith(' checkout ') ? 'start' : 'ambiguous';
-    if (phase === 'abort') return text.startsWith(' returning to ') ? 'abort' : 'ambiguous';
+    // The text differs between Git versions ("returning to <ref>", older "updating HEAD").
+    if (phase === 'abort') return 'abort';
     if (REBASE_PHASE_NAMES.has(phase)) return 'other';
     // Standard actions such as `commit (amend): ...` end in a parenthetical before the colon.
     return STANDARD_REFLOG_ACTION_PREFIX.test(prefix) ? 'none' : 'ambiguous';
@@ -865,8 +866,8 @@ export async function startMergeOrchestrator(
   /**
    * The rebase targets Git checked out in the worker worktree after `originalSha` was its tip,
    * without the attempts Git aborted. An attempt that neither finished nor aborted still counts:
-   * `git rebase --quit` can leave its target in the worker's history. Undefined unless the HEAD reflog is readable and reaches back to originalSha,
-   * every recorded target is an ancestor of the current leader, and a missing start entry leaves
+   * `git rebase --quit` can leave its target in the worker's history. Undefined unless the
+   * HEAD reflog reaches back to originalSha, has no ambiguous entry after it, every recorded target is an ancestor of the current leader, and a missing start entry leaves
    * originalSha in the worker tip (a rewrite without a matched start entry stays unknown).
    */
   function provenRebaseTargets(
