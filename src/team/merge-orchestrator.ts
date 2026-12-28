@@ -426,6 +426,11 @@ function absoluteLeaderTreePath(cwd: string, path: string): string | undefined {
   return undefined;
 }
 
+const TEST_FILE_OPERATORS = new Set([
+  '-a', '-b', '-c', '-d', '-e', '-f', '-g', '-h', '-k', '-L', '-N', '-O', '-p', '-r', '-s', '-S', '-u', '-w', '-x', '-G',
+  '-nt', '-ot', '-ef',
+]);
+
 type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'filter-command' | 'merge-driver' | 'default-key-command';
 
 /**
@@ -470,25 +475,36 @@ function shellQuotePath(value: string): string {
 /**
  * Whether a shell command mentions a relative path that exists only in the
  * leader checkout. This is only a yes/no trigger: the command itself is never
- * rewritten. A path that printf or echo only prints is data, so it does not
- * count. A command with a pipe, a substitution or an output redirection may
- * pass printed text on to something that opens it, so there every path counts.
+ * rewritten. A path that only appears as an operand to a command that treats
+ * its operands as strings is data, so it does not count: printf, echo, expr,
+ * :, true, false, and test/[ when its simple command has no file test
+ * operator (-a as unary, -b -c -d -e -f -g -h -k -L -N -O -p -r -s -S -u -w -x
+ * -G and the binary -nt -ot -ef). A command with a pipe, a substitution or an
+ * output redirection may pass printed text on to something that opens it, so
+ * there every path counts.
  */
 function commandMentionsLeaderPath(cwd: string, command: string): boolean {
   let word = '';
   let started = false;
   let quote = '';
   let program: string | undefined;
+  let mentionsPath = false;
+  let testFileOperator = false;
   const printedTextIsData = !/[|`>]|\$\(|<\(/.test(command);
-  const check = (): boolean => {
-    if (!started) return false;
-    const printed = printedTextIsData && (program === 'printf' || program === 'echo');
-    if (!printed && isLeaderCommandPath(word) && absoluteLeaderTreePath(cwd, word) !== undefined) return true;
-    program ??= word;
+  const stringOnlyCommand = (): boolean => {
+    if (program === undefined) return false;
+    if (program === 'printf' || program === 'echo' || program === 'expr' || program === ':' || program === 'true' || program === 'false') return true;
+    return (program === 'test' || program === '[') && !testFileOperator;
+  };
+  const check = (): void => {
+    if (!started) return;
+    if (program === undefined) program = word;
+    else if ((program === 'test' || program === '[') && TEST_FILE_OPERATORS.has(word)) testFileOperator = true;
+    if (isLeaderCommandPath(word) && absoluteLeaderTreePath(cwd, word) !== undefined) mentionsPath = true;
     word = '';
     started = false;
-    return false;
   };
+  const mentionsFile = (): boolean => mentionsPath && !(printedTextIsData && stringOnlyCommand());
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
     if (quote === "'") {
@@ -523,10 +539,16 @@ function commandMentionsLeaderPath(cwd: string, command: string): boolean {
       continue;
     }
     if (isGitSpace(char) || ';|&<>()'.includes(char)) {
-      if (check()) return true;
-      // An input redirection is opened by the shell, whatever the program is.
-      if (char === '<') program = '<';
-      else if (!isGitSpace(char) || char === '\n') program = undefined;
+      check();
+      if (char === '<') {
+        // An input redirection is opened by the shell, whatever the program is.
+        program = '<';
+      } else if (!isGitSpace(char) || char === '\n') {
+        if (mentionsFile()) return true;
+        program = undefined;
+        mentionsPath = false;
+        testFileOperator = false;
+      }
       continue;
     }
     if (char === "'" || char === '"') {
@@ -545,7 +567,8 @@ function commandMentionsLeaderPath(cwd: string, command: string): boolean {
     word += char;
     started = true;
   }
-  return check();
+  check();
+  return mentionsFile();
 }
 
 /** Git runs filters and merge drivers with sh, so give it a POSIX path on Windows. */
@@ -569,9 +592,17 @@ function enterLeaderCommandPrefix(cwd: string): string {
  * configured words stay unchanged after the wrapper; sh receives them as
  * "$@" and runs them from the leader checkout.
  */
-function leaderShellCommandPrefix(cwd: string): string {
+function leaderShellCommandPrefix(cwd: string): string | undefined {
+  let execPath: string;
+  try {
+    execPath = gitOutput(cwd, '--exec-path');
+  } catch {
+    return undefined;
+  }
+  const shell = findGitShell(cwd, execPath, process.env.PATH ?? '');
+  if (!shell) return undefined;
   const script = `${enterLeaderCommandPrefix(cwd)}exec "$@"`;
-  return `sh -c "${script.replace(/[\\\"]/g, '\\$&')}" sh`;
+  return `${shellQuotePath(shell)} -c "${script.replace(/[\\\"]/g, '\\$&')}" sh`;
 }
 
 function mergerPathRelativeToLeader(leaderRoot: string, mergerRoot: string): string | undefined {
@@ -714,7 +745,8 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
   }
   if (kind === 'default-key-command') {
     if (!commandMentionsLeaderPath(cwd, value)) return undefined;
-    return `${leaderShellCommandPrefix(cwd)} ${value}`;
+    const prefix = leaderShellCommandPrefix(cwd);
+    return prefix === undefined ? undefined : `${prefix} ${value}`;
   }
   if (kind === 'filter-command' || kind === 'merge-driver') {
     if (!commandMentionsLeaderPath(cwd, value)) return undefined;
@@ -911,15 +943,24 @@ function resolveMergeLongOption(name: string): ResolvedMergeOption | undefined {
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
+interface MergeOptionValue {
+  tokenIndex: number;
+  prefix: string;
+  text: string;
+}
+
 /**
- * Apply Git's option parsing to branch merge options and return whether
- * --verify-signatures is enabled, or undefined when the options cannot be
- * interpreted with certainty.
+ * Walk branch merge options with Git's option parsing, calling visit for each
+ * option with its argument when one is present. Returns false when the options
+ * cannot be interpreted the way Git does.
  */
-function mergeOptionsVerifySignatures(options: string[], initial: boolean): boolean | undefined {
-  let verify = initial;
+function parseMergeOptions(
+  options: string[],
+  visit: (name: string, negated: boolean, value: MergeOptionValue | undefined) => void,
+): boolean {
   let index = 0;
   while (index < options.length) {
+    const tokenIndex = index;
     const token = options[index]!;
     index += 1;
     if (token === '--') break;
@@ -928,35 +969,86 @@ function mergeOptionsVerifySignatures(options: string[], initial: boolean): bool
       const body = token.slice(2);
       const separator = body.indexOf('=');
       const name = separator < 0 ? body : body.slice(0, separator);
-      if (!name) return undefined;
+      if (!name) return false;
       const resolved = resolveMergeLongOption(name);
-      if (!resolved) return undefined;
+      if (!resolved) return false;
       const { option, negated } = resolved;
       const attached = separator >= 0;
-      if (attached && option.argument === 'none') return undefined;
-      if (negated && attached && option.argument === 'required') return undefined;
-      if (!negated && option.argument === 'required' && !attached) {
-        if (index >= options.length) return undefined;
+      if (attached && option.argument === 'none') return false;
+      if (negated && attached && option.argument === 'required') return false;
+      let value: MergeOptionValue | undefined;
+      if (attached) {
+        value = { tokenIndex, prefix: token.slice(0, 2 + separator + 1), text: body.slice(separator + 1) };
+      } else if (!negated && option.argument === 'required') {
+        if (index >= options.length) return false;
+        value = { tokenIndex: index, prefix: '', text: options[index]! };
         index += 1;
       }
-      if (option.name === 'verify-signatures') verify = !negated;
+      visit(option.name, negated, value);
       continue;
     }
     const shortOptions = token.slice(1);
     for (let position = 0; position < shortOptions.length; position += 1) {
-      const argument = MERGE_SHORT_OPTIONS[shortOptions[position]!];
-      if (!argument) return undefined;
-      if (argument === 'none') continue;
+      const name = shortOptions[position]!;
+      const argument = MERGE_SHORT_OPTIONS[name];
+      if (!argument) return false;
+      let value: MergeOptionValue | undefined;
       if (argument === 'required' && position + 1 === shortOptions.length) {
-        if (index >= options.length) return undefined;
+        if (index >= options.length) return false;
+        value = { tokenIndex: index, prefix: '', text: options[index]! };
         index += 1;
+      } else if (argument !== 'none') {
+        const rest = shortOptions.slice(position + 1);
+        if (rest) value = { tokenIndex, prefix: token.slice(0, 2 + position), text: rest };
       }
+      visit(name, false, value);
       // A required argument takes the rest of the token, and an optional
       // argument never takes the next token, so bundle parsing ends here.
-      break;
+      if (argument !== 'none') break;
     }
   }
-  return verify;
+  return true;
+}
+
+/**
+ * Apply Git's option parsing to branch merge options and return whether
+ * --verify-signatures is enabled, or undefined when the options cannot be
+ * interpreted with certainty.
+ */
+function mergeOptionsVerifySignatures(options: string[], initial: boolean): boolean | undefined {
+  let verify = initial;
+  const parsed = parseMergeOptions(options, (name, negated) => {
+    if (name === 'verify-signatures') verify = !negated;
+  });
+  return parsed ? verify : undefined;
+}
+
+function quoteGitCommandLineWord(word: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word)) return word;
+  return `'${word.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Resolve a relative pathname argument of a branch merge option (only -F and
+ * --file take one) that belongs to the leader checkout, so the detached merger
+ * reads the same file native Git reads from the leader. Tracked paths stay
+ * relative so the candidate checkout resolves them.
+ */
+function leaderMergeOptions(cwd: string, mergeOptions: string): string {
+  if (!mergeOptions) return mergeOptions;
+  const options = splitGitCommandLine(mergeOptions);
+  if (!options) return mergeOptions;
+  let changed = false;
+  const parsed = parseMergeOptions(options, (name, negated, value) => {
+    if (negated || (name !== 'file' && name !== 'F') || value === undefined) return;
+    if (!value.text || value.text === '-' || isAbsolute(value.text)) return;
+    const resolved = absoluteLeaderTreePath(cwd, value.text);
+    if (resolved === undefined) return;
+    options[value.tokenIndex] = `${value.prefix}${resolved}`;
+    changed = true;
+  });
+  if (!parsed || !changed) return mergeOptions;
+  return options.map(quoteGitCommandLineWord).join(' ');
 }
 
 /**
@@ -2617,7 +2709,10 @@ export async function startMergeOrchestrator(
         mergeConfig = readMergeConfig(configContext, mergerPath);
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
-        const mergeOptions = gitConfigValue(configContext, `branch.${leaderBranchName}.mergeOptions`);
+        const mergeOptions = leaderMergeOptions(
+          configContext,
+          gitConfigValue(configContext, `branch.${leaderBranchName}.mergeOptions`),
+        );
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
           mergeOptions,

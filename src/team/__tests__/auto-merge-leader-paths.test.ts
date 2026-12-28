@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 function hasSshKeygen(): boolean {
@@ -558,4 +558,161 @@ describe('auto-merge leader path settings', () => {
       expect(readFileSync(argsFile, 'utf-8')).toBe('--flag\ntwo words\n');
     },
   );
+
+  it.each([
+    ['-F', '.git/merge-message'],
+    ['-F.git/merge-message', ''],
+    ['--file', '.git/merge-message'],
+    ['--file=.git/merge-message', ''],
+    ['--fi=.git/merge-message', ''],
+  ])('reads a leader-only merge message option %s %s', async (first, second) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '.git', 'merge-message'), 'leader merge message\n');
+    const mergeOptions = second ? `${first} ${second}` : first;
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, mergeOptions);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'log', '-1', '--format=%s')).toBe('leader merge message');
+  });
+
+  it.skipIf(!sshSigningAvailable)('uses a Git install shell when no sh is in PATH for a leader-only defaultKeyCommand', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+    const { pub } = createKey(repoRoot, 'default-key-seed');
+    const marker = join(repoRoot, '..', 'default-key-ran');
+    const argsFile = join(repoRoot, '..', 'default-key-args');
+    writeFileSync(join(repoRoot, '.git', 'default-key'), [
+      '#!/bin/sh',
+      `printf '%s\\n' "$@" > ${JSON.stringify(argsFile)}`,
+      `printf 'ran\\n' > ${JSON.stringify(marker)}`,
+      `printf '%s\\n' ${JSON.stringify('key::' + pub)}`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const signer = join(repoRoot, '..', 'fake-ssh-signer');
+    writeFileSync(signer, [
+      '#!/bin/sh',
+      'for last in "$@"; do :; done',
+      `printf 'fake signature\\n' > "$last.sig"`,
+      'exit 0',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const root = join(repoRoot, '..', 'no-path-shell');
+    const pathDir = join(root, 'path');
+    const execRoot = join(root, 'git-install');
+    mkdirSync(pathDir, { recursive: true });
+    mkdirSync(join(execRoot, 'bin'), { recursive: true });
+    const gitShim = join(pathDir, 'git');
+    writeFileSync(gitShim, [
+      '#!/bin/sh',
+      'if [ "$#" -eq 1 ] && [ "$1" = "--exec-path" ]; then',
+      `  printf '%s\\n' ${JSON.stringify(execRoot)}`,
+      '  exit 0',
+      'fi',
+      `exec ${JSON.stringify(realGit)} "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    symlinkSync('/bin/sh', join(execRoot, 'bin', 'sh.exe'));
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'gpg.format', 'ssh');
+    git(repoRoot, 'config', '--file', policy, 'commit.gpgSign', 'true');
+    git(repoRoot, 'config', '--file', policy, 'gpg.ssh.defaultKeyCommand', '.git/default-key --flag "two words"');
+    git(repoRoot, 'config', '--file', policy, 'gpg.ssh.program', signer);
+    const handle = await start();
+    vi.stubEnv('PATH', pathDir);
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(marker, 'utf-8')).toBe('ran\n');
+    expect(readFileSync(argsFile, 'utf-8')).toBe('--flag\ntwo words\n');
+  });
+
+  it('keeps a filter whose command only compares a leader path as a string in the merger', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const marker = join(repoRoot, '..', 'filter-cwd');
+    const bin = join(repoRoot, '..', 'filter-bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'record-cwd-filter'), [
+      '#!/bin/sh',
+      `pwd >> ${JSON.stringify(marker)}`,
+      'cat',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=cwd\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const command = 'test a != .git/local && [ a != .git/x ] && false && expr .git/y : .git/y && : .git/z && true .git/w && false .git/v; record-cwd-filter';
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.cwd.clean', command);
+    git(repoRoot, 'config', '--file', policy, 'filter.cwd.smudge', command);
+    git(repoRoot, 'config', '--file', policy, 'filter.cwd.required', 'true');
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    const cwds = readFileSync(marker, 'utf-8').trim().split('\n');
+    expect(cwds).toContain(join(repoRoot, '.omc', 'team', fixture.teamName, 'merger'));
+  });
+
+  it('keeps a filter with file test operators on leader paths in the leader checkout', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const marker = join(repoRoot, '..', 'filter-cwd');
+    const bin = join(repoRoot, '..', 'filter-bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'record-cwd-filter'), [
+      '#!/bin/sh',
+      `pwd >> ${JSON.stringify(marker)}`,
+      'cat',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(repoRoot, '.git', 'local'), 'x');
+    writeFileSync(join(repoRoot, '.git', 'x'), 'x');
+    writeFileSync(join(repoRoot, '.git', 'b'), 'x');
+    writeFileSync(join(repoRoot, '.git', 'a'), 'x');
+    utimesSync(join(repoRoot, '.git', 'b'), new Date(1000), new Date(1000));
+    utimesSync(join(repoRoot, '.git', 'a'), new Date(2000), new Date(2000));
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=cwd\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const command = 'test -f .git/local && [ -s .git/x ] && [ .git/a -nt .git/b ] && record-cwd-filter';
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.cwd.clean', command);
+    git(repoRoot, 'config', '--file', policy, 'filter.cwd.smudge', command);
+    git(repoRoot, 'config', '--file', policy, 'filter.cwd.required', 'true');
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    const cwds = readFileSync(marker, 'utf-8').trim().split('\n');
+    expect(cwds.every(cwd => cwd === repoRoot)).toBe(true);
+  });
 });
