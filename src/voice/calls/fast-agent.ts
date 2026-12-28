@@ -34,7 +34,11 @@ export interface FastReply {
 export interface FastTurn {
   /** No onText after this. An interrupt goes to claude once; the next turn waits for the result and for the answer to it. */
   cancel(): void;
-  /** True once claude has written any text for this turn. Claude keeps a turn it has begun in its memory; before that it forgets it. */
+  /**
+   * True once claude has written any text for this turn. Claude keeps a turn it has begun in its memory; before that it forgets it.
+   * A delta that is still in flight after a cut is not spoken, but claude keeps it, so the cut turn's words may reach it twice:
+   * giving the words back only after the result would close that gap and delay every cut turn.
+   */
   readonly textStarted: boolean;
   readonly done: Promise<FastReply | 'cancelled'>; // rejects on bad JSON, timeout or exit
 }
@@ -425,10 +429,14 @@ class FastSession implements FastAgent {
       this.queue.splice(queued, 1);
       exchange.resolve('cancelled');
     } else if (exchange === this.current) {
-      this.interrupt = randomUUID();
-      this.child.stdin.write(
-        `${JSON.stringify({ type: 'control_request', request_id: this.interrupt, request: { subtype: 'interrupt' } })}\n`,
-      );
+      // While the result of an earlier turn is still due, an interrupt would reach that turn, which is still running in claude.
+      // That turn's result is read first, so this turn ends with its own result and no interrupt is needed.
+      if (this.owed === 0) {
+        this.interrupt = randomUUID();
+        this.child.stdin.write(
+          `${JSON.stringify({ type: 'control_request', request_id: this.interrupt, request: { subtype: 'interrupt' } })}\n`,
+        );
+      }
       this.arm(this.resultMs);
     }
   }
@@ -526,9 +534,9 @@ class FastSession implements FastAgent {
     this.timer = undefined;
     const exchange = this.current;
     if (exchange === null) {
-      if (this.interrupt !== undefined) {
-        this.terminate(`claude gave no answer to the interrupt ${this.resultMs} ms after the turn ended`, true);
-      }
+      // The result came without an answer to the interrupt. The session goes on: the interrupt is no longer waited for.
+      this.interrupt = undefined;
+      this.pump();
       return;
     }
     if (!exchange.settled && !exchange.cancelled && exchange.reader.complete) {

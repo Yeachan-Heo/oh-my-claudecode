@@ -550,6 +550,68 @@ describe('fast call relay', () => {
     expect(callee.map((line) => line.text)).toEqual(['Ile?', 'Ile kosztuje?']);
   });
 
+  it('closing a call while a reply has begun but sent no text gives the callee words back to the rest, and records nothing', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.opening) return reply('');
+      // Claude begins the reply with a delta that has no spoken text: nothing goes to Twilio.
+      context.say('');
+      await sleep(300);
+      return reply('Odpowiedź.');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Ile kosztuje?'));
+    await waitUntil(() => current.agents[0].inputs.length === 2);
+
+    const rest = phone.live.close();
+    expect(rest.unanswered).toBe('Ile kosztuje?');
+    expect(lineTurns(current.writer)).toEqual([]);
+  });
+
+  it('a failure before any text is sent hands the callee words to the rest, and records nothing while the call fails', async () => {
+    const current = await startRig(async (input, context) => {
+      if (input.opening) return reply('');
+      context.say('');
+      await sleep(50);
+      throw new Error('zły JSON od modelu');
+    });
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    send(phone.client, prompt('Ile kosztuje?'));
+    await waitUntil(() => phone.live.failed !== undefined);
+
+    const rest = phone.live.close();
+    expect(rest.unanswered).toBe('Ile kosztuje?');
+    expect(lineTurns(current.writer)).toEqual([]);
+  });
+
+  it('a reply to callee words, given back opening, is not the greeting: it can be interrupted and can end the call', async () => {
+    const current = await startRig(
+      async (input, context) => {
+        if (input.heard === null) {
+          // The greeting is still being prepared when the callee speaks, so it is given back.
+          await sleep(300);
+          if (context.cancelled()) return reply('');
+          context.say('Dzień dobry.');
+          return reply('Dzień dobry.');
+        }
+        context.say('Do widzenia.');
+        return { ...reply('Do widzenia.'), hangup: true };
+      },
+      { hangupMarginMs: 300 },
+    );
+    rig = current;
+    const phone = await connectCall(current);
+    send(phone.client, setupMessage());
+    send(phone.client, prompt('Halo, kto mówi?'));
+    await waitUntil(() => current.writer.ended.length === 1);
+
+    expect(current.agents[0].inputs[1]).toMatchObject({ heard: 'Halo, kto mówi?', opening: true });
+    expect(texts(phone.messages).find((text) => text.token === 'Do widzenia.')?.interruptible).toBe(true);
+  });
+
   it('joins two prompts in a row into one reply', async () => {
     const current = await startRig(async (input, context) => {
       if (input.opening) return reply('');

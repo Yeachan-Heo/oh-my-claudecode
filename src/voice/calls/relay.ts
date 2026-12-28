@@ -119,10 +119,15 @@ class Reply {
   ownerLines: string[] = [];
   previousHeard: string | undefined = undefined;
 
-  /** `heard` is what the callee said for this reply, or null for the greeting. `opening` marks the greeting. */
+  /**
+   * `heard` is what the callee said for this reply, or null for the greeting. `opening` marks the greeting itself, which is
+   * not interruptible and cannot end the call. `openingAsked` is set when the agent was asked to open: the greeting, or a
+   * greeting given back, which is then answered with the callee words.
+   */
   constructor(
     readonly heard: string | null,
     readonly opening: boolean,
+    readonly openingAsked: boolean,
   ) {}
 }
 
@@ -232,7 +237,7 @@ class FastSession implements LiveCall {
     const rest: LiveRest = {
       lines: unrecorded === undefined ? [] : replyLines(unrecorded),
       unanswered: this.owed,
-      opening: this.greetingOpen,
+      opening: this.greetingOpen || this.openingOwed,
     };
     this.unrecorded = undefined;
     this.agent?.close();
@@ -369,7 +374,7 @@ class FastSession implements LiveCall {
       notes: record.notes.slice(this.notesSeen),
       ownerLines: this.ownerLines,
     };
-    const reply = new Reply(heard, opening);
+    const reply = new Reply(heard, first, opening);
     reply.notesFrom = this.notesSeen;
     reply.ownerLines = this.ownerLines;
     reply.previousHeard = this.cutHeard;
@@ -411,7 +416,7 @@ class FastSession implements LiveCall {
   private closeReply(reply: Reply): void {
     this.flush(reply);
     if (this.turn === reply) this.turn = undefined;
-    if (reply.opening) this.greetingOpen = false;
+    if (reply.openingAsked) this.greetingOpen = false;
     if (reply.sent === '') this.recordReply(reply, false);
     else this.unrecorded = reply;
     // The greeting cannot end the call: a hang-up is read only from a reply to the callee.
@@ -428,7 +433,7 @@ class FastSession implements LiveCall {
 
   private sendToken(reply: Reply, token: string): void {
     if (reply.firstSentAt === undefined) reply.firstSentAt = Date.now();
-    if (reply.opening) this.greetingOpen = false;
+    if (reply.openingAsked) this.greetingOpen = false;
     reply.sent += token;
     this.offAfterText = false;
     this.send({ type: 'text', token, last: false, interruptible: !reply.opening });
@@ -445,7 +450,8 @@ class FastSession implements LiveCall {
   /**
    * Stops a reply: no more text goes out for it. What it said is recorded later. A reply that claude has not begun is forgotten
    * by it, so what it was given goes back to the next turn. A reply that claude has begun stays in its memory: its callee words
-   * are recorded here once, and the next turn is told that the reply was not heard.
+   * are recorded here once, and the next turn is told that the reply was not heard. While the call is closing or failing, nothing
+   * is recorded here: the record is being written, and the words go back to the owed words, which the write saves.
    */
   private stop(reply: Reply, closing: boolean): void {
     reply.cancelled = true;
@@ -456,20 +462,20 @@ class FastSession implements LiveCall {
     if (this.turn === reply) this.turn = undefined;
     if (closing) this.closeStream(reply);
     if (reply.sent !== '') this.unrecorded = reply;
-    else if (begun) {
+    else if (begun && !this.closed && this.failure === undefined) {
       if (reply.heard !== null) this.manager.recordTurn(this.callId, [{ who: 'callee', text: reply.heard }]);
       this.cutHeard = '';
     } else this.giveBack(reply);
     this.refresh();
   }
 
-  /** Gives back what a reply that claude has not begun was given: its words, notes, owner lines, cut and greeting. */
+  /** Gives back what a reply was given: its words, notes, owner lines, cut and, when it asked for it, the opening. */
   private giveBack(reply: Reply): void {
     this.owed = joinWords(this.owed, reply.heard);
     this.ownerLines.unshift(...reply.ownerLines);
     this.notesSeen = reply.notesFrom;
     if (reply.previousHeard !== undefined) this.cutHeard = reply.previousHeard;
-    if (reply.opening) this.openingOwed = true;
+    if (reply.openingAsked) this.openingOwed = true;
   }
 
   private flushUnrecorded(): void {

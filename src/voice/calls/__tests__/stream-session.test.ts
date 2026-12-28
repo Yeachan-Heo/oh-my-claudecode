@@ -572,6 +572,78 @@ describe('stream session', () => {
     expect(rig.agent.turns[3]?.input.previousHeard).toBe('');
   });
 
+  it('a reply claude began and that was cut by a cough: the question is answered once, with no words repeated', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście');
+    rig.events.started();
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+    rig.events.dropped();
+
+    expect(rig.agent.turns).toHaveLength(3);
+    expect(rig.agent.turns[2]?.input.heard).toBeNull();
+    expect(rig.agent.turns[2]?.input.previousHeard).toBe('');
+
+    rig.agent.turns[2]?.say('Dwieście złotych.');
+    rig.agent.turns[2]?.finish();
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Dwieście złotych.')));
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'Ile kosztuje bilet?', 'Dwieście złotych.']);
+  });
+
+  it('a cut reply that the callee ended with no words is answered once, as the unheard question', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście');
+    rig.events.started();
+    rig.events.ended('');
+
+    expect(rig.agent.turns).toHaveLength(3);
+    expect(rig.agent.turns[2]?.input.heard).toBeNull();
+    expect(rig.agent.turns[2]?.input.previousHeard).toBe('');
+  });
+
+  it('the callee speaking again replaces the unheard question with a regular turn', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście');
+    rig.events.started();
+    rig.events.dropped();
+    expect(rig.agent.turns[2]?.input.heard).toBeNull();
+
+    rig.events.started();
+    expect(rig.agent.turns[2]?.cancelled).toBe(true);
+    rig.events.ended('Nie.');
+
+    expect(rig.agent.turns).toHaveLength(4);
+    expect(rig.agent.turns[3]?.input.heard).toBe('Nie.');
+    expect(rig.agent.turns[3]?.input.previousHeard).toBe('');
+  });
+
+  it('keeps the callee words in conversation order when they are given back before a line that still plays', async () => {
+    const rig = await startRig();
+    await rig.open();
+    rig.agent.turns[0]?.say('Dzień dobry.');
+    rig.agent.turns[0]?.finish();
+    // The greeting is on the line and not yet played, so it is still in the queue when the reply is given back.
+    const twilio = await rig.connect();
+    twilio.start();
+    await waitUntil(() => twilio.count('media') > 0);
+
+    rig.events.ended('Halo?');
+    rig.agent.turns[1]?.say('Odpowiedź.');
+    rig.events.started();
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+
+    await waitUntil(() => (twilio.playAll(), texts(rig).length >= 2));
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'Halo?']);
+  });
+
   it('does not repeat the words of a line that resumed', async () => {
     const rig = await startRig();
     await beginCall(rig);

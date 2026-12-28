@@ -446,25 +446,50 @@ describe('fast claude agent', () => {
     expect(reasons[0]).toMatch(/no result 150 ms after the cancel/);
   });
 
-  it('ends the session when no answer to an interrupt follows the result, after the limit', async () => {
+  it('a result without an answer to the interrupt does not end the session: the next turn goes ahead after the limit', async () => {
     file('out-1', delta('{"spoken":"Ala ma '));
     file('hold-1', '');
     file('on-interrupt-1', '');
     file('rest-1', result());
+    file('out-2', delta('{"spoken":"Tak."}') + result());
     const agent = await start({ resultMs: 150 });
     const reasons: string[] = [];
     agent.onExit((reason) => reasons.push(reason));
 
-    const first = agent.turn(turnInput('Halo', true), () => undefined);
-    await waitFor(() => sentTexts().length === 1);
+    const firstHeard: string[] = [];
+    const first = agent.turn(turnInput('Halo', true), (chunk) => firstHeard.push(chunk));
+    await waitFor(() => firstHeard.length > 0);
     first.cancel();
+    const second = agent.turn(turnInput('Jasne?'), () => undefined);
     file('release-1', '');
     await expect(first.done).resolves.toBe('cancelled');
 
+    await expect(second.done).resolves.toMatchObject({ spoken: 'Tak.' });
+    expect(reasons).toEqual([]);
+    expect(sentTexts()).toHaveLength(2);
+  });
+
+  it('does not send an interrupt while the result of an earlier turn is still due', async () => {
+    file('out-1', delta('{"spoken":"Ala."}'));
+    file('hold-1', '');
+    file('rest-1', result());
+    file('hold-2', '');
+    file('rest-2', result());
+    const agent = await start({ resultMs: 300 });
+
+    // The first turn is complete but its result is late: it is given up after the limit, and the second turn is written.
+    const first = agent.turn(turnInput('Halo', true), () => undefined);
+    await expect(first.done).resolves.toMatchObject({ spoken: 'Ala.' });
+
     const second = agent.turn(turnInput('Jasne?'), () => undefined);
-    await expect(second.done).rejects.toThrow(/no answer to the interrupt 150 ms/);
-    expect(reasons).toHaveLength(1);
-    expect(sentTexts()).toHaveLength(1);
+    await waitFor(() => sentTexts().length === 2);
+    second.cancel();
+    expect(lines('control')).toEqual([]);
+
+    file('release-1', '');
+    file('release-2', '');
+    await expect(second.done).resolves.toBe('cancelled');
+    expect(lines('control')).toEqual([]);
   });
 
   it('a turn cancelled before its text sends the task and the instructions again with the next turn', async () => {

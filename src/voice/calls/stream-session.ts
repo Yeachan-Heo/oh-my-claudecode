@@ -78,6 +78,10 @@ interface Turn {
   /** Notes and owner lines given to the agent in this turn. They go back with the turn if claude forgets it. */
   readonly notes: string[];
   readonly ownerLines: string[];
+  /** Callee lines kept after this turn: from later turns given back while this one stood in the queue. Written after its own lines. */
+  after: SpokenLine[];
+  /** The unheard flag before this turn cleared it. Given back, the turn restores the flag. */
+  unheardBefore: boolean;
   readonly speech: Speech;
   fast?: FastTurn;
   /** Text written to the mouth, in order. */
@@ -122,6 +126,11 @@ class StreamSession implements LiveCall {
   private owed: string | null = null;
   /** What the callee heard of the last reply that was cut. Given to the next agent turn. */
   private cutHeard: string | undefined = undefined;
+  /**
+   * Claude has the callee's words of a reply that was given up after its first text, but no reply was heard. The next agent turn
+   * is started without new words, so the question is answered once.
+   */
+  private unheard = false;
   private calleeSpeaking = false;
   private silentPeriods = 0;
   private greetingSpoken = false;
@@ -212,6 +221,7 @@ class StreamSession implements LiveCall {
       } else if (turn.kind === 'answer') {
         this.owed = joinWords(this.owed, turn.heard);
       }
+      lines.push(...turn.after);
       stopTurn(turn);
     }
     const unanswered = this.owed;
@@ -389,7 +399,7 @@ class StreamSession implements LiveCall {
       const line = text === '' ? null : text;
       const carried = this.owed;
       this.owed = null;
-      if (carried !== null || line !== null) this.startAgentTurn('answer', carried, line, true);
+      if (carried !== null || line !== null || this.unheard) this.startAgentTurn('answer', carried, line, true);
     }
     this.refresh();
   }
@@ -402,9 +412,14 @@ class StreamSession implements LiveCall {
     this.refresh();
   }
 
-  /** Starts a reply to the owed words, unless a reply that may sound is already queued. */
+  /**
+   * Starts a reply to the owed words, or to the unheard question when the callee has said nothing new. It waits while the callee
+   * speaks, since the line is not finished, and while a reply that may sound is already queued.
+   */
   private answerOwed(): void {
-    if (this.owed === null || this.queue.some((turn) => turn.kind === 'answer' && turn.go)) return;
+    const unheard = this.unheard && !this.calleeSpeaking;
+    if (this.owed === null && !unheard) return;
+    if (this.queue.some((turn) => turn.kind === 'answer' && turn.go)) return;
     const carried = this.owed;
     this.owed = null;
     this.startAgentTurn('answer', carried, null, true);
@@ -418,35 +433,42 @@ class StreamSession implements LiveCall {
     const report = this.line?.clear() ?? SILENT;
     const heard = heardWords(turn, report);
     stopTurn(turn);
+    this.record(turn, heard, true);
     this.drop(turn);
     this.cutHeard = heard;
-    this.record(turn, heard, true);
   }
 
   /**
    * Stops a reply that has not sounded. Claude forgets a turn it has not begun, so the turn's words, notes, owner lines and any
-   * earlier cut go back to the next turn: a reply to an ended line gives its words back to the owed words, while a probe gives
-   * back only the words it carried, since its own line is still in progress. A turn claude has begun stays in its memory, so
-   * nothing goes back to it: its words are recorded once here, and the next turn is told the reply was not heard.
+   * earlier cut go back to the next turn: a reply to an ended line gives its words back to the owed words, while a probe gives back only
+   * the words it carried, since its own line is still in progress. A turn claude has begun stays in its memory, so nothing goes
+   * back to it: its words are recorded once here, and the next turn is told the reply was not heard. The unheard question is
+   * answered by the next turn, unless the callee speaks first and that line replaces it.
    */
   private giveBack(turn: Turn): void {
     const begun = turn.fast?.textStarted === true;
     stopTurn(turn);
-    this.drop(turn);
     if (begun) {
       const words = turn.go ? turn.heard : turn.carried;
-      if (words !== null) this.deps.manager.recordTurn(this.callId, [{ who: 'callee', text: words }]);
+      this.drop(turn, words === null ? [] : [{ who: 'callee', text: words }]);
       this.cutHeard = '';
+      if (words !== null || turn.unheardBefore) this.unheard = true;
       return;
     }
+    this.drop(turn);
     this.owed = joinWords(turn.go ? turn.heard : turn.carried, this.owed);
     this.ownerLines.unshift(...turn.ownerLines);
     this.pendingNotes.unshift(...turn.notes);
     if (turn.previousHeard !== undefined) this.cutHeard = turn.previousHeard;
+    if (turn.unheardBefore) this.unheard = true;
   }
 
   private startAgentTurn(kind: 'greeting' | 'answer', carried: string | null, calleeLine: string | null, go: boolean): void {
     const turn = this.newTurn(kind, carried, calleeLine, go);
+    if (kind === 'answer') {
+      turn.unheardBefore = this.unheard;
+      this.unheard = false;
+    }
     this.queue.push(turn);
     turn.notes.push(...this.takeNotes());
     turn.ownerLines.push(...this.ownerLines.splice(0));
@@ -479,6 +501,8 @@ class StreamSession implements LiveCall {
       go,
       notes: [],
       ownerLines: [],
+      after: [],
+      unheardBefore: false,
       speech: this.mouth.speak((pcm) => this.onAudio(turn, pcm)),
       text: '',
       held: [],
@@ -571,17 +595,27 @@ class StreamSession implements LiveCall {
   /** Twilio has played the turn: it is recorded, the next turn goes on the line, and a farewell ends the call. */
   private played(turn: Turn): void {
     if (this.closed || turn.stopped) return;
-    this.drop(turn);
     this.record(turn, turn.text, false);
+    this.drop(turn);
     const farewell = turn.kind === 'answer' && turn.result?.hangup === true;
     this.advance();
     if (farewell && this.queue.length === 0 && !this.calleeSpeaking) this.endCall();
     this.refresh();
   }
 
-  private drop(turn: Turn): void {
+  /**
+   * Takes a turn off the queue. The lines given with it, and the lines kept after it, go to the turn before it in the queue, or to
+   * the record when no turn is before it, so the transcript keeps the order of the conversation.
+   */
+  private drop(turn: Turn, lines: SpokenLine[] = []): void {
     const index = this.queue.indexOf(turn);
     if (index !== -1) this.queue.splice(index, 1);
+    const kept = [...lines, ...turn.after];
+    turn.after = [];
+    if (kept.length === 0) return;
+    const before = index > 0 ? this.queue[index - 1] : undefined;
+    if (before !== undefined) before.after.push(...kept);
+    else this.deps.manager.recordTurn(this.callId, kept);
   }
 
   /** Writes the lines of a turn. The greeting carries no timing: the time spent before the callee answers is not a turn. */
