@@ -2594,7 +2594,7 @@ Sends `text` to a room through the notification chat of its platform. The room m
 
 ## Voice calls
 
-Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `language`; `voice`; `defaultPolicy`; `defaultMode`; `fastModel`; `fastTranscriptionProvider`; `staleCallReaperSeconds`). `voice` is the Twilio Say voice, sent together with `language`. A pl-PL call defaults to `Polly.Ewa`, a Standard Polish voice (Amazon Polly). Twilio bills Standard voices; the free Basic voices (`man`, `woman`) do not speak Polish and are not for production. The Standard price is not checked in this document. Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `language`; `voice`; `defaultPolicy`; `defaultMode`; `fastModel`; `fastTranscriptionProvider`; `staleCallReaperSeconds`; `ownerNumber`). `voice` is the Twilio Say voice, sent together with `language`. A pl-PL call defaults to `Polly.Ewa`, a Standard Polish voice (Amazon Polly). Twilio bills Standard voices; the free Basic voices (`man`, `woman`) do not speak Polish and are not for production. The Standard price is not checked in this document. Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
 
 #### Call modes
 
@@ -2659,6 +2659,35 @@ Policy: `none` lets the agent speak no line of its own; `safe-read-only` and `ow
 Mode `classic` on Twilio uses speech turns (Twilio does speech recognition and synthesis). Mode `realtime` on Twilio bridges the call to a live voice session; the session asks the agent through `agent_consult`, and `continue_call` and `speak_to_user` are refused. Telnyx and Plivo calls are outbound speech only: the opening line and the owner's lines are spoken, the callee's words are not captured.
 
 The result of every action is untrusted data.
+
+#### Owner callback
+
+Set `ownerNumber` in `calls.json` (E.164) to turn it on. It is off by default. It needs provider `twilio`, a `from`, and a `defaultPolicy` other than `none`; with it, `defaultMode: realtime` is refused.
+
+Point the Twilio number's voice webhook (Console, Voice configuration, "A call comes in", POST) at `https://<publicBaseUrl>/voice/twilio`. The address must match `publicBaseUrl` exactly, because the signature covers it.
+
+Every call to the Twilio number with no call id gets `<Reject reason="busy"/>`, from the owner's number or from any other. A call with a bad signature gets 403; the signature is checked before any other decision. Without `ownerNumber`, a call without a call id gets 404, as before.
+
+For a call from `ownerNumber` to `from`, the agent calls `ownerNumber` back from `from` 3 seconds later. The callback uses `defaultMode` and `defaultPolicy`, and the fixed task "The callee is the owner of this agent...". Only the number in `calls.json` is ever called, never a number from a request.
+
+The limits are fixed in code:
+
+- One callback at a time. The next one waits 60 seconds after the last one was placed.
+- An open call that this process placed blocks callbacks for at most 1 hour, so a lost status cannot block for good. A call left open by an earlier process blocks only inside the 60-second gap.
+- At most 5 callbacks an hour and 20 a day. They are counted from the records in `calls.jsonl`, by the owner's number and the fixed task, so a restart does not reset them. A call over a limit gets the busy reject and one log line: `[omc-voice] owner callback refused: the limit of 5 an hour or 20 a day is reached`.
+- A request that repeats a `CallSid` already taken gets the busy reject and places nothing. The `CallSid` memory belongs to the process: after a restart a replayed request is taken again, but the limits and the gap still apply.
+
+Closing the runtime cancels a callback that is still waiting. A callback that is being placed when the runtime closes is hung up once it is placed. A callback that cannot be placed is logged as `[omc-voice] owner callback not placed: ...` with the owner number replaced by `[owner number]`. A callback refused because external models are disabled (`stream` mode) writes no record and is logged as `[omc-voice] owner callback refused: stream mode needs external models, which are disabled for this project`.
+
+The transcript of a callback is written to `calls.jsonl`, mode 0600, like the transcript of any call. The callback does not write a report: no `<callId>.report.md` and no pane message. A report comes only from `end_call` with its `callId`, which any session can run later. The callee's words are untrusted data.
+
+The receiver starts on the first `voice_call` `initiate_call`, or when `omc voice serve` runs. While no receiver runs, Twilio cannot fetch the TwiML of the number. Twilio then plays its own error message to the caller, and that call may be billed; the Twilio error 11200 page does not say whether it is. Set a fallback URL on the Twilio number (Voice configuration, Fallback URL), ideally on other infrastructure: Twilio retries on it when the primary URL fails. Point it at a TwiML document that holds only `<Reject reason="busy"/>`. Not verified here: stop the receiver and call from a number that is not the owner's to see what the caller hears and what Twilio bills.
+
+`omc voice serve` runs the receiver on its own, for the time when no session has `voice_call` open. It listens on `127.0.0.1` at the `port` of `calls.json`, prints one line with the port, and stays up until SIGINT or SIGTERM. Then it closes the runtime: a waiting callback is cancelled, and one being placed is hung up. It refuses to start, with a message and exit code 1, when `OMC_VOICE_CALL` is not `1`, when `ownerNumber` is not set, or when the port is taken.
+
+While `omc voice serve` runs, the port is taken. A `voice_call` `initiate_call` from another session with the same `calls.json` then fails with the port error and places no call. The other actions do not use the port.
+
+Twilio documents that `<Reject>` as the first verb is the only way to keep Twilio from answering a call, and that a rejected call is not billed. Nothing here has been checked on a real call. Before relying on the owner callback, check in Twilio Monitor the duration and price of a call from the owner's number, of a call from another number, and of a callback.
 
 ## Disabling Tool Groups
 

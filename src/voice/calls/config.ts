@@ -60,6 +60,8 @@ export interface CallsConfig {
   fishVoiceId?: string;
   /** Fish speech model of a stream call. */
   fishModel: string;
+  /** The owner's own number in E.164. A call from it is rejected as busy, and the owner is called back. Unset: off. */
+  ownerNumber?: string;
 }
 
 export function voiceCallEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -120,6 +122,18 @@ export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
   if (defaultMode === 'stream' && fishVoiceId === undefined) {
     throw new Error('calls.json fishVoiceId is required when defaultMode is stream');
   }
+  const ownerNumber = optionalString(raw, 'ownerNumber');
+  if (ownerNumber !== undefined) {
+    if (!/^\+[1-9][0-9]{6,14}$/.test(ownerNumber)) throw new Error('calls.json ownerNumber must be an E.164 number');
+    if (provider !== 'twilio') throw new Error('calls.json ownerNumber needs provider twilio');
+    if (from === undefined) throw new Error('calls.json ownerNumber needs from: the callback is placed from that number');
+    if (defaultPolicy === 'none') {
+      throw new Error('calls.json ownerNumber needs defaultPolicy other than none: a callback with policy none has nobody to talk to');
+    }
+    if (defaultMode === 'realtime') {
+      throw new Error('calls.json ownerNumber does not take defaultMode realtime: a callback does not check its realtime key');
+    }
+  }
   const stale = raw.staleCallReaperSeconds ?? DEFAULTS.staleCallReaperSeconds;
   if (!Number.isSafeInteger(stale) || (stale as number) < 1) {
     throw new Error('calls.json staleCallReaperSeconds must be a whole number of seconds, at least 1');
@@ -144,6 +158,7 @@ export function readCallsConfig(file: string = callsConfigPath()): CallsConfig {
     consultModel: optionalString(raw, 'consultModel') ?? DEFAULTS.consultModel,
     fishVoiceId,
     fishModel: optionalString(raw, 'fishModel') ?? DEFAULTS.fishModel,
+    ownerNumber,
   };
 }
 

@@ -9,8 +9,9 @@
  */
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
-import { isLiveMode } from './config.js';
-import { WEBHOOK_WAIT_MS, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { isLiveMode, type CallMode, type CallPolicy } from './config.js';
+import { WEBHOOK_WAIT_MS, reason, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
 
 const REQUEST_TIMEOUT_MS = 15_000;
 /** Gathers in a row with no speech before the call ends. */
@@ -235,6 +236,8 @@ export interface TwilioWebhookDeps {
   waitMs?: number;
   /** The Twilio transcription provider of a fast call. Unset: the provider's default. */
   transcriptionProvider?: string;
+  /** Answers the calls that come to the Twilio number without a call id, from the owner's number. Unset: those calls get 404. */
+  ownerCallback?: OwnerCallback;
 }
 
 /**
@@ -254,8 +257,13 @@ export async function handleTwilioWebhook(
 ): Promise<IngressResult> {
   const url = new URL(request.target, 'http://127.0.0.1');
   const callId = url.searchParams.get('callId');
-  if (callId === null || callId === '') return { status: 404 };
   const signature = headerValue(request.headers['x-twilio-signature']);
+  if (callId === null || callId === '') {
+    // No call id: an inbound call to the Twilio number. It is answered only when the owner's callback is on.
+    if (deps.ownerCallback === undefined) return { status: 404 };
+    if (!verifyTwilioSignature(deps.authToken, deps.publicBaseUrl + request.target, params, signature)) return { status: 403 };
+    return deps.ownerCallback.answer(params);
+  }
   if (!verifyTwilioSignature(deps.authToken, deps.publicBaseUrl + request.target, params, signature)) {
     return { status: 403 };
   }
@@ -395,6 +403,170 @@ function handoffReason(data: string | undefined): string | undefined {
 /** A reason as the record keeps it: plain text on one line, at most REASON_MAX characters. */
 function shortReason(text: string): string {
   return text.replace(CONTROL_CHARS, ' ').replace(/\s+/g, ' ').trim().slice(0, REASON_MAX);
+}
+
+/** The longest a callback waits before it is placed. The owner has hung up on the busy reject by then. */
+const OWNER_CALLBACK_DELAY_MS = 3_000;
+/** The least time between two callbacks to the owner. */
+const OWNER_CALLBACK_GAP_MS = 60_000;
+/** An open call that this process placed blocks callbacks for at most this long, so a lost status cannot block for good. */
+const OWNER_OPEN_LIMIT_MS = 60 * 60_000;
+/** Callbacks to the owner allowed in an hour and in a day, counted from the call records. */
+const OWNER_HOUR_LIMIT = 5;
+const OWNER_DAY_LIMIT = 20;
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
+/** How many accepted CallSids are remembered, so that a repeated request places nothing. */
+const OWNER_SEEN_LIMIT = 256;
+/** The answer to every call the callback does not take. Twilio does not answer a call that is rejected first. */
+const BUSY_REJECT = '<Reject reason="busy"/>';
+/** The task of every owner callback: the callee is the owner, who asked for the callback. */
+const OWNER_CALLBACK_TASK =
+  'The callee is the owner of this agent. The owner asked for this callback. Greet the owner and ask what to help with.';
+
+export interface OwnerCallbackOptions {
+  /** The Twilio number the owner calls. A call to any other number is rejected. */
+  twilioNumber: string;
+  policy: CallPolicy;
+  mode: CallMode;
+  now?: () => number;
+  /** The time before the callback is placed. Defaults to OWNER_CALLBACK_DELAY_MS. */
+  delayMs?: number;
+  /** Whether external models are refused for this project. Defaults to the same check voice_call makes. */
+  externalModelsDisabled?: () => boolean;
+}
+
+/**
+ * The owner's callback. A call that reaches the Twilio number with no call id gets a busy reject, from the owner's number or
+ * from any other. When the owner's number calls, the agent calls it back from the Twilio number after OWNER_CALLBACK_DELAY_MS.
+ * One callback runs at a time, the next waits the gap, and the limits per hour and per day come from the call records. Numbers
+ * stay out of the log.
+ */
+export class OwnerCallback {
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly now: () => number;
+  private readonly delayMs: number;
+  private readonly externalDisabled: () => boolean;
+  /** When this process made the callback. A record created before it was made by an earlier process. */
+  private readonly startedAt: number;
+  private readonly seenCallSids = new Set<string>();
+  private pending = false;
+  private closed = false;
+  private placing: Promise<void> | undefined;
+  private lastPlacedAt: number | undefined;
+
+  constructor(
+    private readonly manager: CallManager,
+    private readonly ownerNumber: string,
+    private readonly options: OwnerCallbackOptions,
+  ) {
+    this.now = options.now ?? Date.now;
+    this.delayMs = options.delayMs ?? OWNER_CALLBACK_DELAY_MS;
+    this.externalDisabled = options.externalModelsDisabled ?? (() => isExternalLLMDisabled());
+    this.startedAt = this.now();
+  }
+
+  /** Answers a call that has no call id. Every call gets the busy reject; the owner's first call also schedules a callback. */
+  answer(params: Readonly<Record<string, string>>): IngressResult {
+    if (this.closed || params.From !== this.ownerNumber || params.To !== this.options.twilioNumber) return busyReject();
+    // A repeated request, with the CallSid of a callback already taken, places nothing.
+    if (params.CallSid !== undefined && this.seenCallSids.has(params.CallSid)) return busyReject();
+    const refusal = this.refusal();
+    if (refusal === 'limit') {
+      console.error(`[omc-voice] owner callback refused: the limit of ${OWNER_HOUR_LIMIT} an hour or ${OWNER_DAY_LIMIT} a day is reached`);
+    }
+    if (refusal !== undefined) return busyReject();
+    if (this.options.mode === 'stream' && this.externalDisabled()) {
+      // The refusal voice_call makes too: no record is written, and the log gives the reason without the number.
+      console.error('[omc-voice] owner callback refused: stream mode needs external models, which are disabled for this project');
+      return busyReject();
+    }
+    if (params.CallSid !== undefined) this.remember(params.CallSid);
+    this.pending = true;
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      this.placing = this.place();
+    }, this.delayMs);
+    this.timers.add(timer);
+    return busyReject();
+  }
+
+  /** The reason a callback is not taken now, or undefined when it may be taken. */
+  private refusal(): 'busy' | 'limit' | undefined {
+    if (this.pending) return 'busy';
+    const now = this.now();
+    if (this.lastPlacedAt !== undefined && now - this.lastPlacedAt < OWNER_CALLBACK_GAP_MS) return 'busy';
+    let lastHour = 0;
+    let lastDay = 0;
+    for (const record of this.manager.list()) {
+      if (record.to !== this.ownerNumber) continue;
+      const created = Date.parse(record.createdAt);
+      const age = now - created;
+      const open = record.state !== 'completed' && record.state !== 'failed';
+      // An open call blocks only when this process placed it, and only for OWNER_OPEN_LIMIT_MS.
+      if (open && created >= this.startedAt && age < OWNER_OPEN_LIMIT_MS) return 'busy';
+      if (age < OWNER_CALLBACK_GAP_MS) return 'busy';
+      if (record.task !== OWNER_CALLBACK_TASK) continue;
+      if (age < HOUR_MS) lastHour += 1;
+      if (age < DAY_MS) lastDay += 1;
+    }
+    return lastHour >= OWNER_HOUR_LIMIT || lastDay >= OWNER_DAY_LIMIT ? 'limit' : undefined;
+  }
+
+  /** Keeps the CallSid of an accepted request. The oldest ones go first once the limit is reached. */
+  private remember(callSid: string): void {
+    this.seenCallSids.add(callSid);
+    if (this.seenCallSids.size > OWNER_SEEN_LIMIT) {
+      const [oldest] = this.seenCallSids;
+      if (oldest !== undefined) this.seenCallSids.delete(oldest);
+    }
+  }
+
+  private async place(): Promise<void> {
+    if (this.closed) {
+      this.pending = false;
+      return;
+    }
+    this.lastPlacedAt = this.now();
+    try {
+      const record = await this.manager.initiate({ to: this.ownerNumber, task: OWNER_CALLBACK_TASK, policy: this.options.policy, mode: this.options.mode });
+      // close() ran while the call was being placed: no receiver will answer it, so it is hung up here.
+      if (this.closed) await this.hangUp(record.callId);
+    } catch (error) {
+      console.error(`[omc-voice] owner callback not placed: ${this.redact(reason(error))}`);
+    } finally {
+      this.pending = false;
+      this.placing = undefined;
+    }
+  }
+
+  /** Hangs up a callback that was placed after close(). A failed hangup is logged without the number. */
+  private async hangUp(callId: string): Promise<void> {
+    try {
+      await this.manager.end(callId);
+    } catch (error) {
+      console.error(`[omc-voice] owner callback not hung up after close: ${this.redact(reason(error))}`);
+    }
+  }
+
+  /**
+   * Stops the owner callback: waiting callbacks are cancelled and no new one is answered. A callback that is being placed is
+   * hung up once it is placed; the returned promise settles after that. A callback placed earlier is not hung up here.
+   */
+  close(): Promise<void> {
+    this.closed = true;
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+    return this.placing ?? Promise.resolve();
+  }
+
+  private redact(text: string): string {
+    return text.split(this.ownerNumber).join('[owner number]');
+  }
+}
+
+function busyReject(): IngressResult {
+  return xml(twiml(BUSY_REJECT));
 }
 
 function xml(body: string): IngressResult {

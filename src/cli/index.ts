@@ -268,6 +268,7 @@ import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
 import { toolsCommand } from './commands/tools-serve.js';
+import { voiceCommand } from './commands/voice-serve.js';
 import { profileCommand } from './commands/profile.js';
 import { channelCommand } from './commands/channel.js';
 import { commitmentsCommand } from './commands/commitments.js';
@@ -4438,6 +4439,7 @@ if (process.env.OMC_TEAM_REPORT === '1') program.addCommand(teamReportCommand())
 if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
 if (trackerSwitchOn(process.env)) program.addCommand(trackerCommand());
 program.addCommand(toolsCommand());
+program.addCommand(voiceCommand());
 program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(buildPolicyCommand());

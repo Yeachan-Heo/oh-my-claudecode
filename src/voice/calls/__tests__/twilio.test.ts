@@ -2,12 +2,13 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CallManager, CallStore, MockProvider, type CallRecord, type LiveRest } from '../core.js';
 import { consultTurn } from '../turn.js';
 import {
   TwilioProvider,
   gatherTwiml,
+  OwnerCallback,
   handleTwilioWebhook,
   liveStreamTwiml,
   mediaUrl,
@@ -27,6 +28,337 @@ function twilioHeader(url: string, params: Record<string, string>, token = TOKEN
   const data = url + Object.keys(params).sort().map((key) => key + params[key]).join('');
   return createHmac('sha1', token).update(data).digest('base64');
 }
+
+describe('owner callback', () => {
+  // Made-up numbers only.
+  const OWNER = '+48500000001';
+  const OTHER = '+48500000002';
+  const TWILIO = '+48500000000';
+  const TARGET = '/voice/twilio';
+  const BUSY = '<?xml version="1.0" encoding="UTF-8"?><Response><Reject reason="busy"/></Response>';
+  let root: string;
+  let clock: number;
+  let ids: number;
+  let provider: MockProvider;
+  let manager: CallManager;
+  let callback: OwnerCallback;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-owner-callback-'));
+    clock = 1_000_000_000_000;
+    ids = 0;
+    provider = new MockProvider('twilio');
+    manager = new CallManager({
+      provider,
+      store: new CallStore(join(root, 'calls.jsonl')),
+      from: TWILIO,
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: (input) => consultTurn(input),
+      now: () => clock,
+      newId: () => `call-${++ids}`,
+    });
+    callback = new OwnerCallback(manager, OWNER, {
+      twilioNumber: TWILIO,
+      policy: 'safe-read-only',
+      mode: 'classic',
+      now: () => clock,
+      delayMs: 0,
+    });
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const inbound = (params: Record<string, string>, signature?: string) =>
+    handleTwilioWebhook(
+      { manager, authToken: TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', ownerCallback: callback },
+      { target: TARGET, headers: { 'x-twilio-signature': signature ?? twilioHeader(PUBLIC + TARGET, params) } },
+      params,
+    );
+
+  /** Lets a placed callback finish its last step, after the record was written. */
+  const settle = async (callId: string) => {
+    await vi.waitFor(() => expect(manager.get(callId).providerCallId).toBeDefined());
+    await new Promise((done) => setTimeout(done, 0));
+  };
+
+  /** Waits until the callback records are this many. */
+  const placed = (count: number) => vi.waitFor(() => expect(manager.list()).toHaveLength(count));
+
+  /** Gives a callback that should not be placed the time it would need to show up. */
+  const tick = () => new Promise((done) => setTimeout(done, 10));
+
+  it('answers the call with a busy reject, then calls the owner back from the Twilio number', async () => {
+    const result = await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA1' });
+    expect(result.status).toBe(200);
+    expect(result.contentType).toBe('text/xml');
+    expect(result.body).toBe(BUSY);
+    await settle('call-1');
+    expect(manager.get('call-1')).toMatchObject({ to: OWNER, policy: 'safe-read-only', mode: 'classic', providerCallId: 'mock-call-1' });
+    expect(provider.calls.get('mock-call-1')?.to).toBe(OWNER);
+  });
+
+  it('rejects a call from another number, the same busy reject, and places no callback', async () => {
+    const result = await inbound({ From: OTHER, To: TWILIO, CallSid: 'CA2' });
+    expect(result.body).toBe(BUSY);
+    await tick();
+    expect(manager.list()).toEqual([]);
+  });
+
+  it('rejects a call to another Twilio number, and places no callback', async () => {
+    const result = await inbound({ From: OWNER, To: OTHER, CallSid: 'CA3' });
+    expect(result.body).toBe(BUSY);
+    await tick();
+    expect(manager.list()).toEqual([]);
+  });
+
+  it('refuses a bad signature with 403 before any decision, and places no callback', async () => {
+    const result = await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA4' }, 'bad');
+    expect(result.status).toBe(403);
+    await tick();
+    expect(manager.list()).toEqual([]);
+  });
+
+  it('answers 404 to a call without a call id when the owner callback is off', async () => {
+    const result = await handleTwilioWebhook(
+      { manager, authToken: TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL' },
+      { target: TARGET, headers: { 'x-twilio-signature': twilioHeader(PUBLIC + TARGET, { From: OWNER, To: TWILIO }) } },
+      { From: OWNER, To: TWILIO },
+    );
+    expect(result.status).toBe(404);
+    expect(manager.list()).toEqual([]);
+  });
+
+  it('holds one callback at a time, and allows the next one only after the 60 s gap', async () => {
+    expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA5' })).body).toBe(BUSY);
+    await placed(1);
+    await settle('call-1');
+    // Inside the gap: a second owner call is refused.
+    expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA6' })).body).toBe(BUSY);
+    await tick();
+    expect(manager.list()).toHaveLength(1);
+    // 60 s later the first call is still open: the open call of this process blocks, not the gap.
+    clock += 60_000;
+    expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA7' })).body).toBe(BUSY);
+    await tick();
+    expect(manager.list()).toHaveLength(1);
+    manager.setState('call-1', 'completed');
+    // The call is over and 60 s have passed since the callback: the next one is placed.
+    expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA8' })).body).toBe(BUSY);
+    await placed(2);
+  });
+
+  it('an open call of this process blocks callbacks for an hour, and then stops blocking', async () => {
+    const placedAt = clock;
+    expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA10' })).body).toBe(BUSY);
+    await placed(1);
+    await settle('call-1');
+    // The call was answered and its status never came. The reaper leaves answered calls alone, so only the hour bound can free the line.
+    manager.setState('call-1', 'answered');
+    clock += 61_000;
+    expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA11' })).body).toBe(BUSY);
+    await tick();
+    expect(manager.list()).toHaveLength(1);
+    // An hour after it was placed, the lost open call no longer blocks.
+    clock = placedAt + 60 * 60_000;
+    expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA12' })).body).toBe(BUSY);
+    await placed(2);
+  });
+
+  it('a call left open by an earlier process does not block a callback', async () => {
+    expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA20' })).body).toBe(BUSY);
+    await placed(1);
+    await settle('call-1');
+    // The status never came: the process ended during the call.
+    manager.setState('call-1', 'answered');
+    clock += 61_000;
+    // A new process: a new manager over the same calls.jsonl and a new callback.
+    const restarted = new CallManager({
+      provider,
+      store: new CallStore(join(root, 'calls.jsonl')),
+      from: TWILIO,
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: (input) => consultTurn(input),
+      now: () => clock,
+      newId: () => 'call-restart',
+    });
+    const next = new OwnerCallback(restarted, OWNER, {
+      twilioNumber: TWILIO,
+      policy: 'safe-read-only',
+      mode: 'classic',
+      now: () => clock,
+      delayMs: 0,
+    });
+    expect(next.answer({ From: OWNER, To: TWILIO, CallSid: 'CA21' }).body).toBe(BUSY);
+    await vi.waitFor(() => expect(restarted.list()).toHaveLength(2));
+    expect(restarted.get('call-restart').to).toBe(OWNER);
+  });
+
+  it('a repeated request with the same CallSid gets the busy reject and places nothing', async () => {
+    expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA30' })).body).toBe(BUSY);
+    await placed(1);
+    await settle('call-1');
+    manager.setState('call-1', 'completed');
+    clock += 61_000;
+    expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA30' })).body).toBe(BUSY);
+    await tick();
+    expect(manager.list()).toHaveLength(1);
+  });
+
+  it('refuses the sixth callback in an hour, with a log line that has no number', async () => {
+    for (let n = 1; n <= 5; n += 1) {
+      expect((await inbound({ From: OWNER, To: TWILIO, CallSid: `CA-h${n}` })).body).toBe(BUSY);
+      await placed(n);
+      await settle(`call-${n}`);
+      manager.setState(`call-${n}`, 'completed');
+      clock += 61_000;
+    }
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA-h6' })).body).toBe(BUSY);
+      await tick();
+      expect(manager.list()).toHaveLength(5);
+      const text = logged.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(text).toContain('the limit of 5 an hour');
+      expect(text).not.toContain(OWNER);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it('refuses the twenty-first callback in a day, after four full hours of five', async () => {
+    let n = 0;
+    for (let hour = 0; hour < 4; hour += 1) {
+      for (let k = 0; k < 5; k += 1) {
+        n += 1;
+        expect((await inbound({ From: OWNER, To: TWILIO, CallSid: `CA-d${n}` })).body).toBe(BUSY);
+        await placed(n);
+        await settle(`call-${n}`);
+        manager.setState(`call-${n}`, 'completed');
+        clock += 61_000;
+      }
+      // The hour is over: none of its calls counts for the hourly limit any more.
+      clock += 60 * 60_000;
+    }
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect((await inbound({ From: OWNER, To: TWILIO, CallSid: 'CA-d21' })).body).toBe(BUSY);
+      await tick();
+      expect(manager.list()).toHaveLength(20);
+      const text = logged.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(text).toContain('a day');
+      expect(text).not.toContain(OWNER);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it('close() cancels a waiting callback: its timer is gone, and nothing is placed', async () => {
+    vi.useFakeTimers();
+    try {
+      const slow = new OwnerCallback(manager, OWNER, {
+        twilioNumber: TWILIO,
+        policy: 'safe-read-only',
+        mode: 'classic',
+        now: () => clock,
+      });
+      expect(slow.answer({ From: OWNER, To: TWILIO, CallSid: 'CA40' }).body).toBe(BUSY);
+      expect(vi.getTimerCount()).toBe(1);
+      await slow.close();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.runAllTimers();
+      expect(manager.list()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('hangs up a callback that close() meets while it is being placed', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((open) => {
+      release = open;
+    });
+    const slow = new MockProvider('twilio');
+    const initiate = slow.initiate.bind(slow);
+    slow.initiate = async (request) => {
+      await gate;
+      return initiate(request);
+    };
+    const placing = new CallManager({
+      provider: slow,
+      store: new CallStore(join(root, 'placing.jsonl')),
+      from: TWILIO,
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: (input) => consultTurn(input),
+      now: () => clock,
+      newId: () => 'call-p',
+    });
+    const answer = new OwnerCallback(placing, OWNER, { twilioNumber: TWILIO, policy: 'safe-read-only', mode: 'classic', now: () => clock, delayMs: 0 });
+    answer.answer({ From: OWNER, To: TWILIO });
+    // The record is written before the provider is asked, so the call is being placed when close() runs.
+    await vi.waitFor(() => expect(placing.get('call-p').state).toBe('initiated'));
+    const closing = answer.close();
+    release();
+    await closing;
+    expect(slow.calls.get('mock-call-p')?.hungUp).toBe(true);
+    expect(placing.get('call-p').state).toBe('completed');
+  });
+
+  it('refuses a stream callback when external models are disabled: no call is written, and the log has no number', async () => {
+    const refused = new OwnerCallback(manager, OWNER, {
+      twilioNumber: TWILIO,
+      policy: 'safe-read-only',
+      mode: 'stream',
+      now: () => clock,
+      delayMs: 0,
+      externalModelsDisabled: () => true,
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(refused.answer({ From: OWNER, To: TWILIO }).body).toBe(BUSY);
+      await tick();
+      expect(manager.list()).toEqual([]);
+      const text = logged.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(text).toContain('external models are disabled');
+      expect(text).not.toContain(OWNER);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it('logs a callback that could not be placed without the owner number, and keeps answering', async () => {
+    const broken = new MockProvider('twilio');
+    broken.initiate = async () => {
+      throw new Error(`twilio refused ${OWNER}`);
+    };
+    const failing = new CallManager({
+      provider: broken,
+      store: new CallStore(join(root, 'failing.jsonl')),
+      from: TWILIO,
+      defaultPolicy: 'safe-read-only',
+      staleCallReaperSeconds: 600,
+      consult: (input) => consultTurn(input),
+      now: () => clock,
+      newId: () => 'call-f',
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const answer = new OwnerCallback(failing, OWNER, { twilioNumber: TWILIO, policy: 'safe-read-only', mode: 'classic', now: () => clock, delayMs: 0 });
+      expect(answer.answer({ From: OWNER, To: TWILIO }).body).toBe(BUSY);
+      await vi.waitFor(() => expect(logged).toHaveBeenCalled());
+      const text = logged.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(text).toContain('owner callback not placed');
+      expect(text).not.toContain(OWNER);
+      expect(failing.get('call-f').state).toBe('failed');
+    } finally {
+      logged.mockRestore();
+    }
+  });
+});
 
 // A stand-in for the claude CLI: it prints the reply in FAKE_CLAUDE_REPLY.
 const FAKE_CLAUDE = `#!/bin/sh

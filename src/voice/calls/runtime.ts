@@ -22,7 +22,7 @@ import { mediaUpgradeHandler, type RealtimeSettings } from './realtime.js';
 import { createStreamCalls, type StreamCalls } from './stream-session.js';
 import { TelnyxProvider, handleTelnyxWebhook } from './telnyx.js';
 import { consultTurn } from './turn.js';
-import { RELAY_PATH_PREFIX, STREAM_PATH_PREFIX, TwilioProvider, handleTwilioWebhook } from './twilio.js';
+import { OwnerCallback, RELAY_PATH_PREFIX, STREAM_PATH_PREFIX, TwilioProvider, handleTwilioWebhook } from './twilio.js';
 
 export interface VoiceRuntime {
   readonly config: CallsConfig;
@@ -125,6 +125,15 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
         })
       : undefined;
   const deliver = options.deliver ?? herdrDeliver;
+  const ownerCallback =
+    config.ownerNumber === undefined
+      ? undefined
+      : new OwnerCallback(manager, config.ownerNumber, {
+          twilioNumber: config.from ?? '',
+          policy: config.defaultPolicy,
+          mode: config.defaultMode,
+          now: options.now,
+        });
   let receiver: Promise<IngressServer> | undefined;
 
   return {
@@ -135,7 +144,7 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
       if (receiver === undefined) {
         receiver = startIngress({
           port: config.port,
-          routes: webhookRoutes(config, env, manager, provider),
+          routes: webhookRoutes(config, env, manager, provider, ownerCallback),
           upgrade:
             relay === undefined || stream === undefined
               ? undefined
@@ -167,6 +176,8 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
       }
     },
     async close(): Promise<void> {
+      // A waiting owner callback is cancelled here, and one being placed is hung up: nothing is left open after close.
+      await ownerCallback?.close();
       // Each live call that is still open holds a claude session. Ending it closes that session, so no process is left behind.
       for (const record of manager.list()) {
         if (isLiveMode(record.mode) && record.state !== 'completed' && record.state !== 'failed') {
@@ -303,7 +314,13 @@ function realtimeSettings(config: CallsConfig, env: NodeJS.ProcessEnv, connect: 
 }
 
 /** The provider webhooks of the configured provider. Each one checks its own signature, so none needs the bearer token. */
-function webhookRoutes(config: CallsConfig, env: NodeJS.ProcessEnv, manager: CallManager, provider: CallProvider): IngressRoute[] {
+function webhookRoutes(
+  config: CallsConfig,
+  env: NodeJS.ProcessEnv,
+  manager: CallManager,
+  provider: CallProvider,
+  ownerCallback: OwnerCallback | undefined,
+): IngressRoute[] {
   const publicBaseUrl = config.publicBaseUrl ?? '';
   switch (config.provider) {
     case 'mock':
@@ -325,6 +342,7 @@ function webhookRoutes(config: CallsConfig, env: NodeJS.ProcessEnv, manager: Cal
                 language: config.language,
                 voice: config.voice,
                 transcriptionProvider: config.fastTranscriptionProvider,
+                ownerCallback,
               },
               request,
               body as Record<string, string>,

@@ -45,6 +45,30 @@ describe('calls.json', () => {
     expect(() => readCallsConfig(file)).toThrow(/fastModel must be a non-empty string/);
   });
 
+  it('has no owner number by default, and takes one only with twilio, a from, a policy other than none, and a mode other than realtime', () => {
+    write({});
+    expect(readCallsConfig(file).ownerNumber).toBeUndefined();
+    const twilio = {
+      provider: 'twilio',
+      publicBaseUrl: 'https://voice.example.com',
+      accountId: 'AC1',
+      from: '+48500000000',
+      defaultPolicy: 'safe-read-only',
+    };
+    write({ ...twilio, ownerNumber: '+48500000001' });
+    expect(readCallsConfig(file).ownerNumber).toBe('+48500000001');
+    write({ ...twilio, ownerNumber: '0500000001' });
+    expect(() => readCallsConfig(file)).toThrow(/ownerNumber must be an E\.164 number/);
+    write({ ...twilio, ownerNumber: '+48500000001', defaultPolicy: 'none' });
+    expect(() => readCallsConfig(file)).toThrow(/ownerNumber needs defaultPolicy other than none/);
+    write({ ...twilio, ownerNumber: '+48500000001', from: undefined });
+    expect(() => readCallsConfig(file)).toThrow(/ownerNumber needs from/);
+    write({ provider: 'mock', ownerNumber: '+48500000001', defaultPolicy: 'safe-read-only' });
+    expect(() => readCallsConfig(file)).toThrow(/ownerNumber needs provider twilio/);
+    write({ ...twilio, ownerNumber: '+48500000001', defaultMode: 'realtime' });
+    expect(() => readCallsConfig(file)).toThrow(/ownerNumber does not take defaultMode realtime/);
+  });
+
   it('has no fast instructions file by default, takes an absolute path from the file, and refuses a relative one by name', () => {
     write({});
     expect(readCallsConfig(file).fastInstructionsFile).toBeUndefined();
