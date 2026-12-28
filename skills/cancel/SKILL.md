@@ -1,7 +1,7 @@
 ---
 name: cancel
 aliases: [cancel-ralph]
-description: "Cancel any active OMC mode (autopilot, autoresearch, ralph, ultragoal, swarm, ultrapilot, pipeline, team)."
+description: "Cancel any OMC mode (autopilot, autoresearch, ralph, ultragoal, swarm, pipeline, team)."
 argument-hint: "[--force] [--all]"
 level: 2
 ---

@@ -188,9 +188,9 @@ export class WsConnection extends EventEmitter {
     this.announceClose();
   }
 
-  /** Emits close once. Before start() the close event waits for start(), so the caller hears it. */
+  /** Emits close once, after the socket ended and start() ran. Before start() it waits, so the caller hears it. */
   private announceClose(): void {
-    if (!this.started || this.closeAnnounced) return;
+    if (!this.closed || !this.started || this.closeAnnounced) return;
     this.closeAnnounced = true;
     this.emit('close');
   }

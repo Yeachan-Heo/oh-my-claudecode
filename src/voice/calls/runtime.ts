@@ -229,7 +229,7 @@ const FAST_INSTRUCTIONS_MAX_BYTES = 16 * 1024;
 function withFastInstructions(config: CallsConfig, start: StartFastAgent): StartFastAgent {
   const file = config.fastInstructionsFile;
   if (file === undefined) return start;
-  return (options) => {
+  return async (options) => {
     let instructions: string;
     try {
       instructions = readFastInstructions(file);

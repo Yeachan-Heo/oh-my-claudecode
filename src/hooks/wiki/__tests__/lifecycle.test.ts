@@ -1177,7 +1177,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(resolvePageReference(tempDir, 'southeast-university.md')).not.toBe('southeast-university.md');
   });
 
-  it('keeps a block list under supersedes through the next write', () => {
+  it('keeps the items of a block list under supersedes through the next write', () => {
     seed('auth.md', 'Auth', 'old text');
     const text = fs.readFileSync(wikiPath('auth.md'), 'utf-8');
     fs.writeFileSync(wikiPath('auth.md'), text.replace('\n---\n', '\nsupersedes:\n  - old-adr\n---\n'));
@@ -1190,7 +1190,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       reason: 'wrong source',
     });
 
-    expect(fs.readFileSync(wikiPath('auth.md'), 'utf-8')).toContain('supersedes:\n  - old-adr');
+    expect(fs.readFileSync(wikiPath('auth.md'), 'utf-8')).toContain('supersedes: ["old-adr"]');
   });
 
   it('refuses a request id used before for a different request, and changes nothing', () => {

@@ -137,6 +137,9 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     case 'continue_call': {
       if (args.callId === undefined) throw new Error('continue_call needs callId.');
       const record = manager.get(args.callId);
+      if (record.mode === 'realtime') {
+        throw new Error(`continue_call is not available on a realtime call: call ${args.callId} is realtime, so its live session does the talking. Use steer_call for a note.`);
+      }
       if (isLiveMode(record.mode)) {
         throw new Error(`continue_call is not available on a ${record.mode} call: the live session speaks. Use speak_to_user for an owner line, or steer_call for a note.`);
       }
@@ -147,6 +150,10 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     }
     case 'speak_to_user': {
       if (args.callId === undefined || args.text === undefined) throw new Error('speak_to_user needs callId and text.');
+      // The manager refuses it too; refused here so the message names the action and points to steer_call.
+      if (manager.get(args.callId).mode === 'realtime') {
+        throw new Error(`speak_to_user is not available on a realtime call: call ${args.callId} is realtime, so its live session does the talking. Use steer_call for a note.`);
+      }
       await manager.speak(args.callId, args.text);
       return `Said on call ${args.callId}.`;
     }

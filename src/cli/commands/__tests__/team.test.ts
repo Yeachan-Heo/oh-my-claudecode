@@ -869,11 +869,11 @@ describe('parseTeamArgs comma-separated multi-type specs', () => {
   });
 
   it('uses the configured default agent type for a bare count and a role-only spec', () => {
-    const bare = parseTeamArgs(['3'], 'codex');
+    const bare = parseTeamArgs(['3', 'draft launch plan'], 'codex');
     expect(bare.workerCount).toBe(3);
     expect(bare.agentTypes).toEqual(['codex', 'codex', 'codex']);
 
-    const roleOnly = parseTeamArgs(['2:architect'], 'codex');
+    const roleOnly = parseTeamArgs(['2:architect', 'draft launch plan'], 'codex');
     expect(roleOnly.agentTypes).toEqual(['codex', 'codex']);
     expect(roleOnly.role).toBe('architect');
     expect(roleOnly.workerSpecs).toEqual([
@@ -881,17 +881,17 @@ describe('parseTeamArgs comma-separated multi-type specs', () => {
       { agentType: 'codex', role: 'architect' },
     ]);
 
-    const comma = parseTeamArgs(['1,1:gemini'], 'codex');
+    const comma = parseTeamArgs(['1,1:gemini', 'draft launch plan'], 'codex');
     expect(comma.agentTypes).toEqual(['codex', 'gemini']);
   });
 
   it('keeps an explicit agent type over the configured default', () => {
-    const parsed = parseTeamArgs(['2:claude'], 'codex');
+    const parsed = parseTeamArgs(['2:claude', 'draft launch plan'], 'codex');
     expect(parsed.agentTypes).toEqual(['claude', 'claude']);
   });
 
   it('keeps claude for a bare count when no default agent type is given', () => {
-    const parsed = parseTeamArgs(['2']);
+    const parsed = parseTeamArgs(['2', 'draft launch plan']);
     expect(parsed.agentTypes).toEqual(['claude', 'claude']);
   });
 });
