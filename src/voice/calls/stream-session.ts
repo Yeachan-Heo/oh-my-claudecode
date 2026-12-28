@@ -207,7 +207,7 @@ class StreamSession implements LiveCall {
 
   /**
    * Stops the call here. Synchronous and idempotent. The rest is what was said and is not recorded yet, the callee words with
-   * no reply, and whether the greeting was not spoken. The agent, the ears and the mouth are closed.
+   * no reply, whether the greeting was not spoken, and whether the callee missed the last reply. The agent, the ears and the mouth are closed.
    */
   close(): LiveRest {
     if (this.closed) return { lines: [], unanswered: null, opening: false };
@@ -216,7 +216,10 @@ class StreamSession implements LiveCall {
     // Only the head can be on the line. Its audio is cleared once, and what it made the callee hear is recorded below.
     const report = head?.sounding && head.audioSent && this.line !== undefined ? this.line.clear() : SILENT;
     const lines: SpokenLine[] = [];
+    // The flag is set now, or a turn that took it leaves unfinished: the callee has not heard the last reply.
+    let unheard = this.unheard;
     for (const turn of this.queue.splice(0)) {
+      if (turn.unheardBefore) unheard = true;
       if (turn === head && turn.kind !== 'owner' && turn.sounding && turn.audioSent) {
         lines.push(...spokenLines(turn, heardWords(turn, report)));
       } else if (turn.kind === 'owner') {
@@ -236,7 +239,9 @@ class StreamSession implements LiveCall {
     this.mouth.close();
     this.connection?.close(CLOSE_NORMAL);
     this.forget();
-    return { lines, unanswered, opening: !this.greetingSpoken };
+    const rest: LiveRest = { lines, unanswered, opening: !this.greetingSpoken };
+    if (unheard) rest.unheard = true;
+    return rest;
   }
 
   private onMessage(text: string): void {

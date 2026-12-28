@@ -1080,6 +1080,29 @@ describe('stream session', () => {
     await waitUntil(() => !twilio.open);
   });
 
+  it('close reports unheard when the turn that took the flag leaves before it finishes', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście');
+    rig.events.started();
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+
+    rig.events.ended('Nie.');
+    expect(rig.agent.turns[2]?.input.previousHeard).toBe('');
+    expect(rig.live?.close()).toEqual({ lines: [], unanswered: 'Nie.', opening: false, unheard: true });
+    await waitUntil(() => !twilio.open);
+  });
+
+  it('close leaves unheard out when no reply was cut', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+    rig.events.ended('Ile kosztuje bilet?');
+    const rest = rig.live?.close();
+    expect(rest).toEqual({ lines: [], unanswered: 'Ile kosztuje bilet?', opening: false });
+    expect(rest).not.toHaveProperty('unheard');
+  });
+
   it('close does not record an owner line that has not sounded', async () => {
     const rig = await startRig();
     await beginCall(rig);

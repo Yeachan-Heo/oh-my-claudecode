@@ -423,6 +423,26 @@ describe('voice call manager', () => {
       expect(consult.mock.calls[0][0]).toMatchObject({ heard: null, opening: true });
     });
 
+    it('falls back with one turn that says again the reply the callee did not hear', async () => {
+      const manager = build('safe-read-only', openFast(fakeLive({ lines: [{ who: 'agent', text: 'Dzień dobry.' }], unheard: true })));
+      await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+      manager.setState('call-1', 'answered');
+      manager.fallBackToClassic('call-1', 'stream: agent: claude exited');
+      expect(await manager.takeTurn('call-1', 1000)).toEqual({ state: 'ready', spoken: 'Dobrze, sprawdzę.' });
+      expect(consult).toHaveBeenCalledTimes(1);
+      expect(consult.mock.calls[0][0]).toMatchObject({ heard: null, opening: false, previousHeard: '' });
+    });
+
+    it('falls back with the unanswered line in one turn, which is told the reply was not heard', async () => {
+      const manager = build('safe-read-only', openFast(fakeLive({ unanswered: 'Halo?', unheard: true })));
+      await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+      manager.setState('call-1', 'answered');
+      manager.fallBackToClassic('call-1', 'stream: agent: claude exited');
+      expect(await manager.takeTurn('call-1', 1000)).toEqual({ state: 'ready', spoken: 'Dobrze, sprawdzę.' });
+      expect(consult).toHaveBeenCalledTimes(1);
+      expect(consult.mock.calls[0][0]).toMatchObject({ heard: 'Halo?', opening: false, previousHeard: '' });
+    });
+
     it('falls back to a call that only listens when no line is waiting', async () => {
       const manager = build('safe-read-only', openFast(fakeLive({ lines: [{ who: 'agent', text: 'Dzień dobry.' }] })));
       await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
