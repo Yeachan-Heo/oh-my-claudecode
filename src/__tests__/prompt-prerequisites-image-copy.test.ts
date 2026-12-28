@@ -172,10 +172,13 @@ describe('OMC_IMAGE_DOWNSCALE copies and prompt prerequisites', () => {
     const firstCopy = copyOf(preTool(sb, 'Read', { file_path: 'src/first.png' }, DOWNSCALE, 'toolu_a'));
     const secondCopy = copyOf(preTool(sb, 'Read', { file_path: 'src/second.png' }, DOWNSCALE, 'toolu_b'));
     expect(secondCopy).toBe(firstCopy);
+    const records = () => readdirSync(join(dirname(dirname(firstCopy)), 'sessions', SESSION)).filter((name) => name.startsWith('image-source-'));
+    expect(records()).toHaveLength(2);
     postTool(sb, 'Read', { file_path: firstCopy }, DOWNSCALE, 'toolu_a');
     expect(completedNames(stateOf(sb) as string)).toEqual(['first.png']);
     postTool(sb, 'Read', { file_path: secondCopy }, DOWNSCALE, 'toolu_b');
     expect(completedNames(stateOf(sb) as string)).toEqual(['first.png', 'second.png']);
+    expect(records()).toEqual([]);
   });
 
   it.skipIf(copyOff)('does not read an oversized required PNG before the image copy being read', () => {

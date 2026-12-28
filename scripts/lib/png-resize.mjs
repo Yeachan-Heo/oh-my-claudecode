@@ -7,7 +7,7 @@
 import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import process from 'node:process';
 import { deflateSync, inflateSync } from 'node:zlib';
 
@@ -26,9 +26,6 @@ const MAX_MAX_PX = 8000;
 // temporary files of this module older than COPY_MAX_AGE_MS are removed.
 const COPY_NAME = /^[0-9a-f]{12}\.png$/;
 const COPY_TEMP_NAME = /^[0-9a-f]{12}\.png\.[0-9a-f]{12}\.tmp$/;
-// The source path of one downscaled Read, beside its copy (see rememberDownscaledSource).
-const COPY_SOURCE_NAME = /^[0-9a-f]{12}\.png\.[0-9a-f]{12}\.source$/;
-const COPY_SOURCE_TEMP_NAME = /^[0-9a-f]{12}\.png\.[0-9a-f]{12}\.source\.[0-9a-f]{12}\.tmp$/;
 const COPY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 // The copies are kept in this directory of the state directory.
 const IMAGES_DIR = 'images';
@@ -264,28 +261,29 @@ function isRegularFile(path) {
   }
 }
 
-// Two source paths with the same bytes share one copy (its name hashes the bytes), and their Reads can run in parallel, so each downscaled Read
-// keeps its source path in a file of its own beside the copy, named after the session and the tool call.
-function copySourcePath(stateDir, copyPath, sessionId, toolUseId) {
-  const name = basename(copyPath);
-  const call = createHash('sha256').update(JSON.stringify([sessionId ?? '', toolUseId ?? ''])).digest('hex').slice(0, 12);
-  return COPY_NAME.test(name) ? join(stateDir, IMAGES_DIR, `${name}.${call}.source`) : null;
+/**
+ * The session state name for the source of one downscaled Read; the hooks resolve its path with resolveSessionStatePathsForHook. Two source paths with
+ * the same bytes share one copy (its name hashes the bytes) and their Reads can run in parallel, so each tool call has a state file of its own.
+ */
+export function downscaledSourceStateName(toolUseId) {
+  return `image-source-${createHash('sha256').update(String(toolUseId ?? '')).digest('hex').slice(0, 12)}`;
 }
 
-/** Records that the Read `toolUseId` of `sessionId` gets `copyPath` in place of `source`, so PostToolUse can name the file it was made from. */
-export function rememberDownscaledSource(stateDir, copyPath, source, sessionId, toolUseId) {
-  const target = copySourcePath(stateDir, copyPath, sessionId, toolUseId);
-  if (!target) return;
-  const temp = `${target}.${randomBytes(6).toString('hex')}.tmp`;
-  writeFileSync(temp, source, { mode: 0o600, flag: 'wx' });
-  renameSync(temp, target);
+/** Records in the session state file `statePath` that a Read gets `copy` in place of `source`, so PostToolUse can name the file it was made from. */
+export function rememberDownscaledSource(statePath, copy, source) {
+  mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
+  const temp = `${statePath}.${randomBytes(6).toString('hex')}.tmp`;
+  writeFileSync(temp, JSON.stringify({ copy, source }), { mode: 0o600, flag: 'wx' });
+  renameSync(temp, statePath);
 }
 
-/** The source path recorded for this copy and this Read, or null. */
-export function downscaledSourceOf(stateDir, copyPath, sessionId, toolUseId) {
+/** The source recorded in `statePath` for `copy`, or null. The record belongs to one Read, so it is removed once that Read has taken it. */
+export function takeDownscaledSource(statePath, copy) {
   try {
-    const path = copySourcePath(stateDir, copyPath, sessionId, toolUseId);
-    return path ? readFileSync(path, 'utf8') || null : null;
+    const record = JSON.parse(readFileSync(statePath, 'utf8'));
+    if (record?.copy !== copy || typeof record.source !== 'string') return null;
+    unlinkSync(statePath);
+    return record.source;
   } catch {
     return null;
   }
@@ -309,7 +307,7 @@ function writeCopy(dir, target, png) {
   renameSync(temp, target);
   const now = Date.now();
   for (const name of readdirSync(dir)) {
-    if (!COPY_NAME.test(name) && !COPY_TEMP_NAME.test(name) && !COPY_SOURCE_NAME.test(name) && !COPY_SOURCE_TEMP_NAME.test(name)) continue;
+    if (!COPY_NAME.test(name) && !COPY_TEMP_NAME.test(name)) continue;
     const path = join(dir, name);
     try {
       const stats = lstatSync(path);

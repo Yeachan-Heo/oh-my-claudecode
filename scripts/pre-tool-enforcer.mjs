@@ -17,7 +17,7 @@ import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { offRecordMarkedSync, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
-import { downscaledReadInput, isDownscaleCandidate, rememberDownscaledSource } from './lib/png-resize.mjs';
+import { downscaledReadInput, downscaledSourceStateName, isDownscaleCandidate, rememberDownscaledSource } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
 import { CONFLICT_WRITE_TOOL, OFFLOAD_WRITE_TOOL, offloadTargetsOf, offloadWriteRoot, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
@@ -3024,7 +3024,7 @@ function isWithin(path, root) {
 // file, its real path or the copies directory lies outside the project (CLAUDE_PROJECT_DIR, else the working directory), in auto mode (an input changed
 // without a decision may be rejected there, as the Bash rewrite is also skipped), when a Read rule (deny or ask) sits in a settings file of this project or of the user (any such rule switches the function off for every read), when an organization policy source of the host exists (its policy is not read, so the presence alone counts: the managed settings files, the server-managed cache and the hybrid settings state of the config directory, the macOS managed preferences plists; on Windows the `Settings` value under `HKLM` or `HKCU` `SOFTWARE\Policies\ClaudeCode` counts as well, and a Windows managed settings file counts like the file of the system; in WSL the function is always off), when the file or its real path is a private
 // path of OMC_JEV_COMPACT_PRIVATE_PATHS, when a settings file cannot be read, or when a path cannot be resolved (other than a missing one). The note names the original and both sizes.
-function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMode, sessionId, toolUseId) {
+function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMode) {
   if (process.env.OMC_IMAGE_DOWNSCALE !== '1' || toolName !== 'Read' || typeof toolInput.file_path !== 'string' || !stateDir) return null;
   if (permissionMode === 'auto') return null;
   const cwd = directory || process.cwd();
@@ -3061,14 +3061,8 @@ function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMo
   const downscaled = downscaledReadInput({ toolName, toolInput: { ...toolInput, file_path: original }, cwd, stateDir });
   if (!downscaled) return null;
   const { original: source, from, to } = downscaled;
-  if (sessionId) {
-    try {
-      rememberDownscaledSource(stateDir, downscaled.toolInput.file_path, source, sessionId, toolUseId);
-    } catch {
-      return null;
-    }
-  }
   return {
+    source,
     updatedInput: downscaled.toolInput,
     note: `[OMC IMAGE DOWNSCALE] ${source} is ${from.width}x${from.height} px; this Read returns a ${to.width}x${to.height} px copy (OMC_IMAGE_DOWNSCALE=1).`,
   };
@@ -5829,7 +5823,16 @@ async function main() {
     const fileClaimNote = await evaluateFileEditClaim(toolName, data, directory, stateDir);
 
     // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
-    const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode, sessionId, data.tool_use_id || data.toolUseId);
+    let downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
+    if (downscale && SESSION_ID_PATTERN.test(sessionId)) {
+      // Without the record PostToolUse cannot credit a required picture, so a Read whose source cannot be recorded keeps the original.
+      try {
+        const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(data.tool_use_id || data.toolUseId), sessionId, { omcRoot: dirname(stateDir) });
+        rememberDownscaledSource(sessionScopedPath, downscale.updatedInput.file_path, downscale.source);
+      } catch {
+        downscale = null;
+      }
+    }
     if (downscale) {
       updatedToolInput = downscale.updatedInput;
       updatedInputNote = downscale.note;
