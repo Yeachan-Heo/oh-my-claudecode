@@ -154,12 +154,51 @@ interface PersistedState {
 
 const OBJECT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-// Git writes `<reflog action> (start): checkout <onto>` at the start of a rebase. The action prefix is
-// GIT_REFLOG_ACTION-controlled (empty leaves just `(start): ...`), so match only the suffix and read the
-// real target from the entry's new SHA. A rewritten branch whose start text cannot be matched fails closed.
-const REBASE_START_ENTRY = /\(start\): checkout /;
-// An abort also has to return HEAD to where the attempt started: a commit subject can contain this text.
-const REBASE_ABORT_ENTRY = /\(abort\): /;
+// Git writes `<action> (<phase>): <text>` for rebase reflog entries. The action comes from
+// GIT_REFLOG_ACTION (possibly empty or custom) and the text may be any commit subject, so only the
+// phase token immediately before the first colon identifies the entry. A custom action containing
+// that delimiter makes the entry ambiguous and the caller fails closed instead of trusting it.
+const REBASE_PHASE_NAMES = new Set([
+  'start', 'pick', 'reword', 'edit', 'squash', 'fixup', 'exec', 'abort',
+  'continue', 'skip', 'reset', 'finish',
+]);
+// Standard HEAD reflog actions that never carry a rebase phase token. Their first colon delimits
+// the action, so any `(<phase>):` text that follows is an ordinary commit or operation subject.
+const STANDARD_REFLOG_ACTION_PREFIX = /^(?:commit|merge|checkout|reset|clone|pull|push|branch|tag|stash|am|apply|cherry-pick|revert|fast-forward|bisect|notes|fetch|gc|filter-branch)(?: \([^()]*\))?(?: .*)?$/;
+
+type RebaseReflogPhase = 'start' | 'abort' | 'other' | 'ambiguous' | 'none';
+
+function parseRebaseReflogPhase(message: string): RebaseReflogPhase {
+  const colon = message.indexOf(':');
+  if (colon < 0) return 'none';
+  const prefix = message.slice(0, colon);
+  const token = /\(([^()]*)\)$/.exec(prefix);
+  if (token) {
+    const phase = token[1];
+    const text = message.slice(colon + 1);
+    if (!text.startsWith(' ')) return 'ambiguous';
+    if (phase === 'start') return text.startsWith(' checkout ') ? 'start' : 'ambiguous';
+    if (phase === 'abort') return text.startsWith(' returning to ') ? 'abort' : 'ambiguous';
+    if (REBASE_PHASE_NAMES.has(phase)) return 'other';
+    // Standard actions such as `commit (amend): ...` end in a parenthetical before the colon.
+    return STANDARD_REFLOG_ACTION_PREFIX.test(prefix) ? 'none' : 'ambiguous';
+  }
+  if (!STANDARD_REFLOG_ACTION_PREFIX.test(prefix) && /\([^()]+\): /.test(message.slice(colon + 1))) {
+    return 'ambiguous';
+  }
+  return 'none';
+}
+
+function isHeadReflogAbsent(worktreePath: string): boolean {
+  try {
+    const reported = gitOutput(worktreePath, 'rev-parse', '--git-path', 'logs/HEAD');
+    if (!reported) return false;
+    const logPath = isAbsolute(reported) ? reported : join(worktreePath, reported);
+    return readFileSync(logPath, 'utf-8').trim().length === 0;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
 
 function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -831,21 +870,22 @@ export async function startMergeOrchestrator(
    * originalSha in the worker tip (a rewrite without a matched start entry stays unknown).
    */
   function provenRebaseTargets(
-    worktreePath: string,
+    entries: HeadReflogEntry[],
     originalSha: string,
     workerSha: string,
     leaderSha: string,
   ): { targets: string[]; allInLeader: boolean } | undefined {
-    const entries = readHeadReflog(worktreePath);
-    if (!entries || entries.length === 0) return undefined;
+    if (entries.length === 0) return undefined;
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
     if (boundary < 0) return undefined;
     const attempts: Array<{ startedFrom: string; target: string; aborted: boolean }> = [];
     for (const entry of entries.slice(boundary)) {
       const latest = attempts[attempts.length - 1];
-      if (REBASE_START_ENTRY.test(entry.message)) {
+      const phase = parseRebaseReflogPhase(entry.message);
+      if (phase === 'ambiguous') return undefined;
+      if (phase === 'start') {
         attempts.push({ startedFrom: entry.oldSha, target: entry.newSha, aborted: false });
-      } else if (latest && REBASE_ABORT_ENTRY.test(entry.message) && entry.newSha === latest.startedFrom) {
+      } else if (phase === 'abort' && latest && entry.newSha === latest.startedFrom) {
         latest.aborted = true;
       }
     }
@@ -869,12 +909,27 @@ export async function startMergeOrchestrator(
    * only when the worker tip still contains the original commit and ancestry confirms it.
    */
   function resolveRewrittenBase(
-    evidence: { baseSha?: string; originalSha: string; ontoSha?: string },
+    evidence: { baseSha?: string; originalSha: string; ontoSha?: string; observedOnto?: string },
     workerSha: string,
     leaderSha: string,
     worktreePath: string,
   ): { base?: string; landedOnto?: string } {
-    const proof = provenRebaseTargets(worktreePath, evidence.originalSha, workerSha, leaderSha);
+    const entries = readHeadReflog(worktreePath);
+    if (!entries || entries.length === 0) {
+      if (!isHeadReflogAbsent(worktreePath)) return {};
+      // Without a reflog, accept only the real onto this owner read from the active rebase
+      // state directory after an actual rewrite, validated against both tips. An aborted or
+      // quit rebase leaves originalSha in place and must not be accepted here.
+      const observed = evidence.observedOnto;
+      if (!observed || workerSha === evidence.originalSha) return {};
+      try {
+        if (!isAncestor(observed, workerSha) || !isAncestor(observed, leaderSha)) return {};
+      } catch {
+        return {};
+      }
+      return { landedOnto: observed, base: observed };
+    }
+    const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha);
     if (!proof) return {};
     // The last real rebase target still in the worker's history is the base the rewrite landed on.
     let landed: string | undefined;
@@ -935,7 +990,15 @@ export async function startMergeOrchestrator(
         if (config.instanceId) persistState();
         return false;
       }
-      const resolved = resolveRewrittenBase(pending, workerSha, leaderSha, wtPath);
+      const observedOnto = entry.rebase && entry.rebase.originalSha === pending.originalSha
+        ? entry.rebase.onto
+        : undefined;
+      const resolved = resolveRewrittenBase(
+        { ...pending, ...(observedOnto ? { observedOnto } : {}) },
+        workerSha,
+        leaderSha,
+        wtPath,
+      );
       if (resolved.base) {
         entry.baseSha = resolved.base;
         if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
@@ -1132,10 +1195,11 @@ export async function startMergeOrchestrator(
             const pendingBase = baseBeforeRebase ?? other.retiredBase?.baseSha;
             other.rebase = { originalSha: tips.workerSha, ...(pendingBase ? { baseSha: pendingBase } : {}) };
             try {
-              onto = readFileSync(join(stateDir, 'onto'), 'utf-8').trim();
+              const candidateOnto = readFileSync(join(stateDir, 'onto'), 'utf-8').trim();
               const originalSha = readFileSync(join(stateDir, 'orig-head'), 'utf-8').trim();
-              if (onto === tips.leaderSha && originalSha === tips.workerSha) {
-                other.rebase.onto = onto;
+              if (OBJECT_SHA.test(candidateOnto) && originalSha === tips.workerSha) {
+                onto = candidateOnto;
+                other.rebase.onto = candidateOnto;
               }
             } catch {
               // A failed or incomplete rebase may not have written both files.
@@ -1529,7 +1593,12 @@ export async function startMergeOrchestrator(
     try {
       const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
       const resolved = resolveRewrittenBase(
-        { baseSha: rebase.baseSha, originalSha: rebase.originalSha, ontoSha: rebase.onto },
+        {
+          baseSha: rebase.baseSha,
+          originalSha: rebase.originalSha,
+          ...(entry.retiredBase?.ontoSha ? { ontoSha: entry.retiredBase.ontoSha } : {}),
+          ...(rebase.onto ? { observedOnto: rebase.onto } : {}),
+        },
         workerSha,
         leaderSha,
         entry.workerWorktreePath,
