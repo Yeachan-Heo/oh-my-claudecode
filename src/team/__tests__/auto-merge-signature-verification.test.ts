@@ -242,6 +242,32 @@ describe('auto-merge publication signature verification', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it.each([
+    ['"--verify-signatures"', false],
+    ["--no-ff '--verify-signatures'", false],
+    ['--verify\\-signatures', false],
+    ['--verify-sig', false],
+    ['"--verify-signatures', false],
+    ['--verify-signatures "--no-verify-signatures"', true],
+    ['--verify', true],
+  ])('applies branch merge options set by a hook like Git does: %s', async (options, published) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const value = join(repoRoot, '.git', 'merge-options');
+    writeFileSync(value, options);
+    installGitHook('pre-merge-commit', `git config --local branch.${leaderBranch}.mergeOptions "$(cat ${JSON.stringify(value)})"`);
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(git(repoRoot, 'config', '--get', `branch.${leaderBranch}.mergeOptions`)).toBe(options);
+    expect(ancestryStatus(sha)).toBe(published ? 0 : 1);
+    if (!published) expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+  });
+
   it('refuses an OpenPGP-signed worker with unknown trust in the public keyring', async (ctx) => {
     if (!gpgAvailable) ctx.skip('gpg is not installed for OpenPGP trust verification');
     const { leaderBranch } = config;

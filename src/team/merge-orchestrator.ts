@@ -512,6 +512,39 @@ function gitConfigBoolean(value: string | undefined): boolean {
   return !(normalized === '' || normalized === 'false' || normalized === 'no' || normalized === 'off' || normalized === '0');
 }
 
+/** Split a command line with Git's own quoting rules; undefined when Git would refuse it. */
+function splitGitCommandLine(value: string): string[] | undefined {
+  const words: string[] = [];
+  let word: string | undefined;
+  let quote = '';
+  for (let index = 0; index < value.length; index += 1) {
+    let char = value[index]!;
+    if (!quote && /\s/.test(char)) {
+      if (word !== undefined) words.push(word);
+      word = undefined;
+      continue;
+    }
+    word ??= '';
+    if (!quote && (char === '"' || char === "'")) {
+      quote = char;
+      continue;
+    }
+    if (char === quote) {
+      quote = '';
+      continue;
+    }
+    if (char === '\\' && quote !== "'") {
+      index += 1;
+      if (index >= value.length) return undefined;
+      char = value[index]!;
+    }
+    word += char;
+  }
+  if (quote) return undefined;
+  if (word !== undefined) words.push(word);
+  return words;
+}
+
 /**
  * Verification policy of the effective leader merge settings, including the
  * leader's branch merge options (passed to the scratch merge as branch.HEAD
@@ -532,9 +565,13 @@ function mergeSignaturePolicy(settings: string[], mergeOptions: string): MergeSi
       gpg.push(setting);
     }
   }
-  for (const option of mergeOptions.trim().split(/\s+/).filter(Boolean)) {
-    if (option === '--verify-signatures') verify = true;
-    else if (option === '--no-verify-signatures') verify = false;
+  const options = splitGitCommandLine(mergeOptions);
+  // Git refuses to merge with options it cannot split, so do not publish unverified work.
+  if (!options) return { verify: true, gpg };
+  for (const option of options) {
+    // Git also accepts unambiguous abbreviations; `--verify` and `--no-verify` are other options.
+    if (option.startsWith('--verify-') && '--verify-signatures'.startsWith(option)) verify = true;
+    else if (option.startsWith('--no-verify-') && '--no-verify-signatures'.startsWith(option)) verify = false;
   }
   return { verify, gpg };
 }
