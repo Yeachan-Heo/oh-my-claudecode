@@ -1,21 +1,25 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { rm } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { teamStateRoot } from "./state-paths.js";
 import { buildProviderEnvironment } from "./worker-launch-ack.js";
 
 /**
- * Push guard for an external team worker (a non-Claude provider). Its tool calls do not pass the Claude
- * PreToolUse guard, so the guard sits in git itself, in the hooks git runs.
+ * Push guard for a team worker that sits in git itself, in the hooks git runs. An external worker (a non-Claude
+ * provider) always gets it, because its tool calls do not pass the Claude PreToolUse guard. A Claude worker gets it
+ * under the PR flow: the PreToolUse guard reads the text of a command, and the text does not tell what a script, a
+ * variable or another program pushes.
  *
  * git runs hooks from core.hooksPath. The worker gets that path only through the command-scope
  * configuration in GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n, so no file of the user
@@ -31,12 +35,13 @@ import { buildProviderEnvironment } from "./worker-launch-ack.js";
  * calls unlockExternalPushGuards before every removal of a team state root. Windows does not enforce these modes, and root ignores them.
  *
  * pre-push of the team repository refuses, except under the team PR flow, where it lets through only
- * `omc-team/<team>/<worker>` pushed to `origin` as a fast-forward (no force, no delete, no other URL, no
- * pushurl other than the url). Pushes that pre-push allows then run the user's pre-push with the same
+ * `omc-team/<team>/<worker>` pushed to `origin` as a fast-forward (no force, no delete). The push URL of origin is
+ * read when the team's first guard is installed, so the user's own pushurl works and a later change of it does not;
+ * several push URLs are refused. Pushes that pre-push allows then run the user's pre-push with the same
  * stdin and arguments. Pushes from any other repository run the user's hooks unchanged.
  *
- * Limits: `git push --no-verify`, `git -c core.hooksPath=... push` and `env -u GIT_CONFIG_COUNT git push`
- * bypass pre-push; `gh pr merge` is not a git command and is not stopped. A clone of the team repository
+ * Limits: `git push --no-verify`, `git -c core.hooksPath=... push`, `git send-pack` and any program that starts git
+ * without the GIT_CONFIG_* variables (`env -i`, `env -u GIT_CONFIG_COUNT`) bypass pre-push; `gh pr merge` is not a git command and is not stopped. A clone of the team repository
  * and a submodule of it have another common git directory, so their pushes are taken for another
  * repository and reach the remote without this check. The guard is a guard against accidental
  * publication, not a sandbox.
@@ -90,13 +95,16 @@ export function installExternalPushGuard(options: {
     ...inheritedGitConfig(options.inherited),
     ["core.hooksPath", options.guardDir],
   ];
+  const pushUrlHash = options.ownBranch === undefined
+    ? ""
+    : originPushUrlHash(options.worktree, options.inherited, join(dirname(options.guardDir), "origin-push-url"));
   unlockGuardDir(options.guardDir);
   rmSync(options.guardDir, { recursive: true, force: true });
   mkdirSync(options.guardDir, { recursive: true });
   for (const name of HOOK_NAMES) {
     const script =
       name === "pre-push"
-        ? prePushShim(teamRepo, options.ownBranch, options.guardDir)
+        ? prePushShim(teamRepo, options.ownBranch, pushUrlHash, options.guardDir)
         : forwardShim(name, options.guardDir);
     const path = join(options.guardDir, name);
     writeFileSync(path, script, { mode: 0o755 });
@@ -113,7 +121,7 @@ export function installExternalPushGuard(options: {
   return env;
 }
 
-/** The guard of a team worker: none for a Claude worker, which has its own PreToolUse guard. */
+/** The guard of a team worker: none for a Claude worker outside the PR flow, which has only its PreToolUse guard. */
 export function externalWorkerPushGuardEnv(args: {
   agentType: string;
   cwd: string;
@@ -123,7 +131,7 @@ export function externalWorkerPushGuardEnv(args: {
   prFlow: boolean;
   inherited: Record<string, string | undefined>;
 }): Record<string, string> {
-  if (args.agentType === "claude") return {};
+  if (args.agentType === "claude" && !args.prFlow) return {};
   try {
     // The guard lives under the team state root of cwd. For a cwd that is not a directory, the state root is
     // resolved elsewhere (getOmcRoot), so the guard would be installed outside the team without any error.
@@ -145,7 +153,7 @@ export function externalWorkerPushGuardEnv(args: {
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `Cannot prepare the push guard for external worker "${args.workerName}": ${reason}`,
+      `Cannot prepare the push guard for ${args.agentType === "claude" ? "" : "external "}worker "${args.workerName}": ${reason}`,
     );
   }
 }
@@ -225,6 +233,26 @@ function commonDirOf(worktree: string): string | null {
   );
 }
 
+/**
+ * The git hash of the URL `git push origin` goes to, after pushurl and pushInsteadOf, as the worker's git resolves it. Read once per
+ * team and kept in `file`: the workers share the repository config, so a URL one worker changed must not become the allowed one when a
+ * worker is added or recovered. A hash, because the URL can hold a credential. Without an origin nothing is kept and no push
+ * matches.
+ */
+function originPushUrlHash(worktree: string, inherited: Record<string, string | undefined>, file: string): string {
+  if (existsSync(file)) return readFileSync(file, "utf8");
+  const env = buildProviderEnvironment(inherited);
+  const url = spawnSync("git", ["-C", worktree, "remote", "get-url", "--push", "origin"], { encoding: "utf8", env, windowsHide: true });
+  if (url.error) throw url.error;
+  if (url.status !== 0) return "no-origin";
+  const input = url.stdout.replace(/\r?\n$/, "");
+  // In the worktree, because the length of the hash follows the repository's object format.
+  const hash = execFileSync("git", ["-C", worktree, "hash-object", "--stdin"], { encoding: "utf8", env, input, windowsHide: true }).trim();
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, hash);
+  return hash;
+}
+
 /** GIT_CONFIG_COUNT entries exist from git 2.31; --path-format and --show-scope need the same or older. */
 function assertGitVersion(): void {
   const out = execFileSync("git", ["version"], { encoding: "utf8", windowsHide: true });
@@ -233,7 +261,7 @@ function assertGitVersion(): void {
   const minor = Number(match?.[2] ?? 0);
   if (major < 2 || (major === 2 && minor < 31)) {
     throw new Error(
-      `git 2.31 or newer is required for the external worker push guard, found: ${out.trim()}`,
+      `git 2.31 or newer is required for the worker push guard, found: ${out.trim()}`,
     );
   }
 }
@@ -317,7 +345,7 @@ const HOOK_IS_RUNNABLE = [
 function forwardShim(name: string, guardDir: string): string {
   return [
     "#!/bin/sh",
-    `# Written by OMC for an external team worker: runs the user's ${name} hook as it is when git calls this.`,
+    `# Written by OMC for a team worker: runs the user's ${name} hook as it is when git calls this.`,
     ...resolveHooksDir(guardDir),
     `hook="$dir/${name}"`,
     ...HOOK_IS_RUNNABLE,
@@ -329,24 +357,28 @@ function forwardShim(name: string, guardDir: string): string {
 function prePushShim(
   teamRepo: string,
   ownBranch: string | undefined,
+  pushUrlHash: string,
   guardDir: string,
 ): string {
+  const refusal = ownBranch === undefined
+    ? "omc: this worker may not push. The leader publishes the work; report the commit instead."
+    : `omc: this worker may not push that. It may push only ${ownBranch}, without force, to the push URL origin had when the team started.`;
   const own = ownBranch === undefined ? "" : `refs/heads/${ownBranch}`;
   return [
     "#!/bin/sh",
-    "# Written by OMC for an external team worker. pre-push refuses in the team repository, except the",
+    "# Written by OMC for a team worker. pre-push refuses in the team repository, except the",
     "# worker's own branch to origin under the PR flow. Other repositories get the user's hook unchanged.",
     ...resolveHooksDir(guardDir),
     `team=${shellQuote(teamRepo)}`,
     `own=${shellQuote(own)}`,
+    `urlhash=${shellQuote(pushUrlHash)}`,
     'hook="$dir/pre-push"',
     'if [ -z "$team" ] || [ "$(git rev-parse --path-format=absolute --git-common-dir)" = "$team" ]; then',
     "  input=$(cat; printf x)",
     "  input=${input%x}",
     "  refuse=1",
-    "  pushurl=$(git config --get-all remote.origin.pushurl)",
-    // $2 is the URL git pushes to, after pushInsteadOf and pushurl; `get-url --push` gives the same URL.
-    '  if [ -n "$own" ] && [ "$1" = origin ] && { [ -z "$pushurl" ] || [ "$pushurl" = "$(git config --get remote.origin.url)" ]; } && [ "$2" = "$(git remote get-url --push origin)" ]; then',
+    // $2 is the URL git pushes to, after pushInsteadOf and pushurl. With several push URLs, --all prints more than one line.
+    '  if [ -n "$own" ] && [ "$1" = origin ] && [ "$(git remote get-url --push --all origin)" = "$2" ] && [ "$(printf %s "$2" | git hash-object --stdin)" = "$urlhash" ]; then',
     "    refuse=0",
     "    while read -r local_ref local_sha remote_ref remote_sha; do",
     '      [ -n "$local_ref" ] || continue',
@@ -358,7 +390,7 @@ function prePushShim(
     "OMC_REFS",
     "  fi",
     '  if [ "$refuse" = 1 ]; then',
-    "    echo 'omc: this worker may not push. The leader publishes the work; report the commit instead.' >&2",
+    `    echo ${shellQuote(refusal)} >&2`,
     "    exit 1",
     "  fi",
     ...HOOK_IS_RUNNABLE.map((line) => `  ${line}`),

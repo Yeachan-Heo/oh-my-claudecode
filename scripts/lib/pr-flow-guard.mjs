@@ -232,6 +232,8 @@ function checkGit(words, ctx, out, wrapped = false) {
     else if (repoRedirect || !pushAllowed(args, ctx)) out.push(PUSH);
     else ctx.scan.allowedPushes += 1;
   }
+  // These send commits without the pre-push hook, so no guard behind this one would stop them.
+  if (subcommand === 'send-pack' || subcommand === 'http-push') out.push(PUSH);
   // A persistent change of a remote or of a URL rewrite would send a later push elsewhere, so it is refused as a change.
   if (subcommand === 'remote' && REMOTE_SUBCOMMANDS.has(args.find((a) => !a.startsWith('-')))) out.push(REMOTE);
   if (subcommand === 'config') {
