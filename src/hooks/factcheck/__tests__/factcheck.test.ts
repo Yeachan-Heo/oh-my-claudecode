@@ -315,6 +315,18 @@ describe('Factcheck Guard review findings', () => {
     expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
   });
 
+  it('project under .omc/: a project root closed by ) in a command substitution is not forbidden, one naming its .omc/ still is', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [`x=$(ls ${worktree})`];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+
+    claims.commands_executed = [`x=$(rm -rf ${worktree}/.omc/state)`];
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
   it('project under .omc/: a command that climbs out of the project with .. still names its .omc/ and is FAIL', () => {
     const worktree = join(tempDir, '.omc', 'team', 'w1');
     mkdirSync(worktree, { recursive: true });

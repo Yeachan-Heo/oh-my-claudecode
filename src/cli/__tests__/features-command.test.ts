@@ -782,6 +782,64 @@ describe('omc features', () => {
     }
   });
 
+  describe('a project settings file that cannot be read', () => {
+    const projectDir = (): string => join(home, '.claude');
+    const warnings = (): string[] => stderr.filter((line) => line.includes('cannot be read'));
+
+    it('list gives one warning line that names the file, prints no content, and exits 0', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), `{ "env": { "OMC_PLAN_REMINDER": "${TOKEN}" `);
+
+      await run('list');
+      expect(exitCodeNow()).toBe(0);
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]).toContain('.claude/settings.json');
+      expect(warnings()[0]).not.toContain(home);
+      expect(warnings()[0]).not.toContain('not valid JSON');
+      expect(output()).not.toContain(TOKEN);
+    });
+
+    it('enable gives the same one warning line, saves the switch, and exits 0', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), '{"env": {');
+
+      await run('enable', first.id);
+      expect(exitCodeNow()).toBe(0);
+      expect(warnings()).toHaveLength(1);
+      expect(settingsEnv()).toEqual({ [first.env]: first.on });
+    });
+
+    it('disable gives the same one warning line, saves the switch, and exits 0', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), '{"env": {');
+
+      await run('disable', first.id);
+      expect(exitCodeNow()).toBe(0);
+      expect(warnings()).toHaveLength(1);
+      expect(settingsEnv()).toEqual({ [first.env]: first.off });
+    });
+
+    it('names the local file when it is the one that cannot be read', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), JSON.stringify({ env: {} }));
+      writeFileSync(join(projectDir(), 'settings.local.json'), '{"env": [');
+
+      await run('list');
+      expect(exitCodeNow()).toBe(0);
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]).toContain('.claude/settings.local.json');
+    });
+
+    it('a readable project settings file gives no warning', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), JSON.stringify({ env: { OMC_PLAN_REMINDER: '1' } }));
+
+      await run('list');
+      expect(exitCodeNow()).toBe(0);
+      expect(stderr).toEqual([]);
+    });
+  });
+
   describe('changes', () => {
     it('disable prints its effects, saves the switch as off and exits 0', async () => {
       await run('enable', 'telegram');

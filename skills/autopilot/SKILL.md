@@ -83,7 +83,7 @@ V1 does not support `stageModels`, model routing, provider or role selection; in
 
 Before the first unit of work, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Always ask, even when a limit is already set: an earlier run's amount does not carry over. Skip the question only when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` once the run's state file is active (the command needs an active run), and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
 
-At the start of every run, once its state file is active, write `paused_at: null` with `state_write(mode="autopilot", session_id=<current_session_id>, state={"paused_at": null})`. `state_write` merges into an existing autopilot state, so without this write a pause left by an earlier run would still release the new run from the Stop hook.
+At the start of every run, once its state file is active, write `paused_at: null` and `last_checked_at` (current ISO time) with `state_write(mode="autopilot", session_id=<current_session_id>, state={"paused_at": null, "last_checked_at": "<current ISO time>"})`. `state_write` merges into an existing autopilot state, so without this write a pause left by an earlier run would still release the new run from the Stop hook. The Stop hook treats a state older than 2 hours as abandoned, using the newest of `last_checked_at`, `updated_at` and `started_at`; the fresh `last_checked_at` keeps an inherited old `started_at` from leaving the new run unguarded. This applies to a run without `--workflow`: `state_write` refuses plain writes to a named workflow run's state.
 
 <Steps>
 1. **Phase 0 - Expansion**: Turn the user's idea into a detailed spec
@@ -184,16 +184,16 @@ Most keys below are instructions for you, the model. They are not a hard block: 
 - `maxQaCycles` (number, default 5): cap on Phase 3 cycles.
 - `skipValidation` (boolean, default `false`): skips Phase 4.
 - `maxValidationRounds` (number, default 3): cap on Phase 4 re-validation rounds.
-- `pauseAfterExpansion` and `pauseAfterPlanning` (booleans, default `false`): stop after that phase and ask the user to confirm before continuing. In a headless run, end the run with state saved; it resumes with `/autopilot`. Before a pause, write `paused_at` as an ISO time with `state_write(mode="autopilot", session_id=<current_session_id>, state={"paused_at": "<ISO time>"})`; on resume, write `paused_at: null` and `last_checked_at` (current ISO time) with the same call. The Stop hook treats a state whose newest `last_checked_at`, `updated_at` or `started_at` is over 2 hours old as abandoned, so the resume write keeps a resumed run live. While `paused_at` holds a string that `Date.parse` reads, the Stop hook releases the run for autopilot without counting it.
+- `pauseAfterExpansion` and `pauseAfterPlanning` (booleans, default `false`): stop after that phase and ask the user to confirm before continuing. In a headless run, end the run with state saved; it resumes with `/autopilot`. Before a pause, write `paused_at` as an ISO time with `state_write(mode="autopilot", session_id=<current_session_id>, state={"paused_at": "<ISO time>"})`; on resume, write `paused_at: null` and `last_checked_at` (current ISO time) with the same call. The Stop hook treats a state whose newest `last_checked_at`, `updated_at` or `started_at` is over 2 hours old as abandoned, so the resume write keeps a resumed run live. While `paused_at` holds a string that `Date.parse` reads, the Stop hook releases the run for autopilot without counting it. With `--workflow`, the pause keys (`paused_at`, `last_checked_at`) are skipped, because `state_write` refuses plain writes to a named workflow run; name each skipped pause in the completion report.
 - `maxIterations` (positive integer; no default, so with the key unset there is no cap): the number of resumptions the Stop hook allows for an autopilot run. A resumption is each time the hook blocks a Stop and sends the run back to work with the message `Autopilot not complete. Continue working.` A Stop that arrives with `stop_hook_active` true is a re-entry of a continuation: the hook does not block it for autopilot and does not count it. The hook counts resumptions in `reinforcement_count` in the autopilot state file, and while the key is set that message also carries `Iteration k of N`. The resumption that reaches N names itself as the last one before the cap in the system message of its block. After N resumptions the hook stops blocking for autopilot: the next Stop is not an autopilot block, so the other active modes of the session (Ralph, ultragoal, team, autoresearch) get their usual say, and if none blocks, the Stop is released. The autopilot state is kept for resume, and the release says that the `autopilot.maxIterations` cap was reached. Raising the key works while the autopilot state is current: the hook ignores a state whose last heartbeat is older than 2 hours, so after that run `/autopilot` again to resume. You do not count iterations; the hook does. `/oh-my-claudecode:cancel` ends the resumptions: it clears this session's autopilot state files, so the hook has nothing left to block. A value of 20 or more leaves the built-in cap of 20 in place (with `OMC_JEV_LOOP_RELEASE_ONLY=1`, a Jev answer can keep the run going past that cap). A value the hook does not take (0, a negative number, a fraction, a string) sets nothing, and the next file is read: a bad project value gives the user file its say. A project value of 20 or more is taken and keeps the built-in cap; it does not fall back to the user file. `--workflow` runs do not use this key: the hook advances them by stage.
 
 With `--workflow`, the profile's stage list is the schedule; these keys do not add or remove stages. Every skipped phase and every ignored key goes into the completion report with its reason.
 
 <Final_Checklist>
 - [ ] All 5 phases completed (Expansion, Planning, Execution, QA, Validation), or skipped by config and named in the completion report
-- [ ] All validators approved in Phase 4
-- [ ] Tests pass (verified with fresh test run output)
-- [ ] Build succeeds (verified with fresh build output)
+- [ ] All validators approved in Phase 4 (unless `skipValidation: true` skips Phase 4)
+- [ ] Tests pass (verified with fresh test run output; unless `qa: false` or `skipQa: true` skips Phase 3)
+- [ ] Build succeeds (verified with fresh build output; unless `qa: false` or `skipQa: true` skips Phase 3)
 - [ ] State files cleaned up
 - [ ] User informed of completion with summary of what was built
 </Final_Checklist>
@@ -249,7 +249,7 @@ Limitations:
 
 ## Resume
 
-If autopilot was cancelled or failed, run `/oh-my-claudecode:autopilot` again to resume from where it stopped. On resume, write `paused_at: null` and `last_checked_at` (current ISO time) with `state_write` (see `pauseAfterExpansion` in Configuration) for the same reason: the Stop hook treats a state older than 2 hours as abandoned.
+If autopilot was cancelled or failed, run `/oh-my-claudecode:autopilot` again to resume from where it stopped. On resume, write `paused_at: null` and `last_checked_at` (current ISO time) with `state_write` (see `pauseAfterExpansion` in Config keys): the Stop hook treats a state older than 2 hours as abandoned. This applies to a run without `--workflow`: `state_write` refuses plain writes to a named workflow run's state.
 
 ## Best Practices for Input
 

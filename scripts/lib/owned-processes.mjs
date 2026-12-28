@@ -49,7 +49,7 @@ function readRecord(path) {
 }
 
 // Whether a process group still has a member, probed with signal 0. Windows has no such groups here, so the probe is never made there.
-function groupAlive(pid) {
+export function groupAlive(pid) {
   if (process.platform === 'win32') return false;
   try {
     process.kill(-pid, 0);
@@ -80,6 +80,7 @@ function registryDir() {
 /**
  * Records a child that was just spawned. Returns the registration to pass to unregisterOwned, or null when the switch is off, the
  * pid is not known, the process has already ended, or the record cannot be written. Never throws: a registry failure must not fail the caller.
+ * Also removes the records that read as gone.
  */
 export function registerOwned({ pid, kind, group }) {
   if (process.env.OMC_PROCESS_REGISTRY !== '1' || !isPid(pid)) return null;
@@ -96,6 +97,7 @@ export function registerOwned({ pid, kind, group }) {
       group: group === true,
       createdAt: new Date().toISOString(),
     };
+    sweepGone();
     const id = randomUUID();
     const dir = registryDir();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -114,10 +116,22 @@ export function unregisterOwned(registration) {
   if (!registration || !UUID.test(registration.id)) return;
   // A group whose leader has ended may still have members: its record stays, and then reads as orphan.
   if (registration.group && groupAlive(registration.pid)) return;
+  removeRecord(registration.id);
+}
+
+function removeRecord(id) {
   try {
-    unlinkSync(join(registryDir(), `${registration.id}.json`));
+    unlinkSync(join(registryDir(), `${id}.json`));
   } catch {
     // Already removed, or not removable: nothing else to do.
+  }
+}
+
+// A gone record never reads as running again: its recorded start identity does not come back, and an absent group does not reappear
+// under it. Running, orphan and unknown records are kept.
+function sweepGone() {
+  for (const p of listOwned().processes) {
+    if (p.state === 'gone') removeRecord(p.id);
   }
 }
 

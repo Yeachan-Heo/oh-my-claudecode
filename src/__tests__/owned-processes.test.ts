@@ -114,6 +114,33 @@ describe('owned process registry', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('keeps a group record while its group lives, then removes it at the next registration once the group is gone', async () => {
+    const leader = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+    children.push(leader);
+    const pid = leader.pid as number;
+    const registration = registerOwned({ pid, kind: 'test', group: true });
+    expect(registration).not.toBeNull();
+    const unknown = sleeper();
+    writeRecord({ pid: unknown.pid, processStart: null, parentPid: process.pid, parentStart: processStartIdentity(process.pid) });
+
+    unregisterOwned(registration);
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ group: true, state: 'running' });
+
+    // The leader is the only member of its group: once it ends, the group is gone and the record reads as gone.
+    process.kill(-pid, 'SIGKILL');
+    await once(leader, 'exit');
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'gone' });
+
+    const next = sleeper();
+    expect(registerOwned({ pid: next.pid as number, kind: 'test', group: false })).not.toBeNull();
+
+    const left = listOwned().processes;
+    expect(left.find((p: { pid: number }) => p.pid === pid)).toBeUndefined();
+    expect(left.find((p: { pid: number }) => p.pid === unknown.pid)).toMatchObject({ state: 'unknown' });
+    expect(left.find((p: { pid: number }) => p.pid === next.pid)).toMatchObject({ state: 'running' });
+    expect(unknown.exitCode).toBeNull();
+  });
+
   it('marks a record whose pid now belongs to another process as gone, and never ends that process', () => {
     const child = sleeper();
     const pid = child.pid as number;

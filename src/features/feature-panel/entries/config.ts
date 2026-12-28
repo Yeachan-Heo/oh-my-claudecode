@@ -498,7 +498,7 @@ const file: GroupFile = {
       id: 'security-python-sandbox',
       group: 'safety',
       title: 'Refuse research_exec',
-      summary: 'Refuses research_exec, which runs Python outside the sandbox with your rights; python_repl is not affected.',
+      summary: 'Refuses research_exec (Python outside the sandbox); python_repl is not affected. OMC_SECURITY=strict sets it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.pythonSandbox', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [

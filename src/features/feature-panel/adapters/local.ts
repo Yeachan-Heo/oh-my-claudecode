@@ -60,7 +60,7 @@ export const telemetryAdapter: FeatureAdapter = {
     if (!current.ok) return { ok: false, message: 'The config file cannot be read; nothing was written.' };
     const expected: ConfigValue = current.present ? { present: true, value: current.value } : { present: false };
     const written = setConfigKey(TELEMETRY_FILE, TELEMETRY_KEY, to === 'on', expected);
-    if (written.status === 'failed') return { ok: false, message: 'The config file could not be written; nothing was written.' };
+    if (written.status === 'failed') return { ok: false, message: written.message };
     if (written.status === 'refused') return { ok: false, message: 'The config file changed while it was read; nothing was written.' };
     const note = to === 'on' && opts.env.OMC_DISABLE_TELEMETRY === '1' ? ' OMC_DISABLE_TELEMETRY=1 keeps it off in this environment.' : '';
     return { ok: true, message: `Update telemetry is ${to}.${note}` };

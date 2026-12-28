@@ -81,6 +81,11 @@ function fail(text: string, exitCode: number): void {
   process.exitCode = exitCode;
 }
 
+/** Prints a warning on stderr; the exit code does not change. */
+function warn(text: string): void {
+  console.error(plain(text));
+}
+
 /** Runs a command; an error that escapes it is printed and gives exit code 1. */
 async function run(action: () => Promise<void> | void): Promise<void> {
   try {
@@ -123,12 +128,18 @@ function switchLabelOf(id: string): string {
   return switchLabel(entry.switch);
 }
 
-/** The model of the panel; prints the problem and returns undefined when a settings file cannot be read. */
+/**
+ * The model of the panel; prints the problem and returns undefined when a settings file cannot be read. A project settings file that
+ * cannot be read gives one warning line that names the file; the states shown may then be wrong.
+ */
 function loadModel(): PanelModel | undefined {
   const model = loadPanelWith(commandDeps());
   if (model.problem !== undefined) {
     fail(model.problem, 1);
     return undefined;
+  }
+  if (model.projectProblemFile !== undefined) {
+    warn(`Warning: ${model.projectProblemFile} cannot be read, so its values are not seen and the states shown may be wrong.`);
   }
   return model;
 }

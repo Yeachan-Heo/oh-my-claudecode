@@ -308,12 +308,13 @@ setInterval(() => {}, 1000);
 
   it('a verify command the loop gate refuses stops the run before any session', async () => {
     writeFakeClaude('');
-    await openBoard(dir).addTask({ subject: 'unsafe', description: '', verify: 'npm test && rm x' });
+    await openBoard(dir).addTask({ subject: 'unsafe', description: '', verify: 'npm test && rm x\u001b[2J' });
 
     expect(await runWith()).toBe(1);
 
     expect(calls()).toHaveLength(0);
     expect(warned.join('\n')).toMatch(/not accepted by the loop gate/);
+    expect(warned.join('\n')).not.toContain('\u001b');
   });
 
   it.each(['SIGHUP', 'SIGINT', 'SIGTERM'] as const)('%s ends the session and its process group, and frees the task', async (signal) => {
@@ -524,7 +525,7 @@ setInterval(() => {}, 1000);
   it('a session whose child keeps stdout open ends once the session has exited', async () => {
     const pidFile = join(dir, 'grandchild.pid');
     writeFakeClaude(String.raw`
-require('node:child_process').spawn('sh', ['-c', 'echo $$ > grandchild.pid; exec sleep 600'], { stdio: ['ignore', 'inherit', 'ignore'] }).unref();
+require('node:child_process').spawn('sh', ['-c', 'echo $$ > grandchild.pid; exec sleep 600'], { detached: true, stdio: ['ignore', 'inherit', 'ignore'] }).unref();
 const pidWritten = setInterval(() => {
   if (fs.existsSync('grandchild.pid') && fs.readFileSync('grandchild.pid', 'utf8').trim() !== '') clearInterval(pidWritten);
 }, 10);

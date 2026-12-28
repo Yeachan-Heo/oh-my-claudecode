@@ -589,6 +589,7 @@ cmd_review() {
     local session_id="${alias}:pr-${pr_number}"
     local session_name=$(psm_tmux_name_from_id "$session_id")
     local review_started=0
+    local claude_attempted=0
 
     if [[ "$no_tmux" != "true" ]]; then
         log_info "Creating tmux session..."
@@ -611,6 +612,7 @@ cmd_review() {
             if [[ "$no_claude" != "true" ]]; then
                 log_info "Launching Claude Code..."
                 local launch_result launch_status launch_session launch_prompt
+                claude_attempted=1
                 launch_result=$(psm_launch_claude "$session_name" "$context_rel" "$review_claude_args") || log_warn "Review prompt not sent; the session is kept. Attach with: tmux attach -t $session_name"
                 IFS='|' read -r launch_status launch_session launch_prompt <<< "$launch_result"
                 # Without a context file nothing waits for Claude's prompt, so the start is not confirmed.
@@ -624,7 +626,7 @@ cmd_review() {
     fi
 
     # The read-only settings reach only the claude this review starts; one started by hand in the worktree has no restriction.
-    if [[ "$review_access" == readonly && ( "$no_claude" == "true" || "$no_tmux" == "true" ) ]]; then
+    if [[ "$review_access" == readonly && "$claude_attempted" -ne 1 ]]; then
         log_warn "Claude was not started with the read-only settings; a claude you start by hand in this worktree is not restricted."
     fi
 

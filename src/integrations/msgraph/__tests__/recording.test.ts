@@ -123,9 +123,11 @@ async function startSource(extra: Record<string, string>): Promise<number> {
 }
 
 async function notify(port: number, resource: string): Promise<void> {
+  // The connection is not reused: a later test may draw the same port,
+  // and its listener does not know this old connection.
   const response = await realFetch(`http://127.0.0.1:${port}/msgraph`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Connection: 'close' },
     body: JSON.stringify({
       value: [{ id: 'N-1', subscriptionId: 'SUB-1', clientState: CLIENT_STATE, changeType: 'created', resource }],
     }),

@@ -217,6 +217,8 @@ export interface SwitchView {
   canReset: boolean;
   /** The instruction when the panel cannot switch the feature itself. */
   howTo?: string;
+  /** True when settings.json holds a value the panel does not know and the state shown comes from another layer, not custom. */
+  storedCustom?: boolean;
   /** A fingerprint of the previous value. It is kept in memory only, never in JSON or on the screen. */
   revision: string;
 }
@@ -252,6 +254,8 @@ export interface PanelModel {
   features: FeatureView[];
   /** For example an unreadable file. The panel then only reads. */
   problem?: string;
+  /** The project settings file that cannot be read, by its name in the project, for example `.claude/settings.json`. Its values are not seen. */
+  projectProblemFile?: string;
 }
 
 export interface Change {

@@ -58,6 +58,8 @@ const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
 const CONFIG_FILES: readonly ConfigFile[] = ['omc-config', 'omc-jsonc', 'global', 'voice-calls'];
 /** Hooks that keep running under DISABLE_OMC (scripts/run.cjs, disableOmcPreCheck). */
 const KEPT_UNDER_DISABLE_OMC = ['git-guardrails'];
+/** Hooks that OMC_SKIP_HOOKS does not switch off: their scripts read only their own switch, so naming them there changes nothing. */
+const NOT_SKIPPED_BY_OMC_SKIP_HOOKS = ['git-guardrails'];
 /** Release hooks that also run under DISABLE_OMC when OMC_JEV_POOL is 1. */
 const JEV_POOL_RELEASE_HOOKS = ['subagent-tracker', 'post-tool-use-failure'];
 /** Values that only a hook reads (scripts/pre-tool-enforcer.mjs), so a command in a plain shell never needs them. The registry does not name the reader of a value. */
@@ -122,6 +124,16 @@ function jsonObject(path: string): JsonObject | undefined {
     return isObject(parsed) ? parsed : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** Whether a file parses as JSON. A file that cannot be read does not parse either. */
+function parsesAsJson(path: string): boolean {
+  try {
+    JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -317,7 +329,7 @@ function conflictFindings(run: Run, name: string): Finding[] {
       // A Claude Code session gets the env of settings.json when it starts, so after a change its shell still holds the old value.
       const step =
         files.shell.CLAUDECODE === '1'
-          ? 'This session still holds the old value; start a new session.'
+          ? 'This session still holds the old value; start a new session. If the old value is still there after a restart, remove it from the shell that starts Claude Code.'
           : `Remove ${name} from the shell, then start a new terminal and Claude Code session. A session that is already running keeps the value it started with.`;
       out.push(problem(`${name} is set in the shell and overrides a different value in settings.json.`, step));
     } else {
@@ -391,7 +403,7 @@ function hookFindings(run: Run): Finding[] {
       out.push(unknown('OMC_SKIP_HOOKS is set; the panel does not know which hooks belong to this feature.'));
     }
     const tokens = skip.value.split(',').map((token) => token.trim());
-    const matched = hooks.filter((hook) => tokens.includes(hook));
+    const matched = hooks.filter((hook) => tokens.includes(hook) && !NOT_SKIPPED_BY_OMC_SKIP_HOOKS.includes(hook));
     if (matched.length > 0) {
       const where = whereOf(skip);
       out.push(
@@ -683,14 +695,13 @@ export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: D
 
   const shell = shellOf(deps.env, ctx.loadedFromSettings);
   const model = loadPanelWith({ ...deps, env: shell });
-  // A broken project settings file is a problem for a session feature; a command-line feature reads no project file.
-  const brokenProjectFile =
-    entry.surface !== 'cli' &&
-    [LOCAL_SETTINGS, SHARED_SETTINGS].some((label) => {
-      const path = resolve(deps.cwd, label);
-      return existsSync(path) && jsonObject(path) === undefined;
-    });
-  if (model.problem !== undefined || brokenProjectFile) {
+  // The project settings files are read by a session feature, and by a command-line feature that a session need reads.
+  const readsProject =
+    entry.surface !== 'cli' ||
+    entry.needs.flatMap(leafNeeds).some((need) => need.kind === 'env' && need.anyOf.some((name) => readsSessionLayers(entry, name)));
+  const projectLabels = [LOCAL_SETTINGS, SHARED_SETTINGS].filter((label) => readsProject && existsSync(resolve(deps.cwd, label)));
+  // A project file that is not JSON blocks the diagnosis; one that is JSON but not an object holds no settings, and is reported below.
+  if (model.problem !== undefined || projectLabels.some((label) => !parsesAsJson(resolve(deps.cwd, label)))) {
     return [
       problem(
         'A settings file cannot be read, so the feature cannot be diagnosed yet.',
@@ -702,7 +713,10 @@ export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: D
   if (view === undefined) return [unknown(`${id}: no state could be read.`)];
 
   const run: Run = { deps, entry, view, model, files: readFiles(deps, shell, entry.surface), ctx };
-  const findings: Finding[] = [...stateFindings(run)];
+  const notObjects = projectLabels
+    .filter((label) => jsonObject(resolve(deps.cwd, label)) === undefined)
+    .map((label) => problem(`${label} does not contain a settings object, so it sets no values.`, `Make ${label} a JSON object, such as {}, or remove it.`));
+  const findings: Finding[] = [...notObjects, ...stateFindings(run)];
   for (const name of envNamesOf(run)) findings.push(...conflictFindings(run, name));
   findings.push(...hookFindings(run));
   findings.push(...disableToolsFindings(run));
