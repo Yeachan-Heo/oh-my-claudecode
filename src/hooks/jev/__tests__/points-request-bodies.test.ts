@@ -252,6 +252,23 @@ function keep(id: string, body: PairBody): void {
   expect(body, id).toEqual(recorded);
 }
 
+// Waits until ready() holds: a writer that outlives its call must end before afterAll removes logDir.
+async function waitFor(ready: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!ready()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+function shadowLogLines(): number {
+  try {
+    return readFileSync(join(logDir, 'shadow.jsonl'), 'utf8').split('\n').filter((line) => line.length > 0).length;
+  } catch {
+    return 0;
+  }
+}
+
 // --- capture: TypeScript paths through the resolver's injected transport ---
 
 async function captureTs(id: string, point: string, options: { questionSet?: number } = {}): Promise<void> {
@@ -259,6 +276,7 @@ async function captureTs(id: string, point: string, options: { questionSet?: num
   vi.stubEnv('OMC_JEV', `${point}:shadow`);
   vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
   resetJevResolverState();
+  const linesBefore = shadowLogLines();
   let body: PairBody | undefined;
   const fetchFn = (async (_url: unknown, init?: { body?: string }) => {
     body = JSON.parse(String(init?.body)) as PairBody;
@@ -270,9 +288,8 @@ async function captureTs(id: string, point: string, options: { questionSet?: num
     } as unknown as Response;
   }) as typeof fetch;
   await recordJudgment(point, { state: states[id], twin: () => 'twin', questionSet: options.questionSet, fetchFn });
-  for (let waited = 0; body === undefined && waited < 5000; waited += 25) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
+  // A non-blocking point in shadow mode returns the twin before Jev settles; its shadow line is written after the request.
+  await waitFor(() => shadowLogLines() > linesBefore, `the shadow log line of ${id}`);
   if (!body) throw new Error(`no request captured for ${id}`);
   keep(id, body);
 }
@@ -312,6 +329,11 @@ function childEnv(): NodeJS.ProcessEnv {
 async function captureScript(id: string, point: string, state: unknown, questions: QuestionSet): Promise<void> {
   const requestFile = join(tmpDir, `request-${requestSeq++}.json`);
   writeFileSync(requestFile, JSON.stringify({ point, state, questions, heuristic: null, permissionMode: undefined, spawnMode: 'shadow' }));
+  const child = spawn(process.execPath, [join(REPO_ROOT, 'scripts', 'jev-resolve.mjs'), '--request-file', requestFile], {
+    env: childEnv(),
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  const exited = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)));
   const body = await new Promise<PairBody>((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingCapture = undefined;
@@ -322,12 +344,8 @@ async function captureScript(id: string, point: string, state: unknown, question
       pendingCapture = undefined;
       resolve(captured);
     };
-    const child = spawn(process.execPath, [join(REPO_ROOT, 'scripts', 'jev-resolve.mjs'), '--request-file', requestFile], {
-      env: childEnv(),
-      stdio: ['ignore', 'ignore', 'inherit'],
-    });
-    child.on('exit', (code) => {
-      if (pendingCapture === (undefined as never)) return;
+    void exited.then((code) => {
+      if (pendingCapture === undefined) return;
       if (code !== 0) {
         clearTimeout(timer);
         pendingCapture = undefined;
@@ -335,6 +353,8 @@ async function captureScript(id: string, point: string, state: unknown, question
       }
     });
   });
+  // The request reaches the server before the child writes its log lines and ends: wait for the exit.
+  await exited;
   keep(id, body);
 }
 
