@@ -8,7 +8,7 @@ import { readWindowsProcessTableSync } from '../platform/windows-process-table.j
 import { readLinuxBootId, readLinuxProcStat, uniquePids } from './scale-up-descendants.js';
 import { teamOmcRoot } from './state-paths.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
-import { sanitizeName } from './tmux-session.js';
+import { sanitizeName } from './team-name.js';
 
 interface OwnerGroupMember {
   pid: number;

@@ -15,7 +15,7 @@ import { join, basename, dirname, isAbsolute, win32 } from "path";
 import { tmpdir } from "os";
 import { CLI_HOME_VARIABLE_BY_PROVIDER } from "../shared/types.js";
 import { loadConfig } from "../config/loader.js";
-import { validateTeamName } from "./team-name.js";
+import { sanitizeName, validateTeamName } from "./team-name.js";
 import { readWindowsProcessRecords } from "../platform/windows-process-table.js";
 import {
   captureHerdrWorkerPane,
@@ -109,6 +109,8 @@ import { isCorePane, isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 import { coreCommand, createCoreWorkspace } from "./herdr-core.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
 import { readProviderExitError } from "./provider-exit-errors.js";
+
+export { sanitizeName };
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const execFileAsync = promisify(execFile);
@@ -2408,23 +2410,6 @@ export function validateTmux(hasTmuxContext = false): void {
         "  Windows: winget install psmux",
     );
   }
-}
-
-/** Sanitize name to prevent tmux command injection (alphanum + hyphen only) */
-export function sanitizeName(name: string): string {
-  const sanitized = name.replace(/[^a-zA-Z0-9-]/g, "");
-  if (sanitized.length === 0) {
-    throw new Error(
-      `Invalid name: "${name}" contains no valid characters (alphanumeric or hyphen)`,
-    );
-  }
-  if (sanitized.length < 2) {
-    throw new Error(
-      `Invalid name: "${name}" too short after sanitization (minimum 2 characters)`,
-    );
-  }
-  // Truncate to safe length for tmux session names
-  return sanitized.slice(0, 50);
 }
 
 /** Build session name: "omc-team-{teamName}-{workerName}" */
