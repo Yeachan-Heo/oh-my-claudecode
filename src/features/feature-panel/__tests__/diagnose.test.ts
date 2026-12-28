@@ -1134,7 +1134,7 @@ describe('diagnoseFeatureWith', () => {
       ctxWith(),
     );
     const override = problems(findings).find((finding) => finding.message.includes('overrides'));
-    expect(override?.nextStep).toBe('This session still holds the old value; start a new session.');
+    expect(override?.nextStep).toBe('This session still holds the old value; start a new session. If the old value is still there after a restart, remove it from the shell that starts Claude Code.');
   });
 
   it('says the panel does not know the hooks of a feature without hooks, when OMC_SKIP_HOOKS is set', async () => {

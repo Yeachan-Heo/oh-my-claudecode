@@ -57,7 +57,7 @@ export type Scope = { kind: 'group'; id: GroupId } | { kind: 'on' } | { kind: 'c
 
 type MenuAction =
   | { kind: 'close' }
-  | { kind: 'choose'; control: Control; to: Change['to']; mode?: string; force: boolean }
+  | { kind: 'choose'; control: Control; to: Change['to']; mode?: string; force: boolean; queue?: Control[] }
   | { kind: 'forget'; control: Control }
   /** Turns on what another change needs, then looks for the next need of the features in `queue`. */
   | { kind: 'also'; control: Control; queue: Control[] }
@@ -581,32 +581,46 @@ function propose(state: ScreenState, queue: Control[]): ScreenState {
   return state;
 }
 
-/** Notes a change. A value the panel does not know is replaced only after its own confirmation. */
-function choose(state: ScreenState, control: Control, to: Change['to'], mode: string | undefined, force: boolean): ScreenState {
+// A value held in settings.json that the panel does not know is replaced too, even when another layer (the shell) shows a known state.
+function holdsUnknown(control: Control): boolean {
+  return control.view.state === 'custom' || control.view.storedCustom === true;
+}
+
+/** Notes a change. A value the panel does not know is replaced only after its own confirmation. `queue` goes on once the change is noted. */
+function choose(state: ScreenState, control: Control, to: Change['to'], mode: string | undefined, force: boolean, queue: Control[] = [control]): ScreenState {
   const agreed = force || state.pending.get(control.key)?.force === true;
-  // A value held in settings.json that the panel does not know is replaced too, even when another layer (the shell) shows a known state.
-  const unknownStored = control.view.storedCustom === true;
-  if ((control.view.state === 'custom' || unknownStored) && !agreed) {
-    const text =
-      control.view.state === 'custom'
-        ? 'It is set to a value the panel does not know. The panel does not show that value and cannot bring it back.'
-        : 'settings.json holds a value the panel does not know. The panel does not show that value and cannot bring it back.';
-    return openMenu(state, {
-      title: `Replace the value of ${control.title}?`,
-      text: [text],
-      options: [
-        { label: 'Keep the value', action: { kind: 'close' } },
-        {
-          label: `Replace it with: ${changeText({ control, to, mode })}`,
-          action: { kind: 'choose', control, to, ...(mode === undefined ? {} : { mode }), force: true },
-        },
-      ],
-    });
-  }
+  if (holdsUnknown(control) && !agreed) return askReplace(state, control, to, mode, queue);
   // Picking the state the switch already has is no change, so nothing waits for it. Agreeing to replace a stored unknown value always changes the file.
+  const unknownStored = control.view.storedCustom === true;
   const sameAsNow = to === control.view.state && mode === control.view.mode && !unknownStored;
   const changed = sameAsNow ? forget(state, control) : put(state, control, to, mode, agreed);
-  return to === 'on' ? propose(changed, [control]) : changed;
+  return to === 'on' ? propose(changed, queue) : changed;
+}
+
+/** The question before a value the panel does not know is replaced. Agreeing goes on with `queue`. */
+function askReplace(state: ScreenState, control: Control, to: Change['to'], mode: string | undefined, queue: Control[]): ScreenState {
+  const text =
+    control.view.state === 'custom'
+      ? 'It is set to a value the panel does not know. The panel does not show that value and cannot bring it back.'
+      : 'settings.json holds a value the panel does not know. The panel does not show that value and cannot bring it back.';
+  return openMenu(state, {
+    title: `Replace the value of ${control.title}?`,
+    text: [text],
+    options: [
+      { label: 'Keep the value', action: { kind: 'close' } },
+      {
+        label: `Replace it with: ${changeText({ control, to, mode })}`,
+        action: { kind: 'choose', control, to, ...(mode === undefined ? {} : { mode }), force: true, queue },
+      },
+    ],
+  });
+}
+
+/** Turns on a switch that another change needs. A value the panel does not know is replaced only after the question of choose(). */
+function also(state: ScreenState, control: Control, queue: Control[]): ScreenState {
+  const agreed = state.pending.get(control.key)?.force === true;
+  if (holdsUnknown(control) && !agreed) return askReplace(state, control, 'on', undefined, queue);
+  return propose(put(state, control, 'on', undefined, agreed), queue);
 }
 
 const READ_ONLY = 'Read only: nothing can be changed. Fix it, then run omc features again.';
@@ -791,11 +805,11 @@ function act(state: ScreenState, action: MenuAction): Step {
     case 'close':
       return { state: closed };
     case 'choose':
-      return { state: choose(closed, action.control, action.to, action.mode, action.force) };
+      return { state: choose(closed, action.control, action.to, action.mode, action.force, action.queue) };
     case 'forget':
       return { state: forget(closed, action.control) };
     case 'also':
-      return { state: propose(put(closed, action.control, 'on', undefined, false), action.queue) };
+      return { state: also(closed, action.control, action.queue) };
     case 'review':
       return { state: review(closed) };
     case 'quit':

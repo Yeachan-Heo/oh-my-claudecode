@@ -329,7 +329,7 @@ function conflictFindings(run: Run, name: string): Finding[] {
       // A Claude Code session gets the env of settings.json when it starts, so after a change its shell still holds the old value.
       const step =
         files.shell.CLAUDECODE === '1'
-          ? 'This session still holds the old value; start a new session.'
+          ? 'This session still holds the old value; start a new session. If the old value is still there after a restart, remove it from the shell that starts Claude Code.'
           : `Remove ${name} from the shell, then start a new terminal and Claude Code session. A session that is already running keeps the value it started with.`;
       out.push(problem(`${name} is set in the shell and overrides a different value in settings.json.`, step));
     } else {
