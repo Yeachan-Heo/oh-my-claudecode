@@ -238,6 +238,12 @@ describe('session guard: careful mode for Bash', () => {
     'sudo -s -u root rm -rf build',
     "bash -c -e 'rm -rf build'",
     "bash -c -- 'rm -rf build'",
+    "trap 'rm -rf build' EXIT",
+    "trap $'\\x2d\\x2d' 'rm -rf build' EXIT",
+    "args=('rm -rf build' EXIT); trap \"${args[@]}\"",
+    "trap {'rm -rf build',EXIT}",
+    'trap "kill $(cat pid)" EXIT',
+    'trap "echo done${clean:+; rm -rf build}" EXIT',
     "env -S 'rm\\_-rf\\_build'",
     "env -S $'\\u0072m -rf build'",
     'rm --rec build',
@@ -252,7 +258,7 @@ describe('session guard: careful mode for Bash', () => {
     expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
   });
 
-  it.each(['ls -la', 'echo "rm -rf x"', 'grep "DROP TABLE" a.sql', '>/dev/null ls -la', "bash -c -e 'echo hi'", "env -S 'echo hi'", 'sqlite3 db "DELETE FROM [t] WHERE id = 1"', "cat <<'EOF'\n$(rm -rf build)\nEOF\n"])('gives no decision for %j', (command) => {
+  it.each(['ls -la', 'trap cleanup EXIT', 'trap "kill $pid" EXIT', "trap 'kill $(cat pid)' EXIT", 'trap "kill ${pid}; exit $?" EXIT', 'trap - $signals', 'trap -p "$@"', "trap -p 'rm -rf x' EXIT", 'echo "rm -rf x"', 'grep "DROP TABLE" a.sql', '>/dev/null ls -la', "bash -c -e 'echo hi'", "env -S 'echo hi'", 'sqlite3 db "DELETE FROM [t] WHERE id = 1"', "cat <<'EOF'\n$(rm -rf build)\nEOF\n"])('gives no decision for %j', (command) => {
     setState(SESSION, { careful: true, freeze: null });
     expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
   });

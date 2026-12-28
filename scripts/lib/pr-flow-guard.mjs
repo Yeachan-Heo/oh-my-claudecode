@@ -5,6 +5,7 @@
 // in the same command as one that moves HEAD or a branch. Limit: the branch is read once, from the cwd of the hook call.
 
 import { execFileSync } from 'node:child_process';
+import { trapActionIndex } from './shell-options.mjs';
 import { ansiValue, RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 
 const UNREADABLE = 'command that cannot be read';
@@ -60,7 +61,7 @@ const PUSH_SUBMODULE_CONFIG = 'a change of push.recurseSubmodules or submodule.r
 const GH_VALUE_OPTIONS = new Set(['-R', '--repo', '--hostname']);
 const SHELLS = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
 // Words that may stand before the command without being it.
-const PREFIX_WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'nice', 'timeout', 'sudo', 'xargs']);
+const PREFIX_WRAPPERS = new Set(['env', 'command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'timeout', 'sudo', 'xargs']);
 // The options of a prefix wrapper that take their value in the next word: `sudo -u root git ...` runs git, not root.
 const WRAPPER_VALUE_OPTIONS = new Map([
   ['sudo', new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-T', '-U', '--user', '--group', '--host', '--prompt', '--role', '--type', '--other-user', '--command-timeout', '--chdir'])],
@@ -348,7 +349,10 @@ function checkWords(tokens, src, ctx, out, depth) {
   if (name === 'git') checkGit(rest, ctx, out, repoWrapped);
   else if (name === 'gh') checkGh(rest, ctx, out);
   else if (name === 'eval') scanText(rest.map((w) => w.text).join(' '), ctx, out, depth + 1);
-  else if (SHELLS.has(name)) {
+  else if (name === 'trap') {
+    const action = trapActionIndex(rest.map((w) => w.text));
+    if (action !== -1) scanText(rest[action].text, ctx, out, depth + 1);
+  } else if (SHELLS.has(name)) {
     const option = rest.findIndex((w) => SHELL_TEXT_OPTION.test(w.text));
     if (option !== -1 && rest[option + 1] !== undefined) scanText(rest[option + 1].text, ctx, out, depth + 1);
   } else scanArgs(rest, ctx, out);

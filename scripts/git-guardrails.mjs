@@ -69,6 +69,7 @@ import {
   SHELL_NAMES,
   SHELL_OPTIONS,
   shellWord,
+  trapActionIndex,
   UNDECODED,
 } from './lib/shell-options.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
@@ -920,6 +921,13 @@ function commandStart(tokens) {
       break;
     }
 
+    // trap runs its first operand as a shell text when a signal arrives or the shell exits: `trap 'git push' EXIT`.
+    if (executable === 'trap') {
+      const action = trapActionIndex(tokens.slice(index + 1));
+      if (action !== -1) text = joinTexts(text, tokens[index + 1 + action]);
+      break;
+    }
+
     const spec = Object.hasOwn(GIT_WRAPPERS, executable) ? GIT_WRAPPERS[executable] : null;
     if (!spec) return { executable, index, xargs, text, replace };
     if (spec.parallel) return { executable: PARALLEL, index: index + 1, text };
@@ -1155,10 +1163,10 @@ function assignedValues(commands, inherited = new Map()) {
   return assigned;
 }
 
-// Whether a text's commands write a config source, or run a shell text that does, at any depth (sh -c, bash -c, eval, env -S). The git commands after
+// Whether a text's commands write a config source, or run a shell text that does, at any depth (sh -c, bash -c, eval, trap, env -S). The git commands after
 // it may run an alias the guard does not read, so they are refused as unknown (expandGitAliases). A text the guard cannot read is taken as writing one.
-// A text a child process runs (sh -c, bash -c, env -S) changes only that process's variables and config, so there only a git config write counts. eval runs
-// in this shell, so its assignments count. The texts are read under a budget of this check: the scan reads the same texts under its own budget and refuses
+// A text a child process runs (sh -c, bash -c, env -S) changes only that process's variables and config, so there only a git config write counts. eval and
+// trap run in this shell, so their assignments count. The texts are read under a budget of this check: the scan reads the same texts under its own budget and refuses
 // one that is too large, so a text this check cannot read (OVERSIZED) is not taken as writing a source.
 function writesConfigSource(commands) {
   const previousBudget = activeBudget;
@@ -1174,8 +1182,9 @@ function writesConfigSource(commands) {
 // assignment does not reach the commands after it.
 const IN_SHELL_WRAPPERS = new Set(['command', 'builtin', 'time']);
 
-// Whether a simple command runs an eval text in this shell: eval is its command word, and the words before it are only assignments, keywords, a { group,
-// and command, builtin or time with their options (command eval, builtin eval, time -p eval, { eval; }). Any other word before eval makes it false.
+// Whether a simple command runs an eval or trap text in this shell: eval or trap is its command word, and the words before it are only assignments,
+// keywords, a { group, and command, builtin or time with their options (command eval, builtin eval, time -p eval, { eval; }). Any other word before it
+// makes it false.
 function runsInShell(words) {
   let index = skipPrefix(words, 0);
   while (words[index] === '{' || IN_SHELL_WRAPPERS.has(words[index])) {
@@ -1184,7 +1193,7 @@ function runsInShell(words) {
     while (wrapper && index < words.length && words[index].startsWith('-')) index += 1;
     index = skipPrefix(words, index);
   }
-  return words[index] === 'eval';
+  return words[index] === 'eval' || words[index] === 'trap';
 }
 
 function writesConfigSourceAt(commands, depth, child) {
@@ -1514,7 +1523,7 @@ function shellLabel(tokens, inherited = new Map()) {
   return text === null ? null : textLabel(text, undefined, inherited);
 }
 
-// The shell text a command runs: the text of its wrappers (eval, env -S, a text option, watch) and the text of a shell's -c, joined with a
+// The shell text a command runs: the text of its wrappers (eval, trap, env -S, a text option, watch) and the text of a shell's -c, joined with a
 // newline; null when it runs no text.
 function shellCommand(tokens) {
   // A command is read once per pass: movesDirectory and the loop of destructiveCommandTargets read the same words, and a second reading would charge
