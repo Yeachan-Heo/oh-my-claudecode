@@ -592,7 +592,7 @@ const memory: GroupFile = {
       id: 'alias-resolver',
       group: 'code',
       title: 'Count workflow slash command uses',
-      summary: 'Count alias and workflow slash command uses; no alias in the registry shows a warning today.',
+      summary: 'Count alias and workflow slash command uses. No alias warns today. OMC_WORKFLOW_REGISTRY=1 turns it on too.',
       switch: { kind: 'env', env: 'OMC_ALIAS_RESOLVER_ENABLED', on: '1', off: '0', onAlso: ['true', 'on', 'enabled'], offAlso: ['false', 'off', 'disabled'] },
       whenUnset: { state: 'off' },
       effects: [

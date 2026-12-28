@@ -2401,16 +2401,22 @@ async function taskListStopReminder(data, sessionId) {
   return notes.stopReminder(open, reminder);
 }
 
-// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS): the bash slots the host no longer lists as running are freed.
-// It changes no stop decision. Fail-open.
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs): the bash slots the host no longer lists as running are freed.
+// It changes no stop decision. Fail-open. The library is imported and the limit read only when the session's state file exists: the file is
+// written only once the limit has taken a slot, and without it there is nothing to settle.
 async function reconcileBackgroundSlots(data) {
   try {
     const directory = data.cwd || data.directory || process.cwd();
-    const { backgroundTaskLimit, reconcileWithHost } = await import(pathToFileURL(join(__dirname, "lib", "background-limit.mjs")).href);
-    if (backgroundTaskLimit(directory, process.env) === null) return;
     const sessionId = data.session_id || data.sessionId;
     if (typeof sessionId !== "string" || sessionId === "") return;
-    reconcileWithHost(await resolveOmcStateRoot(directory), sessionId, data.background_tasks);
+    const omcRoot = await resolveOmcStateRoot(directory);
+    // The file the library keeps (sessionDirPath(omcRoot, sessionId, BACKGROUND_TASKS_FILE)), named here without importing the library.
+    const { sessionDirPath } = await import(pathToFileURL(join(__dirname, "lib", "agent-result-store.mjs")).href);
+    const stateFile = sessionDirPath(omcRoot, sessionId, "background-tasks.json");
+    if (stateFile === undefined || !existsSync(stateFile)) return;
+    const { backgroundTaskLimit, reconcileWithHost } = await import(pathToFileURL(join(__dirname, "lib", "background-limit.mjs")).href);
+    if (backgroundTaskLimit(directory, process.env) === null) return;
+    reconcileWithHost(omcRoot, sessionId, data.background_tasks);
   } catch { /* fail-open: the stop decision does not depend on the limit */ }
 }
 

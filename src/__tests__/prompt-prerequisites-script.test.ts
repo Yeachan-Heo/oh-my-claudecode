@@ -137,6 +137,24 @@ function preTool(
   );
 }
 
+// A PostToolUse call: the tool ran and succeeded (PostToolUse does not fire for a refused or failed call).
+function postTool(
+  sb: Sandbox,
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  extra: Record<string, string> = {},
+  sessionId = SESSION,
+  cwd = sb.project,
+): HookOutput {
+  return runScript(
+    'post-tool-verifier.mjs',
+    { hook_event_name: 'PostToolUse', session_id: sessionId, tool_name: toolName, tool_input: toolInput, tool_response: 'ok' },
+    sb,
+    extra,
+    cwd,
+  );
+}
+
 function denied(out: HookOutput): boolean {
   return out.hookSpecificOutput?.permissionDecision === 'deny';
 }
@@ -238,6 +256,44 @@ describe('prompt prerequisites on the plugin hooks', () => {
     submit(sb);
     expect(stateOf(sb)).toBeDefined();
     preTool(sb, 'Read', { file_path: 'src/notes.md' });
+    postTool(sb, 'Read', { file_path: 'src/notes.md' });
+    const out = preTool(sb, 'Edit', EDIT, OFF);
+    expect(denied(out)).toBe(false);
+    expect(stateOf(sb)).toBeUndefined();
+  });
+
+  it('does not count a Read that only reached PreToolUse', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb);
+    expect(stateOf(sb)).toBeDefined();
+    preTool(sb, 'Read', { file_path: 'src/notes.md' });
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(true);
+    expect(stateJson(stateOf(sb) as string).completed_file_paths).toEqual([]);
+  });
+
+  // read-budget (warn-then-deny): the first full Read of an over-budget file warns and runs, the next one is refused. The refused Read is never
+  // followed by PostToolUse, so it does not count the file as read.
+  it('does not count a Read that read-budget refuses', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb);
+    expect(stateOf(sb)).toBeDefined();
+    const budget = { OMC_READ_BUDGET_MAX_BYTES: '4' };
+    expect(denied(preTool(sb, 'Read', { file_path: 'src/notes.md' }, budget))).toBe(false);
+    const refused = preTool(sb, 'Read', { file_path: 'src/notes.md' }, budget);
+    expect(denied(refused)).toBe(true);
+    expect(refused.hookSpecificOutput?.permissionDecisionReason).toContain('src/notes.md');
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(true);
+    expect(stateJson(stateOf(sb) as string).completed_file_paths).toEqual([]);
+  });
+
+  it('counts a Read that read-budget let through, once PostToolUse sees it succeed', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb);
+    const budget = { OMC_READ_BUDGET_MAX_BYTES: '4' };
+    const first = preTool(sb, 'Read', { file_path: 'src/notes.md' }, budget);
+    expect(denied(first)).toBe(false);
+    expect(stateJson(stateOf(sb) as string).completed_file_paths).toEqual([]);
+    postTool(sb, 'Read', { file_path: 'src/notes.md' }, budget);
     const out = preTool(sb, 'Edit', EDIT, OFF);
     expect(denied(out)).toBe(false);
     expect(stateOf(sb)).toBeUndefined();
@@ -339,8 +395,8 @@ describe('prompt prerequisites on the plugin hooks', () => {
     submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/a.md`, `src/b.md` and `src/notes.md` before editing.\n');
     expect(stateOf(sb)).toBeDefined();
     await Promise.all([
-      runScriptAsync('pre-tool-enforcer.mjs', { hook_event_name: 'PreToolUse', session_id: SESSION, tool_name: 'Read', tool_input: { file_path: 'src/a.md' } }, sb),
-      runScriptAsync('pre-tool-enforcer.mjs', { hook_event_name: 'PreToolUse', session_id: SESSION, tool_name: 'Read', tool_input: { file_path: 'src/b.md' } }, sb),
+      runScriptAsync('post-tool-verifier.mjs', { hook_event_name: 'PostToolUse', session_id: SESSION, tool_name: 'Read', tool_input: { file_path: 'src/a.md' }, tool_response: 'ok' }, sb),
+      runScriptAsync('post-tool-verifier.mjs', { hook_event_name: 'PostToolUse', session_id: SESSION, tool_name: 'Read', tool_input: { file_path: 'src/b.md' }, tool_response: 'ok' }, sb),
     ]);
     const path = stateOf(sb);
     expect(path).toBeDefined();

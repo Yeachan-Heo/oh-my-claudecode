@@ -120,6 +120,26 @@ function userConfigFile() {
   return join(base, 'claude-omc', 'config.jsonc');
 }
 
+// Retired settings in use (they change nothing): one line from the table in dist/config/retired-keys.js, for a start in a workspace and outside
+// one. A missing build or an unreadable file names nothing. The raw user and project files and the environment are read; values are never printed.
+async function retiredSettingsNotice(directory) {
+  try {
+    const retiredKeys = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'config', 'retired-keys.js')).href);
+    const { stripJsoncComments } = await import(pathToFileURL(join(__dirname, 'lib', 'agent-model-config.mjs')).href);
+    const readJsoncFile = (path) => {
+      try { return JSON.parse(stripJsoncComments(readFileSync(path, 'utf-8'))); } catch { return null; }
+    };
+    return retiredKeys.retiredKeyNotice({
+      user: readJsoncFile(userConfigFile()),
+      project: readJsoncFile(join(directory, '.claude', 'omc.jsonc')),
+      env: process.env,
+    });
+  } catch {
+    // best-effort: a missing build names nothing
+    return null;
+  }
+}
+
 // Read JSON file safely
 function readJsonFile(path) {
   try {
@@ -2622,7 +2642,8 @@ async function main() {
         } catch { /* best-effort: session start goes on */ }
       }
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
-      const noWorkspaceMessage = boundMessages(cleanBlock([guardMessage].filter(Boolean).join('\n')));
+      const noWorkspaceRetired = await retiredSettingsNotice(rawDirectory);
+      const noWorkspaceMessage = boundMessages([cleanBlock([guardMessage].filter(Boolean).join('\n')), noWorkspaceRetired].filter(Boolean).join('\n'));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
@@ -2978,21 +2999,8 @@ async function main() {
       } catch { /* best-effort: session start goes on without the map */ }
     }
 
-    // Retired settings in use (they change nothing): one line from the table in dist/config/retired-keys.js. A missing build or an
-    // unreadable file names nothing. The raw user and project files and the environment are read; values are never printed.
-    try {
-      const retiredKeys = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'config', 'retired-keys.js')).href);
-      const { stripJsoncComments } = await import(pathToFileURL(join(__dirname, 'lib', 'agent-model-config.mjs')).href);
-      const readJsoncFile = (path) => {
-        try { return JSON.parse(stripJsoncComments(readFileSync(path, 'utf-8'))); } catch { return null; }
-      };
-      const retiredNotice = retiredKeys.retiredKeyNotice({
-        user: readJsoncFile(userConfigFile()),
-        project: readJsoncFile(join(directory, '.claude', 'omc.jsonc')),
-        env: process.env,
-      });
-      if (retiredNotice) userMessages.push(retiredNotice);
-    } catch { /* best-effort: a missing build names nothing */ }
+    const retiredNotice = await retiredSettingsNotice(directory);
+    if (retiredNotice) userMessages.push(retiredNotice);
 
     // Check HUD installation. The reminder is shown once per cause: the marker holds the cause it was shown for, and
     // a working HUD clears it, so a later breakage is reported again. It is recorded only after the output carries it.

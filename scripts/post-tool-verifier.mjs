@@ -2082,6 +2082,19 @@ async function main() {
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
 
+    // Prompt prerequisites (promptPrerequisites.enabled: true): a call that succeeded counts toward them here, not in PreToolUse. The state file
+    // of the session is checked first: without it nothing is loaded. A failure here never changes the hook's answer.
+    const prerequisiteSessionId = data.session_id || data.sessionId || '';
+    if (SESSION_ID_ALLOWLIST.test(prerequisiteSessionId)) {
+      try {
+        const prerequisiteOmcRoot = await resolveOmcStateRoot(directory);
+        if (existsSync(join(prerequisiteOmcRoot, 'state', 'sessions', prerequisiteSessionId, 'prompt-prerequisites-state.json'))) {
+          const { recordPromptPrerequisiteProgressOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'prompt-prerequisites.mjs')).href);
+          await recordPromptPrerequisiteProgressOnSuccess({ omcRoot: prerequisiteOmcRoot, directory, sessionId: prerequisiteSessionId, toolName, toolInput });
+        }
+      } catch { /* best-effort: a failed record leaves the progress as it was */ }
+    }
+
     // Repeated-failure series (on unless OMC_JEV_FAILURE_SERIES=0): a successful call of the command that started the series ends it.
     if (String(process.env.OMC_JEV_FAILURE_SERIES ?? '').trim() !== '0') {
       await clearFailureSeriesOnSuccess(directory, data.session_id || data.sessionId || process.env.OMC_SESSION_ID, toolName, maskedData.tool_input);

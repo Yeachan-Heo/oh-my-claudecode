@@ -2241,12 +2241,14 @@ Or set `OMC_MAX_BACKGROUND_TASKS=3` in the environment. The variable overrides b
 - An Agent or Task call with `run_in_background: true`.
 - An Agent or Task call with no `run_in_background` field. The host starts such a subagent in the background by default. These calls do not count when they come from inside a subagent, or while `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` is `1` or `true`. An explicit `run_in_background: true` counts in every case.
 - An Agent or Task call with `run_in_background: false` never counts.
+- A call that waits more than 60 seconds for the user's consent: its reservation expires after 60 seconds, but it still gets a running record when its response names the task.
 
 **What does not count:**
 
 - Monitor and every other tool.
 - A command moved to the background after it started. Its first call had no `run_in_background: true`.
 - A call whose response names no task id.
+- An agent resumed with `SendMessage`: `SendMessage` is not counted, so the resumed run takes no slot.
 
 **When a slot is freed:**
 
