@@ -254,6 +254,8 @@ export interface PanelModel {
   features: FeatureView[];
   /** For example an unreadable file. The panel then only reads. */
   problem?: string;
+  /** The project settings file that cannot be read, by its name in the project, for example `.claude/settings.json`. Its values are not seen. */
+  projectProblemFile?: string;
 }
 
 export interface Change {

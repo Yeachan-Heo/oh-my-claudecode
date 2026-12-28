@@ -112,11 +112,13 @@ interface Lookup {
 
 /**
  * The layers that decide a variable: the shell, the project files, the user settings. `problem` names the user settings file when it
- * cannot be read, `projectProblem` the first project file that cannot be read; neither quotes the file.
+ * cannot be read, `projectProblem` the first project file that cannot be read; neither quotes the file. `projectProblemFile` is that
+ * project file by its name in the project, `.claude/settings.json` or `.claude/settings.local.json`.
  */
 interface Layers {
   problem?: string;
   projectProblem?: string;
+  projectProblemFile?: string;
   lookup(name: string): Lookup | undefined;
   /** Every layer that sets the name, in the order they win. */
   all(name: string): Lookup[];
@@ -181,10 +183,13 @@ function layersOf(deps: PanelDeps): { session: Layers; command: Layers } {
   };
   const problem = userProblem;
   const projectProblem = local.problem ?? project.problem;
+  const projectProblemFile =
+    local.problem !== undefined ? '.claude/settings.local.json' : project.problem !== undefined ? '.claude/settings.json' : undefined;
   return {
     session: {
       problem,
       projectProblem,
+      projectProblemFile,
       lookup: (name) => allIn(name, true)[0],
       all: (name) => allIn(name, true),
       user,
@@ -753,6 +758,7 @@ function buildPanel(deps: PanelDeps): Built {
     groups: GROUPS.map((group) => ({ id: group.id, title: group.title })),
     features,
     ...(ctx.layers.problem === undefined ? {} : { problem: ctx.layers.problem }),
+    ...(ctx.layers.projectProblemFile === undefined ? {} : { projectProblemFile: ctx.layers.projectProblemFile }),
   };
   return { model, ctx };
 }
