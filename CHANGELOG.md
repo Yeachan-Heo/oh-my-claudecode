@@ -1,3 +1,11 @@
+# oh-my-claudecode v5.30.1: refresh the plugin build with the current source
+
+## Release Notes
+
+Claude Code plugin and marketplace installs now contain the build of the current source. The committed `dist/` and `bridge/` files were still the v5.24.0 build; plugin installs now ship the build of the v5.30.0 source tree.
+
+npm users already had this build: the release workflow has built the npm package from source since #5843.
+
 # oh-my-claudecode v5.30.0: treat Russian questions, register native skills, observe unresolved threads
 
 ## Release Notes
