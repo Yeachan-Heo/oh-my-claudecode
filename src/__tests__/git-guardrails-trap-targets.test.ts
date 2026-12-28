@@ -130,6 +130,7 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     `trap 'X="reset --hard"; :' EXIT; trap 'git --config-env=alias.x=X x' DEBUG; :`,
     `trap 'git --config-env=alias.x=X x' DEBUG; trap 'X="reset --hard"; :' EXIT`,
     `trap 'X="reset --hard"; :' EXIT; eval "trap 'git --config-env=alias.x=X x' DEBUG"; :`,
+    `trap 'X="reset --hard"; :' EXIT; eval "tr'ap' 'git --config-env=alias.x=X x' DEBUG"; :`,
   ])('refuses an alias in a handler that runs inside the EXIT action: %s', (traps) => {
     const command = `export X=status; ${traps}`;
     const refused = runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root);
@@ -138,8 +139,13 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(runGuard(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, dirtyRepo()).status).toBe(2);
   });
 
-  it.each(['trap X=reset EXIT', "trap 'Y=reset' DEBUG"])('allows the alias when %s cannot change its variable first', (trap) => {
+  it.each(["trap 'Y=reset' EXIT", "trap 'Y=reset' DEBUG"])('allows the alias when %s does not assign its variable', (trap) => {
     expect(runGuard(`export X=status; ${trap}; git --config-env=alias.x=X x`, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(0);
+  });
+
+  it('refuses an alias in the EXIT action that assigns its variable, next to a discard the guard can snapshot', () => {
+    const command = "export X=status; trap 'X=reset; git -C ../other --config-env=alias.x=X x --hard' EXIT; git reset --hard";
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, dirtyRepo()).status).toBe(2);
   });
 
   it('never hides a discard label the same line gives without the trap', () => {
