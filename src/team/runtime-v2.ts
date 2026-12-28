@@ -290,9 +290,11 @@ import {
 } from "./recovery-request-store.js";
 
 import {
+  isServiceOwnerGroupConfirmedStopped,
   parseRecoveryIntent,
   requestOwnerShutdown,
   resolveRuntimeCliPath,
+  retireServiceOwnerGroupUnderLock,
   startServiceOwner,
   teamRecoveryState,
   type RecoverDeadWorkerOwnerInput,
@@ -5277,6 +5279,7 @@ async function isExactDeadOrphanBootstrapCandidate(
     !bootstrap ||
     !orphan ||
     !isProcessIdentityDead(orphan) ||
+    !isServiceOwnerGroupConfirmedStopped(orphan.pid, orphan.process_started_at, orphan.service_owner_started_at) ||
     orphan.epoch !== bootstrap.predecessorEpoch ||
     orphan.nonce !== bootstrap.predecessorNonce ||
     orphan.pid !== bootstrap.predecessorPid ||
@@ -5325,7 +5328,8 @@ async function isExactDeadOrphanBootstrapCandidate(
             pid: candidate.predecessor_pid!,
             process_started_at: candidate.predecessor_process_started_at!,
           };
-    if (candidatePredecessor && !isProcessIdentityDead(candidatePredecessor))
+    if (candidatePredecessor && (!isProcessIdentityDead(candidatePredecessor)
+        || !isServiceOwnerGroupConfirmedStopped(candidatePredecessor.pid, candidatePredecessor.process_started_at)))
       return false;
     if (
       config.runtime_owner_epoch?.epoch === candidate.predecessor_epoch &&
@@ -5695,6 +5699,7 @@ async function ensureRecoveryOwner(
           predecessor.process_started_at !==
             bootstrap.predecessorProcessStartedAt ||
           !isProcessIdentityDead(predecessor) ||
+          !isServiceOwnerGroupConfirmedStopped(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at) ||
           current.config.runtime_owner_epoch?.epoch !== predecessor.epoch ||
           current.config.runtime_owner_epoch?.nonce !== predecessor.nonce ||
           current.config.active_recovery?.owner_epoch !== predecessor.epoch ||
@@ -11813,18 +11818,30 @@ async function runShutdownTeamV2(
       if (
         current.config.service_descriptor?.auto_merge_enabled &&
         current.config.lifecycle_state !== "stopped" &&
-        owner &&
-        !isProcessIdentityDead(owner)
+        owner
       ) {
-        const record = requireOwnerFence(cwd, sanitized, owner);
-        requireOwnerProcessIdentity(record, owner.pid, owner.process_started_at);
-        if (owner.pid !== process.pid) {
-          const retryLocally = record.service_owner_started_at
-            ? () => shutdownTeamV2(sanitized, cwd, { ...options, instanceId: boundInstance.instance_id })
-            : undefined;
-          return requestOwnerShutdown(boundInstance, owner, options, retryLocally);
+        if (isProcessIdentityDead(owner)) {
+          if (owner.pid === process.pid) {
+            const record = requireOwnerFence(cwd, sanitized, owner);
+            requireOwnerProcessIdentity(record, owner.pid, owner.process_started_at);
+          } else {
+            // A dead owner still owns its detached group; local cleanup starts only after it is gone.
+            const retired = await retireServiceOwnerGroupUnderLock(boundInstance, owner, false);
+            if (retired !== true) {
+              throw new Error(retired === "recovering" ? "runtime_owner_unavailable" : "shutdown_request_timeout");
+            }
+          }
+        } else {
+          const record = requireOwnerFence(cwd, sanitized, owner);
+          requireOwnerProcessIdentity(record, owner.pid, owner.process_started_at);
+          if (owner.pid !== process.pid) {
+            const retryLocally = record.service_owner_started_at
+              ? () => shutdownTeamV2(sanitized, cwd, { ...options, instanceId: boundInstance.instance_id })
+              : undefined;
+            return requestOwnerShutdown(boundInstance, owner, options, retryLocally);
+          }
+          requireOwnerProcessIdentity(record);
         }
-        requireOwnerProcessIdentity(record);
       }
       if (
         !current.config.tmux_session ||

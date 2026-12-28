@@ -1,0 +1,250 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { requestOwnerShutdown, startServiceOwner } from '../runtime-owner-client.js';
+import { createTeamInstanceBinding } from '../team-instance.js';
+import { absPath, TeamPaths } from '../state-paths.js';
+import { currentProcessStartIdentity, isProcessIdentityDead, publishOwnerEpoch } from '../team-owner-epoch.js';
+import { readRevisionedTeamConfig } from '../monitor.js';
+
+const INSTANCE_ID = '33333333-3333-4333-8333-333333333333';
+const TEAM = 'shutdown-group-team';
+
+let previousHome: string | undefined;
+let previousUserProfile: string | undefined;
+let previousOmcStateDir: string | undefined;
+
+beforeEach(() => {
+  previousHome = process.env.HOME;
+  previousUserProfile = process.env.USERPROFILE;
+  previousOmcStateDir = process.env.OMC_STATE_DIR;
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = previousUserProfile;
+  if (previousOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = previousOmcStateDir;
+});
+
+function mkdtempSync(prefix: string): string {
+  const root = createTempDir(prefix);
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
+  delete process.env.OMC_STATE_DIR;
+  return root;
+}
+
+function seedServiceTeam(cwd: string, teamName = TEAM): void {
+  const binding = createTeamInstanceBinding({ teamName, cwd, instanceId: INSTANCE_ID });
+  const reservationPath = absPath(cwd, TeamPaths.teamInstanceReservation(binding.workspace_hash, teamName));
+  mkdirSync(join(reservationPath, '..'), { recursive: true });
+  const now = new Date().toISOString();
+  const processStartedAt = currentProcessStartIdentity();
+  if (!processStartedAt) throw new Error('fixture process identity unavailable');
+  writeFileSync(reservationPath, JSON.stringify({
+    schema_version: 1,
+    kind: 'team-instance-reservation',
+    instance_id: binding.instance_id,
+    team_name: binding.team_name,
+    cwd: binding.cwd,
+    workspace_hash: binding.workspace_hash,
+    state_root: binding.state_root,
+    phase: 'active',
+    owner: { pid: process.pid, process_started_at: processStartedAt, nonce: 'fixture-owner' },
+    reservation_path: reservationPath,
+    lifecycle_lock_path: absPath(cwd, TeamPaths.recoveryLifecycleLock(binding.workspace_hash, teamName)),
+    created_at: now,
+    updated_at: now,
+  }));
+  const configPath = absPath(cwd, TeamPaths.config(teamName));
+  const manifestPath = absPath(cwd, TeamPaths.manifest(teamName));
+  mkdirSync(join(configPath, '..'), { recursive: true });
+  writeFileSync(configPath, JSON.stringify({
+    name: teamName,
+    instance_id: INSTANCE_ID,
+    task: 'owner shutdown group',
+    agent_type: 'claude',
+    worker_launch_mode: 'interactive',
+    worker_count: 0,
+    max_workers: 20,
+    workers: [],
+    created_at: now,
+    tmux_session: `${teamName}:0`,
+    next_task_id: 1,
+    state_revision: 1,
+    lifecycle_state: 'active',
+    service_descriptor: {
+      schema_version: 1,
+      service_generation: 1,
+      service_attempt_id: 'launch',
+      workspace_root: cwd,
+      leader_branch: 'feature',
+      auto_merge_enabled: true,
+      cadence_policy: 'worker-auto-commit-v1',
+    },
+  }));
+  writeFileSync(manifestPath, JSON.stringify({ schema_version: 2, instance_id: INSTANCE_ID }));
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+    },
+  }).trim();
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('waitFor timed out');
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
+function killOwnerGroup(pid: number | undefined): void {
+  if (!pid || pid <= 1) return;
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    // best-effort cleanup for a process group this test started
+  }
+}
+
+describe('service owner shutdown verifies the detached process group', () => {
+  const dirs: string[] = [];
+  const owners: number[] = [];
+
+  afterEach(() => {
+    for (const pid of owners.splice(0)) killOwnerGroup(pid);
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
+    'terminates a dead owner group with a live Git hook child before local cleanup',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-dead-hook-'));
+      dirs.push(cwd);
+      seedServiceTeam(cwd);
+      git(cwd, 'init', '-q', '-b', 'feature');
+      git(cwd, 'config', 'user.name', 'test');
+      git(cwd, 'config', 'user.email', 'test@example.invalid');
+      git(cwd, 'config', 'commit.gpgsign', 'false');
+      writeFileSync(join(cwd, '.gitignore'), '.omc/\n.claude/\n');
+      writeFileSync(join(cwd, 'leader.txt'), 'base\n');
+      git(cwd, 'add', '-A');
+      git(cwd, 'commit', '-qm', 'init');
+      git(cwd, 'checkout', '-qb', 'worker');
+      writeFileSync(join(cwd, 'worker.txt'), 'worker\n');
+      git(cwd, 'add', 'worker.txt');
+      git(cwd, 'commit', '-qm', 'worker');
+      git(cwd, 'checkout', '-q', 'feature');
+
+      const hookStarted = join(cwd, 'hook-started');
+      const hookWrote = join(cwd, 'leader-ran.txt');
+      writeFileSync(join(cwd, '.git', 'hooks', 'post-merge'), [
+        '#!/bin/sh',
+        `printf 'started\\n' > '${hookStarted}'`,
+        'sleep 1.5',
+        `printf 'ran\\n' > '${hookWrote}'`,
+        '',
+      ].join('\n'), { mode: 0o755 });
+      chmodSync(join(cwd, '.git', 'hooks', 'post-merge'), 0o755);
+
+      const ownerScript = join(cwd, 'hooked-owner.cjs');
+      writeFileSync(ownerScript, `
+        process.once('message', input => {
+          process.send(input.attemptId);
+          require('node:child_process').spawn('git', ['merge', '--no-ff', '-m', 'merge worker', 'worker'], {
+            cwd: process.cwd(), stdio: 'ignore', env: { ...process.env },
+          });
+          setTimeout(() => process.exit(0), 250);
+        });
+      `);
+      vi.stubEnv('OMC_RUNTIME_CLI_PATH', ownerScript);
+
+      const { config } = (await readRevisionedTeamConfig(TEAM, cwd))!;
+      await startServiceOwner(config, cwd, {});
+      const owner = config.runtime_owner_epoch!;
+      owners.push(owner.pid);
+      await waitFor(() => existsSync(hookStarted));
+      await waitFor(() => isProcessIdentityDead(owner));
+
+      const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+      const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+      const result = await requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)();
+
+      expect(result).toEqual({ outcome: 'cleaned' });
+      expect(retryLocally).toHaveBeenCalledTimes(1);
+      await new Promise(resolve => setTimeout(resolve, 1_800));
+      expect(existsSync(hookWrote)).toBe(false);
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
+    'allows local cleanup for a dead owner whose process group has no children',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-dead-clean-'));
+      dirs.push(cwd);
+      seedServiceTeam(cwd);
+      const ownerScript = join(cwd, 'idle-owner.cjs');
+      writeFileSync(ownerScript, `
+        process.once('message', input => { process.send(input.attemptId); setInterval(() => {}, 1000); });
+      `);
+      vi.stubEnv('OMC_RUNTIME_CLI_PATH', ownerScript);
+      const { config } = (await readRevisionedTeamConfig(TEAM, cwd))!;
+      await startServiceOwner(config, cwd, {});
+      const owner = config.runtime_owner_epoch!;
+      owners.push(owner.pid);
+      process.kill(owner.pid, 'SIGKILL');
+      await waitFor(() => isProcessIdentityDead(owner));
+
+      const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+      const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+      const result = await requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)();
+
+      expect(result).toEqual({ outcome: 'cleaned' });
+      expect(retryLocally).toHaveBeenCalledTimes(1);
+    },
+    20_000,
+  );
+
+  it('fails closed for a dead owner without a strict service-owner identity', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-no-strict-'));
+    dirs.push(cwd);
+    seedServiceTeam(cwd);
+    const start = currentProcessStartIdentity();
+    if (!start) throw new Error('fixture process identity unavailable');
+    const owner = publishOwnerEpoch(cwd, TEAM, 1, {
+      pid: 2_147_483_647,
+      processStartedAt: start.replace(/:[1-9]\d*$/, ':999999'),
+      nonce: 'legacy-owner',
+    });
+    const configPath = absPath(cwd, TeamPaths.config(TEAM));
+    const persisted = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    writeFileSync(configPath, JSON.stringify({ ...persisted, runtime_owner_epoch: owner }));
+    const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+    const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+    // A dead PID with a live process group cannot be verified without the strict token.
+    await expect(requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)())
+      .rejects.toThrow('shutdown_request_timeout');
+    expect(retryLocally).not.toHaveBeenCalled();
+  });
+});
