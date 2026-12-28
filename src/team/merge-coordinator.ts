@@ -561,15 +561,9 @@ interface PinnedMergeTarget {
   canMerge: () => boolean;
 }
 
+/** Quote one `-c` setting for GIT_CONFIG_PARAMETERS. Every Git version reads a whole quoted `key=value`; Git before 2.31 reads nothing else. */
 export function gitConfigParameterWord(text: string): string {
   return `'${text.replace(/['!]/g, char => (char === "'" ? "'\\''" : "'\\!'"))}'`;
-}
-
-/** Encode one `-c` setting the way Git exports it in GIT_CONFIG_PARAMETERS. */
-export function gitConfigEnvEntry(setting: string): string {
-  const separator = setting.indexOf('=');
-  if (separator < 0) return `${gitConfigParameterWord(setting)}=`;
-  return `${gitConfigParameterWord(setting.slice(0, separator))}=${gitConfigParameterWord(setting.slice(separator + 1))}`;
 }
 
 /**

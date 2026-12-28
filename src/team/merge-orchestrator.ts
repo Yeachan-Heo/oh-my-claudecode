@@ -67,7 +67,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { asciiLowerCase, canonicalConfigKey, checkMergeConflicts, createPostMergeSuppressedHookDir, gitConfigEnvEntry, isGitSpace, mergeConfigArgs, mergeWorkerBranch, postMergeHookConfigOverrides, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
+import { asciiLowerCase, canonicalConfigKey, checkMergeConflicts, createPostMergeSuppressedHookDir, gitConfigParameterWord, isGitSpace, mergeConfigArgs, mergeWorkerBranch, postMergeHookConfigOverrides, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -1279,7 +1279,7 @@ function configParameterEnv(configArgs: string[]): string | undefined {
     if (configArgs[index] !== '-c') continue;
     const setting = configArgs[index + 1];
     if (setting === undefined) continue;
-    entries.push(gitConfigEnvEntry(setting));
+    entries.push(gitConfigParameterWord(setting));
     index += 1;
   }
   return entries.length > 0 ? entries.join(' ') : undefined;
