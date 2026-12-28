@@ -32,9 +32,11 @@ export interface SessionCost {
   partial: boolean;
 }
 
-// A session as `omc session usage` prints it. `cost` is set only with --cost; null when the session has no usage rows.
+// A session as `omc session usage` prints it. `cost` and `hookChars` are set only with --cost; `cost` is null when the session has no usage rows.
 export interface SessionReport extends SessionUsage {
   cost?: SessionCost | null;
+  // Characters of the hook text added to the context, main and subagent records (see hookCharsOf).
+  hookChars?: number;
 }
 
 const USAGE_FIELDS: ReadonlyArray<keyof UsageTotals> = [
@@ -141,6 +143,15 @@ export function costOfSession(records: TranscriptRecord[], costOf: CostOf, provi
   return { models, subagents, providers, total, partial };
 }
 
+// Characters of the hook text that entered the context: the 'hook' entries of the records, which are never counted as usage.
+export function hookCharsOf(records: TranscriptRecord[]): number {
+  let total = 0;
+  for (const record of records) {
+    for (const entry of record.entries) if (entry.kind === 'hook') total += entry.chars;
+  }
+  return total;
+}
+
 function formatTotals(totals: UsageTotals): string {
   return `input ${totals.input_tokens}, output ${totals.output_tokens}, cache creation ${totals.cache_creation_input_tokens}, cache read ${totals.cache_read_input_tokens}`;
 }
@@ -169,6 +180,7 @@ function formatSession(session: SessionReport): string {
   if (models.length === 0 && session.subagents === null) lines.push('  no usage rows');
   for (const [model, totals] of models) lines.push(`  ${model}: ${formatTotals(totals)}`);
   if (session.subagents) lines.push(`  subagents: ${formatTotals(session.subagents)}`);
+  if (session.hookChars !== undefined) lines.push(`  hook context: ${session.hookChars} characters`);
   if (session.cost !== undefined) lines.push(...formatCost(session.cost));
   return lines.join('\n');
 }

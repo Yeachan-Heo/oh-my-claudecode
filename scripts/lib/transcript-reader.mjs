@@ -11,7 +11,8 @@
 // written by the assistant; or a system notice: promptSource system, or the interruption marker unless promptSource is typed),
 // 'notification' (task-notification envelopes in user-role text: origin task-notification, a bare envelope, or an envelope in
 // a system notice, wherever it sits in the text), 'text' (assistant text), 'thinking', 'tool_use',
-// 'tool_result', 'image', 'compaction'.
+// 'tool_result', 'image', 'compaction', 'hook' (the text a hook added to the context: a hook_success or hook_additional_context
+// attachment; `text` is that text and `chars` its length).
 // `target` of a tool_use entry is the first target field of its input, and `targetKey` names that field (file_path, path,
 // notebook_path, command, pattern, url or description); both are null for other entries.
 // `input` is the input object of a tool call; it is null on other kinds, and when the input of a call is not an object.
@@ -88,6 +89,22 @@ function resultText(content) {
     .join('\n');
 }
 
+// Attachments the host writes for hook output that enters the context.
+const HOOK_ATTACHMENT_TYPES = new Set(['hook_additional_context', 'hook_success']);
+
+export function isHookAttachment(record) {
+  return record.type === 'attachment' && isObject(record.attachment) && HOOK_ATTACHMENT_TYPES.has(record.attachment.type);
+}
+
+// The text of a hook attachment: the hook's stdout for hook_success (its content is empty in most rows), the joined strings of
+// the content list for hook_additional_context. '' when the field is missing.
+export function hookAttachmentText(record) {
+  const attachment = record.attachment;
+  if (attachment.type === 'hook_success') return typeof attachment.stdout === 'string' ? attachment.stdout : '';
+  if (!Array.isArray(attachment.content)) return '';
+  return attachment.content.filter((item) => typeof item === 'string').join('');
+}
+
 // Entries of one record (one JSONL line). The serialized tool input (`inputJson`) is kept only with `withInput`.
 export function entriesOf(record, agent = null, withInput = false) {
   const ts = typeof record.timestamp === 'string' ? record.timestamp : null;
@@ -99,6 +116,10 @@ export function entriesOf(record, agent = null, withInput = false) {
     sessionId: typeof record.sessionId === 'string' ? record.sessionId : null,
     cwd: typeof record.cwd === 'string' ? record.cwd : null,
   };
+  if (isHookAttachment(record)) {
+    const text = hookAttachmentText(record);
+    return [{ ts, role: 'system', model: null, kind: 'hook', tool: null, toolUseId: null, target: null, targetKey: null, input: null, inputJson: null, command: null, text, chars: text.length, usage: null, messageId: null, isSidechain, agent, ...host }];
+  }
   if (record.type === 'system' && record.subtype === 'compact_boundary') {
     return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, targetKey: null, input: null, inputJson: null, command: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent, ...host }];
   }

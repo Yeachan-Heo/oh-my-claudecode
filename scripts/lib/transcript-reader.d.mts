@@ -1,4 +1,4 @@
-export type TranscriptKind = 'user' | 'text' | 'thinking' | 'tool_use' | 'tool_result' | 'image' | 'compaction' | 'meta' | 'notification';
+export type TranscriptKind = 'user' | 'text' | 'thinking' | 'tool_use' | 'tool_result' | 'image' | 'compaction' | 'meta' | 'notification' | 'hook';
 
 export interface TranscriptEntry {
   ts: string | null;
@@ -84,6 +84,8 @@ export function forEachTranscriptEntry(
   visit: (entry: TranscriptEntry) => void,
   options?: { agent?: string | null; withInput?: boolean },
 ): Promise<{ skipped: number; records: number }>;
+export function isHookAttachment(record: Record<string, unknown>): boolean;
+export function hookAttachmentText(record: Record<string, unknown>): string;
 export function readBashCalls(file: string, options?: { agent?: string | null }): Promise<BashCall[]>;
 export function transcriptStats(file: string): Promise<TranscriptStats>;
 export function listTranscripts(options?: {

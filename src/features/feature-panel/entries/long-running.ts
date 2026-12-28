@@ -188,7 +188,7 @@ const features: FeatureEntry[] = [
   {
     id: 'cron',
     group: 'long-running',
-    title: 'Scheduled scripts without a model',
+    title: 'Scheduled scripts, optional model wake',
     summary: 'Run a script on a schedule and send its output to your notification channel.',
     switch: { kind: 'env', env: 'OMC_CRON', on: '1', off: '0' },
     whenUnset: { state: 'off' },
@@ -207,6 +207,16 @@ const features: FeatureEntry[] = [
         kind: 'sends-data',
         when: 'on',
         text: 'The output of each job is sent to the notification channel.',
+      },
+      {
+        kind: 'costs-money',
+        when: 'on',
+        text: 'A job added with --prompt-file starts a paid claude -p call when its script prints output, up to --max-total-usd.',
+      },
+      {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'Its prompt, the script output and the files the model reads go to the model.',
       },
       {
         kind: 'runs-program',

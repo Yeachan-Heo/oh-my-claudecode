@@ -19,7 +19,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-- [Skills (197 Total)](#skills-197-total)
+- [Skills (198 Total)](#skills-198-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -1221,6 +1221,7 @@ omc session export <id> --format md --out session.md
 - `turns` prints one line per user turn with tool calls and response characters
 - `usage` sums input, output, and cache tokens per model; a repeated message id counts once, with its last row
 - `usage --cost` adds the cost at list prices (`OMC_PRICING_FILE`, else the bundled table); it is not a bill. Each model is named with its provider from the provider profiles file: the one profile whose `models.*.id` is that model, `ambiguous` when several profiles name it, `Anthropic` for a `claude-` id that no profile names, else `unknown`. Only profile names and model ids are read, never keys. An unreadable or invalid profiles file gives `unknown` for every model and one warning; a missing file is no profiles. The cost counts the same rows as the token sums: the last row of each message id
+- `usage --cost` also prints `hook context: N characters` per session: the characters of the hook text that entered the context, counted from the `hook_success` stdout and the `hook_additional_context` strings of the session and its subagent transcripts. It is a character count, not tokens or money, and it is 0 when the session has no hook attachment. Without `--cost` the output does not change.
 - `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
 - `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
 - `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out of `timeline`, `turns`, `usage` and `compare`; `export` reads the main transcript only
@@ -2207,7 +2208,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (197 Total)
+## Skills (198 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -2356,6 +2357,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `project-journey`         | Project history report, weekly chapters and local year review from commits and owner sessions | `/oh-my-claudecode:project-journey`         |
 | `project-session-manager` | Manage isolated development environments (git worktrees + tmux)                | `/oh-my-claudecode:project-session-manager` |
 | `prompt-craft`            | Prompt-writing rules and a probe that measures how much of a tool prompt its schema implies | `/oh-my-claudecode:prompt-craft` |
+| `provider-add`            | Manual: connects a model provider (link, JSON file or local server) by preview, consent, write, proxy start and one paid smoke test; the user sets the key outside the chat | `/oh-my-claudecode:provider-add` |
 | `psm`                     | Deprecated compatibility alias for `project-session-manager`                    | `/oh-my-claudecode:psm`                     |
 | `ralph`                   | Persistence loop until verified completion                                     | `/oh-my-claudecode:ralph`                   |
 | `ralplan`                 | Consensus planning entrypoint                                                   | `/oh-my-claudecode:ralplan`                 |

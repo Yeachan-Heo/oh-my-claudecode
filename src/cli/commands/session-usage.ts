@@ -1,6 +1,6 @@
 import { readFileSync } from 'fs';
 import { parseSinceSpec } from '../../features/session-history-search/index.js';
-import { costOfSession, formatUsage, usageOf, type ProviderOf, type SessionReport } from '../../features/session-history-search/usage.js';
+import { costOfSession, formatUsage, hookCharsOf, usageOf, type ProviderOf, type SessionReport } from '../../features/session-history-search/usage.js';
 import { costOfLoaderOf } from '../../features/usage-ledger/index.js';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
 import {
@@ -17,7 +17,8 @@ export interface SessionUsageOptions extends TranscriptScope {
 }
 
 // Prints the token usage of one session (--session) or of every session in the scope, per session and model.
-// With cost, each session also gets its cost at list prices (see costOfSession) and each model its provider (see providerLookupOf).
+// With cost, each session also gets its cost at list prices (see costOfSession), the characters of the hook text added to its context
+// (see hookCharsOf) and each model its provider (see providerLookupOf).
 // Returns the exit code: 0, or 1 for an unknown session, scope or --since value.
 export async function sessionUsageCommand(options: SessionUsageOptions, logger: LoggerLike = console): Promise<number> {
   const sinceEpoch = options.since === undefined ? undefined : parseSinceSpec(options.since);
@@ -41,7 +42,7 @@ export async function sessionUsageCommand(options: SessionUsageOptions, logger: 
       const loaded = await loadTranscript(ref, subagents);
       const records = recordsOf(loaded.entries, subagents).filter((record) => inSince(record, sinceEpoch));
       const usage = usageOf(ref.sessionId, records);
-      sessions.push(priced ? { ...usage, cost: costOfSession(records, priced.costOf, priced.providerOf) } : usage);
+      sessions.push(priced ? { ...usage, hookChars: hookCharsOf(records), cost: costOfSession(records, priced.costOf, priced.providerOf) } : usage);
     }
     logger.log(options.json ? JSON.stringify({ sessions }, null, 2) : formatUsage(sessions));
     return 0;

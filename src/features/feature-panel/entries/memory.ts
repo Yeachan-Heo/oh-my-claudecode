@@ -562,6 +562,33 @@ const memory: GroupFile = {
       docs: 'docs/HOOKS.md',
     },
     {
+      id: 'memory-sync-git',
+      group: 'memory',
+      title: 'Sync memory through a git remote',
+      summary: 'Exchange memory bundles with your other devices through a git remote, using omc memory sync --git.',
+      switch: {
+        kind: 'manual',
+        howTo:
+          'No switch. Run omc memory sync --git <remote>. A held device, skill or directive exits 3 and is listed with the command that approves it; --yes approves them and the first push.',
+      },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: "This device's memory bundle is pushed to the git remote, with secrets masked; a remote of this project needs --allow-project-remote.",
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: "Keeps the sync repository under the OMC state directory and imports the other devices' bundles into the project memory.",
+        },
+      ],
+      surface: 'cli',
+      needs: [{ kind: 'program', anyOf: ['git'] }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'alias-resolver',
       group: 'code',
       title: 'Count workflow slash command uses',
