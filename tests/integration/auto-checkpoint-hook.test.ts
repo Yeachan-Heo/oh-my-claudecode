@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -11,14 +12,17 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  checkpointIdForTurn,
   createCheckpoint,
   listCheckpoints,
   recordTurnPoint,
+  recordWorkPoint,
   rollbackToCheckpoint,
+  type CheckpointEntry,
 } from '../../src/features/checkpoint/index.js';
-import { AUTO_CHECKPOINT_FILTER_NOTICE, AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn } from '../../scripts/lib/auto-checkpoint.mjs';
+import { AUTO_CHECKPOINT_FILTER_NOTICE, AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn, saveWork, WORK_POINT_FAILED_NOTICE } from '../../scripts/lib/auto-checkpoint.mjs';
 import { autoCheckpointsOn } from '../../scripts/lib/auto-checkpoint-switch.mjs';
 import { bashOnlyReads } from '../../scripts/lib/effect-guard.mjs';
 
@@ -31,6 +35,7 @@ const SWITCHES = [
   'OMC_AUTO_CHECKPOINT_DAYS',
   'OMC_AUTO_COMMIT',
   'OMC_AUTO_COMMIT_DIRTY',
+  'OMC_PRESERVE_DIRTY',
 ];
 
 const dirs: string[] = [];
@@ -128,6 +133,94 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
 
     const labels = listCheckpoints(dir).map((entry) => entry.label).sort();
     expect(labels).toEqual(['auto t1 s1/ag1: fix bug', 'auto t1 s1/main: fix bug']);
+  });
+
+  // A turn of a long run can last for hours, so its first point does not hold the work done since.
+  describe('with OMC_PRESERVE_DIRTY=1, work done later in the turn', () => {
+    async function workLostTo(command: string, env: Record<string, string>): Promise<{ dir: string; saved: CheckpointEntry[] }> {
+      const dir = gitRepo();
+      const home = tempDir('omc-auto-home-');
+      await userTurn(dir, home, env, 'fix bug', [WRITE_A]);
+      writeFileSync(join(dir, 'a.txt'), 'later work\n');
+      writeFileSync(join(dir, 'new.txt'), 'new work\n');
+      const hook = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Bash', tool_input: { command } }, dir, hookEnv(home, env));
+      expect(hook.code).toBe(0);
+      execFileSync('bash', ['-c', command], { cwd: dir, stdio: 'ignore' });
+      expect(existsSync(join(dir, 'new.txt')) && readFileSync(join(dir, 'a.txt'), 'utf8') === 'later work\n').toBe(false);
+      return { dir, saved: listCheckpoints(dir).filter((entry) => entry.label.startsWith('work ')) };
+    }
+
+    it.each([
+      'git reset -q --hard',
+      "T='git reset -q --hard'; trap \"$T\" EXIT",
+      'echo Z2l0IHJlc2V0IC0taGFyZA== | base64 -d | sh',
+      'git clean -fdq >/dev/null',
+      'rm -rf a.txt new.txt',
+    ])('can be restored after %s', async (command) => {
+      const { dir, saved } = await workLostTo(command, { OMC_PRESERVE_DIRTY: '1' });
+      expect(saved.map((entry) => entry.label)).toEqual(['work s1/main: before Bash']);
+
+      rollbackToCheckpoint(dir, saved[0].id, { force: true });
+
+      expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe('later work\n');
+      expect(readFileSync(join(dir, 'new.txt'), 'utf8')).toBe('new work\n');
+    });
+
+    it('has no point without the switch', async () => {
+      const { saved } = await workLostTo('git reset -q --hard', {});
+      expect(saved).toEqual([]);
+    });
+  });
+
+  it('with OMC_PRESERVE_DIRTY=1 adds no work point for a read or an unchanged tree, and keeps the turn point for rollback --turn', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const env = { OMC_PRESERVE_DIRTY: '1' };
+    const bash = (command: string) => ({ tool_name: 'Bash', tool_input: { command } });
+    const workPoints = () => listCheckpoints(dir).filter((entry) => entry.label.startsWith('work '));
+    await userTurn(dir, home, env, 'fix bug', [WRITE_A, bash('npm test'), bash('npm test')]);
+    expect(workPoints()).toHaveLength(1);
+
+    writeFileSync(join(dir, 'a.txt'), 'later work\n');
+    const read = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, ...bash('cat a.txt') }, dir, hookEnv(home, env));
+    expect(read.code).toBe(0);
+    expect(workPoints()).toHaveLength(1);
+
+    const run = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, ...bash('npm test') }, dir, hookEnv(home, env));
+    expect(run.code).toBe(0);
+    expect(workPoints()).toHaveLength(2);
+    expect(git(dir, ['show', `${checkpointIdForTurn(dir, 1)}:a.txt`])).toBe(git(dir, ['show', 'HEAD:a.txt']));
+  });
+
+  describe('with OMC_PRESERVE_DIRTY=1, a program call in a session without a turn in this directory', () => {
+    const labels = (dir: string) => listCheckpoints(dir).map((entry) => entry.label);
+    const make = { tool_name: 'Bash', tool_input: { command: 'make' } };
+
+    it('is recorded in a team worker, whose prompts start no turn', async () => {
+      const dir = gitRepo();
+      const env = { ...hookEnv(tempDir('omc-auto-home-'), { OMC_PRESERVE_DIRTY: '1' }), OMC_TEAM_WORKER: 't/worker-1' };
+      await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'work', cwd: dir }, dir, env);
+      writeFileSync(join(dir, 'a.txt'), 'worker\n');
+
+      await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, ...make }, dir, env);
+
+      expect(labels(dir)).toEqual(['work s1/main: before Bash']);
+      expect(git(dir, ['show', `${listCheckpoints(dir)[0].id}:a.txt`])).toBe('worker');
+    });
+
+    it('is recorded in a linked worktree the prompt did not start in', async () => {
+      const dir = gitRepo();
+      const home = tempDir('omc-auto-home-');
+      const linked = join(tempDir('omc-auto-wt-'), 'wt');
+      git(dir, ['worktree', 'add', '-q', linked]);
+      await userTurn(dir, home, { OMC_PRESERVE_DIRTY: '1' }, 'fix', []);
+      writeFileSync(join(linked, 'a.txt'), 'subagent\n');
+
+      await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', agent_id: 'ag1', cwd: linked, ...make }, linked, hookEnv(home, { OMC_PRESERVE_DIRTY: '1' }));
+
+      expect(labels(dir)).toEqual(['work s1/ag1: before Bash']);
+      expect(git(dir, ['show', `${listCheckpoints(dir)[0].id}:a.txt`])).toBe('subagent');
+    });
   });
 
   it('creates nothing while OMC_AUTO_CHECKPOINT=0', async () => {
@@ -244,6 +337,81 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
 
     expect(first).toBe(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
     expect(second).toBeUndefined();
+  });
+
+  describe('work points (OMC_PRESERVE_DIRTY=1)', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    });
+
+    function dirtyRepo() {
+      vi.stubEnv('OMC_PRESERVE_DIRTY', '1');
+      const dir = gitRepo();
+      writeFileSync(join(dir, 'a.txt'), 'later work\n');
+      return { dir, call: { sessionId: 's1', cwd: dir, stateDir: tempDir('omc-auto-state-'), toolName: 'Bash', command: 'npm test' } };
+    }
+
+    it('tells the user of every failed snapshot, and waits five minutes before the next try', async () => {
+      const { dir, call } = dirtyRepo();
+      const start = Date.now();
+      expect(await saveWork({ ...call, timeoutMs: 0 })).toContain(WORK_POINT_FAILED_NOTICE);
+      expect(await saveWork(call)).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(0);
+
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(start + 6 * 60 * 1000);
+      expect(await saveWork({ ...call, timeoutMs: 0 })).toContain(WORK_POINT_FAILED_NOTICE);
+      clock.mockReturnValue(start + 12 * 60 * 1000);
+      expect(await saveWork(call)).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(1);
+    });
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('tells the user when a file git cannot read stops the snapshot', async () => {
+      const { dir, call } = dirtyRepo();
+      writeFileSync(join(dir, 'locked.bin'), 'x');
+      chmodSync(join(dir, 'locked.bin'), 0o000);
+      expect(await saveWork(call)).toContain('locked.bin');
+    });
+
+    it.each(['Monitor', 'mcp__t__sandbox_run', 'mcp__plugin_oh-my-claudecode_t__sandbox_batch'])('covers %s', async (toolName) => {
+      const { dir, call } = dirtyRepo();
+      await saveWork({ ...call, toolName });
+      expect(listCheckpoints(dir)).toHaveLength(1);
+    });
+
+    it('keeps the command, which can hold a secret, out of the stored label', async () => {
+      const { dir, call } = dirtyRepo();
+      await saveWork({ ...call, command: 'docker login -u me -p hunter2 reg.example' });
+      expect(listCheckpoints(dir)).toHaveLength(1);
+      expect(git(dir, ['for-each-ref', '--format=%(contents)', 'refs/omc'])).not.toContain('hunter2');
+    });
+
+    it('writes no point for the unchanged trees of two worktrees that take turns, and a new one once the old point is an hour old', () => {
+      const { dir } = dirtyRepo();
+      const linked = join(tempDir('omc-auto-wt-'), 'wt');
+      git(dir, ['worktree', 'add', '-q', linked]);
+      for (let round = 0; round < 3; round++) for (const cwd of [dir, linked]) recordWorkPoint(cwd, 'work s1/main: before Bash');
+      expect(listCheckpoints(dir)).toHaveLength(2);
+
+      const later = Date.now() + 61 * 60 * 1000;
+      vi.spyOn(Date, 'now').mockReturnValue(later);
+      recordWorkPoint(dir, 'work s1/main: before Bash');
+      expect(listCheckpoints(dir)).toHaveLength(3);
+    });
+
+    it('prunes old work points and never a checkpoint the user labelled "work ..."', () => {
+      const { dir } = dirtyRepo();
+      createCheckpoint(dir, 'work in progress before refactor');
+      recordWorkPoint(dir, 'work s1/main: before Bash');
+      const later = Date.now() + 8 * 24 * 60 * 60 * 1000;
+      vi.spyOn(Date, 'now').mockReturnValue(later);
+      // git reads the real clock, so this point is as old as the others; pruning keeps the newest of them.
+      recordWorkPoint(dir, 'work s1/main: before Monitor');
+
+      const labels = listCheckpoints(dir).map((entry) => entry.label);
+      expect(labels).toContain('work in progress before refactor');
+      expect(labels.filter((label) => label.startsWith('work s1/'))).toHaveLength(1);
+    });
   });
 
   it('undoes a subagent rewrite of a file and keeps a later edit of the user in another file', async () => {
