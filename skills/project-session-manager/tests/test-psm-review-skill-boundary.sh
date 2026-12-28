@@ -555,7 +555,9 @@ assert_contains "absolute filter: the result is a created record" "created|" "$o
 echo ""
 echo "=== an interpreter that runs a relative script is refused; an ordinary filter is not ==="
 
-for command in "sh smudge.sh" "python3 filter.py"; do
+# The filters with an inline program or an option operand can load a file of the PR tree as well.
+for command in "sh smudge.sh" "python3 filter.py" "python3 -c 'import json'" "python3 -m filter" "sh -c 'sh smudge.sh'" \
+    "perl -I lib -MFoo /opt/filter.pl" "node -r preload /opt/filter.js" "node --env-file env /opt/filter.js"; do
     case_dir="$(new_case "interpreter-${command// /-}")"
     make_pr_repo "$case_dir"
     git -C "${case_dir}/local" config filter.rel.smudge "$command"

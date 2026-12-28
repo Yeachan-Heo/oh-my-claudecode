@@ -13,6 +13,23 @@ const SESSION = 'off-record-start';
 const SETTLE_MS = 2000;
 
 /**
+ * Detached children (such as the update cache refresh) can still write under the root while it is removed.
+ * rmSync's own maxRetries repeats only the rmdir, so a file added meanwhile needs the whole removal again.
+ */
+async function removeRoot(path: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(path, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      if (attempt >= 25 || !['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(code)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+  }
+}
+
+/**
  * SessionStart of an off-record session sends nothing: no registry request (update check), no
  * notification child, no reply listener. Everything runs against a local registry and fake plugin files; no test
  * touches the network.
@@ -81,11 +98,11 @@ describe('session-start.mjs off-record session', () => {
     registryBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     registry?.closeAllConnections();
     registry?.close();
     registry = null;
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await removeRoot(root);
   });
 
   function hookEnv(switchOn: boolean): NodeJS.ProcessEnv {

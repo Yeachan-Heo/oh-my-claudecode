@@ -65,6 +65,46 @@ describe('session end: agent replay logs of other sessions', () => {
   });
 });
 
+describe('session end: image source records of other sessions', () => {
+  let tmpRoot: string;
+  let sessionRecords: { A: string; B: string };
+
+  beforeEach(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-session-end-image-source-'));
+    vi.stubEnv('HOME', tmpRoot);
+    vi.stubEnv('USERPROFILE', tmpRoot);
+    const stateDir = path.join(tmpRoot, '.omc', 'state', 'sessions');
+    const record = 'image-source-0123456789ab-state.json';
+    sessionRecords = {
+      A: path.join(stateDir, 'session-A', record),
+      B: path.join(stateDir, 'session-B', record),
+    };
+    fs.mkdirSync(path.dirname(sessionRecords.A), { recursive: true });
+    fs.mkdirSync(path.dirname(sessionRecords.B), { recursive: true });
+    fs.writeFileSync(sessionRecords.A, '{}');
+    fs.writeFileSync(sessionRecords.B, '{}');
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  });
+
+  it('removes the ending session record and keeps another session record', () => {
+    cleanupTransientState(tmpRoot, 'session-A');
+
+    expect(fs.existsSync(sessionRecords.A)).toBe(false);
+    expect(fs.existsSync(sessionRecords.B)).toBe(true);
+  });
+
+  it('keeps every session record when no endingSessionId is given', () => {
+    cleanupTransientState(tmpRoot);
+
+    expect(fs.existsSync(sessionRecords.A)).toBe(true);
+    expect(fs.existsSync(sessionRecords.B)).toBe(true);
+  });
+});
+
 describe('cleanupMissionState: session id matching', () => {
   let tmpRoot: string;
   let missionFile: string;

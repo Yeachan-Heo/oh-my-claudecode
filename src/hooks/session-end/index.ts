@@ -440,6 +440,8 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
         // Finalize gate markers: the armed session marker and its per-HEAD block counter.
         /^finalize-required\.json$/,
         /^finalize-gate\.json$/,
+        // Source of a downscaled Read (scripts/lib/png-resize.mjs) that failed, so PostToolUse never took it.
+        /^image-source-[0-9a-f]{12}-state\.json$/,
       ];
       // Directories of the ending session only: the pending subagent questions (scripts/lib/subagent-need.mjs), one file per
       // agent. These are removed with their contents; the file patterns above remove files only.

@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { downscaledCopyPath, imageMaxPx } from './lib/png-resize.mjs';
+import { downscaledCopyPath, downscaledSourceStateName, imageMaxPx, isDownscaleSource, takeDownscaledSource } from './lib/png-resize.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { isTddWriteCall, isTestCommand, readTddRules, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -1618,19 +1618,19 @@ function readInputBeforeSkeleton(toolInput, directory, omcRoot) {
 }
 
 // OMC_IMAGE_DOWNSCALE: a Read of a large PNG runs on its copy in <state>/images (PreToolUse updatedInput), and PostToolUse gets the copy's path.
-// The copy's name is the hash of the bound and the bytes it was made from (downscaledCopyPath), so the copy of a required PNG is the path that
-// its current bytes give. A path not directly in that directory is returned as it is, and the required files are read only for such a path.
-function readInputBeforeImageCopy(toolInput, directory, omcRoot, requiredPngFiles) {
+// PreToolUse remembers the source path of each rewrite beside the copy, so a copy counts for the file that Read was made from. The source still
+// has to be a downscale source of at most MAX_SOURCE_BYTES and still hash to the copy: a picture changed after the read does not count.
+async function readInputBeforeImageCopy(toolInput, directory, omcRoot, sessionId, toolUseId) {
   if (typeof toolInput?.file_path !== 'string') return toolInput;
   const file = resolve(directory, toolInput.file_path);
   const stateDir = resolve(omcRoot, 'state');
   if (dirname(file) !== join(stateDir, 'images')) return toolInput;
-  const maxPx = imageMaxPx(process.env.OMC_IMAGE_MAX_PX);
-  for (const path of requiredPngFiles) {
-    try {
-      if (downscaledCopyPath(stateDir, readFileSync(path), maxPx) === file) return { ...toolInput, file_path: path };
-    } catch { /* a required file that cannot be read is no source of this copy */ }
-  }
+  const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(toolUseId), sessionId, { omcRoot });
+  const source = takeDownscaledSource(sessionScopedPath, file);
+  if (!source || !isDownscaleSource(source)) return toolInput;
+  try {
+    if (downscaledCopyPath(stateDir, readFileSync(source), imageMaxPx(process.env.OMC_IMAGE_MAX_PX)) === file) return { ...toolInput, file_path: source };
+  } catch { /* a source that cannot be read is no source of this copy */ }
   return toolInput;
 }
 
@@ -2124,9 +2124,8 @@ async function main() {
         const prerequisiteOmcRoot = await resolveOmcStateRoot(directory);
         const { sessionScopedPath: prerequisiteStatePath } = await resolveSessionStatePathsForHook(directory, 'prompt-prerequisites', prerequisiteSessionId, { omcRoot: prerequisiteOmcRoot });
         if (prerequisiteStatePath && existsSync(prerequisiteStatePath)) {
-          const { recordPromptPrerequisiteProgressOnSuccess, requiredPngFilesOf } = await import(pathToFileURL(join(__dirname, 'lib', 'prompt-prerequisites.mjs')).href);
-          const requiredPngFiles = await requiredPngFilesOf({ omcRoot: prerequisiteOmcRoot, directory, sessionId: prerequisiteSessionId });
-          const readInput = readInputBeforeImageCopy(readInputBeforeSkeleton(toolInput, directory, prerequisiteOmcRoot), directory, prerequisiteOmcRoot, requiredPngFiles);
+          const { recordPromptPrerequisiteProgressOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'prompt-prerequisites.mjs')).href);
+          const readInput = await readInputBeforeImageCopy(readInputBeforeSkeleton(toolInput, directory, prerequisiteOmcRoot), directory, prerequisiteOmcRoot, prerequisiteSessionId, data.tool_use_id || data.toolUseId);
           await recordPromptPrerequisiteProgressOnSuccess({ omcRoot: prerequisiteOmcRoot, directory, sessionId: prerequisiteSessionId, toolName, toolInput: readInput });
         }
       } catch { /* best-effort: a failed record leaves the progress as it was */ }
