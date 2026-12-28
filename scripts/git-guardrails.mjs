@@ -1171,19 +1171,27 @@ function assignedValues(commands, inherited = new Map()) {
 }
 
 // The variables that a trap action assigns before the shell exits: a DEBUG action runs before each command after it, and a signal can arrive at any time.
-// An action for EXIT alone runs after the last command and changes nothing that a command of the text reads.
+// An action for EXIT alone runs after the last command, so only another handler can read what it assigns: a DEBUG action also runs before each command of
+// the EXIT action. Its assignments are left out only when the text sets no other handler; any other word that holds "trap" (eval "trap ...") may set one.
 function handlerAssignedNames(commands) {
   const previousBudget = activeBudget;
   activeBudget = freshBudget();
   try {
-    return commands.flatMap((words) => {
+    const actions = [];
+    let onlyExit = true;
+    for (const words of commands) {
       const command = commandStart(words);
-      if (!command?.trap) return [];
+      if (!command?.trap) {
+        if (words.some((word) => word.includes('trap'))) onlyExit = false;
+        continue;
+      }
       const args = words.slice(command.index + 1);
       const signals = args.slice(trapActionIndex(args) + 1);
-      if (signals.every((signal) => /^(?:(?:SIG)?EXIT|0)$/i.test(signal))) return [];
-      return shellCommands(command.text).flatMap(assigningWords).map((word) => assignmentOf(word).name);
-    });
+      if (command.text.includes('trap') || !signals.every((signal) => /^(?:(?:SIG)?EXIT|0)$/i.test(signal))) onlyExit = false;
+      actions.push(command.text);
+    }
+    if (onlyExit) return [];
+    return actions.flatMap((text) => shellCommands(text).flatMap(assigningWords).map((word) => assignmentOf(word).name));
   } finally {
     activeBudget = previousBudget;
   }
