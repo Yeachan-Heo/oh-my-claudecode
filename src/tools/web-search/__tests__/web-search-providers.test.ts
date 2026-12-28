@@ -51,6 +51,7 @@ describe('web_search with Perplexity', () => {
     expect(calls[0].url).toBe('https://api.perplexity.ai/search');
     expect(calls[0].init.method).toBe('POST');
     expect(calls[0].init.headers?.Authorization).toBe('Bearer pk');
+    expect(calls[0].init.headers?.['X-Pplx-Integration']).toBe('oh-my-claudecode');
     expect(JSON.parse(calls[0].init.body ?? '{}')).toEqual({ query: 'q', max_results: 5 });
     expect(rowsOf(result)).toEqual([
       { kind: 'results', title: 'P', url: 'https://p.example/a', snippet: 'pa', published: '2026-06-10' },
