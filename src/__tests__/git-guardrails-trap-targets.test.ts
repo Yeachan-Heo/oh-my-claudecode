@@ -166,9 +166,14 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 30_000);
 
-  it.each(['git x;', 'HOME=/x git x;'])('refuses a reset in time after 2,000 times %s next to a trap action that assigns 8,000 variables', (call) => {
-    const action = Array.from({ length: 8_000 }, (_, index) => `X${index}=;`).join('');
-    const command = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=x; trap '${action}' EXIT; ${call.repeat(2_000)} git reset --hard`;
+  it.each([
+    ['git x;', 2_000, 8_000],
+    ['HOME=/x git x;', 2_000, 8_000],
+    ['sg;', 24_000, 12_000],
+    ['X=1 sg;', 12_000, 12_000],
+  ])('refuses a reset in time after many times %s next to a trap action that assigns many variables', (call, calls, variables) => {
+    const action = Array.from({ length: variables }, (_, index) => `X${index}=;`).join('');
+    const command = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=x; trap '${action}' EXIT; ${call.repeat(calls)} git reset --hard`;
     const started = Date.now();
     expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
     expect(Date.now() - started).toBeLessThan(10_000);
@@ -176,7 +181,10 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
 
   it.each([
     ['a here-document that is only data', 'cat', 0],
+    ['a here-document of a command with the argument source', 'echo source', 0],
     ['a here-document the action sources', '. /dev/stdin', 2],
+    ['a here-document the action sources in a group', '{ builtin source /dev/stdin; }', 2],
+    ['a here-document the action sources in a function', 'function f { . /dev/stdin; }; f', 2],
   ])('reads %s in an EXIT action', (_name, reader, status) => {
     const command = `export X=status\ntrap '${reader} <<E\nX=reset\nE\n' EXIT\ngit --config-env=alias.x=X x`;
     expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(status);

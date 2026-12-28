@@ -121,6 +121,12 @@ function chargeScan(words) {
   activeBudget.scan -= words;
   return activeBudget.scan >= 0;
 }
+// Charges a copy of the inherited variables to the budget of the pass, at about the cost of serializing them; false once it is spent.
+function chargeInherited(variables) {
+  if (activeBudget === null) return true;
+  activeBudget.inherited -= variables * 10;
+  return activeBudget.inherited >= 0;
+}
 // The time budget of all the snapshots of one command line, shared by its targets (the default of preserveDirtyWorktree for one snapshot).
 const LINE_BUDGET_MS = 15000;
 // A shell text that exceeds MAX_SHELL_TEXT: refused rather than allocated unboundedly.
@@ -1172,8 +1178,13 @@ function assigningWords(words) {
 
 // The variables a command text assigns: each assigning word of its commands (see assigningWords). A name given more than once
 // keeps every value, since the value in effect is not known. The values the text inherits (of the text a shell runs) come first.
+// A text that assigns nothing gets the inherited map itself, so many such commands do not copy it each time.
 function assignedValues(commands, inherited = new Map()) {
-  const assigned = new Map(inherited);
+  let assigned = inherited;
+  const assign = (name, values) => {
+    if (assigned === inherited) assigned = new Map(inherited);
+    assigned.set(name, values);
+  };
   for (const words of commands) {
     for (const word of assigningWords(words)) {
       const { name, value, append } = assignmentOf(word);
@@ -1183,12 +1194,12 @@ function assignedValues(commands, inherited = new Map()) {
       const known = append ? UNDECODED + value : value;
       // The same assignment read twice (the words of a command, and again through the inherited assignments that hold them) is one value.
       const values = assigned.get(name) ?? [];
-      if (!values.includes(known)) assigned.set(name, [...values, known]);
+      if (!values.includes(known)) assign(name, [...values, known]);
     }
   }
   // Whether a handler ran before the git command is not known, so its value is stored as unknown, like an append.
-  for (const name of new Set(handlerAssignedNames(commands))) assigned.set(name, [...(assigned.get(name) ?? []), UNDECODED]);
-  if (writesConfigSource(commands)) assigned.set(CONFIG_WRITTEN, ['']);
+  for (const name of new Set(handlerAssignedNames(commands))) assign(name, [...(assigned.get(name) ?? []), UNDECODED]);
+  if (writesConfigSource(commands)) assign(CONFIG_WRITTEN, ['']);
   return assigned;
 }
 
@@ -1212,7 +1223,7 @@ function handlerAssignedNames(commands) {
 function actionCommands(text) {
   const parsed = tokenizeBash(text);
   const commands = parsedSubcommands(text, parsed.tokens, parsed.heredocs);
-  return parsed.errors.length > 0 || commands.some((words) => words.includes('.') || words.includes('source')) ? shellCommands(text) : commands;
+  return parsed.errors.length > 0 || commands.some(sourcesFile) ? shellCommands(text) : commands;
 }
 
 // Whether a text's commands write a config source, or run a shell text that does, at any depth (sh -c, bash -c, eval, trap, env -S). The git commands after
@@ -1238,6 +1249,17 @@ const IN_SHELL_WRAPPERS = new Set(['command', 'builtin', 'time']);
 // keywords, a { group, and command, builtin or time with their options (command eval, builtin eval, time -p eval, { eval; }). Any other word before it
 // makes it false.
 function runsInShell(words) {
+  const word = inShellCommandWord(words);
+  return word === 'eval' || word === 'trap';
+}
+
+// Whether a simple command sources a file: . or source is its command word, not an argument (echo source).
+function sourcesFile(words) {
+  const word = inShellCommandWord(words[0] === 'function' ? words.slice(2) : words);
+  return word === '.' || word === 'source';
+}
+
+function inShellCommandWord(words) {
   let index = skipPrefix(words, 0);
   while (words[index] === '{' || IN_SHELL_WRAPPERS.has(words[index])) {
     const wrapper = words[index] !== '{';
@@ -1245,7 +1267,7 @@ function runsInShell(words) {
     while (wrapper && index < words.length && words[index].startsWith('-')) index += 1;
     index = skipPrefix(words, index);
   }
-  return words[index] === 'eval' || words[index] === 'trap';
+  return words[index];
 }
 
 function writesConfigSourceAt(commands, depth, child) {
@@ -1439,6 +1461,7 @@ function omcInvocation(tokens, command) {
 function scanLabel(tokens, from, inherited = new Map()) {
   // The assignments of the text (inherited) and of the scanning command itself: a git command the wrapper runs reads the aliases they define.
   const assigned = ownAssigned(tokens, assignedValues([tokens], inherited));
+  if (assigned !== inherited && !chargeInherited(inherited.size)) return OVERSIZED_LABEL;
   for (let j = from; j < tokens.length; j += 1) {
     const word = tokens[j];
     if (word.includes(UNDECODED)) return UNDECODED_LABEL;
