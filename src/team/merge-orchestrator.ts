@@ -166,7 +166,7 @@ const REBASE_PHASE_NAMES = new Set([
 // the action, so any `(<phase>):` text that follows is an ordinary commit or operation subject.
 const STANDARD_REFLOG_ACTION_PREFIX = /^(?:commit|merge|checkout|reset|clone|pull|push|branch|tag|stash|am|apply|cherry-pick|revert|fast-forward|bisect|notes|fetch|gc|filter-branch)(?: \([^()]*\))?(?: .*)?$/;
 
-type RebaseReflogPhase = 'start' | 'abort' | 'finish' | 'reset' | 'other' | 'ambiguous' | 'none';
+type RebaseReflogPhase = 'start' | 'abort' | 'reset' | 'other' | 'ambiguous' | 'none';
 
 function parseRebaseReflogPhase(message: string): RebaseReflogPhase {
   const colon = message.indexOf(':');
@@ -180,7 +180,6 @@ function parseRebaseReflogPhase(message: string): RebaseReflogPhase {
     if (phase === 'start') return text.startsWith(' checkout ') ? 'start' : 'ambiguous';
     // The text differs between Git versions ("returning to <ref>", older "updating HEAD").
     if (phase === 'abort') return 'abort';
-    if (phase === 'finish') return 'finish';
     if (REBASE_PHASE_NAMES.has(phase)) return 'other';
     // Standard actions such as `commit (amend): ...` end in a parenthetical before the colon.
     return STANDARD_REFLOG_ACTION_PREFIX.test(prefix) ? 'none' : 'ambiguous';
@@ -882,49 +881,30 @@ export async function startMergeOrchestrator(
     if (entries.length === 0) return undefined;
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
     if (boundary < 0) return undefined;
-    const attempts: Array<{
-      startedFrom: string;
-      target: string;
-      aborted: boolean;
-      finished: boolean;
-      rewritten: string[];
-      resetBack: boolean;
-    }> = [];
+    const attempts: Array<{ startedFrom: string; target: string; aborted: boolean; headsSinceReset?: string[] }> = [];
     for (const entry of entries.slice(boundary)) {
       const latest = attempts[attempts.length - 1];
       const phase = parseRebaseReflogPhase(entry.message);
       if (phase === 'ambiguous') return undefined;
+      for (const attempt of attempts) attempt.headsSinceReset?.push(entry.newSha);
       if (phase === 'start') {
-        attempts.push({
-          startedFrom: entry.oldSha,
-          target: entry.newSha,
-          aborted: false,
-          finished: false,
-          rewritten: [],
-          resetBack: false,
-        });
-      } else if (phase === 'abort') {
-        if (latest) {
-          latest.finished = true;
-          if (entry.newSha === latest.startedFrom) latest.aborted = true;
-        }
-      } else if (phase === 'finish') {
-        if (latest) latest.finished = true;
+        attempts.push({ startedFrom: entry.oldSha, target: entry.newSha, aborted: false });
+      } else if (phase === 'abort' && latest && entry.newSha === latest.startedFrom) {
+        latest.aborted = true;
       } else if (phase === 'reset') {
-        if (latest) latest.finished = true;
         for (const attempt of attempts) {
-          if (attempt.startedFrom === entry.newSha) attempt.resetBack = true;
+          if (attempt.startedFrom === entry.newSha) attempt.headsSinceReset = [];
         }
-      } else if (latest && !latest.finished && entry.newSha !== entry.oldSha && entry.newSha !== latest.target) {
-        // Any commit the attempt created (picks, continues, or manual resolution commits).
-        latest.rewritten.push(entry.newSha);
       }
     }
     try {
-      const discarded = (attempt: typeof attempts[number]): boolean =>
-        attempt.aborted
-        || (attempt.resetBack && attempt.rewritten.every(commit => !isAncestor(commit, workerSha)));
-      const targets = attempts.filter((attempt) => !discarded(attempt)).map((attempt) => attempt.target);
+      // Everything an attempt rewrote descends from its target. A reset to the attempt's start
+      // discarded it only if HEAD never contained that target again: a later rebase could have
+      // copied its commits under new names.
+      const targets = attempts
+        .filter(({ aborted, headsSinceReset, target }) => !aborted
+          && (!headsSinceReset || [...headsSinceReset, workerSha].some((head) => isAncestor(target, head))))
+        .map((attempt) => attempt.target);
       if (targets.length === 0 && !isAncestor(originalSha, workerSha)) return undefined;
       let allInLeader = true;
       for (const target of targets) {

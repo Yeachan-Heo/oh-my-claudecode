@@ -318,12 +318,16 @@ describe('auto-merge rebase target proof', () => {
     expect(isAncestor(repoRoot, foreign, rebasedWorker2Sha)).toBe(false);
   }, 30_000);
 
-  it('keeps a foreign rebase target when reset moved anywhere but the attempt start', async () => {
+  it.each([
+    ['directly', false],
+    ['after returning to the attempt start', true],
+  ])('keeps a foreign rebase target when reset moved onto it %s', async (_name, returnFirst) => {
     const teamName = `rebase-reset-elsewhere-${randomUUID().slice(0, 12)}`;
-    const { repoRoot, base, handle } = await setupFanOut(teamName);
+    const { repoRoot, base, handle, worker2Sha } = await setupFanOut(teamName);
     const foreign = createForeignCommit(repoRoot, base, 'foreign.txt', 'foreign\n');
     const worker2Wt = fixture.workers[1].worktreePath;
     git(worker2Wt, 'rebase', foreign);
+    if (returnFirst) git(worker2Wt, 'reset', '--hard', worker2Sha);
     // Reset onto the foreign target itself, not the attempt's original worker tip.
     git(worker2Wt, 'reset', '--hard', foreign);
 
