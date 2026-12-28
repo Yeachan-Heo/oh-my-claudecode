@@ -879,6 +879,22 @@ function getSessionModelId() {
   return [process.env.CLAUDE_MODEL, process.env.ANTHROPIC_MODEL].map((v) => (v || '').trim()).find(Boolean) || '';
 }
 
+// Mirrors isNonClaudeModelName, isProviderSpecificModelId and CLAUDE_NAMES in scripts/lib/provider-env-helpers.mjs: change them together.
+const CLAUDE_MODEL_NAMES = new Set(['sonnet', 'opus', 'haiku', 'fable', 'opusplan', 'default', 'best']);
+function isProviderSpecificModelId(modelId) {
+  if (/^((us|eu|ap|apac|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) return true;
+  if (/^arn:aws(-[^:]+)?:bedrock:/i.test(modelId)) return true;
+  if (modelId.toLowerCase().startsWith('vertex_ai/')) return true;
+  return false;
+}
+function isNonClaudeModelName(value) {
+  const name = String(value).trim().replace(/\[\d+[mk]\]$/i, '');
+  if (!name) return false;
+  if (isProviderSpecificModelId(name)) return true;
+  const lower = name.toLowerCase();
+  return !lower.includes('claude') && !CLAUDE_MODEL_NAMES.has(lower);
+}
+
 function isBedrockSession() {
   if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_BEDROCK)) return true;
   const modelId = getSessionModelId();
@@ -938,8 +954,7 @@ async function shouldEmitModelRoutingOverride(directory) {
 
   if (isBedrockSession() || isVertexSession()) return true;
 
-  const modelId = getSessionModelId();
-  if (modelId && !modelId.toLowerCase().includes('claude')) return true;
+  if (isNonClaudeModelName(getSessionModelId())) return true;
 
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
   if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;

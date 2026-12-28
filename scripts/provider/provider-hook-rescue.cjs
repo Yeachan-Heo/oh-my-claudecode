@@ -17,7 +17,7 @@
 // State: <stateDir>/tasks/<key>/counter.json (key: OMC_PROVIDER_TASK_ID or session-<session_id>); the question of a consultation is <stateDir>/rescue/<signature>.question.txt.
 // Events log: <stateDir>/rescue/rescue.jsonl (no command text and no secrets; the error line in a denial passes through mask).
 // Circuit breaker: three consecutive denials of this gate release it for the rest of the session (a breaker row, once). The park is final
-// and is not subject to the breaker.
+// in the state, but the breaker check comes before the park denial: once the breaker has released the gate, a park does not deny check runs.
 // Safety: errors of the hook itself end with exit 0 and no decision. A time signal is not used.
 const { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { createHash } = require('node:crypto');

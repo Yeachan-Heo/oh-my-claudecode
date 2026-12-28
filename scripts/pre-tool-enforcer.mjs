@@ -50,7 +50,7 @@ import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, recordJevApplie
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
 import { agentLimit, agentPoolActive, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
 import { formatSpendReason, invalidCeilingsOf, measureSpend, spendMode, spendPolicy, spendReason } from './lib/spend-admission.mjs';
-import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { isNonClaudeModelName, isProviderSpecificModelId, isTransparentLoopbackProxyUrl, isTruthyProviderFlag, TIER_ALIASES } from './lib/provider-env-helpers.mjs';
 import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, jevLogContextOf, resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -86,14 +86,6 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
-// Inlined from src/config/models.ts — avoids a dist/ import so the hook works
-// before a build and stays consistent with the TypeScript source.
-function isProviderSpecificModelId(modelId) {
-  if (/^((us|eu|ap|apac|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) return true;
-  if (/^arn:aws(-[^:]+)?:bedrock:/i.test(modelId)) return true;
-  if (modelId.toLowerCase().startsWith('vertex_ai/')) return true;
-  return false;
-}
 function hasExtendedContextSuffix(modelId) {
   return /\[\d+[mk]\]$/i.test(modelId);
 }
@@ -201,16 +193,6 @@ function isAccountPoolGateway(baseUrl) {
     return false;
   }
 }
-// A model name is not Claude's when it is a provider-specific ID (Bedrock, Vertex) or does not
-// contain "claude" and is not a native alias. The value is trimmed, a context suffix ([1m],
-// [200k]) is dropped and the case is ignored; a blank value is not a name.
-function isNonClaudeModelName(value) {
-  const name = String(value).trim().replace(/\[\d+[mk]\]$/i, '');
-  if (!name) return false;
-  if (isProviderSpecificModelId(name)) return true;
-  const lower = name.toLowerCase();
-  return !lower.includes('claude') && !CLAUDE_NAMES.has(lower);
-}
 // The model values that identify the provider: the first non-blank of CLAUDE_MODEL and
 // ANTHROPIC_MODEL; with neither, the first non-blank native default of each tier
 // (CLAUDE_CODE_BEDROCK_<TIER>_MODEL, then ANTHROPIC_DEFAULT_<TIER>_MODEL).
@@ -239,9 +221,6 @@ function acceptsProxyAnthropicDefaultTierValue(key, value, forNamedGate = false)
     && isNonClaudeProviderEnv(forNamedGate)
     && !isCloudProviderEnv(forNamedGate);
 }
-const TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable']);
-// Claude's own names for the non-Claude test: the tier aliases plus Claude Code's opusplan, default and best.
-const CLAUDE_NAMES = new Set([...TIER_ALIASES, 'opusplan', 'default', 'best']);
 function isTierAlias(modelId) {
   return TIER_ALIASES.has((modelId || '').toLowerCase());
 }
@@ -1096,8 +1075,18 @@ function gitRootOfDirectory(start) {
 }
 
 // Whether agentsDir, or a subdirectory of it, declares <name>: a file <name>.md, or an .md file whose frontmatter `name:` is <name>.
-// Subdirectories are entered only as real directories, so a symlink cannot make a loop. A directory or file that cannot be read declares nothing.
-function agentDeclaresName(agentsDir, name) {
+// A subdirectory counts when it is a directory, or a symlink or junction that leads to one. seen holds the realpath of each directory
+// searched, so a link back to a directory already searched (a loop, or a second link to the same place) is not searched again.
+// A directory or file that cannot be read declares nothing.
+function agentDeclaresName(agentsDir, name, seen = new Set()) {
+  let real;
+  try {
+    real = realpathSync(agentsDir);
+  } catch {
+    return false;
+  }
+  if (seen.has(real)) return false;
+  seen.add(real);
   let entries;
   try {
     entries = readdirSync(agentsDir, { withFileTypes: true });
@@ -1106,7 +1095,7 @@ function agentDeclaresName(agentsDir, name) {
   }
   return entries.some((entry) => {
     const path = join(agentsDir, entry.name);
-    if (entry.isDirectory()) return agentDeclaresName(path, name);
+    if (isDirectoryEntry(path, entry)) return agentDeclaresName(path, name, seen);
     if (!entry.name.endsWith('.md')) return false;
     if (entry.name === `${name}.md`) return existsSync(path);
     try {
@@ -1115,6 +1104,17 @@ function agentDeclaresName(agentsDir, name) {
       return false;
     }
   });
+}
+
+// A directory entry, or a symlink or junction (or other entry that is not a plain file) whose target is a directory: statSync follows the link.
+function isDirectoryEntry(path, entry) {
+  if (entry.isDirectory()) return true;
+  if (entry.isFile()) return false;
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 // The value of the frontmatter `name:`, without a trailing comment and without one pair of quotes (single or double); '' when absent.

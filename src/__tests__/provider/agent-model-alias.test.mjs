@@ -4,7 +4,7 @@
 // its own behaviour, and on Bedrock and Vertex the alias never skips the provider denials.
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTmp } from './_helpers.mjs';
@@ -223,5 +223,67 @@ describe.skipIf(process.platform === 'win32')('model alias of a model group in t
     setConfig(file(), { routing: { forceInherit: true } });
     expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable' }).model).toBeNull();
     expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable', OMC_ROUTING_FORCE_INHERIT: 'false' }).model).toBe('fable');
+  });
+});
+
+// Not skipped on Windows: there a linked directory is a junction, so the link test runs on every platform.
+describe('own agent definitions in linked subdirectories of .claude/agents', () => {
+  let tmp;
+  let pluginRoot;
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const agentsDir = () => join(tmp.dir, '.claude', 'agents');
+
+  beforeAll(() => {
+    tmp = makeTmp('agent-definition-link-');
+    pluginRoot = join(tmp.dir, 'plugin');
+    mkdirSync(join(pluginRoot, 'agents'), { recursive: true });
+    writeFileSync(join(pluginRoot, 'agents', 'executor.md'), '---\nname: executor\nmodel: opus\n---\n\nTest agent body.\n');
+  });
+  afterAll(() => tmp.cleanup());
+  beforeEach(() => rmSync(join(tmp.dir, '.claude'), { recursive: true, force: true }));
+
+  // The model the hook writes for an executor call (null when the call keeps its own definition's model).
+  const modelOf = () => {
+    const result = spawnSync(process.execPath, [HOOK], {
+      input: JSON.stringify({ tool_name: 'Agent', tool_input: { subagent_type: 'executor', description: 'alias test' }, session_id: 'agent-definition-link', cwd: tmp.dir }),
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        HOME: tmp.home,
+        USERPROFILE: tmp.home,
+        XDG_CONFIG_HOME: join(tmp.dir, 'xdg'),
+        CLAUDE_CONFIG_DIR: join(tmp.home, '.claude'),
+        CLAUDE_PLUGIN_ROOT: pluginRoot,
+        NODE_ENV: 'test',
+        OMC_MODEL_ALIAS_OPUS: 'fable',
+      },
+      cwd: tmp.dir,
+      timeout: 20000,
+    });
+    expect(result.error, 'hook did not finish').toBeUndefined();
+    let output = null;
+    try { output = JSON.parse(result.stdout); } catch { /* no output: the call is allowed unchanged */ }
+    return output?.hookSpecificOutput?.updatedInput?.model ?? null;
+  };
+
+  it('a definition that is reachable only through a linked subdirectory counts: the alias is not set', () => {
+    const shared = join(tmp.dir, 'shared-agents');
+    mkdirSync(shared, { recursive: true });
+    writeFileSync(join(shared, 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
+    mkdirSync(agentsDir(), { recursive: true });
+    symlinkSync(shared, join(agentsDir(), 'linked'), linkType);
+    expect(modelOf()).toBeNull();
+  });
+
+  it('a plain nested subdirectory with the definition counts too', () => {
+    mkdirSync(join(agentsDir(), 'group'), { recursive: true });
+    writeFileSync(join(agentsDir(), 'group', 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
+    expect(modelOf()).toBeNull();
+  });
+
+  it('a link back to an agents directory already searched ends the search: the alias applies when nothing declares the name', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    symlinkSync(agentsDir(), join(agentsDir(), 'self'), linkType);
+    expect(modelOf()).toBe('fable');
   });
 });

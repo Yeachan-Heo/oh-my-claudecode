@@ -156,6 +156,37 @@ describe('owned process registry', () => {
     expect(child.signalCode).toBeNull();
   });
 
+  it('removes the record of an ended process at the next registration', async () => {
+    const ended = sleeper();
+    const endedPid = ended.pid as number;
+    expect(registerOwned({ pid: endedPid, kind: 'test', group: false })).not.toBeNull();
+    ended.kill();
+    await once(ended, 'exit');
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === endedPid)).toMatchObject({ state: 'gone' });
+
+    const next = sleeper();
+    expect(registerOwned({ pid: next.pid as number, kind: 'test', group: false })).not.toBeNull();
+    expect(listOwned().processes.map((p: { pid: number }) => p.pid)).toEqual([next.pid]);
+  });
+
+  it('keeps the records of live pids that another process now holds through the next registration, as gone', () => {
+    const held = [sleeper(), sleeper(), sleeper()];
+    for (const child of held) {
+      writeRecord({ pid: child.pid, processStart: 'a-start-identity-no-process-has', parentPid: process.pid, parentStart: processStartIdentity(process.pid) });
+    }
+
+    const next = sleeper();
+    expect(registerOwned({ pid: next.pid as number, kind: 'test', group: false })).not.toBeNull();
+
+    const listed = listOwned().processes;
+    for (const child of held) {
+      expect(listed.find((p: { pid: number }) => p.pid === child.pid)).toMatchObject({ state: 'gone' });
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+    }
+    expect(listed.find((p: { pid: number }) => p.pid === next.pid)).toMatchObject({ state: 'running' });
+  });
+
   it('skips a broken record and names it in notes', () => {
     mkdirSync(registryDir(), { recursive: true });
     const broken = `${randomUUID()}.json`;

@@ -48,6 +48,16 @@ function readRecord(path) {
   return value;
 }
 
+// Whether a pid is held by some process, probed with signal 0: ESRCH means none, EPERM means one that another user owns.
+function pidExists(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
 // Whether a process group still has a member, probed with signal 0. Windows has no such groups here, so the probe is never made there.
 export function groupAlive(pid) {
   if (process.platform === 'win32') return false;
@@ -80,7 +90,7 @@ function registryDir() {
 /**
  * Records a child that was just spawned. Returns the registration to pass to unregisterOwned, or null when the switch is off, the
  * pid is not known, the process has already ended, or the record cannot be written. Never throws: a registry failure must not fail the caller.
- * Also removes the records that read as gone.
+ * Before writing, it removes the records whose pid no longer exists (see sweepGone). No start identity of a saved record is read.
  */
 export function registerOwned({ pid, kind, group }) {
   if (process.env.OMC_PROCESS_REGISTRY !== '1' || !isPid(pid)) return null;
@@ -127,11 +137,23 @@ function removeRecord(id) {
   }
 }
 
-// A gone record never reads as running again: its recorded start identity does not come back, and an absent group does not reappear
-// under it. Running, orphan and unknown records are kept.
+// Removes a record only when its pid does not exist and, for a group record, its group has no member left. Only signal 0 is sent and no
+// start identity is read, so a registration costs no identity read per saved record. A record whose pid another process holds is kept,
+// and listOwned reads it as gone. An unreadable record is kept as well.
 function sweepGone() {
-  for (const p of listOwned().processes) {
-    if (p.state === 'gone') removeRecord(p.id);
+  let names;
+  try {
+    names = readdirSync(registryDir());
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const id = name.endsWith('.json') ? name.slice(0, -'.json'.length) : '';
+    if (!UUID.test(id)) continue;
+    const record = readRecord(join(registryDir(), name));
+    if (!record || pidExists(record.pid)) continue;
+    if (record.group && groupAlive(record.pid)) continue;
+    removeRecord(id);
   }
 }
 
