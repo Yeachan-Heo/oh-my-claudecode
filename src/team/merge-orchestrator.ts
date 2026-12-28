@@ -425,7 +425,7 @@ function absoluteLeaderTreePath(cwd: string, path: string): string | undefined {
   return undefined;
 }
 
-type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'command-path';
+type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'filter-command' | 'merge-driver';
 
 /**
  * Git settings forwarded by readMergeConfig() whose values are paths or
@@ -442,9 +442,8 @@ function leaderPathKind(key: string, gpgFormat: string): LeaderPathKind | undefi
   if (key === 'gpg.ssh.allowedsignersfile' || key === 'gpg.ssh.revocationfile') return 'leader-path';
   if (key === 'gpg.program' || /^gpg\.(?:[^.]+\.)?program$/.test(key)) return 'program-path';
   if (key === 'user.signingkey' && gpgFormat === 'ssh') return 'signing-key';
-  if (/^filter\..+\.(?:clean|smudge|process)$/.test(key) || /^merge\..+\.driver$/.test(key)) {
-    return 'command-path';
-  }
+  if (/^filter\..+\.(?:clean|smudge|process)$/.test(key)) return 'filter-command';
+  if (/^merge\..+\.driver$/.test(key)) return 'merge-driver';
   return undefined;
 }
 
@@ -465,340 +464,203 @@ function shellQuotePath(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-const SHELL_INTERPRETERS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh', 'ash', 'mksh']);
-const SHELL_COMMAND_WORDS = new Set(['!', 'if', 'then', 'elif', 'else', 'while', 'until', 'do', 'time', '{']);
-const ENV_ARG_OPTIONS = new Set(['--unset', '--chdir', '--split-string']);
-const SHELL_PATH_LONG_OPTIONS = new Set(['--rcfile', '--init-file']);
+/**
+ * Whether a shell command mentions a relative path that exists only in the
+ * leader checkout. This is only a yes/no trigger: the command itself is never
+ * rewritten.
+ */
+function commandMentionsLeaderPath(cwd: string, command: string): boolean {
+  let word = '';
+  let started = false;
+  let quote = '';
+  const check = (): boolean => {
+    if (started && isLeaderCommandPath(word) && absoluteLeaderTreePath(cwd, word) !== undefined) return true;
+    word = '';
+    started = false;
+    return false;
+  };
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index]!;
+    if (quote === "'") {
+      if (char === "'") {
+        quote = '';
+        continue;
+      }
+      word += char;
+      started = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (char === '"') {
+        quote = '';
+        continue;
+      }
+      if (char === '\\' && index + 1 < command.length) {
+        const next = command[index + 1]!;
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          index += 1;
+          word += next;
+          started = true;
+          continue;
+        }
+        if (next === '\n') {
+          index += 1;
+          continue;
+        }
+      }
+      word += char;
+      started = true;
+      continue;
+    }
+    if (isGitSpace(char) || ';|&<>()'.includes(char)) {
+      if (check()) return true;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      started = true;
+      continue;
+    }
+    if (char === '\\') {
+      if (index + 1 < command.length) {
+        index += 1;
+        word += command[index]!;
+        started = true;
+      }
+      continue;
+    }
+    word += char;
+    started = true;
+  }
+  return check();
+}
 
-type ShellCommandMode =
-  | 'command'
-  | 'args'
-  | 'source'
-  | 'shell'
-  | 'shell-option-arg'
-  | 'shell-path-arg'
-  | 'shell-code'
-  | 'exec'
-  | 'exec-name'
-  | 'command-builtin'
-  | 'command-lookup'
-  | 'env'
-  | 'env-arg';
-
-function modeAfterCommand(value: string): ShellCommandMode {
-  if (value === '.' || value === 'source') return 'source';
-  if (value === 'exec') return 'exec';
-  if (value === 'command') return 'command-builtin';
-  if (value === 'env') return 'env';
-  // Only a bare interpreter name is known to take a script operand: an arbitrary
-  // `.git/sh` executable could expect a data argument in that position.
-  if (!hasPathSeparator(value) && SHELL_INTERPRETERS.has(value.replace(/\.exe$/i, ''))) return 'shell';
-  return 'args';
+/** Git runs filters and merge drivers with sh, so give it a POSIX path on Windows. */
+function leaderCommandDirectory(cwd: string): string {
+  return process.platform === 'win32' ? cwd.replace(/\\/g, '/') : cwd;
 }
 
 /**
- * Rewrite leader-private or untracked leader paths that Git or the shell
- * executes or opens inside a shell command setting (filter clean/smudge/process
- * and merge drivers). The command runs from the merger worktree, where `.git` is
- * a file rather than the leader's Git directory, so a relative `.git/...`
- * executable would not resolve there. Tracked relative paths stay relative so
- * the candidate checkout supplies them. Words in argument position are left
- * literal: their meaning depends on the command, so `printf '%s\n' .git/local`
- * must keep printing `.git/local`.
+ * Run a command chained in the leader checkout instead of rewriting its words.
+ * Git exports the worktree's Git environment to filters and merge drivers; the
+ * merger's GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE would keep child Git commands
+ * on the scratch checkout, so start in the same checkout native Git uses and
+ * clear them before running the user's command.
  */
-function resolveLeaderCommandPaths(cwd: string, command: string): string | undefined {
-  const output: string[] = [];
-  let changed = false;
-  let index = 0;
-  let mode: ShellCommandMode = 'command';
-  let redirect: 'none' | 'path' | 'skip' = 'none';
-  const isDelimiter = (char: string): boolean => isGitSpace(char) || ';|&<>()'.includes(char);
-  const translate = (raw: string, value: string): string => {
-    const resolved = isLeaderCommandPath(value) ? absoluteLeaderTreePath(cwd, value) : undefined;
-    if (resolved === undefined) return raw;
-    changed = true;
-    return shellQuotePath(resolved);
-  };
-  while (index < command.length) {
-    const current = command[index]!;
-    if (isGitSpace(current)) {
-      output.push(current);
-      if (current === '\n') mode = 'command';
-      index += 1;
-      continue;
-    }
-    if (';|&<>()'.includes(current)) {
-      let end = index;
-      while (end < command.length && ';|&<>()'.includes(command[end]!)) end += 1;
-      const operator = command.slice(index, end);
-      output.push(operator);
-      index = end;
-      if (operator.includes('(') || operator.includes(')')) {
-        // Grouping and process substitutions run shell commands between parentheses.
-        redirect = 'none';
-        mode = operator.endsWith(')') && !operator.includes('(') ? 'args' : 'command';
-      } else if (operator.includes('<') || operator.includes('>')) {
-        // `<<` and `<<<` pass their delimiter word literally; other redirections open a file.
-        redirect = operator.startsWith('<<') ? 'skip' : 'path';
-      } else {
-        redirect = 'none';
-        mode = 'command';
-      }
-      continue;
-    }
-    const start = index;
-    let value = '';
-    let quote = '';
-    let valid = true;
-    while (index < command.length) {
-      const char = command[index]!;
-      if (!quote && isDelimiter(char)) break;
-      if (quote === "'") {
-        if (char === "'") {
-          quote = '';
-        } else {
-          value += char;
-        }
-        index += 1;
+function enterLeaderCommandPrefix(cwd: string): string {
+  return `cd ${shellQuotePath(leaderCommandDirectory(cwd))} || exit 1; unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; `;
+}
+
+function mergerPathRelativeToLeader(leaderRoot: string, mergerRoot: string): string | undefined {
+  const rel = relative(safeRealpath(leaderRoot), safeRealpath(mergerRoot));
+  if (!rel || rel === '.') return undefined;
+  return `${rel.split(sep).join('/')}/`;
+}
+
+function shellSingleQuotedContent(value: string): string {
+  return value.replace(/'/g, "'\\''");
+}
+
+function shellDoubleQuotedContent(value: string): string {
+  return value.replace(/[\\"$`]/g, '\\$&');
+}
+
+/**
+ * Prefix %O, %A and %B with the merger path relative to the leader, keeping
+ * the surrounding quoting of the configured driver. Git substitutes those
+ * placeholders raw (ll-merge.c), while %%, %L, %P, %S, %X and %Y keep their
+ * own expansion, so only the temporary-file placeholders change.
+ */
+function prefixMergeDriverTemporaries(command: string, relativeMerger: string): string {
+  let output = '';
+  let quote = '';
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index]!;
+    if (quote === "'") {
+      if (char === "'") {
+        quote = '';
+        output += char;
         continue;
       }
-      if (quote === '"') {
-        if (char === '"') {
-          quote = '';
+      if (char === '%' && index + 1 < command.length) {
+        const next = command[index + 1]!;
+        if (next === '%') {
+          output += '%%';
           index += 1;
           continue;
         }
-        if (char === '\\') {
-          index += 1;
-          if (index >= command.length) {
-            valid = false;
-            break;
-          }
-          const escaped = command[index]!;
-          if ('"\\$`'.includes(escaped)) value += escaped;
-          else if (escaped !== '\n') value += `\\${escaped}`;
+        if (next === 'O' || next === 'A' || next === 'B') {
+          output += shellSingleQuotedContent(relativeMerger) + '%' + next;
           index += 1;
           continue;
         }
-        value += char;
-        index += 1;
+      }
+      output += char;
+      continue;
+    }
+    if (quote === '"') {
+      if (char === '"') {
+        quote = '';
+        output += char;
         continue;
       }
-      if (char === "'" || char === '"') {
-        quote = char;
-        index += 1;
-        continue;
-      }
-      if (char === '\\') {
-        index += 1;
-        if (index >= command.length) {
-          valid = false;
-          break;
+      if (char === '\\' && index + 1 < command.length) {
+        const next = command[index + 1]!;
+        if (next !== '%') {
+          output += char + next;
+          index += 1;
+          continue;
         }
-        value += command[index]!;
-        index += 1;
+        output += char;
         continue;
       }
-      value += char;
+      if (char === '%' && index + 1 < command.length) {
+        const next = command[index + 1]!;
+        if (next === '%') {
+          output += '%%';
+          index += 1;
+          continue;
+        }
+        if (next === 'O' || next === 'A' || next === 'B') {
+          output += shellDoubleQuotedContent(relativeMerger) + '%' + next;
+          index += 1;
+          continue;
+        }
+      }
+      output += char;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      output += char;
+      continue;
+    }
+    if (char === '\\' && index + 1 < command.length) {
+      const next = command[index + 1]!;
+      if (next === '%') {
+        output += char;
+        continue;
+      }
+      output += char + next;
       index += 1;
-    }
-    if (!valid || quote) return undefined;
-    const raw = command.slice(start, index);
-    if (redirect === 'path') {
-      output.push(translate(raw, value));
-      redirect = 'none';
       continue;
     }
-    if (redirect === 'skip') {
-      output.push(raw);
-      redirect = 'none';
-      continue;
+    if (char === '%' && index + 1 < command.length) {
+      const next = command[index + 1]!;
+      if (next === '%') {
+        output += '%%';
+        index += 1;
+        continue;
+      }
+      if (next === 'O' || next === 'A' || next === 'B') {
+        output += shellQuotePath(relativeMerger) + '%' + next;
+        index += 1;
+        continue;
+      }
     }
-    if (mode === 'command') {
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw) || /^\d+$/.test(raw)
-        || (raw === value && SHELL_COMMAND_WORDS.has(value))) {
-        output.push(raw);
-        continue;
-      }
-      output.push(translate(raw, value));
-      mode = modeAfterCommand(value);
-      continue;
-    }
-    if (mode === 'source') {
-      if (value === '--') {
-        output.push(raw);
-        continue;
-      }
-      output.push(translate(raw, value));
-      mode = 'args';
-      continue;
-    }
-    if (mode === 'shell') {
-      if (value === '--') {
-        output.push(raw);
-        continue;
-      }
-      if (value === '-' || value === '+') {
-        output.push(raw);
-        mode = 'args';
-        continue;
-      }
-      if (value.startsWith('--')) {
-        output.push(raw);
-        const separator = value.indexOf('=');
-        if (separator < 0 && SHELL_PATH_LONG_OPTIONS.has(value)) mode = 'shell-path-arg';
-        continue;
-      }
-      if (value.startsWith('-') || value.startsWith('+')) {
-        const options = value.slice(1);
-        let takesArgument = false;
-        let commandString = false;
-        let readsStdin = false;
-        for (let position = 0; position < options.length; position += 1) {
-          const option = options[position]!;
-          if (option === 'o' || option === 'O') {
-            if (position === options.length - 1) takesArgument = true;
-            break;
-          }
-          if (option === 'c') commandString = true;
-          else if (option === 's') readsStdin = true;
-        }
-        output.push(raw);
-        if (takesArgument) mode = 'shell-option-arg';
-        else if (commandString) mode = 'shell-code';
-        else if (readsStdin) mode = 'args';
-        continue;
-      }
-      output.push(translate(raw, value));
-      mode = 'args';
-      continue;
-    }
-    if (mode === 'shell-option-arg') {
-      output.push(raw);
-      mode = 'shell';
-      continue;
-    }
-    if (mode === 'shell-path-arg') {
-      output.push(translate(raw, value));
-      mode = 'shell';
-      continue;
-    }
-    if (mode === 'shell-code') {
-      if (value === '--') {
-        output.push(raw);
-        continue;
-      }
-      const inner = resolveLeaderCommandPaths(cwd, value);
-      if (inner === undefined) {
-        output.push(raw);
-      } else {
-        output.push(shellQuotePath(inner));
-        changed = true;
-      }
-      mode = 'args';
-      continue;
-    }
-    if (mode === 'exec') {
-      if (value === '--') {
-        output.push(raw);
-        continue;
-      }
-      if (value.startsWith('-') && value.length > 1) {
-        const options = value.slice(1);
-        let takesName = false;
-        let unknown = false;
-        for (let position = 0; position < options.length; position += 1) {
-          const option = options[position]!;
-          if (option === 'a') {
-            if (position === options.length - 1) takesName = true;
-            break;
-          }
-          if (option !== 'c' && option !== 'l') unknown = true;
-        }
-        output.push(raw);
-        if (takesName) mode = 'exec-name';
-        else if (unknown) mode = 'args';
-        continue;
-      }
-      output.push(translate(raw, value));
-      mode = modeAfterCommand(value);
-      continue;
-    }
-    if (mode === 'exec-name') {
-      output.push(raw);
-      mode = 'exec';
-      continue;
-    }
-    if (mode === 'command-builtin') {
-      if (value === '--') {
-        output.push(raw);
-        continue;
-      }
-      if (value.startsWith('-') && value.length > 1) {
-        let lookup = false;
-        let unknown = false;
-        for (const option of value.slice(1)) {
-          if (option === 'p') continue;
-          if (option === 'v' || option === 'V') lookup = true;
-          else unknown = true;
-        }
-        output.push(raw);
-        if (lookup) mode = 'command-lookup';
-        else if (unknown) mode = 'args';
-        continue;
-      }
-      output.push(translate(raw, value));
-      mode = modeAfterCommand(value);
-      continue;
-    }
-    if (mode === 'command-lookup') {
-      output.push(raw);
-      mode = 'args';
-      continue;
-    }
-    if (mode === 'env') {
-      if (value === '--') {
-        output.push(raw);
-        continue;
-      }
-      if (value.startsWith('-') && value.length > 1 && value !== '-') {
-        let takesArgument = false;
-        let unknown = false;
-        if (value.startsWith('--')) {
-          const separator = value.indexOf('=');
-          if (separator < 0 && ENV_ARG_OPTIONS.has(value)) takesArgument = true;
-        } else {
-          const options = value.slice(1);
-          for (let position = 0; position < options.length; position += 1) {
-            const option = options[position]!;
-            if (option === 'u' || option === 'C' || option === 'S') {
-              if (position === options.length - 1) takesArgument = true;
-              break;
-            }
-            if (option !== 'i' && option !== '0' && option !== 'v') unknown = true;
-          }
-        }
-        output.push(raw);
-        if (takesArgument) mode = 'env-arg';
-        else if (unknown) mode = 'args';
-        continue;
-      }
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) {
-        output.push(raw);
-        continue;
-      }
-      output.push(translate(raw, value));
-      mode = modeAfterCommand(value);
-      continue;
-    }
-    if (mode === 'env-arg') {
-      output.push(raw);
-      mode = 'env';
-      continue;
-    }
-    output.push(raw);
+    output += char;
   }
-  return changed ? output.join('') : undefined;
+  return output;
 }
 
 /** Values Git expands itself without consulting the checkout directory. */
@@ -811,14 +673,30 @@ function gitExpandsConfigPath(path: string): boolean {
  * that resolves to the same file when the merger worktree runs Git. Leave
  * absolute paths, Git-expanded paths, PATH program names and literal SSH keys
  * alone. `:(optional)` is part of Git's config pathname syntax, not the path.
+ *
+ * A filter or merge-driver command that names a leader-only relative path runs
+ * unchanged from the leader checkout, as native Git runs it: literal arguments,
+ * `.git/` paths, untracked helpers and redirections keep their meaning, and a
+ * command mixing such a path with a tracked script uses the leader's tracked
+ * copy as native Git does. A command without such a path stays in the merger,
+ * so its tracked scripts come from the candidate checkout.
  */
-function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string): string | undefined {
+function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, mergerRoot: string): string | undefined {
   if (!value) return undefined;
   if (kind === 'program-path') {
     if (isAbsolute(value) || !hasPathSeparator(value)) return undefined;
     return resolve(cwd, value);
   }
-  if (kind === 'command-path') return resolveLeaderCommandPaths(cwd, value);
+  if (kind === 'filter-command' || kind === 'merge-driver') {
+    if (!commandMentionsLeaderPath(cwd, value)) return undefined;
+    let command = value;
+    if (kind === 'merge-driver') {
+      const relativeMerger = mergerPathRelativeToLeader(cwd, mergerRoot);
+      if (relativeMerger === undefined) return undefined;
+      command = prefixMergeDriverTemporaries(value, relativeMerger);
+    }
+    return `${enterLeaderCommandPrefix(cwd)}${command}`;
+  }
   if (kind === 'signing-key') {
     if (value.startsWith('ssh-') || value.startsWith('key::') || isAbsolute(value) || gitExpandsConfigPath(value)) return undefined;
     return resolve(cwd, value);
@@ -840,7 +718,7 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string): str
 
 // Detached HEAD skips onbranch includes. Share only merge-related settings
 // in Git's config order, leaving credentials and worktree routing local.
-function readMergeConfig(cwd: string): string[] {
+function readMergeConfig(cwd: string, mergerRoot: string): string[] {
   let settings: string[];
   try {
     settings = gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
@@ -864,7 +742,7 @@ function readMergeConfig(cwd: string): string[] {
     const keyText = setting.slice(0, separator);
     const kind = leaderPathKind(canonicalConfigKey(keyText), gpgFormat);
     if (!kind) return setting;
-    const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1));
+    const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1), mergerRoot);
     return resolved === undefined ? setting : `${keyText}=${resolved}`;
   });
 }
@@ -1137,7 +1015,7 @@ function publicationSignatureRejected(
   workerSha: string,
 ): boolean {
   const context = leaderConfigContext(repoRoot, leaderBranch, detachedFallback);
-  const settings = readMergeConfig(context);
+  const settings = readMergeConfig(context, detachedFallback);
   const mergeOptions = gitConfigValue(context, `branch.${leaderBranch}.mergeOptions`);
   const policy = mergeSignaturePolicy(settings, mergeOptions);
   return policy.verify && !verifyWorkerSignature(context, policy.gpg, workerSha);
@@ -1162,8 +1040,8 @@ function leaderConfigContext(repoRoot: string, leaderBranch: string, detachedFal
   return detachedFallback ?? repoRoot;
 }
 
-function leaderMergeConfig(repoRoot: string, leaderBranch: string, detachedFallback?: string): string[] {
-  return readMergeConfig(leaderConfigContext(repoRoot, leaderBranch, detachedFallback));
+function leaderMergeConfig(repoRoot: string, leaderBranch: string, mergerRoot: string, detachedFallback = mergerRoot): string[] {
+  return readMergeConfig(leaderConfigContext(repoRoot, leaderBranch, detachedFallback), mergerRoot);
 }
 
 // Materialize files with the leader's filters without enabling its checkout hooks.
@@ -1224,7 +1102,7 @@ function createMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
     stdio: 'pipe',
     windowsHide: true,
   });
-  const settings = leaderMergeConfig(repoRoot, leaderBranch, detachedFallback);
+  const settings = leaderMergeConfig(repoRoot, leaderBranch, mergerPath, detachedFallback ?? mergerPath);
   const conversions = conversionArgs(mergerPath, settings);
   execFileSync('git', [...conversions, 'read-tree', '--reset', '-u', '--no-recurse-submodules', 'HEAD'], {
     cwd: mergerPath,
@@ -2654,7 +2532,7 @@ export async function startMergeOrchestrator(
 
         // The conflict preview reads attributes from the merger worktree.
         const setupContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
-        const setupConfig = readMergeConfig(setupContext);
+        const setupConfig = readMergeConfig(setupContext, mergerPath);
         const conversions = conversionArgs(mergerPath, setupConfig);
         let leaderWtBefore: string | undefined;
         try {
@@ -2672,7 +2550,7 @@ export async function startMergeOrchestrator(
 
         // Checkout can run a hook that changes repository config.
         let configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
-        let mergeConfig = readMergeConfig(configContext);
+        let mergeConfig = readMergeConfig(configContext, mergerPath);
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
         const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath, mergeConfig);
         if (conflicts.length > 0) {
@@ -2692,7 +2570,7 @@ export async function startMergeOrchestrator(
 
         // The conflict preview and fetch can run hooks that change repository config.
         configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
-        mergeConfig = readMergeConfig(configContext);
+        mergeConfig = readMergeConfig(configContext, mergerPath);
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
         const mergeOptions = gitConfigValue(configContext, `branch.${leaderBranchName}.mergeOptions`);
@@ -2754,7 +2632,7 @@ export async function startMergeOrchestrator(
 
         // Candidate merge hooks can change repository config before post-merge runs.
         const publicationContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
-        const hookConfig = readMergeConfig(publicationContext);
+        const hookConfig = readMergeConfig(publicationContext, mergerPath);
         const verifyBeforePublish = () => publicationSignatureRejected(
           config.repoRoot, leaderBranchName, mergerPath, tips.workerSha,
         );

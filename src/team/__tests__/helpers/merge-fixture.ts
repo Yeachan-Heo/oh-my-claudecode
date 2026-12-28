@@ -10,7 +10,7 @@ export function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
 }
 
-export function useMergeFixture(options: { objectFormat?: 'sha1' | 'sha256'; workerCount?: number } = {}) {
+export function useMergeFixture(options: { objectFormat?: 'sha1' | 'sha256'; workerCount?: number; repoDir?: string } = {}) {
   let fixture: GitFixture;
   let config: OrchestratorConfig;
   let active: OrchestratorHandle | undefined;

@@ -86,6 +86,7 @@ export interface CreateGitFixtureOpts {
   teamName?: string;
   keepLeaderBranchCheckedOut?: boolean;
   objectFormat?: 'sha1' | 'sha256';
+  repoDir?: string;
 }
 
 export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitFixture> {
@@ -104,7 +105,7 @@ export async function createGitFixture(opts: CreateGitFixtureOpts): Promise<GitF
 
   // Create temp directory structure
   const tmpBase = mkdtempSync(join(tmpdir(), 'omc-test-'));
-  const repoRoot = join(tmpBase, 'repo');
+  const repoRoot = join(tmpBase, opts.repoDir ?? 'repo');
   mkdirSync(repoRoot, { recursive: true });
 
   // Init repo
