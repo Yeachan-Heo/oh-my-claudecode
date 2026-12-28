@@ -97,7 +97,7 @@ describe('auto-merge large leader checkout', () => {
     expect(existsSync(join(repoRoot, LONG_DIR, 'file-0000'))).toBe(false);
     const blocked = events().find(event => event.type === 'leader_blocked');
     expect(String(blocked?.reason)).toContain('refused');
-    expect(String(blocked?.reason)).not.toContain('Could not restore');
+    expect(String(blocked?.reason)).not.toContain('Rollback skipped');
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   }, 120_000);
 });

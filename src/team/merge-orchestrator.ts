@@ -57,10 +57,9 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
@@ -68,7 +67,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { checkMergeConflicts, createPostMergeSuppressedHookDir, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
+import { checkMergeConflicts, createPostMergeSuppressedHookDir, hookConfigOverrides, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -164,7 +163,7 @@ type PendingReason = 'publication-blocked' | 'worker-base-unknown' | 'rebase-in-
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
-const GIT_SNAPSHOT_MAX_BUFFER = 256 * 1024 * 1024;
+const GIT_OUTPUT_MAX_BUFFER = 256 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Path helpers
@@ -289,8 +288,19 @@ function gitOutput(cwd: string, ...args: string[]): string {
     encoding: 'utf-8',
     stdio: 'pipe',
     windowsHide: true,
-    maxBuffer: GIT_SNAPSHOT_MAX_BUFFER,
+    maxBuffer: GIT_OUTPUT_MAX_BUFFER,
   }).trim();
+}
+
+function gitNulPaths(cwd: string, ...args: string[]): string[] {
+  const output = execFileSync('git', [...args, '-z'], {
+    cwd,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+    maxBuffer: GIT_OUTPUT_MAX_BUFFER,
+  });
+  return output.split('\0').filter(Boolean);
 }
 
 function isDetachedHead(cwd: string): boolean {
@@ -350,10 +360,10 @@ function leaderMergeConfig(repoRoot: string, leaderBranch: string, detachedFallb
 }
 
 // Materialize files with the leader's filters without enabling its checkout hooks.
-function conversionArgs(settings: string[]): string[] {
-  return settings
-    .filter(setting => setting.startsWith('filter.') || /^core\.(attributesfile|autocrlf|eol|safecrlf)(=|$)/.test(setting))
-    .flatMap(setting => ['-c', setting]);
+function conversionArgs(cwd: string, settings: string[]): string[] {
+  const conversions = settings
+    .filter(setting => setting.startsWith('filter.') || /^core\.(attributesfile|autocrlf|eol|safecrlf)(=|$)/.test(setting));
+  return hookConfigOverrides(cwd, conversions).flatMap(setting => ['-c', setting]);
 }
 
 function gitRevParseHead(repoRoot: string, branch: string): string {
@@ -414,7 +424,7 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
       stdio: 'pipe',
       windowsHide: true,
     });
-    const conversions = conversionArgs(leaderMergeConfig(repoRoot, leaderBranch, mergerPath));
+    const conversions = conversionArgs(mergerPath, leaderMergeConfig(repoRoot, leaderBranch, mergerPath));
     execFileSync('git', [...conversions, 'checkout', '--detach', '--force', leaderBranch], {
       cwd: mergerPath,
       stdio: 'pipe',
@@ -422,7 +432,7 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
     });
     return;
   }
-  const conversions = conversionArgs(leaderMergeConfig(repoRoot, leaderBranch, registered ? mergerPath : undefined));
+  const conversions = conversionArgs(mergerPath, leaderMergeConfig(repoRoot, leaderBranch, registered ? mergerPath : undefined));
   if (registered) {
     // A merger left on the leader branch by an older build would move that ref.
     // Detaching moves no ref.
@@ -546,40 +556,6 @@ function supportsGitHookCommand(cwd: string, configArgs: string[]): boolean {
   }
 }
 
-function hookConfigOverrides(cwd: string, settings: string[]): string[] {
-  if (settings.length === 0) return [];
-  const effective = new Map<string, string[]>();
-  try {
-    for (const entry of gitOutput(cwd, 'config', '--null', '--list').split('\0').filter(Boolean)) {
-      const newline = entry.indexOf('\n');
-      const key = (newline < 0 ? entry : entry.slice(0, newline)).toLowerCase();
-      const value = newline < 0 ? '' : entry.slice(newline + 1);
-      const values = effective.get(key) ?? [];
-      values.push(value);
-      effective.set(key, values);
-    }
-  } catch {
-    return settings;
-  }
-  const grouped = new Map<string, { settings: string[]; values: string[] }>();
-  for (const setting of settings) {
-    const separator = setting.indexOf('=');
-    const key = (separator < 0 ? setting : setting.slice(0, separator)).toLowerCase();
-    const value = separator < 0 ? '' : setting.slice(separator + 1);
-    const group = grouped.get(key) ?? { settings: [], values: [] };
-    group.settings.push(setting);
-    group.values.push(value);
-    grouped.set(key, group);
-  }
-  const overrides: string[] = [];
-  for (const [key, group] of grouped) {
-    const current = effective.get(key) ?? [];
-    if (current.length === group.values.length && current.every((value, index) => value === group.values[index])) continue;
-    overrides.push(...group.settings);
-  }
-  return overrides;
-}
-
 /**
  * Run the leader's post-merge hook once. Git's `hook run` supplies the hook
  * environment and configuration; older Git falls back to executing the
@@ -620,1185 +596,6 @@ function runPostMergeHook(cwd: string, settings: string[]): void {
   }
 }
 
-interface IndexEntryState {
-  mode: string;
-  sha: string;
-  stage: number;
-}
-
-interface WorktreeFileState {
-  exists: boolean;
-  kind?: 'file' | 'symlink' | 'other';
-  directory?: boolean;
-  mode?: string;
-  blob?: string;
-  raw?: string;
-}
-
-interface LeaderPathState {
-  preIndex: IndexEntryState[];
-  preWorktree: WorktreeFileState;
-  candidateIndex: IndexEntryState[];
-  candidateWorktree: WorktreeFileState;
-  matchedCandidate: boolean;
-}
-
-interface DirIdentity {
-  kind: 'dir' | 'missing' | 'other';
-  dev?: bigint;
-  ino?: bigint;
-}
-
-interface FullIndexEntryState {
-  entries: IndexEntryState[];
-  tag?: string;
-}
-
-interface LeaderCheckoutState {
-  fileMode: boolean;
-  objectIdLength: number;
-  parents: Map<string, DirIdentity>;
-  paths: Map<string, LeaderPathState>;
-  indexPath: string;
-  indexBytes: Buffer;
-  sharedIndexFiles: Map<string, Buffer>;
-  preIndexState: Map<string, FullIndexEntryState>;
-  backups: Map<string, string>;
-  backupRoot?: string;
-}
-
-function sortIndexEntries(entries: IndexEntryState[]): IndexEntryState[] {
-  return [...entries].sort((a, b) => a.stage - b.stage || a.mode.localeCompare(b.mode) || a.sha.localeCompare(b.sha));
-}
-
-function sameIndexEntries(a: IndexEntryState[], b: IndexEntryState[]): boolean {
-  return a.length === b.length && a.every((entry, index) =>
-    entry.mode === b[index].mode && entry.sha === b[index].sha && entry.stage === b[index].stage);
-}
-
-function sameWorktreeFileState(a: WorktreeFileState, b: WorktreeFileState, fileMode: boolean): boolean {
-  if (!a.exists && !b.exists) return true;
-  if (!a.exists || !b.exists || a.kind !== b.kind) return false;
-  if (a.kind === 'other') return Boolean(a.directory) === Boolean(b.directory);
-  if (a.blob !== b.blob) return false;
-  if (a.kind === 'file' && fileMode && a.mode !== b.mode) return false;
-  if (a.raw !== undefined && b.raw !== undefined && a.raw !== b.raw) return false;
-  return true;
-}
-
-function candidateWorktreeFileState(mode: string, sha: string): WorktreeFileState {
-  if (mode === '000000' || /^0+$/.test(sha)) return { exists: false };
-  if (mode === '100644' || mode === '100755') return { exists: true, kind: 'file', mode, blob: sha };
-  if (mode === '120000') return { exists: true, kind: 'symlink', mode: '120000', blob: sha };
-  if (mode === '160000') return { exists: true, kind: 'other', directory: true };
-  return { exists: true, kind: 'other', directory: false };
-}
-
-function hashWorktreeFiles(cwd: string, paths: string[], raw: boolean): Map<string, string> {
-  const hashes = new Map<string, string>();
-  const unsafeForStdin = (path: string) => path.includes('\n') || path.includes('\r');
-  const batchable = paths.filter(path => !unsafeForStdin(path));
-  const fallback = paths.filter(unsafeForStdin);
-  if (batchable.length > 0) {
-    try {
-      const args = raw ? ['hash-object', '--no-filters', '--stdin-paths'] : ['hash-object', '--stdin-paths'];
-      const output = execFileSync('git', args, {
-        cwd,
-        input: batchable.map(path => `${path}\n`).join(''),
-        encoding: 'utf-8',
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        maxBuffer: GIT_SNAPSHOT_MAX_BUFFER,
-      });
-      const lines = output.split('\n').map(line => line.trim()).filter(Boolean);
-      if (lines.length === batchable.length) {
-        batchable.forEach((path, index) => hashes.set(path, lines[index]));
-      } else {
-        fallback.push(...batchable);
-      }
-    } catch {
-      fallback.push(...batchable);
-    }
-  }
-  for (const path of fallback) {
-    try {
-      const args = raw
-        ? ['hash-object', '--no-filters', '--', path]
-        : ['hash-object', `--path=${path}`, '--', path];
-      hashes.set(path, gitOutput(cwd, ...args));
-    } catch {
-      // Leave the hash missing; callers report unreadable paths.
-    }
-  }
-  return hashes;
-}
-
-function readSafeWorktreeStates(rootReal: string, paths: string[]): {
-  states: Map<string, WorktreeFileState>;
-  blocked: Set<string>;
-} {
-  const states = new Map<string, WorktreeFileState>();
-  const blocked = new Set<string>();
-  const prefixKinds = new Map<string, 'dir' | 'symlink' | 'missing' | 'nondir'>();
-  const files: string[] = [];
-  const symlinks: Array<{ path: string; absolute: string }> = [];
-  for (const path of new Set(paths)) {
-    let traversable = true;
-    let prefix = '';
-    let prefixPath = '';
-    for (const part of parentPathParts(path)) {
-      prefix = prefix ? `${prefix}/${part}` : part;
-      prefixPath = prefixPath ? `${prefixPath}/${part}` : part;
-      let kind = prefixKinds.get(prefix);
-      if (!kind) {
-        try {
-          const stats = lstatSync(join(rootReal, ...prefix.split('/')));
-          if (stats.isSymbolicLink()) kind = 'symlink';
-          else if (stats.isDirectory()) kind = 'dir';
-          else kind = 'nondir';
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code === 'ENOENT') kind = 'missing';
-          else if (code === 'ENOTDIR') kind = 'nondir';
-          else {
-            blocked.add(path);
-            traversable = false;
-            break;
-          }
-        }
-        prefixKinds.set(prefix, kind);
-      }
-      if (kind === 'symlink') {
-        blocked.add(path);
-        traversable = false;
-        break;
-      }
-      if (kind !== 'dir') {
-        traversable = false;
-        states.set(path, { exists: false });
-        break;
-      }
-    }
-    if (!traversable) {
-      if (!states.has(path) && !blocked.has(path)) states.set(path, { exists: false });
-      continue;
-    }
-    const absolute = join(rootReal, ...path.split('/'));
-    let stats: ReturnType<typeof lstatSync>;
-    try {
-      stats = lstatSync(absolute);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
-        states.set(path, { exists: false });
-      } else {
-        blocked.add(path);
-      }
-      continue;
-    }
-    if (stats.isSymbolicLink()) {
-      states.set(path, { exists: true, kind: 'symlink', mode: '120000' });
-      symlinks.push({ path, absolute });
-    } else if (stats.isFile()) {
-      states.set(path, { exists: true, kind: 'file', mode: (stats.mode & 0o100) ? '100755' : '100644' });
-      files.push(path);
-    } else if (stats.isDirectory()) {
-      states.set(path, { exists: true, kind: 'other', directory: true });
-    } else {
-      states.set(path, { exists: true, kind: 'other', directory: false });
-    }
-  }
-  if (files.length > 0) {
-    const blobs = hashWorktreeFiles(rootReal, files, false);
-    const rawHashes = hashWorktreeFiles(rootReal, files, true);
-    for (const path of files) {
-      const state = states.get(path);
-      const blob = blobs.get(path);
-      const raw = rawHashes.get(path);
-      if (!state || !blob || !raw) {
-        blocked.add(path);
-        states.delete(path);
-        continue;
-      }
-      state.blob = blob;
-      state.raw = raw;
-    }
-  }
-  for (const { path, absolute } of symlinks) {
-    try {
-      const target = readlinkSync(absolute);
-      const blob = execFileSync('git', ['hash-object', '--no-filters', '--stdin'], {
-        cwd: rootReal,
-        input: target,
-        encoding: 'utf-8',
-        stdio: 'pipe',
-        windowsHide: true,
-        maxBuffer: GIT_SNAPSHOT_MAX_BUFFER,
-      }).trim();
-      const state = states.get(path);
-      if (!state) {
-        blocked.add(path);
-        continue;
-      }
-      state.blob = blob;
-      state.raw = blob;
-    } catch {
-      blocked.add(path);
-      states.delete(path);
-    }
-  }
-  return { states, blocked };
-}
-
-function parentPathParts(path: string): string[] {
-  const parts = path.split('/');
-  parts.pop();
-  return parts;
-}
-
-function pathDepth(path: string): number {
-  return path.split('/').length;
-}
-
-function pathParentsAreDirectories(path: string, parents: Map<string, DirIdentity>): boolean {
-  let prefix = '';
-  for (const part of parentPathParts(path)) {
-    prefix = prefix ? `${prefix}/${part}` : part;
-    if (parents.get(prefix)?.kind !== 'dir') return false;
-  }
-  return true;
-}
-
-function currentParentsAreDirectories(rootReal: string, path: string): boolean {
-  let current = rootReal;
-  for (const part of parentPathParts(path)) {
-    current = join(current, part);
-    try {
-      if (!lstatSync(current).isDirectory()) return false;
-    } catch {
-      return false;
-    }
-  }
-  return true;
-}
-
-function checkoutParentsAreRestorable(
-  rootReal: string,
-  path: string,
-  parents: Map<string, DirIdentity>,
-): boolean {
-  let current = rootReal;
-  let prefix = '';
-  for (const part of parentPathParts(path)) {
-    prefix = prefix ? `${prefix}/${part}` : part;
-    current = join(current, part);
-    try {
-      if (!lstatSync(current).isDirectory()) return false;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return false;
-      if (parents.get(prefix)?.kind !== 'dir') return false;
-    }
-  }
-  return true;
-}
-
-function snapshotParentDirs(rootReal: string, paths: Iterable<string>): Map<string, DirIdentity> {
-  const parents = new Map<string, DirIdentity>();
-  for (const path of paths) {
-    let prefix = '';
-    let state: 'walk' | 'missing' | 'other' = 'walk';
-    for (const part of parentPathParts(path)) {
-      prefix = prefix ? `${prefix}/${part}` : part;
-      const known = parents.get(prefix);
-      if (known) {
-        if (known.kind !== 'dir') state = known.kind === 'missing' ? 'missing' : 'other';
-        continue;
-      }
-      if (state === 'missing') {
-        parents.set(prefix, { kind: 'missing' });
-        continue;
-      }
-      if (state === 'other') {
-        parents.set(prefix, { kind: 'other' });
-        continue;
-      }
-      try {
-        const stats = lstatSync(join(rootReal, ...prefix.split('/')), { bigint: true });
-        if (stats.isDirectory()) {
-          parents.set(prefix, { kind: 'dir', dev: stats.dev, ino: stats.ino });
-        } else {
-          parents.set(prefix, { kind: 'other' });
-          state = 'other';
-        }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-          parents.set(prefix, { kind: 'missing' });
-          state = 'missing';
-        } else {
-          parents.set(prefix, { kind: 'other' });
-          state = 'other';
-        }
-      }
-    }
-  }
-  return parents;
-}
-
-function parseStageEntries(output: string): Map<string, IndexEntryState[]> {
-  const entries = new Map<string, IndexEntryState[]>();
-  for (const record of output.split('\0')) {
-    if (!record) continue;
-    const tab = record.indexOf('\t');
-    const path = tab < 0 ? '' : record.slice(tab + 1);
-    const fields = tab < 0 ? [] : record.slice(0, tab).split(' ');
-    const stage = fields.length === 3 ? Number(fields[2]) : NaN;
-    if (!path || fields.length !== 3 || !fields[0] || !fields[1] || !Number.isInteger(stage)) {
-      throw new Error(`Unexpected git ls-files entry: ${record}`);
-    }
-    const list = entries.get(path) ?? [];
-    list.push({ mode: fields[0], sha: fields[1], stage });
-    entries.set(path, list);
-  }
-  for (const [path, list] of entries) entries.set(path, sortIndexEntries(list));
-  return entries;
-}
-
-function readFullIndexState(cwd: string): Map<string, FullIndexEntryState> {
-  const stageOutput = execFileSync('git', ['ls-files', '--stage', '-z'], {
-    cwd,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-    maxBuffer: GIT_SNAPSHOT_MAX_BUFFER,
-  });
-  const tagOutput = execFileSync('git', ['ls-files', '-v', '-z'], {
-    cwd,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-    maxBuffer: GIT_SNAPSHOT_MAX_BUFFER,
-  });
-  const entries = parseStageEntries(stageOutput);
-  const tags = new Map<string, string>();
-  for (const record of tagOutput.split('\0')) {
-    if (!record) continue;
-    if (record.length < 3 || record[1] !== ' ') {
-      throw new Error(`Unexpected git ls-files -v entry: ${record}`);
-    }
-    tags.set(record.slice(2), record[0]);
-  }
-  const result = new Map<string, FullIndexEntryState>();
-  for (const [path, list] of entries) result.set(path, { entries: list, tag: tags.get(path) });
-  for (const [path, tag] of tags) if (!result.has(path)) result.set(path, { entries: [], tag });
-  return result;
-}
-
-function snapshotSharedIndexFiles(gitDir: string, commonDir: string): Map<string, Buffer> {
-  const files = new Map<string, Buffer>();
-  for (const dir of new Set([gitDir, commonDir])) {
-    let names: string[];
-    try {
-      names = readdirSync(dir);
-    } catch {
-      continue;
-    }
-    for (const name of names) {
-      if (!name.startsWith('sharedindex.')) continue;
-      const absolute = join(dir, name);
-      try {
-        if (!lstatSync(absolute).isFile()) continue;
-        files.set(absolute, readFileSync(absolute));
-      } catch {
-        // A shared index that cannot be read is reported by the snapshot read if needed.
-      }
-    }
-  }
-  return files;
-}
-
-function materializeRawHashes(
-  cwd: string,
-  entries: Array<{ path: string; entry: IndexEntryState }>,
-): Map<string, string> {
-  const hashes = new Map<string, string>();
-  if (entries.length === 0) return hashes;
-  const baseDir = mkdtempSync(join(tmpdir(), 'omc-rollback-'));
-  try {
-    const indexPath = join(baseDir, 'index');
-    const outDir = join(baseDir, 'out');
-    mkdirSync(outDir);
-    const env = { ...process.env, GIT_INDEX_FILE: indexPath };
-    const indexInfo = entries
-      .map(({ path, entry }) => `${entry.mode} ${entry.sha} ${entry.stage}\t${path}\0`).join('');
-    execFileSync('git', ['update-index', '-z', '--index-info'], {
-      cwd,
-      input: indexInfo,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      env,
-    });
-    for (const { path } of entries) mkdirSync(dirname(join(outDir, path)), { recursive: true });
-    const paths = entries.map(({ path }) => path);
-    execFileSync('git', ['checkout-index', '--force', `--prefix=${outDir}${sep}`, '--stdin', '-z'], {
-      cwd,
-      input: paths.map(path => `${path}\0`).join(''),
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      env,
-      maxBuffer: GIT_SNAPSHOT_MAX_BUFFER,
-    });
-    const absolutePaths = paths.map(path => join(outDir, path));
-    const rawHashes = hashWorktreeFiles(cwd, absolutePaths, true);
-    for (let index = 0; index < paths.length; index++) {
-      const hash = rawHashes.get(absolutePaths[index]);
-      if (hash) hashes.set(paths[index], hash);
-    }
-  } catch {
-    // Unverifiable bytes stay blocked in the caller.
-  } finally {
-    rmSync(baseDir, { recursive: true, force: true });
-  }
-  return hashes;
-}
-
-function collectCandidateDirPrefixes(paths: Map<string, LeaderPathState>): Set<string> {
-  const dirs = new Set<string>();
-  for (const [path, state] of paths) {
-    if (!state.candidateWorktree.exists) continue;
-    let prefix = '';
-    for (const part of parentPathParts(path)) {
-      prefix = prefix ? `${prefix}/${part}` : part;
-      dirs.add(prefix);
-    }
-  }
-  return dirs;
-}
-
-function captureLeaderCheckout(leaderWt: string, leaderSha: string, mergeCommit: string): LeaderCheckoutState {
-  const output = execFileSync('git', [
-    'diff-tree', '-r', '--raw', '-z', '--no-renames', '--no-abbrev', '--no-commit-id', leaderSha, mergeCommit,
-  ], {
-    cwd: leaderWt,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-    maxBuffer: GIT_SNAPSHOT_MAX_BUFFER,
-  });
-  const parts = output.split('\0');
-  const changes = new Map<string, { mode: string; sha: string }>();
-  for (let i = 0; i + 1 < parts.length; i += 2) {
-    const header = parts[i];
-    const path = parts[i + 1];
-    if (!header.startsWith(':')) throw new Error(`Unexpected git diff-tree entry: ${header}`);
-    const fields = header.slice(1).split(' ');
-    if (fields.length < 5 || !fields[1] || !fields[3]) throw new Error(`Unexpected git diff-tree header: ${header}`);
-    changes.set(path, { mode: fields[1], sha: fields[3] });
-  }
-  let fileMode = true;
-  try {
-    fileMode = gitOutput(leaderWt, 'config', '--bool', '--get', 'core.filemode') !== 'false';
-  } catch (err) {
-    if ((err as { status?: number }).status !== 1) throw err;
-  }
-  const paths = [...changes.keys()];
-  const rootReal = realpathSync(leaderWt);
-  const parents = snapshotParentDirs(rootReal, paths);
-  const preIndexState = paths.length > 0 ? readFullIndexState(leaderWt) : new Map<string, FullIndexEntryState>();
-  const traversablePaths = paths.filter(path => pathParentsAreDirectories(path, parents));
-  const read = readSafeWorktreeStates(rootReal, traversablePaths);
-  if (read.blocked.size > 0) {
-    throw new Error(`Could not read worktree state for ${[...read.blocked][0]}`);
-  }
-  const worktreeStates = new Map<string, WorktreeFileState>();
-  for (const path of paths) {
-    if (!pathParentsAreDirectories(path, parents)) {
-      worktreeStates.set(path, { exists: false });
-      continue;
-    }
-    const state = read.states.get(path);
-    if (!state) throw new Error(`Could not read worktree state for ${path}`);
-    worktreeStates.set(path, state);
-  }
-  const pathStates = new Map<string, LeaderPathState>();
-  for (const [path, change] of changes) {
-    const deleted = change.mode === '000000' || /^0+$/.test(change.sha);
-    const candidateIndex = deleted ? [] : [{ mode: change.mode, sha: change.sha, stage: 0 }];
-    const candidateWorktree = candidateWorktreeFileState(change.mode, change.sha);
-    const preWorktree = worktreeStates.get(path);
-    if (!preWorktree) throw new Error(`Could not read worktree state for ${path}`);
-    pathStates.set(path, {
-      preIndex: preIndexState.get(path)?.entries ?? [],
-      preWorktree,
-      candidateIndex,
-      candidateWorktree,
-      matchedCandidate: sameWorktreeFileState(preWorktree, candidateWorktree, fileMode),
-    });
-  }
-
-  let indexPath = '';
-  let indexBytes = Buffer.alloc(0);
-  let sharedIndexFiles = new Map<string, Buffer>();
-  if (paths.length > 0) {
-    indexPath = gitOutput(leaderWt, 'rev-parse', '--path-format=absolute', '--git-path', 'index');
-    try {
-      indexBytes = readFileSync(indexPath);
-    } catch (err) {
-      throw new Error(`Could not read leader index at ${indexPath}: ${gitErrorText(err)}`);
-    }
-    const commonDir = gitOutput(leaderWt, 'rev-parse', '--path-format=absolute', '--git-common-dir');
-    sharedIndexFiles = snapshotSharedIndexFiles(dirname(indexPath), commonDir);
-  }
-
-  const candidateDirs = collectCandidateDirPrefixes(pathStates);
-  const backupCandidates = paths
-    .filter(path => {
-      const state = pathStates.get(path)!;
-      if (state.preWorktree.kind !== 'other' || !state.preWorktree.directory) return false;
-      const candidateDir = candidateDirs.has(path);
-      return candidateDir || !state.candidateWorktree.exists || state.candidateWorktree.kind !== 'other';
-    })
-    .sort((a, b) => pathDepth(a) - pathDepth(b) || a.localeCompare(b));
-  const selectedBackups: string[] = [];
-  for (const path of backupCandidates) {
-    if (selectedBackups.some(parent => path === parent || path.startsWith(`${parent}/`))) continue;
-    selectedBackups.push(path);
-  }
-  const backups = new Map<string, string>();
-  let backupRoot: string | undefined;
-  if (selectedBackups.length > 0) {
-    backupRoot = mkdtempSync(join(tmpdir(), 'omc-leader-backup-'));
-    try {
-      for (const path of selectedBackups) {
-        const dest = join(backupRoot, String(backups.size));
-        cpSync(join(rootReal, ...path.split('/')), dest, {
-          recursive: true,
-          dereference: false,
-          preserveTimestamps: true,
-          verbatimSymlinks: true,
-        });
-        backups.set(path, dest);
-      }
-    } catch (err) {
-      rmSync(backupRoot, { recursive: true, force: true });
-      throw err;
-    }
-  }
-  return {
-    fileMode,
-    objectIdLength: leaderSha.length,
-    parents,
-    paths: pathStates,
-    indexPath,
-    indexBytes,
-    sharedIndexFiles,
-    preIndexState,
-    backups,
-    ...(backupRoot ? { backupRoot } : {}),
-  };
-}
-
-function canRestorePreWorktreeFromIndex(before: LeaderPathState): boolean {
-  if (before.preIndex.length !== 1 || before.preIndex[0].stage !== 0) return false;
-  const entry = before.preIndex[0];
-  if (!before.preWorktree.blob || entry.sha !== before.preWorktree.blob) return false;
-  if (before.preWorktree.kind === 'file') return entry.mode === '100644' || entry.mode === '100755';
-  if (before.preWorktree.kind === 'symlink') return entry.mode === '120000';
-  return false;
-}
-
-function indexMatchesPublishedState(
-  snapshot: LeaderCheckoutState,
-  current: Map<string, FullIndexEntryState>,
-): boolean {
-  const allPaths = new Set<string>([...snapshot.preIndexState.keys(), ...current.keys(), ...snapshot.paths.keys()]);
-  for (const path of allPaths) {
-    const pre = snapshot.preIndexState.get(path);
-    const cur = current.get(path);
-    const preEntries = pre?.entries ?? [];
-    const curEntries = cur?.entries ?? [];
-    const preTag = pre?.tag;
-    const curTag = cur?.tag;
-    const change = snapshot.paths.get(path);
-    if (!change) {
-      if (!sameIndexEntries(curEntries, preEntries) || curTag !== preTag) return false;
-      continue;
-    }
-    const candEntries = change.candidateIndex;
-    if (sameIndexEntries(curEntries, preEntries)) {
-      if (curTag !== preTag) return false;
-      continue;
-    }
-    if (!sameIndexEntries(curEntries, candEntries)) return false;
-    if (curEntries.length === 0) {
-      if (curTag !== undefined) return false;
-      continue;
-    }
-    const allowed = new Set<string>(['H', 'S']);
-    if (preTag) allowed.add(preTag);
-    if (curTag === undefined || !allowed.has(curTag)) return false;
-  }
-  return true;
-}
-
-function restoreSavedIndex(snapshot: LeaderCheckoutState): boolean {
-  if (!snapshot.indexPath) return true;
-  try {
-    if (existsSync(snapshot.indexPath)) {
-      const current = readFileSync(snapshot.indexPath);
-      if (Buffer.compare(current, snapshot.indexBytes) === 0) return true;
-    }
-    for (const [file, bytes] of snapshot.sharedIndexFiles) {
-      if (existsSync(file)) continue;
-      try {
-        writeFileSync(file, bytes, { flag: 'wx' });
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return false;
-      }
-    }
-    const lockPath = `${snapshot.indexPath}.lock`;
-    try {
-      writeFileSync(lockPath, snapshot.indexBytes, { flag: 'wx' });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
-      throw err;
-    }
-    try {
-      renameSync(lockPath, snapshot.indexPath);
-    } catch {
-      try {
-        rmSync(lockPath, { force: true });
-      } catch {
-        // Leave the temporary lock for Git to report.
-      }
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function snapshotTreeEntries(rootAbs: string): Map<string, 'dir' | 'leaf'> {
-  const entries = new Map<string, 'dir' | 'leaf'>();
-  const visit = (absoluteDir: string, relDir: string): void => {
-    let names: string[];
-    try {
-      names = readdirSync(absoluteDir);
-    } catch {
-      return;
-    }
-    for (const name of names) {
-      const rel = relDir ? `${relDir}/${name}` : name;
-      const absolute = join(absoluteDir, name);
-      let stats: ReturnType<typeof lstatSync>;
-      try {
-        stats = lstatSync(absolute);
-      } catch {
-        continue;
-      }
-      if (stats.isDirectory()) {
-        entries.set(rel, 'dir');
-        visit(absolute, rel);
-      } else {
-        entries.set(rel, 'leaf');
-      }
-    }
-  };
-  visit(rootAbs, '');
-  return entries;
-}
-
-function treeMatchesBackup(currentAbs: string, backupAbs: string): boolean {
-  let names: string[];
-  let backupNames: string[];
-  try {
-    names = readdirSync(currentAbs).sort();
-    backupNames = readdirSync(backupAbs).sort();
-  } catch {
-    return false;
-  }
-  if (names.length !== backupNames.length || names.some((name, index) => name !== backupNames[index])) {
-    return false;
-  }
-  for (const name of names) {
-    const current = join(currentAbs, name);
-    const backup = join(backupAbs, name);
-    let currentStats: ReturnType<typeof lstatSync>;
-    let backupStats: ReturnType<typeof lstatSync>;
-    try {
-      currentStats = lstatSync(current);
-      backupStats = lstatSync(backup);
-    } catch {
-      return false;
-    }
-    if (currentStats.isSymbolicLink() || backupStats.isSymbolicLink()) {
-      if (!currentStats.isSymbolicLink() || !backupStats.isSymbolicLink()) return false;
-      try {
-        if (readlinkSync(current) !== readlinkSync(backup)) return false;
-      } catch {
-        return false;
-      }
-      continue;
-    }
-    if (currentStats.isDirectory() || backupStats.isDirectory()) {
-      if (!currentStats.isDirectory() || !backupStats.isDirectory()) return false;
-      if (!treeMatchesBackup(current, backup)) return false;
-      continue;
-    }
-    if (currentStats.isFile() || backupStats.isFile()) {
-      if (!currentStats.isFile() || !backupStats.isFile()) return false;
-      if ((currentStats.mode & 0o111) !== (backupStats.mode & 0o111)) return false;
-      if (currentStats.size !== backupStats.size) return false;
-      try {
-        if (!readFileSync(current).equals(readFileSync(backup))) return false;
-      } catch {
-        return false;
-      }
-      continue;
-    }
-    if (currentStats.mode !== backupStats.mode) return false;
-  }
-  return true;
-}
-
-function candidateDirectoryMatches(
-  rootReal: string,
-  directory: string,
-  snapshot: LeaderCheckoutState,
-): boolean {
-  const expected = new Set<string>();
-  const prefixes = new Set<string>();
-  for (const [other, state] of snapshot.paths) {
-    if (other === directory || !other.startsWith(`${directory}/`) || !state.candidateWorktree.exists) continue;
-    expected.add(other);
-    const parts = other.slice(directory.length + 1).split('/');
-    let rel = directory;
-    for (let index = 0; index < parts.length - 1; index++) {
-      rel = `${rel}/${parts[index]}`;
-      prefixes.add(rel);
-    }
-  }
-  const backupDir = snapshot.backups.get(directory);
-  const backupEntries = backupDir ? snapshotTreeEntries(backupDir) : undefined;
-  let expectedTree = true;
-  const visit = (absoluteDir: string, relPath: string): void => {
-    let names: string[];
-    try {
-      names = readdirSync(absoluteDir);
-    } catch {
-      expectedTree = false;
-      return;
-    }
-    for (const name of names) {
-      const childRel = `${relPath}/${name}`;
-      const backupRel = childRel.slice(directory.length + 1);
-      const childAbs = join(absoluteDir, name);
-      if (backupEntries?.has(backupRel)) {
-        let stats: ReturnType<typeof lstatSync>;
-        try {
-          stats = lstatSync(childAbs);
-        } catch {
-          expectedTree = false;
-          return;
-        }
-        if (backupEntries.get(backupRel) === 'dir') {
-          if (!stats.isDirectory()) {
-            expectedTree = false;
-            return;
-          }
-          visit(childAbs, childRel);
-          if (!expectedTree) return;
-        }
-        continue;
-      }
-      if (expected.has(childRel)) continue;
-      if (!prefixes.has(childRel)) {
-        expectedTree = false;
-        return;
-      }
-      let stats: ReturnType<typeof lstatSync>;
-      try {
-        stats = lstatSync(childAbs);
-      } catch {
-        expectedTree = false;
-        return;
-      }
-      if (!stats.isDirectory()) {
-        expectedTree = false;
-        return;
-      }
-      visit(childAbs, childRel);
-      if (!expectedTree) return;
-    }
-  };
-  visit(join(rootReal, ...directory.split('/')), directory);
-  return expectedTree;
-}
-
-interface RollbackAction {
-  removeLeaf: boolean;
-  removeDir: boolean;
-  restoreBackup: boolean;
-  checkout: boolean;
-  blocked: boolean;
-}
-
-function rollbackLeaderCheckout(leaderWt: string, snapshot: LeaderCheckoutState): string[] {
-  const rootReal = realpathSync(leaderWt);
-  const paths = [...snapshot.paths.keys()];
-  const blocked = new Set<string>();
-  const candidateDirs = collectCandidateDirPrefixes(snapshot.paths);
-  const read = readSafeWorktreeStates(rootReal, paths);
-  for (const path of read.blocked) blocked.add(path);
-  const afterStates = read.states;
-
-  for (const path of paths) {
-    if (!candidateDirs.has(path) || blocked.has(path)) continue;
-    const after = afterStates.get(path);
-    if (!after?.exists || after.kind !== 'other' || !after.directory) continue;
-    if (!candidateDirectoryMatches(rootReal, path, snapshot)) {
-      blocked.add(path);
-      for (const other of paths) {
-        if (other === path || other.startsWith(`${path}/`)) blocked.add(other);
-      }
-    }
-  }
-
-  const candidateRawEntries: Array<{ path: string; entry: IndexEntryState }> = [];
-  for (const [path, before] of snapshot.paths) {
-    if (blocked.has(path) || before.matchedCandidate) continue;
-    const after = afterStates.get(path);
-    const candidate = before.candidateWorktree;
-    if (!after || !candidate.exists || candidate.kind !== 'file') continue;
-    if (!sameWorktreeFileState(after, candidate, snapshot.fileMode)) continue;
-    if (before.candidateIndex.length !== 1 || before.candidateIndex[0].stage !== 0) continue;
-    candidateRawEntries.push({ path, entry: before.candidateIndex[0] });
-  }
-  const candidateRaw = materializeRawHashes(leaderWt, candidateRawEntries);
-
-  const actions = new Map<string, RollbackAction>();
-  for (const [path, before] of snapshot.paths) {
-    const action: RollbackAction = {
-      removeLeaf: false,
-      removeDir: false,
-      restoreBackup: false,
-      checkout: false,
-      blocked: blocked.has(path),
-    };
-    actions.set(path, action);
-    if (action.blocked) continue;
-    const after = afterStates.get(path);
-    if (!after) {
-      action.blocked = true;
-      continue;
-    }
-    const candidateDirState = !before.candidateWorktree.exists
-      && candidateDirs.has(path)
-      && after.exists
-      && after.kind === 'other'
-      && after.directory === true;
-    if (!candidateDirState && sameWorktreeFileState(after, before.preWorktree, snapshot.fileMode)) continue;
-    if (before.matchedCandidate) {
-      action.blocked = true;
-      continue;
-    }
-    let afterMatchesCandidate = false;
-    if (candidateDirState) {
-      afterMatchesCandidate = true;
-      const keepsPreDirectory = before.preWorktree.kind === 'other'
-        && before.preWorktree.directory === true
-        && snapshot.backups.has(path);
-      if (!keepsPreDirectory) action.removeDir = true;
-    } else if (before.candidateWorktree.exists) {
-      const candidate = before.candidateWorktree;
-      if (sameWorktreeFileState(after, candidate, snapshot.fileMode)) {
-        if (candidate.kind === 'file') {
-          const expected = candidateRaw.get(path);
-          afterMatchesCandidate = expected !== undefined && after.raw === expected;
-        } else if (candidate.kind === 'symlink') {
-          afterMatchesCandidate = after.raw !== undefined && after.raw === candidate.blob;
-        } else if (candidate.kind === 'other') {
-          if (candidate.directory) {
-            afterMatchesCandidate = after.directory === true;
-          } else {
-            afterMatchesCandidate = after.directory === false;
-          }
-        }
-      }
-      if (afterMatchesCandidate) {
-        if (candidate.kind === 'file' || candidate.kind === 'symlink') action.removeLeaf = true;
-        else if (candidate.kind === 'other' && candidate.directory) action.removeDir = true;
-        else action.blocked = true;
-      }
-    } else if (!after.exists) {
-      afterMatchesCandidate = true;
-    }
-    if (!afterMatchesCandidate) {
-      action.blocked = true;
-      continue;
-    }
-    if (!before.preWorktree.exists) continue;
-    if (before.preWorktree.kind === 'file' || before.preWorktree.kind === 'symlink') {
-      action.checkout = true;
-    } else if (before.preWorktree.kind === 'other' && before.preWorktree.directory && snapshot.backups.has(path)) {
-      action.restoreBackup = true;
-    } else {
-      action.blocked = true;
-    }
-  }
-  for (const [path, action] of actions) if (action.blocked) blocked.add(path);
-
-  const preRawEntries: Array<{ path: string; entry: IndexEntryState }> = [];
-  const checkoutPaths: string[] = [];
-  for (const [path, action] of actions) {
-    if (action.blocked || !action.checkout) continue;
-    const before = snapshot.paths.get(path)!;
-    if (!canRestorePreWorktreeFromIndex(before)) {
-      action.blocked = true;
-      action.checkout = false;
-    } else if (before.preWorktree.kind === 'file') {
-      preRawEntries.push({ path, entry: before.preIndex[0] });
-      checkoutPaths.push(path);
-    } else {
-      checkoutPaths.push(path);
-    }
-  }
-  const preRaw = materializeRawHashes(leaderWt, preRawEntries);
-  for (const path of checkoutPaths) {
-    const action = actions.get(path)!;
-    const before = snapshot.paths.get(path)!;
-    const expected = before.preWorktree.kind === 'symlink'
-      ? before.preIndex[0]?.sha
-      : preRaw.get(path);
-    if (expected === undefined || before.preWorktree.raw !== expected) {
-      action.blocked = true;
-      action.checkout = false;
-      blocked.add(path);
-    }
-  }
-
-  let indexRestored = false;
-  try {
-    const currentIndex = readFullIndexState(leaderWt);
-    indexRestored = indexMatchesPublishedState(snapshot, currentIndex) && restoreSavedIndex(snapshot);
-  } catch {
-    indexRestored = false;
-  }
-  if (!indexRestored) {
-    blocked.add('index');
-    for (const action of actions.values()) {
-      action.removeLeaf = false;
-      action.removeDir = false;
-      action.restoreBackup = false;
-      action.checkout = false;
-    }
-    return [...blocked];
-  }
-
-  const cancelRestore = (path: string, action: RollbackAction): void => {
-    action.blocked = true;
-    action.checkout = false;
-    action.restoreBackup = false;
-    blocked.add(path);
-  };
-
-  const ordered = [...paths].sort((a, b) => pathDepth(b) - pathDepth(a) || a.localeCompare(b));
-  for (const path of ordered) {
-    const action = actions.get(path);
-    if (!action || !action.removeLeaf || action.blocked) continue;
-    if (!currentParentsAreDirectories(rootReal, path)) {
-      cancelRestore(path, action);
-      action.removeLeaf = false;
-      continue;
-    }
-    const absolute = join(rootReal, ...path.split('/'));
-    let stats: ReturnType<typeof lstatSync>;
-    try {
-      stats = lstatSync(absolute);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        action.removeLeaf = false;
-        continue;
-      }
-      cancelRestore(path, action);
-      action.removeLeaf = false;
-      continue;
-    }
-    if (stats.isDirectory()) {
-      cancelRestore(path, action);
-      action.removeLeaf = false;
-      continue;
-    }
-    try {
-      rmSync(absolute, { force: true });
-    } catch {
-      cancelRestore(path, action);
-    }
-    action.removeLeaf = false;
-  }
-
-  for (const path of ordered) {
-    const action = actions.get(path);
-    if (!action || !action.removeDir || action.blocked) continue;
-    if (!currentParentsAreDirectories(rootReal, path)) {
-      cancelRestore(path, action);
-      action.removeDir = false;
-      continue;
-    }
-    const absolute = join(rootReal, ...path.split('/'));
-    let stats: ReturnType<typeof lstatSync>;
-    try {
-      stats = lstatSync(absolute);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        action.removeDir = false;
-        continue;
-      }
-      cancelRestore(path, action);
-      action.removeDir = false;
-      continue;
-    }
-    if (!stats.isDirectory()) {
-      cancelRestore(path, action);
-      action.removeDir = false;
-      continue;
-    }
-    try {
-      if (readdirSync(absolute).length > 0) {
-        cancelRestore(path, action);
-      } else {
-        rmdirSync(absolute);
-      }
-    } catch {
-      cancelRestore(path, action);
-    }
-    action.removeDir = false;
-  }
-
-  const missingParents = [...snapshot.parents.entries()]
-    .filter(([, identity]) => identity.kind === 'missing')
-    .map(([path]) => path)
-    .sort((a, b) => pathDepth(b) - pathDepth(a) || a.localeCompare(b));
-  for (const path of missingParents) {
-    if (blocked.has(path)) continue;
-    if (!currentParentsAreDirectories(rootReal, path)) continue;
-    const absolute = join(rootReal, ...path.split('/'));
-    try {
-      const stats = lstatSync(absolute);
-      if (!stats.isDirectory()) continue;
-      if (readdirSync(absolute).length === 0) rmdirSync(absolute);
-    } catch {
-      // Leave a non-empty or already removed directory alone.
-    }
-  }
-
-  const backupPaths = [...snapshot.backups.keys()].sort((a, b) => pathDepth(a) - pathDepth(b) || a.localeCompare(b));
-  const coveredByBackup = (path: string): boolean =>
-    backupPaths.some(backup => path === backup || path.startsWith(`${backup}/`));
-  for (const path of backupPaths) {
-    const action = actions.get(path);
-    if (!action || !action.restoreBackup || action.blocked) continue;
-    if (!currentParentsAreDirectories(rootReal, path)) {
-      cancelRestore(path, action);
-      continue;
-    }
-    const absolute = join(rootReal, ...path.split('/'));
-    const backupDir = snapshot.backups.get(path)!;
-    let currentStats: ReturnType<typeof lstatSync> | undefined;
-    try {
-      currentStats = lstatSync(absolute);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-        cancelRestore(path, action);
-        continue;
-      }
-    }
-    if (currentStats) {
-      if (!currentStats.isDirectory() || !treeMatchesBackup(absolute, backupDir)) {
-        cancelRestore(path, action);
-        continue;
-      }
-      action.restoreBackup = false;
-      continue;
-    }
-    try {
-      cpSync(backupDir, absolute, {
-        recursive: true,
-        dereference: false,
-        preserveTimestamps: true,
-        verbatimSymlinks: true,
-      });
-    } catch {
-      cancelRestore(path, action);
-    }
-    action.restoreBackup = false;
-  }
-
-  const safeCheckout: string[] = [];
-  for (const path of checkoutPaths) {
-    const action = actions.get(path);
-    if (!action || action.blocked || !action.checkout) continue;
-    if (coveredByBackup(path)) {
-      action.checkout = false;
-      continue;
-    }
-    if (!checkoutParentsAreRestorable(rootReal, path, snapshot.parents)) {
-      cancelRestore(path, action);
-      action.checkout = false;
-      continue;
-    }
-    const absolute = join(rootReal, ...path.split('/'));
-    try {
-      lstatSync(absolute);
-      cancelRestore(path, action);
-      action.checkout = false;
-      continue;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-        cancelRestore(path, action);
-        action.checkout = false;
-        continue;
-      }
-    }
-    safeCheckout.push(path);
-  }
-  if (safeCheckout.length > 0) {
-    try {
-      execFileSync('git', ['checkout-index', '--force', '--stdin', '-z'], {
-        cwd: leaderWt,
-        input: safeCheckout.map(path => `${path}\0`).join(''),
-        encoding: 'utf-8',
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        maxBuffer: GIT_SNAPSHOT_MAX_BUFFER,
-      });
-    } catch {
-      for (const path of safeCheckout) {
-        const action = actions.get(path);
-        if (action) cancelRestore(path, action);
-      }
-    }
-    for (const path of safeCheckout) {
-      const action = actions.get(path);
-      if (!action || action.blocked) continue;
-      const before = snapshot.paths.get(path);
-      if (!before || !snapshot.fileMode || before.preWorktree.kind !== 'file' || !before.preWorktree.mode) continue;
-      const absolute = join(rootReal, ...path.split('/'));
-      try {
-        const current = (lstatSync(absolute).mode & 0o100) ? '100755' : '100644';
-        if (current !== before.preWorktree.mode) {
-          chmodSync(absolute, before.preWorktree.mode === '100755' ? 0o755 : 0o644);
-        }
-      } catch {
-        cancelRestore(path, action);
-      }
-    }
-  }
-  return [...blocked];
-}
-
 /**
  * Fast-forward an existing leader checkout from `leaderSha` to `mergeCommit`.
  * `merge --ff-only` refuses when local changes overlap the merge or when HEAD is not an ancestor of
@@ -1815,18 +612,24 @@ function fastForwardLeaderWorktree(
   suppressHooks = false,
 ): LeaderAdvance {
   let suppressedHooks: string | undefined;
-  let snapshot: LeaderCheckoutState | undefined;
+  let preconditionProblem: string | undefined;
   try {
     const lock = gitOutput(leaderWt, 'rev-parse', '--path-format=absolute', '--git-path', `refs/heads/${leaderBranch}.lock`);
     if (existsSync(lock)) return { status: 'blocked', worktreePath: leaderWt, detail: `Leader ref is locked: ${lock}` };
     try {
-      snapshot = captureLeaderCheckout(leaderWt, leaderSha, mergeCommit);
-    } catch (err) {
-      return {
-        status: 'blocked',
-        worktreePath: leaderWt,
-        detail: `Could not record the leader checkout state before merging; nothing was changed.\n${gitErrorText(err)}`,
-      };
+      gitOutput(leaderWt, 'diff', '--cached', '--quiet', leaderSha, '--');
+    } catch {
+      preconditionProblem = `its index did not match ${leaderSha} before the merge, or that check could not be completed`;
+    }
+    if (!preconditionProblem) {
+      try {
+        const entries = gitOutput(leaderWt, 'ls-files', '-v', '--sparse', '-z').split('\0').filter(Boolean);
+        if (!entries.every(entry => entry[0] === 'H' || entry[0] === 'S')) {
+          preconditionProblem = 'its index had assume-unchanged or other special entries before the merge';
+        }
+      } catch {
+        preconditionProblem = 'its index flags could not be read before the merge';
+      }
     }
     const hookArgs: string[] = [];
     if (suppressHooks) {
@@ -1835,22 +638,50 @@ function fastForwardLeaderWorktree(
     }
     gitOutput(leaderWt, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
   } catch (err) {
-    // Git can write the candidate before locking the ref. Undo only the paths and
-    // index entries this attempt changed, leaving every earlier state as it was.
-    let rollbackNote: string | undefined;
-    if (snapshot) {
+    // Git can write the candidate before locking the ref. Undo only an exact clean
+    // checkout, using a two-tree merge so Git still protects concurrent edits.
+    const mergeError = gitErrorText(err);
+    const inspect = `Inspect the leader checkout at \`${leaderWt}\` with \`git -C ${leaderWt} status\` and \`git -C ${leaderWt} diff --cached\` before retrying.`;
+    const skipRollback = (reason: string): string =>
+      `Rollback skipped for the leader checkout at \`${leaderWt}\`: ${reason}. The index and files were left exactly as Git left them. ${inspect}`;
+    let rollbackNote = '';
+    if (preconditionProblem) {
+      rollbackNote = skipRollback(preconditionProblem);
+    } else {
       try {
-        if (gitOutput(leaderWt, 'branch', '--show-current') === leaderBranch && gitOutput(leaderWt, 'rev-parse', 'HEAD') === leaderSha) {
-          const blocked = rollbackLeaderCheckout(leaderWt, snapshot);
-          if (blocked.length > 0) {
-            rollbackNote = `Could not restore ${blocked.join(', ')} in the leader checkout because it changed while the fast-forward ran; left it untouched. Inspect ${leaderWt} before retrying.`;
+        const materializedSkip = gitOutput(leaderWt, 'ls-files', '-v', '--sparse', '-z').split('\0').filter(Boolean)
+          .filter(entry => entry[0] === 'S')
+          .map(entry => entry.slice(2))
+          .filter(path => existsSync(join(leaderWt, path)));
+        if (materializedSkip.length > 0) {
+          rollbackNote = skipRollback(`skip-worktree paths are present in the checkout: ${materializedSkip.join(', ')}`);
+        } else {
+          gitOutput(leaderWt, 'diff', '--cached', '--quiet', mergeCommit, '--');
+          gitOutput(leaderWt, 'diff', '--quiet', '--');
+          if (gitOutput(leaderWt, 'branch', '--show-current') !== leaderBranch || gitOutput(leaderWt, 'rev-parse', 'HEAD') !== leaderSha) {
+            rollbackNote = skipRollback('the checked-out branch or HEAD changed during the merge');
+          } else {
+            // Never overwrite a removed path that a hook or concurrent process recreated
+            // (even as an ignored file): it is untracked in the candidate index.
+            // Also treat an untracked ancestor of a restored path as a collision.
+            const restored = gitNulPaths(leaderWt, 'diff-tree', '-r', '--diff-filter=A', '--name-only', '--no-renames', mergeCommit, leaderSha);
+            const untracked = [
+              ...gitNulPaths(leaderWt, 'ls-files', '--others', '--exclude-standard'),
+              ...gitNulPaths(leaderWt, 'ls-files', '--others', '--ignored', '--exclude-standard'),
+            ];
+            const collides = restored.filter(path => untracked.some(other =>
+              other === path || other.startsWith(`${path}/`) || path.startsWith(`${other}/`)));
+            if (collides.length > 0) {
+              rollbackNote = skipRollback(`restoring ${collides.join(', ')} would overwrite an untracked path`);
+            } else {
+              gitOutput(leaderWt, 'read-tree', '-m', '-u', mergeCommit, leaderSha);
+            }
           }
         }
       } catch (rollbackErr) {
-        rollbackNote = `Could not roll back the leader checkout at ${leaderWt}; inspect it before retrying: ${gitErrorText(rollbackErr)}`;
+        rollbackNote = skipRollback(`the checkout did not match the candidate after the failed fast-forward (${gitErrorText(rollbackErr)})`);
       }
     }
-    const mergeError = gitErrorText(err);
     const detail = `${mergeError}${rollbackNote ? `\n${rollbackNote}` : ''}`;
     return {
       status: 'blocked',
@@ -1861,7 +692,6 @@ function fastForwardLeaderWorktree(
     };
   } finally {
     if (suppressedHooks) rmSync(suppressedHooks, { recursive: true, force: true });
-    if (snapshot?.backupRoot) rmSync(snapshot.backupRoot, { recursive: true, force: true });
   }
   return { status: 'advanced' };
 }
@@ -2611,7 +1441,7 @@ export async function startMergeOrchestrator(
         // The conflict preview reads attributes from the merger worktree.
         const configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
         const mergeConfig = readMergeConfig(configContext);
-        const conversions = conversionArgs(mergeConfig);
+        const conversions = conversionArgs(mergerPath, mergeConfig);
         let leaderWtBefore: string | undefined;
         try {
           leaderWtBefore = leaderWorktreePath(config.repoRoot, leaderBranchName);

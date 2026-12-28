@@ -45,6 +45,23 @@ describe('auto-merge publication', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it('lets a pre-merge-commit hook update repository config and read it back', async () => {
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    installGitHook('pre-merge-commit', [
+      'git config --local user.name "Hook User"',
+      '[ "$(git config --local user.name)" = "Hook User" ]',
+    ].join('\n'));
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'config', 'user.name')).toBe('Hook User');
+  });
+
   it('smudges both initial and refreshed merger files before merge validation', async () => {
     const { repoRoot } = config;
     const policy = leaderPolicy();

@@ -54,6 +54,6 @@ describe.skipIf(!SHA256_SUPPORTED)('auto-merge in a SHA-256 repository', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'leader_blocked' }));
     const blocked = events().find(event => event.type === 'leader_blocked');
     expect(String(blocked?.reason)).toContain('refused');
-    expect(String(blocked?.reason)).not.toContain('Could not roll back');
+    expect(String(blocked?.reason)).not.toContain('Rollback skipped');
   });
 });

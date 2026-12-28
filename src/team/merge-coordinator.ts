@@ -255,6 +255,51 @@ function mergeConfigArgs(settings: string[] = []): string[] {
 }
 
 /**
+ * Return only the settings that differ from what Git already reads in `cwd`.
+ * Replaying unchanged values with `-c` exports GIT_CONFIG_PARAMETERS and can
+ * override repository config that a hook updates before its child Git commands.
+ */
+export function hookConfigOverrides(cwd: string, settings: string[]): string[] {
+  if (settings.length === 0) return [];
+  const effective = new Map<string, string[]>();
+  try {
+    const output = execFileSync('git', ['config', '--null', '--list'], {
+      cwd,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    }).trim();
+    for (const entry of output.split('\0').filter(Boolean)) {
+      const newline = entry.indexOf('\n');
+      const key = (newline < 0 ? entry : entry.slice(0, newline)).toLowerCase();
+      const value = newline < 0 ? '' : entry.slice(newline + 1);
+      const values = effective.get(key) ?? [];
+      values.push(value);
+      effective.set(key, values);
+    }
+  } catch {
+    return settings;
+  }
+  const grouped = new Map<string, { settings: string[]; values: string[] }>();
+  for (const setting of settings) {
+    const separator = setting.indexOf('=');
+    const key = (separator < 0 ? setting : setting.slice(0, separator)).toLowerCase();
+    const value = separator < 0 ? '' : setting.slice(separator + 1);
+    const group = grouped.get(key) ?? { settings: [], values: [] };
+    group.settings.push(setting);
+    group.values.push(value);
+    grouped.set(key, group);
+  }
+  const overrides: string[] = [];
+  for (const [key, group] of grouped) {
+    const current = effective.get(key) ?? [];
+    if (current.length === group.values.length && current.every((value, index) => value === group.values[index])) continue;
+    overrides.push(...group.settings);
+  }
+  return overrides;
+}
+
+/**
  * Check for merge conflicts between a worker branch and the base branch.
  * Does NOT actually merge — uses `git merge-tree --write-tree` (Git 2.38+)
  * for non-destructive three-way merge simulation.
@@ -397,7 +442,7 @@ export function mergeWorkerBranch(
 
   try {
     // Check smudged files with the same clean filters as the candidate merge.
-    const mergeConfig = mergeConfigArgs(target?.mergeConfig);
+    const mergeConfig = mergeConfigArgs(hookConfigOverrides(repoRoot, target?.mergeConfig ?? []));
     // Abort if working tree has uncommitted changes to tracked files to prevent clobbering.
     // Uses diff-index which ignores untracked files (e.g. .omc/ worktree metadata).
     try {

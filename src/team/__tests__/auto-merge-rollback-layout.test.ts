@@ -128,8 +128,7 @@ describe('auto-merge leader layout rollback', () => {
     const blocked = events().find(event => event.type === 'leader_blocked');
     const reason = String(blocked?.reason);
     expect(reason).toContain('refused refs/heads/');
-    expect(reason).not.toContain('Could not record');
-    expect(reason).not.toContain('Could not restore');
+    expect(reason).not.toContain('Rollback skipped');
   });
 
   it('publishes a directory replaced by a file', async () => {
@@ -178,8 +177,7 @@ describe('auto-merge leader layout rollback', () => {
     const blocked = events().find(event => event.type === 'leader_blocked');
     const reason = String(blocked?.reason);
     expect(reason).toContain('refused refs/heads/');
-    expect(reason).not.toContain('Could not record');
-    expect(reason).not.toContain('Could not restore');
+    expect(reason).not.toContain('Rollback skipped');
   });
 
   it.skipIf(process.platform === 'win32')('publishes a symlink replaced by a directory', async () => {
@@ -235,8 +233,7 @@ describe('auto-merge leader layout rollback', () => {
     const blocked = events().find(event => event.type === 'leader_blocked');
     const reason = String(blocked?.reason);
     expect(reason).toContain('refused refs/heads/');
-    expect(reason).not.toContain('Could not record');
-    expect(reason).not.toContain('Could not restore');
+    expect(reason).not.toContain('Rollback skipped');
   });
 
   it.skipIf(process.platform === 'win32')('publishes a submodule replaced by a directory', async () => {
@@ -255,7 +252,7 @@ describe('auto-merge leader layout rollback', () => {
     await drain(handle);
   });
 
-  it.skipIf(process.platform === 'win32')('restores a submodule replaced by a directory when the fast-forward is refused', async () => {
+  it.skipIf(process.platform === 'win32')('leaves a submodule replaced by a directory as Git left it and reports it', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const { base, subSha } = setupSubmoduleBase();
@@ -267,15 +264,16 @@ describe('auto-merge leader layout rollback', () => {
     await handle.pollOnce();
 
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(git(repoRoot, 'ls-files', '--stage', '--', 'entry')).toContain(`160000 ${subSha} 0\tentry`);
+    expect(git(repoRoot, 'ls-files', '--stage', '--', 'entry')).toContain('entry/child.txt');
+    expect(git(repoRoot, 'ls-files', '--stage', '--', 'entry')).not.toContain(`160000 ${subSha}`);
     expect(lstatSync(join(repoRoot, 'entry')).isDirectory()).toBe(true);
-    expect(existsSync(join(repoRoot, 'entry', 'child.txt'))).toBe(false);
     expect(readFileSync(join(repoRoot, 'entry', 'inside.txt'), 'utf8')).toBe('inside\n');
-    expect(git(repoRoot, 'status', '--porcelain', '--', 'entry', 'target', '.gitmodules')).toBe('');
+    expect(readFileSync(join(repoRoot, 'entry', 'child.txt'), 'utf8')).toBe('child\n');
     const blocked = events().find(event => event.type === 'leader_blocked');
     const reason = String(blocked?.reason);
     expect(reason).toContain('refused refs/heads/');
-    expect(reason).not.toContain('Could not record');
-    expect(reason).not.toContain('Could not restore');
+    expect(reason).toContain('Rollback skipped');
+    expect(reason).toContain('entry');
+    expect(reason).toContain(`git -C ${repoRoot} status`);
   });
 });

@@ -61,14 +61,12 @@ describe('auto-merge leader index rollback', () => {
     return git(repoRoot, 'rev-parse', 'HEAD');
   }
 
-  it('preserves a skip-worktree entry whose absent file is changed by the merge', async () => {
+  it('leaves a skip-worktree checkout as Git left it and reports it', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const base = baseCommit({ 'sparse.txt': 'base\n', 'other.txt': 'other\n' });
     git(repoRoot, 'update-index', '--skip-worktree', 'sparse.txt');
     rmSync(join(repoRoot, 'sparse.txt'));
-    const beforeFlags = indexFlags();
-    const beforeStatus = status(['sparse.txt', 'other.txt']);
     workerCommit(worker.worktreePath, base, { 'sparse.txt': 'worker\n' });
     const handle = await start();
     await handle.registerWorker(worker.name, base);
@@ -77,20 +75,21 @@ describe('auto-merge leader index rollback', () => {
     await handle.pollOnce();
 
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(indexFlags()).toBe(beforeFlags);
-    expect(status(['sparse.txt', 'other.txt'])).toBe(beforeStatus);
-    expect(existsSync(join(repoRoot, 'sparse.txt'))).toBe(false);
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${worker.branch}^{tree}`));
     expect(indexFlags()).toContain('S 100644 ');
-    expect(events().find(event => event.type === 'leader_blocked')?.reason).not.toContain('Could not restore');
+    expect(existsSync(join(repoRoot, 'sparse.txt'))).toBe(true);
+    expect(readFileSync(join(repoRoot, 'other.txt'), 'utf8')).toBe('other\n');
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expect(String(blocked?.reason)).toContain('Rollback skipped');
+    expect(String(blocked?.reason)).toContain('skip-worktree');
+    expect(String(blocked?.reason)).toContain(`git -C ${repoRoot} status`);
   });
 
-  it('preserves an assume-unchanged entry changed by the merge', async () => {
+  it('leaves an assume-unchanged checkout as Git left it and reports it', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const base = baseCommit({ 'assumed.txt': 'base\n' });
     git(repoRoot, 'update-index', '--assume-unchanged', 'assumed.txt');
-    const beforeFlags = indexFlags();
-    const beforeStatus = status(['assumed.txt']);
     workerCommit(worker.worktreePath, base, { 'assumed.txt': 'worker\n' });
     const handle = await start();
     await handle.registerWorker(worker.name, base);
@@ -99,10 +98,12 @@ describe('auto-merge leader index rollback', () => {
     await handle.pollOnce();
 
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
-    expect(indexFlags()).toBe(beforeFlags);
-    expect(status(['assumed.txt'])).toBe(beforeStatus);
-    expect(readFileSync(join(repoRoot, 'assumed.txt'), 'utf8')).toBe('base\n');
-    expect(indexFlags()).toMatch(/^h 100644 /m);
+    expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse', `${worker.branch}^{tree}`));
+    expect(readFileSync(join(repoRoot, 'assumed.txt'), 'utf8')).toBe('worker\n');
+    const blocked = events().find(event => event.type === 'leader_blocked');
+    expect(String(blocked?.reason)).toContain('Rollback skipped');
+    expect(String(blocked?.reason)).toContain('assume-unchanged');
+    expect(String(blocked?.reason)).toContain(`git -C ${repoRoot} diff --cached`);
   });
 
   it('preserves an intent-to-add entry when the merge is refused', async () => {
@@ -124,6 +125,7 @@ describe('auto-merge leader index rollback', () => {
     expect(indexFlags()).toBe(beforeFlags);
     expect(status(['draft.txt', 'README.md'])).toBe(beforeStatus);
     expect([...indexFlags().matchAll(/\t(.*)$/gm)].map(match => match[1])).toContain('draft.txt');
+    expect(events().find(event => event.type === 'leader_blocked')?.reason).toContain('Rollback skipped');
   });
 
   it.skipIf(process.platform === 'win32')('preserves skip-worktree flags in a sparse index', async () => {
