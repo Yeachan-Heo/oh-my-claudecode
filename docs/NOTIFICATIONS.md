@@ -372,7 +372,7 @@ Behaviour:
 - Reconnects: a connection that closes reconnects after a pause that starts at one second and doubles up to one minute.
   The pause starts again at one second only after a connection that stayed open for a minute, so a second listener on the
   same session (status 440) does not reconnect every few seconds. A restart request (status 515) reconnects at once when it
-  is the first in a row or follows a connection that opened; a further 515 waits the pause. A logout (status 401), a
+  is the first in a row or follows a connection that stayed open for a minute; a further 515 waits the pause. A logout (status 401), a
   forbidden (403) or a multidevice mismatch (411) is not retried; the log says so. To pair again, delete the session files
   in the auth directory and restart the reply listener.
 - Limit of sending: a send opens a second connection on the same auth directory. WhatsApp allows one connection per

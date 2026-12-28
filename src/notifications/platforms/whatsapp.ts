@@ -69,9 +69,8 @@ interface ConnectionUpdate {
   lastDisconnect?: { error?: { output?: { statusCode?: number } } };
 }
 
-/** How one socket ended: whether it reached open, whether it stayed open long enough to be stable, and the close code when it closed on its own. */
+/** How one socket ended: whether it stayed open long enough to be stable, and the close code when it closed on its own. */
 interface ConnectionEnd {
-  opened: boolean;
   stable: boolean;
   statusCode?: number;
 }
@@ -203,7 +202,7 @@ async function connectOnce(
       dropQr();
       closeSocket(socket);
       const openedFor = openedAt === undefined ? 0 : Date.now() - openedAt;
-      resolve({ opened: openedAt !== undefined, stable: openedFor >= STABLE_CONNECTION_MS, statusCode });
+      resolve({ stable: openedFor >= STABLE_CONNECTION_MS, statusCode });
     };
     const onAbort = () => finish();
     socket.ev.on("creds.update", credentials.save);
@@ -237,7 +236,7 @@ async function connectOnce(
  * or a multidevice mismatch (411) is not retried. A close with any other code reconnects after a pause that doubles with
  * each failed connection, and the pause starts again at one second only after a connection that stayed open for a minute.
  * Baileys closes the socket after a scan and expects a new one at once, so a restart request (515) has no pause when it is
- * the first of such closes in a row or follows a connection that opened.
+ * the first of such closes in a row or follows a connection that stayed open for a minute.
  */
 export async function runWhatsAppInbound(options: {
   settings: WhatsAppSettings;
@@ -269,7 +268,7 @@ export async function runWhatsAppInbound(options: {
         return;
       }
       const restart = end.statusCode === baileys.DisconnectReason.restartRequired;
-      const immediate = restart && (end.opened || !previousRestart);
+      const immediate = restart && (end.stable || !previousRestart);
       previousRestart = restart;
       if (immediate) continue;
       const delay = whatsAppReconnectDelay(failures++);

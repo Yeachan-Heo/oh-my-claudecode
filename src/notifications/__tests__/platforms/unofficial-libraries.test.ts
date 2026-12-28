@@ -410,6 +410,57 @@ describe("whatsapp reconnect (fake timers)", () => {
     await run;
   });
 
+  it("pauses before a restart request that follows a connection which opened but did not stay open for a minute", async () => {
+    const fake = fakeBaileys();
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-restart-opened"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", closeWith(515));
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    fake.sockets[1].emit("connection.update", { connection: "open" });
+    await vi.advanceTimersByTimeAsync(1000);
+    fake.sockets[1].emit("connection.update", closeWith(515));
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(999);
+    await settle();
+    expect(fake.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    controller.abort();
+    await run;
+  });
+
+  it("opens the next socket at once after a restart request that follows a connection which stayed open for a minute", async () => {
+    const fake = fakeBaileys();
+    const controller = new AbortController();
+    const run = runWhatsAppInbound({
+      settings: { authDir: join(dir, "wa-restart-stable"), homeChannel: undefined },
+      onMessage: noop,
+      signal: controller.signal,
+      log: noop,
+      loadModule: async () => fake.module,
+    });
+    await settle();
+    fake.sockets[0].emit("connection.update", closeWith(515));
+    await settle();
+    fake.sockets[1].emit("connection.update", { connection: "open" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    fake.sockets[1].emit("connection.update", closeWith(515));
+    await settle();
+    expect(fake.sockets).toHaveLength(3);
+    controller.abort();
+    await run;
+  });
+
   it.each([403, 411])("does not reconnect after status %i and logs it", async (statusCode) => {
     const fake = fakeBaileys();
     const logs: string[] = [];
