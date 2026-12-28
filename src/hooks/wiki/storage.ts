@@ -140,6 +140,11 @@ export function withWikiLock<T>(root: string, fn: () => T, options?: WikiLockOpt
 // Frontmatter Parsing
 // ============================================================================
 
+/** A YAML boolean as people write it by hand: true, True, yes or on. */
+function isYamlTrue(value: string | undefined): boolean {
+  return value !== undefined && /^(true|yes|on)$/i.test(value);
+}
+
 /**
  * Parse YAML frontmatter from markdown content.
  * Expects content starting with `---\n...\n---\n`.
@@ -157,18 +162,10 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
   try {
     const fm = parseSimpleYaml(knownFrontmatterLines(yamlBlock));
     const relations = parseRelations(fm.relations);
-    // Written only with items, so a block this version cannot read stays raw (see the claims below).
-    const aliasesRead = listFieldOf(yamlBlock, fm, 'aliases');
-    const aliases = aliasesRead ?? [];
-    const mergedFrom = listFieldOf(yamlBlock, fm, 'merged_from') ?? [];
-    const supersedes = listFieldOf(yamlBlock, fm, 'supersedes') ?? [];
-    const conflictWithRead = listFieldOf(yamlBlock, fm, 'conflict_with');
-    const conflictWith = conflictWithRead ?? [];
-    // Always written: a block this version cannot read would be lost or written twice, so the page is unreadable instead.
-    const tags = listFieldOf(yamlBlock, fm, 'tags');
-    const sources = listFieldOf(yamlBlock, fm, 'sources');
-    const links = listFieldOf(yamlBlock, fm, 'links');
-    if (tags === undefined || sources === undefined || links === undefined) return null;
+    const aliases = parseYamlArray(fm.aliases);
+    const mergedFrom = parseYamlArray(fm.merged_from);
+    const supersedes = parseYamlArray(fm.supersedes);
+    const conflictWith = parseYamlArray(fm.conflict_with);
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -179,20 +176,18 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     for (const key of ['superseded_by', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const) {
       if (!fm[key]) claimed.delete(key);
     }
-    // A block this version cannot read stays raw. An empty list is not claimed either, so its lines, if any, stay raw too.
-    if (aliasesRead === undefined) claimed.delete('aliases');
-    if (conflictWithRead === undefined) claimed.delete('conflict_with');
+    // A list written as one "- item" line per entry is not read here; its lines stay raw so the next write keeps them.
     if (supersedes.length === 0) claimed.delete('supersedes');
     if (mergedFrom.length === 0) claimed.delete('merged_from');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
-      tags,
+      tags: parseYamlArray(fm.tags),
       created: String(fm.created || new Date().toISOString()),
       // A page without an updated line was last changed when it was created; no later time is made up for it.
       updated: String(fm.updated || fm.created || new Date().toISOString()),
-      sources,
-      links,
+      sources: parseYamlArray(fm.sources),
+      links: parseYamlArray(fm.links),
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
       confidence: (fm.confidence || 'medium') as WikiPageFrontmatter['confidence'],
       schemaVersion: Number(fm.schemaVersion) || WIKI_SCHEMA_VERSION,
@@ -250,14 +245,22 @@ function isWikiRelation(value: unknown): value is WikiRelation {
 }
 
 /**
- * The top-level lines of the known keys, the only lines parseSimpleYaml reads. Nested lines are never read as keys, so a nested `title:`
- * cannot override the real one; list items are read by listFieldOf.
+ * The lines parseSimpleYaml reads as known keys. Nested lines under an unknown key are kept as raw text in `extra`,
+ * and nested lines under `relations` are never read as keys either, so a nested `title:` cannot override the real one.
  */
 function knownFrontmatterLines(yamlBlock: string): string {
-  return yamlBlock.split('\n').filter((line) => {
+  const lines: string[] = [];
+  let owner: string | undefined;
+  for (const line of yamlBlock.split('\n')) {
     const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
-    return key !== undefined && KNOWN_FRONTMATTER_KEYS.has(key);
-  }).join('\n');
+    if (key !== undefined) {
+      owner = key;
+      if (KNOWN_FRONTMATTER_KEYS.has(key)) lines.push(line);
+    } else if (owner === undefined || (KNOWN_FRONTMATTER_KEYS.has(owner) && owner !== 'relations')) {
+      lines.push(line);
+    }
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -292,7 +295,7 @@ function parseSimpleYaml(yaml: string): Record<string, string> {
     const colonIdx = line.indexOf(':');
     if (colonIdx === -1) continue;
     const key = line.slice(0, colonIdx).trim();
-    let value = withoutYamlComment(line.slice(colonIdx + 1).trim());
+    let value = line.slice(colonIdx + 1).trim();
     // Strip surrounding quotes and unescape
     if (value.startsWith('"') && value.endsWith('"')) {
       value = unescapeYamlString(unquoteYamlScalar(value));
@@ -310,77 +313,16 @@ function parseYamlArray(value: string | undefined): string[] {
   const trimmed = value.trim();
   if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
     return splitFlowSequenceItems(trimmed.slice(1, -1))
-      .map((item) => yamlItemOf(item.trim()))
+      .map((item) => {
+        const scalar = item.trim();
+        const unquoted = unquoteYamlScalar(scalar);
+        return scalar.startsWith('"') && scalar.endsWith('"')
+          ? unescapeYamlString(unquoted)
+          : unquoted;
+      })
       .filter(Boolean);
   }
   return trimmed ? [trimmed] : [];
-}
-
-/** The text of one YAML list item: quotes removed, and the escapes read when it is double-quoted. */
-function yamlItemOf(scalar: string): string {
-  const unquoted = unquoteYamlScalar(scalar);
-  return scalar.startsWith('"') && scalar.endsWith('"') ? unescapeYamlString(unquoted) : unquoted;
-}
-
-/** A YAML value without its trailing comment: a ` #` outside quotes starts the comment. */
-function withoutYamlComment(value: string): string {
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < value.length; i++) {
-    const char = value[i];
-    if (quote === '"') {
-      if (char === '\\') i++;
-      else if (char === '"') quote = null;
-    } else if (quote === "'") {
-      if (char === "'" && value[i + 1] === "'") i++;
-      else if (char === "'") quote = null;
-    } else if (char === '"' || char === "'") {
-      if (i === 0 || /[\s[,]/.test(value[i - 1])) quote = char;
-    } else if (char === '#' && (i === 0 || /\s/.test(value[i - 1]))) {
-      return value.slice(0, i).trimEnd();
-    }
-  }
-  return value.trimEnd();
-}
-
-/** The lines under a key of the block, up to the next top-level key. Empty when the block has no such key. */
-function blockBodyOf(yamlBlock: string, key: string): string[] {
-  const lines = yamlBlock.split('\n');
-  const start = lines.map((line) => /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1]).lastIndexOf(key);
-  if (start === -1) return [];
-  const body: string[] = [];
-  for (const line of lines.slice(start + 1)) {
-    if (/^[A-Za-z_][\w-]*\s*:/.test(line)) break;
-    body.push(line);
-  }
-  return body;
-}
-
-/** Items this reader does not understand: a flow or block collection, a scalar block, an anchor, an alias or a mapping. */
-const UNREADABLE_ITEM = /^[[{|>&*!]|^[^"']*:(\s|$)/;
-
-/**
- * The items of a list key: its inline list, or the `- item` lines under it, comment lines and blank lines aside. Undefined when the key
- * holds a line this reader does not understand, so the caller keeps its lines raw instead of losing them on the next write.
- */
-function listFieldOf(yamlBlock: string, fm: Record<string, string>, key: string): string[] | undefined {
-  const inline = fm[key] ?? '';
-  const items: string[] = [];
-  for (const line of blockBodyOf(yamlBlock, key)) {
-    const text = line.trim();
-    if (text === '' || text.startsWith('#')) continue;
-    const item = /^-(?:\s+(.*))?$/.exec(text);
-    if (item === null) return undefined;
-    const scalar = withoutYamlComment(item[1] ?? '');
-    if (scalar === '' || UNREADABLE_ITEM.test(scalar)) return undefined;
-    items.push(yamlItemOf(scalar));
-  }
-  if (inline === '' || inline === '[]') return items;
-  return items.length === 0 ? parseYamlArray(inline) : undefined;
-}
-
-/** A YAML boolean as people write it by hand: true, True, yes or on. */
-function isYamlTrue(value: string | undefined): boolean {
-  return value !== undefined && /^(true|yes|on)$/i.test(value);
 }
 
 /**

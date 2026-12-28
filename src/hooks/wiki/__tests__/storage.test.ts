@@ -158,44 +158,6 @@ schemaVersion: 1
       expect(parseFrontmatter('no frontmatter here')).toBeNull();
     });
 
-    it('reads list items written under a list key, also under an empty inline list', () => {
-      const parsed = parseFrontmatter(`---
-title: "Test Page"
-tags:
-  - alpha
-  - "beta, gamma"
-sources: []
-  - https://example.com/a
-links: []
-aliases:
-  - Auth
-created: 2025-01-01T00:00:00.000Z
-updated: 2025-01-01T00:00:00.000Z
----
-# Content here`);
-
-      expect(parsed!.frontmatter.tags).toEqual(['alpha', 'beta, gamma']);
-      expect(parsed!.frontmatter.sources).toEqual(['https://example.com/a']);
-      expect(parsed!.frontmatter.links).toEqual([]);
-      expect(parsed!.frontmatter.aliases).toEqual(['Auth']);
-    });
-
-    it('keeps the items of a block list through a write', () => {
-      const parsed = parseFrontmatter(`---
-tags:
-  - alpha
-sources: []
-  - https://example.com/a
-created: 2025-01-01T00:00:00.000Z
-updated: 2025-01-01T00:00:00.000Z
----
-# Content here`)!;
-      const again = parseFrontmatter(serializePage({ filename: 'x.md', frontmatter: parsed.frontmatter, content: parsed.content }));
-
-      expect(again!.frontmatter.tags).toEqual(['alpha']);
-      expect(again!.frontmatter.sources).toEqual(['https://example.com/a']);
-    });
-
     it('reads recall and conflicted written as True or yes, and does not read no as true', () => {
       const parsed = parseFrontmatter(`---
 title: T
@@ -213,63 +175,23 @@ recall: no
 body`)!.frontmatter.recall).toBeUndefined();
     });
 
-    it('reads every item of a list that comment lines split, and keeps them through a write', () => {
+    it('reads a page with a key after tags and a relation whose evidence holds " #", and keeps tags and the relation through a write', () => {
       const parsed = parseFrontmatter(`---
-title: "Test Page"
-supersedes:
-  - a.md
-  # kept by hand
-  - "b.md" # old name
-  - c.md
+title: "Issue page"
+tags: [a]
+date created: 2025-01-01
+relations: [{"rel":"fixes","to":"billing.md","source":"s1","evidence":"Alice fixed issue #12 in Billing."}]
 created: 2025-01-01T00:00:00.000Z
 updated: 2025-01-01T00:00:00.000Z
 ---
 # Content here`);
 
-      expect(parsed!.frontmatter.supersedes).toEqual(['a.md', 'b.md', 'c.md']);
+      expect(parsed).not.toBeNull();
+      expect(parsed!.frontmatter.tags).toEqual(['a']);
+      expect(parsed!.frontmatter.relations).toEqual([{ rel: 'fixes', to: 'billing.md', source: 's1', evidence: 'Alice fixed issue #12 in Billing.' }]);
       const again = parseFrontmatter(serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content }));
-      expect(again!.frontmatter.supersedes).toEqual(['a.md', 'b.md', 'c.md']);
-    });
-
-    it('takes a comment only outside quotes, also after a list key', () => {
-      const parsed = parseFrontmatter(`---
-title: Plan # draft
-tags: # the list follows
-  - "C # sharp"
-sources: []
-links: []
-created: 2025-01-01T00:00:00.000Z
-updated: 2025-01-01T00:00:00.000Z
----
-# Content here`);
-
-      expect(parsed!.frontmatter.title).toBe('Plan');
-      expect(parsed!.frontmatter.tags).toEqual(['C # sharp']);
-    });
-
-    it('keeps the lines of a list it cannot read as they are, and reads none of its items', () => {
-      const parsed = parseFrontmatter(`---
-title: "T"
-supersedes:
-  - a.md
-  note: written by hand
-created: 2025-01-01T00:00:00.000Z
-updated: 2025-01-01T00:00:00.000Z
----
-# Content here`)!;
-
-      expect(parsed.frontmatter.supersedes).toBeUndefined();
-      const written = serializePage({ filename: 'x.md', frontmatter: parsed.frontmatter, content: parsed.content });
-      expect(written).toContain('supersedes:\n  - a.md\n  note: written by hand');
-    });
-
-    it('does not read a page whose tags block it cannot read', () => {
-      expect(parseFrontmatter(`---
-tags:
-  note: written by hand
-created: 2025-01-01T00:00:00.000Z
----
-# Content here`)).toBeNull();
+      expect(again!.frontmatter.tags).toEqual(['a']);
+      expect(again!.frontmatter.relations).toEqual(parsed!.frontmatter.relations);
     });
 
     it('should return null for missing --- delimiters', () => {

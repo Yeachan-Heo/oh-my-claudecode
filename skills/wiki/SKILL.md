@@ -57,7 +57,7 @@ Pages are organized by category: `architecture`, `decision`, `pattern`, `debuggi
 - Pages: `.omc/wiki/*.md` (markdown with YAML frontmatter)
 - Index: `.omc/wiki/index.md` (auto-maintained catalog)
 - Log: `.omc/wiki/log.md` (append-only operation chronicle)
-- Frontmatter lists (`tags`, `sources`, `links`, `aliases`, `supersedes`, `merged_from`, `conflict_with`) may also be `- item` lines under the key, and `recall` and `conflicted` accept `true`, `True`, `yes` or `on`.
+- `recall` and `conflicted` in a page's frontmatter accept `true`, `True`, `yes` or `on`.
 
 ## Cross-References
 Use `[[page-name]]` wiki-link syntax to create cross-references between pages.
