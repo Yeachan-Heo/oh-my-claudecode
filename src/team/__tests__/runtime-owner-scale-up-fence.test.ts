@@ -232,6 +232,23 @@ describe('dead-owner scale-up fence decisions', () => {
     expect(decisions.detail?.active_scale_up).toMatch(/force_shutdown_releases/);
   });
 
+  it.each([false, true])('keeps a record from a version without the marker blocked unless forced (force: %s)', (force) => {
+    const decisions = decideDeadOwnerActiveFences(
+      {
+        active_recovery: undefined,
+        active_scale_down: undefined,
+        active_scale_up: fence({ phase: 'effects', descendant_marker: undefined }) as never,
+      },
+      deadOwner() as never,
+      force,
+    );
+    expect(decisions.block.active_scale_up).toBe(!force);
+    expect(decisions.release.active_scale_up).toBe(force);
+    expect(decisions.detail?.active_scale_up).toBe(force
+      ? undefined
+      : 'scale_up_descendants_unverified:scale_up_descendant_marker_missing:force_shutdown_releases_fence');
+  });
+
   it.skipIf(process.platform !== 'linux')(
     'releases an unfinished scale-up with unknown descendants only under explicit force',
     async () => {

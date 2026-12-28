@@ -69,7 +69,11 @@ function isFenceProcessStopped(record: { pid: number; process_started_at: string
 function inspectScaleUpFenceDescendants(
   scaleUp: NonNullable<TeamConfig['active_scale_up']>,
 ): ReturnType<typeof inspectScaleUpDescendants> {
-  if (!scaleUp.descendant_marker) return { status: 'stopped' };
+  if (!scaleUp.descendant_marker) {
+    // Records from versions without the marker cannot show whether a Git or hook child survived.
+    if (startIdentityProvesReboot(scaleUp.process_started_at)) return { status: 'stopped' };
+    return { status: 'unknown', reason: 'scale_up_descendant_marker_missing' };
+  }
   return inspectScaleUpDescendants(scaleUp.descendant_marker, scaleUp.process_started_at, scaleUp.pid);
 }
 
