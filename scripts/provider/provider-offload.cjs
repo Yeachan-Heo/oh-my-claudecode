@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 'use strict';
-// Offload worker: runs one task of the profile's offload.tasks table on a model tier of the profile, so that the files a task
-// reads do not enter the context of the agent. The request is one JSON object on stdin: {task, text, files, target}.
-// The answer is one JSON line on stdout: {ok:true, kind, text, usage:{input, output}} or {ok:false, error}.
+// Offload worker: runs one task on a model tier of the profile, so that the files a task reads do not enter the context of the
+// agent. The tasks are the built-in ones (BUILTIN_TASKS: summary, log-digest) and the profile's offload.tasks table; a task of the
+// table with a built-in name replaces that built-in task whole. The request is one JSON object on stdin: {task, text, files, target}.
+// The answer is one JSON line on stdout: {ok:true, kind, text, usage:{input, output}} or {ok:false, error}. With a built-in task, or
+// with OMC_OFFLOAD_PROFILE set, a success also carries {host, model}: the host of the provider and the model id that received the call.
 // Exit codes: 0 answered; 2 refused before any provider call (bad request, unknown task, a tier the profile does not define,
 // a path that is refused); 1 the provider call, the ledger or the write failed.
 // Kinds: summarize (files and a question), digest (a file with command output and a question; names, numbers, paths and
 // error lines are kept as written), generate (a template file, a specification, and a target file that is written atomically).
+// Known secret shapes in the files are masked before they reach the provider (maskFile); generate refuses such a file, so that the
+// marker is never written into a target.
 // Paths follow the advisor input checks (verifyPath): real path under the project root, no .git, .claude or .omc component,
 // no key files. A target is checked by verifyTarget (advisor-input.cjs): the same checks on the resolved directory and name.
 // Each call is one line in <stateDir>/offload/ledger.jsonl (cost, no text). The worker has its own limit of 120 s per call.
@@ -17,13 +21,20 @@ const { appendFileSync, chmodSync, closeSync, fstatSync, mkdirSync, openSync, re
 const { dirname } = require('node:path');
 const { loadProfile, statePath } = require('./lib/profile.cjs');
 const { callModel } = require('./lib/model-call.cjs');
-const { verifyPath, verifyTarget } = require('./lib/advisor-input.cjs');
+const { maskFileSecrets, verifyPath, verifyTarget } = require('./lib/advisor-input.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
 
 const CALL_TIMEOUT_MS = 120000;
 const MAX_TOKENS = { summarize: 1024, digest: 1024, generate: 8192 };
+// The files of a built-in task are limited together to this many bytes; once they are used up, the next file is refused.
+const BUILTIN_FILE_BYTES = 400000;
+// The built-in tasks use haiku, or sonnet in a profile without haiku.
+const BUILTIN_TASKS = {
+  summary: { kind: 'summarize', model: 'haiku', temperature: null, instructions: '', maxFileBytes: BUILTIN_FILE_BYTES, maxResultChars: 4000 },
+  'log-digest': { kind: 'digest', model: 'haiku', temperature: null, instructions: '', maxFileBytes: BUILTIN_FILE_BYTES, maxResultChars: 4000 },
+};
 // A generate answer is written only when the model ended it itself: a cut or refused answer leaves the target as it was.
 const COMPLETE_STOPS = new Set(['end_turn', 'stop_sequence']);
 const SYSTEM = {
@@ -52,6 +63,9 @@ function capBytes(buffer, maxBytes, total = buffer.length) {
   while (keep > 0 && (buffer[keep] & 0xc0) === 0x80) keep--;
   return `${buffer.subarray(0, keep).toString('utf8')}\n[${total - keep} bytes cut]`;
 }
+
+// The file masks of the advisor package (maskFileSecrets, by the file name). A private key block without its END line (the file was cut inside it) is masked to the end.
+const maskFile = (text, file) => maskFileSecrets(text, file).replace(/-----BEGIN [A-Za-z ]{0,100}PRIVATE KEY[A-Za-z ]{0,100}-----[\s\S]*$/, '[REDACTED]');
 
 // The first maxBytes + 1 bytes of a regular file and the size of the file. Only regular files are read: a FIFO or a device
 // would block the read, and a large file is not loaded whole.
@@ -103,19 +117,24 @@ const countLines = (text) => (text === '' ? 0 : text.split('\n').length - (text.
 
 async function run(request) {
   const env = process.env;
+  // OMC_OFFLOAD_PROFILE names the profile; empty means the profile the provider tools choose.
+  const named = (env.OMC_OFFLOAD_PROFILE ?? '').trim() !== '';
   let profile;
   try {
-    profile = loadProfile(env).profile;
+    profile = loadProfile(env, { name: env.OMC_OFFLOAD_PROFILE }).profile;
   } catch (e) {
     return refuse(e.message);
   }
 
   const name = typeof request.task === 'string' ? request.task : '';
-  if (!Object.hasOwn(profile.offload.tasks, name)) return refuse(`offload task "${name}" is not defined in offload.tasks of the profile`);
-  const task = profile.offload.tasks[name];
-  if (!profile.models[task.model]) return refuse(`offload.tasks.${name}.model names the tier "${task.model}", which the profile does not define`);
+  const builtin = !Object.hasOwn(profile.offload.tasks, name) && Object.hasOwn(BUILTIN_TASKS, name);
+  const tasks = { ...BUILTIN_TASKS, ...profile.offload.tasks };
+  if (!Object.hasOwn(tasks, name)) return refuse(`offload task "${name}" is neither built in nor defined in offload.tasks of the profile`);
+  const task = tasks[name];
+  const tier = builtin && !profile.models.haiku ? 'sonnet' : task.model;
+  if (!profile.models[tier]) return refuse(`offload.tasks.${name}.model names the tier "${tier}", which the profile does not define`);
   // callModel has no Kiro wire (lib/model-call.cjs): a Kiro tier is refused here, before any provider call.
-  if (profile.models[task.model].wireApi === 'kiro') return refuse(`offload.tasks.${name}.model names the tier "${task.model}", which uses wireApi kiro: offload does not run on a Kiro tier`);
+  if (profile.models[tier].wireApi === 'kiro') return refuse(`offload.tasks.${name}.model names the tier "${tier}", which uses wireApi kiro: offload does not run on a Kiro tier`);
 
   const files = Array.isArray(request.files) ? request.files : [];
   if (files.some((f) => typeof f !== 'string' || f === '')) return refuse('files must be non-empty strings');
@@ -134,16 +153,26 @@ async function run(request) {
   }
 
   const blocks = [];
+  // The files of a built-in task share one budget; a user task has the limit of each file only.
+  let budget = builtin ? BUILTIN_FILE_BYTES : Infinity;
   for (const raw of files) {
     const checked = verifyPath(raw, base, { env });
     if (checked.refusal) return refuse(`file ${raw}: ${checked.refusal}`);
+    if (budget === 0) return refuse(`file ${raw}: the ${BUILTIN_FILE_BYTES} bytes of the files of "${name}" are used up`);
+    const limit = Math.min(task.maxFileBytes, budget);
     let content;
+    let read;
     try {
-      const head = readHead(checked.real, task.maxFileBytes);
-      content = capBytes(head.buffer, task.maxFileBytes, head.size);
+      const head = readHead(checked.real, limit);
+      content = capBytes(head.buffer, limit, head.size);
+      read = Math.min(head.size, limit);
     } catch (e) {
       return refuse(`file ${raw}: ${e.refusal || e.code || 'unreadable'}`);
     }
+    budget -= read;
+    const masked = maskFile(content, checked.real);
+    if (task.kind === 'generate' && masked !== content) return refuse(`file ${raw}: suspected secret in the content`);
+    content = masked;
     blocks.push(`--- FILE ${raw} ---\n${content}\n--- END FILE ${raw} ---`);
   }
 
@@ -160,20 +189,21 @@ async function run(request) {
   const fetchImpl = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(CALL_TIMEOUT_MS) });
   let message;
   try {
-    message = await callModel(profile, task.model, body, { env, fetchImpl });
+    message = await callModel(profile, tier, body, { env, fetchImpl });
   } catch (e) {
     return fail(e.message);
   }
 
   const answer = (message.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
   const usage = { input: message.usage?.input_tokens ?? 0, output: message.usage?.output_tokens ?? 0 };
+  const route = builtin || named ? { host: new URL(profile.baseUrl).host, model: profile.models[tier].id } : {};
   // The call is paid for once the provider has answered, so its ledger row is written before the answer is judged.
   try {
     appendLedger(profile, env, {
       task: name,
       kind: task.kind,
-      tier: task.model,
-      model: profile.models[task.model].id,
+      tier,
+      model: profile.models[tier].id,
       input_tokens: usage.input,
       output_tokens: usage.output,
     });
@@ -190,12 +220,12 @@ async function run(request) {
     } catch (e) {
       return fail(`write failed: ${e.code || e.message}`, usage);
     }
-    return { code: 0, answer: { ok: true, kind: task.kind, text: `wrote ${request.target} (${countLines(answer)} lines)`, usage } };
+    return { code: 0, answer: { ok: true, kind: task.kind, text: `wrote ${request.target} (${countLines(answer)} lines)`, usage, ...route } };
   }
   const shown = answer.length > task.maxResultChars
     ? `${answer.slice(0, task.maxResultChars)}\n[${answer.length - task.maxResultChars} chars cut]`
     : answer;
-  return { code: 0, answer: { ok: true, kind: task.kind, text: shown, usage } };
+  return { code: 0, answer: { ok: true, kind: task.kind, text: shown, usage, ...route } };
 }
 
 async function main() {

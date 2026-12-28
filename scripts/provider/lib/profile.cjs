@@ -65,7 +65,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     ruleFile: null,
     baseUrl: null,
   }),
-  launch: Object.freeze({ disableJevInPrintMode: false, jevWithoutCompaction: false }),
+  launch: Object.freeze({ disableJevInPrintMode: false }),
   envPassthrough: Object.freeze({ names: Object.freeze([]), prefixes: Object.freeze([]) }),
   limits: Object.freeze({ maxSessions: 4, slotWaitMs: 120000 }),
   quota: Object.freeze({
@@ -134,6 +134,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     journalMaxBytes: 8 * 1024 * 1024,
     sharedDir: null,
     fallbackProfile: null,
+    fallbackOnOutage: false,
   }),
   batch: Object.freeze({ baseUrl: null, wireApi: null, apiKeyEnv: null }),
   router: Object.freeze({
@@ -404,7 +405,6 @@ const SCHEMA = {
   },
   launch: {
     disableJevInPrintMode: rule.bool,
-    jevWithoutCompaction: rule.bool,
   },
   envPassthrough: {
     names: rule.strs,
@@ -507,6 +507,7 @@ const SCHEMA = {
     journalMaxBytes: rule.int(1, 2 ** 40),
     sharedDir: rule.nullableStr,
     fallbackProfile: rule.nullableStr,
+    fallbackOnOutage: rule.bool,
   },
   // Batch engine (provider-batch): the endpoint (it receives the key: https, or loopback http), the wire name (absent: the default wire) and the name of the environment variable that holds its key.
   batch: {
@@ -691,9 +692,13 @@ function checkToolShim(profile, name) {
 
 // The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
 // another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
+// fallbackOnOutage (the fallback also takes the requests of a provider outage, see createOutageBreaker) needs the fallback profile.
 function checkFallback(profile, name, profiles) {
   const fallback = profile.accountPool.fallbackProfile;
-  if (fallback === null) return;
+  if (fallback === null) {
+    if (profile.accountPool.fallbackOnOutage === true) throw new ProfileError('bad_field', `provider profile field profiles.${name}.accountPool.fallbackOnOutage: needs accountPool.fallbackProfile`);
+    return;
+  }
   const field = `profiles.${name}.accountPool.fallbackProfile`;
   if (!profile.accountPool.enabled) throw new ProfileError('bad_field', `provider profile field ${field}: needs accountPool.enabled true`);
   if (fallback === name || !Object.keys(profiles).includes(fallback)) {

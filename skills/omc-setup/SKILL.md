@@ -1,6 +1,6 @@
 ---
 name: omc-setup
-description: Install or refresh oh-my-claudecode for plugin, npm, and local-dev setups from the canonical setup flow
+description: "Install or refresh oh-my-claudecode for plugin, npm, or local-dev setups."
 level: 2
 ---
 
@@ -92,6 +92,13 @@ bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-claude-md.sh
 
 The script is the sole cache resolver. It accepts only complete plugin roots (canonical `docs/CLAUDE.md`, coordinator artifact, and `wiki` skill), chooses a strict full-SemVer cache version, verifies the compiled-source handshake, and fails closed on coordinator protocol or status disagreement. Do not download configuration or mutate `CLAUDE.md` outside that coordinator.
 
+## Uninstall
+
+`/plugin uninstall` removes the plugin files but leaves OMC's entries in the Claude config directory. Run the uninstall script first, while the plugin is still installed:
+
+1. Resolve the absolute path of this plugin's `scripts/uninstall.sh` first: expand `${CLAUDE_PLUGIN_ROOT}` to its real value, check that the file exists, and never show the variable itself. Then ask the user to run `bash /absolute/path/scripts/uninstall.sh` in their own terminal and answer `y`. The script prompts on the terminal, so this session cannot answer it. It removes OMC's hook registrations and HUD statusLine from `settings.json` and the OMC block from `CLAUDE.md`; other text is kept, and backups are written as `settings.json.bak` and `CLAUDE.md.bak`.
+2. Then run `/plugin uninstall oh-my-claudecode@oh-my-claudecode`.
+
 ## Pre-Setup Check: Already Configured?
 
 **CRITICAL**: Before doing anything else, check if setup has already been completed. This prevents users from having to re-run the full setup wizard after every update.
@@ -143,7 +150,8 @@ Use AskUserQuestion to prompt:
 - If local exists, run: `bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-claude-md.sh" local`
 - If only global exists, run: `bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-claude-md.sh" global`
 - Run Phase 2 Step 2.4 to clear the retired `defaultExecutionMode` key
-- Skip all other steps after the cleanup
+- Run Phase 2 Step 2.4b to build the SQLite native module when it is missing
+- Skip all other steps after these two
 - Report success and exit
 
 **If user chooses "Run full setup again":**
@@ -204,7 +212,7 @@ After installing oh-my-claudecode updates (via npm or plugin update):
 
 **Automatic**: Just run `/oh-my-claudecode:omc-setup` - it will detect you've already configured and offer a quick "Update CLAUDE.md and clear retired setup values" option that skips the rest of the wizard.
 
-The quick update path must still perform Phase 2 Step 2.4 so upgrades remove the retired `defaultExecutionMode` value; it must not write any replacement execution-mode setting.
+The quick update path must still perform Phase 2 Step 2.4 so upgrades remove the retired `defaultExecutionMode` value, and Step 2.4b, because each plugin version has a new directory that may lack the SQLite native module; it must not write any replacement execution-mode setting.
 
 **Manual options**:
 - `/oh-my-claudecode:omc-setup --local` to update project config only

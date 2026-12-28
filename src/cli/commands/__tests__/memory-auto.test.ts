@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { existsSync } from 'fs';
+import { existsSync, mkdtempSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { resolveAutoMemoryScript, runAutoMemoryCommand } from '../memory-auto.js';
@@ -39,14 +40,19 @@ describe('resolveAutoMemoryScript', () => {
 });
 
 describe('runAutoMemoryCommand', () => {
-  it('refuses a rebuild with exit code 2 while OMC_AUTO_MEMORY is not 1, before it starts anything', () => {
-    const saved = process.env.OMC_AUTO_MEMORY;
+  it('refuses a rebuild with exit code 2 while the switch is off (no OMC_AUTO_MEMORY=1, no consent for the project)', () => {
+    const saved = { switch: process.env.OMC_AUTO_MEMORY, config: process.env.CLAUDE_CONFIG_DIR };
+    const configDir = mkdtempSync(join(tmpdir(), 'omc-memory-auto-off-'));
     delete process.env.OMC_AUTO_MEMORY;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
     try {
       expect(runAutoMemoryCommand(['--rebuild'])).toBe(2);
     } finally {
-      if (saved === undefined) delete process.env.OMC_AUTO_MEMORY;
-      else process.env.OMC_AUTO_MEMORY = saved;
+      rmSync(configDir, { recursive: true, force: true });
+      if (saved.switch === undefined) delete process.env.OMC_AUTO_MEMORY;
+      else process.env.OMC_AUTO_MEMORY = saved.switch;
+      if (saved.config === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = saved.config;
     }
   });
 });

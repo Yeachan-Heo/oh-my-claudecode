@@ -8,6 +8,9 @@
  * only goes into the Authorization header; it never appears in an error.
  */
 
+import { isLoopbackJevEndpoint } from '../../scripts/lib/jev-endpoint.mjs';
+import { isExternalLLMDisabled } from './security-config.js';
+
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]']);
 const EMBED_TIMEOUT_MS = 30_000;
 /** Characters sent per text; a longer text is cut, so one oversized page cannot fail a whole batch. */
@@ -43,13 +46,16 @@ export interface EmbedConfig {
 }
 
 /**
- * The embedding configuration, or null when OMC_EMBED_URL is not set.
+ * The embedding configuration, or null when OMC_EMBED_URL is not set, or when security.disableExternalLLM is set (by the
+ * process or by the project file of projectDir) and the endpoint is not a loopback address (memory then searches by words).
  * Throws when the URL, the model or the key variable is unusable.
  */
-export function readEmbedConfig(env: NodeJS.ProcessEnv = process.env): EmbedConfig | null {
+export function readEmbedConfig(env: NodeJS.ProcessEnv = process.env, projectDir?: string): EmbedConfig | null {
   const rawUrl = env.OMC_EMBED_URL?.trim();
   if (!rawUrl) return null;
   const url = parseEndpoint(rawUrl);
+  // A remote endpoint is an external LLM provider, so it is not configured under disableExternalLLM.
+  if (isExternalLLMDisabled(projectDir) && !isLoopbackJevEndpoint(url.href)) return null;
   const model = env.OMC_EMBED_MODEL?.trim();
   if (!model) throw new Error('OMC_EMBED_MODEL is required when OMC_EMBED_URL is set');
   const keyVariable = env.OMC_EMBED_KEY_ENV?.trim();
@@ -84,15 +90,15 @@ function parseEndpoint(raw: string): URL {
  * A failure pauses the endpoint for RETRY_AFTER_MS: calls in that window throw at once without a request.
  * A refused input (see isRejectedInput) does not pause it, so the other texts can still be sent.
  */
-export async function embedTexts(config: EmbedConfig, inputs: string[]): Promise<number[][]> {
+export async function embedTexts(config: EmbedConfig, inputs: string[], signal?: AbortSignal): Promise<number[][]> {
   if (inputs.length === 0) return [];
   if (Date.now() < (retryAfter.get(config.baseUrl) ?? 0)) {
     throw new Error('embedding endpoint is paused after a failed request');
   }
   try {
-    return await requestEmbeddings(config, inputs.map(text => text.slice(0, EMBED_INPUT_CHARS)));
+    return await requestEmbeddings(config, inputs.map(text => text.slice(0, EMBED_INPUT_CHARS)), signal);
   } catch (error) {
-    if (!isRejectedInput(error)) pauseEmbedEndpoint(config);
+    if (!isRejectedInput(error) && !signal?.aborted) pauseEmbedEndpoint(config);
     throw error;
   }
 }
@@ -102,18 +108,37 @@ export function pauseEmbedEndpoint(config: EmbedConfig): void {
   retryAfter.set(config.baseUrl, Date.now() + RETRY_AFTER_MS);
 }
 
-async function requestEmbeddings(config: EmbedConfig, inputs: string[]): Promise<number[][]> {
+async function requestEmbeddings(config: EmbedConfig, inputs: string[], signal?: AbortSignal): Promise<number[][]> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
   if (config.apiKey) headers.authorization = `Bearer ${config.apiKey}`;
-  const response = await fetch(`${config.baseUrl}/embeddings`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ model: config.model, input: inputs }),
-    redirect: 'error',
-    signal: AbortSignal.timeout(EMBED_TIMEOUT_MS),
-  });
-  if (!response.ok) throw new EmbedHttpError(response.status);
-  return parseEmbeddings(await response.json(), inputs.length);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), EMBED_TIMEOUT_MS);
+  const abort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  }
+  try {
+    const response = await fetch(`${config.baseUrl}/embeddings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model: config.model, input: inputs }),
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // The body may already be closed or errored.
+      }
+      throw new EmbedHttpError(response.status);
+    }
+    return parseEmbeddings(await response.json(), inputs.length);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
 }
 
 function parseEmbeddings(body: unknown, expected: number): number[][] {

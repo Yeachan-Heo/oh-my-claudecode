@@ -1,6 +1,6 @@
 ---
 name: models
-description: "Interactive setup for role-based model routing: edit team.roleRouting (provider, tier, per-provider reasoning effort; orchestrator model-only), check panel diversity, warn on missing provider CLIs."
+description: "Set model routing per role (team.roleRouting): provider, tier, effort; check panel diversity."
 aliases: []
 metadata:
   credits:
@@ -87,8 +87,8 @@ profiles.
   project file, then from the user file. Environment overrides such as
   `OMC_TEAM_ROLE_OVERRIDES` still win over the profile.
 - Profile values sit above the base `agents` and `routing` values of both files.
-  Under `routing.forceInherit`, agents inherit the session model and profile
-  agent models are not used.
+  Under `routing.forceInherit` (see GETTING-STARTED.md, Model routing
+  configuration), profile agent models are not used where it applies.
 - An unknown name in `OMC_MODEL_PROFILE` warns and runs without a profile. An
   unknown `activeModelProfile` in a config file fails config validation and
   lists the defined names.
@@ -112,6 +112,13 @@ profiles.
    without reading credentials or making billed model calls. CLI presence,
    account entitlement, and usable credentials are separate facts. Mark unknown
    availability rather than promising access.
+   For `provider: codex`, run `omc models discover codex --json`. It asks the
+   local codex app-server for its model list and account state; it makes no
+   model call. `model` and `modelListed` cover the codex model OMC resolves by
+   default; for an explicit codex model in the role map, compare it with the
+   `models` ids. If it is not listed, warn. If `reason` is set (`not_installed`, `unauthorized`, `timeout`,
+   `error`), say the check did not run and why. The list is `entitlement:
+   unverified`: it never proves the account may use the model.
 3. Show the complete proposed role map, reasoning budget, scope, and diff.
    Confirm them together before any write. A budget is a user choice, not
    permission to silently raise effort or replace a model family.
@@ -141,8 +148,9 @@ out before the run starts.
   `team.roleRouting` changes apply to newly started teams only. In-session
   Agent calls use their own model/effort fields and host-supported values;
   this wizard does not rewrite them.
-- `delegationRouting` is partially deprecated: entries routing to the
-  external Codex/Gemini providers should migrate into `team.roleRouting`;
-  valid Claude Task routes (including `agentType` and fallback settings)
-  are a separate subsystem and must stay where they are — `team.roleRouting`
-  governs `/team` only, Task delegation is not moved by this skill.
+- `delegationRouting` is retired and has no effect (the retired-settings notice
+  names it). Codex/Gemini routes already fell back to Claude Task. Move Codex/Gemini
+  CLI workers to `team.roleRouting` (`/team` only). For a route to Claude, set
+  `agents.<name>.model` instead; standalone installs do not apply it. For
+  forceInherit, see GETTING-STARTED.md, Model routing configuration. This skill does not
+  change Task delegation.

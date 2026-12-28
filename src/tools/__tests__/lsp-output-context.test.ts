@@ -5,6 +5,8 @@ import type { OutputContext } from '../grouped-file-output.js';
 import { lspFindReferencesTool } from '../lsp-tools.js';
 import { lspClientManager } from '../lsp/client.js';
 import { formatLocations } from '../lsp/utils.js';
+import { callStandaloneTool } from '../../mcp/standalone-handlers.js';
+import type { ToolDef } from '../../mcp/tool-registry.js';
 
 const FILE = path.resolve('work', 'src', 'a.ts');
 const URI = pathToFileURL(FILE).href;
@@ -53,6 +55,22 @@ describe('lsp_find_references output follows the output settings of its call', (
 
     await expect(referencesText({ cwd: process.cwd(), groupedOutput: false })).resolves.toBe(
       `Found 2 reference(s):\n\n${formatLocations(LOCATIONS, { grouped: false })}`,
+    );
+  });
+
+  it('groups the locations when the standalone server calls the tool with OMC_GROUPED_OUTPUT=1', async () => {
+    stubLocations();
+    vi.stubEnv('OMC_GROUPED_OUTPUT', '1');
+
+    const result = await callStandaloneTool([lspFindReferencesTool as unknown as ToolDef], 'lsp_find_references', {
+      file: FILE,
+      line: 1,
+      character: 0,
+    });
+
+    expect(result.isError).toBe(false);
+    expect(result.content[0].text).toBe(
+      `Found 2 reference(s):\n\n${formatLocations(LOCATIONS, { grouped: true })}`,
     );
   });
 });

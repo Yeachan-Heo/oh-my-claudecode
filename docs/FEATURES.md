@@ -122,7 +122,7 @@ export interface AutopilotState {
 }
 
 export interface AutopilotConfig {
-  maxIterations?: number;              // default: 10
+  maxIterations?: number;              // no default: the built-in limit of 20 resumptions applies; 1-19 lower it; named --workflow runs ignore it
   maxExpansionIterations?: number;     // default: 2
   maxArchitectIterations?: number;     // default: 5
   maxQaCycles?: number;                // default: 5
@@ -422,6 +422,36 @@ const verdict = decideWatchVerdict(facts, { nowMs });
 - Unknown mergeability waits at the poll interval; it is never an error
 - Mechanism credit: pstack watch-pr (see docs/CREDITS.md)
 
+## Session Pull Request Binding (`omc pr`, `OMC_SESSION_PR`)
+
+Off unless `OMC_SESSION_PR=1`. `omc pr bind <number|#N|url>` resolves the pull request with `gh pr view` and records it in the session's state under the project (`.omc/state/sessions/<session>/pr.json`). The session is `--session`, else the first of `CLAUDE_CODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CLAUDECODE_SESSION_ID`.
+
+- A binding is identified by repository (`host/owner/repo`, lower-cased, from the URL gh returns) and number. The same number in two repositories is two bindings.
+- Every bind calls gh. An already bound pull request returns `already-bound` and the file does not change. A failed gh call writes nothing.
+- `omc pr unbind <number|#N|url>` removes a binding. A bare number bound in more than one repository is refused; pass the URL.
+- `omc pr list [--session id] [--pr n]` lists bindings. `omc session search <query> --pr <number>` keeps sessions bound to that number in any bound repository.
+- API (`src/features/session-pr/`): `bindPullRequest`, `unbindPullRequest`, `listPullRequestBindings`, `repositoryOf(url)`.
+- A `pr.json` written before the `repository` field existed is malformed: delete it and bind again.
+
+## PR Watch (`omc pr-watch`, `OMC_PR_WATCH`)
+
+Off unless `OMC_PR_WATCH=1`. `omc pr-watch add <pr> [--session id] [--role r]` watches a pull request for the current directory; `list` prints the records as JSON; `rm <pr>` stops watching; `daemon start|stop|status` runs the detached watcher. Records live under `pr-watch/` in the global OMC state root, one file per pull request.
+
+- Each cycle (`OMC_PR_WATCH_CYCLE_MS`, default 60000) reads every open watched PR, at most `OMC_PR_WATCH_LIMIT` (default 30) of them. Issue and review comments are read on every page; the cursor moves only after all of them are read.
+- One event per cycle lists the new comments. More than 10 comments, or a pause longer than the larger of 10 minutes and 5 cycles, make one digest: newest first, at most 6000 characters. Comments the session posted itself (recorded from gh output) are skipped.
+- Pending events reach the session through the UserPromptSubmit, PostToolUse and SessionStart hooks and the Stop-hook wake `scripts/pr-watch-wake.mjs`. Only the user's own session gets them, not a subagent, a team worker or a headless run. A hook takes whole events up to 4000 bytes at a time and the rest stay pending; one event longer than that is shown shortened. A wake writes at most 600 bytes of event summaries and exits 2, at most once per session per minute. Events that do not fit stay pending for the next wake. One event longer than 600 bytes is cut and counts as delivered. A wake waits at most `OMC_PR_WATCH_WAKE_MAX_MS` (default 55 minutes).
+
+## Decision trail
+
+Import `defaultDecisionTrailPath`, `appendDecisionTrail` and `readDecisionTrail`
+from `src/features/decision-trail/index.ts`. Resolve a lowercase kebab-case task slug with
+`defaultDecisionTrailPath(slug, worktreeRoot)` to share the same
+`state/decision-trail-{slug}.tsv` as `show-me-your-work` and `recall`.
+Sessions using the same state root and slug share a log. Both operations
+take the path and return promises. Append a `DecisionTrailEntry` as the
+second argument; for corrections, set `supersedes` to the earlier row's
+physical `line` number. Notes are not verification receipts.
+
 ## Verification Ledger
 
 Durable, append-only record of verification verdicts at
@@ -435,10 +465,99 @@ Durable, append-only record of verification verdicts at
 import { appendLedgerEntry, readLedger } from './features/verification-ledger/index.js';
 
 await appendLedgerEntry(path, {
-  ts: '2026-10-26T00:00:00Z', kind: 'babysit', verdict: 'unit-test-verified', evidence: 'npm test',
+  ts: '2026-10-26T00:00:00Z', kind: 'fix-ci', verdict: 'unit-test-verified', evidence: 'npm test',
 });
 const entries = await readLedger(path);
 ```
+
+### Receipts and assessment
+
+A receipt is declared execution evidence, not authenticated execution or authorship.
+Import these APIs directly from the feature entry point
+`src/features/verification-ledger/index.ts` (built as
+`dist/features/verification-ledger/index.js`); they are not re-exported from the package
+root. `appendVerificationReceipt` validates a receipt against a current context and
+appends it only when fresh; `readVerificationReceipts` reads history under the writer's
+lock, includes stale receipts, and rejects malformed or conflicting receipt rows;
+`assessVerificationReceipt` checks a receipt against a caller-owned policy.
+
+```ts
+import {
+  appendVerificationReceipt, assessVerificationReceipt, defaultLedgerPath,
+  readVerificationReceipts,
+  type TrustedVerificationRequirements, type VerificationReceipt,
+  type VerificationReceiptContext,
+} from './features/verification-ledger/index.js';
+
+const ledgerPath = defaultLedgerPath();
+const verifiedAt = new Date().toISOString();
+const startedAt = new Date(Date.parse(verifiedAt) - 5 * 60_000).toISOString();
+const finishedAt = new Date(Date.parse(verifiedAt) - 60_000).toISOString();
+const receipt: VerificationReceipt = {
+  schemaVersion: 1,
+  repositoryId: 'repo-id',
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  source: 'committed-head',
+  authorIds: ['login-a'],
+  verificationMode: 'non-author',
+  verifierId: 'login-b',
+  verifiedAt,
+  verdict: 'unit-test-verified',
+  checks: [{
+    command: 'npm test', executed: true, exitCode: 0,
+    startedAt, finishedAt,
+    evidence: { artifact: 'artifacts/npm-test.log', sha256: 'c'.repeat(64) },
+  }],
+};
+const context: VerificationReceiptContext = {
+  repositoryId: 'repo-id',
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  source: 'committed-head',
+  authorIds: ['login-a'],
+  verificationMode: 'non-author',
+  verifierId: 'login-b',
+  now: verifiedAt,
+  maxAgeMs: 3_600_000,
+};
+const requirements: TrustedVerificationRequirements = { requiredCommands: ['npm test'] };
+
+await appendVerificationReceipt(ledgerPath, receipt, context);
+const persisted = (await readVerificationReceipts(ledgerPath)).find(
+  (candidate) => candidate.verifiedAt === receipt.verifiedAt && candidate.headSha === receipt.headSha,
+);
+if (!persisted) throw new Error('appended receipt was not found');
+const assessment = assessVerificationReceipt(persisted, context, requirements);
+// assessment: { accepted: true, receipt } | { accepted: false, reason, missingCommands }
+```
+
+- `VerificationReceipt` is caller-supplied data, not proof. Construction is strict:
+  `schemaVersion` is `1`; `source` is `committed-head`; `baseSha` and `headSha` are
+  40- or 64-character lowercase hex strings of equal length; `repositoryId`, `verifierId`,
+  and artifact names are nonblank single ledger cells; `authorIds` is non-empty and
+  unique; `verifiedAt` is an ISO timestamp with offset; `verdict` excludes
+  `verifier-blocked` and `verifier-failed`; and `checks` contains at least one
+  successful (`executed: true`, `exitCode: 0`) check whose `startedAt`/`finishedAt`
+  bound precedes `verifiedAt` and whose evidence names an artifact plus a 64-character
+  lowercase hex `sha256`. `self` verification requires `verifierId` to be in
+  `authorIds`; `non-author` requires it to be absent.
+- `VerificationReceiptContext` supplies the current repository, SHAs, authors, mode, and
+  verifier, plus `now` and non-negative `maxAgeMs` for freshness. A receipt is fresh only
+  when all context binding fields match, `verifiedAt` is not after `now`, and every
+  check finished within `maxAgeMs` of `now`.
+- `TrustedVerificationRequirements` is supplied by the caller and never taken from the
+  receipt. `requiredCommands` is non-empty, exact, nonblank, and unique; command matching
+  is exact. When present, `liveCommands` is non-empty and unique, must all be declared,
+  and requires the receipt verdict to be `live-ui-verified`. On rejection,
+  `missingCommands` lists the unmatched required (or live) commands and is empty for
+  non-coverage failures.
+- Rejection reasons are `invalid-receipt`, `invalid-context`, `repository-mismatch`,
+  `stale-base`, `stale-head`, `authors-mismatch`, `verifier-mismatch`,
+  `verification-mode-mismatch`, `future-verification`, `expired`, `invalid-policy`,
+  `missing-required-checks`, `missing-live-checks` and `live-verdict-required`.
+- Acceptance means the declared checks satisfy the policy. It does not authenticate the
+  verifier, prove a command ran, inspect an artifact, or grant a merge.
 
 ### Verdicts
 
@@ -517,24 +636,6 @@ The Discord voice channel turns each utterance into text with a recognizer you c
 
 Transcripts, notes and the browser profiles (with their logins) are in `<config dir>/.omc/meetings`. The directory is created owner-only (mode 0700) and the transcript files are written owner-only (0600). Nothing deletes them: remove the files of a meeting by hand when they are no longer needed.
 
-## Jev Task-Size Configuration
-
-Optional environment variables to customize heavy-mode suppression in active task-size mode (`OMC_JEV=task-size:active`). By default, `keyword-detector.mjs` drops heavy modes (`ralph`, `autopilot`, `ralplan`) when Jev answers `small` with confidence ≥ 0.9 AND the classifier agrees or a size prefix is found. Slash commands at prompt start are never suppressed.
-
-### Variables
-
-| Variable | Default | Behavior |
-|----------|---------|----------|
-| `OMC_JEV_TASK_SIZE_NOTICE` | unset | Set to `1` or `true` to report suppressed modes and their reasons in `additionalContext`, matching the TypeScript bridge's output format. Also enables use of `taskSizeDetection` word limits from config (default 50/200). |
-| `OMC_JEV_TASK_SIZE_PREFIX_WINS` | unset | Set to `1` or `true` to let a classifier size prefix (`quick:`, `simple:`, `tiny:`, `minor:`, `small:`, `just:`, `only:`) drop heavy modes regardless of Jev's confidence or answer. |
-| `OMC_JEV_TASK_SIZE_SLASH_ANYWHERE` | unset | Set to `1` or `true` to keep heavy modes from slash commands anywhere in the prompt (`/ralph`, `/omc:ralph`), not just at the start. Filenames (`/ralph.md`) and paths (`a/ralph`) are excluded. |
-
-### Implementation
-
-- Script: `scripts/keyword-detector.mjs`
-- Config keys read: `taskSizeDetection.enabled`, `taskSizeDetection.suppressHeavyModesForSmallTasks`, `taskSizeDetection.smallWordLimit`, `taskSizeDetection.largeWordLimit`
-- See `HOOKS.md` [Task size: heavy-mode suppression](JEV.md#task-size-heavy-mode-suppression) for full behavior documentation
-
 ## Jev Model Routing: Named Models
 
 Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:active`). By default Jev is asked only about Task/Agent calls whose model is `haiku`, `sonnet` or `opus`.
@@ -549,8 +650,6 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 
 - Script: `scripts/pre-tool-enforcer.mjs` (`recordModelRoutingShadow`)
 - See [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
-
----
 
 ## Knowledge Work Context
 
@@ -579,6 +678,43 @@ The note is a fixed block of at most 520 bytes. It names the agent roles to use 
 - `whatsNewNotice()` (`notice.ts`): returns `''` while `OMC_WHATS_NEW_NOTICE` is not `1` (reading no ledger), otherwise returns a one-line count of offered switches or `''` when none wait; a malformed ledger throws to the caller.
 - `whatsNewList({ json })` and `whatsNewRecord({ id, decision, force })` (`src/cli/commands/whats-new.ts`): CLI handlers for `omc whats-new [--json]` and `omc whats-new record <id> on|off|later [--force]`. Recording takes the ledger file lock across the ledger read, settings write and ledger write so concurrent sessions cannot lose an answer.
 
+### Feature panel (`omc features`)
+
+`omc features` shows the switchable features of `src/features/feature-panel/registry.ts`: each one's state, what it changes, what it needs, and a diagnosis. In an interactive terminal it opens a screen; otherwise it prints the same text as `omc features list`. The `features` skill uses these commands to answer what OMC can do and why a feature does not work.
+
+| Command | What it does |
+|---------|--------------|
+| `omc features list [--json] [--group <id>] [--on]` | Lists the features with their state: `on`, `off`, `not set` (the code default applies) or `other` (a value the registry does not know). A feature that is on but lacks something it needs is marked as such. `--group` shows one group, `--on` only the switched-on features. `--json` prints `id`, `title`, `state` and `missing` only. |
+| `omc features show <id> [--json]` | Everything about one feature: where its state comes from, its modes, its effects, what is missing, when it takes effect, its documentation and its sub-switches. `--json` leaves out the internal `revision`. |
+| `omc features enable <id> [--mode <value>] [--force]` | Shows the effects first, then writes the switch. `--mode` picks one of the feature's modes. `--force` replaces a value the registry does not know. |
+| `omc features disable <id> [--force]` | Shows the effects first, then writes the switch that turns the feature off. `--force` as for `enable`. |
+| `omc features reset <id>` | Removes the feature's switch, so the code default applies. Not every feature has a reset. |
+| `omc features set <id> <name> <on\|off\|mode>` | Sets a sub-switch of a feature. |
+| `omc features unset <id> <name>` | Removes a sub-switch of a feature. |
+| `omc features doctor [<id>] [--json]` | Diagnoses the switched-on features, or only `<id>` when it is given. |
+
+Exit codes: 0 when the change was made or was already set, 2 when it was refused, 1 when it failed.
+
+**Doctor.** It checks the settings and config files it reads, the value of each switch and where that value comes from, the hook kill switches and the hook file, the required programs and their versions, the keys, the features a feature needs, and the system. It changes nothing and makes no network call. A program it starts has a 3 s limit; no answer is reported as `unknown`. When a value that a command needs is set only in `settings.json`, doctor asks you to set it in the shell and does not print it.
+
+**Screen.** Keys: arrows or `j`/`k` move, `Tab` goes to the next group, `Enter` opens the details (which hold the sub-switches), `Space` changes a switch, `/` searches by id, title, description and search names, `d` runs doctor, `s` saves, `?` shows help, `Esc` goes back, `q` or `Ctrl+C` quits. The screen suggests enabling a feature's required feature together with it and never does so itself. A `custom` value needs a separate confirmation. Below 60 columns the descriptions are hidden; below 40x10 the screen asks you to enlarge the window. `NO_COLOR` is respected, and `TERM=dumb` gives plain text.
+
+**How a change is saved.** Changes wait until you save. A save is one batch, applied in this order:
+
+1. `settings.json`: the switches go into the `env` block in one write.
+2. The user's OMC config files: one key at a time, each under its own lock and compared with the value that was read before the change.
+3. The commands of the switches that run one, one after another. A command does not run when a settings file could not be written or when a feature it needs did not change.
+
+Each change gets its own result: changed, already set, refused, skipped or failed. A failed write stops the batch before its commands run. Nothing is switched on by the panel itself: listing, showing and doctor change nothing, and a switch is written only by `enable`, `disable`, `set`, `unset` or `reset`, or by a save on the screen after you confirm it. The panel sets no default of its own.
+
+**How omc reads these switches.** `omc` commands read the switches saved in the `env` block of the user's `settings.json` when they start. A variable set in the shell wins over that file, even when it is empty. Only the user's file is read for this: a project file cannot switch a command on. Only values the registry knows are loaded. Claude Code passes the same `env` to sessions and hooks when they start, so a change reaches them in the next session.
+
+**Keys.** The panel never prints or stores a key. A value from `settings.json` or a config file is shown only as `set` or `not set`. The panel writes no value item; keys are set in the shell or in your own files.
+
+**`settings.json.bak`.** The first write that OMC makes to `settings.json` (from the panel or from `omc whats-new record`) keeps a copy of the file as `settings.json.bak`. Later writes leave that copy as it is, so it is the file from before the first write, not from before the last save. A `settings.json` that cannot be read is left as it was.
+
+Each registry entry names `id`, `env`, the `on` and `off` values and a `summary`; a feature that gets a switch adds one entry.
+
 ## Task List
 
 Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `PostToolUse` verifier that saves the list of every agent. Off unless `OMC_TASK_LIST=1`; without it the tool does not exist and the hook writes nothing.
@@ -601,6 +737,25 @@ Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `P
 - The list is what the agent itself sent to a list tool; nothing here judges the work.
 - The HUD reads the main thread's list (read only, `src/lib/task-list-read.ts`) when the transcript has no todos. It is off unless `OMC_TASK_LIST=1` is set in the process environment or the env block of `settings.json`.
 - Details, the event journal, retention and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs). Tool and enablement: [REFERENCE.md](./REFERENCE.md).
+
+---
+
+## Dreaming Lane
+
+Opt-in advisory exploration (`OMC_DREAM=1`). `omc dream dry-run --limit 20 [--json]` reads the last commits (`git log`) and the `.omc` state and prints proposals:
+
+- `dreaming_refactor_warning`: a file changed in 3 or more of those commits.
+- `dreaming_memory_consolidation`: the same `evidence` text on 2 or more `goal_blocked`, `goal_user_blocked` or `goal_review_blocked` rows, counted over `.omc/ultragoal/ledger.jsonl` and every `.omc/ultragoal/plans/<id>/ledger.jsonl`.
+- `dreaming_archive_suggestion`: a plan in `.omc/plans/` not changed for 30 days or more.
+- `dreaming_exploration_proposal`: an open wish (a dream wish is not proposed again).
+
+The preview carries `advisory: true`, `execution_allowed: false` and `delivery_spend_allowed: false`. The dry run writes nothing.
+
+### Decisions
+
+- `omc dream submit <id>` keeps a proposal as an idea wish under `dream:<id>` (needs `OMC_WISHLIST=1`). `promote`, `reject` and `defer <id>` change only that wish. `promote` prints the text for you; nothing runs.
+- `omc dream loop-template` prints the body of `.claude/loop.md`: the dry run, run only when the task list is empty.
+- The `dream` skill (`skills/dream/SKILL.md`) is manual (`disable-model-invocation: true`), so it adds no context until it is invoked.
 
 ---
 
@@ -701,13 +856,14 @@ The `snapshot`, `fork`, `destroy`, `release` and `list` contract and its rules a
 - A snapshot whose registry write fails removes the retention ref it just published, because no record holds it; a snapshot whose record already existed keeps the ref and its holders. A ref deletion that git refuses (a stale `<ref>.lock`, say) is queued in the registry (`pending_ref_removals`, native commit ids only, so an edited file cannot name another ref) and retried by the next `release` or `destroy`, so a snapshot's record and its ref never diverge permanently. Module-pin deletions that git refuses are queued the same way (`pending_module_pin_removals`) and retried; each module store is resolved and canonicalized against this repository's own `modules/` directory before any ref is written or deleted, so an edited registry cannot point a release at another repository's store. A snapshot taken again with the same tree cancels a queued deletion of its ref, and a queued entry whose commit a live record holds again is never deleted.
 - A fork materializes initialized submodules (`git submodule update --init --checkout --reference <parent module> -- <path>`, so a `submodule.<name>.update` strategy such as `none` cannot leave one empty and a module at a locally committed, unpushed revision comes from the parent's object store; the borrowed objects are then repacked into the module's own store and the alternates file is dropped, so a parent reset or prune cannot break the branch; the loop follows the captured gitlinks, so a module deleted from the checkout is not materialized, and it recurses into nested modules with their own parent store, which may be the store `git submodule deinit` leaves behind, even when the outer module had no parent copy to borrow from) before it reports success, so the branch holds the whole filesystem it claims; a submodule that cannot be fetched fails the fork and removes the checkout. A snapshot pins every captured module commit in that module's own object store (`refs/omc/sandbox/<registry key>/<commit>`, namespaced so providers of a superproject and a submodule sharing a module store never delete each other's pin) before it registers, because the superproject's shadow commit keeps only the gitlink and a parent reset or prune must not drop a module commit the snapshot still holds; the pins are kept in the snapshot record (module store relative to the repository's git directory, and commit), so the last holder drops them even for a module deinitialized meanwhile; a snapshot whose registration fails drops the pins it took. A snapshot refuses (`submodule_dirty`) while a gitlink in the captured tree has uncommitted changes, checked in every captured module recursively against a temporary index seeded from the captured tree (no assume-unchanged flags, so an edited file marked `--assume-unchanged` cannot pass as clean; skip-worktree flags are preserved for sparse checkouts) and with `--ignore-submodules=none` so a module's own `submodule.<name>.ignore` policy cannot hide a change in a nested module that the snapshot would miss, because it captures only the committed gitlink and a fork would restore content the snapshot never held — the tree is what decides, so a module added but not staged is checked too; nested declarations and gitlinks are read through each module's git directory, so a deinitialized module's retained store still snapshots; a submodule that is not initialized has no working tree to capture and is skipped. A checkpoint stages with `--sparse` in a sparse checkout, applies its exclusions while staging (so an excluded path is never visited; a symlinked state directory is excluded at the symlink, because git refuses a pathspec below one), keeps the entries the checkout leaves out of the working tree by restoring them from the real index (a materialized file, or a directory replaced by a file, is left as the worktree has it), and drops any remaining excluded entry from its temporary index by name, so a snapshot holds every tracked file with `.omc/` outside the sparse cone. A fork checks that tree out without the parent's sparse patterns (`-c core.sparseCheckout=false`), so a file the parent had materialized outside its cone is in the branch as well.
 - A nested git repository that is no declared submodule is `embedded_repository`: git stores it as a gitlink only, and a fork has no submodule declaration to materialize it, so the branch would hold an empty directory. The declarations are read from the snapshot tree (`git config --blob <tree>:.gitmodules`), so a sparse checkout that leaves `.gitmodules` out of the working tree still recognizes its modules.
+- Every git command runs with a 60-second timeout (`OMC_SANDBOX_GIT_TIMEOUT_MS` overrides it) and is killed on expiry, so a checkout hook or filter that never returns cannot block the MCP process or the registry lock; a timed-out fork fails as `git_failed` and its checkout is removed.
 - The sandbox directory and the registry directory are left out of every snapshot, so a fork never restores another sandbox's files into its branch.
 ---
 ---
 
 ## PR Fleet
 
-Registry of the PRs that babysit keeps moving, and escalation to a human when babysit stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
+Registry of the PRs that the PR fix loop keeps moving, and escalation to a human when the fix loop stops on one (`src/features/pr-fleet/index.ts`). All GitHub access goes through the injected `gh` runner (`FleetContext.gh`), so the policy is testable without a network.
 
 ### Configuration
 
@@ -821,3 +977,4 @@ if (state === 'intent' || state === 'dispatched' || state === 'outcome_unknown')
 }
 // accepted, rejected and no_change are terminal: read the stored receipt instead of moving the record again.
 ```
+

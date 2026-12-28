@@ -337,8 +337,7 @@ class AcpAgentServer {
       if (live.session === undefined) return await this.graphPrompt(live, text);
       const stopReason = await live.session.prompt(text, {
         onEvent: (event) => {
-          const update = eventUpdate(event);
-          if (update) this.peer.notify('session/update', { sessionId, update });
+          this.peer.notify('session/update', { sessionId, update: eventUpdate(event) });
         },
         onPermission: (request) => this.requestPermission(sessionId, request),
       });
@@ -521,7 +520,7 @@ function commandsOf(names: readonly string[]): Array<{ name: string; description
 }
 
 /** ACP session/update payload for one engine event. */
-function eventUpdate(event: AgentEvent): Record<string, unknown> | undefined {
+function eventUpdate(event: AgentEvent): Record<string, unknown> {
   switch (event.type) {
     case 'text':
       return { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: event.text } };
@@ -534,9 +533,6 @@ function eventUpdate(event: AgentEvent): Record<string, unknown> | undefined {
         status: event.status,
         ...(event.output !== undefined ? { content: [{ type: 'content', content: { type: 'text', text: event.output } }] } : {}),
       };
-    case 'steer_dropped':
-      // Only the HTTP serve layer steers an AgentSession, so ACP sessions never receive this event.
-      return undefined;
   }
 }
 

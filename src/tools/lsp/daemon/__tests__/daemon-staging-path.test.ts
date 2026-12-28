@@ -15,8 +15,6 @@ const fsControl = vi.hoisted(() => ({
   failLstatAfter: new Map<string, { remaining: number; error: Error }>(),
   onLink: undefined as ((stagingPath: string, targetPath: string) => void) | undefined,
   onLinkTarget: '',
-  onLinkSuccess: undefined as ((stagingPath: string, targetPath: string) => void) | undefined,
-  onLinkSuccessTarget: '',
   lastStagingPath: undefined as string | undefined,
   failTempWrite: undefined as { path: string; occurrence: number; seen: number } | undefined,
   failTempRename: undefined as
@@ -67,14 +65,7 @@ vi.mock('fs', async (importOriginal) => {
         fsControl.onLink = undefined;
         hook(String(existingPath), target);
       }
-      const result = actual.linkSync(existingPath, newPath);
-      // Unlike onLink, this hook runs only after the link exists, so a test can observe that a contender owns the lock.
-      if (fsControl.onLinkSuccess && target === fsControl.onLinkSuccessTarget) {
-        const hook = fsControl.onLinkSuccess;
-        fsControl.onLinkSuccess = undefined;
-        hook(String(existingPath), target);
-      }
-      return result;
+      return actual.linkSync(existingPath, newPath);
     }) as typeof actual.linkSync,
     writeFileSync: ((...args: Parameters<typeof actual.writeFileSync>) => {
       const entryPath = String(args[0]);
@@ -143,8 +134,6 @@ beforeEach(() => {
   fsControl.failLstatAfter.clear();
   fsControl.onLink = undefined;
   fsControl.onLinkTarget = '';
-  fsControl.onLinkSuccess = undefined;
-  fsControl.onLinkSuccessTarget = '';
   fsControl.lastStagingPath = undefined;
   fsControl.failTempWrite = undefined;
   fsControl.failTempRename = undefined;
@@ -159,8 +148,6 @@ afterEach(async () => {
   fsControl.failLstatAfter.clear();
   fsControl.onLink = undefined;
   fsControl.onLinkTarget = '';
-  fsControl.onLinkSuccess = undefined;
-  fsControl.onLinkSuccessTarget = '';
   fsControl.lastStagingPath = undefined;
   fsControl.failTempWrite = undefined;
   fsControl.failTempRename = undefined;
@@ -608,20 +595,14 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
       await hold;
     });
     await acquired;
-    let markCleanupLocked!: () => void;
-    const cleanupLocked = new Promise<void>((resolve) => {
-      markCleanupLocked = resolve;
-    });
-    // Signal when shutdown cleanup holds the startup lock. The replacement then starts while cleanup is inside its critical
-    // section, so the two no longer race for the lock that the hold releases and the outcome is deterministic.
-    fsControl.onLinkSuccessTarget = lockPath;
-    fsControl.onLinkSuccess = () => markCleanupLocked();
     try {
       const closing = first.close();
+      const starting = startLspDaemonServer({ socketPath, pidPath: pidB, tools: [hoverTool()] });
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+      // The replacement start waits for the in-process shutdown instead of claiming its pid file while cleanup is pending.
+      expect(fs.existsSync(pidB)).toBe(false);
       releaseHold();
       await holding;
-      await cleanupLocked;
-      const starting = startLspDaemonServer({ socketPath, pidPath: pidB, tools: [hoverTool()] });
       const [second] = await Promise.all([starting, closing]);
       harness.servers.push(second);
 
@@ -632,8 +613,6 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
         content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
       });
     } finally {
-      fsControl.onLinkSuccess = undefined;
-      fsControl.onLinkSuccessTarget = '';
       releaseHold();
       await holding.catch(() => undefined);
     }

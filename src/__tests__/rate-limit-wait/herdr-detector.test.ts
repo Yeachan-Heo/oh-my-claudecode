@@ -6,10 +6,11 @@
  * content classifiers (analyzePaneContent, live-menu checks) run for real.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 
 const herdrMocks = vi.hoisted(() => ({
   listHerdrAgents: vi.fn(),
+  listHerdrCoreAgents: vi.fn(),
   captureHerdrWorkerPane: vi.fn(),
   herdrSendKey: vi.fn(),
 }));
@@ -20,6 +21,7 @@ vi.mock("../../team/herdr-session.js", async (importOriginal) => {
   return {
     ...actual,
     listHerdrAgents: herdrMocks.listHerdrAgents,
+    listHerdrCoreAgents: herdrMocks.listHerdrCoreAgents,
     captureHerdrWorkerPane: herdrMocks.captureHerdrWorkerPane,
     herdrSendKey: herdrMocks.herdrSendKey,
   };
@@ -77,9 +79,15 @@ function herdrPane(overrides: Partial<BlockedPane> = {}): BlockedPane {
   };
 }
 
+const coreWorkspace = `hc${"a".repeat(32)}`;
+const corePaneId = `${coreWorkspace}:t1b`;
+
 describe("isHerdrDetectorEnabled", () => {
-  it("enables only when the multiplexer elects herdr", () => {
+  it("enables when the multiplexer elects herdr or herdr-core", () => {
     expect(isHerdrDetectorEnabled({ OMC_TEAM_MULTIPLEXER: "herdr" })).toBe(
+      true,
+    );
+    expect(isHerdrDetectorEnabled({ OMC_TEAM_MULTIPLEXER: "herdr-core" })).toBe(
       true,
     );
     expect(isHerdrDetectorEnabled({ OMC_TEAM_MULTIPLEXER: "tmux" })).toBe(
@@ -87,6 +95,10 @@ describe("isHerdrDetectorEnabled", () => {
     );
     expect(isHerdrDetectorEnabled({})).toBe(false);
   });
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("scanForBlockedHerdrPanes", () => {
@@ -124,6 +136,27 @@ describe("scanForBlockedHerdrPanes", () => {
     ]);
     herdrMocks.captureHerdrWorkerPane.mockRejectedValue(new Error("pane_gone"));
     await expect(scanForBlockedHerdrPanes()).resolves.toEqual([]);
+  });
+
+  it("scans live core worker panes when herdr-core is elected", async () => {
+    vi.stubEnv("OMC_TEAM_MULTIPLEXER", "herdr-core");
+    herdrMocks.listHerdrCoreAgents.mockResolvedValue([
+      { pane_id: corePaneId, name: "worker-1" },
+    ]);
+    herdrMocks.captureHerdrWorkerPane.mockResolvedValue(RATE_LIMIT_SCREEN);
+
+    const blocked = await scanForBlockedHerdrPanes(15);
+    expect(herdrMocks.listHerdrCoreAgents).toHaveBeenCalled();
+    expect(herdrMocks.listHerdrAgents).not.toHaveBeenCalled();
+    expect(blocked).toHaveLength(1);
+    expect(blocked[0]).toMatchObject({
+      id: corePaneId,
+      session: coreWorkspace,
+    });
+    expect(herdrMocks.captureHerdrWorkerPane).toHaveBeenCalledWith(
+      corePaneId,
+      15,
+    );
   });
 });
 
@@ -180,6 +213,30 @@ describe("revalidateBlockedHerdrPanes", () => {
     await expect(revalidateBlockedHerdrPanes([])).resolves.toEqual([]);
     expect(herdrMocks.listHerdrAgents).not.toHaveBeenCalled();
   });
+
+  it("revalidates core worker panes against the core inventory", async () => {
+    vi.stubEnv("OMC_TEAM_MULTIPLEXER", "herdr-core");
+    herdrMocks.listHerdrCoreAgents.mockResolvedValue([
+      { pane_id: corePaneId },
+    ]);
+    herdrMocks.captureHerdrWorkerPane.mockResolvedValue(RATE_LIMIT_SCREEN);
+
+    const resumable = await revalidateBlockedHerdrPanes([
+      herdrPane({ id: corePaneId, session: coreWorkspace }),
+    ]);
+    expect(herdrMocks.listHerdrCoreAgents).toHaveBeenCalled();
+    expect(herdrMocks.listHerdrAgents).not.toHaveBeenCalled();
+    expect(resumable).toHaveLength(1);
+    expect(resumable?.[0].id).toBe(corePaneId);
+  });
+
+  it("retains state when the core inventory cannot be read", async () => {
+    vi.stubEnv("OMC_TEAM_MULTIPLEXER", "herdr-core");
+    herdrMocks.listHerdrCoreAgents.mockRejectedValue(new Error("ls failed"));
+    await expect(
+      revalidateBlockedHerdrPanes([herdrPane({ id: corePaneId })]),
+    ).resolves.toBeNull();
+  });
 });
 
 describe("sendHerdrResumeSequence", () => {
@@ -191,6 +248,12 @@ describe("sendHerdrResumeSequence", () => {
     herdrMocks.herdrSendKey.mockResolvedValue(undefined);
     await expect(sendHerdrResumeSequence("w9:p1")).resolves.toBe(true);
     expect(herdrMocks.herdrSendKey).toHaveBeenCalledWith("w9:p1", "enter");
+  });
+
+  it("resumes core panes through the core transport", async () => {
+    herdrMocks.herdrSendKey.mockResolvedValue(undefined);
+    await expect(sendHerdrResumeSequence(corePaneId)).resolves.toBe(true);
+    expect(herdrMocks.herdrSendKey).toHaveBeenCalledWith(corePaneId, "enter");
   });
 
   it("rejects non-herdr pane ids and reports delivery failures", async () => {

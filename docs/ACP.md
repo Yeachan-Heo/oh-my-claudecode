@@ -115,23 +115,44 @@ Both flags need `OMC_ACP_AGENT=1`.
 
 ## omc serve
 
-`omc serve` runs the same engine behind a local HTTP API. It listens on `127.0.0.1` only. Every `/v1`
-request needs `OMC_SERVE_TOKEN` as a bearer token, and the server refuses to start without one.
+`omc serve` runs the same engine behind a local HTTP API. It listens on `127.0.0.1` only. Every request except
+`GET /health` needs `OMC_SERVE_TOKEN` as a bearer token, and the server refuses to start without one.
 
 ```bash
 OMC_ACP_AGENT=1 OMC_SERVE_TOKEN=... omc serve --port 8765
 ```
 
-A finished run stays readable for 10 minutes, and a named session closes after 10 minutes without a run. After that the run answers 404 and the next run with the same `session` starts a new conversation.
+A finished run stays readable for 10 minutes, and a named session closes after 10 minutes without a run. After that the run answers 404 and the next run with the same `session` starts a new conversation. A `/v1/responses` conversation resumes its Claude session instead.
 
 | Method | Path | Result |
 | --- | --- | --- |
-| GET | `/v1/capabilities` | What this server supports |
+| GET | `/health` | `{status: "ok"}`, no token needed |
+| GET | `/v1/models` | One model, `omc` |
+| GET | `/v1/capabilities` | What this server supports, including the settings below |
 | POST | `/v1/runs` | `{prompt, session?}` returns 202 and `run_id` |
-| GET | `/v1/runs/:id/events` | SSE: `message.delta`, `tool.start`, `tool.end`, `approval.requested`, `steer.dropped`, `run.completed`, `run.failed`, `run.cancelled` |
-| POST | `/v1/runs/:id/approval` | `{approval_id, decision}` with `allow` or `deny` |
-| POST | `/v1/runs/:id/steer` | `{text}`; 409 `run_not_accepting_steer` unless the run is running. The text is sent to the model only after the answer in progress ends, so the tools of that answer run on the original request first. If the turn ends by cancel, an error or the turn limit, the text is not sent to the model: the run then emits one `steer.dropped` event with `{text}` for each such text, before its final event (`run.completed`, `run.cancelled` or `run.failed`) |
+| GET | `/v1/runs/:id/events` | SSE: `message.delta`, `tool.start`, `tool.end`, `steer.dropped`, `run.completed`, `run.failed`, `run.cancelled` |
+| POST | `/v1/runs/:id/steer` | `{text}`. The text waits until the turn in progress has its result, then runs as the next prompt of the run; the run ends at the result of the last one. 200 means it is queued. A text already accepted is dropped, not sent, when the run is stopped, its job is deleted, or its turn fails: the run then emits one `steer.dropped` event with `{text}` for each such text, before its final event. 409 `run_not_accepting_steer` unless the run is running and not being stopped |
 | POST | `/v1/runs/:id/stop` | Cancels the run |
 | POST | `/v1/chat/completions` | OpenAI-style reply, optionally streamed and ending with `[DONE]`; tools that need approval are denied. The conversation goes to the model as one prompt: `system` and `developer` text first, then the earlier `user` and `assistant` turns, then the last `user` message. Any other role gets 400 `unsupported_role`. Content is a string or text parts; any other part gets 400 `unsupported_content` |
+| POST | `/v1/responses` | OpenAI-style response; `previous_response_id` continues the conversation that answered it, `conversation` names a session as `X-OMC-Session-Id` does; no streaming |
+| POST | `/api/jobs` | `{prompt, interval_seconds}` runs the prompt every interval, at most 2147483 seconds; lives only as long as the server |
+| GET | `/api/jobs` | Jobs with `run_id` (the newest run), `run_ids` (the last 10 runs) and `last_error` when a tick was skipped or could not start |
+| DELETE | `/api/jobs/:id` | Stops the job and its running run, and drops its runs |
 
 Requests without the bearer token get 401.
+
+Chat and responses requests:
+
+- A request without `X-OMC-Session-Id` gets a fresh session and folds all its messages into one prompt. The
+  last message must come from the user.
+- `X-OMC-Session-Id` names a session on `/v1/chat/completions` (responses uses `conversation`). A live session takes only the last user message; a new one gets the folded prompt, system message included.
+- `/v1/responses` keeps an unnamed session only for its turn, and resumes the Claude session of the response that `previous_response_id` names. Only the latest response of a conversation can be continued; an older one answers 409, and so does a second response on a chain that is still running. A turn the client cut short ends with status `cancelled` and does not move the chain: its response id is never registered, so the last answer the client holds still continues.
+- `Idempotency-Key` on a request that is not streamed returns the stored answer of the first request with that
+  key, and starts no new run. The same key on a request with another body or session answers 422. Up to 1000 keys are kept.
+- Without the key, a client that disconnects stops its turn. With the key, the turn runs on, so a retry reads its answer.
+- Every HTTP session offers only `Read`, `Grep` and `Glob`, no OMC plugin and no MCP server (strict MCP config, so no server from the user's settings either). A PreToolUse hook refuses any other tool, and any path that leaves the session directory: an absolute path, one with `..` or `~`, or a symlink that points out. A glob with an absolute path, `~` or `..` is refused too. Paths and globs are trimmed before the check. Attachments are off for the whole session, including CLAUDE.md from subdirectories, not only `@path`. Client text gets a space after each `@`, so an `@path` in a prompt is not read, and a text that starts with `/` gets a `[client] ` marker in front, so it cannot run a CLI command. A refused use is final, and the client is never asked.
+- `Read`, `Grep` and `Glob` run without asking; every other tool is denied without asking the client. In a stream each tool use is sent as
+  `omc.tool.progress` with its name, unless `tool_progress_events` is `false`. A keep-alive comment goes out every
+  10 seconds.
+
+`tool.start` carries the tool input with its tokens redacted.

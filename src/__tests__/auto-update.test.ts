@@ -4,6 +4,7 @@ vi.mock('child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('child_process')>()),
   execSync: vi.fn(),
   execFileSync: vi.fn(),
+  spawnSync: vi.fn(),
 }));
 
 vi.mock('../installer/index.js', async () => {
@@ -17,12 +18,25 @@ vi.mock('../installer/index.js', async () => {
   };
 });
 
+// silentAutoUpdate takes the update lock before every run. This file mocks fs, so the real lock would fail under it; the handle
+// below passes, and the tests here keep their assertions unchanged.
+vi.mock('../lib/file-lock.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/file-lock.js')>()),
+  acquireFileLock: async () => ({ fd: -1, path: 'silent-update-test.lock' }),
+  releaseFileLock: () => undefined,
+}));
+
+const mockedExistsSync = vi.hoisted(() => vi.fn<typeof import('fs').existsSync>());
+
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');
   return {
     ...actual,
     cpSync: vi.fn(),
-    existsSync: vi.fn(),
+    // The plugin fixture below contains only skills/plan, even when a
+    // scenario models the entire versioned cache directory as present.
+    existsSync: (path: Parameters<typeof existsSync>[0]) =>
+      !String(path).replace(/\\/g, '/').endsWith('/skills/map/playbooks/index.json') && mockedExistsSync(path),
     mkdirSync: vi.fn(),
     readFileSync: vi.fn(),
     realpathSync: Object.assign(vi.fn(), { native: actual.realpathSync.native }),
@@ -34,7 +48,7 @@ vi.mock('fs', async () => {
   };
 });
 
-import { execSync, execFileSync } from 'child_process';
+import { execSync, execFileSync, spawnSync } from 'child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
@@ -50,8 +64,18 @@ import {
 
 const mockedExecSync = vi.mocked(execSync);
 const mockedExecFileSync = vi.mocked(execFileSync);
+const mockedSpawnSync = vi.mocked(spawnSync);
+// update-reconcile runs through spawnSync; route it through the execFileSync fakes so each reconcile test keeps its scenario.
+mockedSpawnSync.mockImplementation(((command: string, args?: readonly string[], options?: object) => {
+  try {
+    (mockedExecFileSync as unknown as (...a: unknown[]) => unknown)(command, args, options);
+    return { status: 0, signal: null, output: [], pid: 0, stdout: '', stderr: '' };
+  } catch (error) {
+    const e = error as NodeJS.ErrnoException & { status?: number | null; signal?: string | null; stderr?: unknown };
+    return { status: e.status ?? null, signal: e.signal ?? null, output: [], pid: 0, stdout: '', stderr: typeof e.stderr === 'string' ? e.stderr : '', error: e };
+  }
+}) as never);
 const mockedCpSync = vi.mocked(cpSync);
-const mockedExistsSync = vi.mocked(existsSync);
 const mockedMkdirSync = vi.mocked(mkdirSync);
 const mockedReadFileSync = vi.mocked(readFileSync);
 const mockedWriteFileSync = vi.mocked(writeFileSync);
@@ -396,6 +420,16 @@ describe('auto-update reconciliation', () => {
         return false;
       }
       return true;
+    });
+
+    // The active root is incomplete (one required file missing); the copy repairs it and then the file exists.
+    const incompleteFile = join(activeRoot, 'dist', 'hooks', 'skill-bridge.cjs').replace(/\\/g, '/');
+    let activeRootRepaired = false;
+    const existsBefore = mockedExistsSync.getMockImplementation()!;
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) =>
+      String(path).replace(/\\/g, '/') === incompleteFile ? activeRootRepaired : existsBefore(path));
+    mockedCpSync.mockImplementation(() => {
+      activeRootRepaired = true;
     });
 
     const result = reconcileUpdateRuntime({ verbose: false });
@@ -879,6 +913,34 @@ describe('auto-update reconciliation', () => {
     expect(shouldBlockStandaloneUpdateInCurrentSession()).toBe(true);
   });
 
+  it('leaves a complete active plugin cache root untouched', () => {
+    const activeRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.1.5');
+
+    mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
+      if (normalized.includes('.omc-version.json')) {
+        return JSON.stringify({ version: '4.1.5', installedAt: '2026-02-09T00:00:00.000Z', installMethod: 'npm' });
+      }
+      if (normalized.endsWith('/plugins/installed_plugins.json')) {
+        return JSON.stringify({ plugins: { 'oh-my-claudecode': [{ installPath: activeRoot }] } });
+      }
+      return '';
+    });
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      return normalized.includes('/node_modules/') ? false : true;
+    });
+
+    const result = reconcileUpdateRuntime({ verbose: false });
+
+    expect(result.success).toBe(true);
+    expect(mockedCpSync.mock.calls.some(([, destination]) => String(destination).startsWith(activeRoot))).toBe(false);
+  });
+
   it('dedupes plugin roots and ignores missing targets during sync', () => {
     const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const activeRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.1.5');
@@ -926,6 +988,16 @@ describe('auto-update reconciliation', () => {
         return false;
       }
       return true;
+    });
+
+    // The active root is incomplete (one required file missing); the stale root is absent and must be ignored.
+    const incompleteFile = join(activeRoot, 'dist', 'hooks', 'skill-bridge.cjs').replace(/\\/g, '/');
+    let activeRootRepaired = false;
+    const existsBefore = mockedExistsSync.getMockImplementation()!;
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) =>
+      String(path).replace(/\\/g, '/') === incompleteFile ? activeRootRepaired : existsBefore(path));
+    mockedCpSync.mockImplementation(() => {
+      activeRootRepaired = true;
     });
 
     const result = reconcileUpdateRuntime({ verbose: false });
@@ -1784,7 +1856,8 @@ describe('auto-update reconciliation', () => {
     }));
     expect(mockedExecFileSync).toHaveBeenCalledWith('C:\\Users\\bellman\\AppData\\Roaming\\npm\\omc.cmd', ['update-reconcile'], expect.objectContaining({
       encoding: 'utf-8',
-      stdio: 'pipe',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: expect.any(Number),
       shell: true,
       windowsHide: true,
       env: expect.objectContaining({ OMC_UPDATE_RECONCILE: '1' }),
@@ -1915,6 +1988,32 @@ describe('auto-update reconciliation', () => {
       );
       expect(result.errors).toEqual([TIMEOUT_MESSAGE]);
       expect(mockedWriteFileSync).not.toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.anything());
+    });
+
+    it('writes the hand-edit warning from update-reconcile stderr to the silent update log', async () => {
+      arrangeReconcileChild(0);
+      mockedSpawnSync.mockImplementationOnce((() => ({ status: 0, signal: null, output: [], pid: 0, stdout: '', stderr: 'Warning: hand edit in CLAUDE.md\n' })) as never);
+      const readFile = mockedReadFileSync.getMockImplementation()!;
+      mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) =>
+        String(path).endsWith('.omc-config.json')
+          ? JSON.stringify({ silentAutoUpdate: true })
+          : readFile(path, options)) as typeof readFileSync);
+
+      await silentAutoUpdate();
+
+      expect(mockedWriteFileSync).toHaveBeenCalledWith(expect.stringContaining('.omc-update.log'), expect.stringContaining('Warning: hand edit in CLAUDE.md'), { flag: 'a' });
+    });
+
+    it('prints the hand-edit warning from update-reconcile stderr without --verbose', async () => {
+      arrangeReconcileChild(0);
+      mockedSpawnSync.mockImplementationOnce((() => ({ status: 0, signal: null, output: [], pid: 0, stdout: '', stderr: 'Warning: hand edit in CLAUDE.md\n' })) as never);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      const result = await performUpdate({ verbose: false });
+
+      expect(result.success).toBe(true);
+      expect(warnSpy).toHaveBeenCalledWith('Warning: hand edit in CLAUDE.md');
+      warnSpy.mockRestore();
     });
 
     it('bounds the child at 60 s when the unattended silent auto-update runs it', async () => {

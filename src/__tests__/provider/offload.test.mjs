@@ -7,6 +7,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fakeKeyFile, fakeProvider, makeTmp } from './_helpers.mjs';
+import advisorInput from '../../../scripts/provider/lib/advisor-input.cjs';
+
+const { maskFileSecrets } = advisorInput;
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-offload.cjs', import.meta.url));
 const KEY = 'FAKE-KEY-OFFLOAD-0123456789';
@@ -113,6 +116,125 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
     expect(ledger).toHaveLength(1);
     expect(JSON.parse(ledger[0])).toMatchObject({ task: 'sum', kind: 'summarize', tier: 'haiku', input_tokens: 11, output_tokens: 2 });
     expect(ledger[0]).not.toContain('HEAD-MARK');
+  }, SLOW);
+
+  it('masks known secret shapes before the files reach the provider, and generate refuses such a template', SLOW, async () => {
+    const context = await setup();
+    const token = `ghp_${'a1B2'.repeat(9)}`;
+    const pem = `-----BEGIN OPENSSH PRIVATE KEY-----\n${'b3BlbnNzaC1rZXktdjEA\n'.repeat(400)}`;
+    writeFileSync(join(context.project, 'app.yml'), `name: demo\ntoken: ${token}\npassword: "hunter2-hunter2"\n`);
+    writeFileSync(join(context.project, 'id_ed25519'), `${pem}-----END OPENSSH PRIVATE KEY-----\n`);
+    const result = await run(context, { task: 'sum', text: 'what is here', files: ['app.yml', 'id_ed25519'] });
+    expect(result.code).toBe(0);
+    const sent = JSON.stringify(context.provider.requests);
+    expect(sent).toContain('name: demo');
+    expect(sent).not.toContain(token);
+    expect(sent).not.toContain('hunter2');
+    expect(sent).not.toContain('b3BlbnNzaC1rZXktdjEA');
+
+    const before = context.provider.requests.length;
+    const refused = await run(context, { task: 'gen', text: 'same again', files: ['app.yml'], target: 'out.yml' });
+    expect(refused.code).toBe(2);
+    expect(refused.answer.error).toContain('suspected secret');
+    expect(context.provider.requests.length).toBe(before);
+    expect(existsSync(join(context.project, 'out.yml'))).toBe(false);
+  });
+
+  it('sends an ordinary file unchanged: its code lines and words are not masked, so generate writes it', SLOW, async () => {
+    const lines = [
+      'const CONTENT_KEY = /^[0-9a-f]{64}$/;',
+      "export const FEATURE_FLAG_KEY = 'learner.enabled';",
+      'Run the task-size-heavy-mode-suppression check after the bearer authentication step.',
+      'password: string;',
+    ];
+    const plain = `${lines.join('\n')}\n`;
+    const context = await setup({ answers: [{ status: 200, body: message('fake summary') }, { status: 200, body: message(plain) }] });
+    writeFileSync(join(context.project, 'plain.ts'), plain);
+    const summary = await run(context, { task: 'sum', text: 'what is here', files: ['plain.ts'] });
+    expect(summary.code).toBe(0);
+    const body = context.provider.requests[0].body;
+    for (const line of lines) expect(body).toContain(line);
+    expect(body).not.toContain('[REDACTED]');
+
+    const written = await run(context, { task: 'gen', text: 'the same file', files: ['plain.ts'], target: 'out.ts' });
+    expect(written.code).toBe(0);
+    expect(readFileSync(join(context.project, 'out.ts'), 'utf8')).toBe(plain);
+  }, SLOW);
+
+  it('masks an unquoted password or npm auth value in YAML and .npmrc, and keeps the value of a non-credential', SLOW, async () => {
+    const context = await setup();
+    writeFileSync(join(context.project, 'config.yml'), 'db:\n  password: s3cretValue1\n  user: admin\n');
+    writeFileSync(join(context.project, '.npmrc'), '//registry.example.com/:_password=abc123xyz\n//registry.example.com/:_auth=dXNlcjpwYXNzMQ==\n');
+    const result = await run(context, { task: 'sum', text: 'what is here', files: ['config.yml', '.npmrc'] });
+    expect(result.code).toBe(0);
+    const body = context.provider.requests[0].body;
+    expect(body).not.toContain('s3cretValue1');
+    expect(body).not.toContain('abc123xyz');
+    expect(body).not.toContain('dXNlcjpwYXNzMQ==');
+    expect(body).toContain('password: [REDACTED]');
+    expect(body).toContain('_password=[REDACTED]');
+    expect(body).toContain('user: admin');
+  });
+
+  it('masks a configuration file by its secret key names, whatever the value looks like', () => {
+    expect(maskFileSecrets('DB_PASSWORD=p@ssw0rd!2345\nJWT_SECRET=supersecretvalue\nBOT_TOKEN=123456:AAHdqTcvCH1vGW\n_auth=dXNlcjpwYXNzMQ==\nPUBLIC_NAME=demo\n', '.env'))
+      .toBe('DB_PASSWORD=[REDACTED]\nJWT_SECRET=[REDACTED]\nBOT_TOKEN=[REDACTED]\n_auth=[REDACTED]\nPUBLIC_NAME=demo\n');
+    expect(maskFileSecrets('password: s3cr3t!Pass\nadminPassword: x\nclientSecret: abc\nname: demo\n', 'app.yaml'))
+      .toBe('password: [REDACTED]\nadminPassword: [REDACTED]\nclientSecret: [REDACTED]\nname: demo\n');
+    expect(maskFileSecrets('token: abc\n', 'Dockerfile')).toBe('token: [REDACTED]\n');
+  });
+
+  it('masks a code file only by credential shapes, quoted secrets, a NAME=value credential and the Authorization header', () => {
+    const code = 'secret: Uint8Array;\npassword: md5,\nconst CONTENT_KEY = /^[0-9a-f]{64}$/;\nRun the bearer authentication step.\n';
+    expect(maskFileSecrets(code, 'plain.ts')).toBe(code);
+    expect(maskFileSecrets('const cfg = { password: "hunter2-hunter2" };\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz\n', 'client.ts'))
+      .toBe('const cfg = { password: "[REDACTED]" };\nAuthorization: Bearer [REDACTED]\n');
+    expect(maskFileSecrets('API_KEY=abcdef1234567890\n', 'run.sh')).toBe('API_KEY=[REDACTED]\n');
+  });
+
+  it('masks a configuration key that has KEY as a word of its name, and keeps the names around it', () => {
+    expect(maskFileSecrets('PRIVATE_KEY_B64=LS0tLS1CRUdJTiBSU0Eg\nSIGNING_KEY_HEX=9f8a7b6c5d4e3f2a\nR2_ACCESS_KEY_ID=4c1d9e0f7a2b\nsort_keys: asc\nKEYBOARD_LAYOUT=us\n', '.env'))
+      .toBe('PRIVATE_KEY_B64=[REDACTED]\nSIGNING_KEY_HEX=[REDACTED]\nR2_ACCESS_KEY_ID=[REDACTED]\nsort_keys: asc\nKEYBOARD_LAYOUT=us\n');
+  });
+
+  it('masks the value of a configuration line up to its end, and keeps the trailing spaces', () => {
+    expect(maskFileSecrets('DB_TOKEN=abcdef1234   \n', '.env')).toBe('DB_TOKEN=[REDACTED]   \n');
+  });
+
+  it('masks an Authorization bearer value with a quote or a bracket around it, in code and in configuration files', () => {
+    expect(maskFileSecrets("headers: { Authorization: 'Bearer abcdefgh1234567890abcd' }\n", 'client.ts'))
+      .toBe("headers: { Authorization: 'Bearer [REDACTED]' }\n");
+    expect(maskFileSecrets("headers['Authorization'] = 'Bearer abcdefgh1234567890abcd';\n", 'client.js'))
+      .toBe("headers['Authorization'] = 'Bearer [REDACTED]';\n");
+    expect(maskFileSecrets('Authorization: "Bearer eyJhbGciOiJIUzI1NiJ9abcdefgh"\n', 'ci.yml'))
+      .toBe('Authorization: "Bearer [REDACTED]"\n');
+  });
+
+  it('keeps an Authorization bearer value that is a variable, a placeholder or shorter than 20 characters', () => {
+    expect(maskFileSecrets('curl -H "Authorization: Bearer ${GITHUB_ACCESS_TOKEN}"\n', 'run.sh'))
+      .toBe('curl -H "Authorization: Bearer ${GITHUB_ACCESS_TOKEN}"\n');
+    expect(maskFileSecrets('Authorization: Bearer <your-access-token-here>\n', 'README.md'))
+      .toBe('Authorization: Bearer <your-access-token-here>\n');
+    expect(maskFileSecrets("headers: { Authorization: 'Bearer abcdefghijklmnopqrs' }\n", 'client.ts'))
+      .toBe("headers: { Authorization: 'Bearer abcdefghijklmnopqrs' }\n");
+  });
+
+  it('applies the code rules to the new code extensions', () => {
+    for (const ext of ['vue', 'svelte', 'bash', 'zsh', 'ps1', 'lua', 'scala']) {
+      expect(maskFileSecrets('password: s3cr3t!Pass\n', `app.${ext}`)).toBe('password: s3cr3t!Pass\n');
+      expect(maskFileSecrets('const cfg = { password: "hunter2-hunter2" };\n', `app.${ext}`)).toBe('const cfg = { password: "[REDACTED]" };\n');
+    }
+  });
+
+  it('masks the file a link points to, by the name of that file', async () => {
+    const context = await setup();
+    writeFileSync(join(context.project, 'settings.yml'), 'db:\n  password: s3cr3tValue9\n');
+    symlinkSync(join(context.project, 'settings.yml'), join(context.project, 'notes.md'));
+    const result = await run(context, { task: 'sum', text: 'what is here', files: ['notes.md'] });
+    expect(result.code).toBe(0);
+    const body = context.provider.requests[0].body;
+    expect(body).not.toContain('s3cr3tValue9');
+    expect(body).toContain('password: [REDACTED]');
   }, SLOW);
 
   it('digest sends the log file to the model', async () => {
@@ -262,6 +384,122 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
     expect(code).toBe(2);
     expect(answer.error).toContain('nope');
     expect(ctx.provider.requests).toHaveLength(0);
+  }, SLOW);
+
+  it('both built-in tasks work with an empty offload.tasks and with an unrelated user task', SLOW, async () => {
+    for (const tasks of [{}, { other: { kind: 'digest', model: 'opus' } }]) {
+      const ctx = await setup({
+        tasks,
+        answers: [{ status: 200, body: message('summary text') }, { status: 200, body: message('digest text') }],
+      });
+      writeFileSync(join(ctx.project, 'app.log'), 'ERROR TS2304 in src/a.ts\n');
+      const summary = await run(ctx, { task: 'summary', text: 'what is it?', files: ['app.log'] });
+      expect(summary.code).toBe(0);
+      expect(summary.answer).toMatchObject({
+        ok: true,
+        kind: 'summarize',
+        text: 'summary text',
+        host: `127.0.0.1:${ctx.provider.port}`,
+        model: 'small-model',
+      });
+      const summaryBody = JSON.parse(ctx.provider.requests[0].body);
+      expect(summaryBody.model).toBe('small-model');
+      expect(summaryBody).not.toHaveProperty('temperature');
+      const digest = await run(ctx, { task: 'log-digest', text: 'which errors?', files: ['app.log'] });
+      expect(digest.code).toBe(0);
+      expect(digest.answer).toMatchObject({ ok: true, kind: 'digest', text: 'digest text' });
+      expect(ctx.provider.requests[1].body).toContain('TS2304');
+      expect(JSON.stringify([summary, digest])).not.toContain(KEY);
+    }
+  }, SLOW);
+
+  it('a user task named summary replaces the built-in whole: its own tier and limits, and the current error when its tier is missing', SLOW, async () => {
+    const missing = await setup({
+      models: { opus: MODELS.opus, sonnet: MODELS.sonnet },
+      tasks: { summary: { kind: 'summarize', model: 'haiku' } },
+    });
+    writeFileSync(join(missing.project, 'notes.txt'), 'n\n');
+    const refused = await run(missing, { task: 'summary', text: 'q', files: ['notes.txt'] });
+    expect(refused.code).toBe(2);
+    expect(refused.answer.error).toContain('offload.tasks.summary.model');
+    expect(refused.answer.error).not.toContain(KEY);
+    expect(missing.provider.requests).toHaveLength(0);
+
+    const ctx = await setup({ tasks: { summary: { kind: 'summarize', model: 'sonnet' } } });
+    writeFileSync(join(ctx.project, 'big.txt'), 'M'.repeat(100000));
+    const { code, answer } = await run(ctx, { task: 'summary', text: 'q', files: ['big.txt'] });
+    expect(code).toBe(0);
+    expect(answer.host).toBeUndefined();
+    const sent = JSON.parse(ctx.provider.requests[0].body);
+    expect(sent.model).toBe('mid-model');
+    // The user task keeps its own default limit of 65536 bytes per file, not the built-in 400000.
+    expect(sent.messages[0].content).toContain(`[${100000 - 65536} bytes cut]`);
+  }, SLOW);
+
+  it('a built-in task falls back to sonnet when the profile has no haiku', SLOW, async () => {
+    const ctx = await setup({ models: { opus: MODELS.opus, sonnet: MODELS.sonnet }, tasks: {} });
+    writeFileSync(join(ctx.project, 'notes.txt'), 'n\n');
+    const { code, answer } = await run(ctx, { task: 'summary', text: 'q', files: ['notes.txt'] });
+    expect(code).toBe(0);
+    expect(answer).toMatchObject({ host: `127.0.0.1:${ctx.provider.port}`, model: 'mid-model' });
+    expect(JSON.parse(ctx.provider.requests[0].body).model).toBe('mid-model');
+    const ledger = readFileSync(join(ctx.stateDir, 'offload', 'ledger.jsonl'), 'utf8').trim();
+    expect(JSON.parse(ledger)).toMatchObject({ task: 'summary', tier: 'sonnet' });
+  }, SLOW);
+
+  it('the files of a built-in task share 400000 bytes: a second 300 KB file is cut to the rest, and a file after that is refused before the provider call', SLOW, async () => {
+    const ctx = await setup();
+    // The marks are not letters of the prompt, so they count the file bytes that were sent.
+    writeFileSync(join(ctx.project, 'one.log'), '@'.repeat(300000));
+    writeFileSync(join(ctx.project, 'two.log'), '%'.repeat(300000));
+    writeFileSync(join(ctx.project, 'three.log'), 'three\n');
+    const refused = await run(ctx, { task: 'log-digest', text: 'which errors?', files: ['one.log', 'two.log', 'three.log'] });
+    expect(refused.code).toBe(2);
+    expect(refused.answer.error).toContain('three.log');
+    expect(ctx.provider.requests).toHaveLength(0);
+
+    const { code } = await run(ctx, { task: 'log-digest', text: 'which errors?', files: ['one.log', 'two.log'] });
+    expect(code).toBe(0);
+    const body = ctx.provider.requests[0].body;
+    const sentAt = (body.match(/@/g) ?? []).length;
+    const sentPercent = (body.match(/%/g) ?? []).length;
+    expect(sentAt).toBe(300000);
+    expect(sentPercent).toBe(100000);
+    expect(sentAt + sentPercent).toBeLessThanOrEqual(400000);
+    expect(body).toContain('[200000 bytes cut]');
+  }, SLOW);
+
+  it('OMC_OFFLOAD_PROFILE picks the second profile; an unknown name is exit 2 with no request', SLOW, async () => {
+    const ctx = await setup();
+    const second = await fakeProvider([{ status: 200, body: message('from beta') }]);
+    providers.push(second);
+    const file = ctx.env.OMC_PROVIDER_PROFILES_FILE;
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.beta = { ...doc.profiles.acme, baseUrl: second.url };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(join(ctx.project, 'notes.txt'), 'n\n');
+    const request = { task: 'sum', text: 'q', files: ['notes.txt'] };
+    const withProfile = (value) => ({ ...ctx, env: { ...ctx.env, OMC_OFFLOAD_PROFILE: value } });
+
+    const picked = await run(withProfile('beta'), request);
+    expect(picked.code).toBe(0);
+    expect(picked.answer).toMatchObject({ ok: true, text: 'from beta', host: `127.0.0.1:${second.port}`, model: 'small-model' });
+    expect(picked.out).not.toContain(KEY);
+    expect(second.requests).toHaveLength(1);
+    expect(ctx.provider.requests).toHaveLength(0);
+
+    const unknown = await run(withProfile('nope'), request);
+    expect(unknown.code).toBe(2);
+    expect(unknown.answer.ok).toBe(false);
+    expect(unknown.out).not.toContain(KEY);
+    expect(second.requests).toHaveLength(1);
+    expect(ctx.provider.requests).toHaveLength(0);
+
+    // Empty means today's choice (defaultProfile), and a user task reports no route.
+    const empty = await run(withProfile(''), request);
+    expect(empty.code).toBe(0);
+    expect(empty.answer.host).toBeUndefined();
+    expect(ctx.provider.requests).toHaveLength(1);
   }, SLOW);
 
   it('a provider error is exit 1, names the status and carries no key', async () => {

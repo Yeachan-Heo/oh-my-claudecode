@@ -1519,3 +1519,28 @@ describe('detached persistent recovery owner', () => {
     }
   });
 });
+
+describe('worker launch descriptor digest', () => {
+  it('runs nothing when the descriptor file is not the one the host put on the command line', async () => {
+    const argv = process.argv;
+    const run = vi.fn();
+    vi.resetModules();
+    vi.doMock('../worker-launch-ack.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../worker-launch-ack.js')>()),
+      readAndConsumeWorkerLaunchDescriptor: async () => ({ authority_digest: 'rewritten' }),
+      runWorkerLaunchBootstrap: run,
+    }));
+    try {
+      const { runWorkerLaunchFromEnvironment } = await import('../runtime-cli.js');
+      process.argv = ['node', 'runtime-cli.cjs', '--worker-launch', 'written-by-host'];
+      process.env.OMC_WORKER_LAUNCH_SPEC_FILE = '/unused/bootstrap.json';
+      await expect(runWorkerLaunchFromEnvironment()).rejects.toThrow('worker_launch_descriptor_replaced');
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      process.argv = argv;
+      delete process.env.OMC_WORKER_LAUNCH_SPEC_FILE;
+      vi.doUnmock('../worker-launch-ack.js');
+      vi.resetModules();
+    }
+  });
+});

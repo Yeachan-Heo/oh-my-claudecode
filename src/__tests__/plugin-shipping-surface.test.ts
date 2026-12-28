@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import ts from 'typescript';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -125,6 +126,8 @@ afterEach(() => {
 
 type ShippingSurfaceModule = {
   inspectPluginShippingSurface(root: string): { requiredPaths: string[] };
+  collectSkillScriptPaths(root: string): Set<string>;
+  OPTIONAL_GENERATED_PAYLOADS: Set<string>;
 };
 
 // bridge/ and dist/ hold build output, which a clean checkout lacks. The fixture writes a stand-in only at a path the
@@ -293,6 +296,58 @@ describe('plugin shipping surface transaction', () => {
     expect(run(present.root, 'verify').status).toBe(0);
     expect(module.inspectPluginShippingSurface(present.root).requiredPaths).toContain('dist/lib/presence.js');
   });
+
+  it('treats hook-loaded memory runtime modules as optional built payloads', async () => {
+    const cases = [
+      { script: 'memory-capture.mjs', event: 'Stop', target: 'dist/hooks/memory-capture/capture.js' },
+      { script: 'memory-recall.mjs', event: 'UserPromptSubmit', target: 'dist/hooks/memory-recall-bridge.cjs' },
+      { script: 'memory-utility-posttool.mjs', event: 'PostToolUse', target: 'dist/hooks/memory-utility-bridge.cjs' },
+    ];
+    const module = await shippingSurface;
+
+    for (const item of cases) {
+      const targetParts = item.target.split('/').map(part => `'${part}'`).join(', ');
+      const reference = `import { dirname, join } from 'node:path';\nimport { createRequire } from 'node:module';\nimport { fileURLToPath } from 'node:url';\nconst TARGET = join(dirname(fileURLToPath(import.meta.url)), '..', ${targetParts});\nconst require = createRequire(import.meta.url);\nexport function load() { return require(TARGET); }\n`;
+      const configure = (fixture: Fixture) => {
+        writeJson(join(fixture.root, 'package.json'), {
+          name: 'fixture-plugin',
+          version: '1.0.0',
+          type: 'module',
+          main: './dist/index.js',
+          bin: { fixture: './bridge/cli.cjs' },
+          files: ['dist/index.js', 'bridge/claude-md-coordinator.cjs', 'scripts'],
+        });
+        mkdirSync(join(fixture.root, 'scripts'), { recursive: true });
+        writeFileSync(join(fixture.root, 'scripts', item.script), reference);
+        mkdirSync(join(fixture.root, 'hooks'), { recursive: true });
+        writeJson(join(fixture.root, 'hooks', 'hooks.json'), {
+          hooks: {
+            [item.event]: [{
+              hooks: [{
+                type: 'command',
+                command: `\${CLAUDE_PLUGIN_ROOT}/scripts/${item.script}`,
+              }],
+            }],
+          },
+        });
+        git(fixture.root, ['add', 'package.json', `scripts/${item.script}`, 'hooks/hooks.json']);
+        git(fixture.root, ['commit', '--quiet', '-m', `add ${item.script} hook script`]);
+      };
+
+      const absent = createFixture();
+      configure(absent);
+      expect(run(absent.root, 'verify').status).toBe(0);
+      expect(module.inspectPluginShippingSurface(absent.root).requiredPaths).not.toContain(item.target);
+
+      const present = createFixture();
+      configure(present);
+      const targetPath = join(present.root, ...item.target.split('/'));
+      mkdirSync(dirname(targetPath), { recursive: true });
+      writeFileSync(targetPath, 'module.exports = {};\n');
+      expect(run(present.root, 'verify').status).toBe(0);
+      expect(module.inspectPluginShippingSurface(present.root).requiredPaths).toContain(item.target);
+    }
+  }, 30_000);
 
   it('fails closed when a reachable generated module is missing', () => {
     const fixture = createFixture({ includeMcpHelper: false });
@@ -869,5 +924,203 @@ describe('plugin shipping surface transaction', () => {
     expect(run(fixture.root, 'check-pr', '--base', a2).stderr).toContain(
       'check-pr has ambiguous merge bases: 2',
     );
+  });
+});
+
+describe('dist loads in scripts keep their path literal', () => {
+  // The shipping check resolves a dist module named by a join(...) whose segments after `dist` are literal, and a missing
+  // one fails verify unless it is listed as optional. A computed path is not resolved at all. Each exception names a
+  // script that no hook, manifest or bridge loads.
+  const EXCEPTIONS: Record<string, string> = {
+    'scripts/smoke-multirepo.mjs': 'CI smoke test: only scripts/ci/check-multirepo-paths.mjs names it',
+  };
+  const DIST_ROOT_NAME = /^dist(Root|Dir)?$/i;
+  const DIST_SEGMENT = /(^|\/)dist(\/|$)/;
+
+  function scriptFiles(dir: string): string[] {
+    return readdirSync(join(REPO_ROOT, dir), { withFileTypes: true }).flatMap((entry) => {
+      const path = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) return entry.name === '__tests__' ? [] : scriptFiles(path);
+      if (/\.test\.|\.d\.ts$/.test(entry.name)) return [];
+      return /\.(mjs|cjs|js)$/.test(entry.name) ? [path] : [];
+    });
+  }
+
+  function dynamicDistCall(call: ts.CallExpression, variables: Map<string, ts.Expression>, source: ts.SourceFile): boolean {
+    const callee = call.expression;
+    const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : '';
+    if (name !== 'join' && name !== 'resolve') return false;
+    let distSeen = false;
+    let dynamic = false;
+    let variableRoot = false;
+    for (const arg of call.arguments) {
+      if (ts.isStringLiteralLike(arg)) {
+        if (DIST_SEGMENT.test(arg.text)) distSeen = true;
+        continue;
+      }
+      if (!distSeen && ts.isIdentifier(arg)) {
+        // A dist root held in a variable: its name, or its initializer naming the dist folder.
+        const initializer = variables.get(arg.text);
+        if (DIST_ROOT_NAME.test(arg.text) || (initializer && /['"`]dist['"`\/]/.test(initializer.getText(source)))) variableRoot = true;
+      }
+      if (distSeen) dynamic = true;
+    }
+    // A literal dist segment makes the call static, unless a value follows it; a dist root held in a variable is never static.
+    return dynamic || (variableRoot && !distSeen);
+  }
+
+  function dynamicDistText(node: ts.Node): boolean {
+    // A template or a string concatenation that ends a literal at `dist/` and then takes a value.
+    if (ts.isTemplateExpression(node)) {
+      const texts = [node.head.text, ...node.templateSpans.map((span) => span.literal.text)];
+      return texts.slice(0, -1).some((text) => /(^|\/)dist\/$/.test(text));
+    }
+    return ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken
+      && ts.isStringLiteralLike(node.left) && /(^|\/)dist\/$/.test(node.left.text);
+  }
+
+  function dynamicDistLoads(): string[] {
+    const found: string[] = [];
+    for (const path of [...scriptFiles('scripts'), ...scriptFiles('templates/hooks')]) {
+      if (path in EXCEPTIONS) continue;
+      const text = readFileSync(join(REPO_ROOT, path), 'utf8');
+      if (!text.includes('dist')) continue;
+      const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+      const variables = new Map<string, ts.Expression>();
+      const collect = (node: ts.Node): void => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+          variables.set(node.name.text, node.initializer);
+        }
+        ts.forEachChild(node, collect);
+      };
+      collect(source);
+      const visit = (node: ts.Node): void => {
+        const dynamic = (ts.isCallExpression(node) && dynamicDistCall(node, variables, source)) || dynamicDistText(node);
+        if (dynamic) found.push(`${path}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1}`);
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
+    return found;
+  }
+
+  it('spells the dist path with literal segments in every script that loads it', () => {
+    expect(dynamicDistLoads()).toEqual([]);
+  });
+});
+
+describe('skill script references', () => {
+  // A skill, command or agent runs ${CLAUDE_PLUGIN_ROOT}/scripts/<file> with the file named in its markdown. The shipping
+  // closure starts from each such file, so it ships with the modules it imports, and a missing file fails verify.
+  // Copy of SKILL_SCRIPT_REFERENCE in scripts/plugin-shipping-surface.mjs: the name must end in a script extension, and a placeholder
+  // (`<x>`, `*`, `{`, `$`, `...`) or a longer word after it is not a name.
+  const SKILL_REFERENCE = /PLUGIN_ROOT[^\s"'`/]*"?\/scripts\/((?:[\w.-]+\/)*[\w.-]+\.(?:mjs|cjs|js|sh|py))(?!\.?[\w<*{$\/-])/g;
+  const SKILL_DIRECTORIES = ['skills', 'commands', 'agents'].filter(dir => existsSync(join(REPO_ROOT, dir)));
+
+  function namedScripts(dir: string): string[] {
+    return readdirSync(join(REPO_ROOT, dir), { withFileTypes: true }).flatMap(entry => {
+      const path = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) return namedScripts(path);
+      if (!entry.name.endsWith('.md')) return [];
+      const names: string[] = [];
+      for (const match of readFileSync(join(REPO_ROOT, path), 'utf8').matchAll(SKILL_REFERENCE)) {
+        names.push(`scripts/${match[1]}`);
+      }
+      return names;
+    });
+  }
+
+  function commitSkillFixture(root: string): void {
+    git(root, ['add', '.']);
+    git(root, ['commit', '--quiet', '-m', 'skill script']);
+  }
+
+  it.each([
+    ['node "${CLAUDE_PLUGIN_ROOT}/scripts/session-guard-cli.mjs" x', ['session-guard-cli.mjs']],
+    ['node "$CLAUDE_PLUGIN_ROOT"/scripts/provider/provider-accounts.cjs <command>', ['provider/provider-accounts.cjs']],
+    ['cli="${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT:-}}/scripts/session-guard-cli.mjs"', ['session-guard-cli.mjs']],
+    ['Run ${CLAUDE_PLUGIN_ROOT}/scripts/perf-profile.mjs.', ['perf-profile.mjs']],
+    ['bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-progress.sh" save', ['setup-progress.sh']],
+    ['see ${CLAUDE_PLUGIN_ROOT}/scripts/setup-<x>.sh for details', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/lib/*.mjs', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/...', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/x.mjs.bak', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/x.mjsx', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/x.mjs-old', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/a.mjs/b', []],
+    ['$CLAUDE_SKILL_DIR/../../scripts/x.mjs', []],
+    ['${CLAUDE_PLUGIN_ROOT}/scripts/$NAME.mjs', []],
+    ['"${CLAUDE_PLUGIN_ROOT}/scripts/x.mjs"', ['x.mjs']],
+  ])('reads the script name from %s as %j', (text, expected) => {
+    expect([...text.matchAll(SKILL_REFERENCE)].map(match => match[1])).toEqual(expected);
+  });
+
+  it('names only scripts that exist in this repository', () => {
+    const names = SKILL_DIRECTORIES.flatMap(namedScripts);
+    expect(names.length).toBeGreaterThan(0);
+    expect(names.filter(name => !existsSync(join(REPO_ROOT, name)))).toEqual([]);
+  });
+
+  it('makes every script that a skill names an entrypoint of the closure', async () => {
+    const module: ShippingSurfaceModule = await shippingSurface;
+    const named = [...new Set(SKILL_DIRECTORIES.flatMap(namedScripts))].sort();
+    expect([...module.collectSkillScriptPaths(REPO_ROOT)].sort()).toEqual(named);
+  });
+
+  it('puts a skill-named script and the modules it imports in the closure', async () => {
+    const module: ShippingSurfaceModule = await shippingSurface;
+    const fixture = createFixture();
+    mkdirSync(join(fixture.root, 'skills', 'demo'), { recursive: true });
+    mkdirSync(join(fixture.root, 'scripts', 'lib'), { recursive: true });
+    writeFileSync(join(fixture.root, 'skills', 'demo', 'SKILL.md'), 'Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/demo-tool.mjs"`.\n');
+    writeFileSync(join(fixture.root, 'scripts', 'demo-tool.mjs'), "import { helper } from './lib/demo-helper.mjs';\nconsole.log(helper);\n");
+    writeFileSync(join(fixture.root, 'scripts', 'lib', 'demo-helper.mjs'), 'export const helper = 1;\n');
+    commitSkillFixture(fixture.root);
+
+    expect(module.inspectPluginShippingSurface(fixture.root).requiredPaths)
+      .toEqual(expect.arrayContaining(['scripts/demo-tool.mjs', 'scripts/lib/demo-helper.mjs']));
+  });
+
+  it('fails verify and names the file when a skill names a missing script', () => {
+    const fixture = createFixture();
+    mkdirSync(join(fixture.root, 'skills', 'demo'), { recursive: true });
+    writeFileSync(join(fixture.root, 'skills', 'demo', 'SKILL.md'), 'Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/no-such-tool.mjs"`.\n');
+    commitSkillFixture(fixture.root);
+
+    const result = run(fixture.root, 'verify');
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('scripts/no-such-tool.mjs');
+  });
+});
+
+describe('optional generated payloads have a source', () => {
+  // Each entry is a dist module that a script loads inside try/catch, so the build may omit it. The entry is only a permission
+  // for a missing file; it must name a module the build compiles from src, or the list would keep a name that no build produces.
+  // A bridge/*.cjs entry is built by a script, which names both the output and the source. This test reads the sources only,
+  // so it needs no build.
+  const CJS_BUILDERS = readdirSync(join(REPO_ROOT, 'scripts'))
+    .filter(name => /^build-.*\.mjs$/.test(name))
+    .map(name => ({ name, text: readFileSync(join(REPO_ROOT, 'scripts', name), 'utf8') }));
+
+  it('gives each dist/**/*.js entry a src twin with the same path', async () => {
+    const module: ShippingSurfaceModule = await shippingSurface;
+    const jsEntries = [...module.OPTIONAL_GENERATED_PAYLOADS].filter(path => path.endsWith('.js'));
+    expect(jsEntries.length).toBeGreaterThan(0);
+    const missing = jsEntries
+      .map(path => `src/${path.slice('dist/'.length, -'.js'.length)}.ts`)
+      .filter(source => !existsSync(join(REPO_ROOT, source)));
+    expect(missing).toEqual([]);
+  });
+
+  it('names a source for each bridge/*.cjs entry and the build script that writes it', async () => {
+    const module: ShippingSurfaceModule = await shippingSurface;
+    const cjsEntries = [...module.OPTIONAL_GENERATED_PAYLOADS].filter(path => path.endsWith('.cjs'));
+    for (const path of cjsEntries) {
+      const builder = CJS_BUILDERS.find(script => script.text.includes(`const outfile = '${path}'`));
+      expect(builder, `no build script writes ${path}`).toBeDefined();
+      const entry = /entryPoints: \['([^']+)'\]/.exec(builder!.text)?.[1];
+      expect(entry, `${builder!.name} names no entry point`).toBeDefined();
+      expect(existsSync(join(REPO_ROOT, entry!)), `${builder!.name} entry ${entry} is missing`).toBe(true);
+    }
   });
 });

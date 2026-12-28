@@ -3,12 +3,14 @@
 Chat platforms are adapters under `src/notifications/platforms/`. Each one is off unless its switch is set to `1`:
 `OMC_<ID>=1`, with dashes in the id read as underscores (`google-chat` uses `OMC_GOOGLE_CHAT`).
 
-The built-in adapters are `ntfy`, `irc`, `mattermost`, `matrix`, `signal`, `simplex`, `sms`, `line`, `google-chat`,
-`raft`, `buzz`, `dingtalk`, `wecom` and `weixin`. Each section below lists the variables the code reads.
+The 26 built-in adapters (`src/notifications/platforms/builtin.ts`) are `relay`, `ntfy`, `irc`, `mattermost`, `matrix`, `signal`,
+`simplex`, `sms`, `line`, `google-chat`, `raft`, `buzz`, `dingtalk`, `wecom`, `weixin`, `nextcloud-talk`, `synology-chat`, `zalo-bot`,
+`teams`, `clickclack`, `twitch`, `nostr`, `qqbot`, `whatsapp`, `zalo-personal` and `tlon`. Each section below lists the variables the
+code reads; the adapters without a section are listed under Other adapters.
 
 ## Setup
 
-1. Set the adapter's switch and its settings. The adapter is configured by these variables alone.
+1. Set the adapter's switch and its settings. Except for `relay` (see below), the adapter is configured by these variables alone.
 2. Choose the events in `.omc-config.json`. A `notifications` block sets the events; its `enabled` must be a boolean:
 
 ```json
@@ -25,9 +27,11 @@ The built-in adapters are `ntfy`, `irc`, `mattermost`, `matrix`, `signal`, `simp
 Which events an active adapter receives is set by the verbosity (`OMC_NOTIFY_VERBOSITY`, or `verbosity` in the
 notifications block; default `session`). At `minimal` and `session` it receives session-start, session-end, session-idle,
 approval-request, escalation, human-ask and cron-output. `agent` adds agent-call, and `verbose` sends every event except
-compact-start. Two events are sent at any verbosity once they are switched on: `ask-user-question` with
+compact-start. Three events are sent at any verbosity once they are switched on: `ask-user-question` with
 `events.ask-user-question.enabled: true`, and `compact-start` with `OMC_NOTIFY_COMPACTION=1` or
-`events.compact-start.enabled: true`. An `events` entry with `enabled: false` turns its event off.
+`events.compact-start.enabled: true`, and `session-stop` with `events.session-stop.enabled: true`. An `events` entry with `enabled: false` turns its event off.
+
+`session-stop` is sent when the Stop hook keeps a ralph or autopilot run going, with a session id, once per run; the message names the mode and the iteration (`Iteration: n/max`). It is sent only when the event is enabled under `events` in the notification config (`{"events": {"session-stop": {"enabled": true}}}`); an enabled platform alone does not send it.
 
 ## Who can answer
 
@@ -68,6 +72,15 @@ Reply listening is off by default. It is enabled by `OMC_REPLY_ENABLED=true` or 
   injected. `always` injects every message. The first id in `allowFrom` changes the mode with `/activation mention` or
   `/activation always` until the daemon restarts.
 - `OMC_REPLY_DEBOUNCE_MS` sets the debounce of one sender's texts in one conversation. The default is 1500 ms.
+- Telegram replies are typed only from the senders in `authorizedTelegramUserIds` or `OMC_REPLY_TELEGRAM_USER_IDS`. Ids may be
+  numbers or strings. A private chat (the sender's id equals the chat id) needs no list. In a group an empty list rejects
+  every sender, and the daemon logs a warning for each rejected group message. Send a message to the bot and read `from.id`
+  in the update to learn your id.
+- A reply is typed only into a pane whose agent still runs; a pane that shows its shell refuses it. A trust prompt, a choice dialog (`❯ 1. Yes`, `› 1. Yes`, `Esc to cancel`) or a
+  startup status line refuses it. The exception is an ask-user-question dialog, which the reply answers. A refused reply
+  is logged. A Telegram chat is told to send the reply again when the agent is idle. After an `unconfirmed` send, part
+  of the reply may already be typed, so the chat is told to check the agent's panel first. Discord, Slack and Feishu chats are
+  not told yet.
 
 ## Adapters
 
@@ -84,6 +97,8 @@ Switch: `OMC_NTFY=1`.
 
 The sender identity is the topic. Allow-listing a topic trusts every publisher on it. Messages carrying the tag `omc`
 are this adapter's own output and are not delivered.
+
+ntfy does not pair senders: `omc notify pair approve ntfy` changes nothing, so a sender is listed by hand in `OMC_NTFY_ALLOWED_USERS`, as docs/HOOKS.md describes. A reply to a chat command goes only to the topic the command came from, and only when that topic is the publish topic.
 
 ### IRC
 
@@ -326,9 +341,200 @@ Switch: `OMC_WEIXIN=1`.
 
 Inbound is a long-poll loop.
 
+## Relay
+
+**What it does:** sends notifications through a relay connector. The connector runs on the machine that holds the platform tokens, so this machine never sees them. Replies come back through the same connector (see Limits).
+
+**Where it works:** the plugin. The standalone install was not checked for relay. The `omc` command is needed on both machines: install it with `npm i -g oh-my-claude-sisyphus@latest`. The plugin alone does not give you `omc`.
+
+**Two machines or one?** The steps below work either way.
+
+- **Same machine** (the connector and this session run on one computer): use `http://127.0.0.1:25295` as the connector address. Plain http is accepted only for `127.0.0.1` or `[::1]`.
+- **Different machines**: the connector address must be `https://…`. Put the connector behind https first.
+
+Steps 1 to 4 run on the machine that holds the platform tokens (the connector). Steps 5 to 8 run on the machine where Claude Code runs (the agent). Steps 9 and 10 check it.
+
+### Connector machine
+
+1. Make a file `~/relay-connector.json` with one block per platform you use. Each block must have `enabled: true`, otherwise the connector does not send to that platform or read its replies:
+
+   ```json
+   {
+     "telegram": { "enabled": true, "botToken": "<bot token>", "chatId": "<chat id>" }
+   }
+   ```
+
+   Other blocks: `discord-bot` needs `enabled`, `botToken` and `channelId`. `slack-bot` needs `enabled`, `botToken` and `channelId`; for replies from Slack it also needs `appToken`, and the connector needs Node 22 or later.
+
+2. Make the file readable by you only: `chmod 600 ~/relay-connector.json`. On Linux and macOS the connector refuses to start if anyone else can read the file.
+3. Make a one-time token, put it in a variable and print it. Copy the printed value now: step 4 takes over this terminal, and step 5 needs the value.
+
+   ```bash
+   export RELAY_ENROLL_TOKEN="$(openssl rand -hex 24)"
+   echo "$RELAY_ENROLL_TOKEN"
+   ```
+
+4. Start the connector. It keeps this terminal busy, so leave it running:
+
+   ```bash
+   omc relay connector serve --config ~/relay-connector.json --enroll-token-env RELAY_ENROLL_TOKEN
+   ```
+
+   It listens on `127.0.0.1:25295`. To change that, add `--host` and `--port`. Its secret is the file `connector-secret.json` in its state directory: `~/.local/state/omc/relay-connector/` on Linux (under `$XDG_STATE_HOME` when that is set), `~/.omc/state/relay-connector/` on macOS and Windows, or `$OMC_HOME/state/relay-connector/` when `OMC_HOME` is set. The connector refuses to start without a stored secret unless the variable from step 3 is set.
+
+### Agent machine
+
+5. Run step 6 in a second terminal on this machine. Set the same token there first, with the value that step 3 printed. Do not generate a new one:
+
+   ```bash
+   export RELAY_ENROLL_TOKEN="<the same token as in step 3>"
+   ```
+
+6. Enroll this machine once. Use the connector address from the choice above:
+
+   ```bash
+   omc relay enroll --url http://127.0.0.1:25295 --token "$RELAY_ENROLL_TOKEN"
+   ```
+
+   For a different machine, use `https://…` instead. The output says `relay enroll: the secret is stored in the 0600 relay secret file` on success. A second enrollment is refused with "refused by the connector (HTTP 403)", because the connector already holds its secret. The same HTTP 403 appears on a first enrollment when the token differs from the one in the connector's terminal. To enroll again, stop the connector, delete `connector-secret.json` in its state directory, and start step 4 again.
+
+7. Add the `notifications` block to `.omc-config.json`. Its location is `~/.claude/.omc-config.json`, or `$CLAUDE_CONFIG_DIR/.omc-config.json` when that variable is set. Both `enabled` and the `url` are required. `enabled` must be `true` or `false`; a `notifications` block without it turns all notifications off, not only the relay:
+
+   ```json
+   {
+     "notifications": {
+       "enabled": true,
+       "adapters": {
+         "relay": { "url": "http://127.0.0.1:25295", "platform": "telegram" }
+       }
+     }
+   }
+   ```
+
+   `platform` is `telegram` (the default), `discord` or `slack`. It must be the platform whose block you wrote in step 1. Without it the agent sends to `telegram`, and a connector without a Telegram block answers "platform telegram is not configured on this connector". For a different machine, replace the `url` with the `https://…` address.
+
+8. Set `OMC_RELAY=1` in the environment of the Claude Code session. Without it the relay adapter is not used (`OMC_RELAY=1` is required even when everything else is set).
+
+### Check it
+
+9. Test one send from the agent machine:
+
+   ```bash
+   OMC_RELAY=1 OMC_NOTIFY_SEND=1 omc notify send --to relay "test"
+   ```
+
+   On success it prints `relay: sent` and exits with 0. On failure it prints `relay: <cause>` and exits with 1. The causes you will see:
+
+   - `relay is not enrolled: run omc relay enroll`: step 6 was not done on this machine.
+   - `adapters.relay.url is not set`: the block from step 7 is missing, is not valid JSON, or has no `url`.
+   - `No notification config: set the notifications block …` (exit 2): `enabled` in the block is not `true`/`false`.
+   - `relay send failed: TypeError: fetch failed`: the connector is not running, or the `url` is wrong.
+   - `relay send failed: HTTP 400: platform … is not configured on this connector`: the `platform` in step 7 has no block in step 1.
+   - `relay send failed: HTTP 502: HTTP 401` (or another code from the platform): the platform rejected the token or the chat id in step 1.
+
+   Hooks that send notifications print nothing when a send fails, so use this command to find the cause. `omc relay status` shows only the queue counts and does not check the connector.
+
+10. Check the queue: `omc relay status` prints the counts (queued, corrupt, expired). Nothing is queued unless `OMC_NOTIFY_OUTBOX=1` is set; then a send that fails on the way is kept, and `omc relay flush` sends it again. An HTTP 400 refusal, a missing `url` and a missing enrollment are not queued.
+
+### Limits
+
+- A reply also needs its sender in `OMC_RELAY_ALLOWED_USERS` (the sender id on the connector's platform) or an approved pairing, a session in tmux or Herdr, and `OMC_REPLY_ENABLED` not set to `false`.
+- The connector sends to its own chat only. A `target` in the agent's config that is not the connector's configured chat is refused.
+
+## Other adapters
+
+Each of these is off unless its switch is `1`. "Needed to send" and "needed to listen" list the settings that must be present for each direction. "Default port" is the port of the local HTTP listener, which starts on `127.0.0.1` unless a host variable says otherwise.
+
+| Adapter | Switch | Variables | Needed to send | Needed to listen | Default port |
+|---------|--------|-----------|----------------|------------------|--------------|
+| `nextcloud-talk` | `OMC_NEXTCLOUD_TALK` | `OMC_NEXTCLOUD_TALK_BASE_URL`, `_HOST`, `_PORT`, `_ROOM`, `_SECRET` | `_BASE_URL`, `_ROOM`, `_SECRET` | `_SECRET` | 8647 |
+| `synology-chat` | `OMC_SYNOLOGY_CHAT` | `OMC_SYNOLOGY_CHAT_HOST`, `_PORT`, `_TOKEN`, `_WEBHOOK_URL` | `_WEBHOOK_URL` (must be https) | `_TOKEN` | 8648 |
+| `zalo-bot` | `OMC_ZALO_BOT` | `OMC_ZALO_BOT_HOME_CHANNEL`, `_HOST`, `_PORT`, `_SECRET`, `_TOKEN` | `_TOKEN`, `_HOME_CHANNEL` | `_SECRET` | 8649 |
+| `zalo-personal` | `OMC_ZALO_PERSONAL` | `OMC_ZALO_PERSONAL_AUTH_DIR`, `_HOME_CHANNEL`, `_HOME_TYPE` | `_HOME_CHANNEL`, and a paired account (start the listener once to pair with the QR code; an unpaired account fails with "not paired") | Pairs with a QR code on the first run, if there are no stored credentials | — |
+| `teams` | `OMC_TEAMS` | `OMC_TEAMS_APP_ID`, `_APP_PASSWORD`, `_HOME_CHANNEL`, `_HOST`, `_PORT`, `_TENANT_ID` | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID`, `_HOME_CHANNEL` | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID`, and one message from the home conversation received by the listener first (the listener accepts activities POSTed to `/teams-webhook` on `OMC_TEAMS_HOST:OMC_TEAMS_PORT`, so Bot Framework must be able to reach it; until then a send fails with "a message from the conversation is needed first") | `_APP_ID`, `_APP_PASSWORD`, `_TENANT_ID` | 8650 |
+| `clickclack` | `OMC_CLICKCLACK` | `OMC_CLICKCLACK_BOT_USER_ID`, `_HOME_CHANNEL`, `_TOKEN`, `_URL`, `_WORKSPACE` | `_URL`, `_TOKEN`, `_HOME_CHANNEL` | `_URL`, `_TOKEN`, `_WORKSPACE` | — |
+| `twitch` | `OMC_TWITCH` | `OMC_TWITCH_CHANNEL`, `_HOST`, `_NICK`, `_PORT`, `_TOKEN` | `_TOKEN`, `_NICK`, `_CHANNEL` | `_TOKEN`, `_NICK`, `_CHANNEL` | — |
+| `qqbot` | `OMC_QQBOT` | `OMC_QQBOT_API_BASE`, `_APP_ID`, `_CLIENT_SECRET`, `_HOME_CHANNEL`, `_TOKEN_URL` | `_APP_ID`, `_CLIENT_SECRET`, `_HOME_CHANNEL` | `_APP_ID`, `_CLIENT_SECRET` | — |
+| `nostr` | `OMC_NOSTR` | `OMC_NOSTR_PRIVATE_KEY`, `_RELAYS`, `_HOME_CHANNEL` | all three | `_PRIVATE_KEY`, `_RELAYS` | — |
+| `tlon` | `OMC_TLON` | `OMC_TLON_CODE`, `_SHIP`, `_TARGET`, `_URL` | `_URL`, `_SHIP`, `_CODE`, `_TARGET` | `_URL`, `_SHIP`, `_CODE` | — |
+
 ## Limits
 
 - SimpleX needs Node 22, or Node 20.10+ with `--experimental-websocket`. Inbound events that arrive during a parallel
   send may be lost.
 - Mattermost does not fetch posts from the time the connection was lost.
 - Google Chat recognizes a thread only under the last part of a long notification.
+
+## WhatsApp (Baileys)
+
+[Baileys](https://github.com/WhiskeySockets/Baileys) is an unofficial multi-device WhatsApp client. It is an optional
+dependency, off unless `OMC_WHATSAPP=1`. WhatsApp can restrict accounts that automate it; use a dedicated number.
+
+Setup:
+
+```bash
+export OMC_WHATSAPP=1
+export OMC_WHATSAPP_AUTH_DIR="/path/to/auth"           # optional: default is the OMC state directory
+export OMC_WHATSAPP_HOME_CHANNEL="15551234567@s.whatsapp.net"  # a JID or a group JID; needed to send
+```
+
+Behaviour:
+
+- Pairing: when the session has no credentials, Baileys reports a pairing code. OMC draws it as a QR code of text blocks
+  in `pairing-qr.txt` in the auth directory (file mode 0600; the directory is created with 0700 and an existing one keeps
+  its mode) and logs the path, never the code. Print the file in a terminal and scan it in WhatsApp under Linked devices.
+  The file is removed when the connection opens or closes. WhatsApp closes the connection after a scan; OMC opens the next
+  one at once (see Reconnects).
+  Baileys' terminal QR output is no longer used.
+- Inbound: text messages from one-to-one chats go to the listener (phone-number, privacy-identifier and hosted addresses).
+  Only one-to-one chats are received: group, status, broadcast and newsletter messages are dropped, so a group set as the
+  home channel gets notifications but its replies are not received. The listener's sender gate and pairing decide who gets
+  an answer, as for the other chat adapters.
+- Reconnects: a connection that closes reconnects after a pause that starts at one second and doubles up to one minute.
+  The pause starts again at one second only after a connection that stayed open for a minute, so a second listener on the
+  same session (status 440) does not reconnect every few seconds. A restart request (status 515) reconnects at once when it
+  is the first in a row or follows a connection that stayed open for a minute; a further 515 waits the pause. A logout (status 401), a
+  forbidden (403) or a multidevice mismatch (411) is not retried; the log says so. To pair again, delete the session files
+  in the auth directory and restart the reply listener.
+- Limit of sending: a send opens a second connection on the same auth directory. WhatsApp allows one connection per
+  session. Baileys (7.0.0-rc14 source) maps the resulting stream conflict to status 440, so the listener closes and
+  reconnects after its pause, and that reconnect can replace the send connection if it is still open. Inbound is down
+  during that pause; whether messages sent in that window arrive after reconnect was not checked. Neither was the conflict
+  on a live account. OMC has no IPC between sends and the
+  listener, so sends and inbound share one session without coordination.
+
+## Zalo personal (zca-js)
+
+[zca-js](https://www.npmjs.com/package/zca-js) (pinned at 2.2.0) is an unofficial client for the personal Zalo API. It is an
+optional dependency, off unless `OMC_ZALO_PERSONAL=1`. It is not an official Zalo API: Zalo can restrict an account that
+automates it, so use a dedicated account.
+
+Setup:
+
+```bash
+export OMC_ZALO_PERSONAL=1
+export OMC_ZALO_PERSONAL_AUTH_DIR="/path/to/auth"      # optional: default is the OMC state directory (notify/zalo-personal)
+export OMC_ZALO_PERSONAL_HOME_CHANNEL="<thread id>"    # the thread that notifications go to; needed to send
+export OMC_ZALO_PERSONAL_HOME_TYPE="user"              # "user" or "group", any case; any other value means "user"
+export OMC_ZALO_PERSONAL_ALLOWED_USERS="<user id>"     # senders allowed to get an answer
+```
+
+Behaviour:
+
+- Pairing: without `credentials.json` in the auth directory, the listener pairs when it starts the adapter. The QR code is
+  written to `pairing-qr.png` in the auth directory (file mode 0600; the directory is created with 0700) and the log names
+  the path, never the code. Scan the code with the Zalo app. An expired code is replaced by a new one in the same file.
+  A scan declined in the app stops the pairing, and the log says so. The file is removed when pairing ends.
+- After pairing, the login credentials (`imei`, `cookie` and `userAgent`) are written to `credentials.json` (mode 0600).
+  Later starts log in from that file without a scan. Sending is refused until the file exists.
+- Inbound: text messages from user and group threads go to the listener. Messages sent by the account itself and
+  non-text content are dropped.
+- Outbound: text to `OMC_ZALO_PERSONAL_HOME_CHANNEL`, in the thread type set by `OMC_ZALO_PERSONAL_HOME_TYPE`.
+
+Who can answer:
+
+- The sender is the Zalo user id of the message (`uidFrom`). `senderAllowed` in `platforms/inbound.ts` lets a sender
+  through only when it is listed in `OMC_ZALO_PERSONAL_ALLOWED_USERS` or in `allow-zalo-personal.json`. Any other sender
+  is dropped, and a pairing code for that sender is sent to `OMC_ZALO_PERSONAL_HOME_CHANNEL`.
+- Approve a code with `omc notify pair approve zalo-personal <code>`. The code is sent through the stored session, so the
+  account must be paired before an unknown sender can get one.

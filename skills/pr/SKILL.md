@@ -1,6 +1,6 @@
 ---
 name: pr
-description: Draft a PR body from OMC's paper trail — the smallest visual that proves the change, evidence consumed from the verify protocol (never re-collected), reversibility from the ADR test on the diff, glossary language throughout.
+description: "Draft a PR body or description from OMC paper trail: proof visual, reversibility, glossary."
 metadata:
   credits:
     summary-visuals: show-me
@@ -49,6 +49,8 @@ Show the whole block only when most of it is new, omitted context would hide own
 
 Consume the verify protocol's output — BUILD, TEST, LINT, FUNCTIONALITY evidence, freshness rule inherited. Present before/after pairs: the exact check that failed before and passes after, quoted from the output itself. When the change is visual, prefer a captured screenshot; `qa-tester` can drive the runtime for one. Never re-collect evidence here and never claim evidence the verify pass did not produce.
 
+Attaching evidence files to the PR (uploads, switches, exit codes, blockers): see `attachments.md` in this directory.
+
 ### Reversibility
 
 Run the ADR test on the diff itself — the same three questions launch applies to decisions: hard to reverse? surprising without context? the result of a real trade-off? A no on all three is a cheap rollback: say by what mechanism (revert the merge, toggle the flag). Any yes means an expensive rollback: say why. Classify the door first: a two-way door (undo is cheap and ordinary) needs no ceremony beyond naming the undo; a one-way door says so explicitly and names what makes the step irreversible. Link the ADR when the change implements or touches one. Close with the blast radius in one line — what else this change can move.
@@ -56,6 +58,16 @@ Run the ADR test on the diff itself — the same three questions launch applies 
 ### Language
 
 Terms come from `GLOSSARY.md` where a glossary exists (legacy yards not yet migrated keep it in `CONTEXT.md`). The PR is read outside the session; the glossary is the only vocabulary the reader shares with it.
+
+## Mode `--to-merge <nr>`
+
+Runs only when the user passes `--to-merge <nr>`. It never merges on its own.
+
+1. Draft the PR text with the template above and show it.
+2. Check the pull request head locally (`git rev-parse HEAD` must equal the head of the pull request) and review that head. Record the review as the merge-gate skill describes.
+3. Run the gate with checks: `node ${CLAUDE_SKILL_DIR}/../merge-gate/scripts/merge-gate.mjs <nr> --checks`. Show its `decision`, `reasons` and `checks`.
+4. Ask the user whether to merge. Stop there and wait for the answer.
+5. Only after a yes, and only with `OMC_PR_MERGE=1`: `OMC_PR_MERGE=1 node ${CLAUDE_SKILL_DIR}/../merge-gate/scripts/merge-gate.mjs <nr> --checks --execute`. Without a yes, do not run step 5.
 
 ## Triggers
 

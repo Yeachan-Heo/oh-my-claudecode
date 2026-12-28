@@ -221,6 +221,28 @@ describe('compress rules: methods', () => {
     expect(parseRulesText(text({ match: { tool: 'Bash' }, chain: [{ 'errors-only': 'ERROR|FAIL' }] }), { source: 'user', file: 'user.json' })).toHaveLength(1);
   });
 
+  it.each([
+    ['replace', [{ pattern: '(a+)+$', replacement: '' }]],
+    ['match_output', [{ pattern: '(a+)+$', message: 'ok' }]],
+    ['strip_lines_matching', ['ok', '(a+)+$']],
+    ['keep_lines_matching', ['(a+)+$']],
+  ])('refuses a regex with a nested quantifier in %s', (method, argument) => {
+    const text = JSON.stringify({ rules: [{ match: { tool: 'Bash' }, chain: [{ [method]: argument }] }] });
+    expect(() => parseRulesText(text, { source: 'user', file: 'user.json' })).toThrow('nested quantifier');
+  });
+
+  it('replace substitutes every match of a line, with the groups of the pattern', () => {
+    const rules = parseRulesText(JSON.stringify({ rules: [{ match: { tool: 'Bash' }, chain: [{ replace: [{ pattern: '(\\d+)ms', replacement: '$1s' }, { pattern: 'o', replacement: '0' }] }] }] }), { source: 'user', file: 'user.json' });
+    const out = applyCompressRules(rules, { tool: 'Bash', command: 'x', text: 'ran 250ms, then 40ms\nfoo boo' });
+    expect(out?.text).toBe('ran 250s, then 40s\nf00 b00');
+  });
+
+  it('keep_lines_matching keeps the lines that match any pattern, in their order', () => {
+    const rules = parseRulesText(JSON.stringify({ rules: [{ match: { tool: 'Bash' }, chain: [{ keep_lines_matching: ['^a', '^c'] }] }] }), { source: 'user', file: 'user.json' });
+    const out = applyCompressRules(rules, { tool: 'Bash', command: 'x', text: 'a1\nb\na2\nc' });
+    expect(out?.text).toBe('a1\na2\nc');
+  });
+
   it('grep-group writes a repeated path once and keeps every line number', () => {
     writeRules(userFile(), [{ match: { tool: 'Grep' }, chain: ['grep-group'] }]);
     const { rules } = load();
@@ -435,10 +457,18 @@ describe('compress rules: PostToolUse path', () => {
       ? { id: i, name: `item ${i}`, detail: 'x'.repeat(200) }
       : { code: i, label: `other ${i}`, note: 'y'.repeat(200) }));
     const json = JSON.stringify(items);
-    const composed = composeToolOutput(bashData('s-json-index', json), '', { stateRoot });
+    // Only a tool named in OMC_COMPRESS_TOOLS takes the generic compressor; Bash cuts by its filters and rules.
+    const composed = (() => {
+      process.env.OMC_COMPRESS_TOOLS = 'mcp__srv__search';
+      try {
+        return composeToolOutput({ tool_name: 'mcp__srv__search', session_id: 's-json-index', tool_response: json }, '', { stateRoot });
+      } finally {
+        delete process.env.OMC_COMPRESS_TOOLS;
+      }
+    })();
     const sha12 = hashText(json).slice(0, 12);
-    expect(composed.updatedToolOutput.stdout).toContain('[omc-compressed: ');
-    expect(composed.updatedToolOutput.stdout).toContain(`output_fetch {sha: ${sha12}}`);
+    expect(composed.updatedToolOutput).toEqual(expect.stringContaining('[omc-compressed: '));
+    expect(composed.updatedToolOutput).toEqual(expect.stringContaining(`output_fetch {sha: ${sha12}}`));
     expect(composed.savings[0]).toMatchObject({ shadow: false });
   });
 });

@@ -13,7 +13,7 @@ Protocol Format (JSON-RPC 2.0):
 
 Methods:
 - execute(code, timeout) - Execute Python code in persistent namespace
-- interrupt() - Set interrupt flag for running execution
+- interrupt() - Stop running execution; session state is kept
 - reset() - Clear execution namespace
 - get_state() - Get memory and variable info
 - ping() - Health check
@@ -32,6 +32,8 @@ import threading
 import _thread
 import gc
 import argparse
+import ctypes
+import queue
 import ast
 import socket as socket_module
 import stat
@@ -46,6 +48,7 @@ JSON_RPC_VERSION = "2.0"
 PARENT_WATCH_INTERVAL_S = max(
     float(os.environ.get("OMC_PARENT_POLL_INTERVAL_MS", "1000")) / 1000.0, 0.25
 )
+
 _HAS_SIGALRM = hasattr(signal, "SIGALRM")
 
 # JSON-RPC 2.0 Error Codes
@@ -57,18 +60,32 @@ ERROR_INTERNAL = -32603  # Internal JSON-RPC error
 ERROR_EXECUTION = -32000  # Application-specific: execution error
 ERROR_TIMEOUT = -32001  # Application-specific: timeout
 
-# Global protocol output stream (set per-connection in socket mode)
-_protocol_out: Optional[io.TextIOWrapper] = None
+class _Channel:
+    """Response stream of one client connection.
+
+    The executor thread and the reader thread of a connection can both answer on it,
+    so writes are serialized.
+    """
+
+    def __init__(self, stream: io.TextIOWrapper) -> None:
+        self.stream = stream
+        self.lock = threading.Lock()
+
+
+# Channel the current thread answers on. Set per thread: the executor thread sets it
+# for each queued request, each reader thread once for its connection.
+_channel = threading.local()
 
 
 def _send_protocol(data: dict) -> None:
-    """Write NDJSON message to protocol channel."""
-    global _protocol_out
-    if _protocol_out:
-        _protocol_out.write(
-            json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
-        )
-        _protocol_out.flush()
+    """Write NDJSON message to the current thread's connection."""
+    channel: Optional[_Channel] = getattr(_channel, "current", None)
+    if channel is None:
+        return
+    line = json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with channel.lock:
+        channel.stream.write(line)
+        channel.stream.flush()
 
 
 def send_response(
@@ -529,7 +546,6 @@ class ExecutionState:
 
     def __init__(self):
         self._namespace: Dict[str, Any] = {}
-        self._interrupt_flag = threading.Event()
         self._execution_lock = threading.Lock()
 
         # Initialize the restricted execution namespace.
@@ -553,7 +569,6 @@ class ExecutionState:
         with self._execution_lock:
             self._namespace.clear()
             self._initialize_namespace()
-            self._interrupt_flag.clear()
             gc.collect()
 
         return {
@@ -576,22 +591,101 @@ class ExecutionState:
             "variable_count": len(user_vars),
         }
 
-    def interrupt(self) -> Dict[str, Any]:
-        """Set interrupt flag to stop execution."""
-        self._interrupt_flag.set()
-        return {"status": "interrupt_requested"}
-
     @property
     def namespace(self) -> Dict[str, Any]:
         return self._namespace
 
-    @property
-    def interrupt_flag(self) -> threading.Event:
-        return self._interrupt_flag
-
 
 # Global execution state
 _state = ExecutionState()
+
+
+INTERRUPT_WAIT_S = 2.0
+
+# POSIX interrupts arrive as this signal, which the bridge sends to its own executor thread.
+# Nothing else signals the bridge with it: the bridge's other handlers use SIGALRM (timeout)
+# and SIGINT/SIGTERM (shutdown), and tool.ts and bridge-manager.ts send only SIGINT, SIGTERM
+# and SIGKILL.
+_USE_SIGNAL_INTERRUPT = hasattr(signal, "pthread_kill") and hasattr(signal, "SIGUSR1")
+_INTERRUPT_SIGNAL = signal.SIGUSR1 if _USE_SIGNAL_INTERRUPT else None
+
+
+class _InterruptGate:
+    """Stops the code running on the executor thread.
+
+    The executor thread arms the gate just before exec() and disarms it right after.
+    Each arm() starts a new execution number, and an interrupt names the execution it is
+    for. A signal or exception that arrives after that execution ended matches no running
+    execution, so it cannot reach the next one.
+
+    POSIX: interrupt() sends _INTERRUPT_SIGNAL to the executor thread, and on_signal()
+    raises KeyboardInterrupt there. A blocking call (sleep, socket read, waiting for a child
+    process) returns EINTR, and CPython runs the handler before the call resumes, so the
+    exception leaves the call. on_signal() never takes self._lock: the executor thread may
+    hold it when the signal arrives.
+
+    Windows: there are no per-thread signals, so interrupt() queues KeyboardInterrupt with
+    PyThreadState_SetAsyncExc. It takes effect at the next bytecode, not inside a blocking call.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = False
+        self._seq = 0  # number of the latest execution
+        self._target: Optional[int] = None  # execution the pending interrupt is for
+        self._executor_id: Optional[int] = None
+        self._done = threading.Event()
+        self._done.set()
+
+    def arm(self) -> None:
+        with self._lock:
+            self._seq += 1
+            self._executor_id = threading.get_ident()
+            self._done = threading.Event()
+            self._running = True
+
+    def disarm(self) -> None:
+        # Clear _running first: from here on on_signal() raises nothing.
+        self._running = False
+        with self._lock:
+            self._target = None
+            if not _USE_SIGNAL_INTERRUPT:
+                # Cancel a KeyboardInterrupt that was queued but not raised yet.
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(threading.get_ident()), None
+                )
+            self._executor_id = None
+            self._done.set()
+
+    def on_signal(self) -> None:
+        """Signal handler, runs on the executor thread. Must not take self._lock."""
+        if self._running and self._target == self._seq:
+            self._target = None
+            raise KeyboardInterrupt
+
+    def interrupt(self) -> str:
+        """Return idle when nothing runs, interrupted when the code stopped in time,
+        still_running when it did not stop within INTERRUPT_WAIT_S.
+        """
+        with self._lock:
+            if not self._running:
+                return "idle"
+            done = self._done
+            if _USE_SIGNAL_INTERRUPT:
+                self._target = self._seq
+                signal.pthread_kill(self._executor_id, _INTERRUPT_SIGNAL)
+            else:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                    ctypes.c_ulong(self._executor_id), ctypes.py_object(KeyboardInterrupt)
+                )
+        return "interrupted" if done.wait(INTERRUPT_WAIT_S) else "still_running"
+
+
+_interrupt_gate = _InterruptGate()
+
+
+def _on_interrupt_signal(signum, frame) -> None:
+    _interrupt_gate.on_signal()
 
 
 # =============================================================================
@@ -599,8 +693,11 @@ _state = ExecutionState()
 # =============================================================================
 
 
-class ExecutionTimeoutError(Exception):
-    """Raised when code execution exceeds timeout."""
+class ExecutionTimeoutError(BaseException):
+    """Raised when code execution exceeds timeout.
+
+    BaseException, so `except Exception` in user code cannot swallow the timeout.
+    """
 
     pass
 
@@ -610,11 +707,58 @@ def _timeout_handler(signum, frame):
     raise ExecutionTimeoutError("Code execution timed out")
 
 
+class _ThreadTimeout:
+    """Execution timeout for platforms without SIGALRM (Windows).
+
+    A timer thread calls _thread.interrupt_main(), which runs the SIGINT handler
+    on the main thread at the next bytecode boundary. That handler raises
+    ExecutionTimeoutError only while the timer is armed, so a timer that fires
+    after the code has finished cannot leak an exception. A blocking C call is
+    interrupted only when it returns.
+    """
+
+    def __init__(self, seconds: float) -> None:
+        self._lock = threading.Lock()
+        self._armed = False
+        self._posted = False
+        self._delivered = threading.Event()
+        self._timer = threading.Timer(seconds, self._fire)
+        self._timer.daemon = True
+
+    def start(self) -> None:
+        self._armed = True
+        self._timer.start()
+
+    def _fire(self) -> None:
+        with self._lock:
+            if self._armed:
+                self._posted = True
+                _thread.interrupt_main()
+
+    def on_sigint(self, signum, frame) -> None:
+        # Runs on the main thread and must not take self._lock: stop() may hold it.
+        self._delivered.set()
+        if self._armed:
+            raise ExecutionTimeoutError("Code execution timed out")
+
+    def stop(self) -> None:
+        """Disarm the timer. Afterwards no interrupt raises ExecutionTimeoutError."""
+        with self._lock:
+            self._armed = False
+            posted = self._posted
+        self._timer.cancel()
+        if posted:
+            # An interrupt may still be queued. Wait until on_sigint consumes it
+            # while it is still installed, so it cannot arrive after restore.
+            deadline = time.monotonic() + 1.0
+            while not self._delivered.is_set() and time.monotonic() < deadline:
+                time.sleep(0.001)
+
+
 def execute_code(
     code: str,
     namespace: Dict[str, Any],
     timeout: Optional[float] = None,
-    interrupt_flag: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """Execute Python code and capture output.
 
@@ -622,7 +766,6 @@ def execute_code(
         code: Python code to execute
         namespace: Execution namespace (modified in place)
         timeout: Maximum execution time in seconds (None = no limit)
-        interrupt_flag: Event to check for interrupt requests
 
     Returns:
         Dict with success, stdout, stderr, exception info
@@ -641,35 +784,27 @@ def execute_code(
         "traceback": None,
     }
 
-    # Set up timeout. Unix uses SIGALRM; platforms without SIGALRM (Windows)
-    # use a timer thread that interrupts the main thread through SIGINT.
+    # Set up timeout: SIGALRM on Unix, a timer thread where SIGALRM does not exist.
+    # The timeout is disarmed in the inner finally, which runs before any except
+    # clause. A limit that expires while an error is being handled cannot
+    # interrupt the handler, so the bridge survives and the session keeps state.
     old_alarm_handler = None
-    alarm_armed = False
+    timer: Optional[_ThreadTimeout] = None
     old_sigint_handler = None
-    timeout_timer: Optional[threading.Timer] = None
-    timer_fired = threading.Event()
-
-    def _timer_timeout() -> None:
-        timer_fired.set()
-        _thread.interrupt_main()
-
     try:
-        if timeout:
-            if _HAS_SIGALRM:
+        try:
+            if timeout and _HAS_SIGALRM:
                 old_alarm_handler = signal.signal(signal.SIGALRM, _timeout_handler)
                 signal.alarm(int(timeout))
-                alarm_armed = True
-            else:
-                old_sigint_handler = signal.signal(signal.SIGINT, _timeout_handler)
-                timeout_timer = threading.Timer(timeout, _timer_timeout)
-                timeout_timer.daemon = True
-                timeout_timer.start()
+            elif timeout:
+                timer = _ThreadTimeout(timeout)
+                old_sigint_handler = signal.signal(signal.SIGINT, timer.on_sigint)
+                timer.start()
 
-        try:
             # Redirect stdout/stderr for user code
-            with contextlib.redirect_stdout(
-                stdout_capture
-            ), contextlib.redirect_stderr(stderr_capture):
+            with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(
+                stderr_capture
+            ):
                 # Parse and validate before compiling so blocked operations fail
                 # without running any user code.
                 tree = ast.parse(code, "<gyoshu>", "exec")
@@ -678,37 +813,19 @@ def execute_code(
                 # Compile code for better error messages
                 compiled = compile(tree, "<gyoshu>", "exec")
 
-                # Execute in provided namespace
-                exec(compiled, namespace)
-        finally:
-            # Cancel and join the timer before restoring the old handler. Keep
-            # this inside the outer try so a timer firing just as user code
-            # finishes is reported as a timeout instead of escaping.
-            if timeout_timer is not None:
+                # Execute in provided namespace; interrupt() can stop it only inside this block
                 try:
-                    timeout_timer.cancel()
-                    timeout_timer.join()
-                    if timer_fired.is_set():
-                        # Deliver any interrupt queued by the timer while the
-                        # temporary SIGINT handler is still installed.
-                        for _ in range(16):
-                            pass
+                    _interrupt_gate.arm()
+                    exec(compiled, namespace)
                 finally:
-                    timeout_timer = None
-                    if old_sigint_handler is not None:
-                        handler = old_sigint_handler
-                        signal.signal(signal.SIGINT, handler)
-                        old_sigint_handler = None
+                    _interrupt_gate.disarm()
 
-            if alarm_armed:
+            result["success"] = True
+        finally:
+            if timer is not None:
+                timer.stop()
+            if timeout and _HAS_SIGALRM:
                 signal.alarm(0)
-                alarm_armed = False
-                if old_alarm_handler is not None:
-                    handler = old_alarm_handler
-                    signal.signal(signal.SIGALRM, handler)
-                    old_alarm_handler = None
-
-        result["success"] = True
 
     except ExecutionTimeoutError as e:
         result["exception"] = str(e)
@@ -735,15 +852,14 @@ def execute_code(
         )
 
     finally:
-        # Safety net if timeout setup failed before entering the inner finally.
-        if timeout_timer is not None:
-            timeout_timer.cancel()
         if old_sigint_handler is not None:
             signal.signal(signal.SIGINT, old_sigint_handler)
-        if alarm_armed:
-            signal.alarm(0)
         if old_alarm_handler is not None:
             signal.signal(signal.SIGALRM, old_alarm_handler)
+
+        # Runs on every path. An interrupt or SIGALRM that landed inside the inner finally
+        # may have left the gate open; disarm() closes it.
+        _interrupt_gate.disarm()
 
         result["stdout"] = stdout_capture.getvalue()
         result["stderr"] = stderr_capture.getvalue()
@@ -784,9 +900,6 @@ def handle_execute(id: str, params: Dict[str, Any]) -> None:
     if not isinstance(timeout, (int, float)) or timeout <= 0:
         timeout = 300
 
-    # Clear interrupt flag before execution
-    _state.interrupt_flag.clear()
-
     # Record start time
     start_time = time.time()
     started_at = datetime.now(timezone.utc).isoformat()
@@ -796,7 +909,6 @@ def handle_execute(id: str, params: Dict[str, Any]) -> None:
         code=code,
         namespace=_state.namespace,
         timeout=timeout,
-        interrupt_flag=_state.interrupt_flag,
     )
 
     # Calculate duration
@@ -832,9 +944,11 @@ def handle_execute(id: str, params: Dict[str, Any]) -> None:
 
 
 def handle_interrupt(id: str, params: Dict[str, Any]) -> None:
-    """Handle 'interrupt' method - signal interrupt to running code."""
-    result = _state.interrupt()
-    send_response(id, result=result)
+    """Handle 'interrupt' method - stop the running execute, keeping session state.
+
+    Runs on a reader thread, so it is answered while execute holds the executor thread.
+    """
+    send_response(id, result={"status": _interrupt_gate.interrupt()})
 
 
 def handle_reset(id: str, params: Dict[str, Any]) -> None:
@@ -1030,6 +1144,37 @@ def _get_expected_parent_pid() -> Optional[int]:
     return parent_pid if parent_pid > 1 else None
 
 
+def _bind_unix(server: socket_module.socket, socket_path: str) -> None:
+    """Bind a Unix socket with umask and post-bind security checks."""
+    safe_unlink_socket(socket_path)
+
+    old_umask = os.umask(0o177)
+    try:
+        server.bind(socket_path)
+
+        # Post-bind verification: ensure socket has expected ownership and mode
+        try:
+            st = os.lstat(socket_path)
+            if not stat.S_ISSOCK(st.st_mode):
+                raise RuntimeError(
+                    f"Post-bind check failed: {socket_path} is not a socket"
+                )
+            if st.st_uid != os.getuid():
+                raise RuntimeError(
+                    f"Post-bind check failed: {socket_path} not owned by us"
+                )
+            mode = st.st_mode & 0o777
+            if mode != 0o600:
+                raise RuntimeError(
+                    f"Post-bind check failed: {socket_path} has mode {oct(mode)}, expected 0o600"
+                )
+        except Exception:
+            server.close()
+            raise
+    finally:
+        os.umask(old_umask)
+
+
 _WIN_SYNCHRONIZE = 0x00100000
 _WIN_WAIT_TIMEOUT = 0x00000102
 
@@ -1091,41 +1236,8 @@ def _watch_parent_posix(
     return False
 
 
-def _bind_unix(server: socket_module.socket, socket_path: str) -> None:
-    """Bind a Unix socket with umask and post-bind security checks."""
-    safe_unlink_socket(socket_path)
-
-    old_umask = os.umask(0o177)
-    try:
-        server.bind(socket_path)
-
-        # Post-bind verification: ensure socket has expected ownership and mode
-        try:
-            st = os.lstat(socket_path)
-            if not stat.S_ISSOCK(st.st_mode):
-                raise RuntimeError(
-                    f"Post-bind check failed: {socket_path} is not a socket"
-                )
-            if st.st_uid != os.getuid():
-                raise RuntimeError(
-                    f"Post-bind check failed: {socket_path} not owned by us"
-                )
-            mode = st.st_mode & 0o777
-            if mode != 0o600:
-                raise RuntimeError(
-                    f"Post-bind check failed: {socket_path} has mode {oct(mode)}, expected 0o600"
-                )
-        except Exception:
-            server.close()
-            raise
-    finally:
-        os.umask(old_umask)
-
-
 def run_socket_server(socket_path: str) -> None:
     """Run the JSON-RPC server over Unix socket or TCP localhost fallback."""
-    global _protocol_out
-
     port_file: Optional[str] = None
     stop_event = threading.Event()
     expected_parent_pid = _get_expected_parent_pid()
@@ -1174,6 +1286,8 @@ def run_socket_server(socket_path: str) -> None:
 
     signal.signal(signal.SIGTERM, shutdown_handler)
     signal.signal(signal.SIGINT, shutdown_handler)
+    if _USE_SIGNAL_INTERRUPT:
+        signal.signal(_INTERRUPT_SIGNAL, _on_interrupt_signal)
 
     if expected_parent_pid is not None:
 
@@ -1186,25 +1300,62 @@ def run_socket_server(socket_path: str) -> None:
                 request_shutdown(
                     "[gyoshu_bridge] Parent process exited; shutting down bridge"
                 )
+                return
 
         parent_watch = threading.Thread(target=watch_parent, daemon=True)
         parent_watch.start()
 
+    def accept_connections() -> None:
+        try:
+            while not stop_event.is_set():
+                try:
+                    conn, addr = server.accept()
+                except socket_module.timeout:
+                    continue
+                except OSError:
+                    if stop_event.is_set():
+                        break
+                    raise
+                # TCP security: only accept connections from localhost
+                if not HAS_AF_UNIX and addr and addr[0] != "127.0.0.1":
+                    conn.close()
+                    continue
+                threading.Thread(target=_serve_connection, args=(conn,), daemon=True).start()
+        except Exception as e:
+            if not stop_event.is_set():
+                print(f"[gyoshu_bridge] Server error: {e}", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
+            request_shutdown("[gyoshu_bridge] Accept failed; shutting down bridge")
+
+    threading.Thread(target=accept_connections, daemon=True).start()
+
     try:
+        # Requests run on this thread, so the SIGALRM timeout keeps working.
         while not stop_event.is_set():
             try:
-                conn, addr = server.accept()
-            except socket_module.timeout:
+                channel, conn, kind, line = _work.get(timeout=PARENT_WATCH_INTERVAL_S)
+            except queue.Empty:
                 continue
-            except OSError:
-                if stop_event.is_set():
-                    break
-                raise
-            # TCP security: only accept connections from localhost
-            if not HAS_AF_UNIX and addr and addr[0] != "127.0.0.1":
-                conn.close()
+            if kind == _CLOSE:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
                 continue
-            handle_socket_connection(conn)
+            _channel.current = channel
+            try:
+                if kind == _OVERSIZED:
+                    send_response(
+                        None, error=make_error(ERROR_INVALID_REQUEST, "Request too large")
+                    )
+                else:
+                    process_request(line)
+            except KeyboardInterrupt:
+                # An interrupt that landed after its execute had ended; nothing is running to stop.
+                pass
+            except Exception as e:
+                print(f"[gyoshu_bridge] Connection error: {e}", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
     except Exception as e:
         if not stop_event.is_set():
             print(f"[gyoshu_bridge] Server error: {e}", file=sys.stderr)
@@ -1220,13 +1371,34 @@ def run_socket_server(socket_path: str) -> None:
                 pass
 
 
-def handle_socket_connection(conn: socket_module.socket) -> None:
-    """Handle a single client connection."""
-    global _protocol_out
+# Work for the executor thread, in arrival order: (channel, conn, kind, line).
+_REQUEST = "request"
+_OVERSIZED = "oversized"
+_CLOSE = "close"
+_work: "queue.Queue" = queue.Queue()
 
+
+def _is_interrupt_request(line: str) -> bool:
+    """True when the line is an interrupt request. Checked on the reader thread."""
+    if '"interrupt"' not in line:
+        return False
     try:
-        _protocol_out = conn.makefile("w", buffering=1, encoding="utf-8")
+        request = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(request, dict) and request.get("method") == "interrupt"
 
+
+def _serve_connection(conn: socket_module.socket) -> None:
+    """Read one client connection on its own thread.
+
+    interrupt is answered on this thread, so it reaches the gate while the executor
+    thread is busy. Every other request is queued for the executor thread, which answers
+    in arrival order. The executor closes the connection after the queued answers.
+    """
+    channel = _Channel(conn.makefile("w", buffering=1, encoding="utf-8"))
+    _channel.current = channel
+    try:
         reader = conn.makefile("rb")
         while True:
             line_bytes, was_oversized = read_bounded_line(
@@ -1235,22 +1407,20 @@ def handle_socket_connection(conn: socket_module.socket) -> None:
             if line_bytes is None:
                 break
             if was_oversized:
-                send_response(
-                    None, error=make_error(ERROR_INVALID_REQUEST, "Request too large")
-                )
+                _work.put((channel, conn, _OVERSIZED, None))
                 continue
             line = line_bytes.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
-            process_request(line)
+            if _is_interrupt_request(line):
+                process_request(line)
+            else:
+                _work.put((channel, conn, _REQUEST, line))
     except Exception as e:
         print(f"[gyoshu_bridge] Connection error: {e}", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
     finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _work.put((channel, conn, _CLOSE, None))
 
 
 # =============================================================================

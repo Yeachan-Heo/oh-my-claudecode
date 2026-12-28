@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -26,6 +26,20 @@ beforeEach(() => {
   const stateRoot = mkdtempSync(join(tmpdir(), 'omc-cleanup-state-'));
   directories.push(stateRoot);
   vi.stubEnv('OMC_STATE_DIR', stateRoot);
+});
+
+describe('discovery ticket on a repeated end', () => {
+  it('does not put a ticket back for a repeated end that returns the manifest unchanged', () => {
+    const directory = project();
+    const sessionId = 'session-unchanged';
+    preparedAndSealed(directory, sessionId);
+    const discovery = join(sessionEndJobsDirectory(directory), 'discovery.json');
+    expect(JSON.parse(readFileSync(discovery, 'utf8')).tickets).toHaveLength(1);
+    writeFileSync(discovery, JSON.stringify({ version: 2, cursor: 0, tickets: [] }));
+    expect(prepareCoreManifest(directory, sessionId, { transcriptPath: '/tmp/transcript' })).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(JSON.parse(readFileSync(discovery, 'utf8')).tickets).toEqual([]);
+  });
 });
 
 function project(): string {
@@ -92,6 +106,32 @@ describe('durable SessionEnd cleanup manifest', () => {
     ]);
     expect([first, second].filter(Boolean)).toHaveLength(1);
     expect(readSessionEndJob(directory, sessionId)?.owner?.nonce).toBe(first?.owner?.nonce ?? second?.owner?.nonce);
+  });
+
+  it('starts a new round when a resumed session ends again after its manifest completed (D05392)', () => {
+    const directory = project();
+    const sessionId = preparedAndSealed(directory, 'resumed-end');
+    let manifest = readSessionEndJob(directory, sessionId)!;
+    for (const name of Object.keys(manifest.actions)) {
+      manifest = mutateSessionEndJob(directory, sessionId, manifest.revision, (job) => {
+        job.actions[name as keyof typeof job.actions].status = 'completed';
+      })!;
+    }
+    const finished = readSessionEndJob(directory, sessionId);
+    expect(finished?.phase).toBe('complete');
+
+    // A resume is recorded by SessionStart as last-start.json with a start after the job was created; without it a completed manifest is returned as is.
+    const startedDir = join(sessionEndJobsDirectory(directory), '..', 'sessions', sessionId);
+    mkdirSync(startedDir, { recursive: true });
+    writeFileSync(join(startedDir, 'last-start.json'), JSON.stringify({
+      started_at: new Date(Date.parse(finished!.createdAt) + 1_000).toISOString(),
+    }));
+
+    const second = prepareCoreManifest(directory, sessionId, { transcriptPath: '/tmp/second-end' });
+    expect(second?.phase).not.toBe('complete');
+    expect(second?.jobId).not.toBe(finished?.jobId);
+    expect(second?.actions.callback.status).toBe('pending');
+    expect(second?.actions.callback.payload).toMatchObject({ transcriptPath: '/tmp/second-end' });
   });
 
   it('uses expected-revision CAS rather than accepting a stale mutation', () => {

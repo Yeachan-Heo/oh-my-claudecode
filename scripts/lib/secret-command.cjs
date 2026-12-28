@@ -8,14 +8,16 @@ const { spawnSync } = require('node:child_process');
 
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 
-// argv[0] is the program, the rest are its arguments. Returns { ok, stdout, status, signal, timedOut }.
-function runSecretCommand(argv, timeoutMs) {
+// argv[0] is the program, the rest are its arguments. The child gets `env` when given, else this process's environment.
+// Returns { ok, stdout, status, signal, timedOut }.
+function runSecretCommand(argv, timeoutMs, env) {
   const run = spawnSync(argv[0], argv.slice(1), {
     stdio: ['ignore', 'pipe', 'ignore'],
     encoding: 'utf8',
     timeout: timeoutMs,
     maxBuffer: MAX_OUTPUT_BYTES,
     windowsHide: true,
+    env,
   });
   return {
     ok: !run.error && run.status === 0,

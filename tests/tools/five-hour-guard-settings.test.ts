@@ -7,7 +7,7 @@ import { chmodSync, copyFileSync, existsSync, rmSync, readFileSync, linkSync, ls
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, PYBIN, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runPyCode, runSync, sleep,
+  ENV, CONFIG_DIR, ENTRY_MODULE, GUARD as GUARD_SCRIPT, HAS_PYTHON3, HOOK, PYBIN, SETTINGS_TOOL, TMP, cleanup, fixture, readJson, readText, runCommand, runCode, runProgram, runScript, sleep, waitFor,
   writePause, type Fixture,
 } from './five-hour-guard-support.js';
 
@@ -61,11 +61,44 @@ const OPEN_SPY_DRIVER = [
   'finally:',
   "    json.dump(seen, open(log, 'w'))",
 ].join('\n');
+// The 30 s that the tool gives a hook to release the pause of the probe become 2 s; every other wait keeps its time.
+const SHORT_RELEASE_DRIVER = [
+  'import runpy, subprocess, sys',
+  'sys.argv = sys.argv[1:]',
+  'real_wait = subprocess.Popen.wait',
+  'subprocess.Popen.wait = lambda self, timeout=None: real_wait(self, 2 if timeout == 30 else timeout)',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
 
 /** shlex.quote of Python: what `add` writes around a path. */
 const quote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`);
 
-describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 }, () => {
+describe.skipIf(process.platform === 'win32').concurrent('the program runner of the five-hour guard tests', () => {
+  it('gives the status and the output of a program that ends', async () => {
+    expect(await runProgram('sh', ['-c', 'echo out; echo err >&2; exit 3'])).toEqual({ status: 3, stdout: 'out\n', stderr: 'err\n' });
+  });
+
+  it('gives a null status and the reason when the program cannot be started', async () => {
+    const r = await runProgram(join(TMP, 'no-such-program'), []);
+    expect(r.status).toBeNull();
+    expect(r.stderr).toMatch(/ENOENT/);
+  });
+
+  it('gives a null status when the program does not end in time', async () => {
+    const r = await runProgram('sh', ['-c', 'echo started; exec sleep 30'], { limitMs: 1000 });
+    expect(r).toEqual({ status: null, stdout: 'started\n', stderr: '\nstopped after 1000 ms' });
+  });
+
+  it('gives a null status when the program ended with 0 but a process it started holds the output open past the limit', async () => {
+    const start = Date.now();
+    const r = await runProgram('sh', ['-c', 'sleep 15 & exit 0'], { limitMs: 1000 });
+    expect(r.status).toBeNull();
+    expect(Date.now() - start, 'it does not wait for that process').toBeLessThan(10000);
+  });
+});
+
+// The tests run at the same time (vitest: 5 at once), because nearly all of their time is the wait of `add` for the hook it tries out. Each has its own fixture directory.
+describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard settings tool', { timeout: 90000 }, () => {
   const base = () => ({
     env: { OMC_X: '1' },
     hooks: {
@@ -75,14 +108,33 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     model: 'opus',
     note: 'café über 日本語', // non-ASCII text must come back as it was, not as \uXXXX escapes
   });
-  const tool = (f: Fixture, action: string, extra: string[] = []) =>
-    runSync(SETTINGS_TOOL, [action, '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN, ...extra]);
+  const toolArgs = (f: Fixture, action: string, extra: string[] = []) =>
+    [action, '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN, ...extra];
+  const tool = (f: Fixture, action: string, extra: string[] = []) => runScript(SETTINGS_TOOL, toolArgs(f, action, extra));
   const backups = (f: Fixture) => readdirSync(f.dir).filter((n) => n.startsWith('settings.json.before-five-hour-guard-'));
   const entryCommand = (f: Fixture, python = PYBIN) =>
     `[ -f ${quote(f.pause)} ] && [ -f ${quote(HOOK)} ] && [ -r ${quote(HOOK)} ] && [ -x ${quote(python)} ] || exit 0; exec ${quote(python)} -I ${quote(HOOK)} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)} # five-hour-guard-entry`;
   const write = (f: Fixture, doc: unknown) => writeFileSync(f.settings, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+  /** Commands of other tools, all in one settings.json: check counts none of them, remove changes nothing, add appends its own entry after them.
+   * One file for the whole list, because every `add` runs the hook against a pause and that takes about two seconds. */
+  const expectLeftAlone = async (name: string, commands: string[]) => {
+    const f = fixture(name);
+    const foreign = commands.map((command) => ({ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }));
+    const doc = { hooks: { PreToolUse: foreign } };
+    write(f, doc);
+    const check = await tool(f, 'check');
+    expect(check.stdout, `check takes none of them for the entry: ${check.stderr}`).toContain(`${f.settings}: 0 entry/entries of the guard hook\n`);
+    expect(check.status, `${check.stdout}${check.stderr}`).toBe(1);
+    const remove = await tool(f, 'remove');
+    expect(remove.stdout, `remove leaves them: ${remove.stderr}`).toMatch(/nothing to do/);
+    expect(readJson(f.settings), 'the handlers are as they were after remove').toEqual(doc);
+    const add = await tool(f, 'add');
+    expect(add.status, add.stderr).toBe(0);
+    expect(readJson(f.settings).hooks.PreToolUse, 'add appends its own entry and the handlers of the other tools stay')
+      .toEqual([...foreign, { matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] }]);
+  };
 
-  it('check, add, add again, remove: backup, atomic replace, rest of the file unchanged', () => {
+  it('check, add, add again, remove: backup, atomic replace, rest of the file unchanged', async () => {
     const f = fixture('settings-basic');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
@@ -90,8 +142,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const hardLink = join(f.dir, 'settings.hardlink');
     linkSync(f.settings, hardLink); // a second name of the old file: a replace-by-rename leaves it with the old content
 
-    expect(tool(f, 'check').status, 'check: no entry yet').toBe(1);
-    const add = tool(f, 'add');
+    expect((await tool(f, 'check')).status, 'check: no entry yet').toBe(1);
+    const add = await tool(f, 'add');
     expect(add.status, add.stderr).toBe(0);
     expect(backups(f)).toHaveLength(1);
     expect(readText(join(f.dir, backups(f)[0])), 'the backup is the original file').toBe(original);
@@ -101,24 +153,24 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const expected = base();
     expected.hooks.PreToolUse.push({ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] } as never);
     expect(readJson(f.settings), 'only the hook entry is added, the rest is unchanged').toEqual(expected);
-    expect(tool(f, 'check').status).toBe(0);
+    expect((await tool(f, 'check')).status).toBe(0);
 
     const bytes = readText(f.settings);
-    const again = tool(f, 'add');
+    const again = await tool(f, 'add');
     expect(again.status).toBe(0);
     expect(again.stdout).toMatch(/already registered, nothing to do/);
     expect(readText(f.settings), 'add twice changes nothing').toBe(bytes);
     expect(backups(f), 'add twice makes no new backup').toHaveLength(1);
 
-    const rm = tool(f, 'remove');
+    const rm = await tool(f, 'remove');
     expect(rm.status, rm.stderr).toBe(0);
     expect(readText(f.settings), 'remove restores the original bytes').toBe(original);
     expect(backups(f)).toHaveLength(2);
-    expect(tool(f, 'remove').stdout).toMatch(/nothing to do/);
+    expect((await tool(f, 'remove')).stdout).toMatch(/nothing to do/);
     expect(backups(f), 'remove with no entry makes no backup').toHaveLength(2);
   });
 
-  it('an entry with another hook path is replaced in place, in one write, between the entries around it', () => {
+  it('an entry with another hook path is replaced in place, in one write, between the entries around it', async () => {
     const f = fixture('settings-moved');
     const doc = base();
     const old = { matcher: '*', hooks: [{ type: 'command', command: '[ -f /p ] || exit 0; exec python3 -I /old/dir/five-hour-guard-hook.py --pause-file /p # five-hour-guard-entry', timeout: 21600 }] };
@@ -126,11 +178,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     doc.hooks.PreToolUse.push({ matcher: 'Bash', hooks: [{ type: 'command', command: '/x/last.py' }] } as never);
     write(f, doc);
 
-    const check = tool(f, 'check');
+    const check = await tool(f, 'check');
     expect(check.stdout, 'the old entry is ours: it is found by its marker').toMatch(/1 entry\/entries/);
     expect(check.stdout, 'and its hook is not there').toMatch(/holds nothing: its hook \/old\/dir\/five-hour-guard-hook\.py is missing/);
     expect(check.status).toBe(1);
-    const r = tool(f, 'add');
+    const r = await tool(f, 'add');
     expect(r.status, r.stderr).toBe(0);
     const pre = readJson(f.settings).hooks.PreToolUse;
     expect(pre, 'replaced, not appended').toHaveLength(3);
@@ -140,14 +192,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect({ ...readJson(f.settings), hooks: null }).toEqual({ ...base(), hooks: null });
   });
 
-  it('the written command lets the call through when the hook script cannot be read: Python would exit 2, the status that blocks the tool call', () => {
+  it('the written command lets the call through when the hook script cannot be read: Python would exit 2, the status that blocks the tool call', async () => {
     const f = fixture('settings-hook-unreadable');
     write(f, base());
     const hook = join(f.dir, 'five-hour-guard-hook.py');
     copyFileSync(HOOK, hook);
     const root = process.getuid?.() === 0;
     const python = root && existsSync('/usr/bin/python3') ? '/usr/bin/python3' : PYBIN;   // root reads any file: the command is run as another user, who has to reach the interpreter
-    const add = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook', hook, '--python', python]);
+    const add = await runScript(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook', hook, '--python', python]);
     expect(add.status, add.stderr).toBe(0);
     const cmd: string = readJson(f.settings).hooks.PreToolUse.at(-1).hooks[0].command;
     writePause(f);   // any regular file is enough for the shell check: this one is a valid pause
@@ -161,7 +213,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
   it('the written command runs: a missing hook file, interpreter or pause file is fail-open (exit 0, silent), a valid pause holds the session and logs it', async () => {
     const f = fixture('settings-command');
     write(f, base());
-    expect(tool(f, 'add').status).toBe(0);
+    expect((await tool(f, 'add')).status).toBe(0);
     const cmd: string = readJson(f.settings).hooks.PreToolUse.at(-1).hooks[0].command;
     const silentExit0 = async (command: string, what: string) => {
       const p = runCommand(command, 'other0001');
@@ -174,7 +226,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     await silentExit0(cmd.split(HOOK).join(join(TMP, 'absent-hook.py')), 'pause in force, hook script missing: not exit 2');
     await silentExit0(cmd.split(PYBIN).join(join(TMP, 'absent-python')), 'pause in force, interpreter missing: not exit 127');
     const c = runCommand(cmd, 'other0001'); // pause in force, everything present
-    await sleep(700);
+    await waitFor(() => /hold-start/.test(readText(f.hookLog)) || c.exited, 20000, 'hold-start');
+    await sleep(400);
     expect(c.exited, 'held').toBe(false);
     expect(readText(f.hookLog)).toMatch(/hold-start other000 Bash/);
     unlinkSync(f.pause);
@@ -183,36 +236,36 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readText(f.hookLog)).toMatch(/hold-end other000 Bash waited=\d+s/);
   });
 
-  it('the interpreter defaults to the path the tool was started with, not to a fixed one', () => {
+  it('the interpreter defaults to the path the tool was started with, not to a fixed one', async () => {
     const f = fixture('settings-python');
     write(f, base());
     const link = join(f.dir, 'python-link'); // another name for the same interpreter: only "the one that runs the tool" gives this path
     symlinkSync(PYBIN, link);
-    const r = spawnSync(link, ['-I', SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook', HOOK], { encoding: 'utf8', env: ENV, timeout: 60000 });
+    const r = await runProgram(link, ['-I', SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook', HOOK]);
     expect(r.status, r.stderr).toBe(0);
     // the interpreter that the link runs as: Python reports the link on Linux and the file it points to on macOS
     const running = spawnSync(link, ['-I', '-c', 'import sys; print(sys.executable)'], { encoding: 'utf8', env: ENV, timeout: 60000 }).stdout.trim();
     expect(readJson(f.settings).hooks.PreToolUse.at(-1).hooks[0].command).toBe(entryCommand(f, running).replace(` --log ${quote(f.hookLog)}`, ''));
   });
 
-  it('a foreign hook that shares a group with ours survives add and remove', () => {
+  it('a foreign hook that shares a group with ours survives add and remove', async () => {
     const f = fixture('settings-mixed');
     write(f, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/x/foreign-audit.py' }, { type: 'command', command: 'exec /usr/bin/python3 -I /old/five-hour-guard-hook.py --pause-file /old/pause.json # five-hour-guard-entry' }] }] } });
-    expect(tool(f, 'add').status).toBe(0);
+    expect((await tool(f, 'add')).status).toBe(0);
     const pre = readJson(f.settings).hooks.PreToolUse;
     expect(pre).toHaveLength(2);
     expect(pre[0].hooks[0].command, 'our entry first, where the group was').toBe(entryCommand(f));
     expect(pre[1], 'the foreign hook stays with its matcher').toEqual({ matcher: 'Bash', hooks: [{ type: 'command', command: '/x/foreign-audit.py' }] });
-    expect(tool(f, 'remove').status).toBe(0);
+    expect((await tool(f, 'remove')).status).toBe(0);
     expect(readJson(f.settings).hooks.PreToolUse, 'remove takes only our hook').toEqual([{ matcher: 'Bash', hooks: [{ type: 'command', command: '/x/foreign-audit.py' }] }]);
 
     const shared = fixture('settings-mixed-remove'); // `remove` on a group that still holds both hooks, as another tool may have written it
     write(shared, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/x/foreign-audit.py' }, { type: 'command', command: entryCommand(shared) }] }] } });
-    expect(tool(shared, 'remove').status).toBe(0);
+    expect((await tool(shared, 'remove')).status).toBe(0);
     expect(readJson(shared.settings).hooks.PreToolUse, 'the foreign hook of the shared group stays').toEqual([{ matcher: 'Bash', hooks: [{ type: 'command', command: '/x/foreign-audit.py' }] }]);
   });
 
-  it('a settings.json that is a symbolic link is written through: the file it points to gets the entry, the link stays a link', () => {
+  it('a settings.json that is a symbolic link is written through: the file it points to gets the entry, the link stays a link', async () => {
     const f = fixture('settings-symlink');
     const real = join(f.dir, 'dotfiles');
     mkdirSync(real);
@@ -221,7 +274,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     writeFileSync(target, original, 'utf8');
     chmodSync(target, 0o640);
     symlinkSync(target, f.settings);
-    const add = tool(f, 'add');
+    const add = await tool(f, 'add');
     expect(add.status, add.stderr).toBe(0);
     expect(lstatSync(f.settings).isSymbolicLink(), 'still a link').toBe(true);
     expect(readlinkSync(f.settings)).toBe(target);
@@ -230,19 +283,19 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readdirSync(real), 'no temporary file, no backup in the directory behind the link').toEqual(['settings-real.json']);
     expect(backups(f), 'the backup sits next to the link').toHaveLength(1);
     expect(readText(join(f.dir, backups(f)[0]))).toBe(original);
-    expect(tool(f, 'remove').status).toBe(0);
+    expect((await tool(f, 'remove')).status).toBe(0);
     expect(readText(target), 'remove goes through the link too').toBe(original);
     expect(lstatSync(f.settings).isSymbolicLink()).toBe(true);
   });
 
-  it('a settings.json written by another program while the tool works is not overwritten blindly: it is read again once, then the tool gives up', () => {
-    const run = (name: string, mode: string) => {
+  it('a settings.json written by another program while the tool works is not overwritten blindly: it is read again once, then the tool gives up', async () => {
+    const run = async (name: string, mode: string) => {
       const f = fixture(name);
       write(f, base());
-      const r = runPyCode(RACE_DRIVER, [mode, f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN]);
+      const r = await runCode(RACE_DRIVER, [mode, f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN]);
       return { f, r };
     };
-    const c = run('settings-race-content', 'content'); // the content changes, the modification time is put back: only the content comparison sees it
+    const c = await run('settings-race-content', 'content'); // the content changes, the modification time is put back: only the content comparison sees it
     expect(c.r.status, c.r.stderr).toBe(0);
     expect(c.r.stderr).toMatch(/changed while it was being updated, reading it again/);
     const doc = readJson(c.f.settings);
@@ -251,12 +304,12 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(backups(c.f), 'one backup, of the file as it was when it was written over').toHaveLength(1);
     expect(readJson(join(c.f.dir, backups(c.f)[0])).other_writer_1).toBe(true);
 
-    const m = run('settings-race-mtime', 'mtime'); // only the modification time moves
+    const m = await run('settings-race-mtime', 'mtime'); // only the modification time moves
     expect(m.r.status, m.r.stderr).toBe(0);
     expect(m.r.stderr).toMatch(/reading it again/);
     expect(readJson(m.f.settings).hooks.PreToolUse.at(-1).hooks[0].command).toBe(entryCommand(m.f));
 
-    const a = run('settings-race-always', 'always'); // the file changes every time: give up
+    const a = await run('settings-race-always', 'always'); // the file changes every time: give up
     expect(a.r.status).toBe(2);
     expect(a.r.stderr).toMatch(/changed again while it was being updated: nothing was written/);
     expect(readJson(a.f.settings).other_writer_2, 'the file is what the other program wrote').toBe(true);
@@ -265,12 +318,12 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(backups(a.f), 'no backup of a file that was not replaced').toHaveLength(0);
   });
 
-  it('a mode that another program changes while the tool works is kept: the snapshot holds the mode, so the file is read again instead of replaced with the old mode', () => {
+  it('a mode that another program changes while the tool works is kept: the snapshot holds the mode, so the file is read again instead of replaced with the old mode', async () => {
     const f = fixture('settings-race-chmod');
     write(f, base());
     chmodSync(f.settings, 0o644);
     // the other program tightens the mode when the tool has made its temporary file: the bytes and the modification time stay as they were
-    const r = runPyCode(RACE_DRIVER, ['chmod', f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN]);
+    const r = await runCode(RACE_DRIVER, ['chmod', f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN]);
     expect(r.status, r.stderr).toBe(0);
     expect(r.stderr, 'the change is seen').toMatch(/changed while it was being updated, reading it again/);
     expect(statSync(f.settings).mode & 0o777, 'the tightened mode is kept').toBe(0o600);
@@ -279,10 +332,10 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(statSync(join(f.dir, backups(f)[0])).mode & 0o777, 'the backup has the mode of the file it copies').toBe(0o600);
   });
 
-  it('a write that lands while the backup is being made is not lost: the comparison runs after the backup, right before the replace', () => {
+  it('a write that lands while the backup is being made is not lost: the comparison runs after the backup, right before the replace', async () => {
     const f = fixture('settings-race-backup');
     write(f, base());
-    const r = runPyCode(RACE_DRIVER, ['backup', f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN]);
+    const r = await runCode(RACE_DRIVER, ['backup', f.settings, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN]);
     expect(r.status, r.stderr).toBe(0);
     expect(r.stderr).toMatch(/reading it again/);
     const doc = readJson(f.settings);
@@ -293,13 +346,13 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readdirSync(f.dir).some((n) => n.endsWith('.tmp')), 'no temporary file left').toBe(false);
   });
 
-  it('the temporary file and the backup are created readable by the owner only and get the mode of the original before any content is written', () => {
+  it('the temporary file and the backup are created readable by the owner only and get the mode of the original before any content is written', async () => {
     for (const umask of ['0', '77']) {
       const f = fixture(`settings-modes-${umask}`);
       write(f, base());
       chmodSync(f.settings, 0o644);
       const spyLog = join(f.dir, 'open-calls.json');
-      const r = runPyCode(OPEN_SPY_DRIVER, [spyLog, umask, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook', HOOK, '--python', PYBIN]);
+      const r = await runCode(OPEN_SPY_DRIVER, [spyLog, umask, SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook', HOOK, '--python', PYBIN]);
       expect(r.status, r.stderr).toBe(0);
       const seen: Array<{ path: string; excl: boolean; mode: number }> = readJson(spyLog);
       expect(seen.map((c) => (c.path.endsWith('.tmp') ? 'tmp' : 'backup')).sort(), `umask ${umask}: both files are created by os.open`).toEqual(['backup', 'tmp']);
@@ -312,39 +365,39 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     }
   });
 
-  it('a missing settings.json: add creates it with mode 0600, remove has nothing to do, check says it is not installed', () => {
+  it('a missing settings.json: add creates it with mode 0600, remove has nothing to do, check says it is not installed', async () => {
     const f = fixture('settings-missing');
-    const check = tool(f, 'check');
+    const check = await tool(f, 'check');
     expect(check.status).toBe(1);
     expect(check.stdout).toMatch(/does not exist, the guard hook is not installed/);
-    const rm = tool(f, 'remove');
+    const rm = await tool(f, 'remove');
     expect(rm.status, rm.stderr).toBe(0);
     expect(rm.stdout).toMatch(/no settings file, nothing to do/);
     expect(existsSync(f.settings), 'remove creates nothing').toBe(false);
-    const add = tool(f, 'add');
+    const add = await tool(f, 'add');
     expect(add.status, add.stderr).toBe(0);
     expect(add.stdout).toMatch(/the file did not exist, it was created/);
     expect(readJson(f.settings)).toEqual({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: entryCommand(f), timeout: 21600 }] }] } });
     expect(statSync(f.settings).mode & 0o777).toBe(0o600);
     expect(backups(f), 'nothing to back up').toHaveLength(0);
-    const nodir = tool({ ...f, settings: join(f.dir, 'no-such-dir', 'settings.json') }, 'add');
+    const nodir = await tool({ ...f, settings: join(f.dir, 'no-such-dir', 'settings.json') }, 'add');
     expect(nodir.status, 'the directory has to exist').toBe(2);
     expect(nodir.stderr).toMatch(/the directory of .* does not exist/);
   });
 
-  it('the default settings path takes CLAUDE_CONFIG_DIR like the guard and OMC do: surrounding blanks removed, a leading ~ expanded', () => {
+  it('the default settings path takes CLAUDE_CONFIG_DIR like the guard and OMC do: surrounding blanks removed, a leading ~ expanded', async () => {
     const f = fixture('settings-tilde');
     const home = join(f.dir, 'home');
     mkdirSync(join(home, 'cfg'), { recursive: true });
     mkdirSync(join(home, '.claude'), { recursive: true });
     for (const dir of ['cfg', '.claude']) writeFileSync(join(home, dir, 'settings.json'), JSON.stringify(base(), null, 2) + '\n', 'utf8');
     const env = { ...ENV, HOME: home, USERPROFILE: home };
-    const viaTilde = runSync(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '  ~/cfg  ' } });
+    const viaTilde = await runScript(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '  ~/cfg  ' } });
     expect(viaTilde.status, viaTilde.stderr).toBe(1);
     expect(viaTilde.stdout).toContain(join(home, 'cfg', 'settings.json'));
-    const viaBackslash = runSync(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '~\\cfg' } });
+    const viaBackslash = await runScript(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '~\\cfg' } });
     expect(viaBackslash.stdout, 'the ~\\ form is expanded like OMC does').toContain(join(home, 'cfg', 'settings.json'));
-    const blank = runSync(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '   ' } });
+    const blank = await runScript(SETTINGS_TOOL, ['check'], { env: { ...env, CLAUDE_CONFIG_DIR: '   ' } });
     expect(blank.stdout, 'a blank value counts as unset').toContain(join(home, '.claude', 'settings.json'));
   });
 
@@ -356,26 +409,26 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(actions).toEqual(['add', 'check']);
   });
 
-  it('a hook file with any name is accepted: the entry carries the marker, so check finds it and remove takes it away', () => {
+  it('a hook file with any name is accepted: the entry carries the marker, so check finds it and remove takes it away', async () => {
     const f = fixture('settings-renamed-hook');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
     const renamed = join(f.dir, 'hold.py');
     copyFileSync(HOOK, renamed);
-    const r = tool(f, 'add', ['--hook', renamed]);
+    const r = await tool(f, 'add', ['--hook', renamed]);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
     expect(readJson(f.settings).hooks.PreToolUse[1].hooks[0].command).toMatch(/hold\.py .* # five-hour-guard-entry$/);
-    expect(tool(f, 'check').status, 'found by check, which was not given this hook').toBe(0);
-    expect(tool(f, 'remove').stdout, 'and removed').toMatch(/remove: done/);
+    expect((await tool(f, 'check')).status, 'found by check, which was not given this hook').toBe(0);
+    expect((await tool(f, 'remove')).stdout, 'and removed').toMatch(/remove: done/);
     expect(readJson(f.settings).hooks.PreToolUse, 'nothing of ours is left').toEqual(base().hooks.PreToolUse);
   });
 
-  it('a path key of the configuration that is not a string is refused with exit 2 and a message, not a traceback', () => {
+  it('a path key of the configuration that is not a string is refused with exit 2 and a message, not a traceback', async () => {
     const f = fixture('settings-cfg-types');
     for (const key of ['pause_file', 'settings_file', 'hook_log_file']) {
       writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: f.settings, hook_log_file: f.hookLog, [key]: 42 }), 'utf8');
       for (const action of ['add', 'check']) {
-        const r = runSync(SETTINGS_TOOL, [action, '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+        const r = await runScript(SETTINGS_TOOL, [action, '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
         expect(r.status, `${key}, ${action}: ${r.stderr}`).toBe(2);
         expect(r.stderr).toContain(`"${key}" must be a string`);
         expect(r.stderr).not.toContain('Traceback');
@@ -396,7 +449,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readme, 'the holder of the provider pool on Windows').toContain('"pause_command": ["C:\\\\Program Files\\\\nodejs\\\\node.exe", "C:\\\\opt\\\\oh-my-claudecode\\\\scripts\\\\provider\\\\provider-slot-hold.cjs"]');
   });
 
-  it('add refuses an interpreter that cannot run the hook: not executable, or one that fails on the hook (so a successful add can hold calls)', () => {
+  it('add refuses an interpreter that cannot run the hook: not executable, or one that fails on the hook (so a successful add can hold calls)', async () => {
     const f = fixture('settings-interpreter');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
@@ -409,41 +462,41 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const ignores = join(f.dir, 'python-ignores-args');
     writeFileSync(ignores, '#!/bin/sh\nexit 0\n', { mode: 0o755 });  // executable and successful, but it never runs Python
     chmodSync(ignores, 0o755);
-    const r0 = tool(f, 'add', ['--python', ignores]);
+    const r0 = await tool(f, 'add', ['--python', ignores]);
     expect(r0.status, `${r0.stdout}${r0.stderr}`).toBe(2);
     expect(r0.stderr).toMatch(/interpreter .* cannot run the hook/);
-    const r1 = tool(f, 'add', ['--python', noExec]);
+    const r1 = await tool(f, 'add', ['--python', noExec]);
     expect(r1.status, `${r1.stdout}${r1.stderr}`).toBe(2);
     expect(r1.stderr).toMatch(/interpreter .* is not executable/);
-    const r2 = tool(f, 'add', ['--python', broken]);
+    const r2 = await tool(f, 'add', ['--python', broken]);
     expect(r2.status, `${r2.stdout}${r2.stderr}`).toBe(2);
     expect(r2.stderr).toMatch(/interpreter .* cannot run the hook/);
     expect(readText(f.settings), 'nothing written').toBe(original);
     expect(backups(f), 'no backup either').toHaveLength(0);
   });
 
-  it('add refuses a pause file, hook log, hook or interpreter that is the same file as another of them or as settings.json', () => {
+  it('add refuses a pause file, hook log, hook or interpreter that is the same file as another of them or as settings.json', async () => {
     const f = fixture('settings-aliases');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
     const link = join(f.dir, 'pause-link.json');
     symlinkSync(f.settings, link);
     for (const extra of [['--pause-file', f.settings], ['--pause-file', link], ['--hook-log', f.settings], ['--hook-log', f.pause], ['--pause-file', HOOK]]) {
-      const r = tool(f, 'add', extra);
+      const r = await tool(f, 'add', extra);
       expect(r.status, `${extra.join(' ')}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr).toMatch(/are the same file/);
       expect(readText(f.settings), 'settings.json is untouched').toBe(original);
     }
-    expect(tool(f, 'add').status, 'distinct files are fine').toBe(0);
+    expect((await tool(f, 'add')).status, 'distinct files are fine').toBe(0);
   });
 
-  it('the configuration file is not overwritten by the tool: settings_file or pause_file naming it is refused and the file is kept', () => {
+  it('the configuration file is not overwritten by the tool: settings_file or pause_file naming it is refused and the file is kept', async () => {
     const f = fixture('settings-alias-config');
     for (const key of ['settings_file', 'pause_file', 'hook_log_file']) {
       const text = JSON.stringify({ pause_file: f.pause, settings_file: f.settings, hook_log_file: f.hookLog, [key]: f.cfg });
       writeFileSync(f.cfg, text, 'utf8');
       for (const action of key === 'settings_file' ? ['add', 'remove', 'check'] : ['add']) { // the other two keys are used by add only
-        const r = runSync(SETTINGS_TOOL, [action, '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+        const r = await runScript(SETTINGS_TOOL, [action, '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
         expect(r.status, `${key}, ${action}: ${r.stdout}${r.stderr}`).toBe(2);
         expect(r.stderr).toMatch(/same file/);
         expect(readText(f.cfg), `${key}, ${action}: the configuration file is untouched`).toBe(text);
@@ -451,7 +504,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     }
   });
 
-  it('add refuses a log, state file or usage cache of the configuration that is the default settings.json (no settings_file in the configuration)', () => {
+  it('add refuses a log, state file or usage cache of the configuration that is the default settings.json (no settings_file in the configuration)', async () => {
     const f = fixture('settings-alias-default');
     const configDir = join(f.dir, 'claude-config');
     mkdirSync(configDir, { recursive: true });
@@ -460,18 +513,18 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     for (const key of ['log_file', 'state_file', 'usage_cache']) {
       writeFileSync(settings, text, 'utf8');
       writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, [key]: settings }), 'utf8');
-      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN], { env: { ...ENV, CLAUDE_CONFIG_DIR: configDir } });
+      const r = await runScript(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN], { env: { ...ENV, CLAUDE_CONFIG_DIR: configDir } });
       expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr).toMatch(/same file/);
       expect(readText(settings), `${key}: settings.json is untouched`).toBe(text);
     }
   });
 
-  it('a path with a NUL character in the configuration is refused with exit 2; a settings file that is not UTF-8, empty or a directory is an error, not a crash', () => {
+  it('a path with a NUL character in the configuration is refused with exit 2; a settings file that is not UTF-8, empty or a directory is an error, not a crash', async () => {
     const f = fixture('settings-forms');
     for (const key of ['pause_file', 'settings_file', 'hook_log_file']) {
       writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: f.settings, hook_log_file: f.hookLog, [key]: `${f.dir}/a\u0000b` }), 'utf8');
-      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+      const r = await runScript(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
       expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr).toMatch(/NUL/);
       expect(r.stderr).not.toMatch(/Traceback/);
@@ -482,14 +535,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       rmSync(f.settings, { recursive: true, force: true });
       make();
       for (const action of ['check', 'add', 'remove']) {
-        const r = tool(f, action);
+        const r = await tool(f, action);
         expect(r.status, `${label}, ${action}: ${r.stdout}${r.stderr}`).toBe(2);
         expect(r.stderr, `${label}, ${action}`).not.toMatch(/Traceback/);
       }
     }
   });
 
-  it('add refuses a state file, log or usage cache of the configuration that is a script of the guard or of this tool', () => {
+  it('add refuses a state file, log or usage cache of the configuration that is a script of the guard or of this tool', async () => {
     const f = fixture('settings-alias-scripts');
     const dir = join(f.dir, 'installed');
     mkdirSync(dir, { recursive: true });
@@ -503,26 +556,26 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const guardText = readText(guard);
     for (const [key, target] of [['state_file', guard], ['log_file', guard], ['usage_cache', tool2]] as const) {
       writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: f.settings, [key]: target }), 'utf8');
-      const r = runSync(tool2, ['add', '--config', f.cfg, '--hook', hookCopy, '--python', PYBIN]);
+      const r = await runScript(tool2, ['add', '--config', f.cfg, '--hook', hookCopy, '--python', PYBIN]);
       expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr).toMatch(/same file/);
       expect(readText(guard), 'the script is intact').toBe(guardText);
     }
   });
 
-  it('add refuses a pause file that is the lock file of the usage cache of the configuration', () => {
+  it('add refuses a pause file that is the lock file of the usage cache of the configuration', async () => {
     const f = fixture('settings-cache-lock');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
     const cache = join(f.dir, 'usage-cache.json');
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: cache, pause_file: `${cache}.lock`, settings_file: f.settings }), 'utf8');
-    const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+    const r = await runScript(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/same file/);
     expect(readText(f.settings)).toBe(original);
   });
 
-  it('an entry written by an earlier version of add (no marker, the exact path of the hook in the command) is found by check and remove, and add replaces it in place: no second entry', () => {
+  it('an entry written by an earlier version of add (no marker, the exact path of the hook in the command) is found by check and remove, and add replaces it in place: no second entry', async () => {
     const forms = {
       'the form of the previous head, with the checks of the hook and the interpreter': (f: Fixture) => `[ -f ${quote(f.pause)} ] && [ -f ${quote(HOOK)} ] && [ -r ${quote(HOOK)} ] && [ -x ${quote(PYBIN)} ] || exit 0; exec ${quote(PYBIN)} -I ${quote(HOOK)} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)}`,
       'the older form, on one line, without those checks': (f: Fixture) => `[ -f ${quote(f.pause)} ] && [ -f ${quote(HOOK)} ] || exit 0; exec ${quote(PYBIN)} -I ${quote(HOOK)} --pause-file ${quote(f.pause)} --log ${quote(f.hookLog)}`,
@@ -533,27 +586,27 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       doc.hooks.PreToolUse.splice(1, 0, { matcher: '*', hooks: [{ type: 'command', command: '/x/first-in-group.py' }, { type: 'command', command: build(f), timeout: 21600 }] } as never);
       doc.hooks.PreToolUse.push({ matcher: 'Bash', hooks: [{ type: 'command', command: '/x/last.py' }] } as never);
       write(f, doc);
-      const check = tool(f, 'check');
+      const check = await tool(f, 'check');
       expect(check.status, `${name}: check finds it: ${check.stdout}${check.stderr}`).toBe(0);
       expect(check.stdout, name).toMatch(/1 entry\/entries/);
-      const add = tool(f, 'add');
+      const add = await tool(f, 'add');
       expect(add.status, `${name}: ${add.stderr}`).toBe(0);
       const pre = readJson(f.settings).hooks.PreToolUse;
       expect(pre, `${name}: replaced in place, not appended`).toHaveLength(4);
       expect(pre[1].hooks[0].command, `${name}: the new form takes the place of the old one`).toBe(entryCommand(f));
       expect(pre[2], `${name}: the other handler of the group stays, in a group of its own`).toEqual({ matcher: '*', hooks: [{ type: 'command', command: '/x/first-in-group.py' }] });
       expect(pre[3].hooks[0].command, name).toBe('/x/last.py');
-      expect(tool(f, 'check').stdout, `${name}: after add there is one entry`).toMatch(/1 entry\/entries/);
-      const again = tool(f, 'add');
+      expect((await tool(f, 'check')).stdout, `${name}: after add there is one entry`).toMatch(/1 entry\/entries/);
+      const again = await tool(f, 'add');
       expect(again.stdout, name).toMatch(/already registered, nothing to do/);
       const old = fixture('settings-old-entry-remove');
       write(old, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: build(old), timeout: 21600 }] }] } });
-      expect(tool(old, 'remove').stdout, name).toMatch(/remove: done/);
+      expect((await tool(old, 'remove')).stdout, name).toMatch(/remove: done/);
       expect(readJson(old.settings).hooks ?? {}, `${name}: nothing of ours is left`).toEqual({});
     }
   });
 
-  it('a handler of another tool is not our entry: one with a similar file name, or with the hook file after node --check, python3 --version, bash -n or printf, is left alone by add and remove, and check warns that no entry has the marker', () => {
+  it('a handler of another tool is not our entry: one with a similar file name, or with the hook file after node --check, python3 --version, bash -n or printf, is left alone by add and remove, and check warns that no entry has the marker', async () => {
     const f = fixture('settings-foreign-forms');
     const foreign = [
       `node --check ${HOOK}.js --pause-file /tmp/p`,
@@ -564,20 +617,20 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     ];
     const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: foreign.map((command) => ({ type: 'command', command })) }] } };
     write(f, doc);
-    const check = tool(f, 'check');
+    const check = await tool(f, 'check');
     expect(check.status, 'check: not installed').toBe(1);
     expect(check.stdout, 'check warns and gives the entry to paste').toMatch(/no marker '# five-hour-guard-entry'.*paste this entry/);
-    expect(tool(f, 'remove').stdout, 'remove leaves them').toMatch(/nothing to do/);
-    const add = tool(f, 'add');
+    expect((await tool(f, 'remove')).stdout, 'remove leaves them').toMatch(/nothing to do/);
+    const add = await tool(f, 'add');
     expect(add.status, add.stderr).toBe(0);
     const pre = readJson(f.settings).hooks.PreToolUse;
     expect(pre, 'add appends its own entry').toHaveLength(2);
     expect(pre[0], 'the handlers of the other tool are as they were').toEqual(doc.hooks.PreToolUse[0]);
-    expect(tool(f, 'remove').stdout).toMatch(/remove: done/);
+    expect((await tool(f, 'remove')).stdout).toMatch(/remove: done/);
     expect(readJson(f.settings).hooks.PreToolUse, 'and still there after remove').toEqual(doc.hooks.PreToolUse);
   });
 
-  it('the path of the hook is one whole word of the command: a handler of another tool whose path of a file only starts or ends with it (a suffix or a prefix of characters that are valid in a file name) is left alone by remove and add, while the real forms of the entry are found', () => {
+  it('the path of the hook is one whole word of the command: a handler of another tool whose path of a file only starts or ends with it (a suffix or a prefix of characters that are valid in a file name) is left alone by remove and add, while the real forms of the entry are found', async () => {
     const foreign: string[] = [];
     for (const glue of ['+audit', '.bak', ',x', '@x', '%x', '=x', ':x', '~', '-x', '_x', '/x']) {
       foreign.push(`node ${HOOK}${glue} --pause-file /tmp/p`);
@@ -585,122 +638,71 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     for (const glue of ['x+', 'a,', 'k@', 'p%', 'v=', 'h:', 'o~', 'w-']) {
       foreign.push(`node ${glue}${HOOK} --pause-file /tmp/p`);
     }
-    for (const command of foreign) {
-      const f = fixture('settings-whole-word');
-      const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
-      write(f, doc);
-      const check = tool(f, 'check');
-      expect(check.status, `${command}: check does not take it for the entry: ${check.stdout}${check.stderr}`).toBe(1);
-      const remove = tool(f, 'remove');
-      expect(remove.stdout, `${command}: remove leaves it`).toMatch(/nothing to do/);
-      expect(readJson(f.settings), `${command}: the handler is as it was after remove`).toEqual(doc);
-      const add = tool(f, 'add');
-      expect(add.status, `${command}: ${add.stderr}`).toBe(0);
-      const pre = readJson(f.settings).hooks.PreToolUse;
-      expect(pre, `${command}: add appends its own entry`).toHaveLength(2);
-      expect(pre[0], `${command}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
-    }
+    await expectLeftAlone('settings-whole-word', foreign);
     const q = quote(HOOK);
     const real = [`${HOOK} --pause-file /tmp/p`, `exec ${q} --pause-file /tmp/p`, `exec "${HOOK}" --pause-file /tmp/p`, `exec '${HOOK}' --pause-file /tmp/p`, `x; ${HOOK}`, `x;${HOOK};y`,
       `(${HOOK})`, `x&&${HOOK}`, `x|${HOOK}`, `x\n${HOOK}\ny`, `cat < ${HOOK}`, `cat >${HOOK}`, `sh -c '${HOOK} --pause-file /tmp/p'`, `${HOOK}`];
     for (const command of real) {
       const f = fixture('settings-whole-word-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
-      const check = tool(f, 'check');
+      const check = await tool(f, 'check');
       expect(check.status, `${command}: check finds it: ${check.stdout}${check.stderr}`).toBe(0);
       expect(check.stdout, command).toMatch(/1 entry\/entries/);
     }
   });
 
-  it('the marker of the entry is a comment that ends the command: the text in quotes or in the middle of the command of another tool is no entry, so check does not count it and add and remove leave it alone; the command that add writes (with and without --log), the marker followed by blanks or a new line, and an older entry without a marker are still found', () => {
+  it('the marker of the entry is a comment that ends the command: the text in quotes or in the middle of the command of another tool is no entry, so check does not count it and add and remove leave it alone; the command that add writes (with and without --log), the marker followed by blanks or a new line, and an older entry without a marker are still found', async () => {
     const marker = '# five-hour-guard-entry';
     const foreign = [`echo '${marker}'`, `echo "${marker}"`, `true ${marker}; echo x`, `grep -c "${marker}" settings.json`, `echo ${marker} >> /tmp/x`, `echo x ${marker} y`, `cat <<EOF\n${marker}\nEOF\necho done`, `echo '${marker}' ; true`, `echo${marker}`];
-    for (const command of foreign) {
-      const f = fixture('settings-marker-as-data');
-      const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
-      write(f, doc);
-      const check = tool(f, 'check');
-      expect(check.status, `${command}: check does not take it for the entry: ${check.stdout}${check.stderr}`).toBe(1);
-      const remove = tool(f, 'remove');
-      expect(remove.stdout, `${command}: remove leaves it`).toMatch(/nothing to do/);
-      expect(readJson(f.settings), `${command}: the only handler is as it was after remove`).toEqual(doc);
-      const add = tool(f, 'add');
-      expect(add.status, `${command}: ${add.stderr}`).toBe(0);
-      const pre = readJson(f.settings).hooks.PreToolUse;
-      expect(pre, `${command}: add appends its own entry`).toHaveLength(2);
-      expect(pre[0], `${command}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
-    }
+    await expectLeftAlone('settings-marker-as-data', foreign);
     const f0 = fixture('settings-marker-real');
     const generated = entryCommand(f0, PYBIN);
     const real = [generated, generated.replace(` --log ${quote(f0.hookLog)}`, ''), `${generated}   `, `${generated}\n`, `${generated}\n\n  `, `true ${marker}`, `exec x\t${marker}`, `[ -f /p ] || exit 0; exec python3 -I ${HOOK} --pause-file /p`];
     for (const command of real) {
       const f = fixture('settings-marker-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
-      const check = tool(f, 'check');
+      const check = await tool(f, 'check');
       expect(check.status, `${JSON.stringify(command)}: check finds it: ${check.stdout}${check.stderr}`).toBe(0);
       expect(check.stdout, command).toMatch(/1 entry\/entries/);
     }
   });
 
-  it('a blank in front of the marker that a backslash escapes (a backslash and a blank, or a backslash and a new line) makes the marker part of a word, not a comment: the command of another tool is no entry, so check does not count it and add and remove leave it alone; two backslashes leave the blank free, and that command is the entry', () => {
+  it('a blank in front of the marker that a backslash escapes (a backslash and a blank, or a backslash and a new line) makes the marker part of a word, not a comment: the command of another tool is no entry, so check does not count it and add and remove leave it alone; two backslashes leave the blank free, and that command is the entry', async () => {
     const marker = '# five-hour-guard-entry';
     const foreign = [`printf '%s\\n' foo\\ ${marker}`, `printf '%s\\n' foo\\\n${marker}`, `echo foo\\\\\\ ${marker}`, `printf '%s\\n' x\\ ${marker}   \n`];
     for (const command of foreign) {
       // what the shell does: the marker text is an argument, so the command prints it
       expect(spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout, `${JSON.stringify(command)}: the shell takes the marker for an argument`).toMatch(/five-hour-guard-entry/);
-      const f = fixture('settings-marker-escaped');
-      const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
-      write(f, doc);
-      const check = tool(f, 'check');
-      expect(check.status, `${JSON.stringify(command)}: check does not take it for the entry: ${check.stdout}${check.stderr}`).toBe(1);
-      expect(tool(f, 'remove').stdout, `${JSON.stringify(command)}: remove leaves it`).toMatch(/nothing to do/);
-      expect(readJson(f.settings), `${JSON.stringify(command)}: the only handler is as it was after remove`).toEqual(doc);
-      const add = tool(f, 'add');
-      expect(add.status, `${command}: ${add.stderr}`).toBe(0);
-      const pre = readJson(f.settings).hooks.PreToolUse;
-      expect(pre, `${JSON.stringify(command)}: add appends its own entry`).toHaveLength(2);
-      expect(pre[0], `${JSON.stringify(command)}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
     }
+    await expectLeftAlone('settings-marker-escaped', foreign);
     const real = [`echo foo\\\\ ${marker}`, `echo foo\\\\\\\\ ${marker}`, `echo foo\\  ${marker}`, `echo x\\\n ${marker}`];
     for (const command of real) {
       expect(spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout, `${JSON.stringify(command)}: the shell takes the marker for a comment`).not.toMatch(/five-hour-guard-entry/);
       const f = fixture('settings-marker-free-blank');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
-      const check = tool(f, 'check');
+      const check = await tool(f, 'check');
       expect(check.status, `${JSON.stringify(command)}: check finds it: ${check.stdout}${check.stderr}`).toBe(0);
     }
   });
 
-  it('the path of the hook in a comment of the shell is no word that runs: a handler of another tool whose command has it after a # is no entry, so check does not count it and add and remove leave it alone; a path that stands in quotes, in the text of a quoted command or before the comment is still the entry', () => {
+  it('the path of the hook in a comment of the shell is no word that runs: a handler of another tool whose command has it after a # is no entry, so check does not count it and add and remove leave it alone; a path that stands in quotes, in the text of a quoted command or before the comment is still the entry', async () => {
     const foreign = [`printf '%s\\n' ok # ${HOOK}`, `printf '%s\\n' ok #${HOOK}`, `printf '%s\\n' ok\n# ${HOOK}`, `printf '%s\\n' ok # sh ${HOOK} --pause-file p`, `printf '%s\\n' "a # b" # ${HOOK}`];
     for (const command of foreign) {
       // what the shell does: the comment is not run, the path is not printed or run
       expect(spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout.split('\n').some((line) => line.includes(HOOK)), `${JSON.stringify(command)}: the path is in a comment`).toBe(false);
-      const f = fixture('settings-comment-path');
-      const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
-      write(f, doc);
-      const check = tool(f, 'check');
-      expect(check.status, `${JSON.stringify(command)}: check does not take it for the entry: ${check.stdout}${check.stderr}`).toBe(1);
-      const remove = tool(f, 'remove');
-      expect(remove.stdout, `${JSON.stringify(command)}: remove leaves it`).toMatch(/nothing to do/);
-      expect(readJson(f.settings), `${JSON.stringify(command)}: the only handler is as it was after remove`).toEqual(doc);
-      const add = tool(f, 'add');
-      expect(add.status, `${JSON.stringify(command)}: ${add.stderr}`).toBe(0);
-      const pre = readJson(f.settings).hooks.PreToolUse;
-      expect(pre, `${JSON.stringify(command)}: add appends its own entry`).toHaveLength(2);
-      expect(pre[0], `${JSON.stringify(command)}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
     }
+    await expectLeftAlone('settings-comment-path', foreign);
     const real = [`sh ${HOOK} --pause-file p`, `'${HOOK}'`, `printf '%s\\n' "a # b" ${HOOK}`, `sh -c '${HOOK} --pause-file p'`, `sh ${HOOK} --pause-file p # a note`];
     for (const command of real) {
       const f = fixture('settings-comment-path-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
-      const check = tool(f, 'check');
+      const check = await tool(f, 'check');
       expect(check.status, `${JSON.stringify(command)}: check finds it: ${check.stdout}${check.stderr}`).toBe(0);
       expect(check.stdout, command).toMatch(/1 entry\/entries/);
     }
   });
 
-  it('a blank or an operator in front of the path of the hook that a backslash escapes (a backslash and a blank, a semicolon, an ampersand, a bar or a new line) makes the path part of a longer word: a handler of another tool whose word is something and the path together is no entry, so check does not count it and add and remove leave it alone; two backslashes leave the boundary free, and a path bare, in quotes or with a blank in it (quoted by add) is found as before', () => {
+  it('a blank or an operator in front of the path of the hook that a backslash escapes (a backslash and a blank, a semicolon, an ampersand, a bar or a new line) makes the path part of a longer word: a handler of another tool whose word is something and the path together is no entry, so check does not count it and add and remove leave it alone; two backslashes leave the boundary free, and a path bare, in quotes or with a blank in it (quoted by add) is found as before', async () => {
     const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const foreign = [`printf '%s\\n' foo\\ ${HOOK}`, `printf '%s\\n' foo\\;${HOOK}`, `printf '%s\\n' foo\\&${HOOK}`, `printf '%s\\n' foo\\|${HOOK}`, `printf '%s\\n' foo\\\n${HOOK}`, `printf '%s\\n' foo\\\\\\ ${HOOK}`, `printf '%s\\n' foo\\ '${HOOK}'`];
     for (const command of foreign) {
@@ -708,30 +710,18 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       const lines = spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout.split('\n');
       expect(lines.some((line) => line === HOOK), `${JSON.stringify(command)}: the path is no word of its own`).toBe(false);
       expect(lines.some((line) => new RegExp(`^foo.{0,2}${escape(HOOK)}$`).test(line)), `${JSON.stringify(command)}: the path is joined to foo`).toBe(true);
-      const f = fixture('settings-escaped-boundary');
-      const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
-      write(f, doc);
-      const check = tool(f, 'check');
-      expect(check.status, `${JSON.stringify(command)}: check does not take it for the entry: ${check.stdout}${check.stderr}`).toBe(1);
-      const remove = tool(f, 'remove');
-      expect(remove.stdout, `${JSON.stringify(command)}: remove leaves it`).toMatch(/nothing to do/);
-      expect(readJson(f.settings), `${JSON.stringify(command)}: the only handler is as it was after remove`).toEqual(doc);
-      const add = tool(f, 'add');
-      expect(add.status, `${JSON.stringify(command)}: ${add.stderr}`).toBe(0);
-      const pre = readJson(f.settings).hooks.PreToolUse;
-      expect(pre, `${JSON.stringify(command)}: add appends its own entry`).toHaveLength(2);
-      expect(pre[0], `${JSON.stringify(command)}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
     }
+    await expectLeftAlone('settings-escaped-boundary', foreign);
     // the path after the path is no boundary either (a backslash is no boundary), as before
     const f1 = fixture('settings-escaped-after');
     write(f1, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `printf '%s\\n' ${HOOK}\\ foo`, timeout: 21600 }] }] } });
-    expect(tool(f1, 'check').status, 'a path that a backslash joins to a word after it').toBe(1);
+    expect((await tool(f1, 'check')).status, 'a path that a backslash joins to a word after it').toBe(1);
     const real = [`printf '%s\\n' foo\\\\ ${HOOK}`, `printf '%s\\n' foo\\\\\\\\ ${HOOK}`, `sh ${HOOK} --pause-file p`, `'${HOOK}'`, `"${HOOK}"`, `x\\\\;'${HOOK}'`];
     for (const command of real) {
       if (command.startsWith('printf')) expect(spawnSync('sh', ['-c', command], { encoding: 'utf8' }).stdout.split('\n'), `${JSON.stringify(command)}: the path is a word of its own`).toContain(HOOK);
       const f = fixture('settings-escaped-boundary-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
-      const check = tool(f, 'check');
+      const check = await tool(f, 'check');
       expect(check.status, `${JSON.stringify(command)}: check finds it: ${check.stdout}${check.stderr}`).toBe(0);
       expect(check.stdout, command).toMatch(/1 entry\/entries/);
     }
@@ -743,92 +733,64 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const old = `[ -f ${quote(f2.pause)} ] && [ -f ${quote(spaced)} ] || exit 0; exec ${quote(PYBIN)} -I ${quote(spaced)} --pause-file ${quote(f2.pause)}`;
     expect(old, 'the path with a blank is quoted').toContain(`'${spaced}'`);
     write(f2, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: old, timeout: 21600 }] }] } });
-    const found = tool(f2, 'check', ['--hook', spaced]);
+    const found = await tool(f2, 'check', ['--hook', spaced]);
     expect(found.status, `${found.stdout}${found.stderr}`).toBe(0);
     expect(found.stdout).toMatch(/1 entry\/entries/);
   });
 
-  it('quotes that touch the path of the hook make it part of a longer word of the shell (quote concatenation): a handler of another tool whose word is the path plus something outside the quotes, or something before the quote, is left alone by remove and add, while the path bare, in single or in double quotes, and in the shapes of the older entries is found', () => {
+  it('quotes that touch the path of the hook make it part of a longer word of the shell (quote concatenation): a handler of another tool whose word is the path plus something outside the quotes, or something before the quote, is left alone by remove and add, while the path bare, in single or in double quotes, and in the shapes of the older entries is found', async () => {
     const foreign = [`'${HOOK}'+audit`, `audit'${HOOK}'`, `"${HOOK}"x`, `'${HOOK}'"x"`, `${HOOK}'x'`, `'${HOOK}'x`, `x"${HOOK}"`, `"${HOOK}'`, `'${HOOK}"`, `exec '${HOOK}'+audit --pause-file /tmp/p`, `sh -c 'x'${HOOK}`];
-    for (const command of foreign) {
-      const f = fixture('settings-adjacent-quotes');
-      const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
-      write(f, doc);
-      const check = tool(f, 'check');
-      expect(check.status, `${command}: check does not take it for the entry: ${check.stdout}${check.stderr}`).toBe(1);
-      const remove = tool(f, 'remove');
-      expect(remove.stdout, `${command}: remove leaves it`).toMatch(/nothing to do/);
-      expect(readJson(f.settings), `${command}: the only handler is as it was after remove`).toEqual(doc);
-      const add = tool(f, 'add');
-      expect(add.status, `${command}: ${add.stderr}`).toBe(0);
-      const pre = readJson(f.settings).hooks.PreToolUse;
-      expect(pre, `${command}: add appends its own entry`).toHaveLength(2);
-      expect(pre[0], `${command}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
-    }
+    await expectLeftAlone('settings-adjacent-quotes', foreign);
     const real = [HOOK, `'${HOOK}'`, `"${HOOK}"`, `exec ${HOOK} --pause-file /tmp/p`, `exec '${HOOK}' --pause-file /tmp/p`, `exec "${HOOK}" --pause-file /tmp/p`, `x; '${HOOK}'`, `x&&"${HOOK}";y`, `('${HOOK}')`, `sh -c '${HOOK} --pause-file /tmp/p'`,
       `[ -f '/tmp/p' ] && [ -f '${HOOK}' ] || exit 0; exec '${PYBIN}' -I '${HOOK}' --pause-file '/tmp/p'`];
     for (const command of real) {
       const f = fixture('settings-adjacent-quotes-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
-      const check = tool(f, 'check');
+      const check = await tool(f, 'check');
       expect(check.status, `${command}: check finds it: ${check.stdout}${check.stderr}`).toBe(0);
       expect(check.stdout, command).toMatch(/1 entry\/entries/);
     }
   });
 
-  it('a hook path that only opens a quoted argument of data (printf "path is data") is not the entry: check, remove and add leave that handler alone, while the quoted command after an option that ends in c is still found', () => {
+  it('a hook path that only opens a quoted argument of data (printf "path is data") is not the entry: check, remove and add leave that handler alone, while the quoted command after an option that ends in c is still found', async () => {
     const foreign = [`printf '%s\\n' "${HOOK} is data"`, `printf '%s\\n' '${HOOK} is data'`, `echo "${HOOK} --pause-file /tmp/p"`, `printf '%s\\n' "${HOOK} is data" -c x`];
-    for (const command of foreign) {
-      const f = fixture('settings-quoted-data');
-      const doc = { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } };
-      write(f, doc);
-      const check = tool(f, 'check');
-      expect(check.status, `${command}: check does not take it for the entry: ${check.stdout}${check.stderr}`).toBe(1);
-      const remove = tool(f, 'remove');
-      expect(remove.stdout, `${command}: remove leaves it`).toMatch(/nothing to do/);
-      expect(readJson(f.settings), `${command}: the only handler is as it was after remove`).toEqual(doc);
-      const add = tool(f, 'add');
-      expect(add.status, `${command}: ${add.stderr}`).toBe(0);
-      const pre = readJson(f.settings).hooks.PreToolUse;
-      expect(pre, `${command}: add appends its own entry`).toHaveLength(2);
-      expect(pre[0], `${command}: and the handler of the other tool stays`).toEqual(doc.hooks.PreToolUse[0]);
-    }
+    await expectLeftAlone('settings-quoted-data', foreign);
     // the quoted command of an older entry, after -c or -lc, and the path in quotes of its own, are still the entry
     for (const command of [`sh -c '${HOOK} --pause-file /tmp/p'`, `bash -lc "${HOOK} --pause-file /tmp/p"`, `sh -c '${HOOK}'`, `x; sh -c '${HOOK} --pause-file /tmp/p'`, `'${HOOK}'`, `"${HOOK}"`]) {
       const f = fixture('settings-quoted-data-real');
       write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
-      const check = tool(f, 'check');
+      const check = await tool(f, 'check');
       expect(check.status, `${command}: check finds it: ${check.stdout}${check.stderr}`).toBe(0);
       expect(check.stdout, command).toMatch(/1 entry\/entries/);
     }
   });
 
-  it('a handler that is not a command is not our hook: check does not report it, add registers a real entry next to it', () => {
+  it('a handler that is not a command is not our hook: check does not report it, add registers a real entry next to it', async () => {
     const f = fixture('settings-handler-type');
     write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'prompt', command: 'x /old/five-hour-guard-hook.py' }] }] } });
-    expect(tool(f, 'check').status).toBe(1);
-    expect(tool(f, 'add').status).toBe(0);
+    expect((await tool(f, 'check')).status).toBe(1);
+    expect((await tool(f, 'add')).status).toBe(0);
     const pre = readJson(f.settings).hooks.PreToolUse;
     expect(pre).toHaveLength(2);
     expect(pre[0].hooks[0].type, 'the other handler stays as it was').toBe('prompt');
-    expect(tool(f, 'check').status).toBe(0);
+    expect((await tool(f, 'check')).status).toBe(0);
   });
 
-  it('add refuses a pause file that is the default usage cache or its lock when the configuration names no usage_cache', () => {
+  it('add refuses a pause file that is the default usage cache or its lock when the configuration names no usage_cache', async () => {
     const f = fixture('settings-default-cache');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
     const cache = join(CONFIG_DIR, 'plugins', 'oh-my-claudecode', '.usage-cache-anthropic.json');
     for (const pause of [cache, `${cache}.lock`]) {
       writeFileSync(f.cfg, JSON.stringify({ pause_file: pause, settings_file: f.settings }), 'utf8');
-      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+      const r = await runScript(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
       expect(r.status, `${pause}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr).toMatch(/same file/);
       expect(readText(f.settings)).toBe(original);
     }
   });
 
-  it('add runs the selected hook against a pause: an empty file, a file that exits at once and a hook that never releases are refused, the real hook is accepted', () => {
+  it('add runs the selected hook against a pause: an empty file, a file that exits at once and a hook that never releases are refused, the real hook is accepted', async () => {
     const f = fixture('settings-probe-hook');
     const original = JSON.stringify(base(), null, 2) + '\n';
     for (const [name, body, want] of [['empty', '', /does not hold a valid pause/], ['exits', 'import sys\nsys.exit(0)\n', /does not hold a valid pause/],
@@ -837,40 +799,40 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
       mkdirSync(dirname(hook), { recursive: true });
       writeFileSync(hook, body, 'utf8');
       writeFileSync(f.settings, original, 'utf8');
-      const r = tool(f, 'add', ['--hook', hook]);
+      const r = await runCode(SHORT_RELEASE_DRIVER, [SETTINGS_TOOL, ...toolArgs(f, 'add', ['--hook', hook])]);
       expect(r.status, `${name}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, name).toMatch(want);
       expect(readText(f.settings), `${name}: nothing written`).toBe(original);
     }
-    expect(tool(f, 'add').status, 'the real hook').toBe(0);
+    expect((await tool(f, 'add')).status, 'the real hook').toBe(0);
   });
 
-  it('paths that differ only by case are one file where the platform ignores case, also when neither exists (checked with the case rules of Windows)', () => {
+  it('paths that differ only by case are one file where the platform ignores case, also when neither exists (checked with the case rules of Windows)', async () => {
     const f = fixture('settings-case-alias');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
     const driver = ['import os, runpy, sys', 'os.path.normcase = lambda p: p.lower()', 'sys.argv = sys.argv[1:]', 'runpy.run_path(sys.argv[0], run_name="__main__")'].join('\n');
     const args = [SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', join(f.dir, 'Pause-Case.json'), '--hook-log', join(f.dir, 'pause-case.json'), '--hook', HOOK, '--python', PYBIN];
-    const r = runPyCode(driver, args);
+    const r = await runCode(driver, args);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/are the same file/);
     expect(readText(f.settings)).toBe(original);
   });
 
-  it('add refuses a value of the wrong type for every guard key that its checks use, as the guard does at start', () => {
+  it('add refuses a value of the wrong type for every guard key that its checks use, as the guard does at start', async () => {
     const f = fixture('settings-wrong-types');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
     for (const key of ['usage_cache', 'state_file', 'log_file']) {
       writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: f.settings, [key]: [] }), 'utf8');
-      const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
+      const r = await runScript(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', HOOK, '--python', PYBIN]);
       expect(r.status, `${key}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, key).toMatch(new RegExp(`"${key}" must be a string`));
       expect(readText(f.settings)).toBe(original);
     }
   });
 
-  it('a custom hook does not hide the bundled one from the collision checks: a pause file that is the bundled hook is refused, as the guard refuses it at start', () => {
+  it('a custom hook does not hide the bundled one from the collision checks: a pause file that is the bundled hook is refused, as the guard refuses it at start', async () => {
     const f = fixture('settings-bundled-hook');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
@@ -878,28 +840,28 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     mkdirSync(dirname(custom), { recursive: true });
     copyFileSync(HOOK, custom);
     writeFileSync(f.cfg, JSON.stringify({ pause_file: HOOK, settings_file: f.settings }), 'utf8');
-    const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', custom, '--python', PYBIN]);
+    const r = await runScript(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', custom, '--python', PYBIN]);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/same file/);
     expect(readText(f.settings)).toBe(original);
   });
 
-  it('when no hook log is set the no-log command that add installs is probed too: a hook that holds only when it is given --log is refused', () => {
+  it('when no hook log is set the no-log command that add installs is probed too: a hook that holds only when it is given --log is refused', async () => {
     const f = fixture('settings-probe-no-log');
     const hook = join(f.dir, 'needs-log', 'five-hour-guard-hook.py');
     mkdirSync(dirname(hook), { recursive: true });
     writeFileSync(hook, 'import os, sys, time\nif "--log" not in sys.argv:\n    sys.exit(0)\nopen(sys.argv[sys.argv.index("--log") + 1], "a").write("hold-start\\n")\nwhile os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):\n    time.sleep(0.1)\n', 'utf8');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
-    const r = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook', hook, '--python', PYBIN]);
+    const r = await runScript(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook', hook, '--python', PYBIN]);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/without --log|no hook log/);
     expect(readText(f.settings), 'nothing written').toBe(original);
-    const ok = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook', HOOK, '--python', PYBIN]);
+    const ok = await runScript(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook', HOOK, '--python', PYBIN]);
     expect(ok.status, `the real hook without a log: ${ok.stdout}${ok.stderr}`).toBe(0);
   });
 
-  it('the probe runs the installed command without any argument of its own: a hook that lets every call through unless it is given --poll is refused, with and without a hook log', () => {
+  it('the probe runs the installed command without any argument of its own: a hook that lets every call through unless it is given --poll is refused, with and without a hook log', async () => {
     const f = fixture('settings-probe-needs-poll');
     const hook = join(f.dir, 'needs-poll', 'five-hour-guard-hook.py');
     mkdirSync(dirname(hook), { recursive: true });
@@ -907,40 +869,40 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     writeFileSync(hook, 'import sys\nif "--poll" not in sys.argv:\n    sys.exit(0)\n' + readFileSync(HOOK, 'utf8').replace(/^#!.*\n/, ''), 'utf8');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
-    const withLog = tool(f, 'add', ['--hook', hook]);
+    const withLog = await tool(f, 'add', ['--hook', hook]);
     expect(withLog.status, `with a hook log: ${withLog.stdout}${withLog.stderr}`).toBe(2);
     expect(withLog.stderr).toMatch(/does not hold a valid pause/);
-    const noLog = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook', hook, '--python', PYBIN]);
+    const noLog = await runScript(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook', hook, '--python', PYBIN]);
     expect(noLog.status, `without a hook log: ${noLog.stdout}${noLog.stderr}`).toBe(2);
     expect(noLog.stderr).toMatch(/does not hold a valid pause/);
     expect(readText(f.settings), 'nothing written').toBe(original);
   });
 
-  it('the probe runs without the variables that mark a session as another provider: a model id of Bedrock or Vertex, or a provider flag, in the environment of the tool does not make the hook let the probe through', () => {
+  it('the probe runs without the variables that mark a session as another provider: a model id of Bedrock or Vertex, or a provider flag, in the environment of the tool does not make the hook let the probe through', async () => {
     const f = fixture('settings-probe-provider-env');
     const original = JSON.stringify(base(), null, 2) + '\n';
     for (const [key, value] of [['CLAUDE_MODEL', 'us.anthropic.claude-sonnet-4-6-v1:0'], ['ANTHROPIC_MODEL', 'vertex_ai/claude-sonnet-4-6'],
       ['CLAUDE_CODE_BEDROCK_OPUS_MODEL', 'global.anthropic.claude-opus-4-8-v1:0'], ['CLAUDE_CODE_USE_VERTEX', 'true']]) {
       writeFileSync(f.settings, original, 'utf8');
-      const r = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN], { env: { ...ENV, [key]: value } });
+      const r = await runScript(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN], { env: { ...ENV, [key]: value } });
       expect(r.status, `${key}=${value}: ${r.stdout}${r.stderr}`).toBe(0);
     }
   });
 
-  it('add keeps the probe pause in place: a hook that holds for a moment and then lets go by itself is refused', () => {
+  it('add keeps the probe pause in place: a hook that holds for a moment and then lets go by itself is refused', async () => {
     const f = fixture('settings-probe-early-exit');
     const hook = join(f.dir, 'early', 'five-hour-guard-hook.py');
     mkdirSync(dirname(hook), { recursive: true });
     writeFileSync(hook, 'import sys, time\nopen(sys.argv[sys.argv.index("--log") + 1], "a").write("hold-start\\n")\ntime.sleep(0.8)\n', 'utf8');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
-    const r = tool(f, 'add', ['--hook', hook]);
+    const r = await tool(f, 'add', ['--hook', hook]);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/while the pause was still in force/);
     expect(readText(f.settings)).toBe(original);
   });
 
-  it('the registration probe runs the very entry that add writes, through the shell: the command handed to sh is the generated one, with the pause and log of the probe', () => {
+  it('the registration probe runs the very entry that add writes, through the shell: the command handed to sh is the generated one, with the pause and log of the probe', async () => {
     const f = fixture('settings-probe-shell');
     writeFileSync(f.settings, JSON.stringify(base(), null, 2) + '\n', 'utf8');
     const bin = join(f.dir, 'bin');
@@ -948,7 +910,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     mkdirSync(bin);
     writeFileSync(join(bin, 'sh'), `#!/bin/sh\nprintf '%s\\n' "$2" >> ${quote(seen)}\nexec /bin/sh "$@"\n`, 'utf8');
     chmodSync(join(bin, 'sh'), 0o755);
-    const r = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN], { env: { ...ENV, PATH: `${bin}:${process.env.PATH}` } });
+    const r = await runScript(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', HOOK, '--python', PYBIN], { env: { ...ENV, PATH: `${bin}:${process.env.PATH}` } });
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
     const lines = readText(seen).trim().split('\n');
     expect(lines, 'the probe went through the shell once').toHaveLength(1);
@@ -958,41 +920,41 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readJson(f.settings).hooks.PreToolUse.some((g: { hooks: Array<{ command: string }> }) => g.hooks.some((h) => h.command === entryCommand(f)))).toBe(true);
   });
 
-  it('what add writes is what the guard accepts: no wiring warning, also for a hook path that needs quoting', () => {
+  it('what add writes is what the guard accepts: no wiring warning, also for a hook path that needs quoting', async () => {
     const f = fixture('settings-roundtrip-guard', { cache: { pct: 50, resetMs: Date.now() + 3600e3 } });
     const dir = join(f.dir, "it's here");
     mkdirSync(dir);
     for (const script of ['five-hour-guard-hook.py', 'five-hour-guard.py', 'five-hour-guard-settings.py', 'five_hour_guard_entry.py']) copyFileSync(join(dirname(HOOK), script), join(dir, script));   // the entry the guard generates names the hook next to it
     writeFileSync(f.settings, JSON.stringify(base(), null, 2) + '\n', 'utf8');
     writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings, hook_log_file: f.hookLog }), 'utf8');
-    const added = runSync(join(dir, 'five-hour-guard-settings.py'), ['add', '--config', f.cfg, '--python', PYBIN]);
+    const added = await runScript(join(dir, 'five-hour-guard-settings.py'), ['add', '--config', f.cfg, '--python', PYBIN]);
     expect(added.status, `${added.stdout}${added.stderr}`).toBe(0);
-    const g = runSync(join(dir, 'five-hour-guard.py'), ['--config', f.cfg, '--once']);
+    const g = await runScript(join(dir, 'five-hour-guard.py'), ['--config', f.cfg, '--once']);
     expect(g.status, `${g.stdout}${g.stderr}`).toBe(0);
     expect(g.stdout, 'the entry that add wrote').not.toMatch(/WARNING/);
   });
 
-  it('add refuses a timeout that does not cover a pause (21600 s): Claude Code cancels the hook when it runs longer and the tool call goes on', () => {
+  it('add refuses a timeout that does not cover a pause (21600 s): Claude Code cancels the hook when it runs longer and the tool call goes on', async () => {
     const f = fixture('settings-timeout');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
     for (const bad of ['0', '-5', '1', '60', '21599']) {
-      const r = tool(f, 'add', ['--timeout', bad]);
+      const r = await tool(f, 'add', ['--timeout', bad]);
       expect(r.status, `${bad}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, bad).toMatch(/--timeout must be at least 21600/);
       expect(readText(f.settings), `${bad}: nothing written`).toBe(original);
     }
     for (const good of ['21600', '30000']) {
-      expect(tool(f, 'add', ['--timeout', good]).status, good).toBe(0);
+      expect((await tool(f, 'add', ['--timeout', good])).status, good).toBe(0);
       expect(readJson(f.settings).hooks.PreToolUse.find((g: { matcher: string }) => g.matcher === '*').hooks[0].timeout).toBe(Number(good));
     }
   });
 
-  it('add refuses a timeout that is not a finite number: an integer beyond the range of a float (400 digits) is read as Infinity by JavaScript and would crash a Python that tests it', () => {
+  it('add refuses a timeout that is not a finite number: an integer beyond the range of a float (400 digits) is read as Infinity by JavaScript and would crash a Python that tests it', async () => {
     const f = fixture('settings-timeout-huge');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
-    const r = tool(f, 'add', ['--timeout', '9'.repeat(400)]);
+    const r = await tool(f, 'add', ['--timeout', '9'.repeat(400)]);
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
     expect(r.stderr).toMatch(/--timeout must be at least 21600 seconds and a finite number, not 9{40}\.\.\./);
     expect(r.stderr, 'an error message, not a traceback').not.toMatch(/Traceback/);
@@ -1005,27 +967,27 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     expect(readme).toMatch(/\]\(tools\/five-hour-guard\/README\.md\)/);
   });
 
-  it('add refuses relative or missing paths; a settings file of the wrong shape is an error, not a crash', () => {
+  it('add refuses relative or missing paths; a settings file of the wrong shape is an error, not a crash', async () => {
     const f = fixture('settings-refuse');
     const original = JSON.stringify(base(), null, 2) + '\n';
     writeFileSync(f.settings, original, 'utf8');
-    const refused = (extra: string[], pattern: RegExp) => {
-      const r = tool(f, 'add', extra);
+    const refused = async (extra: string[], pattern: RegExp) => {
+      const r = await tool(f, 'add', extra);
       expect(r.status, `${extra.join(' ')}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr).toMatch(pattern);
       expect(readText(f.settings), 'nothing written').toBe(original);
       expect(backups(f), 'no backup either').toHaveLength(0);
     };
-    refused(['--hook', 'tools/five-hour-guard-hook.py'], /not absolute/);
-    refused(['--hook', join(f.dir, 'absent-hook.py')], /hook .* does not exist/);
-    refused(['--python', join(f.dir, 'absent-python')], /interpreter .* does not exist/);
-    const rel = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', 'pause.json', '--hook', HOOK, '--python', PYBIN]);
+    await refused(['--hook', 'tools/five-hour-guard-hook.py'], /not absolute/);
+    await refused(['--hook', join(f.dir, 'absent-hook.py')], /hook .* does not exist/);
+    await refused(['--python', join(f.dir, 'absent-python')], /interpreter .* does not exist/);
+    const rel = await runScript(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', 'pause.json', '--hook', HOOK, '--python', PYBIN]);
     expect(rel.status).toBe(2);
     expect(rel.stderr).toMatch(/pause file path 'pause\.json' is not absolute/);
     for (const [label, doc] of [['hooks null', '{"hooks": null}'], ['PreToolUse not a list', '{"hooks": {"PreToolUse": {}}}'], ['group not an object', '{"hooks": {"PreToolUse": [1]}}'], ['hook not an object', '{"hooks": {"PreToolUse": [{"hooks": [1]}]}}'], ['hook text not an object', '{"hooks": {"PreToolUse": [{"hooks": ["x"]}]}}'], ['command not a string', '{"hooks": {"PreToolUse": [{"hooks": [{"command": 5}]}]}}'], ['command 0', '{"hooks": {"PreToolUse": [{"hooks": [{"command": 0}]}]}}'], ['command false', '{"hooks": {"PreToolUse": [{"hooks": [{"command": false}]}]}}'], ['command null', '{"hooks": {"PreToolUse": [{"hooks": [{"command": null}]}]}}'], ['top level not an object', '[]']]) {
       writeFileSync(f.settings, doc, 'utf8');
       for (const action of ['check', 'add', 'remove']) {
-        const r = tool(f, action);
+        const r = await tool(f, action);
         expect(r.status, `${label}, ${action}: ${r.stdout}${r.stderr}`).toBe(2);
         expect(r.stderr, `${label}, ${action}: an error message, not a traceback`).not.toMatch(/Traceback/);
       }
@@ -1033,37 +995,37 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     }
   });
 
-  it('settings path: --settings, then settings_file of the configuration, then CLAUDE_CONFIG_DIR, then the home directory; an unreadable file is an error, not a write', () => {
+  it('settings path: --settings, then settings_file of the configuration, then CLAUDE_CONFIG_DIR, then the home directory; an unreadable file is an error, not a write', async () => {
     const f = fixture('settings-path', { config: {} });
     const target = join(f.dir, 'from-config.json');
     writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: target }), 'utf8');
     writeFileSync(target, JSON.stringify(base(), null, 2) + '\n', 'utf8');
-    const viaConfig = runSync(SETTINGS_TOOL, ['check', '--config', f.cfg]);
+    const viaConfig = await runScript(SETTINGS_TOOL, ['check', '--config', f.cfg]);
     expect(viaConfig.status).toBe(1);
     expect(viaConfig.stdout).toMatch(/from-config\.json: 0 entry/);
 
     writeFileSync(join(CONFIG_DIR, 'settings.json'), JSON.stringify(base(), null, 2) + '\n', 'utf8');
-    const viaEnv = runSync(SETTINGS_TOOL, ['check']);
+    const viaEnv = await runScript(SETTINGS_TOOL, ['check']);
     expect(viaEnv.stdout).toContain(join(CONFIG_DIR, 'settings.json'));
     const home = join(f.dir, 'home');
     mkdirSync(join(home, '.claude'), { recursive: true });
     writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify(base(), null, 2) + '\n', 'utf8');
     const noConfigDir: NodeJS.ProcessEnv = { ...ENV, HOME: home, USERPROFILE: home };
     delete noConfigDir.CLAUDE_CONFIG_DIR;
-    const viaHome = runSync(SETTINGS_TOOL, ['check'], { env: noConfigDir });
+    const viaHome = await runScript(SETTINGS_TOOL, ['check'], { env: noConfigDir });
     expect(viaHome.stdout).toContain(join(home, '.claude', 'settings.json'));
 
     const broken = join(f.dir, 'broken.json');
     writeFileSync(broken, '{ nope', 'utf8');
-    const r = runSync(SETTINGS_TOOL, ['add', '--settings', broken, '--pause-file', f.pause, '--hook', HOOK]);
+    const r = await runScript(SETTINGS_TOOL, ['add', '--settings', broken, '--pause-file', f.pause, '--hook', HOOK]);
     expect(r.status).toBe(2);
     expect(readText(broken), 'unreadable settings are left alone').toBe('{ nope');
-    const noPause = runSync(SETTINGS_TOOL, ['add', '--settings', target]);
+    const noPause = await runScript(SETTINGS_TOOL, ['add', '--settings', target]);
     expect(noPause.status).toBe(2);
     expect(noPause.stderr).toMatch(/"pause_file" is not set/);
   });
 
-  it('add replaces in place an entry of this pause file whose scripts are in another directory, also one without the marker, and remove takes it away; an entry of another pause file is left alone', () => {
+  it('add replaces in place an entry of this pause file whose scripts are in another directory, also one without the marker, and remove takes it away; an entry of another pause file is left alone', async () => {
     const f = fixture('settings-moved-entry');
     const dir = join(f.dir, 'old install');
     mkdirSync(dir, { recursive: true });
@@ -1076,27 +1038,27 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     const only = (command: string) => write(f, { hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } });
     for (const [name, command] of Object.entries(forms(f.pause))) {
       only(command);
-      const check = tool(f, 'check');
+      const check = await tool(f, 'check');
       expect(check.status, `${name}: ${check.stdout}${check.stderr}`).toBe(0);
       expect(check.stdout, name).toMatch(/1 entry\/entries/);
-      expect(tool(f, 'add').status, name).toBe(0);
+      expect((await tool(f, 'add')).status, name).toBe(0);
       const pre = readJson(f.settings).hooks.PreToolUse;
       expect(pre, `${name}: replaced in place, no second entry`).toHaveLength(1);
       expect(pre[0].hooks[0].command, name).toBe(entryCommand(f));
       only(command);
-      expect(tool(f, 'remove').stdout, name).toMatch(/remove: done/);
+      expect((await tool(f, 'remove')).stdout, name).toMatch(/remove: done/);
       expect(readJson(f.settings).hooks ?? {}, name).toEqual({});
     }
     for (const [name, command] of Object.entries(forms(join(f.dir, 'pause-of-another-guard.json')))) {
       only(command);
-      expect(tool(f, 'check').status, `${name}: another pause file`).toBe(1);
-      expect(tool(f, 'add').status, name).toBe(0);
+      expect((await tool(f, 'check')).status, `${name}: another pause file`).toBe(1);
+      expect((await tool(f, 'add')).status, name).toBe(0);
       const pre = readJson(f.settings).hooks.PreToolUse;
       expect(pre.map((g: { hooks: Array<{ command: string }> }) => g.hooks[0].command), `${name}: the other entry stays`).toEqual([command, entryCommand(f)]);
     }
   });
 
-  it('check ends with status 1 and names the file when an entry of the guard runs a hook or an interpreter that is not there; add repairs it', () => {
+  it('check ends with status 1 and names the file when an entry of the guard runs a hook or an interpreter that is not there; add repairs it', async () => {
     const f = fixture('settings-missing-files');
     const gone = join(f.dir, 'gone', 'five-hour-guard-hook.py');
     const plain = join(f.dir, 'not-executable');
@@ -1109,18 +1071,18 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     ];
     for (const [command, message] of cases) {
       only(command);
-      const check = tool(f, 'check');
+      const check = await tool(f, 'check');
       expect(check.status, `${check.stdout}${check.stderr}`).toBe(1);
       expect(check.stdout).toMatch(/1 entry\/entries/);
       expect(check.stdout).toMatch(message);
-      expect(tool(f, 'add').status).toBe(0);
-      const repaired = tool(f, 'check');
+      expect((await tool(f, 'add')).status).toBe(0);
+      const repaired = await tool(f, 'check');
       expect(repaired.status, `${repaired.stdout}`).toBe(0);
       expect(repaired.stdout).not.toMatch(/holds nothing/);
     }
     for (const [hook, python] of [['hooks/five-hour-guard-hook.py', 'python3'], ['/nonexistent/$TOOLS/five-hour-guard-hook.py', '/nonexistent/${PY}/python3']]) {
       only(marked(hook, python));
-      const unknown = tool(f, 'check');
+      const unknown = await tool(f, 'check');
       expect(unknown.status, `${hook}: only the session knows what such a path names`).toBe(0);
       expect(unknown.stdout, hook).not.toMatch(/holds nothing/);
     }

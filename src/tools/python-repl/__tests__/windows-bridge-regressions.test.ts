@@ -64,7 +64,7 @@ function runBridgePythonRegressionScript(): Record<string, unknown> {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'omc-bridge-5715-'));
   const scriptPath = path.join(tmpDir, 'check.py');
   const script = [
-    'import importlib.util, json, signal, threading',
+    'import importlib.util, json, signal, threading, time',
     `spec = importlib.util.spec_from_file_location("gyoshu_bridge", ${JSON.stringify(bridgePath)})`,
     'mod = importlib.util.module_from_spec(spec)',
     'spec.loader.exec_module(mod)',
@@ -91,6 +91,16 @@ function runBridgePythonRegressionScript(): Record<string, unknown> {
     '    except BaseException:',
     '        race_ok = False',
     'results["raceOk"] = race_ok',
+    '',
+    '# A __str__ that outlives the limit runs after execution has ended, so it must not be interrupted.',
+    'class SlowStr(Exception):',
+    '    def __str__(self):',
+    '        time.sleep(2)',
+    '        return "slow"',
+    'ns["SlowStr"] = SlowStr',
+    'slow = mod.execute_code("keep = 7\\nraise SlowStr()", ns, timeout=1)',
+    'results["slowStrType"] = slow["exception_type"]',
+    'results["slowStrKeep"] = ns.get("keep")',
     '',
     '# Windows parent watchdog logic via an injected kernel32 shim.',
     'mod.PARENT_WATCH_INTERVAL_S = 0.001',
@@ -147,6 +157,8 @@ describe('gyoshu bridge Windows behavior (#5715)', () => {
     expect(results.afterStdout).toBe('42');
     expect(results.sigintRestored).toBe(true);
     expect(results.raceOk).toBe(true);
+    expect(results.slowStrType).toBe('SlowStr');
+    expect(results.slowStrKeep).toBe(7);
 
     expect(results.windowsExitDetected).toBe(true);
     expect(results.windowsOpenProcessArgs).toEqual([[0x00100000, 0, 4242]]);

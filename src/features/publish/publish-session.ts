@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { offRecordMarkerPath } from '../../../scripts/lib/off-record-gate.mjs';
 import { cloudflarePagesSettings, createCloudflarePagesProvider, publishSwitchOn } from '../../tools/artifact/cloudflare-pages.js';
@@ -50,8 +50,8 @@ export function sessionArtifactId(sessionId: string): string {
 
 /**
  * Renders one session to a static page and publishes it through the artifact core. Exit codes: 0 published or
- * recorded locally, 1 refused or failed, 2 not confirmed (nothing was sent). Without `--yes` the page is rendered and
- * checked by the same refusal as the publish, so both paths reach the same outcome.
+ * recorded locally, 1 refused or failed, 2 not confirmed (nothing was sent). Without `--yes` the page is rendered,
+ * checked by the same refusal as the publish (so both paths reach the same outcome) and kept for the user to read.
  */
 export async function publishSession(input: PublishSessionInput): Promise<PublishSessionResult> {
   if (!publishSwitchOn(input.env)) {
@@ -109,12 +109,18 @@ export async function publishSession(input: PublishSessionInput): Promise<Publis
     }
     // The refusal of the publish runs here too, before the consent: a page that would be refused is refused at once.
     collectArtifactFiles(dir);
+    const preview = join(stateDir, `publish-preview-${sessionArtifactId(input.sessionId)}`);
+    rmSync(preview, { recursive: true, force: true });
     if (!input.confirm) {
+      // The page stays, so the user can read what would become public. The next run for this session replaces or removes it.
+      renameSync(staging, preview);
+      staging = undefined;
       return {
         exitCode: 2,
         lines: [
           `Publish ${input.sessionId}: ${session.messages.length} message(s), ${masked.masks} masked.`,
           `Destination: ${destination}.`,
+          `Preview: ${join(preview, 'site', 'index.html')}`,
           'Masking recognizes known secret shapes and labels; review the messages before you consent.',
           'Anyone with the link can open the page. Re-run with --yes to publish.',
         ],
