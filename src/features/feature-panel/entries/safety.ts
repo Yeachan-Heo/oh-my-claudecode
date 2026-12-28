@@ -975,8 +975,15 @@ const group: GroupFile = {
     { kind: 'value', name: 'OMC_SESSION_START_CONTEXT_BUDGET', feature: 'session-start-context' },
     { kind: 'value', name: 'OMC_STALE_RUN_HOURS', feature: 'stale-run-watchdog' },
     { kind: 'value', name: 'OMC_SMITHERY_API_KEY', feature: 'mcp-registry' },
+    { kind: 'value', name: 'OMC_QQBOT_CLIENT_SECRET', feature: 'qqbot' },
+    { kind: 'value', name: 'OMC_QQBOT_HOME_CHANNEL', feature: 'qqbot' },
+    { kind: 'value', name: 'OMC_QQBOT_TOKEN_URL', feature: 'qqbot' },
   ],
   internal: [
+    {
+      name: 'OMC_TOOL_WORKER_SCRIPT',
+      reason: 'Path of another tool-worker bundle that src/tools/run-in-worker.ts:33 loads instead of the bundled one; the code comment says the tests use it, so users leave it unset.',
+    },
     {
       name: 'OMC_NETWORK_ACCESS',
       reason: 'Only written into the permissions snapshot of the team manifest (src/team/runtime-v2.ts); nothing reads it to allow or refuse a call.',

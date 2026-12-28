@@ -822,7 +822,7 @@ const features: FeatureEntry[] = [
     summary: 'Worker cap, default agent, worktrees and multiplexer for omc team; cost mode and timings are model hints.',
     switch: {
       kind: 'manual',
-      howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "defaultAgentType": "codex", "worktreeMode": "detached", "multiplexer": "herdr", "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Only the keys you change are needed. maxAgents: an integer from 1 to 20 (default 20); omc team reads it. defaultAgentType: a built-in provider or a custom provider name (default claude); omc team uses it when no worker spec is given (3 workers); a spec with only a count (N or N:role) starts claude workers. The project file cannot set it under OMC_TEAM_WORKER_PERMISSIONS=guarded or probe. worktreeMode: disabled or off (default: all workers share the leader checkout), detached (a detached worktree per worker) or branch or named (a branch omc-team/<team>/<worker> per worker); the leader checkout must be clean. OMC_TEAM_PR_FLOW=1 and auto-merge force branch mode. OMC_TEAM_WORKTREE_MODE overrides the config when it is set, even to an empty value. multiplexer: tmux (default) or herdr, which runs the worker panes and the leader session in Herdr; herdr needs the herdr binary, at HERDR_BIN_PATH when that is an absolute path, else on PATH. OMC_TEAM_MULTIPLEXER overrides the config when it is tmux or herdr; other values are ignored. costMode, monitorIntervalMs and shutdownTimeoutMs are instructions to the model in skills/team/SKILL.md; omc team does not read them.',
+      howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "defaultAgentType": "codex", "worktreeMode": "detached", "multiplexer": "herdr", "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Only the keys you change are needed. maxAgents: an integer from 1 to 20 (default 20); omc team reads it. defaultAgentType: a built-in provider or a custom provider name (default claude); omc team uses it when the spec names no agent type (no spec, N or N:role). The project file cannot set it under OMC_TEAM_WORKER_PERMISSIONS=guarded or probe. worktreeMode: disabled or off (default: all workers share the leader checkout), detached (a detached worktree per worker) or branch or named (a branch omc-team/<team>/<worker> per worker); the leader checkout must be clean. OMC_TEAM_PR_FLOW=1 and auto-merge force branch mode. OMC_TEAM_WORKTREE_MODE overrides the config when it is set, even to an empty value. multiplexer: tmux (default) or herdr, which runs the worker panes and the leader session in Herdr; herdr needs the herdr binary, at HERDR_BIN_PATH when that is an absolute path, else on PATH. OMC_TEAM_MULTIPLEXER overrides the config when it is tmux or herdr; other values are ignored. costMode, monitorIntervalMs and shutdownTimeoutMs are instructions to the model in skills/team/SKILL.md; omc team does not read them.',
     },
     whenUnset: { state: 'depends', note: 'The defaults apply: 20 workers, agent type claude, worktrees off, tmux, normal cost mode, 30 s between task-list reviews, 15 s shutdown wait.' },
     effects: [
@@ -1041,6 +1041,41 @@ const settings: SettingEntry[] = [
   },
   // council
   {
+    kind: 'value',
+    name: 'OMC_COUNCIL_CHAIR_FALLBACK_MAX',
+    feature: 'council',
+  },
+  {
+    kind: 'value',
+    name: 'OMC_COUNCIL_DIFF_BASE',
+    feature: 'council',
+  },
+  {
+    kind: 'value',
+    name: 'OMC_COUNCIL_MAX_PARALLEL',
+    feature: 'council',
+  },
+  {
+    kind: 'value',
+    name: 'OMC_COUNCIL_MAX_PARALLEL_CLAUDE',
+    feature: 'council',
+  },
+  {
+    kind: 'value',
+    name: 'OMC_COUNCIL_MAX_PARALLEL_CODEX',
+    feature: 'council',
+  },
+  {
+    kind: 'value',
+    name: 'OMC_COUNCIL_MAX_PARALLEL_GEMINI',
+    feature: 'council',
+  },
+  {
+    kind: 'value',
+    name: 'OMC_COUNCIL_PROVIDER_MAX_PARALLEL',
+    feature: 'council',
+  },
+  {
     kind: 'option',
     name: 'OMC_COUNCIL_PROVIDER_PROBE',
     feature: 'council',
@@ -1103,6 +1138,11 @@ const settings: SettingEntry[] = [
         text: 'An APPROVE answer without a verified quote is marked blind and rejected.',
       },
     ],
+  },
+  {
+    kind: 'value',
+    name: 'OMC_COUNCIL_ROSTER',
+    feature: 'council',
   },
   // file locks
   {
@@ -1223,6 +1263,12 @@ const settings: SettingEntry[] = [
     name: 'OMC_PERSISTENT_MODE_TIMEOUT_MS',
     feature: 'ralph-loop',
   },
+  // nextcloud talk
+  {
+    kind: 'value',
+    name: 'OMC_NEXTCLOUD_TALK_HOST',
+    feature: 'nextcloud-talk',
+  },
   // subagents and channel
   {
     kind: 'value',
@@ -1231,8 +1277,29 @@ const settings: SettingEntry[] = [
   },
   {
     kind: 'value',
+    name: 'OMC_TEAMS_APP_ID',
+    feature: 'teams',
+  },
+  {
+    kind: 'value',
     name: 'OMC_TEAMS_DELIVERY_MODE',
     feature: 'teams',
+  },
+  {
+    kind: 'option',
+    name: 'OMC_TEAMS_REQUIRE_MENTION',
+    feature: 'teams',
+    title: 'Require a mention in group messages',
+    summary: 'Group and channel messages count only when the bot is mentioned.',
+    switch: { kind: 'env', env: 'OMC_TEAMS_REQUIRE_MENTION', on: '1', off: '0', offAlso: ['false'] },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'removes-protection',
+        when: 'off',
+        text: 'Group and channel messages without a mention of the bot are accepted.',
+      },
+    ],
   },
   {
     kind: 'value',
@@ -1345,6 +1412,11 @@ const settings: SettingEntry[] = [
     effects: [],
   },
   {
+    kind: 'value',
+    name: 'OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS',
+    feature: 'team-runtime',
+  },
+  {
     kind: 'option',
     name: 'OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS',
     feature: 'team-runtime',
@@ -1378,6 +1450,16 @@ const settings: SettingEntry[] = [
   {
     kind: 'value',
     name: 'OMC_TEAM_SHELL_READY_TIMEOUT_MS',
+    feature: 'team-runtime',
+  },
+  {
+    kind: 'value',
+    name: 'OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS',
+    feature: 'team-runtime',
+  },
+  {
+    kind: 'value',
+    name: 'OMC_TEAM_START_ACK_TIMEOUT_MS',
     feature: 'team-runtime',
   },
   {
@@ -1462,6 +1544,11 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAM_WORKTREE_MODE',
     feature: 'team-runtime',
   },
+  {
+    kind: 'value',
+    name: 'OMC_TEAM_ROLE_OVERRIDES',
+    feature: 'team-routing',
+  },
   // omc-jsonc keys (config file values)
   {
     kind: 'value',
@@ -1539,6 +1626,34 @@ const internal: GroupFile['internal'] = [
   {
     name: 'OMC_PARALLEL_EXECUTION',
     reason: retiredReason('OMC_PARALLEL_EXECUTION'),
+  },
+  {
+    name: 'OMC_COORDINATOR_PROBE_STARTER',
+    reason: 'Overrides the program that the host probe scripts/coordinator-probe.mjs starts (default claude); a maintainer runs this probe by hand, and no feature of the panel covers it.',
+  },
+  {
+    name: 'OMC_LOCK_DEBUG',
+    reason: 'Prints each step of the mode state lock to stderr (src/lib/mode-state-io.ts), a diagnostic for maintainers; no feature of the panel owns it.',
+  },
+  {
+    name: 'OMC_MESSAGE_REF',
+    reason: 'Opt-in switch that resolves #<id> message references in the prompt hook (scripts/skill-injector.mjs); no feature of the panel covers message references.',
+  },
+  {
+    name: 'OMC_TEAM_LEADER_MAX_NUDGE_COUNT',
+    reason: 'Read by maybeNudgeLeader in src/hooks/team-leader-nudge-hook.ts, which src/team/index.ts exports for programs; no command or hook calls it.',
+  },
+  {
+    name: 'OMC_TEAM_LEADER_NUDGE_COOLDOWN_MS',
+    reason: 'Read by maybeNudgeLeader in src/hooks/team-leader-nudge-hook.ts, which src/team/index.ts exports for programs; no command or hook calls it.',
+  },
+  {
+    name: 'OMC_TEAM_LEADER_STALE_MS',
+    reason: 'Read by checkLeaderStaleness in src/hooks/team-leader-nudge-hook.ts, which src/team/index.ts exports for programs; no command or hook calls it.',
+  },
+  {
+    name: 'OMC_TEAM_SCALING_ENABLED',
+    reason: 'Gate of scaleUp and scaleDown in src/team/scaling.ts; src/team/index.ts exports both for programs, and no command or hook calls them.',
   },
 ];
 

@@ -735,6 +735,13 @@ const file: GroupFile = {
       name: 'omc-jsonc:keywordDetector.disabled',
       feature: 'keyword-routing',
     },
+    { kind: 'value', name: 'OMC_NEXTCLOUD_TALK_PORT', feature: 'nextcloud-talk' },
+    { kind: 'value', name: 'OMC_NEXTCLOUD_TALK_ROOM', feature: 'nextcloud-talk' },
+    { kind: 'value', name: 'OMC_NEXTCLOUD_TALK_SECRET', feature: 'nextcloud-talk' },
+    { kind: 'value', name: 'OMC_NOSTR_HOME_CHANNEL', feature: 'nostr' },
+    { kind: 'value', name: 'OMC_READ_BUDGET_MAX_BYTES', feature: 'read-budget' },
+    { kind: 'value', name: 'OMC_READ_BUDGET_MAX_LINES', feature: 'read-budget' },
+    { kind: 'value', name: 'OMC_TASK_EVENTS_HEARTBEAT_MS', feature: 'task-journal' },
   ],
   internal: [
     {

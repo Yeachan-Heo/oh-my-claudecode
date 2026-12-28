@@ -1117,6 +1117,28 @@ const group: GroupFile = {
       feature: 'channel',
     },
     {
+      kind: 'value',
+      name: 'OMC_CHANNEL_GROUP_ADMINS',
+      feature: 'channel',
+    },
+    {
+      kind: 'option',
+      name: 'OMC_CHANNEL_GROUP_PERSONA',
+      feature: 'channel',
+      title: 'Group chats as one persona',
+      summary: 'Answer each chat as one persona with no tools, and start each turn with the sender name.',
+      // notifications/group-persona.ts groupPersonaEnabled: OMC_CHANNEL_GROUP_PERSONA === "1"
+      switch: { kind: 'env', env: 'OMC_CHANNEL_GROUP_PERSONA', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'Each chat turn starts with [<sender>], and the persona reads no project, user or local settings.',
+        },
+      ],
+    },
+    {
       kind: 'option',
       name: 'OMC_CHANNEL_MEDIA',
       feature: 'reply-enabled',
@@ -1209,6 +1231,36 @@ const group: GroupFile = {
       feature: 'feishu',
     },
     {
+      kind: 'value',
+      name: 'OMC_FEISHU_APP_ID',
+      feature: 'feishu',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_FEISHU_APP_SECRET',
+      feature: 'feishu',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_FEISHU_AUTHORIZED_OPEN_IDS',
+      feature: 'feishu',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_FEISHU_CHAT_ID',
+      feature: 'feishu',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_FEISHU_STEWARD_APP_ID',
+      feature: 'feishu',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_FEISHU_STEWARD_APP_SECRET',
+      feature: 'feishu',
+    },
+    {
       kind: 'option',
       name: 'OMC_FEISHU_PROVIDER',
       feature: 'feishu',
@@ -1277,6 +1329,11 @@ const group: GroupFile = {
     },
     {
       kind: 'value',
+      name: 'OMC_OBSERVER_SLACK_CHANNELS',
+      feature: 'observer',
+    },
+    {
+      kind: 'value',
       name: 'OMC_OBSERVER_MAX_CALLS',
       feature: 'observations',
     },
@@ -1320,6 +1377,26 @@ const group: GroupFile = {
       kind: 'value',
       name: 'OMC_PRESENCE_PROFILE_AWAY',
       feature: 'notify',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_REPLY_DISCORD_USER_IDS',
+      feature: 'reply-enabled',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_REPLY_POLL_INTERVAL_MS',
+      feature: 'reply-enabled',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_REPLY_RATE_LIMIT',
+      feature: 'reply-enabled',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_REPLY_SLACK_USER_IDS',
+      feature: 'reply-enabled',
     },
     {
       kind: 'option',
@@ -1407,14 +1484,108 @@ const group: GroupFile = {
     },
     {
       kind: 'value',
+      name: 'OMC_CURSOR_DEFAULT_MODEL',
+      feature: 'external-models',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL',
+      feature: 'external-models',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL',
+      feature: 'external-models',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_EXTERNAL_MODELS_DEFAULT_GEMINI_MODEL',
+      feature: 'external-models',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL',
+      feature: 'external-models',
+    },
+    {
+      kind: 'value',
       name: 'OMC_DELIVERY_CHECK_TIMEOUT_S',
       feature: 'delivery-check',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_CLICKCLACK_WORKSPACE',
+      feature: 'clickclack',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_DISCORD_MENTION',
+      feature: 'discord',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_DISCORD_NOTIFIER_BOT_TOKEN',
+      feature: 'discord',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_DISCORD_NOTIFIER_CHANNEL',
+      feature: 'discord',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_DISCORD_WEBHOOK_URL',
+      feature: 'discord',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SLACK_APP_TOKEN',
+      feature: 'slack',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SLACK_BOT_CHANNEL',
+      feature: 'slack',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SLACK_BOT_TOKEN',
+      feature: 'slack',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SLACK_MENTION',
+      feature: 'slack',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SLACK_WEBHOOK_URL',
+      feature: 'slack',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN',
+      feature: 'telegram',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TELEGRAM_NOTIFIER_CHAT_ID',
+      feature: 'telegram',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TELEGRAM_NOTIFIER_UID',
+      feature: 'telegram',
     },
   ],
   internal: [
     {
       name: 'OMC_BRIDGE_SCRIPT',
       reason: 'Path override that the MCP server context sets; without it the bridge is found next to the package.',
+    },
+    {
+      name: 'OMC_DAILY_CHAIN_LIMIT',
+      reason: 'The daily cap on chain links, read in src/hooks/session-end/guardrails.ts (dailyChainLimit) and used by the factory listener in src/factory/listener.ts; no panel feature starts a factory chain, so it has no switch to sit under.',
     },
   ],
 };

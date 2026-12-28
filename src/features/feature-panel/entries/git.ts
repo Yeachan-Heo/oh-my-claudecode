@@ -642,6 +642,31 @@ const file: GroupFile = {
       name: 'OMC_USER_TIMEZONE',
       feature: 'time-envelope',
     },
+    {
+      kind: 'value',
+      name: 'OMC_REVIEW_APPROACH_ROUNDS',
+      feature: 'review-rounds',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_REVIEW_NAV_GLOBS',
+      feature: 'review-rounds',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SYNOLOGY_CHAT_WEBHOOK_URL',
+      feature: 'synology-chat',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TLON_SHIP',
+      feature: 'tlon',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TLON_TARGET',
+      feature: 'tlon',
+    },
   ],
   internal: [
     {

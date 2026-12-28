@@ -841,6 +841,8 @@ const file: GroupFile = {
     { kind: 'value', name: 'omc-jsonc:routing.tierModels.LOW', feature: 'team-routing' },
     { kind: 'value', name: 'omc-jsonc:routing.tierModels.MEDIUM', feature: 'team-routing' },
     { kind: 'value', name: 'omc-jsonc:verifyPr.assetsRepo', feature: 'enable-verify-pr' },
+    { kind: 'value', name: 'OMC_VERIFY_ASSETS_REPO', feature: 'enable-verify-pr' },
+    { kind: 'value', name: 'OMC_VERIFY_ASSETS_BRANCH', feature: 'enable-verify-pr' },
     {
       kind: 'option',
       name: 'omc-jsonc:autopilot.skipQa',
@@ -953,10 +955,22 @@ const file: GroupFile = {
     { kind: 'value', name: 'omc-jsonc:guards.factcheck.enforce_cwd_parity_in_quick', feature: 'guards-factcheck' },
     { kind: 'value', name: 'omc-jsonc:guards.factcheck.warn_on_unverified_gates', feature: 'guards-factcheck' },
     { kind: 'value', name: 'omc-jsonc:guards.factcheck.warn_on_unverified_gates_when_no_source_files', feature: 'guards-factcheck' },
+    { kind: 'value', name: 'OMC_WORKSPACE', feature: 'guards-factcheck' },
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.haiku', feature: 'routing-force-inherit' },
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.sonnet', feature: 'routing-force-inherit' },
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.opus', feature: 'routing-force-inherit' },
     { kind: 'value', name: 'omc-jsonc:routing.modelAliases.fable', feature: 'routing-force-inherit' },
+    // HUD (feature hud).
+    {
+      kind: 'option',
+      name: 'OMC_HUD_DISABLE_NPM_FALLBACK',
+      feature: 'hud',
+      title: 'Stop the npm HUD fallback',
+      summary: 'Stops the HUD wrapper from loading the npm HUD package when the other HUD paths fail.',
+      switch: { kind: 'env', env: 'OMC_HUD_DISABLE_NPM_FALLBACK', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [],
+    },
   ],
   internal: [
     {
@@ -986,6 +1000,14 @@ const file: GroupFile = {
     { name: 'omc-jsonc:startupCodebaseMap.maxDepth', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: 4 (src/config/loader.ts).' },
     { name: 'omc-jsonc:startupCodebaseMap.maxFiles', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: 200 (src/config/loader.ts).' },
     { name: 'omc-jsonc:startupCodebaseMap.skipSymlinks', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: false (src/hooks/agents-overlay.ts).' },
+    {
+      name: 'OMC_WHATSAPP_CLOUD_VERIFY_TOKEN',
+      reason: 'Token that Meta sends back when it subscribes the webhook; src/notifications/platforms/whatsapp-cloud.ts checks it and requires it to start the listener, and it is a credential typed by hand, with no WhatsApp Cloud feature in the panel to show it under.',
+    },
+    {
+      name: 'OMC_WHATSAPP_CLOUD_WABA_ID',
+      reason: 'WhatsApp Business account id that src/notifications/platforms/whatsapp-cloud.ts uses to skip inbound entries of other accounts and requires to start the listener; it is set by hand, with no WhatsApp Cloud feature in the panel to show it under.',
+    },
   ],
 };
 

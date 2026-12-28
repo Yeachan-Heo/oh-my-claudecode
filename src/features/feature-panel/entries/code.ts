@@ -638,6 +638,21 @@ const file: GroupFile = {
       name: 'OMC_TERM_SESSION',
       feature: 'term-prompt',
     },
+    {
+      kind: 'value',
+      name: 'OMC_LSP_CONTAINER_ID',
+      feature: 'lsp-tools',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SYNOLOGY_CHAT_PORT',
+      feature: 'synology-chat',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_SYNOLOGY_CHAT_TOKEN',
+      feature: 'synology-chat',
+    },
   ],
   internal: [
     {
@@ -667,6 +682,10 @@ const file: GroupFile = {
     {
       name: 'OMC_TEST_SQLITE_NO_FTS5',
       reason: 'Test hook: read only when NODE_ENV is test, to simulate an SQLite build without FTS5.',
+    },
+    {
+      name: 'OMC_REPAIR_PLUGIN_CACHE_PLATFORM',
+      reason: 'Overrides the platform that scripts/repair-plugin-cache.mjs (line 194) writes into hooks.json during a repair; the default is the running OS, and no feature covers it.',
     },
   ],
 };

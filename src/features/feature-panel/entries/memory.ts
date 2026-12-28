@@ -777,6 +777,9 @@ const memory: GroupFile = {
     { kind: 'value', name: 'OMC_SEMANTIC_API_KEY', feature: 'semantic-index' },
     { kind: 'value', name: 'OMC_ANTIGRAVITY_DEFAULT_MODEL', feature: 'provider-model-catalog' },
     { kind: 'value', name: 'OMC_ASK_ADVISOR_SCRIPT', feature: 'advisor' },
+    { kind: 'value', name: 'OMC_CLICKCLACK_HOME_CHANNEL', feature: 'clickclack' },
+    { kind: 'value', name: 'OMC_CLICKCLACK_TOKEN', feature: 'clickclack' },
+    { kind: 'value', name: 'OMC_CLICKCLACK_URL', feature: 'clickclack' },
     {
       kind: 'option',
       name: 'OMC_ALIAS_WARNINGS_DISABLED',
@@ -789,6 +792,26 @@ const memory: GroupFile = {
         howTo: 'Set OMC_ALIAS_WARNINGS=0 in the shell or settings.json (OMC_QUIET=1 also hides them).',
       },
       whenUnset: { state: 'off' },
+      effects: [],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_ALIAS_WARNINGS',
+      feature: 'alias-resolver',
+      title: 'Show alias warnings',
+      summary: 'Notice for a prompt that starts with an old workflow alias; 0 hides it, and OMC_QUIET hides it too.',
+      switch: {
+        kind: 'env',
+        env: 'OMC_ALIAS_WARNINGS',
+        on: '1',
+        off: '0',
+        onAlso: ['true', 'on', 'enabled', 'yes'],
+        offAlso: ['false', 'off', 'disabled', 'no'],
+      },
+      whenUnset: {
+        state: 'depends',
+        note: 'Shown, unless OMC_QUIET is set to 1 or more or OMC_ALIAS_WARNINGS_DISABLED is 1.',
+      },
       effects: [],
     },
   ],
@@ -820,6 +843,18 @@ const memory: GroupFile = {
     {
       name: 'OMC_ASK_ARTIFACT_JSON',
       reason: 'Set to 1 by extragoal and the refine judges for their own advisor runs (src/cli/commands/extragoal.ts).',
+    },
+    {
+      name: 'OMC_ALIAS_WARNING_OPT_OUT',
+      reason: 'Older name of OMC_ALIAS_WARNINGS, read only when that is unset; 1 hides the alias warnings, the opposite of OMC_ALIAS_WARNINGS=1 (src/workflow/alias-resolver.ts:118-128).',
+    },
+    {
+      name: 'OMC_ALIAS_NO_WARNING',
+      reason: 'Legacy name of OMC_ALIAS_WARNINGS, read only when that and OMC_ALIAS_WARNING_OPT_OUT are unset; 1 hides the alias warnings, the opposite of OMC_ALIAS_WARNINGS=1 (src/workflow/alias-resolver.ts:118-128).',
+    },
+    {
+      name: 'OMC_APPROVAL_MODE',
+      reason: 'Written only into the permissions snapshot of the team manifest (src/team/runtime-v2.ts:9504); no code reads that field, so it does not set the approval mode.',
     },
   ],
 };

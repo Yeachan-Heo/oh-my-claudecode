@@ -179,8 +179,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_JEV_LOCAL_BACKEND` | _(unset)_ | Base URL of the OpenAI-compatible engine for the local Jev server (`node scripts/jev-local-server.mjs --port <N>`). Required to start it. See [Local engine on loopback](JEV.md#local-engine-on-loopback). |
 | `OMC_JEV_LOCAL_MODEL` | `gemma3:1b` | Model the local Jev server asks the engine for. |
 | `OMC_ALIAS_WARNINGS` | on (unset) | Set to `0` to stop the warning about a workflow alias. `OMC_QUIET=1` also hides it. |
-| `OMC_ALIAS_WARNING_OPT_OUT` | _(unset)_ | Older name of the `OMC_ALIAS_WARNINGS` opt-out, same values. Read only when `OMC_ALIAS_WARNINGS` is unset. |
-| `OMC_ALIAS_NO_WARNING` | _(unset)_ | Another older name of the same opt-out. Read last: only when `OMC_ALIAS_WARNINGS` and `OMC_ALIAS_WARNING_OPT_OUT` are both unset. |
+| `OMC_ALIAS_WARNING_OPT_OUT` | _(unset)_ | Older opt-out name with the opposite values: set to `1` (also `true`, `on`, `yes`, `enabled`) to hide the alias warnings. Read only when `OMC_ALIAS_WARNINGS` is unset. |
+| `OMC_ALIAS_NO_WARNING` | _(unset)_ | Older opt-out name with the opposite values: set to `1` (also `true`, `on`, `yes`, `enabled`) to hide the alias warnings. Read only when `OMC_ALIAS_WARNINGS` and `OMC_ALIAS_WARNING_OPT_OUT` are unset. |
 | `OMC_ALIAS_WARNINGS_DISABLED` | _(unset)_ | Set to `1` to hide the workflow alias warnings. |
 | `OMC_DISABLE_ALIAS_RESOLVER` | _(unset)_ | Set to `1` to turn workflow alias resolution off. |
 | `OMC_QUIET` | _(unset)_ | Set to `1` to hide the hook hints after tool calls and the alias warnings. Set to `2` to also hide the hints about agents and tasks. |
@@ -188,8 +188,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_NETWORK_ACCESS` | `0` | Recorded only: `1` is copied as `network_access: true` into the permissions snapshot of the team manifest. |
 | `OMC_BROWSER_PROFILE` | `omc` | Browser profile the browser MCP uses when `--profile` is not given. Profiles are declared under `browser.profiles`. |
 | `OMC_CADENCE_HINT` | `0` | Set to `1` to add the long-task cadence hint to persistent mode. |
-| `OMC_CHANNELS_OPS` | `0` | Set to `1` to keep the directory of chats and people the reply listener has seen. |
-| `OMC_CLI_SKIP_PARSE` | _(unset)_ | When set to a non-empty value, the CLI does not apply the `env` block of `settings.json` at startup. |
+| `OMC_CHANNELS_OPS` | `0` | Set to `1` to turn on the channel operations: a queued, retried injection of replies with dead letters, the directory of chats and people, `omc channel status`, `dead-letters` and `directory`, and listener exit when every platform refuses its credentials. |
 | `OMC_CODEX_DISCOVERY` | `0` | Set to `1` to ask the Codex app server for its model list during provider checks and `omc config --validate`. |
 | `OMC_CODEX_DISCOVERY_TIMEOUT_MS` | `10000` | Time limit of one Codex model discovery in milliseconds. Non-integer or non-positive values use the default. |
 | `OMC_COOKIE_EXPORT` | `0` | Set to `1` to allow `scripts/cookie-export.mjs`. Otherwise it refuses to run. |
@@ -213,7 +212,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_DISCORD_NOTIFIER_BOT_TOKEN` | _(unset)_ | Discord bot token for notifications. Alternative to `OMC_DISCORD_WEBHOOK_URL`. |
 | `OMC_DISCORD_NOTIFIER_CHANNEL` | _(unset)_ | Discord channel ID for the bot notifier. |
 | `OMC_DISCORD_WEBHOOK_URL` | _(unset)_ | Discord incoming webhook URL for notifications. |
-| `OMC_ENDPOINT_PROFILES_FILE` | `endpoints.jsonc` in the config directory | Path of the endpoint profile registry. |
+| `OMC_ENDPOINT_PROFILES_FILE` | `$XDG_CONFIG_HOME/claude-omc/endpoints.jsonc`, usually `~/.config/claude-omc/endpoints.jsonc` | Path of the endpoint profile registry. |
 | `OMC_ESCALATION` | `0` | Set to `1` to show the open escalations of the project at session start. |
 | `OMC_EXTERNAL_MODELS_DEFAULT_PROVIDER` | _(unset)_ | Default external provider: `codex`, `gemini` or `antigravity`. Other values are ignored. |
 | `OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL` | _(unset)_ | Default model for the Codex provider. |
@@ -231,7 +230,6 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_FEISHU_CONSUME` | `0` | Set to `1` to read Lark events (messages and card clicks) in the reply listener. Needs `OMC_FEISHU_PROVIDER=1`. |
 | `OMC_FEISHU_STEWARD_APP_ID` | _(unset)_ | Steward app ID for review notifications. Set together with `OMC_FEISHU_STEWARD_APP_SECRET`, or neither. |
 | `OMC_FEISHU_STEWARD_APP_SECRET` | _(unset)_ | Steward app secret. Set together with `OMC_FEISHU_STEWARD_APP_ID`, or neither. |
-| `OMC_FLEET_GH_TOKEN` | _(unset)_ | Token that the generated PR fleet ingest script uses for `gh`. |
 | `OMC_FOLLOW_THROUGH` | `0` | Set to `1` to turn on the commitment ledger, which records the owner's promises from authorized private conversations. |
 | `OMC_HOOK_CONFIG` | `omc_config.hook.json` in the Claude config directory | Path of the hook notification config file. |
 | `OMC_HUD_DISABLE_NPM_FALLBACK` | _(unset)_ | Set to `1` to stop the HUD wrapper from falling back to the npm package. |
@@ -284,7 +282,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_RUNTIME_CLI_PATH` | _(resolved from the package)_ | Path of the team runtime CLI, used instead of the resolved one. |
 | `OMC_SKILL_CURATOR` | _(unset)_ | Set to `1` to turn on the skill curator. With it off, no skill usage is recorded. |
 | `OMC_SLACK_BOT_TOKEN` | _(unset)_ | Slack bot token for the Slack bot notifier. |
-| `OMC_SLACK_APP_TOKEN` | _(unset)_ | Slack app-level token for the Slack bot notifier. |
+| `OMC_SLACK_APP_TOKEN` | _(unset)_ | Slack app-level token for receiving Slack replies (Socket Mode). |
 | `OMC_SLACK_BOT_CHANNEL` | _(unset)_ | Slack channel ID for the Slack bot notifier. |
 | `OMC_SLACK_MENTION` | _(unset)_ | Mention text added to Slack notifications. The value is validated before use. |
 | `OMC_SLACK_WEBHOOK_URL` | _(unset)_ | Slack incoming webhook URL for notifications. |
@@ -295,9 +293,9 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TASK_EVENTS_HEARTBEAT_MS` | `20000` | Heartbeat interval of the task events stream in milliseconds. |
 | `OMC_TEAM_ALLOW_KILL_CURRENT_SESSION` | `0` | Set to `1` to let a team cleanup end the tmux session you work in. |
 | `OMC_TEAM_AUTO_INTERRUPT_RETRY` | `1` | Set to `0` to turn off resending a message that stayed unsent after a busy pane became ready. |
-| `OMC_TEAM_LEADER_STALE_MS` | `120000` | Staleness threshold of the team leader in milliseconds. Accepted: 10000 to 600000; other values use the default. |
-| `OMC_TEAM_LEADER_NUDGE_COOLDOWN_MS` | `60000` | Minimum time between two team leader nudges in milliseconds. Accepted: 5000 to 600000. |
-| `OMC_TEAM_LEADER_MAX_NUDGE_COUNT` | `5` | Maximum number of team leader nudges. Accepted: 1 to 100. |
+| `OMC_TEAM_LEADER_STALE_MS` | `120000` | Staleness threshold of the team leader in milliseconds. Accepted: 10000 to 600000; other values use the default. Read only by functions the npm package exports; no OMC command or hook calls them. |
+| `OMC_TEAM_LEADER_NUDGE_COOLDOWN_MS` | `60000` | Minimum time between two team leader nudges in milliseconds. Accepted: 5000 to 600000. Read only by functions the npm package exports; no OMC command or hook calls them. |
+| `OMC_TEAM_LEADER_MAX_NUDGE_COUNT` | `5` | Maximum number of team leader nudges. Accepted: 1 to 100. Read only by functions the npm package exports; no OMC command or hook calls them. |
 | `OMC_TEAM_NO_RC` | `0` | Set to `1` to start worker panes without the shell start file. |
 | `OMC_TEAM_ROLE_OVERRIDES` | _(unset)_ | JSON object with team role routing overrides. Invalid JSON is ignored with a warning. |
 | `OMC_TEAMS_AUTO_MERGE` | `0` | Set to `1` to merge each worker's edits into the current branch while the team runs. `main` and `master` are refused. |
@@ -319,12 +317,12 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TWITCH_TOKEN` | _(unset)_ | Twitch OAuth token. The `oauth:` prefix is removed. |
 | `OMC_TWITCH_NICK` | _(unset)_ | Twitch bot login, lower-cased. |
 | `OMC_TWITCH_HOST` | `irc.chat.twitch.tv` | Twitch IRC host. |
-| `OMC_TWITCH_PORT` | _(adapter default)_ | Twitch IRC port. |
+| `OMC_TWITCH_PORT` | `6697` | Twitch IRC port. |
 | `OMC_ULTRAGOAL_BOUNDARY_REVIEW` | `0` | Set to `1` to require reviewer records at every complete ultragoal checkpoint, not only the final one. |
 | `OMC_ULTRAGOAL_INSPECT` | `0` | Set to `1` to enable `omc ultragoal inspect`, a read-only check of `goals.json` against `ledger.jsonl`. |
-| `OMC_ULTRAGOAL_STRICT_REVIEWERS` | _(unset)_ | A non-empty value turns on the strict reviewer gate of the ultragoal review. |
-| `OMC_VERIFY_ASSETS_REPO` | _(unset)_ | Repository that holds the `omc verify-pr` evidence assets. Overrides the user config; needs `OMC_VERIFY_ASSETS_BRANCH` too. |
-| `OMC_VERIFY_ASSETS_BRANCH` | _(unset)_ | Branch of the evidence repository. Overrides the user config; needs `OMC_VERIFY_ASSETS_REPO` too. |
+| `OMC_ULTRAGOAL_STRICT_REVIEWERS` | _(unset)_ | Comma-separated reviewer roles the strict gate requires: `code-reviewer`, `architect`, `critic` (default `code-reviewer,architect`). It does not turn the gate on (`OMC_ULTRAGOAL_STRICT_GATE=1` does); a non-empty value also guards `review-records.jsonl` against direct writes. |
+| `OMC_VERIFY_ASSETS_REPO` | _(unset)_ | Overrides `verifyPr.assetsRepo` of the user config. A target needs both a repository and a branch, from the variables or the config. |
+| `OMC_VERIFY_ASSETS_BRANCH` | _(unset)_ | Overrides `verifyPr.assetsBranch` of the user config. A target needs both a repository and a branch, from the variables or the config. |
 | `OMC_ZALO_BOT_TOKEN` | _(unset)_ | Zalo Bot token. |
 | `OMC_ZALO_BOT_SECRET` | _(unset)_ | Secret compared with the `X-Bot-Api-Secret-Token` header of inbound webhooks. |
 | `OMC_ZALO_BOT_HOST` | `127.0.0.1` | Address the Zalo Bot webhook listens on. |
@@ -334,7 +332,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_REPAIR_PLUGIN_CACHE_PLATFORM` | `process.platform` | Platform used when `scripts/repair-plugin-cache.mjs` patches `hooks.json`. |
 | `OMC_COORDINATOR_PROBE_STARTER` | `claude` | Command that `scripts/coordinator-probe.mjs` starts. |
 | `OMC_PRE_TOOL_ADVISORY_COOLDOWN_MS` | `300000` | Cooldown between repeated pre-tool advisories in milliseconds. Non-negative integer. |
-| `OMC_THINKING_VALIDATOR_CURRENT_FAMILIES` | `0` | Set to `1` to let the thinking-block validator treat the 5.x, haiku and fable model families as accepting synthetic thinking blocks. Off by default because the API behaviour for them is not confirmed. |
+| `OMC_THINKING_VALIDATOR_CURRENT_FAMILIES` | `0` | Set to `1` to let the thinking-block validator treat the 5.x, haiku and fable model families as accepting synthetic thinking blocks. Off by default because the API behaviour for them is not confirmed. Read only by functions the npm package exports; no OMC command or hook calls them. |
 | `OMC_CLICKCLACK_URL` | _(unset)_ | Base URL of the ClickClack server. Its realtime socket carries the inbound messages. |
 | `OMC_CLICKCLACK_TOKEN` | _(unset)_ | ClickClack API token. |
 | `OMC_CLICKCLACK_WORKSPACE` | _(unset)_ | ClickClack workspace whose messages the adapter receives. |
@@ -1269,7 +1267,7 @@ omc memory sync-status [--json]
 - Each element is one Markdown file with its content SHA-256, its source trace and its update time; the bundle has an index per folder, a corpus digest and a `complete` flag.
 - A skill under a symbolic link is not read from the disk: an export over an earlier bundle, or a sync push, carries it from that bundle while the link's target still holds its file. A skill whose file is gone from the target (a missing file, or a folder on the way that is missing) leaves the bundle; a file whose status cannot be read for another reason keeps its copy. With a broken or looping link all of them stay. For a link to a skill file, the links are followed to the first target that is not a link, and the link is broken only when the folder of that target is gone or when the chain loops. A sync push reads the device folder as an earlier bundle only while a skill folder holds a link; an export reads its folder for the bundle id either way. An entry of the earlier bundle that cannot be read (a broken link, a file without read permission) is skipped with a warning that names its path, and the export or push goes on; when the new bundle does not hold its path (a concept file, an index or the log), the entry is removed from the bundle and the warning says so. A skill in it that cannot be parsed is skipped and removed from the bundle, with a warning that names its path. A bundle file whose frontmatter line ends with CRLF (a file checked out with CRLF line endings) is read as its LF text, so its digest matches the export; a file whose frontmatter ends with LF keeps its bytes, so a CRLF body from its source comes back unchanged. Under git `autocrlf` a body that had CRLF in its source is stored with LF and reads back as LF; an import then rewrites that skill or note.
 - Secrets are masked on export. An import lints first (critical issues refuse the bundle), then writes only the elements that differ. An element is compared with its live copy masked as a whole, never line by line. A live element whose masked form is the bundle's stays as it is. A live element that holds a secret or a private block (a private block may span lines) and that the bundle changes also stays as it is: the bundle's version is written to `state/memory-sync/conflicts/` and the import warns with the element's name, for a plain `import` as for `sync`. A live element with neither is replaced by the bundle's version. A wiki page that is already there keeps its lifecycle state (`lifecycle`, `superseded_by`, `supersedes`, `valid_from`, `valid_until`, `lifecycle_at`, `lifecycle_reason`) unless the bundle has a newer `lifecycle_at`, so a bundle made before a supersede or a withdraw does not bring the page back. Every lifecycle operation, undo too, gives each page whose state it changes a newer `lifecycle_at`, so a newer state also removes the fields it no longer has; a state field edited by hand without a new `lifecycle_at` does not reach a page that is already there. The page `revision` (`OMC_WIKI_HISTORY=1`) counts the writes of one device and is not compared, by the import or by `sync`. An imported skill or notepad file takes the bundle's `updated` as its modification time.
-- `--prune` removes elements that an earlier import of the same bundle wrote and the bundle no longer has. It is refused when the bundle is not complete or its digest does not match its files. An element that cannot be read, and a file that is the same file as one the bundle still holds under another name, stays in place with a warning. A skill the bundle moves to another location keeps its old file, which a later prune does not remove.
+- `--prune` removes elements that an earlier import of the same bundle wrote and the bundle no longer has. It is refused when the bundle is not complete or its digest does not match its files. An element that cannot be read, and a file that is the same file as one the bundle still holds under another name, stays in place with a warning. A skill the bundle moves to another location keeps its old file, which a later prune does not remove. A skill whose location differs from a bundle location only in letter case stays in place with a warning, also with `--prune`.
 - `sync` pulls the other devices' bundles and then pushes this device's bundle. The folder is synchronised by your own tool. The sync remembers, for each device folder, the version that folder held at its last pull. For each element it compares that remembered version, the local version now and the folder's version: a folder version equal to the local one or to the remembered one changes nothing; a local version equal to the remembered one takes the folder's version, unless the folder's version is older than the local one (the local version then stays and the folder's version goes to `conflicts/`); otherwise both sides changed, the strictly newer `updated` time wins (an equal time takes the folder's version), and the other version is kept in `state/memory-sync/conflicts/`; an equal time with a local version that equals the remembered one keeps the local text there too. A skill whose location goes through a symbolic link on this device (the skill folder, a folder above it, or the skill file) keeps the folder's text once in `conflicts/`, unless the local element already has that text. When a device's version replaces local text that the masking changed (a private block or a secret), the local text is kept there too. A skill is matched by its location, not its id. A local edit that was never pushed stays a local change through a pull-only sync. A skill whose folder is a symbolic link on the pulling device is skipped with a warning, and the rest of the bundle imports. A push leaves out a skill folder that is a symbolic link, with a warning, and keeps the skills it pushed from that folder before. Deletions are not propagated.
 
 - `sync --git <remote>` syncs through a git remote: the device folders are kept in `refs/omc/memory` of the repository. `--dir` and `--git` are exclusive (exit 1 otherwise); `--push` and `--pull` work only with `--dir`. The remote is checked before it is read: a remote of this project needs `--allow-project-remote`, and a repository that is not a GitHub repository confirmed private needs `--allow-non-private`. A held device, skill or directive exits 3 and is listed with the command to approve it; `--yes` approves it. The first push prints that deletions do not travel and that git history keeps what was sent. The address is printed without its credentials.

@@ -754,6 +754,47 @@ const file: GroupFile = {
       name: 'omc-jsonc:agents.documentSpecialist.model',
       feature: 'agent-models',
     },
+    // Messaging platforms (features tlon, twitch, zalo-bot).
+    {
+      kind: 'value',
+      name: 'OMC_TLON_URL',
+      feature: 'tlon',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TWITCH_HOST',
+      feature: 'twitch',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TWITCH_NICK',
+      feature: 'twitch',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_TWITCH_PORT',
+      feature: 'twitch',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_ZALO_BOT_HOST',
+      feature: 'zalo-bot',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_ZALO_BOT_PORT',
+      feature: 'zalo-bot',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_ZALO_BOT_SECRET',
+      feature: 'zalo-bot',
+    },
+    {
+      kind: 'value',
+      name: 'OMC_ZALO_BOT_TOKEN',
+      feature: 'zalo-bot',
+    },
   ],
   internal: [
     {

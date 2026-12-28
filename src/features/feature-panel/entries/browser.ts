@@ -854,6 +854,11 @@ const file: GroupFile = {
     { kind: 'value', name: 'OMC_WEBCHAT_MAP_BYTES', feature: 'webchat' },
     { kind: 'value', name: 'omc-jsonc:browser.profiles', feature: 'browser' },
     { kind: 'value', name: 'omc-jsonc:mcpServers.exa.apiKey', feature: 'exa' },
+    { kind: 'value', name: 'OMC_BROWSER_PROFILE', feature: 'browser' },
+    { kind: 'value', name: 'OMC_ENDPOINT_PROFILES_FILE', feature: 'jev' },
+    { kind: 'value', name: 'OMC_JOBS_DIR', feature: 'team-runtime' },
+    { kind: 'value', name: 'OMC_LARK_CLI', feature: 'feishu' },
+    { kind: 'value', name: 'OMC_MCP_REGISTRY_PATH', feature: 'mcp-registry' },
   ],
   internal: [
     {
