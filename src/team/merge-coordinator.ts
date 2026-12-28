@@ -262,6 +262,63 @@ const CONFLICT_PATH_RES = [
   /^CONFLICT \(rename\/rename\): .+? renamed to (.+?) in .+? and to (.+?) in /,
 ];
 
+function legacyMergeTreeConflictPaths(output: string): string[] {
+  const conflicts: string[] = [];
+  for (const line of output.split('\n')) {
+    const match = CONFLICT_PATH_RES.map((re) => line.match(re)).find((m) => m);
+    if (match) {
+      conflicts.push(...match.slice(1).map((path) => path.trim()));
+    } else {
+      // Conflict kinds without a pattern keep the previous parse.
+      const legacy = line.match(/^CONFLICT\s.*?:\s+.*?\s+in\s+(.+)$/);
+      if (legacy) conflicts.push(legacy[1].trim());
+    }
+  }
+  return conflicts;
+}
+
+/**
+ * Parse `git merge-tree --write-tree -z` conflict records. The path lists and
+ * the stable CONFLICT types are locale-independent, unlike the human wording
+ * that legacyMergeTreeConflictPaths() reads.
+ */
+function structuredMergeTreeConflictPaths(output: string): string[] {
+  const tokens = output.split('\0');
+  let index = 1;
+  while (index < tokens.length && tokens[index] !== '') index += 1;
+  index += 1;
+  const conflicts: string[] = [];
+  while (index < tokens.length) {
+    const countText = tokens[index];
+    if (!countText) {
+      index += 1;
+      continue;
+    }
+    if (!/^\d+$/.test(countText)) break;
+    const count = Number(countText);
+    index += 1;
+    if (index + count + 1 >= tokens.length) break;
+    const paths = tokens.slice(index, index + count);
+    const type = tokens[index + count]!;
+    index += count + 2;
+    if (!type.startsWith('CONFLICT')) continue;
+    if (type === 'CONFLICT (file/directory)' && paths.length > 1) {
+      conflicts.push(paths[1]!);
+    } else if (type === 'CONFLICT (rename/rename)' && paths.length > 1) {
+      conflicts.push(...paths.slice(1));
+    } else if (paths.length > 0) {
+      conflicts.push(paths[0]!);
+    }
+  }
+  return conflicts;
+}
+
+function mergeTreeConflictPaths(output: string): string[] {
+  return output.includes('\0')
+    ? structuredMergeTreeConflictPaths(output)
+    : legacyMergeTreeConflictPaths(output);
+}
+
 /**
  * Canonicalize a Git config key for comparison: section and variable names
  * are case-insensitive, while the subsection between the first and last dot
@@ -275,6 +332,11 @@ export function canonicalConfigKey(key: string): string {
   const variable = asciiLowerCase(key.slice(lastDot + 1));
   if (firstDot === lastDot) return `${section}.${variable}`;
   return `${section}${key.slice(firstDot, lastDot + 1)}${variable}`;
+}
+
+/** gpg.program is a legacy spelling of gpg.openpgp.program; Git lets the last one win. */
+function configComparisonKey(key: string): string {
+  return key === 'gpg.openpgp.program' ? 'gpg.program' : key;
 }
 
 /** Hook name from a `hook.<name>.event` key, preserving its case. */
@@ -389,7 +451,7 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
     });
     for (const entry of output.split('\0').filter(Boolean)) {
       const newline = entry.indexOf('\n');
-      const key = canonicalConfigKey(newline < 0 ? entry : entry.slice(0, newline));
+      const key = configComparisonKey(canonicalConfigKey(newline < 0 ? entry : entry.slice(0, newline)));
       // A key without a value is implicit true; keep it distinct from an empty value.
       const value = newline < 0 ? null : entry.slice(newline + 1);
       const values = effective.get(key) ?? [];
@@ -402,7 +464,7 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
   const grouped = new Map<string, { settings: string[]; values: Array<string | null> }>();
   for (const setting of settings) {
     const separator = setting.indexOf('=');
-    const key = canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator));
+    const key = configComparisonKey(canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator)));
     const value = separator < 0 ? null : setting.slice(separator + 1);
     const group = grouped.get(key) ?? { settings: [], values: [] };
     group.settings.push(setting);
@@ -412,8 +474,8 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
   const overrides: string[] = [];
   for (const [key, group] of grouped) {
     const current = effective.get(key) ?? [];
-    // Every key readMergeConfig() forwards and branch.<name>.mergeOptions is
-    // single-valued in Git with last-one-wins semantics; compare final values.
+    // Every key readMergeConfig() forwards, its aliases, and branch.<name>.mergeOptions
+    // are single-valued in Git with last-one-wins semantics; compare final values.
     const currentLast = current.length ? current[current.length - 1] : undefined;
     const settingLast = group.values[group.values.length - 1];
     if (currentLast === settingLast) continue;
@@ -450,11 +512,9 @@ export function checkMergeConflicts(
   // Try git merge-tree --write-tree (Git 2.38+) for accurate conflict detection
   try {
     execFileSync(
-      'git', [...mergeConfigArgs(repoRoot, mergeConfig), 'merge-tree', '--write-tree', baseBranch, workerBranch],
+      'git', [...mergeConfigArgs(repoRoot, mergeConfig), 'merge-tree', '--write-tree', '-z', baseBranch, workerBranch],
       {
         cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-        // Stable English CONFLICT lines for the parser below, whatever locale Git reports in.
-        env: { ...process.env, LC_ALL: 'C' },
       }
     );
     // Exit code 0 means no conflicts
@@ -462,19 +522,7 @@ export function checkMergeConflicts(
   } catch (err: unknown) {
     const error = err as { status?: number; stdout?: string };
     if (error.status === 1 && typeof error.stdout === 'string') {
-      // Exit code 1 means conflicts — parse conflicting file paths from output
-      const lines = error.stdout.split('\n');
-      const conflicts: string[] = [];
-      for (const line of lines) {
-        const match = CONFLICT_PATH_RES.map((re) => line.match(re)).find((m) => m);
-        if (match) {
-          conflicts.push(...match.slice(1).map((path) => path.trim()));
-        } else {
-          // Conflict kinds without a pattern keep the previous parse.
-          const legacy = line.match(/^CONFLICT\s.*?:\s+.*?\s+in\s+(.+)$/);
-          if (legacy) conflicts.push(legacy[1].trim());
-        }
-      }
+      const conflicts = mergeTreeConflictPaths(error.stdout);
       return conflicts.length > 0 ? conflicts : ['(merge-tree reported conflicts)'];
     }
     // If merge-tree --write-tree is not supported, fall back to overlap heuristic
@@ -513,8 +561,15 @@ interface PinnedMergeTarget {
   canMerge: () => boolean;
 }
 
-function gitConfigParameterWord(text: string): string {
+export function gitConfigParameterWord(text: string): string {
   return `'${text.replace(/['!]/g, char => (char === "'" ? "'\\''" : "'\\!'"))}'`;
+}
+
+/** Encode one `-c` setting the way Git exports it in GIT_CONFIG_PARAMETERS. */
+export function gitConfigEnvEntry(setting: string): string {
+  const separator = setting.indexOf('=');
+  if (separator < 0) return `${gitConfigParameterWord(setting)}=`;
+  return `${gitConfigParameterWord(setting.slice(0, separator))}=${gitConfigParameterWord(setting.slice(separator + 1))}`;
 }
 
 /**

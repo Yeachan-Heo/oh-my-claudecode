@@ -517,4 +517,45 @@ describe('auto-merge leader path settings', () => {
       expect(ancestryStatus(sha)).toBe(0);
     },
   );
+
+  it.skipIf(!sshSigningAvailable)(
+    'runs a relative gpg.ssh.defaultKeyCommand from the leader checkout with unchanged arguments',
+    async () => {
+      const { repoRoot } = config;
+      const worker = fixture.workers[0];
+      const { pub } = createKey(repoRoot, 'default-key-seed');
+      const marker = join(repoRoot, '..', 'default-key-ran');
+      const argsFile = join(repoRoot, '..', 'default-key-args');
+      writeFileSync(join(repoRoot, '.git', 'default-key'), [
+        '#!/bin/sh',
+        `printf '%s\\n' "$@" > ${JSON.stringify(argsFile)}`,
+        `printf 'ran\\n' > ${JSON.stringify(marker)}`,
+        `printf '%s\\n' ${JSON.stringify('key::' + pub)}`,
+        '',
+      ].join('\n'), { mode: 0o755 });
+      const signer = join(repoRoot, '..', 'fake-ssh-signer');
+      writeFileSync(signer, [
+        '#!/bin/sh',
+        'for last in "$@"; do :; done',
+        `printf 'fake signature\\n' > "$last.sig"`,
+        'exit 0',
+        '',
+      ].join('\n'), { mode: 0o755 });
+      const policy = leaderPolicy();
+      git(repoRoot, 'config', '--file', policy, 'gpg.format', 'ssh');
+      git(repoRoot, 'config', '--file', policy, 'commit.gpgSign', 'true');
+      git(repoRoot, 'config', '--file', policy, 'gpg.ssh.defaultKeyCommand', '.git/default-key --flag "two words"');
+      git(repoRoot, 'config', '--file', policy, 'gpg.ssh.program', signer);
+      const handle = await start();
+      await handle.registerWorker(worker.name);
+      const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+      await handle.pollOnce();
+
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(readFileSync(marker, 'utf-8')).toBe('ran\n');
+      expect(readFileSync(argsFile, 'utf-8')).toBe('--flag\ntwo words\n');
+    },
+  );
 });

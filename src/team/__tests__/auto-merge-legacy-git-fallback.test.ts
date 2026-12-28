@@ -27,12 +27,36 @@ function oldGitHookShim(shim: string, realGit: string, extraLines: string[] = []
 
 describe('auto-merge legacy Git fallback', () => {
   const context = useMergeFixture();
-  const { start, ancestryStatus, installGitHook } = context;
+  const { start, ancestryStatus, installGitHook, leaderPolicy } = context;
   let fixture: typeof context.fixture;
   let config: typeof context.config;
 
   beforeEach(() => {
     ({ fixture, config } = context);
+  });
+
+  it('forwards leader merge settings to a hook run by the legacy fallback', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'user.name', 'Leader Only User');
+    git(repoRoot, 'config', '--file', policy, 'custom.leaderOnly', 'hidden');
+    const seenName = join(repoRoot, '..', 'legacy-hook-name');
+    const seenHidden = join(repoRoot, '..', 'legacy-hook-hidden');
+    installGitHook('post-checkout', [
+      `git config --get user.name > ${JSON.stringify(seenName)}`,
+      `git config --get custom.leaderOnly > ${JSON.stringify(seenHidden)} || echo absent > ${JSON.stringify(seenHidden)}`,
+    ].join('\n'));
+    const shimDir = join(repoRoot, '..', 'legacy-config-env-git');
+    mkdirSync(shimDir);
+    oldGitHookShim(join(shimDir, 'git'), realCommand('git'));
+    vi.stubEnv('PATH', `${shimDir}${delimiter}${process.env.PATH ?? ''}`);
+
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+
+    expect(readFileSync(seenName, 'utf8')).toBe('Leader Only User\n');
+    expect(readFileSync(seenHidden, 'utf8')).toBe('absent\n');
   });
 
   it('runs the post-merge fallback on Git that echoes --path-format instead of supporting it', async () => {

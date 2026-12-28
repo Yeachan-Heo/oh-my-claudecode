@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { canonicalConfigKey, checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, postMergeHookConfigOverrides, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
+import { canonicalConfigKey, checkMergeConflicts, mergeConfigArgs, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, postMergeHookConfigOverrides, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 
 describe('harness merge ledger', () => {
@@ -231,6 +231,47 @@ describe('merge-coordinator', () => {
       execFileSync('git', ['commit', '-m', 'Main adds directory dir1'], { cwd: repoDir, stdio: 'pipe' });
 
       expect(checkMergeConflicts(wt.branch, main, repoDir)).toContain('dir1');
+    });
+
+    it('keeps the user locale environment for merge drivers', () => {
+      writeFileSync(join(repoDir, '.gitattributes'), 'file1.ts merge=keep\n');
+      execFileSync('git', ['add', '.gitattributes'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add merge driver attributes'], { cwd: repoDir, stdio: 'pipe' });
+      const driver = join(repoDir, '.git', 'locale-driver');
+      const marker = join(repoDir, '.git', 'locale-driver-env');
+      writeFileSync(driver, [
+        '#!/bin/sh',
+        `printf '%s\\n' "$LC_ALL" "$LC_CTYPE" "$LC_COLLATE" "$LANGUAGE" > ${JSON.stringify(marker)}`,
+        'cat "$3" > "$2"',
+        'exit 0',
+        '',
+      ].join('\n'), { mode: 0o755 });
+      execFileSync('git', ['config', 'merge.keep.driver', `${driver} %O %A %B`], { cwd: repoDir, stdio: 'pipe' });
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+      writeFileSync(join(wt.path, 'file1.ts'), 'export const x = 100;\n');
+      execFileSync('git', ['commit', '-am', 'Worker change'], { cwd: wt.path, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'file1.ts'), 'export const x = 200;\n');
+      execFileSync('git', ['commit', '-am', 'Main change'], { cwd: repoDir, stdio: 'pipe' });
+      const saved = {
+        LC_ALL: process.env.LC_ALL,
+        LC_CTYPE: process.env.LC_CTYPE,
+        LC_COLLATE: process.env.LC_COLLATE,
+        LANGUAGE: process.env.LANGUAGE,
+      };
+      try {
+        process.env.LC_ALL = 'de_DE.UTF-8';
+        process.env.LC_CTYPE = 'de_DE.UTF-8';
+        process.env.LC_COLLATE = 'de_DE.UTF-8';
+        process.env.LANGUAGE = 'de';
+        expect(checkMergeConflicts(wt.branch, main, repoDir)).toEqual([]);
+      } finally {
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+      expect(readFileSync(marker, 'utf8')).toBe('de_DE.UTF-8\nde_DE.UTF-8\nde_DE.UTF-8\nde\n');
     });
 
     it('returns every conflicting path of a mixed conflict set', () => {
@@ -572,6 +613,35 @@ describe('config-defined post-merge hook suppression', () => {
       OMC_HOOK_EVENT_0: '',
       OMC_HOOK_EVENT_1: 'pre-merge-commit',
     });
+  });
+});
+
+describe('merge config alias comparison', () => {
+  it('compares gpg.program and gpg.openpgp.program as one effective setting in config order', () => {
+    const repoDir = mkdtempSync(join(tmpdir(), 'merge-config-alias-'));
+    try {
+      execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['config', 'gpg.openpgp.program', 'shared-signer'], { cwd: repoDir, stdio: 'pipe' });
+      expect(mergeConfigArgs(repoDir, [
+        'gpg.program=include-signer',
+        'gpg.openpgp.program=shared-signer',
+      ])).toEqual([]);
+      execFileSync('git', ['config', '--unset', 'gpg.openpgp.program'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['config', 'gpg.program', 'shared-signer'], { cwd: repoDir, stdio: 'pipe' });
+      expect(mergeConfigArgs(repoDir, [
+        'gpg.openpgp.program=include-signer',
+        'gpg.program=shared-signer',
+      ])).toEqual([]);
+      expect(mergeConfigArgs(repoDir, [
+        'gpg.openpgp.program=include-signer',
+        'gpg.program=other-signer',
+      ])).toEqual([
+        '-c', 'gpg.openpgp.program=include-signer',
+        '-c', 'gpg.program=other-signer',
+      ]);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 });
 

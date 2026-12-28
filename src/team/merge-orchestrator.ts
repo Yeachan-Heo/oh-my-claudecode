@@ -67,7 +67,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { asciiLowerCase, canonicalConfigKey, checkMergeConflicts, createPostMergeSuppressedHookDir, isGitSpace, mergeConfigArgs, mergeWorkerBranch, postMergeHookConfigOverrides, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
+import { asciiLowerCase, canonicalConfigKey, checkMergeConflicts, createPostMergeSuppressedHookDir, gitConfigEnvEntry, isGitSpace, mergeConfigArgs, mergeWorkerBranch, postMergeHookConfigOverrides, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -425,7 +425,7 @@ function absoluteLeaderTreePath(cwd: string, path: string): string | undefined {
   return undefined;
 }
 
-type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'filter-command' | 'merge-driver';
+type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'filter-command' | 'merge-driver' | 'default-key-command';
 
 /**
  * Git settings forwarded by readMergeConfig() whose values are paths or
@@ -435,12 +435,14 @@ type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path
  * `%(prefix)/`; a program pathname (gpg.program, gpg.<format>.program) is
  * executed directly and only looks in PATH when it has no path separator.
  * `user.signingKey` names a key file for SSH signing unless it is a literal key.
+ * `gpg.ssh.defaultKeyCommand` is split into words and executed without a shell.
  */
 function leaderPathKind(key: string, gpgFormat: string): LeaderPathKind | undefined {
   if (key === HOOKS_PATH_KEY) return 'hooks-path';
   if (key === 'core.attributesfile' || key === 'core.excludesfile' || key === 'commit.template') return 'tree-path';
   if (key === 'gpg.ssh.allowedsignersfile' || key === 'gpg.ssh.revocationfile') return 'leader-path';
   if (key === 'gpg.program' || /^gpg\.(?:[^.]+\.)?program$/.test(key)) return 'program-path';
+  if (key === 'gpg.ssh.defaultkeycommand') return 'default-key-command';
   if (key === 'user.signingkey' && gpgFormat === 'ssh') return 'signing-key';
   if (/^filter\..+\.(?:clean|smudge|process)$/.test(key)) return 'filter-command';
   if (/^merge\..+\.driver$/.test(key)) return 'merge-driver';
@@ -549,6 +551,16 @@ function leaderCommandDirectory(cwd: string): string {
  */
 function enterLeaderCommandPrefix(cwd: string): string {
   return `cd ${shellQuotePath(leaderCommandDirectory(cwd))} || exit 1; unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; `;
+}
+
+/**
+ * Prefix a command Git splits into words and runs without a shell. The
+ * configured words stay unchanged after the wrapper; sh receives them as
+ * "$@" and runs them from the leader checkout.
+ */
+function leaderShellCommandPrefix(cwd: string): string {
+  const script = `${enterLeaderCommandPrefix(cwd)}exec "$@"`;
+  return `sh -c "${script.replace(/[\\\"]/g, '\\$&')}" sh`;
 }
 
 function mergerPathRelativeToLeader(leaderRoot: string, mergerRoot: string): string | undefined {
@@ -684,8 +696,14 @@ function gitExpandsConfigPath(path: string): boolean {
 function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, mergerRoot: string): string | undefined {
   if (!value) return undefined;
   if (kind === 'program-path') {
-    if (isAbsolute(value) || !hasPathSeparator(value)) return undefined;
-    return resolve(cwd, value);
+    const optional = value.startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
+    const path = value.slice(optional.length);
+    if (!path || isAbsolute(path) || !hasPathSeparator(path) || gitExpandsConfigPath(path)) return undefined;
+    return `${optional}${resolve(cwd, path)}`;
+  }
+  if (kind === 'default-key-command') {
+    if (!commandMentionsLeaderPath(cwd, value)) return undefined;
+    return `${leaderShellCommandPrefix(cwd)} ${value}`;
   }
   if (kind === 'filter-command' || kind === 'merge-driver') {
     if (!commandMentionsLeaderPath(cwd, value)) return undefined;
@@ -704,11 +722,7 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
   const optional = value.startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
   const path = value.slice(optional.length);
   if (!path || isAbsolute(path) || gitExpandsConfigPath(path)) return undefined;
-  if (kind === 'hooks-path') {
-    const absolute = absoluteLeaderPrivatePath(cwd, path);
-    return absolute === undefined ? undefined : `${optional}${absolute}`;
-  }
-  if (kind === 'tree-path') {
+  if (kind === 'hooks-path' || kind === 'tree-path') {
     const absolute = absoluteLeaderTreePath(cwd, path);
     return absolute === undefined ? undefined : `${optional}${absolute}`;
   }
@@ -1259,6 +1273,18 @@ function revalidatePinnedLeader(
   return worktree === expectedWorktree.path ? undefined : { status: 'moved' };
 }
 
+function configParameterEnv(configArgs: string[]): string | undefined {
+  const entries: string[] = [];
+  for (let index = 0; index < configArgs.length; index += 1) {
+    if (configArgs[index] !== '-c') continue;
+    const setting = configArgs[index + 1];
+    if (setting === undefined) continue;
+    entries.push(gitConfigEnvEntry(setting));
+    index += 1;
+  }
+  return entries.length > 0 ? entries.join(' ') : undefined;
+}
+
 /**
  * Git gained `git hook` in 2.36. Probe the command itself so a hook that
  * fails with its own "is not a git command" diagnostic is not mistaken for
@@ -1362,13 +1388,20 @@ function runHook(cwd: string, hookName: string, hookArgs: string[], settings: st
   const stat = statSync(hookPath, { throwIfNoEntry: false });
   if (!stat?.isFile() || (process.platform !== 'win32' && !(stat.mode & 0o111))) return;
   const inheritedPath = process.env.PATH ?? '';
-  const env = {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_DIR: gitDir,
     GIT_PREFIX: prefix,
     GIT_EXEC_PATH: execPath,
     PATH: inheritedPath ? `${execPath}${delimiter}${inheritedPath}` : execPath,
   };
+  const forwarded = configParameterEnv(configArgs);
+  if (forwarded !== undefined) {
+    const inheritedParameters = process.env.GIT_CONFIG_PARAMETERS;
+    env.GIT_CONFIG_PARAMETERS = inheritedParameters
+      ? `${inheritedParameters} ${forwarded}`
+      : forwarded;
+  }
   if (process.platform === 'win32') {
     const shell = findGitShell(cwd, execPath, inheritedPath);
     if (!shell) {

@@ -78,6 +78,58 @@ describe('auto-merge leader hooksPath', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it('resolves a relative hooksPath outside the leader checkout', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const hooksDir = join(repoRoot, '..', 'shared-hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    const log = join(repoRoot, '..', 'outside-pre-merge.log');
+    writeFileSync(join(hooksDir, 'pre-merge-commit'), [
+      '#!/bin/sh',
+      `echo call >> ${JSON.stringify(log)}`,
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '../shared-hooks');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('resolves a relative hooksPath to an untracked directory in the leader', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const hooksDir = join(repoRoot, 'local-hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    const log = join(repoRoot, '..', 'untracked-pre-merge.log');
+    writeFileSync(join(hooksDir, 'pre-merge-commit'), [
+      '#!/bin/sh',
+      `echo call >> ${JSON.stringify(log)}`,
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', 'local-hooks');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(git(repoRoot, 'rev-parse', `refs/heads/${leaderBranch}`)).toBe(base);
+    expect(readFileSync(log, 'utf8')).toBe('call\n');
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
   it('keeps native no-hook behaviour when the leader checkout is a linked worktree', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];

@@ -484,7 +484,7 @@ describe('commit watcher + auto-merge', () => {
       );
       expect(mergeAttempts.map((call) => call.args.at(-1))).toEqual(['sha-B']);
       expect(mocks.calls).toContainEqual(expect.objectContaining({
-        args: ['merge-tree', '--write-tree', leaderHeadSha, 'sha-B'],
+        args: ['merge-tree', '--write-tree', '-z', leaderHeadSha, 'sha-B'],
       }));
 
       // Let two more poll cycles observe the branch before checking that no second merge fired.
