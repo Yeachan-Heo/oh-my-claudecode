@@ -349,7 +349,7 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       vi.stubEnv('OMC_PRESERVE_DIRTY', '1');
       const dir = gitRepo();
       writeFileSync(join(dir, 'a.txt'), 'later work\n');
-      return { dir, call: { sessionId: 's1', cwd: dir, stateDir: tempDir('omc-auto-state-'), toolName: 'Bash', command: 'npm test' } };
+      return { dir, call: { sessionId: 's1', cwd: dir, stateDir: join(tempDir('omc-auto-state-'), 'state'), toolName: 'Bash', command: 'npm test' } };
     }
 
     it('tells the user of every failed snapshot, and waits five minutes before the next try', async () => {
@@ -379,6 +379,12 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       expect(listCheckpoints(dir)).toHaveLength(1);
     });
 
+    it('records a session whose id starts with an underscore', async () => {
+      const { dir, call } = dirtyRepo();
+      expect(await saveWork({ ...call, sessionId: '_abc' })).toBeUndefined();
+      expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['work _abc/main: before Bash']);
+    });
+
     it('keeps the command, which can hold a secret, out of the stored label', async () => {
       const { dir, call } = dirtyRepo();
       await saveWork({ ...call, command: 'docker login -u me -p hunter2 reg.example' });
@@ -395,7 +401,8 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
 
       const later = Date.now() + 61 * 60 * 1000;
       vi.spyOn(Date, 'now').mockReturnValue(later);
-      recordWorkPoint(dir, 'work s1/main: before Bash');
+      // Another label: git reads the real clock, and the same commit in the same second would be the same point.
+      recordWorkPoint(dir, 'work s1/main: before Monitor');
       expect(listCheckpoints(dir)).toHaveLength(3);
     });
 
@@ -411,6 +418,86 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       const labels = listCheckpoints(dir).map((entry) => entry.label);
       expect(labels).toContain('work in progress before refactor');
       expect(labels.filter((label) => label.startsWith('work s1/'))).toHaveLength(1);
+    });
+
+    describe('with 200 points already kept', () => {
+      const LABEL = 'work s1/main: before Bash';
+      const workPoints = (dir: string) => git(dir, ['for-each-ref', '--format=%(refname:lstrip=4)', 'refs/omc/checkpoints/work/']).split('\n');
+
+      /** 200 work points, one second apart, where p<n> holds "edit <n>" in a.txt; a manual and a turn point are older than all. */
+      function fullRepo(): string {
+        const { dir } = dirtyRepo();
+        const start = Math.floor(Date.now() / 1000) - 300;
+        const point = (ref: string, label: string, second: number, text: string) => [
+          `commit refs/omc/checkpoints/${ref}`,
+          `committer t <t@t> ${start + second} +0000`,
+          `data ${Buffer.byteLength(label)}`,
+          label,
+          `from ${git(dir, ['rev-parse', 'HEAD'])}`,
+          'M 100644 inline a.txt',
+          `data ${Buffer.byteLength(text)}`,
+          text,
+        ].join('\n');
+        const points = Array.from({ length: 200 }, (_, n) => point(`work/p${n}`, `omc checkpoint: ${LABEL}`, 10 + n, `edit ${n}\n`));
+        const input = [
+          point('manual', 'omc checkpoint: before refactor', 0, 'manual\n'),
+          point('turn', 'omc checkpoint: auto t1 s1/main: fix bug', 1, 'turn\n'),
+          ...points,
+          '',
+        ].join('\n');
+        execFileSync('git', ['fast-import', '--quiet'], { cwd: dir, input });
+        expect(workPoints(dir)).toHaveLength(200);
+        return dir;
+      }
+
+      it('replaces the oldest work point, and keeps the older manual and turn points', () => {
+        const dir = fullRepo();
+        recordWorkPoint(dir, LABEL);
+
+        const left = workPoints(dir);
+        expect(left).toHaveLength(200);
+        expect(left).not.toContain('p0');
+        expect(left).toContain('p1');
+        const added = left.filter((name) => !name.startsWith('p'));
+        expect(added).toHaveLength(1);
+        expect(git(dir, ['show', `${added[0]}:a.txt`])).toBe('later work');
+        const labels = listCheckpoints(dir).map((entry) => entry.label);
+        expect(labels).toContain('before refactor');
+        expect(labels).toContain('auto t1 s1/main: fix bug');
+      });
+
+      it('reuses the oldest point of the newer half, and copies a tree again that only the older half holds', () => {
+        const dir = fullRepo();
+        const before = workPoints(dir);
+        writeFileSync(join(dir, 'a.txt'), 'edit 100\n');
+        recordWorkPoint(dir, LABEL);
+        expect(workPoints(dir)).toEqual(before);
+
+        writeFileSync(join(dir, 'a.txt'), 'edit 99\n');
+        recordWorkPoint(dir, LABEL);
+        const added = workPoints(dir).filter((name) => !before.includes(name));
+        expect(added).toHaveLength(1);
+        expect(git(dir, ['show', `${added[0]}:a.txt`])).toBe('edit 99');
+      });
+
+      // The dates count whole seconds, so a point of the same second can sort after the one just written.
+      it('keeps the point it just wrote, also with OMC_AUTO_CHECKPOINT_DAYS=0 and a point that sorts after it', () => {
+        const { dir } = dirtyRepo();
+        vi.stubEnv('OMC_AUTO_CHECKPOINT_DAYS', '0');
+        const inAnHour = `${Math.floor(Date.now() / 1000) + 3600} +0000`;
+        const later = execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', 'HEAD^{tree}', '-m', `omc checkpoint: ${LABEL}`], {
+          cwd: dir,
+          encoding: 'utf8',
+          env: { ...process.env, GIT_AUTHOR_DATE: inAnHour, GIT_COMMITTER_DATE: inAnHour },
+        }).trim();
+        git(dir, ['update-ref', `refs/omc/checkpoints/work/${later}`, later]);
+
+        recordWorkPoint(dir, LABEL);
+
+        const added = workPoints(dir).filter((name) => name !== later);
+        expect(added).toHaveLength(1);
+        expect(git(dir, ['show', `${added[0]}:a.txt`])).toBe('later work');
+      });
     });
   });
 
