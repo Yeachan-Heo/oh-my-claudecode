@@ -611,7 +611,8 @@ function teamIsOver(tasks, strict) {
     if (task.status === 'pending' || task.status === 'blocked' || task.status === 'in_progress') return false;
     const meta = task.metadata ?? {};
     const failed = task.status === 'failed' || (!strict && task.status === 'completed' && meta.permanentlyFailed === true);
-    const retriesLeft = (meta.retryCount ?? 0) < (meta.maxRetries ?? 3);
+    // Strict phase-controller metadata defaults a missing maxRetries to 0, so a failed task without retry data has none left.
+    const retriesLeft = (meta.retryCount ?? 0) < (meta.maxRetries ?? (strict ? 0 : 3));
     if (failed && retriesLeft) return false;
   }
   return true;

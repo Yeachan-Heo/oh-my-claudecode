@@ -4,7 +4,7 @@ import { constants as osConstants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { parseMaxUsd, runBoardDispatcher, type BoardRunOptions } from '../dispatcher.js';
+import { absoluteDirRule, parseMaxUsd, runBoardDispatcher, type BoardRunOptions } from '../dispatcher.js';
 import { openBoard, type Board } from '../store.js';
 
 const DEFAULT_RENEW_MS = 60_000;
@@ -409,9 +409,19 @@ setInterval(() => {}, 1000);
     expect(await runWith()).toBe(0);
 
     const boardDir = join(getOmcRoot(dir), 'state', 'board').replace(/\\/g, '/');
+    // A Windows drive path needs a slash before the drive letter, as in the canonical //C:/... rule.
+    const rooted = /^[A-Za-z]:/.test(boardDir) ? `/${boardDir}` : boardDir;
     const [call] = calls();
-    expect(call.args[call.args.indexOf('--disallowedTools') + 1].split(',')).toEqual([`Edit(/${boardDir}/**)`, `Write(/${boardDir}/**)`]);
+    expect(call.args[call.args.indexOf('--disallowedTools') + 1].split(',')).toEqual(
+      ['Edit', 'Write', 'MultiEdit'].map((tool) => `${tool}(/${rooted}/**)`),
+    );
   }, 60_000);
+
+  it('writes absolute permission rules for Windows drive, extended and UNC paths', () => {
+    expect(absoluteDirRule('Edit', 'C:\\proj\\.omc\\state\\board')).toBe('Edit(//C:/proj/.omc/state/board/**)');
+    expect(absoluteDirRule('MultiEdit', '\\\\?\\C:\\proj\\.omc\\state\\board')).toBe('MultiEdit(//C:/proj/.omc/state/board/**)');
+    expect(absoluteDirRule('Write', '\\\\srv\\share\\proj\\.omc\\state\\board')).toBe('Write(///srv/share/proj/.omc/state/board/**)');
+  });
 
   it('the run warns before it asks that verify runs the code the session changed', async () => {
     writeFakeClaude('');

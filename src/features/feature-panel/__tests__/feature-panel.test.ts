@@ -181,6 +181,19 @@ describe('surface of a switch: an omc command reads settings.json and the shell,
     expect(view).toMatchObject({ state: 'on', source: 'settings' });
     expect(view.note).toBeUndefined();
   });
+
+  it('notes an env need inside an any that only settings.json meets', () => {
+    writeUser({ OMC_ANY_NEED: 'secret-value-any-4c1e' });
+    const feature: FeatureEntry = {
+      ...surfaceFeature('both-any', 'OMC_BOTH_ANY', 'both'),
+      needs: [{ kind: 'any', of: [{ kind: 'env', anyOf: ['OMC_ANY_NEED'] }] }],
+    };
+    const view = loadPanelWith({ registry: buildRegistry(sampleFiles([feature])), env: {}, cwd: home, home, adapters: ADAPTERS }).features.find(
+      (candidate) => candidate.id === 'both-any',
+    );
+    expect(view?.note).toBe('Commands in a plain shell do not see OMC_ANY_NEED; set it in the shell too.');
+    expect(JSON.stringify(view)).not.toContain('secret-value-any-4c1e');
+  });
 });
 
 describe('state of a switch whose reader may not know', () => {
@@ -357,6 +370,8 @@ describe('a manual switch whose value the code reads', () => {
   const rows: Array<[string, string, ViewState]> = [
     ['OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS', '600', 'on'],
     ['OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS', '0', 'off'],
+    ['OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS', '', 'depends'],
+    ['OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS', ' ', 'depends'],
     ['OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS', '2147484', 'custom'],
     ['OMC_ADVISOR_SESSION_MAX_USD', '1.5', 'on'],
     ['OMC_ADVISOR_SESSION_MAX_USD', '-1', 'off'],
@@ -366,10 +381,12 @@ describe('a manual switch whose value the code reads', () => {
     ['OMC_BASH_INTERCEPT', 'cat,sed', 'on'],
     ['OMC_BASH_INTERCEPT', 'unknown', 'custom'],
     ['OMC_VIDEO_PROVIDER', ' letta ', 'on'],
+    ['OMC_VIDEO_PROVIDER', '', 'off'],
     ['OMC_VIDEO_PROVIDER', 'openai', 'custom'],
     ['OMC_ALIAS_WARNINGS_DISABLED', '1', 'on'],
     ['OMC_ALIAS_WARNINGS_DISABLED', '0', 'custom'],
     ['OMC_SPEND_CEILING_TOKENS', '500000', 'on'],
+    ['OMC_SPEND_CEILING_TOKENS', '', 'off'],
     ['OMC_SPEND_CEILING_TOKENS', '0', 'custom'],
     ['OMC_SPEND_CEILING_TOKENS', 'abc', 'custom'],
     ['OMC_SAMPLE_MANUAL', 'whatever', 'on'],

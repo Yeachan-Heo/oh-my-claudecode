@@ -17,7 +17,7 @@ import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { NOTE as BROWSER_NOTE } from './adapters/browser.js';
 import { readConfigKey } from './config-store.js';
-import { checkResult, missingNeeds, type NeedContext } from './needs.js';
+import { checkResult, envNeedNames, missingNeeds, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, type PanelDeps } from './panel.js';
 import { loadedBySettings, readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
 import {
@@ -266,6 +266,10 @@ function customStep(run: Run): string {
   }
   if (view.howTo !== undefined) return view.howTo;
   if (!view.canToggle) return 'Fix the file that holds the switch, then run: omc features list.';
+  // A command adapter's custom state comes from the file or state it reads, not from the switch variable.
+  if (entry.switch.kind === 'command' && view.note !== undefined) {
+    return 'Fix the file or state named above, then run: omc features list.';
+  }
   const name = variableOf(entry.switch);
   const found = name === undefined ? undefined : lookupOf(run.files, name);
   // A shell or project value wins over settings.json, so enable --force does not change it: the value is changed where it is set.
@@ -526,10 +530,12 @@ async function programFindings(run: Run): Promise<Finding[]> {
 /** What to do for a need that is not met. Only the needs that `missingNeeds` answers reach here; `sentence` is the one it gave for `need`. */
 function stepOf(need: Need, surface: FeatureEntry['surface'], sentence: string): string {
   switch (need.kind) {
-    case 'env':
+    case 'env': {
+      const names = envNeedNames(need).join(' or ');
       return surface === 'cli'
-        ? `Set ${need.anyOf.join(' or ')} in your shell, for example in your shell profile.`
-        : `Set ${need.anyOf.join(' or ')} in your shell or in settings.json.`;
+        ? `Set ${names} in your shell, for example in your shell profile.`
+        : `Set ${names} in your shell or in settings.json.`;
+    }
     case 'feature':
       return `Turn on ${need.anyOf.join(' or ')} first: omc features enable ${need.anyOf[0]}.`;
     case 'listed':

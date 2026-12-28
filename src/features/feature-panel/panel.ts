@@ -25,27 +25,28 @@ import { featureChoices, missingNeeds, type NeedContext } from './needs.js';
 import { loadedBySettings, readsSessionLayers, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
 import { READERS, type ReaderOutcome } from './readers.js';
 import { readUserSettingsEnv, revisionOf, writeUserSettingsChanges, type EnvChange, type EnvChangeResult } from '../whats-new/index.js';
-import type {
-  AdapterName,
-  Change,
-  ChangeResult,
-  ConfigFile,
-  Effect,
-  FeatureAdapter,
-  FeatureEntry,
-  FeatureView,
-  Mode,
-  OnOff,
-  PanelModel,
-  ReaderName,
-  Registry,
-  SettingEntry,
-  SettingView,
-  Source,
-  Switch,
-  SwitchView,
-  ViewState,
-  WhenUnset,
+import {
+  leafNeeds,
+  type AdapterName,
+  type Change,
+  type ChangeResult,
+  type ConfigFile,
+  type Effect,
+  type FeatureAdapter,
+  type FeatureEntry,
+  type FeatureView,
+  type Mode,
+  type OnOff,
+  type PanelModel,
+  type ReaderName,
+  type Registry,
+  type SettingEntry,
+  type SettingView,
+  type Source,
+  type Switch,
+  type SwitchView,
+  type ViewState,
+  type WhenUnset,
 } from './types.js';
 
 type ListSwitch = Extract<Switch, { kind: 'list' }>;
@@ -213,7 +214,7 @@ function withProjectNote(surface: FeatureEntry['surface'], resolved: Resolved): 
  */
 function unloadedNameOf(feature: FeatureEntry, ctx: Ctx): string | undefined {
   if (feature.surface !== 'both') return undefined;
-  for (const need of feature.needs) {
+  for (const need of feature.needs.flatMap(leafNeeds)) {
     if (need.kind !== 'env') continue;
     const met = need.anyOf.flatMap((name) => {
       const found = ctx.layers.lookup(name);
@@ -434,8 +435,8 @@ function resolveCommand(sw: CommandSwitch, ctx: Ctx): Resolved {
   return { state: 'off', source: found.source, canToggle: true, revision };
 }
 
-/** What a value of a manual switch says: `on`, `off` (the code reads it as turned off), or `custom` (the code does not read it). */
-type ManualVerdict = 'on' | 'off' | 'custom';
+/** What a value of a manual switch says: `on`, `off` (the code reads it as turned off), `custom` (the code does not read it), or `depends` (the unset default applies). */
+type ManualVerdict = 'on' | 'off' | 'custom' | 'depends';
 
 /** The largest session bound of ralph-loop.ts, in seconds. */
 const RALPH_SESSION_MAX_SECONDS = 2147483;
@@ -452,6 +453,7 @@ const MANUAL_VALUES: ReadonlyMap<string, (value: string) => ManualVerdict> = new
     'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS',
     (value) => {
       const trimmed = value.trim();
+      if (trimmed === '') return 'depends';
       if (!/^\d+$/.test(trimmed) || Number(trimmed) > RALPH_SESSION_MAX_SECONDS) return 'custom';
       return Number(trimmed) === 0 ? 'off' : 'on';
     },
@@ -499,14 +501,31 @@ function resolveManual(sw: ManualSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolv
       if (sw.off !== undefined && found.value === sw.off) {
         return { state: 'off', source: found.source, canToggle: false, howTo: sw.howTo, revision };
       }
-      // An empty or non-text value says nothing the panel can read.
-      if (typeof found.value !== 'string' || found.value === '') {
+      if (typeof found.value !== 'string') {
         return { state: 'depends', source: found.source, note: MANUAL_UNREADABLE, canToggle: false, howTo: sw.howTo, revision };
       }
       // A variable of MANUAL_VALUES is read by its value; any other value that is set turns the switch on.
-      const verdict = MANUAL_VALUES.get(sw.env)?.(found.value) ?? 'on';
-      if (verdict === 'custom') return { state: 'custom', source: found.source, canToggle: false, howTo: sw.howTo, revision };
-      return { state: verdict, source: found.source, canToggle: false, howTo: sw.howTo, revision };
+      const rule = MANUAL_VALUES.get(sw.env);
+      if (rule !== undefined) {
+        const verdict = rule(found.value);
+        if (verdict === 'depends') {
+          return {
+            state: 'depends',
+            source: found.source,
+            ...(whenUnset.state === 'depends' ? { note: whenUnset.note } : {}),
+            canToggle: false,
+            howTo: sw.howTo,
+            revision,
+          };
+        }
+        if (verdict === 'custom') return { state: 'custom', source: found.source, canToggle: false, howTo: sw.howTo, revision };
+        return { state: verdict, source: found.source, canToggle: false, howTo: sw.howTo, revision };
+      }
+      // An empty value of a variable without its own rule says nothing the panel can read.
+      if (found.value === '') {
+        return { state: 'depends', source: found.source, note: MANUAL_UNREADABLE, canToggle: false, howTo: sw.howTo, revision };
+      }
+      return { state: 'on', source: found.source, canToggle: false, howTo: sw.howTo, revision };
     }
   }
   return { state: whenUnset.state, source: 'default', canToggle: false, howTo: sw.howTo, revision };

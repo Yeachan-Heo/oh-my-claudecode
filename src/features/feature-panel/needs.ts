@@ -227,6 +227,12 @@ function listed(text: string | undefined, item: string, unsetItems: readonly str
   return text.split(',').map((part) => part.trim()).includes(item);
 }
 
+/** The names of an env need, with the value each one requires when the registry names one. */
+export function envNeedNames(need: Extract<Need, { kind: 'env' }>): string[] {
+  const values: Record<string, string> = need.values ?? {};
+  return need.anyOf.map((name) => (values[name] === undefined ? name : `${name}=${values[name]}`));
+}
+
 function missingOf(need: Need, context: NeedContext): string[] {
   switch (need.kind) {
     case 'program': {
@@ -244,8 +250,7 @@ function missingOf(need: Need, context: NeedContext): string[] {
         const wanted: string | undefined = values[name];
         return wanted === undefined ? value !== '' : value === wanted;
       };
-      const named = need.anyOf.map((name) => (values[name] === undefined ? name : `${name}=${values[name]}`));
-      return need.anyOf.some(holds) ? [] : [`Set ${named.join(' or ')}.`];
+      return need.anyOf.some(holds) ? [] : [`Set ${envNeedNames(need).join(' or ')}.`];
     }
     case 'feature':
       return need.anyOf.some((id) => context.featureOn(id)) ? [] : [`Turn on ${need.anyOf.join(' or ')} first.`];

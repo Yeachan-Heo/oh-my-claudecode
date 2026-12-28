@@ -1707,7 +1707,7 @@ async function main() {
         }
       }
       
-      if (currentAutopilotReentry && autopilotForReentry.state?.active && hasNamedWorkflowMarkers(currentAutopilotReentry)) {
+      if (currentAutopilotReentry && autopilotForReentry.state?.active && !isAutopilotPaused(currentAutopilotReentry) && hasNamedWorkflowMarkers(currentAutopilotReentry)) {
         // Check if workflow has advanced to a new stage or completed
         const workflowAdvance = advanceWorkflowOnStop(currentAutopilotReentry, data, sessionId);
         if (workflowAdvance) {
