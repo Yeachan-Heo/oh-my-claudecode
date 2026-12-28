@@ -924,13 +924,12 @@ function commandStart(tokens) {
     }
 
     // trap runs its first operand as a shell text when a signal arrives or the shell exits: `trap 'git push' EXIT`.
-    if (executable === 'trap') {
-      const action = trapActionIndex(tokens.slice(index + 1));
-      if (action !== -1) {
-        text = joinTexts(text, tokens[index + 1 + action]);
-        trap = true;
-        trapWord = index;
-      }
+    // A trap that sets no action is an ordinary command: its words are arguments, never assignments (trap -l X=status).
+    const action = executable === 'trap' ? trapActionIndex(tokens.slice(index + 1)) : -1;
+    if (action !== -1) {
+      text = joinTexts(text, tokens[index + 1 + action]);
+      trap = true;
+      trapWord = index;
       break;
     }
 

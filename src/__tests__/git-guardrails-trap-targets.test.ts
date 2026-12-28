@@ -98,6 +98,13 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(targets.map((target: { label: string }) => target.label)).toContain('git alias to inspect');
   });
 
+  it.each(['trap -l X=status', 'trap -p X=status', 'trap X=status', 'trap -- X=status'])('reads no assignment from %s, which sets no action', (trap) => {
+    const command = `${trap}; git --config-env=alias.x=X x`;
+    const labels = destructiveCommandTargets(command, root).map((target: { label: string }) => target.label);
+    expect(labels).toContain('git alias to inspect');
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1', X: 'reset --hard' }, root).status).toBe(2);
+  });
+
   it('refuses an alias from an inherited variable a trap action only changes at exit', () => {
     const result = runGuard("trap 'X=status' EXIT; git --config-env=alias.x=X x", { OMC_GIT_GUARDRAILS: '1', X: 'push origin main' }, root);
     expect(result.status).toBe(2);
