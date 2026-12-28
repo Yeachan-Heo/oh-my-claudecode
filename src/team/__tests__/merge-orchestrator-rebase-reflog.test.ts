@@ -280,7 +280,7 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
     expect(isAncestor(repoRoot, rebasedSha, `refs/heads/${fixture.leaderBranch}`)).toBe(false);
   }, 30_000);
 
-  it('merges after a temporary branch was rebased onto a foreign commit and switched back', async () => {
+  it.each(['temporary branch', 'detached HEAD'])('merges after a %s was rebased onto a foreign commit and switched back', async (holder) => {
     const teamName = `temp-branch-rebase-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, handle } = await setupTwoWorkers(teamName);
     const worker2 = fixture.workers[1]!;
@@ -288,12 +288,12 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
     const worker2Sha = await fixture.commitFile('worker-2', 'worker-2.txt', 'two\n');
     const foreign = createForeignCommit(repoRoot, base, 'foreign.txt', 'foreign\n');
 
-    git(worker2.worktreePath, 'checkout', '-b', 'temp');
+    git(worker2.worktreePath, 'checkout', ...(holder === 'detached HEAD' ? ['--detach'] : ['-b', 'temp']));
     git(worker2.worktreePath, 'rebase', foreign);
     git(worker2.worktreePath, 'checkout', worker2.branch);
     expect(git(repoRoot, 'rev-parse', `refs/heads/${worker2.branch}`)).toBe(worker2Sha);
-    expect(readFileSync(headLogPath(worker2.worktreePath), 'utf-8'))
-      .toContain('rebase (finish): returning to refs/heads/temp');
+    expect(readFileSync(headLogPath(worker2.worktreePath), 'utf-8').includes('rebase (finish): returning to refs/heads/temp'))
+      .toBe(holder === 'temporary branch');
 
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const tip = git(repoRoot, 'rev-parse', `refs/heads/${worker2.branch}`);
@@ -311,9 +311,11 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
     expect(isAncestor(repoRoot, foreign, worker2Tip)).toBe(false);
   }, 30_000);
 
-  it.each(['reset', 'partial reset', 'merge', 'rebase'] as const)(
-    'fails closed when a temporary-branch rebase result is brought into the worker branch by %s',
-    async (kind) => {
+  it.each((['reset', 'partial reset', 'merge', 'rebase'] as const).flatMap((kind) => [
+    { kind, holder: 'temporary-branch' }, { kind, holder: 'detached-HEAD' },
+  ]))(
+    'fails closed when a $holder rebase result is brought into the worker branch by $kind',
+    async ({ kind, holder }) => {
       const teamName = `temp-branch-into-worker-${kind.replace(' ', '-')}-${randomUUID().slice(0, 12)}`;
       vi.stubEnv('OMC_RUNTIME_V2', '1');
       vi.stubEnv('OMC_STATE_DIR', undefined);
@@ -325,7 +327,7 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
       const originalSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker result\n');
       const foreign = createForeignCommit(repoRoot, base, 'foreign.txt', 'foreign\n');
 
-      git(worker.worktreePath, 'checkout', '-b', 'temp', base);
+      git(worker.worktreePath, 'checkout', ...(holder === 'detached-HEAD' ? ['--detach'] : ['-b', 'temp']), base);
       writeFileSync(join(worker.worktreePath, 'temp.txt'), 'temp\n');
       git(worker.worktreePath, 'add', 'temp.txt');
       git(worker.worktreePath, 'commit', '-qm', 'temp work');
@@ -333,10 +335,10 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
       git(worker.worktreePath, 'rebase', foreign);
       const tempResult = git(worker.worktreePath, 'rev-parse', 'HEAD');
       git(worker.worktreePath, 'checkout', worker.branch);
-      if (kind === 'reset') git(worker.worktreePath, 'reset', '--hard', 'temp');
-      else if (kind === 'partial reset') git(worker.worktreePath, 'reset', '--hard', 'temp~1');
-      else if (kind === 'merge') git(worker.worktreePath, 'merge', '--no-edit', 'temp');
-      else git(worker.worktreePath, 'rebase', 'temp');
+      if (kind === 'reset') git(worker.worktreePath, 'reset', '--hard', tempResult);
+      else if (kind === 'partial reset') git(worker.worktreePath, 'reset', '--hard', `${tempResult}~1`);
+      else if (kind === 'merge') git(worker.worktreePath, 'merge', '--no-edit', tempResult);
+      else git(worker.worktreePath, 'rebase', tempResult);
       expect(isAncestor(repoRoot, tempResult, `refs/heads/${worker.branch}`)).toBe(kind !== 'partial reset');
       expect(isAncestor(repoRoot, foreign, `refs/heads/${fixture.leaderBranch}`)).toBe(false);
 

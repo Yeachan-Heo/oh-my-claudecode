@@ -878,8 +878,8 @@ export async function startMergeOrchestrator(
    * The rebase targets Git checked out in the worker worktree after `originalSha` was its tip,
    * without the attempts Git aborted. An attempt that neither finished nor aborted still counts:
    * `git rebase --quit` can leave its target in the worker's history. A finished rebase that
-   * returned to another branch does not count unless its target was brought into the worker
-   * branch. Undefined unless the HEAD reflog reaches back to originalSha, has no ambiguous
+   * returned to another branch, or one of a detached HEAD that was left for the worker branch,
+   * does not count unless its target was brought into the worker branch. Undefined unless the HEAD reflog reaches back to originalSha, has no ambiguous
    * entry after it, every recorded target is an ancestor of the current leader, and a missing
    * start entry leaves originalSha in the worker tip (a rewrite without a matched start entry
    * stays unknown).
@@ -899,7 +899,9 @@ export async function startMergeOrchestrator(
       target: string;
       aborted: boolean;
       headsSinceReset?: string[];
+      finished?: boolean;
       finishReturn?: string;
+      leftForWorker?: boolean;
     }> = [];
     for (const entry of entries.slice(boundary)) {
       const latest = attempts[attempts.length - 1];
@@ -915,7 +917,11 @@ export async function startMergeOrchestrator(
           if (attempt.startedFrom === entry.newSha) attempt.headsSinceReset = [];
         }
       } else if (phase === 'finish' && latest) {
+        latest.finished = true;
         latest.finishReturn = parseRebaseFinishReturn(entry.message);
+      } else if (/^checkout: moving from \S+ to (.+)$/.exec(entry.message)?.[1] === workerBranch) {
+        // Git records no finish for a rebase of a detached HEAD: checking out the worker branch afterwards left its result.
+        for (const attempt of attempts) if (!attempt.finished) attempt.leftForWorker = true;
       }
     }
     try {
@@ -930,9 +936,10 @@ export async function startMergeOrchestrator(
         // copied its commits under new names.
         const { headsSinceReset, target } = attempt;
         if (headsSinceReset && ![...headsSinceReset, workerSha].some((head) => isAncestor(target, head))) continue;
-        // A rebase of another branch says nothing about the worker's, unless the worker's history or
+        // A rebase of another branch or of a detached HEAD says nothing about the worker's, unless the worker's history or
         // the start of a later rebase contains its target: then its commits may have come along.
-        const otherBranch = attempt.finishReturn !== undefined && attempt.finishReturn !== workerRef;
+        const otherBranch = attempt.leftForWorker
+          || (attempt.finishReturn !== undefined && attempt.finishReturn !== workerRef);
         if (otherBranch && ![workerSha, ...attempts.slice(index + 1).map((later) => later.startedFrom)]
           .some((head) => isAncestor(target, head))) continue;
         targets.push(target);
