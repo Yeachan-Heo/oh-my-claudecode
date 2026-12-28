@@ -738,6 +738,10 @@ describe('git-guardrails hook', () => {
     // eval, sh -c and bash -c: the literal text is read by the same parser, options of the shell included.
     ["eval 'git push --force'", 'git push'],
     ['eval "git reset --hard"', 'git reset --hard'],
+    // trap: its first operand is a shell text that runs when the shell exits or a signal arrives.
+    ["trap 'git reset --hard' EXIT", 'git reset --hard'],
+    ["trap -- 'cd /tmp; git push' INT TERM", 'git push'],
+    ["trap 'export HOME=/tmp/h' DEBUG; git x", 'git alias to inspect'],
     ['sh -c "git push -f"', 'git push'],
     ["bash -c 'git reset --hard'", 'git reset --hard'],
     ['bash -o pipefail -c "git push -f"', 'git push'],
@@ -1324,6 +1328,11 @@ describe('git-guardrails hook', () => {
     "bash -c 'echo \"$1\"'",
     "fish -c 'echo ok'",
     "eval 'echo ok'",
+    // trap with one operand resets that signal, and -p prints: neither runs a text.
+    "trap 'git push'",
+    "trap -p 'git push' EXIT",
+    'trap - EXIT',
+    'trap "kill $pid" EXIT; git status',
     'command -v git',
     'function f { echo ok; }; f',
     'git status',
