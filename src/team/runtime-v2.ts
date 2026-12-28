@@ -290,6 +290,7 @@ import {
 } from "./recovery-request-store.js";
 
 import {
+  decideDeadOwnerActiveFences,
   inspectServiceOwnerGroup,
   parseRecoveryIntent,
   requestOwnerShutdown,
@@ -11864,22 +11865,39 @@ async function runShutdownTeamV2(
       ) {
         throw new Error("tmux_server_identity_missing");
       }
-      if (!deadOwnerGroupRetired && current.config.active_recovery)
-        throw new Error(
-          `shutdown_blocked:active_recovery:${current.config.active_recovery.recovery_id}`,
-        );
-      if (!deadOwnerGroupRetired && current.config.active_scale_down)
-        throw new Error(
-          `shutdown_blocked:active_scale_down:${current.config.active_scale_down.operation_id}`,
-        );
-      if (
-        !deadOwnerGroupRetired &&
-        current.config.active_scale_up &&
-        current.config.active_scale_up.phase !== "committed"
-      ) {
-        throw new Error(
-          `shutdown_blocked:active_scale_up:${current.config.active_scale_up.operation_id}`,
-        );
+      const deadOwnerFences = deadOwnerGroupRetired && owner
+        ? decideDeadOwnerActiveFences(current.config, owner)
+        : undefined;
+      if (deadOwnerFences) {
+        if (deadOwnerFences.block.active_recovery && current.config.active_recovery)
+          throw new Error(
+            `shutdown_blocked:active_recovery:${current.config.active_recovery.recovery_id}`,
+          );
+        if (deadOwnerFences.block.active_scale_down && current.config.active_scale_down)
+          throw new Error(
+            `shutdown_blocked:active_scale_down:${current.config.active_scale_down.operation_id}`,
+          );
+        if (deadOwnerFences.block.active_scale_up && current.config.active_scale_up)
+          throw new Error(
+            `shutdown_blocked:active_scale_up:${current.config.active_scale_up.operation_id}`,
+          );
+      } else {
+        if (current.config.active_recovery)
+          throw new Error(
+            `shutdown_blocked:active_recovery:${current.config.active_recovery.recovery_id}`,
+          );
+        if (current.config.active_scale_down)
+          throw new Error(
+            `shutdown_blocked:active_scale_down:${current.config.active_scale_down.operation_id}`,
+          );
+        if (
+          current.config.active_scale_up &&
+          current.config.active_scale_up.phase !== "committed"
+        ) {
+          throw new Error(
+            `shutdown_blocked:active_scale_up:${current.config.active_scale_up.operation_id}`,
+          );
+        }
       }
       if (current.config.lifecycle_state === "shutting_down") {
         const attempt = current.config.shutdown_attempt;
@@ -11930,8 +11948,14 @@ async function runShutdownTeamV2(
       const nextRevision = current.stateRevision + 1;
       const next = {
         ...current.config,
-        ...(deadOwnerGroupRetired
-          ? { active_recovery: undefined, active_scale_down: undefined, active_scale_up: undefined }
+        ...(deadOwnerFences?.release.active_recovery
+          ? { active_recovery: undefined }
+          : {}),
+        ...(deadOwnerFences?.release.active_scale_down
+          ? { active_scale_down: undefined }
+          : {}),
+        ...(deadOwnerFences?.release.active_scale_up
+          ? { active_scale_up: undefined }
           : {}),
         lifecycle_state: "shutting_down" as const,
         state_revision: nextRevision,
@@ -11952,13 +11976,13 @@ async function runShutdownTeamV2(
         ...(current.config.all_dead_recovery
           ? { all_dead_recovery: true as const }
           : {}),
-        ...(deadOwnerGroupRetired && current.config.active_recovery
+        ...(deadOwnerFences?.release.active_recovery && current.config.active_recovery
           ? { active_recovery: true as const }
           : {}),
-        ...(deadOwnerGroupRetired && current.config.active_scale_down
+        ...(deadOwnerFences?.release.active_scale_down && current.config.active_scale_down
           ? { active_scale_down: true as const }
           : {}),
-        ...(deadOwnerGroupRetired && current.config.active_scale_up
+        ...(deadOwnerFences?.release.active_scale_up && current.config.active_scale_up
           ? { active_scale_up: true as const }
           : {}),
       };

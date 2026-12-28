@@ -956,21 +956,35 @@ export type ServiceOwnerGroupState =
   | { status: 'unknown'; pids?: number[] };
 
 function readLinuxProcStat(pid: number): { state: string; pgid: number; session: number; startTicks: number } | null {
+  const stat = (() => {
+    try {
+      return readFileSync(`/proc/${pid}/stat`, 'utf8');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ESRCH') return null;
+      throw error;
+    }
+  })();
+  if (stat === null) return null;
+  const close = stat.lastIndexOf(')');
+  if (close < 0) throw new Error('invalid_linux_proc_stat');
+  const fields = stat.slice(close + 2).trim().split(/\s+/);
+  const state = fields[0] ?? '';
+  const pgid = Number(fields[2]);
+  const session = Number(fields[3]);
+  const startTicks = Number(fields[19]);
+  if (!state || !Number.isInteger(pgid) || !Number.isInteger(session) || !Number.isFinite(startTicks)) {
+    throw new Error('invalid_linux_proc_stat');
+  }
+  return { state, pgid, session, startTicks };
+}
+
+function isProcessGroupConfirmedEmpty(groupId: number): boolean {
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const close = stat.lastIndexOf(')');
-    if (close < 0) return null;
-    const fields = stat.slice(close + 2).trim().split(/\s+/);
-    const state = fields[0] ?? '';
-    const pgid = Number(fields[2]);
-    const session = Number(fields[3]);
-    const startTicks = Number(fields[19]);
-    if (!state || !Number.isInteger(pgid) || !Number.isInteger(session) || !Number.isFinite(startTicks)) return null;
-    return { state, pgid, session, startTicks };
+    process.kill(-groupId, 0);
+    return false;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ESRCH') return null;
-    throw error;
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
   }
 }
 
@@ -997,15 +1011,17 @@ function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
       return { status: 'unknown' };
     }
     const members: OwnerGroupMember[] = [];
+    let skippedUnreadable = false;
     for (const entry of entries) {
       if (!/^\d+$/.test(entry)) continue;
       let stat: ReturnType<typeof readLinuxProcStat>;
       try {
         stat = readLinuxProcStat(Number(entry));
       } catch {
-        // A single unreadable /proc entry (hidepid, or an exiting process) must not
-        // make every inspection unknown on an ordinary system. Processes that can
-        // belong to our owner's detached group are owned by the same user and readable.
+        // The entry may be a live member of our group (EACCES/EIO/malformed).
+        // Only ENOENT/ESRCH below proves the process exited, so an incomplete
+        // scan may not call the group stopped without an empty-group probe.
+        skippedUnreadable = true;
         continue;
       }
       if (!stat || stat.pgid !== groupId) continue;
@@ -1013,7 +1029,10 @@ function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
       if (stat.state === 'Z' || stat.state === 'X') continue;
       members.push({ pid: Number(entry), session: stat.session, startTicks: stat.startTicks });
     }
-    return members.length > 0 ? { status: 'alive', members } : { status: 'stopped' };
+    if (members.length > 0) return { status: 'alive', members };
+    // Unrelated hidepid entries must not block cleanup when the group itself is empty.
+    if (skippedUnreadable && !isProcessGroupConfirmedEmpty(groupId)) return { status: 'unknown' };
+    return { status: 'stopped' };
   }
   if (process.platform === 'darwin') {
     try {
@@ -1282,6 +1301,48 @@ export function isServiceOwnerGroupConfirmedStopped(
   return inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt).status === 'stopped';
 }
 
+export interface DeadOwnerActiveFenceDecisions {
+  /** Fences the dead owner or its finished helper processes still name; safe to clear. */
+  release: { active_recovery: boolean; active_scale_down: boolean; active_scale_up: boolean };
+  /** Fences still owned by live work that must keep blocking shutdown. */
+  block: { active_recovery: boolean; active_scale_down: boolean; active_scale_up: boolean };
+}
+
+/**
+ * Decide which active fences survive a confirmed-dead owner. A scale record is
+ * releasable only when the process it names is confirmed gone (or is the dead
+ * owner itself); a recovery record only when it belongs to the dead owner's
+ * epoch and nonce. Anything else keeps blocking shutdown.
+ */
+export function decideDeadOwnerActiveFences(
+  config: Pick<TeamConfig, 'active_recovery' | 'active_scale_down' | 'active_scale_up'>,
+  deadOwner: Pick<TeamRuntimeOwnerEpoch, 'epoch' | 'nonce' | 'pid' | 'process_started_at'>,
+): DeadOwnerActiveFenceDecisions {
+  const release = { active_recovery: false, active_scale_down: false, active_scale_up: false };
+  const block = { active_recovery: false, active_scale_down: false, active_scale_up: false };
+  const recovery = config.active_recovery;
+  if (recovery) {
+    if (recovery.owner_epoch === deadOwner.epoch && recovery.owner_nonce === deadOwner.nonce) {
+      release.active_recovery = true;
+    } else {
+      block.active_recovery = true;
+    }
+  }
+  const processGone = (record: { pid: number; process_started_at: string }): boolean =>
+    (record.pid === deadOwner.pid && record.process_started_at === deadOwner.process_started_at)
+    || isProcessIdentityDead(record);
+  if (config.active_scale_down) {
+    if (processGone(config.active_scale_down)) release.active_scale_down = true;
+    else block.active_scale_down = true;
+  }
+  const scaleUp = config.active_scale_up;
+  if (scaleUp) {
+    if (processGone(scaleUp)) release.active_scale_up = true;
+    else if (scaleUp.phase !== 'committed') block.active_scale_up = true;
+  }
+  return { release, block };
+}
+
 /** Caller must hold the team instance lifecycle lock. */
 export async function retireServiceOwnerGroupUnderLock(
   binding: TeamInstanceBinding, owner: TeamRuntimeOwnerEpoch, allowDrain: boolean,
@@ -1311,10 +1372,20 @@ export async function retireServiceOwnerGroupUnderLock(
   // The owner and its group are confirmed gone (or its PID now names another
   // boot/process): stale crash fences do not block cleanup, and no signal is sent.
   if (group.status === 'stopped') return true;
-  if (config.active_recovery) return 'recovering';
-  if (config.active_scale_down
-    || (config.active_scale_up && config.active_scale_up.phase !== 'committed')) {
-    throw new Error('shutdown_request_timeout');
+  if (group.leaderAlive) {
+    if (config.active_recovery) return 'recovering';
+    if (config.active_scale_down
+      || (config.active_scale_up && config.active_scale_up.phase !== 'committed')) {
+      throw new Error('shutdown_request_timeout');
+    }
+  } else {
+    // A dead leader cannot finish its recovery or scale operation; only live
+    // separate processes and foreign recovery attempts still block the group.
+    const fences = decideDeadOwnerActiveFences(config, owner);
+    if (fences.block.active_recovery) return 'recovering';
+    if (fences.block.active_scale_down || fences.block.active_scale_up) {
+      throw new Error('shutdown_request_timeout');
+    }
   }
   if (allowDrain && config.lifecycle_state === 'shutting_down') return false;
   if (group.leaderAlive) {

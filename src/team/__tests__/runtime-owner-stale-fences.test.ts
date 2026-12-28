@@ -1,5 +1,5 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -61,8 +61,10 @@ import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
 import {
   currentProcessStartIdentity,
   currentStrictProcessStartIdentity,
+  isProcessIdentityDead,
   publishOwnerEpoch,
 } from '../team-owner-epoch.js';
+import type { TeamRuntimeOwnerEpoch } from '../types.js';
 
 const INSTANCE_ID = '11111111-1111-4111-8111-111111111111';
 
@@ -90,6 +92,8 @@ function bumpStrict(identity: string): string {
 describe('shutdownTeamV2 stale crash fences of a stopped owner', () => {
   let repoDir: string;
   let previousOmcStateDir: string | undefined;
+  let teamSequence = 0;
+  const startedPids: number[] = [];
 
   beforeEach(() => {
     previousOmcStateDir = process.env.OMC_STATE_DIR;
@@ -104,62 +108,96 @@ describe('shutdownTeamV2 stale crash fences of a stopped owner', () => {
   });
 
   afterEach(() => {
+    for (const pid of startedPids.splice(0)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // best-effort cleanup for a process this test started
+      }
+    }
     if (previousOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousOmcStateDir;
     rmSync(repoDir, { recursive: true, force: true });
   });
 
-  async function seedDeadOwnerWithFence(fence: 'active_recovery' | 'active_scale_down' | 'active_scale_up') {
-    const tag = fence === 'active_recovery' ? 'rec' : fence === 'active_scale_down' ? 'down' : 'up';
-    const teamName = `stale-${tag}-${Date.now().toString(36)}`;
-    await reserveTeamInstance({ teamName, cwd: repoDir, instanceId: INSTANCE_ID });
+  function newTeamName(tag: string): string {
+    teamSequence += 1;
+    return `stale-${tag}-${Date.now().toString(36)}-${teamSequence}`;
+  }
+
+  async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error('waitFor timed out');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  }
+
+  function spawnLiveProcess(): ChildProcess {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    if (!child.pid) throw new Error('live child process did not start');
+    startedPids.push(child.pid);
+    return child;
+  }
+
+  async function stopProcess(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // already gone
+    }
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, 2_000);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  async function spawnDetachedLeaderWithChild(): Promise<{ leader: ChildProcess; leaderPid: number; childPid: number }> {
+    const script = `
+      const { spawn } = require('node:child_process');
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      process.stdout.write(String(child.pid) + '\\n');
+      setInterval(() => {}, 1000);
+    `;
+    const leader = spawn(process.execPath, ['-e', script], {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (!leader.pid) throw new Error('detached leader did not start');
+    const leaderPid = leader.pid;
+    startedPids.push(leaderPid);
+    let output = '';
+    const childPid = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('leader did not report child')), 5_000);
+      leader.once('error', error => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      leader.stdout?.setEncoding('utf8');
+      leader.stdout?.on('data', (chunk: string) => {
+        output += chunk;
+        const match = /^(\d+)\s*\n/.exec(output);
+        if (!match) return;
+        clearTimeout(timer);
+        resolve(Number(match[1]));
+      });
+    });
+    startedPids.push(childPid);
+    return { leader, leaderPid, childPid };
+  }
+
+  function writeOwnerTeamConfig(
+    teamName: string,
+    owner: TeamRuntimeOwnerEpoch,
+    active: Record<string, unknown> = {},
+  ): string {
     const teamRoot = teamStateRoot(repoDir, teamName);
     mkdirSync(teamRoot, { recursive: true });
     const now = new Date().toISOString();
-    const start = currentProcessStartIdentity();
-    const strict = currentStrictProcessStartIdentity();
-    if (!start || !strict) throw new Error('fixture process identity unavailable');
-    const owner = publishOwnerEpoch(repoDir, teamName, 1, {
-      pid: 2_147_483_647,
-      processStartedAt: bumpTicks(start),
-      serviceOwnerStartedAt: bumpStrict(strict),
-      nonce: 'dead-fence-owner',
-    });
-    const fenceFields = {
-      state_revision: 2,
-      pid: owner.pid,
-      process_started_at: owner.process_started_at,
-      created_at: now,
-      updated_at: now,
-    };
-    const active = fence === 'active_recovery'
-      ? {
-          active_recovery: {
-            request_id: 'stale-request',
-            recovery_id: 'stale-recovery',
-            worker_name: 'worker-1',
-            owner_epoch: owner.epoch,
-            owner_nonce: owner.nonce,
-            phase: 'reserved',
-            ...fenceFields,
-          },
-        }
-      : fence === 'active_scale_down'
-        ? {
-            active_scale_down: {
-              operation_id: 'stale-scale-down',
-              phase: 'draining',
-              workers: [],
-              ...fenceFields,
-            },
-          }
-        : {
-            active_scale_up: {
-              operation_id: 'stale-scale-up',
-              phase: 'effects',
-              ...fenceFields,
-            },
-          };
     const configPath = absPath(repoDir, TeamPaths.config(teamName));
     writeFileSync(configPath, JSON.stringify({
       name: teamName,
@@ -192,6 +230,67 @@ describe('shutdownTeamV2 stale crash fences of a stopped owner', () => {
       absPath(repoDir, TeamPaths.config(teamName)).replace(/config\.json$/, 'manifest.json'),
       JSON.stringify({ schema_version: 2, instance_id: INSTANCE_ID, tmux_server_identity: tmuxMocks.tmuxServerIdentity }),
     );
+    return configPath;
+  }
+
+  async function seedDeadOwnerWithFence(
+    fence: 'active_recovery' | 'active_scale_down' | 'active_scale_up',
+    overrides: {
+      fencePid?: number;
+      fenceProcessStartedAt?: string;
+      recoveryOwnerEpoch?: number;
+      recoveryOwnerNonce?: string;
+    } = {},
+  ) {
+    const tag = fence === 'active_recovery' ? 'rec' : fence === 'active_scale_down' ? 'down' : 'up';
+    const teamName = newTeamName(tag);
+    await reserveTeamInstance({ teamName, cwd: repoDir, instanceId: INSTANCE_ID });
+    const start = currentProcessStartIdentity();
+    const strict = currentStrictProcessStartIdentity();
+    if (!start || !strict) throw new Error('fixture process identity unavailable');
+    const owner = publishOwnerEpoch(repoDir, teamName, 1, {
+      pid: 2_147_483_647,
+      processStartedAt: bumpTicks(start),
+      serviceOwnerStartedAt: bumpStrict(strict),
+      nonce: 'dead-fence-owner',
+    });
+    const now = new Date().toISOString();
+    const fenceFields = {
+      state_revision: 2,
+      pid: overrides.fencePid ?? owner.pid,
+      process_started_at: overrides.fenceProcessStartedAt ?? owner.process_started_at,
+      created_at: now,
+      updated_at: now,
+    };
+    const active = fence === 'active_recovery'
+      ? {
+          active_recovery: {
+            request_id: 'stale-request',
+            recovery_id: 'stale-recovery',
+            worker_name: 'worker-1',
+            owner_epoch: overrides.recoveryOwnerEpoch ?? owner.epoch,
+            owner_nonce: overrides.recoveryOwnerNonce ?? owner.nonce,
+            phase: 'reserved',
+            ...fenceFields,
+          },
+        }
+      : fence === 'active_scale_down'
+        ? {
+            active_scale_down: {
+              operation_id: 'stale-scale-down',
+              phase: 'draining',
+              workers: [],
+              ...fenceFields,
+            },
+          }
+        : {
+            active_scale_up: {
+              operation_id: 'stale-scale-up',
+              phase: 'effects',
+              ...fenceFields,
+            },
+          };
+    const configPath = writeOwnerTeamConfig(teamName, owner, active);
     return { teamName, configPath };
   }
 
@@ -206,6 +305,149 @@ describe('shutdownTeamV2 stale crash fences of a stopped owner', () => {
         instanceId: INSTANCE_ID,
       })).resolves.toEqual({ outcome: 'cleaned' });
       expect(existsSync(configPath)).toBe(false);
+    },
+    20_000,
+  );
+
+  it.each(['active_scale_up', 'active_scale_down'] as const)(
+    'blocks shutdown and keeps a live separate %s process record',
+    async (kind) => {
+      const child = spawnLiveProcess();
+      const childPid = child.pid!;
+      const childStart = currentProcessStartIdentity(childPid);
+      if (!childStart) throw new Error('fixture process identity unavailable');
+      try {
+        const { teamName, configPath } = await seedDeadOwnerWithFence(kind, {
+          fencePid: childPid,
+          fenceProcessStartedAt: childStart,
+        });
+        const operationId = kind === 'active_scale_up' ? 'stale-scale-up' : 'stale-scale-down';
+        const { shutdownTeamV2 } = await import('../runtime-v2.js');
+        await expect(shutdownTeamV2(teamName, repoDir, {
+          force: true,
+          timeoutMs: 0,
+          instanceId: INSTANCE_ID,
+        })).rejects.toThrow(`shutdown_blocked:${kind}:${operationId}`);
+        const persisted = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+        expect(persisted.lifecycle_state).toBe('active');
+        expect(persisted[kind]).toMatchObject({
+          operation_id: operationId,
+          pid: childPid,
+          process_started_at: childStart,
+        });
+        expect(isProcessIdentityDead({ pid: childPid, process_started_at: childStart })).toBe(false);
+        expect(() => process.kill(childPid, 0)).not.toThrow();
+      } finally {
+        await stopProcess(child);
+      }
+    },
+    20_000,
+  );
+
+  it.each(['active_scale_up', 'active_scale_down'] as const)(
+    'clears a %s record once its separate process has exited',
+    async (kind) => {
+      const child = spawnLiveProcess();
+      const childPid = child.pid!;
+      const childStart = currentProcessStartIdentity(childPid);
+      if (!childStart) throw new Error('fixture process identity unavailable');
+      const { teamName, configPath } = await seedDeadOwnerWithFence(kind, {
+        fencePid: childPid,
+        fenceProcessStartedAt: childStart,
+      });
+      await stopProcess(child);
+      await waitFor(() => isProcessIdentityDead({ pid: childPid, process_started_at: childStart }));
+      const { shutdownTeamV2 } = await import('../runtime-v2.js');
+      await expect(shutdownTeamV2(teamName, repoDir, {
+        force: true,
+        timeoutMs: 0,
+        instanceId: INSTANCE_ID,
+      })).resolves.toEqual({ outcome: 'cleaned' });
+      expect(existsSync(configPath)).toBe(false);
+    },
+    20_000,
+  );
+
+  it.each([
+    { label: 'another owner epoch', ownerEpoch: 2, ownerNonce: 'dead-fence-owner' },
+    { label: 'another owner nonce', ownerEpoch: 1, ownerNonce: 'other-owner' },
+  ])('keeps blocking shutdown for an active recovery owned by $label', async ({ ownerEpoch, ownerNonce }) => {
+    const { teamName, configPath } = await seedDeadOwnerWithFence('active_recovery', {
+      recoveryOwnerEpoch: ownerEpoch,
+      recoveryOwnerNonce: ownerNonce,
+    });
+    const { shutdownTeamV2 } = await import('../runtime-v2.js');
+    await expect(shutdownTeamV2(teamName, repoDir, {
+      force: true,
+      timeoutMs: 0,
+      instanceId: INSTANCE_ID,
+    })).rejects.toThrow('shutdown_blocked:active_recovery:stale-recovery');
+    const persisted = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    expect(persisted.lifecycle_state).toBe('active');
+    expect(persisted.active_recovery).toMatchObject({ owner_epoch: ownerEpoch, owner_nonce: ownerNonce });
+  }, 20_000);
+
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
+    'shuts down a dead leader with a surviving child and a stale recovery record',
+    async () => {
+      const { leader, leaderPid, childPid } = await spawnDetachedLeaderWithChild();
+      try {
+        const teamName = newTeamName('leader-rec');
+        const leaderStart = currentProcessStartIdentity(leaderPid);
+        const leaderStrict = currentStrictProcessStartIdentity(leaderPid);
+        if (!leaderStart || !leaderStrict) throw new Error('fixture process identity unavailable');
+        await reserveTeamInstance({ teamName, cwd: repoDir, instanceId: INSTANCE_ID });
+        const owner = publishOwnerEpoch(repoDir, teamName, 1, {
+          pid: leaderPid,
+          processStartedAt: leaderStart,
+          serviceOwnerStartedAt: leaderStrict,
+          nonce: 'dead-leader-owner',
+        });
+        const now = new Date().toISOString();
+        const configPath = writeOwnerTeamConfig(teamName, owner, {
+          active_recovery: {
+            request_id: 'leader-request',
+            recovery_id: 'leader-recovery',
+            worker_name: 'worker-1',
+            owner_epoch: owner.epoch,
+            owner_nonce: owner.nonce,
+            phase: 'reserved',
+            state_revision: 2,
+            created_at: now,
+            updated_at: now,
+          },
+        });
+        const leaderExit = new Promise<void>(resolve => leader.once('exit', () => resolve()));
+        process.kill(leaderPid, 'SIGKILL');
+        await leaderExit;
+        await waitFor(() => isProcessIdentityDead(owner));
+        const { shutdownTeamV2 } = await import('../runtime-v2.js');
+        await expect(shutdownTeamV2(teamName, repoDir, {
+          force: true,
+          timeoutMs: 0,
+          instanceId: INSTANCE_ID,
+        })).resolves.toEqual({ outcome: 'cleaned' });
+        expect(existsSync(configPath)).toBe(false);
+        await waitFor(() => {
+          try {
+            process.kill(childPid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        });
+      } finally {
+        try {
+          process.kill(leaderPid, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+        try {
+          process.kill(childPid, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
     },
     20_000,
   );
