@@ -142,6 +142,26 @@ describe.skipIf(process.platform === 'win32')('worktree root AGENTS.md overlay',
       expect(git(info.path, ['status', '--porcelain'])).toBe('');
     });
 
+    it('reports agents_dirty and keeps a link to an existing file outside the worktree without touching that file', () => {
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-agents-outside-')));
+      roots.push(outsideDir);
+      const outsidePath = join(outsideDir, 'NOTES.md');
+      writeFileSync(outsidePath, 'OUTSIDE\n', 'utf-8');
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      rmSync(agentsPath);
+      symlinkSync(outsidePath, agentsPath);
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: false, reason: 'agents_dirty' });
+      // The backup is kept, so the same report comes again on the next restore.
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: false, reason: 'agents_dirty' });
+
+      expect(lstatSync(agentsPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(agentsPath)).toBe(outsidePath);
+      expect(readFileSync(outsidePath, 'utf-8')).toBe('OUTSIDE\n');
+    });
+
     it('reports agents_dirty when the worker edits the installed overlay', () => {
       const info = createWorkerWorktree(teamName, workerName, repoRoot);
       const agentsPath = join(info.path, 'AGENTS.md');

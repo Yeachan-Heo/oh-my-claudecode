@@ -260,7 +260,7 @@ const features: FeatureEntry[] = [
     id: 'provider-outage-fallback',
     group: 'models',
     title: 'Fallback profile on provider outage',
-    summary: 'On a provider outage, the account pool also sends requests without thinking blocks to its fallback profile.',
+    summary: 'On provider outage or exhausted account pool, requests without thinking blocks go to the fallback profile.',
     switch: {
       kind: 'manual',
       howTo:

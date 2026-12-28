@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { stateClearTool, stateWriteTool } from '../tools/state-tools.js';
@@ -34,6 +34,7 @@ interface HookOutput {
     permissionDecision?: string;
     permissionDecisionReason?: string;
     additionalContext?: string;
+    updatedInput?: { file_path?: string };
   };
 }
 
@@ -297,6 +298,47 @@ describe('prompt prerequisites on the plugin hooks', () => {
     const out = preTool(sb, 'Edit', EDIT, OFF);
     expect(denied(out)).toBe(false);
     expect(stateOf(sb)).toBeUndefined();
+  });
+
+  // OMC_READ_SKELETON redirects a full Read to the skeleton of the file, a file named by a hash. PostToolUse gets that path. The skeleton's
+  // first line names the file it shows, so the read counts for that file and for no other.
+  describe('a Read that OMC_READ_SKELETON redirected', () => {
+    const SKELETON = { OMC_READ_SKELETON: '1', OMC_READ_BUDGET_MAX_BYTES: '64' };
+    const PROMPT = 'ralph fix src/big.ts, ok?\n\n## CONTEXT\nRead `src/big.ts` and `src/notes.md` before editing.\n';
+    const bigSource = (): string => ['one', 'two'].map((name) => [
+      `export function ${name}(a: number): number {`,
+      ...Array.from({ length: 8 }, (_, i) => `  const v${i + 1} = a * ${i + 1} + ${name.length};`),
+      '  return a;',
+      '}',
+      '',
+    ].join('\n')).join('\n');
+    const completedNames = (path: string): string[] => stateJson(path).completed_file_paths.map((file) => basename(file));
+
+    it('counts the file the skeleton shows', () => {
+      const sb = sandbox(ENABLED);
+      writeFileSync(join(sb.project, 'src', 'big.ts'), bigSource());
+      submit(sb, PROMPT);
+      const first = preTool(sb, 'Read', { file_path: 'src/big.ts' }, SKELETON);
+      const skeletonPath = String(first.hookSpecificOutput?.updatedInput?.file_path);
+      expect(skeletonPath).toMatch(/[\\/]skeleton[\\/][0-9a-f]{12}\.ts$/);
+      expect(completedNames(stateOf(sb) as string)).toEqual([]);
+      postTool(sb, 'Read', { file_path: skeletonPath }, SKELETON);
+      expect(completedNames(stateOf(sb) as string)).toEqual(['big.ts']);
+      postTool(sb, 'Read', { file_path: 'src/notes.md' });
+      expect(stateOf(sb)).toBeUndefined();
+    });
+
+    it('does not count the skeleton of a file that is not required', () => {
+      const sb = sandbox(ENABLED);
+      writeFileSync(join(sb.project, 'src', 'big.ts'), bigSource());
+      writeFileSync(join(sb.project, 'src', 'other.ts'), bigSource());
+      submit(sb, PROMPT);
+      const first = preTool(sb, 'Read', { file_path: 'src/other.ts' }, SKELETON);
+      const skeletonPath = String(first.hookSpecificOutput?.updatedInput?.file_path);
+      expect(skeletonPath).toMatch(/[\\/]skeleton[\\/][0-9a-f]{12}\.ts$/);
+      postTool(sb, 'Read', { file_path: skeletonPath }, SKELETON);
+      expect(stateJson(stateOf(sb) as string).completed_file_paths).toEqual([]);
+    });
   });
 
   it('does not hold the run on a required file that does not exist', () => {
