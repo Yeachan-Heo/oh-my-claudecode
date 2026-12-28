@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
-import { createPostMergeSuppressedHookDir } from '../merge-coordinator.js';
+import { createPostMergeSuppressedHookDir } from '../merge-config.js';
 
 function sqQuote(text: string): string {
   return `'${text.replace(/['!]/g, char => (char === "'" ? "'\\''" : "'\\!'"))}'`;

@@ -67,7 +67,8 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { asciiLowerCase, canonicalConfigKey, checkMergeConflicts, createPostMergeSuppressedHookDir, gitConfigParameterWord, isGitSpace, mergeConfigArgs, mergeWorkerBranch, postMergeHookConfigOverrides, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
+import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
+import { asciiLowerCase, canonicalConfigKey, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, postMergeHookConfigOverrides } from './merge-config.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -467,6 +468,21 @@ function shellQuotePath(value: string): string {
 }
 
 /**
+ * Whether a word in a filter or driver command names a path that counts as a
+ * leader-only dependency right now. A missing path is only data or a path the
+ * candidate checkout can resolve; an output redirection may create its missing
+ * leaf under an existing directory. An existing path that is only printed still
+ * counts, because without a shell parser it cannot be told apart from one the
+ * command uses.
+ */
+function commandPathInLeader(cwd: string, value: string, outputRedirection: boolean): boolean {
+  const privatePath = absoluteLeaderPrivatePath(cwd, value);
+  if (privatePath === undefined && leaderTracksPath(cwd, value)) return false;
+  const resolved = privatePath ?? resolve(cwd, value);
+  return existsSync(resolved) || (outputRedirection && existsSync(dirname(resolved)));
+}
+
+/**
  * Whether a shell command mentions a relative path that exists only in the
  * leader checkout. This is only a yes/no trigger: the command itself is never
  * rewritten.
@@ -475,11 +491,14 @@ function commandMentionsLeaderPath(cwd: string, command: string): boolean {
   let word = '';
   let started = false;
   let quote = '';
+  let outputTarget = false;
   const check = (): boolean => {
-    if (started && isLeaderCommandPath(word) && absoluteLeaderTreePath(cwd, word) !== undefined) return true;
+    if (!started) return false;
+    const found = isLeaderCommandPath(word) && commandPathInLeader(cwd, word, outputTarget);
     word = '';
     started = false;
-    return false;
+    outputTarget = false;
+    return found;
   };
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
@@ -514,8 +533,13 @@ function commandMentionsLeaderPath(cwd: string, command: string): boolean {
       started = true;
       continue;
     }
-    if (isGitSpace(char) || ';|&<>()'.includes(char)) {
+    if (isGitSpace(char)) {
       if (check()) return true;
+      continue;
+    }
+    if (';|&<>()'.includes(char)) {
+      if (check()) return true;
+      outputTarget = char === '>';
       continue;
     }
     if (char === "'" || char === '"') {

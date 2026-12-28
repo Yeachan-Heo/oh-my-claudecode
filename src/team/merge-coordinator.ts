@@ -10,15 +10,13 @@
 
 import { execFileSync } from 'node:child_process';
 import {
-  accessSync, appendFileSync, constants, mkdirSync, mkdtempSync,
-  readFileSync, rmSync, unlinkSync, writeFileSync,
+  appendFileSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { atomicWriteJson } from './fs-utils.js';
 import { listTeamWorktrees } from './git-worktree.js';
-import { shellQuote } from './tmux-session.js';
+import { createPostMergeSuppressedHookDir, mergeConfigArgs, postMergeHookConfigOverrides } from './merge-config.js';
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
 
@@ -27,25 +25,7 @@ export function isGitSpace(char: string): boolean {
   return char === ' ' || char === '\t' || char === '\n' || char === '\r';
 }
 
-/** ASCII-only case folding, matching Git's tolower() and strcasecmp(). */
-export function asciiLowerCase(value: string): string {
-  return value.replace(/[A-Z]/g, char => String.fromCharCode(char.charCodeAt(0) + 32));
-}
 const GIT_MERGE_OUTPUT_LIMIT = 256 * 1024 * 1024;
-
-// Git hooks forwarded by the temporary wrapper directory. The wrapper resolves
-// each hook from the checkout Git runs it in, so a relative or versioned
-// core.hooksPath can add or remove validators with the tree. post-merge is
-// intentionally absent: its callers run it separately.
-const CANDIDATE_HOOK_NAMES = [
-  'applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit',
-  'pre-merge-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit',
-  'pre-rebase', 'post-checkout', 'pre-push', 'pre-receive', 'update',
-  'proc-receive', 'post-receive', 'post-update', 'reference-transaction',
-  'push-to-checkout', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate',
-  'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist',
-  'p4-post-changelist', 'p4-pre-submit', 'post-index-change',
-] as const;
 
 /**
  * Validate branch name to prevent flag injection in git commands.
@@ -320,180 +300,6 @@ function mergeTreeConflictPaths(output: string): string[] {
 }
 
 /**
- * Canonicalize a Git config key for comparison: section and variable names
- * are case-insensitive, while the subsection between the first and last dot
- * is case-sensitive (for example branch.HEAD vs branch.head and filter drivers).
- */
-export function canonicalConfigKey(key: string): string {
-  const firstDot = key.indexOf('.');
-  if (firstDot < 0) return asciiLowerCase(key);
-  const lastDot = key.lastIndexOf('.');
-  const section = asciiLowerCase(key.slice(0, firstDot));
-  const variable = asciiLowerCase(key.slice(lastDot + 1));
-  if (firstDot === lastDot) return `${section}.${variable}`;
-  return `${section}${key.slice(firstDot, lastDot + 1)}${variable}`;
-}
-
-/** gpg.program is a legacy spelling of gpg.openpgp.program; Git lets the last one win. */
-function configComparisonKey(key: string): string {
-  return key === 'gpg.openpgp.program' ? 'gpg.program' : key;
-}
-
-/** Hook name from a `hook.<name>.event` key, preserving its case. */
-function hookEventName(key: string): string | undefined {
-  const firstDot = key.indexOf('.');
-  const lastDot = key.lastIndexOf('.');
-  if (firstDot < 0 || lastDot <= firstDot) return undefined;
-  if (asciiLowerCase(key.slice(0, firstDot)) !== 'hook') return undefined;
-  if (asciiLowerCase(key.slice(lastDot + 1)) !== 'event') return undefined;
-  return key.slice(firstDot + 1, lastDot);
-}
-
-export interface PostMergeHookConfigOverrides {
-  args: string[];
-  env: Record<string, string>;
-}
-
-/**
- * Git arguments that remove only `post-merge` from config-defined hooks
- * (`hook.<name>.event`, Git 2.54+; config-defined hooks ignore core.hooksPath)
- * while keeping the native execution order of every hook on its other events.
- * Reads the effective configuration in `cwd`, which includes config scopes and
- * includes in parse order. Git runs configured hooks in the order it parses
- * their event entries and appends the traditional hooks last, so resetting a
- * hook and restoring it later would move it behind the hooks that followed it.
- * Every configured hook is cleared and its remaining events are re-emitted in
- * their original order: Git removes hooks from an event list with a swap and
- * append, so re-registering a single hook would scramble the others. Returns
- * no arguments when no config-defined hook listens for `post-merge`, which also
- * covers older Git. A hook name containing `=` cannot be passed with `-c`
- * (which splits at the first `=`), so those use `--config-env` with the
- * returned environment.
- */
-export function postMergeHookConfigOverrides(
-  cwd: string,
-  configArgs: string[] = [],
-): PostMergeHookConfigOverrides {
-  const output = execFileSync('git', [...configArgs, 'config', '--null', '--list'], {
-    cwd,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-  });
-  // Mirror Git's hook-event parse: an empty value clears the hook from every
-  // event, while a value removes it from that event's list and appends it.
-  // Git's remove swaps the last entry into the gap, so reproduce that order.
-  const removeHook = (hooks: string[], name: string): void => {
-    const index = hooks.indexOf(name);
-    if (index < 0) return;
-    hooks[index] = hooks[hooks.length - 1]!;
-    hooks.pop();
-  };
-  const hooksByEvent = new Map<string, string[]>();
-  for (const entry of output.split('\0')) {
-    if (!entry) continue;
-    const newline = entry.indexOf('\n');
-    if (newline < 0) continue; // hook.<name>.event requires a value.
-    const name = hookEventName(entry.slice(0, newline));
-    if (name === undefined) continue;
-    const event = entry.slice(newline + 1);
-    if (event === '') {
-      for (const hooks of hooksByEvent.values()) removeHook(hooks, name);
-      continue;
-    }
-    const hooks = hooksByEvent.get(event) ?? [];
-    removeHook(hooks, name);
-    hooks.push(name);
-    hooksByEvent.set(event, hooks);
-  }
-  if (!hooksByEvent.get('post-merge')?.length) return { args: [], env: {} };
-  const args: string[] = [];
-  const env: Record<string, string> = {};
-  let envIndex = 0;
-  const addEvent = (name: string, event: string): void => {
-    if (!name.includes('=')) {
-      args.push('-c', `hook.${name}.event=${event}`);
-    } else {
-      const envName = `OMC_HOOK_EVENT_${envIndex++}`;
-      args.push(`--config-env=hook.${name}.event=${envName}`);
-      env[envName] = event;
-    }
-  };
-  // Clear every configured hook first so each event list is empty, then append
-  // the surviving events in their native order.
-  const configured = new Set<string>();
-  for (const hooks of hooksByEvent.values()) {
-    for (const name of hooks) configured.add(name);
-  }
-  for (const name of configured) addEvent(name, '');
-  for (const [event, hooks] of hooksByEvent) {
-    if (event === 'post-merge') continue;
-    for (const name of hooks) addEvent(name, event);
-  }
-  return { args, env };
-}
-
-/**
- * Return only the settings that differ from what Git already reads in `cwd`.
- * Replaying unchanged values with `-c` exports GIT_CONFIG_PARAMETERS and can
- * override repository config that a hook, filter or merge driver updates
- * before its child Git commands.
- */
-function hookConfigOverrides(cwd: string, settings: string[]): string[] {
-  if (settings.length === 0) return [];
-  const effective = new Map<string, Array<string | null>>();
-  try {
-    const output = execFileSync('git', ['config', '--null', '--list'], {
-      cwd,
-      encoding: 'utf-8',
-      stdio: 'pipe',
-      windowsHide: true,
-    });
-    for (const entry of output.split('\0').filter(Boolean)) {
-      const newline = entry.indexOf('\n');
-      const key = configComparisonKey(canonicalConfigKey(newline < 0 ? entry : entry.slice(0, newline)));
-      // A key without a value is implicit true; keep it distinct from an empty value.
-      const value = newline < 0 ? null : entry.slice(newline + 1);
-      const values = effective.get(key) ?? [];
-      values.push(value);
-      effective.set(key, values);
-    }
-  } catch {
-    return settings;
-  }
-  const grouped = new Map<string, { settings: string[]; values: Array<string | null> }>();
-  for (const setting of settings) {
-    const separator = setting.indexOf('=');
-    const key = configComparisonKey(canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator)));
-    const value = separator < 0 ? null : setting.slice(separator + 1);
-    const group = grouped.get(key) ?? { settings: [], values: [] };
-    group.settings.push(setting);
-    group.values.push(value);
-    grouped.set(key, group);
-  }
-  const overrides: string[] = [];
-  for (const [key, group] of grouped) {
-    const current = effective.get(key) ?? [];
-    // Every key readMergeConfig() forwards, its aliases, and branch.<name>.mergeOptions
-    // are single-valued in Git with last-one-wins semantics; compare final values.
-    const currentLast = current.length ? current[current.length - 1] : undefined;
-    const settingLast = group.values[group.values.length - 1];
-    if (currentLast === settingLast) continue;
-    overrides.push(...group.settings);
-  }
-  return overrides;
-}
-
-/**
- * Build `-c` overrides for settings taken from another checkout. Keep only the
- * settings that differ from what Git already reads in `cwd`, so child Git
- * processes in that directory do not see stale GIT_CONFIG_PARAMETERS values.
- */
-export function mergeConfigArgs(cwd: string, settings: string[] = []): string[] {
-  return hookConfigOverrides(cwd, settings).flatMap(setting => ['-c', setting]);
-}
-
-/**
  * Check for merge conflicts between a worker branch and the base branch.
  * Does NOT actually merge — uses `git merge-tree --write-tree` (Git 2.38+)
  * for non-destructive three-way merge simulation.
@@ -559,67 +365,6 @@ interface PinnedMergeTarget {
   mergeOptions?: string;
   mergeConfig?: string[];
   canMerge: () => boolean;
-}
-
-/** Quote one `-c` setting for GIT_CONFIG_PARAMETERS. Every Git version reads a whole quoted `key=value`; Git before 2.31 reads nothing else. */
-export function gitConfigParameterWord(text: string): string {
-  return `'${text.replace(/['!]/g, char => (char === "'" ? "'\\''" : "'\\!'"))}'`;
-}
-
-/**
- * Create a temporary hooks directory whose wrappers forward every configured
- * hook except `post-merge` to the hook resolved for the checkout Git runs it
- * in. Callers that ran post-merge separately install it with
- * `-c core.hooksPath=<dir>` and the config hook overrides from
- * `postMergeHookConfigOverrides` (which remove only the post-merge event from
- * config-defined hooks on Git 2.54+) and remove the directory when done.
- */
-export function createPostMergeSuppressedHookDir(): string {
-  const hooksDir = mkdtempSync(join(tmpdir(), 'omc-merge-hooks-'));
-  try {
-    const executableCheck = process.platform === 'win32'
-      ? '[ -f "$hook" ] || exit 0'
-      : '[ -f "$hook" ] && [ -x "$hook" ] || exit 0';
-    // Git exports -c settings to hooks in GIT_CONFIG_PARAMETERS. Git 2.31+
-    // quotes key and value separately ('key'='value'); older Git quotes the
-    // whole word ('key=value'). Match the exact encoded form of our own last
-    // override and drop only it, leaving the user's other -c settings intact.
-    const overrideNew = `'core.hooksPath'=${gitConfigParameterWord(hooksDir)}`;
-    const overrideOld = gitConfigParameterWord(`core.hooksPath=${hooksDir}`);
-    const hooksDirLiteral = shellQuote(hooksDir);
-    const hooksDirPosixLiteral = shellQuote(hooksDir.replace(/\\/g, '/'));
-    for (const name of CANDIDATE_HOOK_NAMES) {
-      const wrapper = join(hooksDir, name);
-      writeFileSync(wrapper, [
-        '#!/bin/sh',
-        `omc_hooks_dir=${hooksDirLiteral}`,
-        `omc_hooks_dir_posix=${hooksDirPosixLiteral}`,
-        `omc_override_new=${shellQuote(overrideNew)}`,
-        `omc_override_old=${shellQuote(overrideOld)}`,
-        'case "$GIT_CONFIG_PARAMETERS" in',
-        '  "$omc_override_new"|"$omc_override_old") unset GIT_CONFIG_PARAMETERS ;;',
-        '  *" $omc_override_new") GIT_CONFIG_PARAMETERS=${GIT_CONFIG_PARAMETERS%" $omc_override_new"} ;;',
-        '  *" $omc_override_old") GIT_CONFIG_PARAMETERS=${GIT_CONFIG_PARAMETERS%" $omc_override_old"} ;;',
-        'esac',
-        `hook=$(git rev-parse --git-path ${shellQuote(`hooks/${name}`)}) || { echo "omc: failed to resolve hook ${name}" >&2; exit 1; }`,
-        `case "$hook" in ''|*'`,
-        `'*) echo "omc: unusable hook path for ${name}: $hook" >&2; exit 1 ;; esac`,
-        `case "$hook" in /*|[A-Za-z]:*) ;; *) hook="$PWD/$hook" ;; esac`,
-        'case "$hook" in',
-        '  "$omc_hooks_dir"|"$omc_hooks_dir"/*|"$omc_hooks_dir_posix"|"$omc_hooks_dir_posix"/*|"$0")',
-        `    echo "omc: refusing to run hook wrapper as ${name}: $hook" >&2; exit 1 ;;`,
-        'esac',
-        executableCheck,
-        'exec "$hook" "$@"',
-        '',
-      ].join('\n'), { mode: 0o700 });
-      accessSync(wrapper, constants.X_OK); // Fail closed if the temporary directory is mounted noexec.
-    }
-    return hooksDir;
-  } catch (err) {
-    rmSync(hooksDir, { recursive: true, force: true });
-    throw err;
-  }
 }
 
 /**

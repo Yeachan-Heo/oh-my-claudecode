@@ -84,7 +84,7 @@ function writeProcessFilterScript(repoRoot: string, log: string): void {
 
 describe('auto-merge leader command working directory', () => {
   const context = useMergeFixture();
-  const { start, events, ancestryStatus, leaderPolicy } = context;
+  const { start, events, ancestryStatus, leaderPolicy, installGitHook } = context;
   let fixture: typeof context.fixture;
   let config: typeof context.config;
 
@@ -164,6 +164,54 @@ describe('auto-merge leader command working directory', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(ancestryStatus(sha)).toBe(0);
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  async function mergeWithSharedSmudge(readMarker: (marker: string) => string | undefined): Promise<{ sha: string }> {
+    const { repoRoot } = config;
+    writeFileSync(join(repoRoot, '0-marker.txt'), 'old\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '0-marker.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base marker');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.shared.clean', 'cat');
+    git(repoRoot, 'config', '--file', policy, 'filter.shared.smudge',
+      "cat; cat 0-marker.txt; printf '%s\\n' .git/local");
+    git(repoRoot, 'config', '--file', policy, 'filter.shared.required', 'true');
+    const marker = readMarker(repoRoot);
+    if (marker !== undefined) writeFileSync(join(repoRoot, '.git', 'local'), marker);
+    installGitHook('pre-merge-commit', 'grep -qx new 0-marker.txt && grep -qx new data.txt || exit 1');
+
+    const worker = fixture.workers[0];
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(worker.worktreePath, '.gitattributes'), 'data.txt filter=shared\n');
+    writeFileSync(join(worker.worktreePath, '0-marker.txt'), 'new\n');
+    git(worker.worktreePath, 'add', '.gitattributes', '0-marker.txt');
+    git(worker.worktreePath, 'commit', '-m', 'add shared filter and marker');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+    await handle.pollOnce();
+    return { sha };
+  }
+
+  it('runs a shared smudge filter in the merger when a printed .git path is missing in the leader', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { sha } = await mergeWithSharedSmudge(() => undefined);
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('keeps the leader checkout when a printed .git path exists in the leader', async () => {
+    // The path only appears as printf data, but an existing path cannot be told
+    // apart from one the command uses, so the command runs from the leader.
+    const { sha } = await mergeWithSharedSmudge(() => 'present\n');
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(1);
   });
 
   it('uses git rev-parse --show-toplevel and the Git environment of native Git inside a filter', async () => {
