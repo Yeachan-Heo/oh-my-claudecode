@@ -173,7 +173,11 @@ function removalEdits(source: string, keys: string[]): Edit[] {
   const end = start + property.length;
   let comma: number | undefined;
   if (index < siblings.length - 1) comma = commaOffset(source, end);
-  else if (index > 0) comma = commaOffset(source, siblings[index - 1].offset + siblings[index - 1].length);
+  else {
+    // A last property may carry a trailing comma, which is beside it too.
+    comma = optionalCommaOffset(source, end);
+    if (comma === undefined && index > 0) comma = commaOffset(source, siblings[index - 1].offset + siblings[index - 1].length);
+  }
 
   // A comma on the same line as the key goes with it; a comma on another line gets its own edit.
   let from = start;
@@ -202,12 +206,20 @@ function removalEdits(source: string, keys: string[]): Edit[] {
 
 /** The offset of the first comma after `from`. Comments are scanned as tokens, so a comma inside one is not taken. */
 function commaOffset(source: string, from: number): number {
+  const offset = optionalCommaOffset(source, from);
+  if (offset === undefined) throw new Error('internal: no comma beside the key');
+  return offset;
+}
+
+/** The offset of a comma after `from` before the closing brace, or undefined when there is none. */
+function optionalCommaOffset(source: string, from: number): number | undefined {
   const scanner = createScanner(source, false);
   scanner.setPosition(from);
   for (let token = scanner.scan(); token !== SyntaxKind.EOF; token = scanner.scan()) {
     if (token === SyntaxKind.CommaToken) return scanner.getTokenOffset();
+    if (token === SyntaxKind.CloseBraceToken) return undefined;
   }
-  throw new Error('internal: no comma beside the key');
+  return undefined;
 }
 
 /** True when the text between two offsets is only spaces, tabs and a carriage return. */
