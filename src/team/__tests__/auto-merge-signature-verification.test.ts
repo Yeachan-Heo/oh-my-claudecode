@@ -611,6 +611,38 @@ describe('auto-merge publication signature verification', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
+  it.skipIf(!sshSigningAvailable)('publishes nothing when the leader fsmonitor hook revokes the signer', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    configureWorkerSshSigning(repoRoot);
+    git(repoRoot, 'config', 'merge.verifySignatures', 'true');
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+    git(worker.worktreePath, 'commit', '--amend', '--no-edit', '-S');
+    const sha = fixture.getBranchSha(worker.branch);
+    const ran = join(repoRoot, '.git', 'fsmonitor-ran');
+    const hook = join(repoRoot, '.git', 'revoking-fsmonitor');
+    writeFileSync(hook, [
+      '#!/bin/sh',
+      `: > ${JSON.stringify(join(repoRoot, '.git', 'allowed_signers'))}`,
+      `: > ${JSON.stringify(ran)}`,
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', 'extensions.worktreeConfig', 'true');
+    git(repoRoot, 'config', '--worktree', 'core.fsmonitor', hook);
+
+    await handle.pollOnce();
+
+    expect(existsSync(ran)).toBe(true);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'result.txt'))).toBe(false);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
   it('accepts an OpenPGP-signed worker with unknown trust when gpg.minTrustLevel is undefined', async (ctx) => {
     if (!gpgAvailable) ctx.skip('gpg is not installed for OpenPGP trust verification');
     const { repoRoot } = config;

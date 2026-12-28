@@ -1641,7 +1641,7 @@ function fastForwardLeaderWorktree(
   mergeCommit: string,
   leaderSha: string,
   suppressHooks = false,
-  revalidateWorker?: () => LeaderAdvance | undefined,
+  revalidateSource?: () => LeaderAdvance | undefined,
 ): LeaderAdvance {
   let suppressedHooks: string | undefined;
   let mergeEnv: NodeJS.ProcessEnv | undefined;
@@ -1663,11 +1663,12 @@ function fastForwardLeaderWorktree(
       hookArgs.push('-c', `core.hooksPath=${suppressedHooks}`);
     }
     before = leaderCheckoutState(leaderWt);
-    // `git status` can run clean/smudge filters; revalidate the pinned tip before merging.
+    // `git status` can run filters and an fsmonitor hook, and the signature check runs a configured
+    // program, so check the source after the first and the pinned leader after both.
+    const refused = revalidateSource?.();
+    if (refused) return refused;
     const rechecked = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
     if (rechecked) return rechecked;
-    const workerBlocked = revalidateWorker?.();
-    if (workerBlocked) return workerBlocked;
     if (mergeEnv) {
       gitOutputWithEnv(leaderWt, mergeEnv, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
     } else {
@@ -1728,17 +1729,16 @@ function advanceLeader(
     }
     return true;
   };
+  // The signature check runs a configured program, so the worker is read after it.
+  const revalidateSource = (): LeaderAdvance | undefined =>
+    verifyBeforePublish?.() ? { status: 'signature-rejected' } : revalidateWorker?.();
   // Read the ref and checkout again right before the update:
   // a reset during the merge must not be carried forward.
   const pinned = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
   if (pinned) return pinned;
   if (leaderWt) {
-    if (verifyBeforePublish?.()) return { status: 'signature-rejected' };
-    // Signature verification runs a configured gpg program; the leader can change under it.
-    const verified = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
-    if (verified) return verified;
     const landed = fastForwardLeaderWorktree(
-      repoRoot, leaderWt, leaderBranch, mergeCommit, leaderSha, false, revalidateWorker,
+      repoRoot, leaderWt, leaderBranch, mergeCommit, leaderSha, false, revalidateSource,
     );
     return landed.status === 'advanced' ? { status: 'advanced', checkoutRequired: true } : landed;
   }
@@ -1789,7 +1789,7 @@ function advanceLeader(
     : { status: 'advanced', rejectedHookTip, checkoutRequired: false };
   if (leaderWtAfter) {
     const landed = fastForwardLeaderWorktree(
-      repoRoot, leaderWtAfter, leaderBranch, finalTip, leaderSha, true, revalidateWorker,
+      repoRoot, leaderWtAfter, leaderBranch, finalTip, leaderSha, true, revalidateSource,
     );
     return landed.status === 'advanced' ? { ...advanced, checkoutRequired: true } : landed;
   }
