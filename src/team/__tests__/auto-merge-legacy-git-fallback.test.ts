@@ -164,6 +164,7 @@ describe('auto-merge legacy Git fallback', () => {
       if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
     }
   });
+
   it.skipIf(!sshSigningAvailable).each([true, false])(
     'resolves Git\'s own POSIX shell for a leader-only defaultKeyCommand when PATH has no sh (GIT_SHELL_PATH available = %s)',
     async (reportsShell) => {
@@ -221,5 +222,4 @@ describe('auto-merge legacy Git fallback', () => {
       expect(readFileSync(argsFile, 'utf-8')).toBe('--flag\ntwo words\n');
     },
   );
-
 });
