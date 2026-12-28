@@ -1044,9 +1044,9 @@ function resolveGroupAliasModel(subagentType, directory) {
   if (!group) return null;
   // A bare name with its own definition in the project or the user agents directory is that agent, not the plugin's group.
   if (hasOwnAgentDefinition(subagentType, directory)) return null;
-  // routing.forceInherit in omc.jsonc, or the automatic forceInherit of a custom ANTHROPIC_BASE_URL (not overridden by
-  // OMC_ROUTING_FORCE_INHERIT), keeps the call on the model of its definition.
-  if (omcJsoncForceInherit(directory)) return null;
+  // routing.forceInherit in omc.jsonc, or the automatic forceInherit of a custom ANTHROPIC_BASE_URL, keeps the call on the
+  // model of its definition. OMC_ROUTING_FORCE_INHERIT overrides both.
+  if (process.env.OMC_ROUTING_FORCE_INHERIT !== 'false' && omcJsoncForceInherit(directory)) return null;
   if (process.env.OMC_ROUTING_FORCE_INHERIT === undefined && isCustomBaseUrlEnv()) return null;
   const model = resolveConfiguredModelAlias(group, directory);
   if (!model || model === 'inherit' || !isTierAlias(model)) return null;
@@ -2743,9 +2743,10 @@ function routingForceInheritInConfigFiles() {
     .some((path) => readJsonFile(path)?.routing?.forceInherit === true);
 }
 
-// Check if forceInherit is enabled via config or env var
+// Check if forceInherit is enabled via env var or config; the env var wins, as in session-start.mjs
 function isForceInheritEnabled() {
   if (process.env.OMC_ROUTING_FORCE_INHERIT === 'true') return true;
+  if (process.env.OMC_ROUTING_FORCE_INHERIT === 'false') return false;
   return routingForceInheritInConfigFiles();
 }
 
