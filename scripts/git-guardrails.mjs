@@ -849,6 +849,7 @@ function commandStart(tokens) {
   let wrapped = false; // a wrapper ran before the command: under xargs its operands can be the input, so the command it runs is not known
   let text; // the shell text the wrappers run, when they run one
   let trap = false; // whether a trap action contributes to the text
+  let trapWord = tokens.length; // the trap command word's index: its action is an argument, not an assignment of this command
   let replace; // the replace string of xargs (-I, -i, --replace), when one is given
   while (index < tokens.length) {
     if (tokens[index].includes(UNDECODED)) return { executable: UNDECODED, index };
@@ -928,6 +929,7 @@ function commandStart(tokens) {
       if (action !== -1) {
         text = joinTexts(text, tokens[index + 1 + action]);
         trap = true;
+        trapWord = index;
       }
       break;
     }
@@ -955,7 +957,7 @@ function commandStart(tokens) {
 
   // Under xargs a wrapper with no command after its options runs the input as its command: `xargs env`, `xargs timeout 5`.
   if (xargs && wrapped) return { executable: 'xargs', index: tokens.length, label: XARGS_LABEL };
-  return text === undefined ? null : { executable: 'text', index: tokens.length, text, trap };
+  return text === undefined ? null : { executable: 'text', index: trap ? trapWord : tokens.length, text, trap };
 }
 
 // The config keys that name the work tree or the repository a git command acts on (git reads config keys without regard to case).
@@ -1408,7 +1410,7 @@ function scanLabel(tokens, from, inherited = new Map()) {
       (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j), assigned) : null) ??
       parsedDestructiveLabel(word, undefined, assigned) ??
       (attached === null ? null : textLabel(attached, undefined, assigned));
-    if (label) return label;
+    if (label && !isSkipped(label)) return label;
   }
   return null;
 }
@@ -1825,7 +1827,7 @@ function excludesPath(pathspec) {
 }
 
 // The labels dev does not know. The second detector (parsedDestructiveLabel) leaves them out of the line it reads when the first detector found
-// only such labels: it reads the rest of the line, so git checkout -f . still gives the checkout label. skipNewLabels is set only for that reading.
+// only such labels: it reads the rest of the line, so git checkout -f . still gives the checkout label.
 const NEW_LABELS = new Set([
   LABELS.checkoutForce,
   LABELS.switchForce,
@@ -1834,14 +1836,12 @@ const NEW_LABELS = new Set([
   LABELS.worktreeForce,
   LABELS.branchOverwrite,
 ]);
-let skipNewLabels = false;
-// Labels the second detector leaves out because the first detector already found them (a trap target, or a label commandLabels holds).
-let skipLabels = null;
+// The labels whose snapshot, if any, holds no copy of the work tree the line runs in. A line with only these may still discard that tree.
+const NO_TREE_COPY_LABELS = new Set([LABELS.push, LABELS.forceDelete, LABELS.stashRemove, LABELS.worktreeForce, LABELS.branchOverwrite]);
+// The labels that the current reading of the second detector passes over.
+let skippedLabels = new Set();
 function isSkipped(label) {
-  return skipNewLabels && NEW_LABELS.has(label);
-}
-function isLabelSkipped(label) {
-  return label !== null && skipLabels !== null && skipLabels.has(label);
+  return skippedLabels.has(label);
 }
 
 // topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
@@ -2114,22 +2114,29 @@ export function destructiveCommandTargets(command, cwd) {
     // Only the targets of the command line's own commands decide: a target of a fedTexts command never stops the second detector.
     const ownKnown = targets.some((target) => !fromFed.has(target) && !fromTrap.has(target) && !NEW_LABELS.has(target.label));
     if (oversized && (fedOversized || !ownKnown)) return [...targets, { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
-    // The second detector reads the command line as text, and only when the splitter found no target of a label dev knows: it gives one target, the first label it finds.
-    // With targets of new labels it reads the line without those labels, and without the labels a trap already gave.
-    if (!ownKnown) {
+    // The second detector reads the command line as text and gives one target, the first label it finds that is not skipped. Labels of trap targets
+    // already found are skipped, so the action is not added twice and the reading goes on to an unseen label of the command line.
+    const addParsedTarget = (skipped) => {
       activeBudget = freshBudget();
-      const previousSkip = skipNewLabels;
-      const previousSkipLabels = skipLabels;
-      skipNewLabels = targets.length > 0;
-      skipLabels = new Set(targets.filter((target) => fromTrap.has(target)).map((target) => target.label));
+      const previousSkip = skippedLabels;
+      const trapLabels = targets.filter((target) => fromTrap.has(target)).map((target) => target.label);
+      skippedLabels = new Set([...skipped, ...trapLabels]);
       let label;
       try {
         label = parsedDestructiveLabel(command, new Set(), assigned, true);
       } finally {
-        skipNewLabels = previousSkip;
-        skipLabels = previousSkipLabels;
+        skippedLabels = previousSkip;
       }
       if (label) targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
+      return label !== null;
+    };
+    // It runs when the splitter found no target of a label dev knows. With targets of new labels it reads the line without those labels, but a target
+    // of a trap action alone does not hide a label the command line itself uses.
+    if (!ownKnown) addParsedTarget(targets.some((target) => !fromTrap.has(target)) ? NEW_LABELS : new Set());
+    // A push or a branch deletion must not hide a command that discards the work tree: `git push; git reset --hard>/dev/null`. The line is read again
+    // without the labels found so far, until a target copies the tree or nothing is left. Each reading finds a new label, so the loop ends.
+    while (targets.length > 0 && targets.every((target) => NO_TREE_COPY_LABELS.has(target.label))) {
+      if (!addParsedTarget(new Set(targets.map((target) => target.label)))) break;
     }
     return targets;
   } finally {
@@ -2299,12 +2306,12 @@ export function commandLabels(command) {
       if (isGhPrMerge(tokens)) add(MERGE_LABEL);
     }
     activeBudget = freshBudget();
-    const previousSkipLabels = skipLabels;
-    skipLabels = new Set(labels);
+    const previousSkipLabels = skippedLabels;
+    skippedLabels = new Set(labels);
     try {
       add(parsedDestructiveLabel(command));
     } finally {
-      skipLabels = previousSkipLabels;
+      skippedLabels = previousSkipLabels;
     }
     return labels;
   } finally {
@@ -3370,12 +3377,12 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     const own = ownAssigned(subcommand, assigned);
     for (const words of expandGitAliases(subcommand, own)) {
       const label = destructiveLabel(words, own, topLevel && words === subcommand);
-      if (label && !isLabelSkipped(label)) return label;
+      if (label && !isSkipped(label)) return label;
       const nestedCommand = shellCommand(words);
       if (nestedCommand !== null) {
         // The text of an alias is read through aliasTextLabel, which counts the depth of the chain.
         const nestedLabel = words === subcommand ? textLabel(nestedCommand, seen, own) : aliasTextLabel(nestedCommand, seen, own);
-        if (nestedLabel && !isLabelSkipped(nestedLabel)) return nestedLabel;
+        if (nestedLabel && !isSkipped(nestedLabel)) return nestedLabel;
       }
     }
   }
@@ -3389,7 +3396,7 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     budget.remaining -= text.length + JSON.stringify([...child]).length;
     if (budget.remaining < 0) return OVERSIZED_LABEL;
     const label = parsedDestructiveLabel(text, seen, child);
-    if (label && !isLabelSkipped(label)) return label;
+    if (label && !isSkipped(label)) return label;
   }
   return null;
 }

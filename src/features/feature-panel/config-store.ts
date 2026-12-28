@@ -8,7 +8,16 @@
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, constants as fsConstants } from 'fs';
 import { dirname, join } from 'path';
 import { isDeepStrictEqual } from 'util';
-import { applyEdits, createScanner, findNodeAtLocation, modify, parseTree, SyntaxKind, type Edit } from 'jsonc-parser';
+import {
+  applyEdits,
+  createScanner,
+  findNodeAtLocation,
+  modify,
+  parseTree,
+  SyntaxKind,
+  type Edit,
+  type Node as JsoncNode,
+} from 'jsonc-parser';
 import { acquireFileLockSync, releaseFileLockSync } from '../../lib/file-lock.js';
 import {
   atomicReplaceUserFileSync,
@@ -143,6 +152,11 @@ function writeLocked(
   // Writing through a scalar parent would replace a value that is not this key's, so it is refused.
   if (parentIsScalar(doc.root, keys)) {
     return { status: 'failed', message: `${label}: a parent key is not an object; nothing was written` };
+  }
+  // JSON.parse keeps the last of two equal keys, while `modify` and the removal use the first, so a repeated key is refused.
+  const repeated = repeatedKeyOnPath(doc.source, keys);
+  if (repeated !== undefined) {
+    return { status: 'failed', message: `${label}: "${repeated}" appears more than once; keep one and try again. Nothing was written` };
   }
 
   const edits = next.present
@@ -303,6 +317,18 @@ function parentIsScalar(root: Record<string, unknown>, keys: string[]): boolean 
     node = child;
   }
   return false;
+}
+
+/** The first key on `keys` that its object repeats, or undefined. Each step follows the first occurrence of the key. */
+function repeatedKeyOnPath(source: string, keys: string[]): string | undefined {
+  let node: JsoncNode | undefined = parseTree(source);
+  for (const key of keys) {
+    if (node?.type !== 'object' || node.children === undefined) return undefined;
+    const matches = node.children.filter((property) => property.children?.[0]?.value === key);
+    if (matches.length > 1) return key;
+    node = matches[0]?.children?.[1];
+  }
+  return undefined;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

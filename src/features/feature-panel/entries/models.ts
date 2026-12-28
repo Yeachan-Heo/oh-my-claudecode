@@ -260,11 +260,11 @@ const features: FeatureEntry[] = [
     id: 'provider-outage-fallback',
     group: 'models',
     title: 'Fallback profile on provider outage',
-    summary: 'On a provider outage, the account pool also sends requests without thinking blocks to its fallback profile.',
+    summary: 'On provider outage or exhausted account pool, requests without thinking blocks go to the fallback profile.',
     switch: {
       kind: 'manual',
       howTo:
-        'Set accountPool.fallbackOnOutage to true in the provider profile, next to accountPool.fallbackProfile, which must name another defined profile. Only POST /v1/messages requests of the main account pool take the fallback.',
+        'Set accountPool.enabled and accountPool.fallbackOnOutage to true in the provider profile, next to accountPool.fallbackProfile, which must name another defined profile. Without accountPool.enabled no fallback runs. Only POST /v1/messages requests of the main account pool take the fallback.',
     },
     whenUnset: OFF,
     effects: [
@@ -333,7 +333,7 @@ const features: FeatureEntry[] = [
     id: 'provider-rescue',
     group: 'models',
     title: 'Provider rescue on repeated failures',
-    summary: 'Active: denies a looping check until a paid advisor is asked or 3 denials; past the advisor limit, for good.',
+    summary: 'Active: denies a looping check until an advisor answer or a passing check; past the advisor limit, for good.',
     switch: {
       kind: 'env',
       env: 'OMC_PROVIDER_RESCUE',

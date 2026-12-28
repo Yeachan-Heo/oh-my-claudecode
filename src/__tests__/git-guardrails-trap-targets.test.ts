@@ -76,6 +76,8 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     ["git reset --hard>/dev/null; trap 'git push' EXIT", 'git reset --hard'],
     ["trap 'git push' EXIT; git checkout .>/dev/null", 'git checkout . (working-tree discard)'],
     ["git checkout .>/dev/null; trap 'git push' EXIT", 'git checkout . (working-tree discard)'],
+    ["trap 'git push' EXIT; git switch --discard-changes>/dev/null main", 'git switch -f (discards local changes)'],
+    ["trap 'git reset --hard' EXIT; git switch --discard-changes>/dev/null main", 'git switch -f (discards local changes)'],
     ["trap 'git push' EXIT; git clean -fd>/dev/null", 'git clean -f'],
     ["trap 'git push' EXIT; trap 'git reset --hard>/dev/null' EXIT", 'git reset --hard'],
     ["trap 'git reset --hard>/dev/null' EXIT; trap 'git push' EXIT", 'git reset --hard'],
@@ -91,10 +93,37 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(targets.filter((target: { label: string }) => target.label === 'git reset --hard')).toHaveLength(1);
   });
 
+  it('keeps a trap action out of the enclosing command assignments', () => {
+    const targets = destructiveCommandTargets("trap 'X=status' EXIT; git --config-env=alias.x=X x", root);
+    expect(targets.map((target: { label: string }) => target.label)).toContain('git alias to inspect');
+  });
+
+  it('refuses an alias from an inherited variable a trap action only changes at exit', () => {
+    const result = runGuard("trap 'X=status' EXIT; git --config-env=alias.x=X x", { OMC_GIT_GUARDRAILS: '1', X: 'push origin main' }, root);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('blocked "git alias to inspect"');
+  });
+
+  it('never hides a discard label the same line gives without the trap', () => {
+    const pairs = [
+      ['git reset --hard>/dev/null', "trap 'git push' EXIT; git reset --hard>/dev/null"],
+      ['git reset --hard>/dev/null', "trap 'git reset --hard' EXIT; git reset --hard>/dev/null"],
+      ['git checkout .>/dev/null', "trap 'git reset --hard' EXIT; git checkout .>/dev/null"],
+      ['git switch --discard-changes>/dev/null main', "trap 'git push' EXIT; git switch --discard-changes>/dev/null main"],
+      ['git switch --discard-changes>/dev/null main', "trap 'git reset --hard' EXIT; git switch --discard-changes>/dev/null main"],
+    ];
+    for (const [plain, withTrap] of pairs) {
+      const expected = destructiveCommandTargets(plain, root).map((target: { label: string }) => target.label);
+      const actual = destructiveCommandTargets(withTrap, root).map((target: { label: string }) => target.label);
+      for (const label of expected) expect(actual, withTrap).toContain(label);
+    }
+  });
+
   it.each([
     ["trap 'git push' EXIT; git reset --hard>/dev/null", 'git reset --hard'],
     ["git reset --hard>/dev/null; trap 'git push' EXIT", 'git reset --hard'],
     ["trap 'git push' EXIT; git checkout .>/dev/null", 'git checkout . (working-tree discard)'],
+    ["trap 'git push' EXIT; git switch --discard-changes>/dev/null main", 'git switch -f (discards local changes)'],
     ["trap 'git reset --hard' EXIT; git checkout .", 'git reset --hard'],
   ])('refuses %s under OMC_PRESERVE_DIRTY=require', (command, label) => {
     const repo = dirtyRepo();
