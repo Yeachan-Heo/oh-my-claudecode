@@ -706,26 +706,50 @@ describe('omc session usage', () => {
     expect(logger.error).not.toHaveBeenCalled();
   });
 
-  it('--cost adds the characters of the hook text: the stdout of a hook_success and the strings of a hook_additional_context', async () => {
+  it('--cost counts hook context once: a hook_success with JSON stdout and empty content adds nothing, and its additional context counts once', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
       ...usageRows(),
-      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_success', content: '', stdout: 'abcd\n' }),
+      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_success', content: '', stdout: '{"hookSpecificOutput":{"additionalContext":"xyz"}}\n' }),
+      attachmentRow(SESSION, '2026-03-09T10:00:08.000Z', { type: 'hook_additional_context', content: ['xyz'] }),
+    ]);
+    const json = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, json)).toBe(0);
+    const parsed = JSON.parse(String(json.log.mock.calls[0][0])) as { sessions: Array<{ hookChars: number }> };
+    expect(parsed.sessions[0].hookChars).toBe(3);
+    const text = newLogger();
+    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, cost: true }, text)).toBe(0);
+    expect(outputOf(text)).toContain('hook context: 3 characters');
+  });
+
+  it('--cost counts the content of a hook_success and the strings of a hook_additional_context, and no other attachment', async () => {
+    writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
+      ...usageRows(),
+      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_success', content: 'abcd', stdout: '{"continue":true}\n' }),
       attachmentRow(SESSION, '2026-03-09T10:00:08.000Z', { type: 'hook_additional_context', content: ['xyz', 'pq'] }),
       attachmentRow(SESSION, '2026-03-09T10:00:09.000Z', { type: 'file', content: 'not hook text' }),
     ]);
     const json = newLogger();
     expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, json)).toBe(0);
     const parsed = JSON.parse(String(json.log.mock.calls[0][0])) as { sessions: Array<{ hookChars: number }> };
-    expect(parsed.sessions[0].hookChars).toBe(10);
-    const text = newLogger();
-    expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, cost: true }, text)).toBe(0);
-    expect(outputOf(text)).toContain('hook context: 10 characters');
+    expect(parsed.sessions[0].hookChars).toBe(9);
+  });
+
+  it('readTranscript gives hook entries only with withHooks', async () => {
+    const file = join(projectDir, `${SESSION}.jsonl`);
+    writeJsonl(file, [
+      ...usageRows(),
+      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_success', content: 'abcd', stdout: '' }),
+    ]);
+    const plain = await readTranscript(file);
+    expect(plain.entries.some((entry) => entry.kind === 'hook')).toBe(false);
+    const hooked = await readTranscript(file, { withHooks: true });
+    expect(hooked.entries.filter((entry) => entry.kind === 'hook').map((entry) => entry.chars)).toEqual([4]);
   });
 
   it('without --cost the JSON has no hookChars and the text has no hook line; a session with no hook attachment counts 0', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
       ...usageRows(),
-      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_success', content: '', stdout: 'abcd\n' }),
+      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_success', content: 'abcd', stdout: '' }),
     ]);
     const plain = newLogger();
     expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true }, plain)).toBe(0);

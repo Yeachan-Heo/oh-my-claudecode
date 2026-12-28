@@ -39,7 +39,7 @@ export async function sessionUsageCommand(options: SessionUsageOptions, logger: 
     const priced = options.cost ? { costOf: await costOfLoaderOf(), providerOf: providerLookupOf(logger) } : null;
     const sessions: SessionReport[] = [];
     for (const ref of refs) {
-      const loaded = await loadTranscript(ref, subagents);
+      const loaded = await loadTranscript(ref, subagents, { withHooks: priced !== null });
       const records = recordsOf(loaded.entries, subagents).filter((record) => inSince(record, sinceEpoch));
       const usage = usageOf(ref.sessionId, records);
       sessions.push(priced ? { ...usage, hookChars: hookCharsOf(records), cost: costOfSession(records, priced.costOf, priced.providerOf) } : usage);

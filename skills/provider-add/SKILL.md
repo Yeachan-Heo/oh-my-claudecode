@@ -11,10 +11,22 @@ Connect one model provider to OMC by running the existing provider commands. Sho
 
 ## Commands
 
-Run them from the plugin root. Use only these commands:
+Use only these commands. Each block is a complete Bash call: it locates the OMC root first, because every Bash call is a new shell. `<source>` stands for one source from the list below.
 
-- Preview (writes nothing): `OMC_PROVIDER_IMPORT=1 node "${CLAUDE_PLUGIN_ROOT}/scripts/provider/provider-import.cjs" <source> --key-env NAME`. Without `--yes` and without a terminal, the command prints the preview and exits 3. Exit 3 is the expected result of this step.
-- Write, only after Yes: the same command with `--yes` added.
+Preview (writes nothing). Without `--yes` and without a terminal, the command prints the preview and exits 3. Exit 3 is the expected result of this step.
+
+```bash
+for R in "${CLAUDE_SKILL_DIR}/../.." "${CLAUDE_PLUGIN_ROOT}" "${OMC_PLUGIN_ROOT:-}"; do [ -f "$R/scripts/provider/provider-import.cjs" ] && break; R=; done; [ -n "$R" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true,env:{...process.env,NoDefaultCurrentDirectoryInExePath:"1"}}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && [ -f "$N/oh-my-claude-sisyphus/scripts/provider/provider-import.cjs" ] && R="$N/oh-my-claude-sisyphus"; }
+if [ -n "$R" ]; then OMC_PROVIDER_IMPORT=1 node "$R/scripts/provider/provider-import.cjs" <source> --key-env NAME; else echo "provider-add: scripts/provider not found"; fi
+```
+
+Write, only after Yes: the same command with `--yes` added.
+
+```bash
+for R in "${CLAUDE_SKILL_DIR}/../.." "${CLAUDE_PLUGIN_ROOT}" "${OMC_PLUGIN_ROOT:-}"; do [ -f "$R/scripts/provider/provider-import.cjs" ] && break; R=; done; [ -n "$R" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true,env:{...process.env,NoDefaultCurrentDirectoryInExePath:"1"}}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && [ -f "$N/oh-my-claude-sisyphus/scripts/provider/provider-import.cjs" ] && R="$N/oh-my-claude-sisyphus"; }
+if [ -n "$R" ]; then OMC_PROVIDER_IMPORT=1 node "$R/scripts/provider/provider-import.cjs" <source> --key-env NAME --yes; else echo "provider-add: scripts/provider not found"; fi
+```
+
 - Source, one of:
   - a link: `'omc://provider?...'` or `'ccr://provider?...'`, as the single positional argument;
   - a JSON file with a `provider` object (`name`, `base_url`, `protocol`, `models`): `--file PATH`;
@@ -22,8 +34,19 @@ Run them from the plugin root. Use only these commands:
 - Key source, one of: `--key-env NAME` (the name of a variable the user sets outside the chat) or `--key-file PATH` (a file that holds only the key). A local server takes no key flag.
 - Several models without tiers: `--opus ID --sonnet ID`, optionally `--haiku ID`.
 - Replace an existing profile of the same name: `--replace`, only after an explicit yes to replace it.
-- Start the local gateway for the profile: `node "${CLAUDE_PLUGIN_ROOT}/scripts/provider/provider-proxy.mjs" start --profile NAME`.
-- Smoke test, one paid request: `OMC_PROVIDER_PROFILE=NAME node "${CLAUDE_PLUGIN_ROOT}/scripts/provider/provider-task.cjs" doctor`.
+Start the local gateway for the profile:
+
+```bash
+for R in "${CLAUDE_SKILL_DIR}/../.." "${CLAUDE_PLUGIN_ROOT}" "${OMC_PLUGIN_ROOT:-}"; do [ -f "$R/scripts/provider/provider-import.cjs" ] && break; R=; done; [ -n "$R" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true,env:{...process.env,NoDefaultCurrentDirectoryInExePath:"1"}}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && [ -f "$N/oh-my-claude-sisyphus/scripts/provider/provider-import.cjs" ] && R="$N/oh-my-claude-sisyphus"; }
+if [ -n "$R" ]; then node "$R/scripts/provider/provider-proxy.mjs" start --profile NAME; else echo "provider-add: scripts/provider not found"; fi
+```
+
+Smoke test, one paid request:
+
+```bash
+for R in "${CLAUDE_SKILL_DIR}/../.." "${CLAUDE_PLUGIN_ROOT}" "${OMC_PLUGIN_ROOT:-}"; do [ -f "$R/scripts/provider/provider-import.cjs" ] && break; R=; done; [ -n "$R" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true,env:{...process.env,NoDefaultCurrentDirectoryInExePath:"1"}}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] && [ -f "$N/oh-my-claude-sisyphus/scripts/provider/provider-import.cjs" ] && R="$N/oh-my-claude-sisyphus"; }
+if [ -n "$R" ]; then OMC_PROVIDER_PROFILE=NAME node "$R/scripts/provider/provider-task.cjs" doctor; else echo "provider-add: scripts/provider not found"; fi
+```
 
 `NAME` is the profile name that the preview prints (`profile NAME in FILE`).
 
@@ -46,3 +69,4 @@ Run them from the plugin root. Use only these commands:
 - Never write a new connection test. Use only the doctor command above.
 - Show a non-zero exit output verbatim in steps 3, 4, 6 and 8.
 - Never run `--yes`, `--replace` or the doctor command without the consent of that step.
+- A link that contains `'`, a space, a tab or a newline is never run. Ask the user for a JSON file and use `--file PATH` instead.
