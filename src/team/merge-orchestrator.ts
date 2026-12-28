@@ -998,6 +998,20 @@ export async function startMergeOrchestrator(
   let pollCycleCount = 0;
 
   function persistState(): void {
+    if (!ownsService()) return;
+    if (service) {
+      try {
+        if (existsSync(persistedPath)) {
+          const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as Partial<PersistedState> | null;
+          const savedService = saved?.service;
+          if (savedService && Number.isSafeInteger(savedService.generation)
+            && (savedService.generation > service.generation
+              || (savedService.generation === service.generation && savedService.attemptId !== service.attemptId))) return;
+        }
+      } catch {
+        // An unreadable state file cannot claim ownership.
+      }
+    }
     const pendingReceivers = new Set<string>();
     for (const publication of pendingFanOut.values()) {
       for (const name of Object.keys(publication.receiverBases ?? {})) pendingReceivers.add(name);
@@ -1301,6 +1315,7 @@ export async function startMergeOrchestrator(
         // Rebase refuses a dirty worktree: check locally before pausing cadence or contacting origin.
         if (rebaseWouldRefuseWorktree(wtPath)) continue;
         await logEvent({ type: 'rebase_triggered', worker: other.workerName });
+        if (!canProcess(other)) continue;
         await pauseHookViaSentinel(wtPath);
         pausedHere = true;
         if (!canProcess(other)) continue;
@@ -1357,7 +1372,9 @@ export async function startMergeOrchestrator(
             observedAt: Date.now(),
           });
           await appendToInbox(config.teamName, other.workerName, message, config.cwd).catch(() => undefined);
+          if (!canProcess(other)) continue;
           await logEvent({ type: 'rebase_conflict', worker: other.workerName, data: { conflictingFiles } });
+          if (!canProcess(other)) continue;
           resetFanOutRetry(other.workerName);
           if (retireReceiver(other.workerName)) persistState();
           continue;
@@ -1405,6 +1422,7 @@ export async function startMergeOrchestrator(
       observedAt: Date.now(),
     });
     await appendToLeaderInbox(config.teamName, message, config.cwd).catch(() => undefined);
+    if (!ownsService()) return;
     await logEvent({
       type: 'merge_conflict',
       worker: entry.workerName,
@@ -1445,6 +1463,7 @@ export async function startMergeOrchestrator(
         worktreePath,
         detail,
       }), config.cwd).catch(() => undefined);
+      if (!ownsService()) return 'leader-blocked';
       await logEvent({ type: 'leader_blocked', worker: entry.workerName, reason: detail });
       await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: detail });
     }
@@ -1495,6 +1514,7 @@ export async function startMergeOrchestrator(
       setWorkerBase(entry, current.workerSha);
     } else if (!retrying) {
       await fanOutRebase(entry.workerName, undefined, cycle);
+      if (!canProcess(entry)) return 'drain-timeout';
       const currentPending = pendingFanOut.get(entry.workerName);
       if (currentPending && Object.keys(currentPending.receiverBases ?? {}).length === 0) {
         pendingFanOut.delete(entry.workerName);
@@ -1735,11 +1755,13 @@ export async function startMergeOrchestrator(
           const reason = `Post-merge hook produced ${landed.rejectedHookTip}, which does not retain leader ${tips.leaderSha} ` +
             `and worker ${tips.workerSha} history; published the plain merge ${candidate} instead.`;
           await logEvent({ type: 'hook_commit_rejected', worker: entry.workerName, reason });
+          if (!canProcess(entry, deadline)) return 'drain-timeout';
           await appendToLeaderInbox(
             config.teamName,
             `## Auto-merge post-merge hook result was discarded\n\n${reason}`,
             config.cwd,
           ).catch(() => undefined);
+          if (!canProcess(entry, deadline)) return 'drain-timeout';
         }
 
         // A post-merge hook can move the leader checkout before publication returns.
@@ -1805,6 +1827,7 @@ export async function startMergeOrchestrator(
     }
     if (!canProcess(entry, deadline) || rebaseStateDir(entry.workerWorktreePath)) return;
     await resumeHookViaSentinel(entry.workerWorktreePath);
+    if (!canProcess(entry, deadline)) return;
     await logEvent({ type: 'rebase_resolved', worker: entry.workerName });
   }
 
