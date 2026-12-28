@@ -121,11 +121,10 @@ function chargeScan(words) {
   activeBudget.scan -= words;
   return activeBudget.scan >= 0;
 }
-// Charges a copy of the inherited variables to the budget of the pass, at about the cost of serializing them; false once it is spent.
-function chargeInherited(variables) {
-  if (activeBudget === null) return true;
-  activeBudget.inherited -= variables * 10;
-  return activeBudget.inherited >= 0;
+// A copy of the inherited variables is charged to the budget of the pass, at about the cost of serializing them (assignedValues). A reader that may
+// copy them for every command checks first whether the budget is spent, and refuses rather than copies.
+function inheritedSpent() {
+  return activeBudget !== null && activeBudget.inherited < 0;
 }
 // The time budget of all the snapshots of one command line, shared by its targets (the default of preserveDirtyWorktree for one snapshot).
 const LINE_BUDGET_MS = 15000;
@@ -1182,7 +1181,10 @@ function assigningWords(words) {
 function assignedValues(commands, inherited = new Map()) {
   let assigned = inherited;
   const assign = (name, values) => {
-    if (assigned === inherited) assigned = new Map(inherited);
+    if (assigned === inherited) {
+      if (activeBudget !== null) activeBudget.inherited -= inherited.size * 10;
+      assigned = new Map(inherited);
+    }
     assigned.set(name, values);
   };
   for (const words of commands) {
@@ -1253,18 +1255,22 @@ function runsInShell(words) {
   return word === 'eval' || word === 'trap';
 }
 
-// Whether a simple command sources a file: . or source is its command word, not an argument (echo source).
+// Whether a simple command sources a file: . or source is its command word, not an argument (echo source) or a name to look up (command -v source).
 function sourcesFile(words) {
   const word = inShellCommandWord(words[0] === 'function' ? words.slice(2) : words);
   return word === '.' || word === 'source';
 }
 
+// The command word that runs in this shell; undefined for command -v and command -V, which only print what a name is.
 function inShellCommandWord(words) {
   let index = skipPrefix(words, 0);
   while (words[index] === '{' || IN_SHELL_WRAPPERS.has(words[index])) {
-    const wrapper = words[index] !== '{';
+    const wrapper = words[index];
     index += 1;
-    while (wrapper && index < words.length && words[index].startsWith('-')) index += 1;
+    while (wrapper !== '{' && index < words.length && words[index].startsWith('-')) {
+      if (wrapper === 'command' && /^-[a-z]*v/i.test(words[index])) return undefined;
+      index += 1;
+    }
     index = skipPrefix(words, index);
   }
   return words[index];
@@ -1459,9 +1465,9 @@ function omcInvocation(tokens, command) {
 // The words of a scanned wrapper (find, strace, su, ...): its options are not read, so every word is read where it stands, and every hit is read,
 // not only the first. A git word starts a git command, a shell word starts its text, and any word that holds shell syntax is read as that text.
 function scanLabel(tokens, from, inherited = new Map()) {
+  if (inheritedSpent()) return OVERSIZED_LABEL;
   // The assignments of the text (inherited) and of the scanning command itself: a git command the wrapper runs reads the aliases they define.
   const assigned = ownAssigned(tokens, assignedValues([tokens], inherited));
-  if (assigned !== inherited && !chargeInherited(inherited.size)) return OVERSIZED_LABEL;
   for (let j = from; j < tokens.length; j += 1) {
     const word = tokens[j];
     if (word.includes(UNDECODED)) return UNDECODED_LABEL;
@@ -2808,6 +2814,10 @@ function refusedAliasExpansion(subcommand, words) {
 // The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows the shell texts a command runs itself (sh -c), not alias texts: an alias text the check does not read is marked 'alias' at every level (refusedAliasExpansion), and deliveryTargets refuses the call for that mark. A text
 // the parser cannot read gives none here; commandLabels reports it as an unknown label.
 export function parsedDeliveryStages(command, inherited = new Map(), out = []) {
+  if (inheritedSpent()) {
+    out.push('alias');
+    return out;
+  }
   const parsed = tokenizeBash(command);
   if (parsed.errors.some((e) => e.kind === 'too-deep' || e.kind === 'ambiguous') || hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return out;
   const subcommands = parsedSubcommands(command, parsed.tokens, parsed.heredocs);
