@@ -31,7 +31,11 @@ function rejectErrorBody(body: unknown, env: NodeJS.ProcessEnv): void {
 async function searchPerplexityApi(req: WebSearchRequest, ctx: ProviderContext, key: string): Promise<WebRow[]> {
   const body = await requestJson('perplexity', ctx, SEARCH_ENDPOINT, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${key}`,
+      'X-Pplx-Integration': 'oh-my-claudecode',
+    },
     body: JSON.stringify({ query: req.query, max_results: req.count }),
   });
   rejectErrorBody(body, ctx.env);
