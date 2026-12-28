@@ -292,6 +292,7 @@ import {
 import {
   decideDeadOwnerActiveFences,
   inspectServiceOwnerGroup,
+  ownerTeamTreePaths,
   parseRecoveryIntent,
   requestOwnerShutdown,
   resolveRuntimeCliPath,
@@ -5280,7 +5281,7 @@ async function isExactDeadOrphanBootstrapCandidate(
   if (
     !bootstrap ||
     !orphan ||
-    inspectServiceOwnerGroup(orphan.pid, orphan.process_started_at, orphan.service_owner_started_at).status !==
+    inspectServiceOwnerGroup(orphan.pid, orphan.process_started_at, orphan.service_owner_started_at, ownerTeamTreePaths(cwd, config)).status !==
       "stopped" ||
     orphan.epoch !== bootstrap.predecessorEpoch ||
     orphan.nonce !== bootstrap.predecessorNonce ||
@@ -5331,7 +5332,7 @@ async function isExactDeadOrphanBootstrapCandidate(
             process_started_at: candidate.predecessor_process_started_at!,
           };
     if (candidatePredecessor &&
-        inspectServiceOwnerGroup(candidatePredecessor.pid, candidatePredecessor.process_started_at).status !==
+        inspectServiceOwnerGroup(candidatePredecessor.pid, candidatePredecessor.process_started_at, undefined, ownerTeamTreePaths(cwd, config)).status !==
           "stopped")
       return false;
     if (
@@ -5702,7 +5703,7 @@ async function ensureRecoveryOwner(
           predecessor.pid !== bootstrap.predecessorPid ||
           predecessor.process_started_at !==
             bootstrap.predecessorProcessStartedAt ||
-          inspectServiceOwnerGroup(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at).status !==
+          inspectServiceOwnerGroup(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at, ownerTeamTreePaths(cwd, current.config)).status !==
             "stopped" ||
           current.config.runtime_owner_epoch?.epoch !== predecessor.epoch ||
           current.config.runtime_owner_epoch?.nonce !== predecessor.nonce ||
@@ -11846,7 +11847,7 @@ async function runShutdownTeamV2(
           const record = requireOwnerFence(cwd, sanitized, owner);
           requireOwnerProcessIdentity(record, owner.pid, owner.process_started_at);
           const ownerGroup = inspectServiceOwnerGroup(
-            owner.pid, owner.process_started_at, record.service_owner_started_at,
+            owner.pid, owner.process_started_at, record.service_owner_started_at, ownerTeamTreePaths(cwd, current.config),
           );
           if (ownerGroup.status === "stopped" && owner.pid !== process.pid) {
             const retired = await retireServiceOwnerGroupUnderLock(boundInstance, owner, false);

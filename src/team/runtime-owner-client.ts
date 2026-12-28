@@ -331,7 +331,7 @@ function hasLiveOrUnknownBootstrapCandidate(
       ownRequest ? input : { ...input, requestId: value.request_id, workerName: value.worker_name },
       ownRequest ? recoveryId : value.recovery_id,
       expectedEpoch, value.nonce, value.pid, value.process_started_at, predecessor)
-      || inspectServiceOwnerGroup(value.pid, value.process_started_at).status !== 'stopped') return true;
+      || inspectServiceOwnerGroup(value.pid, value.process_started_at, undefined, ownerTeamTreePaths(input.cwd, { name: input.teamName })).status !== 'stopped') return true;
   }
   return false;
 }
@@ -477,7 +477,7 @@ function ownerAvailability(cwd: string, teamName: string): OwnerAvailability {
   let owner;
   try { owner = readLatestOwnerEpoch(cwd, teamName); } catch { return 'unknown'; }
   if (!owner) return 'missing';
-  const group = inspectServiceOwnerGroup(owner.pid, owner.process_started_at, owner.service_owner_started_at);
+  const group = inspectServiceOwnerGroup(owner.pid, owner.process_started_at, owner.service_owner_started_at, ownerTeamTreePaths(cwd, { name: teamName }));
   if (group.status === 'stopped') return 'dead';
   if (group.status === 'ours-running') return group.leaderAlive ? 'live' : 'unknown';
   if (isProcessIdentityDead(owner)) return 'unknown';
@@ -581,7 +581,7 @@ export async function startServiceOwner(
       let termination: ServiceOwnerGroupTermination | 'identity-unavailable' = 'unknown';
       try {
         termination = startedAt
-          ? await terminateServiceOwnerProcessGroup(pid, startedAt, strictStartedAt)
+          ? await terminateServiceOwnerProcessGroup(pid, startedAt, strictStartedAt, undefined, ownerTeamTreePaths(cwd, config))
           : 'identity-unavailable';
       } catch {
         termination = 'unknown';
@@ -637,7 +637,7 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
       try { predecessor = readLatestOwnerEpoch(input.cwd, input.teamName); } catch { return null; }
       const reservation = readRecoveryRequestReservation(input.cwd, input.requestId);
       if (priorEpoch !== (predecessor?.epoch ?? null)
-        || (predecessor && inspectServiceOwnerGroup(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at).status !== 'stopped')
+        || (predecessor && inspectServiceOwnerGroup(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at, ownerTeamTreePaths(input.cwd, { name: input.teamName })).status !== 'stopped')
         || !reservation || reservation.kind !== 'reservation' || reservation.recovery_id.length === 0
         || reservation.team_name !== input.teamName || reservation.worker_name !== input.workerName
         || reservation.instance_id.toLowerCase() !== normalizeRecoveryInstanceId(input.instanceId)) return null;
@@ -1016,6 +1016,74 @@ type WindowsOwnerTree =
   | { status: 'unknown'; pids?: number[] }
   | { status: 'ours-running'; leaderAlive: boolean; members: WindowsOwnerTreeMember[] };
 
+/** Paths that identify a team's repository and worktrees in Windows process command lines. */
+export function ownerTeamTreePaths(
+  cwd: string,
+  config?: {
+    name?: string;
+    team_state_root?: string;
+    workers?: ReadonlyArray<{
+      working_dir?: string;
+      worktree_path?: string;
+      worktree_repo_root?: string;
+    }>;
+  },
+): string[] {
+  const paths = new Set<string>();
+  const add = (value: string | undefined): void => {
+    const trimmed = value?.trim();
+    if (trimmed) paths.add(trimmed);
+  };
+  add(cwd);
+  add(config?.team_state_root);
+  if (config?.name) {
+    add(join(cwd, '.omc', 'team', config.name));
+    add(join(cwd, '.omc', 'team', config.name, 'worktrees'));
+  }
+  for (const worker of config?.workers ?? []) {
+    add(worker.working_dir);
+    add(worker.worktree_path);
+    add(worker.worktree_repo_root);
+  }
+  return [...paths];
+}
+
+function normalizeWindowsCommandLinePath(value: string): string {
+  return value.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function windowsCommandLineNamesTeam(commandLine: string, teamPaths: readonly string[]): boolean {
+  if (!commandLine || teamPaths.length === 0) return false;
+  const normalizedCommandLine = commandLine.replace(/\\/g, '/').toLowerCase();
+  for (const teamPath of teamPaths) {
+    const normalizedPath = normalizeWindowsCommandLinePath(teamPath);
+    if (!normalizedPath) continue;
+    let index = normalizedCommandLine.indexOf(normalizedPath);
+    while (index !== -1) {
+      const before = index > 0 ? normalizedCommandLine[index - 1] : undefined;
+      const after = normalizedCommandLine[index + normalizedPath.length];
+      const beforeOk = before === undefined
+        || (!/[a-z0-9._-]/.test(before) && !(normalizedPath.startsWith('/') && before === '/'));
+      const afterOk = after === undefined || !/[a-z0-9._-]/.test(after);
+      if (beforeOk && afterOk) return true;
+      index = normalizedCommandLine.indexOf(normalizedPath, index + 1);
+    }
+  }
+  return false;
+}
+
+function windowsParentLinkIsBroken(table: Map<number, { ppid: number; startTicks: string | null }>, entry: { pid: number; ppid: number; startTicks: string | null }): boolean {
+  if (entry.ppid <= 1 || entry.ppid === entry.pid) return false;
+  const parent = table.get(entry.ppid);
+  if (!parent) return true;
+  if (parent.startTicks === null || entry.startTicks === null) return false;
+  try {
+    return BigInt(parent.startTicks) > BigInt(entry.startTicks);
+  } catch {
+    return false;
+  }
+}
+
 function windowsOwnerStartTicks(
   serviceOwnerStartedAt: string | undefined,
   processStartedAt: string,
@@ -1036,8 +1104,23 @@ function windowsOwnerStartTicks(
  * have started no earlier than its parent, and a reused owner PID excludes
  * children created by the new incarnation. An unreadable child under an owned
  * process makes the tree unknown so cleanup fails closed.
+ *
+ * A hook grandchild can outlive its direct parent, breaking the parent chain.
+ * Once the owner is dead, we also inspect the same table for processes started
+ * at or after the owner whose parent is missing or was replaced by a newer
+ * process, and that can be tied to this team by a command line naming the
+ * repository or a worktree. Those processes make the tree unknown and are
+ * named in the refusal, but are never terminated on that evidence alone. This
+ * tie is best-effort: a hook whose command line does not name the repository or
+ * one of its worktrees cannot be distinguished from an unrelated orphan from
+ * the available data and is therefore not refused. Unrelated orphans that do
+ * not name the team remain ignored so an ordinary Windows shutdown still works.
  */
-function readWindowsOwnerTree(pid: number, rootStartTicks: string): WindowsOwnerTree {
+function readWindowsOwnerTree(
+  pid: number,
+  rootStartTicks: string,
+  teamPaths: readonly string[] = [],
+): WindowsOwnerTree {
   if (!Number.isInteger(pid) || pid <= 1 || !/^[1-9]\d*$/.test(rootStartTicks)) return { status: 'unknown' };
   const table = readWindowsProcessTableSync();
   if (!table) return { status: 'unknown' };
@@ -1103,11 +1186,30 @@ function readWindowsOwnerTree(pid: number, rootStartTicks: string): WindowsOwner
       queue.push({ pid: child.pid, startTicks: ticks, depth: parent.depth + 1 });
     }
   }
-  if (ambiguous) {
+  const orphanPids = new Set<number>();
+  if (!rootAlive && teamPaths.length > 0) {
+    for (const [candidatePid, entry] of table) {
+      if (candidatePid <= 1 || candidatePid === pid || seen.has(candidatePid)) continue;
+      if (entry.startTicks === null || !/^[1-9]\d*$/.test(entry.startTicks)) continue;
+      let ticks: bigint;
+      try {
+        ticks = BigInt(entry.startTicks);
+      } catch {
+        continue;
+      }
+      if (ticks < rootTicks) continue;
+      if (excludeChildAtOrAfter !== undefined && ticks >= excludeChildAtOrAfter) continue;
+      if (!windowsParentLinkIsBroken(table, { pid: candidatePid, ppid: entry.ppid, startTicks: entry.startTicks })) continue;
+      if (!windowsCommandLineNamesTeam(entry.commandLine, teamPaths)) continue;
+      orphanPids.add(candidatePid);
+    }
+  }
+  if (ambiguous || orphanPids.size > 0) {
     const pids = uniquePids([
       ...(rootAlive ? [pid] : []),
       ...members.map(member => member.pid),
       ...ambiguousPids,
+      ...orphanPids,
     ]);
     return pids.length > 0 ? { status: 'unknown', pids } : { status: 'unknown' };
   }
@@ -1121,7 +1223,7 @@ function windowsOwnerTreeTerminationScript(
   waitMs: number,
 ): string {
   const targetLines = targets
-    .map((target, index) => `  @(${target.pid}, '${target.startTicks}')${index + 1 < targets.length ? ',' : ''}`)
+    .map(target => `  [pscustomobject]@{ Id = ${target.pid}; Ticks = '${target.startTicks}' }`)
     .join('\n');
   return [
     'Add-Type -TypeDefinition @"',
@@ -1137,7 +1239,7 @@ function windowsOwnerTreeTerminationScript(
     ')',
     '$owned = @{}',
     'foreach ($t in $targets) {',
-    '  $procId = [int]$t[0]; $expected = [string]$t[1]',
+    '  $procId = [int]$t.Id; $expected = [string]$t.Ticks',
     '  try {',
     '    $p = [System.Diagnostics.Process]::GetProcessById($procId)',
     '    if ($p.HasExited) { continue }',
@@ -1285,6 +1387,7 @@ export function inspectServiceOwnerGroup(
   pid: number,
   processStartedAt: string,
   serviceOwnerStartedAt?: string,
+  teamPaths: readonly string[] = [],
 ): ServiceOwnerGroupState {
   if (!Number.isInteger(pid) || pid <= 1) return { status: 'unknown' };
 
@@ -1302,7 +1405,7 @@ export function inspectServiceOwnerGroup(
         : { status: 'stopped' };
     }
     if (!rootStartTicks) return { status: 'unknown', pids: [pid] };
-    const tree = readWindowsOwnerTree(pid, rootStartTicks);
+    const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths);
     if (tree.status === 'unknown') return tree.pids && tree.pids.length > 0
       ? { status: 'unknown', pids: tree.pids }
       : { status: 'unknown' };
@@ -1449,18 +1552,19 @@ async function terminateServiceOwnerProcessGroup(
   processStartedAt: string,
   serviceOwnerStartedAt?: string,
   deadlineMs = 2_000,
+  teamPaths: readonly string[] = [],
 ): Promise<ServiceOwnerGroupTermination> {
   if (process.platform === 'win32') {
     if (pid <= 1 || pid === process.pid) return 'identity-mismatch';
     const rootStartTicks = windowsOwnerStartTicks(serviceOwnerStartedAt, processStartedAt);
     if (!rootStartTicks) return 'unknown';
-    const initial = readWindowsOwnerTree(pid, rootStartTicks);
+    const initial = readWindowsOwnerTree(pid, rootStartTicks, teamPaths);
     if (initial.status === 'stopped') return 'already-dead';
     if (initial.status === 'unknown') return 'unknown';
     const deadline = Date.now() + deadlineMs;
     let result: ServiceOwnerGroupTermination = 'already-dead';
     while (true) {
-      const tree = readWindowsOwnerTree(pid, rootStartTicks);
+      const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths);
       if (tree.status === 'unknown') return 'unknown';
       if (tree.status === 'stopped') return result;
       const remaining = deadline - Date.now();
@@ -1482,7 +1586,7 @@ async function terminateServiceOwnerProcessGroup(
   const ownGroup = captureOwnedProcessGroup(process.pid)?.processGroupId;
   if (ownGroup === undefined) return 'unknown';
   if (ownGroup === pid) return 'identity-mismatch';
-  const initial = inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt);
+  const initial = inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt, teamPaths);
   if (initial.status === 'stopped') return 'already-dead';
   if (initial.status === 'unknown') return 'unknown';
   const deadline = Date.now() + deadlineMs;
@@ -1506,7 +1610,7 @@ async function terminateServiceOwnerProcessGroup(
     }
   }
   while (true) {
-    const current = inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt);
+    const current = inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt, teamPaths);
     if (current.status === 'stopped') return result;
     if (current.status === 'unknown') return 'unknown';
     if (Date.now() >= deadline) return 'deadline-exceeded';
@@ -1516,9 +1620,9 @@ async function terminateServiceOwnerProcessGroup(
 
 /** True only when the detached owner is gone and no work remains in its process group. */
 export function isServiceOwnerGroupConfirmedStopped(
-  pid: number, processStartedAt: string, serviceOwnerStartedAt?: string,
+  pid: number, processStartedAt: string, serviceOwnerStartedAt?: string, teamPaths: readonly string[] = [],
 ): boolean {
-  return inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt).status === 'stopped';
+  return inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt, teamPaths).status === 'stopped';
 }
 
 export interface DeadOwnerActiveFenceDecisions {
@@ -1604,6 +1708,7 @@ export async function retireServiceOwnerGroupUnderLock(
   const { cwd, team_name: teamName } = binding;
   await assertTeamInstanceUnderLock(binding);
   const config = (await readRevisionedTeamConfig(teamName, cwd))?.config;
+  const teamPaths = ownerTeamTreePaths(cwd, config);
   const current = config?.runtime_owner_epoch;
   const fence = checkOwnerFence(cwd, teamName, owner);
   if (!config?.service_descriptor?.auto_merge_enabled || config.instance_id !== binding.instance_id
@@ -1615,7 +1720,7 @@ export async function retireServiceOwnerGroupUnderLock(
     throw new Error('shutdown_request_timeout');
   }
   const group = inspectServiceOwnerGroup(
-    owner.pid, owner.process_started_at, fence.record.service_owner_started_at,
+    owner.pid, owner.process_started_at, fence.record.service_owner_started_at, teamPaths,
   );
   if (group.status === 'unknown') {
     if (group.pids && group.pids.length > 0) {
@@ -1649,7 +1754,7 @@ export async function retireServiceOwnerGroupUnderLock(
     }
   }
   const result = await terminateServiceOwnerProcessGroup(
-    owner.pid, owner.process_started_at, fence.record.service_owner_started_at,
+    owner.pid, owner.process_started_at, fence.record.service_owner_started_at, undefined, teamPaths,
   );
   if (result !== 'terminated' && result !== 'already-dead') {
     throw new Error(result === 'deadline-exceeded' ? 'runtime_owner_unavailable' : 'runtime_owner_fence_lost');
