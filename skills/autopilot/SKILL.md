@@ -249,7 +249,7 @@ Limitations:
 
 ## Resume
 
-If autopilot was cancelled or failed, run `/oh-my-claudecode:autopilot` again to resume from where it stopped. On resume, refresh `last_checked_at` with `state_write` (see `pauseAfterExpansion` in Configuration) for the same reason: the Stop hook treats a state older than 2 hours as abandoned.
+If autopilot was cancelled or failed, run `/oh-my-claudecode:autopilot` again to resume from where it stopped. On resume, write `paused_at: null` and `last_checked_at` (current ISO time) with `state_write` (see `pauseAfterExpansion` in Configuration) for the same reason: the Stop hook treats a state older than 2 hours as abandoned.
 
 ## Best Practices for Input
 
