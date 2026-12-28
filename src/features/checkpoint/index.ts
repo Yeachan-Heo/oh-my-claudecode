@@ -917,9 +917,9 @@ export function recordWorkPoint(cwd: string, label: string, options: AutomaticPo
   const since = Date.now() - Math.min(WORK_POINT_REUSE_MS, autoCheckpointLimits().maxAgeMs / 2);
   const reusable = workPoints(repo).slice(-WORK_POINTS_KEPT / 2);
   if (reusable.some((entry) => entry.tree === tree && Date.parse(entry.createdAt) > since)) return;
-  snapshotCommit(repo, label, { exclude, tree, refPrefix: WORK_PREFIX });
+  const saved = snapshotCommit(repo, label, { exclude, tree, refPrefix: WORK_PREFIX });
   try {
-    pruneWorkPoints(cwd, options);
+    pruneWorkPoints(cwd, { ...options, saved });
   } catch {
     // The work is saved. The next point prunes again.
   }
@@ -930,10 +930,12 @@ function workPoints(repo: Repo): RefEntry[] {
   return listRefs(repo).filter((entry) => entry.ref.startsWith(WORK_PREFIX));
 }
 
-/** Remove the work points beyond the newest 200 or older than OMC_AUTO_CHECKPOINT_DAYS. Returns the count. */
-export function pruneWorkPoints(cwd: string, options: { shadowFallback?: boolean } = {}): number {
+/** Remove the work points beyond the newest 200 or older than OMC_AUTO_CHECKPOINT_DAYS, never the one just `saved`. Returns the count. */
+export function pruneWorkPoints(cwd: string, options: { shadowFallback?: boolean; saved?: string } = {}): number {
   const repo = resolveRepo(cwd, options.shadowFallback === true);
-  return pruneEntries(repo, workPoints(repo), { keep: WORK_POINTS_KEPT, maxAgeMs: autoCheckpointLimits().maxAgeMs });
+  // pruneEntries always keeps the last entry. The dates count whole seconds, so another point can sort after the saved one.
+  const points = workPoints(repo).sort((a, b) => Number(a.sha === options.saved) - Number(b.sha === options.saved));
+  return pruneEntries(repo, points, { keep: WORK_POINTS_KEPT, maxAgeMs: autoCheckpointLimits().maxAgeMs });
 }
 
 /**

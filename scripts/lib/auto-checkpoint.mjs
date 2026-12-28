@@ -24,6 +24,7 @@ import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
 import { autoCheckpointsOn } from './auto-checkpoint-switch.mjs';
 import { bashOnlyReads } from './effect-guard.mjs';
 import { preserveModeFromEnv } from './preserve-worktree.mjs';
+import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl']);
 // The tools that run a program. The text of the call does not tell which files the program changes or removes.
@@ -234,7 +235,12 @@ export async function saveWork({ sessionId, toolName, agentId, command, cwd, sta
   // A Monitor call without a command runs no program.
   if (tool === 'Monitor' && typeof command !== 'string') return undefined;
   if ((tool === 'Bash' || tool === 'Monitor') && bashOnlyReads(command)) return undefined;
-  const path = join(stateDir, 'sessions', sessionId, 'work-point.json');
+  // The resolver refuses an id that starts with "_" or "-", which SESSION_ID takes: such an id is hashed.
+  const { writePath: path } = await resolveSessionStatePathsForHook(cwd, 'work-point', sessionId, {
+    fileName: 'work-point.json',
+    omcRoot: dirname(stateDir),
+    hashInvalidSessionId: true,
+  });
   return withStateLock(path, async () => {
     const state = readState(path) ?? {};
     if (state.pausedUntil > Date.now()) return undefined;
