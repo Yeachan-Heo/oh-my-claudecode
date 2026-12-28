@@ -189,9 +189,14 @@ function defaultHappyPath(repoRoot: string, leaderBranch: string): void {
     (args) => args[0] === 'fetch',
     () => '',
   );
-  // git diff-index --quiet HEAD --
+  // git config --bool --get rebase.autoStash (missing key)
   on(
-    (args) => args[0] === 'diff-index',
+    (args) => args[0] === 'config' && args.includes('rebase.autoStash'),
+    () => ({ throwStatus: 1 }),
+  );
+  // git diff --quiet ...
+  on(
+    (args) => args[0] === 'diff',
     () => '',
   );
   // git checkout in the merger detaches it at the leader tip.

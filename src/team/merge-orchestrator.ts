@@ -293,14 +293,25 @@ function createMutex(): <T>(fn: () => Promise<T>) => Promise<T> {
 // Git helpers (all sync; mockable via vi.mock('node:child_process'))
 // ---------------------------------------------------------------------------
 
-function hasUncommittedTrackedChanges(worktreePath: string): boolean {
+// Rebase refuses tracked worktree or index changes unless rebase.autoStash handles them, and ignores submodules.
+function rebaseWouldRefuseWorktree(worktreePath: string): boolean {
   try {
-    gitOutput(worktreePath, 'diff-index', '--quiet', 'HEAD', '--');
-    return false;
+    if (gitOutput(worktreePath, 'config', '--bool', '--get', 'rebase.autoStash') === 'true') return false;
   } catch (err) {
-    if ((err as { status?: number }).status === 1) return true;
-    throw err;
+    if ((err as { status?: number }).status !== 1) throw err; // A missing key is the only readable answer.
   }
+  for (const args of [
+    ['diff', '--quiet', '--ignore-submodules=all', 'HEAD', '--'],
+    ['diff', '--cached', '--quiet', '--ignore-submodules=all', 'HEAD', '--'],
+  ]) {
+    try {
+      gitOutput(worktreePath, ...args);
+    } catch (err) {
+      if ((err as { status?: number }).status === 1) return true;
+      throw err;
+    }
+  }
+  return false;
 }
 
 function gitOutput(cwd: string, ...args: string[]): string {
@@ -1194,7 +1205,7 @@ export async function startMergeOrchestrator(
         if (status !== 'integrated' && status !== 'eligible') continue;
         if (!canProcess(other) || isHookPaused(wtPath) || rebaseStateDir(wtPath)) continue;
         // Rebase refuses a dirty worktree: check locally before pausing cadence or contacting origin.
-        if (hasUncommittedTrackedChanges(wtPath)) continue;
+        if (rebaseWouldRefuseWorktree(wtPath)) continue;
         await logEvent({ type: 'rebase_triggered', worker: other.workerName });
         await pauseHookViaSentinel(wtPath);
         pausedHere = true;
