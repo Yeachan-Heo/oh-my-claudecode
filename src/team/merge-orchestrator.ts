@@ -128,7 +128,7 @@ export interface OrchestratorHandle {
 interface PersistedState {
   lastShas: Record<string, string>;
   baseShas?: Record<string, string>;
-  service?: { generation: number; attemptId: string };
+  service?: { generation: number; attemptId: string; instanceId?: string };
   pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
 }
 
@@ -948,7 +948,11 @@ export async function startMergeOrchestrator(
 
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
-    ? undefined : { generation: config.serviceGeneration, attemptId: config.serviceAttemptId };
+    ? undefined : {
+        generation: config.serviceGeneration,
+        attemptId: config.serviceAttemptId,
+        ...(config.instanceId === undefined ? {} : { instanceId: config.instanceId }),
+      };
   const live = liveServiceOwners.get(config.teamName);
   if (service && live && (live.generation > service.generation || (live.generation === service.generation && live.attemptId !== service.attemptId))) {
     throw new Error('auto_merge_service_owned_by_live_generation');
@@ -1004,7 +1008,10 @@ export async function startMergeOrchestrator(
         if (existsSync(persistedPath)) {
           const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as Partial<PersistedState> | null;
           const savedService = saved?.service;
-          if (savedService && Number.isSafeInteger(savedService.generation)
+          if (savedService
+            && service.instanceId !== undefined
+            && savedService.instanceId === service.instanceId
+            && Number.isSafeInteger(savedService.generation)
             && (savedService.generation > service.generation
               || (savedService.generation === service.generation && savedService.attemptId !== service.attemptId))) return;
         }

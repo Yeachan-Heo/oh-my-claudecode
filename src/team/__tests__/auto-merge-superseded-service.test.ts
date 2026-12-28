@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { atomicWriteJson } from '../fs-utils.js';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 const inboxGate = vi.hoisted(() => {
@@ -59,6 +60,91 @@ describe('auto-merge superseded service state', () => {
     persistedPath = join(config.repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
   });
 
+  function readState(): {
+    lastShas?: Record<string, string>;
+    service?: { generation: number; attemptId: string; instanceId?: string };
+    pendingFanOut?: unknown;
+  } {
+    return JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
+      lastShas?: Record<string, string>;
+      service?: { generation: number; attemptId: string; instanceId?: string };
+      pendingFanOut?: unknown;
+    };
+  }
+
+  it.each([
+    { label: 'without an instanceId', service: { generation: 1, attemptId: 'earlier-team' } },
+    { label: 'from another instance', service: { generation: 1, attemptId: 'earlier-team', instanceId: 'earlier-team' } },
+  ])('overwrites a leftover same-generation record $label', async ({ service }) => {
+    const worker = fixture.workers[0];
+    config.instanceId = 'new-team';
+    config.serviceGeneration = 1;
+    config.serviceAttemptId = 'new-team-attempt';
+    atomicWriteJson(persistedPath, {
+      lastShas: { 'earlier-team-worker': 'a'.repeat(40) },
+      pendingFanOut: {
+        instanceId: 'earlier-team',
+        leaderBranch: config.leaderBranch,
+        workers: {
+          'earlier-team-worker': {
+            workerSha: 'b'.repeat(40),
+            leaderSha: 'c'.repeat(40),
+            candidate: 'd'.repeat(40),
+          },
+        },
+      },
+      service,
+    });
+
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.pollOnce();
+
+    const saved = readState();
+    expect(saved.service).toEqual({ generation: 1, attemptId: 'new-team-attempt', instanceId: 'new-team' });
+    expect(saved.lastShas).toEqual({ [worker.name]: fixture.getBranchSha(worker.branch) });
+    expect(saved.pendingFanOut).toBeUndefined();
+  });
+
+  it('overwrites a leftover higher-generation record from another instance', async () => {
+    const worker = fixture.workers[0];
+    config.instanceId = 'new-team';
+    config.serviceGeneration = 1;
+    config.serviceAttemptId = 'new-team-attempt';
+    atomicWriteJson(persistedPath, {
+      lastShas: { 'earlier-team-worker': 'a'.repeat(40) },
+      service: { generation: 7, attemptId: 'earlier-team', instanceId: 'earlier-team' },
+    });
+
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await handle.pollOnce();
+
+    const saved = readState();
+    expect(saved.service).toEqual({ generation: 1, attemptId: 'new-team-attempt', instanceId: 'new-team' });
+    expect(saved.lastShas).toEqual({ [worker.name]: fixture.getBranchSha(worker.branch) });
+  });
+
+  it('refuses to write when another process saved a newer generation of the same instance', async () => {
+    const [firstWorker, otherWorker] = fixture.workers;
+    config.instanceId = 'same-instance';
+    config.serviceGeneration = 1;
+    config.serviceAttemptId = 'attempt-1';
+    const handle = await start();
+    await handle.registerWorker(firstWorker.name);
+
+    const newerState = {
+      lastShas: { 'other-process-worker': 'f'.repeat(40) },
+      service: { generation: 2, attemptId: 'attempt-2', instanceId: 'same-instance' },
+    };
+    atomicWriteJson(persistedPath, newerState);
+
+    await handle.registerWorker(otherWorker.name);
+    await handle.pollOnce();
+
+    expect(readState()).toEqual(newerState);
+  });
+
   it('keeps the newer generation pending publication when a superseded conflict fan-out resumes', async () => {
     const { leaderBranch } = config;
     const [receiver, oldSender, newSender] = fixture.workers;
@@ -93,10 +179,10 @@ describe('auto-merge superseded service state', () => {
       await second.pollOnce();
 
       const newer = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
-        service?: { generation: number; attemptId: string };
+        service?: { generation: number; attemptId: string; instanceId?: string };
         pendingFanOut?: { workers?: Record<string, { receiverBases?: Record<string, string> }> };
       };
-      expect(newer.service).toEqual({ generation: 2, attemptId: 'generation-2' });
+      expect(newer.service).toEqual({ generation: 2, attemptId: 'generation-2', instanceId: 'superseded-service' });
       expect(newer.pendingFanOut?.workers?.[newSender.name]?.receiverBases?.[receiver.name]).toBe(base);
 
       gate.release();
@@ -104,10 +190,10 @@ describe('auto-merge superseded service state', () => {
       pendingPoll = undefined;
 
       const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
-        service?: { generation: number; attemptId: string };
+        service?: { generation: number; attemptId: string; instanceId?: string };
         pendingFanOut?: { workers?: Record<string, { receiverBases?: Record<string, string> }> };
       };
-      expect(saved.service).toEqual({ generation: 2, attemptId: 'generation-2' });
+      expect(saved.service).toEqual({ generation: 2, attemptId: 'generation-2', instanceId: 'superseded-service' });
       expect(saved.pendingFanOut?.workers?.[newSender.name]?.receiverBases?.[receiver.name]).toBe(base);
 
       await second.drainAndStop({ handOff: true });
