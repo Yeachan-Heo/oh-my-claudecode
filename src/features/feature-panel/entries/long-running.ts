@@ -227,7 +227,7 @@ const features: FeatureEntry[] = [
     surface: 'cli',
     needs: [
       { kind: 'program', anyOf: ['crontab', 'schtasks'] },
-      { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
+      { kind: 'config', file: 'omc-config', path: 'notifications.enabled', blockRequired: true },
     ],
     docs: 'docs/REFERENCE.md',
   },
@@ -655,7 +655,7 @@ const features: FeatureEntry[] = [
     surface: 'cli',
     needs: [
       { kind: 'program', anyOf: ['docker', 'podman', 'kubectl'] },
-      { kind: 'command', run: 'omc graph target add <name> --kind <kind> --image <image>, then omc graph run --target <name>' },
+      { kind: 'command', run: 'omc graph target add <name> --kind <kind> --image <image>, then omc graph run <descriptor.json> --target <name>' },
     ],
     docs: 'docs/HOOKS.md#graph-run-switches',
   },

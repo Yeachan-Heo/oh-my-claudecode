@@ -187,6 +187,11 @@ const memory: GroupFile = {
           mode: 'shadow',
           text: 'Writes a log row for each prompt under the OMC state directory, and adds no note.',
         },
+        {
+          kind: 'sends-data',
+          when: 'off',
+          text: 'With OMC_MEMORY_EXTERNAL_CONFIG set to a claude-mem service, each session start sends it a request, even with recall off.',
+        },
       ],
       surface: 'session',
       needs: [],
@@ -576,7 +581,7 @@ const memory: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: "This device's memory bundle is pushed to the git remote, with secrets masked; a remote of this project needs --allow-project-remote.",
+          text: "This device's memory bundle is pushed to the git remote, with secrets masked; a remote of this project needs --allow-project-remote, and a remote that is not a private GitHub repository needs --allow-non-private.",
         },
         {
           kind: 'writes-files',

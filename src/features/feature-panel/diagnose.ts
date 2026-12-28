@@ -542,10 +542,14 @@ async function programFindings(run: Run): Promise<Finding[]> {
 /** What to do for a need that is not met. Only the needs that `missingNeeds` answers reach here; `sentence` is the one it gave for `need`. */
 function stepOf(need: Need, surface: FeatureEntry['surface'], sentence: string): string {
   switch (need.kind) {
-    case 'env':
+    case 'env': {
+      // A name with `values` is set to its value, as missingOf names it.
+      const values = need.values ?? {};
+      const named = need.anyOf.map((name) => (values[name] === undefined ? name : `${name}=${values[name]}`));
       return surface === 'cli'
-        ? `Set ${need.anyOf.join(' or ')} in your shell, for example in your shell profile.`
-        : `Set ${need.anyOf.join(' or ')} in your shell or in settings.json.`;
+        ? `Set ${named.join(' or ')} in your shell, for example in your shell profile.`
+        : `Set ${named.join(' or ')} in your shell or in settings.json.`;
+    }
     case 'feature':
       return `Turn on ${need.anyOf.join(' or ')} first: omc features enable ${need.anyOf[0]}.`;
     case 'listed':
@@ -584,6 +588,13 @@ function needFindings(run: Run): Finding[] {
     if (need.kind === 'command') {
       out.push(unknown(`Run \`${need.run}\`; the panel cannot see whether it is running.`, `Run \`${need.run}\`.`));
       if (need.check !== undefined) out.push(...checkFindings(run, need.check));
+      continue;
+    }
+    if (need.kind === 'any' && leafNeeds(need).some((leaf) => leaf.kind === 'command')) {
+      // The panel never sees a command as met, so an `any` with one is not known to be missing: the command may hold it.
+      for (const sentence of missingNeeds([need], needContextOf(run))) {
+        out.push(unknown(sentence, stepOf(need, run.entry.surface, sentence)));
+      }
       continue;
     }
     for (const sentence of missingNeeds([need], needContextOf(run))) {

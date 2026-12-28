@@ -267,7 +267,7 @@ function missingOf(need: Need, context: NeedContext): string[] {
     case 'config': {
       const read = context.config(need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
-      if (need.path === 'notifications.enabled') {
+      if (need.path === 'notifications.enabled' && need.blockRequired !== true) {
         // getNotificationConfig reads the notifications block first; without one, the environment alone turns notifications on.
         const block = context.config(need.file, 'notifications');
         if (block.ok && (!block.present || !block.value)) return [];

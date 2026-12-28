@@ -36,6 +36,7 @@ import type {
   FeatureEntry,
   FeatureView,
   Mode,
+  Need,
   OnOff,
   PanelModel,
   ReaderName,
@@ -259,22 +260,47 @@ function withProjectProblemNote(layers: Layers, resolved: Resolved): Resolved {
 }
 
 /**
- * The variable of an env need of a `both` feature that only settings.json or a project file meets, and that omc does not load. The
- * session sees it; a plain shell does not, so the omc commands do not either.
+ * The variable of the env names of a need that only settings.json or a project file meets, and that omc does not load. The session
+ * sees it; a plain shell does not, so the omc commands do not either.
  */
+function unloadedAmong(names: readonly string[], ctx: Ctx): string | undefined {
+  const met = names.flatMap((name) => {
+    const found = ctx.layers.lookup(name);
+    if (found === undefined || typeof found.value !== 'string' || found.value === '') return [];
+    return [{ name, source: found.source, value: found.value }];
+  });
+  // A shell value reaches the omc commands too, so the need is met for them.
+  if (met.some(({ source }) => source === 'shell')) return undefined;
+  return met.find(({ name, value }) => !loadedBySettings(ctx.deps.registry, name, value))?.name;
+}
+
+/**
+ * The variable that a need of a `both` feature leaves unmet for the omc commands. An env need names it. An `any` names it too, when
+ * no alternative holds otherwise: no config key of it holds. An `any` with an alternative that is neither an env nor a config need
+ * names none, because that alternative cannot be read here.
+ */
+function unloadedInNeed(need: Need, ctx: Ctx): string | undefined {
+  if (need.kind === 'env') return unloadedAmong(need.anyOf, ctx);
+  if (need.kind !== 'any') return undefined;
+  if (need.of.some((member) => member.kind !== 'env' && member.kind !== 'config')) return undefined;
+  const configs: NeedContext = {
+    envValue: () => undefined,
+    processEnv: ctx.deps.env,
+    cwd: ctx.deps.cwd,
+    featureOn: () => false,
+    config: ctx.config,
+  };
+  const configHolds = need.of.some((member) => member.kind === 'config' && missingNeeds([member], configs).length === 0);
+  if (configHolds) return undefined;
+  return unloadedAmong(need.of.flatMap((member) => (member.kind === 'env' ? member.anyOf : [])), ctx);
+}
+
+/** The variable of a need of a `both` feature that only settings.json or a project file meets, see `unloadedInNeed`. */
 function unloadedNameOf(feature: FeatureEntry, ctx: Ctx): string | undefined {
   if (feature.surface !== 'both') return undefined;
   for (const need of feature.needs) {
-    if (need.kind !== 'env') continue;
-    const met = need.anyOf.flatMap((name) => {
-      const found = ctx.layers.lookup(name);
-      if (found === undefined || typeof found.value !== 'string' || found.value === '') return [];
-      return [{ name, source: found.source, value: found.value }];
-    });
-    // A shell value reaches the omc commands too, so the need is met for them.
-    if (met.some(({ source }) => source === 'shell')) continue;
-    const unloaded = met.find(({ name, value }) => !loadedBySettings(ctx.deps.registry, name, value));
-    if (unloaded !== undefined) return unloaded.name;
+    const name = unloadedInNeed(need, ctx);
+    if (name !== undefined) return name;
   }
   return undefined;
 }

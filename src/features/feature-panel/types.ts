@@ -119,7 +119,11 @@ export type Need =
   | { kind: 'env'; anyOf: string[]; values?: Record<string, string>; readBy?: 'session' }
   | { kind: 'feature'; anyOf: string[] }
   | ({ kind: 'listed' } & ListItem)
-  | { kind: 'config'; file: ConfigFile; path: string }
+  /**
+   * `blockRequired`: a `notifications.enabled` need is met by the environment alone when the file has no notifications block, as
+   * getNotificationConfig reads it. A scheduled job starts with no notification variables, so it needs the block and sets this.
+   */
+  | { kind: 'config'; file: ConfigFile; path: string; blockRequired?: boolean }
   /** A command the user must run, e.g. 'omc pr-watch daemon start'. */
   | { kind: 'command'; run: string; check?: CheckName }
   | { kind: 'platform'; os: NodeJS.Platform[] }

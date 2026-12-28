@@ -323,6 +323,26 @@ describe('panel state (loadPanel)', () => {
     expect(view.note).toBeUndefined();
   });
 
+  it('a both feature with an any need names its settings.json variable, and names none once another alternative is set in the shell', () => {
+    userSettings({ OMC_ANY_KEY: 'secret-value-any-7b2f' });
+    const withEnv = (env: NodeJS.ProcessEnv) =>
+      loadPanelWith(
+        depsWith(
+          [
+            feature('both-any', { kind: 'env', env: 'OMC_ANY_SWITCH', on: '1', off: '0' }, {
+              surface: 'both',
+              needs: [{ kind: 'any', of: [{ kind: 'env', anyOf: ['OMC_ANY_KEY'] }, { kind: 'env', anyOf: ['OMC_ANY_OTHER'] }] }],
+            }),
+          ],
+          env,
+        ),
+      );
+    const model = withEnv({});
+    expect(viewOf(model, 'both-any').note).toContain('Commands in a plain shell do not see OMC_ANY_KEY; set it in the shell too.');
+    expect(JSON.stringify(model)).not.toContain('secret-value-any-7b2f');
+    expect(viewOf(withEnv({ OMC_ANY_OTHER: '1' }), 'both-any').note).toBeUndefined();
+  });
+
   it('a both feature does not name a variable that omc loads from settings.json', () => {
     userSettings({ OMC_BOTH_LOADED: '1' });
     const model = loadPanelWith(
@@ -430,6 +450,9 @@ describe('panel state (loadPanel)', () => {
       'Add a Telegram bot token and chat id to the notification settings.',
     ]);
     expect(missingWith({ OMC_TELEGRAM_BOT_TOKEN: '123:token', OMC_TELEGRAM_CHAT_ID: '-1' })).toEqual([]);
+    expect(missingWith({ OMC_TELEGRAM_CHAT_ID: '-1' })).toEqual([
+      'Add a Telegram bot token and chat id to the notification settings.',
+    ]);
   });
 
   it('shows a manual switch with its instruction and cannot toggle it', () => {
@@ -916,6 +939,11 @@ describe('missingNeeds', () => {
     expect(missingNeeds([{ kind: 'node', major: 9999, global: 'no-such-global-omc-test' }], context())).toEqual([
       'Needs Node.js 9999 or newer.',
     ]);
+  });
+
+  it('asks for the block of a notifications.enabled need that says blockRequired, since the environment alone is not enough for it', () => {
+    const need = [{ kind: 'config' as const, file: 'omc-config' as const, path: 'notifications.enabled', blockRequired: true }];
+    expect(missingNeeds(need, context())).toEqual(['Set notifications.enabled in the config file.']);
   });
 
   it('gives no notifications.enabled sentence without a notifications block, and one with a block that lacks it', () => {

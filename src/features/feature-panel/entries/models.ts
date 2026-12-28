@@ -347,7 +347,7 @@ const features: FeatureEntry[] = [
     whenUnset: { state: 'depends', note: 'Off unless the provider profile sets rescue.mode.' },
     effects: [
       sends('on', 'The failing command and its error line are sent to the advisor model.', 'active'),
-      blocks('on', 'Repeated failing checks are denied until the session tries another approach.', 'active'),
+      blocks('on', 'Repeated failing checks are denied until a consultation of the advisor succeeds or a check passes; after three denials the next attempt goes through.', 'active'),
       costs('on', 'Each consultation is a claude call on your own login, with opus by default.', 'active'),
     ],
     surface: 'session',

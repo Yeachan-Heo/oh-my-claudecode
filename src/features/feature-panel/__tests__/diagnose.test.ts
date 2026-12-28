@@ -640,6 +640,27 @@ describe('diagnoseFeatureWith', () => {
     ]);
   });
 
+  it('names the value that an env need with values must hold, in the step that sets it', async () => {
+    const mode = feature({ id: 'mode-needs', needs: [{ kind: 'env', anyOf: ['OMC_TEST_MODE'], values: { OMC_TEST_MODE: 'strict' } }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([mode]) }), 'mode-needs', ctxWith());
+    expect(problems(findings)).toContainEqual(
+      expect.objectContaining({
+        message: 'Set OMC_TEST_MODE=strict.',
+        nextStep: 'Set OMC_TEST_MODE=strict in your shell or in settings.json.',
+      }),
+    );
+  });
+
+  it('reports an any need with an unchecked command as unknown, not as a problem', async () => {
+    const gate = feature({
+      id: 'gate-any',
+      needs: [{ kind: 'any', of: [{ kind: 'env', anyOf: ['OMC_TEST_GATE_KEY'] }, { kind: 'command', run: 'omc test gate start' }] }],
+    });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([gate]) }), 'gate-any', ctxWith());
+    expect(findings).toContainEqual(expect.objectContaining({ status: 'unknown', message: expect.stringContaining('OMC_TEST_GATE_KEY') }));
+    expect(problems(findings).filter((finding) => finding.message.includes('OMC_TEST_GATE_KEY'))).toEqual([]);
+  });
+
   it('does not warn a both feature that its hooks alone read, from a value in settings.json, when a command needs it', async () => {
     userSettings({ env: { OMC_TEST_TTL: '30' } });
     const both = feature({ id: 'both-hooks', surface: 'both', needs: [{ kind: 'command', run: 'omc test both start' }] });
