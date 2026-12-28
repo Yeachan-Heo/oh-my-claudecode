@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
@@ -306,6 +306,79 @@ describe('auto-merge leader path settings', () => {
       expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
     },
   );
+
+  it('replays a branch-conditioned required clean filter that names a .git-private executable', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const cleanMarker = join(repoRoot, '..', 'clean-filter-ran');
+    const smudgeMarker = join(repoRoot, '..', 'smudge-filter-ran');
+    writeFileSync(join(repoRoot, '.git', 'clean-filter'), [
+      '#!/bin/sh',
+      `printf 'ran\\n' >> ${JSON.stringify(cleanMarker)}`,
+      'cat',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(repoRoot, '.git', 'smudge-filter'), [
+      '#!/bin/sh',
+      `printf 'ran\\n' >> ${JSON.stringify(smudgeMarker)}`,
+      'cat',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=strip\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.strip.clean', '.git/clean-filter');
+    git(repoRoot, 'config', '--file', policy, 'filter.strip.smudge', '.git/smudge-filter');
+    git(repoRoot, 'config', '--file', policy, 'filter.strip.required', 'true');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(existsSync(cleanMarker) && readFileSync(cleanMarker, 'utf-8')).toContain('ran');
+    expect(existsSync(smudgeMarker) && readFileSync(smudgeMarker, 'utf-8')).toContain('ran');
+  });
+
+  it('replays a branch-conditioned merge driver that names a .git-private executable', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const marker = join(repoRoot, '..', 'merge-driver-ran');
+    writeFileSync(join(repoRoot, '.git', 'merge-driver'), [
+      '#!/bin/sh',
+      `printf 'ran\\n' >> ${JSON.stringify(marker)}`,
+      'cat "$3" > "$2"',
+      'exit 0',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(repoRoot, '.gitattributes'), 'conflict.txt merge=leader\n');
+    writeFileSync(join(repoRoot, 'conflict.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'conflict.txt');
+    git(repoRoot, 'commit', '-m', 'base conflict');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'merge.leader.driver', '.git/merge-driver %O %A %B %L %P');
+    writeFileSync(join(repoRoot, 'conflict.txt'), 'leader\n');
+    git(repoRoot, 'add', 'conflict.txt');
+    git(repoRoot, 'commit', '-m', 'leader change');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'conflict.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(existsSync(marker) && readFileSync(marker, 'utf-8')).toContain('ran');
+    expect(readFileSync(join(repoRoot, 'conflict.txt'), 'utf-8')).toBe('worker\n');
+  });
 
   it.skipIf(!sshSigningAvailable)(
     'signs the merge commit with a .git-relative user.signingKey from the leader include',

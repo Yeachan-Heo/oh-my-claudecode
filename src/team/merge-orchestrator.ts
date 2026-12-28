@@ -410,7 +410,7 @@ function absoluteLeaderTreePath(cwd: string, path: string): string | undefined {
   return undefined;
 }
 
-type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key';
+type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'command-path';
 
 /**
  * Git settings forwarded by readMergeConfig() whose values are paths or
@@ -425,13 +425,117 @@ function leaderPathKind(key: string, gpgFormat: string): LeaderPathKind | undefi
   if (key === HOOKS_PATH_KEY) return 'hooks-path';
   if (key === 'core.attributesfile' || key === 'core.excludesfile' || key === 'commit.template') return 'tree-path';
   if (key === 'gpg.ssh.allowedsignersfile' || key === 'gpg.ssh.revocationfile') return 'leader-path';
-  if (key === 'gpg.program' || /^gpg\.(?:[^.]+\.)?program$/.test(key)) return 'program-path';
+  if (key === 'gpg.program' || /^gpg\.(?:[^.]+.)?program$/.test(key)) return 'program-path';
   if (key === 'user.signingkey' && gpgFormat === 'ssh') return 'signing-key';
+  if (/^filter\..+\.(?:clean|smudge|process)$/.test(key) || /^merge\..+\.driver$/.test(key)) {
+    return 'command-path';
+  }
   return undefined;
 }
 
 function hasPathSeparator(value: string): boolean {
   return value.includes('/') || (sep === '\\' && value.includes('\\'));
+}
+
+function isLeaderCommandPath(value: string): boolean {
+  return value.length > 0
+    && !isAbsolute(value)
+    && hasPathSeparator(value)
+    && !value.startsWith('-')
+    && !value.startsWith('~')
+    && !/[$`*?\[\]{}()<>&;|=]/.test(value);
+}
+
+function shellQuotePath(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Rewrite leader-private or untracked leader executables inside a shell command
+ * setting (filter clean/smudge/process and merge drivers). The command runs from
+ * the merger worktree, where `.git` is a file rather than the leader's Git
+ * directory, so a relative `.git/...` executable would not resolve there.
+ * Tracked relative paths stay relative so the candidate checkout supplies them.
+ */
+function resolveLeaderCommandPaths(cwd: string, command: string): string | undefined {
+  const output: string[] = [];
+  let changed = false;
+  let index = 0;
+  const isDelimiter = (char: string): boolean => /\s/.test(char) || ';|&<>()'.includes(char);
+  while (index < command.length) {
+    const current = command[index]!;
+    if (isDelimiter(current)) {
+      output.push(current);
+      index += 1;
+      continue;
+    }
+    const start = index;
+    let value = '';
+    let quote = '';
+    let valid = true;
+    while (index < command.length) {
+      const char = command[index]!;
+      if (!quote && isDelimiter(char)) break;
+      if (quote === "'") {
+        if (char === "'") {
+          quote = '';
+        } else {
+          value += char;
+        }
+        index += 1;
+        continue;
+      }
+      if (quote === '"') {
+        if (char === '"') {
+          quote = '';
+          index += 1;
+          continue;
+        }
+        if (char === '\\') {
+          index += 1;
+          if (index >= command.length) {
+            valid = false;
+            break;
+          }
+          const escaped = command[index]!;
+          if ('"\\$`'.includes(escaped)) value += escaped;
+          else if (escaped !== '\n') value += `\\${escaped}`;
+          index += 1;
+          continue;
+        }
+        value += char;
+        index += 1;
+        continue;
+      }
+      if (char === "'" || char === '"') {
+        quote = char;
+        index += 1;
+        continue;
+      }
+      if (char === '\\') {
+        index += 1;
+        if (index >= command.length) {
+          valid = false;
+          break;
+        }
+        value += command[index]!;
+        index += 1;
+        continue;
+      }
+      value += char;
+      index += 1;
+    }
+    if (!valid || quote) return undefined;
+    const raw = command.slice(start, index);
+    const resolved = isLeaderCommandPath(value) ? absoluteLeaderTreePath(cwd, value) : undefined;
+    if (resolved === undefined) {
+      output.push(raw);
+    } else {
+      output.push(shellQuotePath(resolved));
+      changed = true;
+    }
+  }
+  return changed ? output.join('') : undefined;
 }
 
 /** Values Git expands itself without consulting the checkout directory. */
@@ -451,6 +555,7 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string): str
     if (isAbsolute(value) || !hasPathSeparator(value)) return undefined;
     return resolve(cwd, value);
   }
+  if (kind === 'command-path') return resolveLeaderCommandPaths(cwd, value);
   if (kind === 'signing-key') {
     if (value.startsWith('ssh-') || value.startsWith('key::') || isAbsolute(value) || gitExpandsConfigPath(value)) return undefined;
     return resolve(cwd, value);
@@ -545,6 +650,133 @@ function splitGitCommandLine(value: string): string[] | undefined {
   return words;
 }
 
+type MergeOptionArgument = 'required' | 'optional' | 'none';
+
+interface MergeOptionDefinition {
+  name: string;
+  argument: MergeOptionArgument;
+  negatable?: boolean;
+}
+
+/** Option table of `git merge` (builtin/merge.c) with each option's argument kind. */
+const MERGE_OPTION_DEFINITIONS: readonly MergeOptionDefinition[] = [
+  { name: 'stat', argument: 'none' },
+  { name: 'summary', argument: 'none' },
+  { name: 'log', argument: 'optional' },
+  { name: 'squash', argument: 'none' },
+  { name: 'commit', argument: 'none' },
+  { name: 'edit', argument: 'none' },
+  { name: 'cleanup', argument: 'required' },
+  { name: 'ff', argument: 'none' },
+  { name: 'ff-only', argument: 'none', negatable: false },
+  { name: 'rerere-autoupdate', argument: 'none' },
+  { name: 'verify-signatures', argument: 'none' },
+  { name: 'strategy', argument: 'required' },
+  { name: 'strategy-option', argument: 'required' },
+  { name: 'message', argument: 'required' },
+  { name: 'file', argument: 'required', negatable: false },
+  { name: 'into-name', argument: 'required' },
+  { name: 'verbose', argument: 'none' },
+  { name: 'quiet', argument: 'none' },
+  { name: 'abort', argument: 'none' },
+  { name: 'quit', argument: 'none' },
+  { name: 'continue', argument: 'none' },
+  { name: 'allow-unrelated-histories', argument: 'none' },
+  { name: 'progress', argument: 'none' },
+  { name: 'gpg-sign', argument: 'optional' },
+  { name: 'autostash', argument: 'none' },
+  { name: 'overwrite-ignore', argument: 'none' },
+  { name: 'signoff', argument: 'none' },
+  { name: 'verify', argument: 'none' },
+  { name: 'no-verify', argument: 'none' },
+];
+
+const MERGE_SHORT_OPTIONS: Readonly<Record<string, MergeOptionArgument>> = {
+  n: 'none',
+  e: 'none',
+  v: 'none',
+  q: 'none',
+  s: 'required',
+  X: 'required',
+  m: 'required',
+  F: 'required',
+  S: 'optional',
+};
+
+interface ResolvedMergeOption {
+  option: MergeOptionDefinition;
+  negated: boolean;
+}
+
+/** Resolve a long option name the way parse-options does: exact, negation, then unique abbreviation. */
+function resolveMergeLongOption(name: string): ResolvedMergeOption | undefined {
+  const exact = MERGE_OPTION_DEFINITIONS.find(option => option.name === name);
+  if (exact) return { option: exact, negated: false };
+  const negatedName = name.startsWith('no-') ? name.slice(3) : undefined;
+  if (negatedName) {
+    const negatedExact = MERGE_OPTION_DEFINITIONS.find(
+      option => option.name === negatedName && option.negatable !== false,
+    );
+    if (negatedExact) return { option: negatedExact, negated: true };
+  }
+  const candidates: ResolvedMergeOption[] = [];
+  for (const option of MERGE_OPTION_DEFINITIONS) {
+    if (option.name.startsWith(name)) candidates.push({ option, negated: false });
+    if (negatedName && option.negatable !== false && option.name.startsWith(negatedName)) {
+      candidates.push({ option, negated: true });
+    }
+  }
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+/**
+ * Apply Git's option parsing to branch merge options and return whether
+ * --verify-signatures is enabled, or undefined when the options cannot be
+ * interpreted with certainty.
+ */
+function mergeOptionsVerifySignatures(options: string[], initial: boolean): boolean | undefined {
+  let verify = initial;
+  let index = 0;
+  while (index < options.length) {
+    const token = options[index]!;
+    index += 1;
+    if (token === '--') break;
+    if (token.length <= 1 || !token.startsWith('-')) continue;
+    if (token.startsWith('--')) {
+      const body = token.slice(2);
+      const separator = body.indexOf('=');
+      const name = separator < 0 ? body : body.slice(0, separator);
+      if (!name) return undefined;
+      const resolved = resolveMergeLongOption(name);
+      if (!resolved) return undefined;
+      const { option, negated } = resolved;
+      const attached = separator >= 0;
+      if (attached && option.argument === 'none') return undefined;
+      if (negated && attached && option.argument === 'required') return undefined;
+      if (!negated && option.argument === 'required' && !attached) {
+        if (index >= options.length) return undefined;
+        index += 1;
+      }
+      if (option.name === 'verify-signatures') verify = !negated;
+      continue;
+    }
+    const shortOptions = token.slice(1);
+    for (let position = 0; position < shortOptions.length; position += 1) {
+      const argument = MERGE_SHORT_OPTIONS[shortOptions[position]!];
+      if (!argument) return undefined;
+      if (argument === 'none') continue;
+      if (argument === 'required' && position + 1 === shortOptions.length) {
+        if (index >= options.length) return undefined;
+        index += 1;
+      }
+      // A required argument takes the rest of the token, and an optional
+      // argument never takes the next token, so bundle parsing ends here.
+      break;
+    }
+  }
+  return verify;
+}
+
 /**
  * Verification policy of the effective leader merge settings, including the
  * leader's branch merge options (passed to the scratch merge as branch.HEAD
@@ -568,12 +800,9 @@ function mergeSignaturePolicy(settings: string[], mergeOptions: string): MergeSi
   const options = splitGitCommandLine(mergeOptions);
   // Git refuses to merge with options it cannot split, so do not publish unverified work.
   if (!options) return { verify: true, gpg };
-  for (const option of options) {
-    // Git also accepts unambiguous abbreviations; `--verify` and `--no-verify` are other options.
-    if (option.startsWith('--verify-') && '--verify-signatures'.startsWith(option)) verify = true;
-    else if (option.startsWith('--no-verify-') && '--no-verify-signatures'.startsWith(option)) verify = false;
-  }
-  return { verify, gpg };
+  const parsed = mergeOptionsVerifySignatures(options, verify);
+  // If the options cannot be interpreted the way Git does, keep verification on.
+  return { verify: parsed ?? true, gpg };
 }
 
 function hasGpgMinTrustLevel(settings: string[]): boolean {

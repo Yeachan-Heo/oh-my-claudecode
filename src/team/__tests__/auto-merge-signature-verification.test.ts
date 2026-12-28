@@ -250,6 +250,13 @@ describe('auto-merge publication signature verification', () => {
     ['"--verify-signatures', false],
     ['--verify-signatures "--no-verify-signatures"', true],
     ['--verify', true],
+    ['--verify-signatures -m --no-verify-signatures', false],
+    ['--verify-signatures --message --no-verify-signatures', false],
+    ['--verify-signatures --message=--no-verify-signatures', false],
+    ['--verify-signatures -m--no-verify-signatures', false],
+    ['--verify-signatures -qm --no-verify-signatures', false],
+    ['--verify-signatures --mess --no-verify-signatures', false],
+    ['--verify-signatures --log --no-verify-signatures', true],
   ])('applies branch merge options set by a hook like Git does: %s', async (options, published) => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
