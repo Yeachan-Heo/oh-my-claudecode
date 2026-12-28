@@ -738,10 +738,13 @@ export function createStreamCalls(deps: StreamDeps): StreamCalls {
         deps.startAgent({ task: record.task, policy: record.policy, model: deps.model }),
         deps.openMouth(),
       ]);
-      if (agent.status === 'rejected' || mouth.status === 'rejected') {
-        if (agent.status === 'fulfilled') agent.value.close();
+      if (agent.status === 'rejected') {
         if (mouth.status === 'fulfilled') mouth.value.close();
-        throw agent.status === 'rejected' ? agent.reason : mouth.reason;
+        throw agent.reason;
+      }
+      if (mouth.status === 'rejected') {
+        agent.value.close();
+        throw mouth.reason;
       }
       const session = new StreamSession(deps, limits, record.callId, agent.value, mouth.value, () =>
         sessions.delete(record.streamSecret),
