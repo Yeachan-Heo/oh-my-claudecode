@@ -84,6 +84,7 @@ export function forEachTranscriptEntry(
   visit: (entry: TranscriptEntry) => void,
   options?: { agent?: string | null; withInput?: boolean; withHooks?: boolean },
 ): Promise<{ skipped: number; records: number }>;
+export function isHookAttachment(record: Record<string, unknown>): boolean;
 export function readBashCalls(file: string, options?: { agent?: string | null }): Promise<BashCall[]>;
 export function transcriptStats(file: string): Promise<TranscriptStats>;
 export function listTranscripts(options?: {

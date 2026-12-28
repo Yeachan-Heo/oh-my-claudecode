@@ -92,7 +92,7 @@ function resultText(content) {
 // Attachments the host writes for hook output that enters the context.
 const HOOK_ATTACHMENT_TYPES = new Set(['hook_additional_context', 'hook_success']);
 
-function isHookAttachment(record) {
+export function isHookAttachment(record) {
   return record.type === 'attachment' && isObject(record.attachment) && HOOK_ATTACHMENT_TYPES.has(record.attachment.type);
 }
 
