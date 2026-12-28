@@ -1,0 +1,113 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+// @ts-expect-error the script module has no type declarations
+import { destructiveCommandTargets } from '../../scripts/git-guardrails.mjs';
+
+const REPO_ROOT = resolve(__dirname, '..', '..');
+const GUARD = resolve(REPO_ROOT, 'scripts', 'git-guardrails.mjs');
+const identity = {
+  GIT_AUTHOR_NAME: 'test',
+  GIT_AUTHOR_EMAIL: 'test@example.invalid',
+  GIT_COMMITTER_NAME: 'test',
+  GIT_COMMITTER_EMAIL: 'test@example.invalid',
+};
+
+let root: string;
+let home: string;
+
+beforeAll(() => {
+  root = mkdtempSync(join(tmpdir(), 'git-guardrails-trap-targets-'));
+  home = join(root, 'home');
+  mkdirSync(home);
+});
+
+afterAll(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+function git(cwd: string, args: string[]): void {
+  const result = spawnSync('git', args, {
+    cwd,
+    env: { ...process.env, ...identity },
+    encoding: 'utf8',
+    stdio: 'pipe',
+  });
+  expect(result.status, `${args.join(' ')}: ${result.stderr}`).toBe(0);
+}
+
+function dirtyRepo(): string {
+  const repo = mkdtempSync(join(root, 'repo-'));
+  git(repo, ['init', '-q', '-b', 'main']);
+  writeFileSync(join(repo, 'tracked.txt'), 'one\n');
+  git(repo, ['add', 'tracked.txt']);
+  git(repo, ['commit', '-q', '-m', 'init']);
+  writeFileSync(join(repo, 'tracked.txt'), 'two\n');
+  writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+  return repo;
+}
+
+function runGuard(command: string, env: Record<string, string>, cwd: string): { status: number | null; stderr: string; stdout: string } {
+  const childEnv: Record<string, string | undefined> = { ...process.env, HOME: home, ...env };
+  delete childEnv.OMC_TEAM_WORKER;
+  delete childEnv.OMC_TEAM_PR_FLOW;
+  const payload = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd });
+  const result = spawnSync(process.execPath, [GUARD], {
+    input: payload,
+    cwd,
+    env: childEnv as NodeJS.ProcessEnv,
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: 20_000,
+  });
+  return { status: result.status, stderr: String(result.stderr), stdout: String(result.stdout) };
+}
+
+function snapshots(repo: string): string[] {
+  const dir = join(repo, '.git', 'omc-preserve');
+  return existsSync(dir) ? readdirSync(dir).sort() : [];
+}
+
+describe('git guardrails: a trap action only adds targets and refusals', () => {
+  it.each([
+    ["trap 'git push' EXIT; git reset --hard>/dev/null", 'git reset --hard'],
+    ["git reset --hard>/dev/null; trap 'git push' EXIT", 'git reset --hard'],
+    ["trap 'git push' EXIT; git checkout .>/dev/null", 'git checkout . (working-tree discard)'],
+    ["git checkout .>/dev/null; trap 'git push' EXIT", 'git checkout . (working-tree discard)'],
+    ["trap 'git push' EXIT; git clean -fd>/dev/null", 'git clean -f'],
+    ["trap 'git push' EXIT; trap 'git reset --hard>/dev/null' EXIT", 'git reset --hard'],
+    ["trap 'git reset --hard>/dev/null' EXIT; trap 'git push' EXIT", 'git reset --hard'],
+    ["trap 'git reset --hard' EXIT; git checkout .", 'git checkout . (working-tree discard)'],
+    ["bash -c \"trap 'git push' EXIT; git reset --hard>/dev/null\"", 'git reset --hard'],
+  ])('keeps %s visible as %s', (command, label) => {
+    const labels = destructiveCommandTargets(command, root).map((target: { label: string }) => target.label);
+    expect(labels).toContain(label);
+  });
+
+  it('does not repeat a trap target the splitter already found', () => {
+    const targets = destructiveCommandTargets("trap 'git reset --hard' EXIT", root);
+    expect(targets.filter((target: { label: string }) => target.label === 'git reset --hard')).toHaveLength(1);
+  });
+
+  it.each([
+    ["trap 'git push' EXIT; git reset --hard>/dev/null", 'git reset --hard'],
+    ["git reset --hard>/dev/null; trap 'git push' EXIT", 'git reset --hard'],
+    ["trap 'git push' EXIT; git checkout .>/dev/null", 'git checkout . (working-tree discard)'],
+    ["trap 'git reset --hard' EXIT; git checkout .", 'git reset --hard'],
+  ])('refuses %s under OMC_PRESERVE_DIRTY=require', (command, label) => {
+    const repo = dirtyRepo();
+    const result = runGuard(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain(`blocked "${label}"`);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('still snapshots a reset after a trap push when preserve is not required', () => {
+    const repo = dirtyRepo();
+    const result = runGuard("trap 'git push' EXIT; git reset --hard>/dev/null", { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' }, repo);
+    expect(result.status).toBe(0);
+    expect(snapshots(repo).length).toBeGreaterThan(0);
+  });
+});

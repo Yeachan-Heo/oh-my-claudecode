@@ -848,6 +848,7 @@ function commandStart(tokens) {
   let xargs = false;
   let wrapped = false; // a wrapper ran before the command: under xargs its operands can be the input, so the command it runs is not known
   let text; // the shell text the wrappers run, when they run one
+  let trap = false; // whether a trap action contributes to the text
   let replace; // the replace string of xargs (-I, -i, --replace), when one is given
   while (index < tokens.length) {
     if (tokens[index].includes(UNDECODED)) return { executable: UNDECODED, index };
@@ -924,7 +925,10 @@ function commandStart(tokens) {
     // trap runs its first operand as a shell text when a signal arrives or the shell exits: `trap 'git push' EXIT`.
     if (executable === 'trap') {
       const action = trapActionIndex(tokens.slice(index + 1));
-      if (action !== -1) text = joinTexts(text, tokens[index + 1 + action]);
+      if (action !== -1) {
+        text = joinTexts(text, tokens[index + 1 + action]);
+        trap = true;
+      }
       break;
     }
 
@@ -951,7 +955,7 @@ function commandStart(tokens) {
 
   // Under xargs a wrapper with no command after its options runs the input as its command: `xargs env`, `xargs timeout 5`.
   if (xargs && wrapped) return { executable: 'xargs', index: tokens.length, label: XARGS_LABEL };
-  return text === undefined ? null : { executable: 'text', index: tokens.length, text };
+  return text === undefined ? null : { executable: 'text', index: tokens.length, text, trap };
 }
 
 // The config keys that name the work tree or the repository a git command acts on (git reads config keys without regard to case).
@@ -1526,26 +1530,35 @@ function shellLabel(tokens, inherited = new Map()) {
 // The shell text a command runs: the text of its wrappers (eval, trap, env -S, a text option, watch) and the text of a shell's -c, joined with a
 // newline; null when it runs no text.
 function shellCommand(tokens) {
+  return shellCommandInfo(tokens).text;
+}
+
+function shellCommandInfo(tokens) {
   // A command is read once per pass: movesDirectory and the loop of destructiveCommandTargets read the same words, and a second reading would charge
   // the same options to the text budget again (a long tail of -c runs out of texts on the second reading alone).
   const budget = activeBudget ?? freshBudget();
-  if (!budget.read.has(tokens)) budget.read.set(tokens, readShellCommand(tokens, budget));
-  return budget.read.get(tokens);
+  let read = budget.read.get(tokens);
+  if (read === undefined) {
+    read = readShellCommand(tokens, budget);
+    budget.read.set(tokens, read);
+  }
+  return read;
 }
 
 function readShellCommand(tokens, budget) {
   const command = commandStart(tokens);
-  if (!command) return null;
+  if (!command) return { text: null, trap: false };
   const texts = command.text === undefined ? [] : [command.text];
+  const trap = command.trap === true;
   if (SHELL_NAMES.has(command.executable)) {
     const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
     const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue, budget));
     for (const reading of readings) appendAll(texts, reading.texts);
-    if (budget.remaining < 0) return OVERSIZED;
+    if (budget.remaining < 0) return { text: OVERSIZED, trap };
     // Under xargs a shell with no script in any reading runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
     if (command.xargs && !readings.some((reading) => reading.scripted)) texts.push(INPUT_TEXT);
   }
-  return texts.length > 0 ? texts.join('\n') : null;
+  return { text: texts.length > 0 ? texts.join('\n') : null, trap };
 }
 
 // The long options the verdict tests, per subcommand. git takes any unique prefix of a long option (reset --har, clean --f, branch --forc), so a
@@ -1822,8 +1835,13 @@ const NEW_LABELS = new Set([
   LABELS.branchOverwrite,
 ]);
 let skipNewLabels = false;
+// Labels the second detector leaves out because the first detector already found them (a trap target, or a label commandLabels holds).
+let skipLabels = null;
 function isSkipped(label) {
   return skipNewLabels && NEW_LABELS.has(label);
+}
+function isLabelSkipped(label) {
+  return label !== null && skipLabels !== null && skipLabels.has(label);
 }
 
 // topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
@@ -2022,6 +2040,10 @@ export function destructiveCommandTargets(command, cwd) {
     }
     const targets = [];
     const fromFed = new Set();
+    // The commands a trap action runs and the targets they give: a trap action only adds targets and refusals, so its targets never decide the
+    // second detector or hide an oversized text.
+    const trapCommands = new Set();
+    const fromTrap = new Set();
     // The location each nested command runs in: the location of the command whose text holds it. null when that is unknown (a fed text), or when
     // the text moves the directory itself (a cd, pushd or similar): then the target stays uncertain. A text is read in a known directory only when its
     // shell is the command word itself (isDirectShell), the text is not an alias expansion, and no command before it on the line moves the directory.
@@ -2036,19 +2058,22 @@ export function destructiveCommandTargets(command, cwd) {
       if (index < topLevel && movesDirectory(commands[index])) movedBefore = true;
       const runsAt = index < topLevel ? (movedBefore || !scopeKeeps ? null : location) : (origin.get(commands[index]) ?? null);
       const parentFed = fedCommands.has(commands[index]);
+      const parentTrap = trapCommands.has(commands[index]);
       for (const tokens of expandGitAliases(commands[index], own)) {
-        const nestedCommand = shellCommand(tokens);
+        const nested = shellCommandInfo(tokens);
+        const nestedCommand = nested.text;
         if (nestedCommand !== null) {
           if (nestedCommand.includes(OVERSIZED)) {
             oversized = true;
             if (parentFed) fedOversized = true;
           }
           else {
-            const nested = shellCommands(nestedCommand);
-            if (parentFed) for (const nestedFed of nested) fedCommands.add(nestedFed);
+            const commandsToRun = shellCommands(nestedCommand);
+            if (parentFed) for (const nestedFed of commandsToRun) fedCommands.add(nestedFed);
+            if (parentTrap || nested.trap) for (const nestedTrap of commandsToRun) trapCommands.add(nestedTrap);
             const holder = tokens === commands[index] && isDirectShell(tokens) ? runsAt : null;
             const inner =
-              holder === null || nested.some((inside) => {
+              holder === null || commandsToRun.some((inside) => {
                 const moved = moveLocation(holder, inside, grouped);
                 return moved.dir !== holder.dir || moved.uncertain;
               })
@@ -2056,11 +2081,11 @@ export function destructiveCommandTargets(command, cwd) {
                 : holder;
             // A command of the text runs in the directory of the text only after commands that keep it: an eval, a function or a keyword before it does not.
             let keeps = true;
-            for (const inside of nested) {
+            for (const inside of commandsToRun) {
               origin.set(inside, keeps ? inner : null);
               keeps = keeps && closesScope(inside);
             }
-            appendAll(commands, nested);
+            appendAll(commands, commandsToRun);
           }
         }
         // Only the words as written are a command of the command line: the command an alias expands to is not exempt under the team PR flow.
@@ -2075,6 +2100,7 @@ export function destructiveCommandTargets(command, cwd) {
               : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
           targets.push(target);
           if (parentFed) fromFed.add(target);
+          if (parentTrap) fromTrap.add(target);
           break;
         }
       }
@@ -2086,19 +2112,22 @@ export function destructiveCommandTargets(command, cwd) {
     // The targets of the labels dev knows are the ones the second detector does not replace. An oversized text that a shell reads (fedOversized)
     // keeps its reason beside any target, since its commands are unread. Another oversized text keeps its reason only when no own target is known.
     // Only the targets of the command line's own commands decide: a target of a fedTexts command never stops the second detector.
-    const ownKnown = targets.some((target) => !fromFed.has(target) && !NEW_LABELS.has(target.label));
+    const ownKnown = targets.some((target) => !fromFed.has(target) && !fromTrap.has(target) && !NEW_LABELS.has(target.label));
     if (oversized && (fedOversized || !ownKnown)) return [...targets, { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
     // The second detector reads the command line as text, and only when the splitter found no target of a label dev knows: it gives one target, the first label it finds.
-    // With targets of new labels it reads the line without those labels.
+    // With targets of new labels it reads the line without those labels, and without the labels a trap already gave.
     if (!ownKnown) {
       activeBudget = freshBudget();
       const previousSkip = skipNewLabels;
+      const previousSkipLabels = skipLabels;
       skipNewLabels = targets.length > 0;
+      skipLabels = new Set(targets.filter((target) => fromTrap.has(target)).map((target) => target.label));
       let label;
       try {
         label = parsedDestructiveLabel(command, new Set(), assigned, true);
       } finally {
         skipNewLabels = previousSkip;
+        skipLabels = previousSkipLabels;
       }
       if (label) targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
     }
@@ -2270,7 +2299,13 @@ export function commandLabels(command) {
       if (isGhPrMerge(tokens)) add(MERGE_LABEL);
     }
     activeBudget = freshBudget();
-    add(parsedDestructiveLabel(command));
+    const previousSkipLabels = skipLabels;
+    skipLabels = new Set(labels);
+    try {
+      add(parsedDestructiveLabel(command));
+    } finally {
+      skipLabels = previousSkipLabels;
+    }
     return labels;
   } finally {
     activeBudget = previousBudget;
@@ -3335,12 +3370,12 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     const own = ownAssigned(subcommand, assigned);
     for (const words of expandGitAliases(subcommand, own)) {
       const label = destructiveLabel(words, own, topLevel && words === subcommand);
-      if (label) return label;
+      if (label && !isLabelSkipped(label)) return label;
       const nestedCommand = shellCommand(words);
       if (nestedCommand !== null) {
         // The text of an alias is read through aliasTextLabel, which counts the depth of the chain.
         const nestedLabel = words === subcommand ? textLabel(nestedCommand, seen, own) : aliasTextLabel(nestedCommand, seen, own);
-        if (nestedLabel) return nestedLabel;
+        if (nestedLabel && !isLabelSkipped(nestedLabel)) return nestedLabel;
       }
     }
   }
@@ -3354,7 +3389,7 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     budget.remaining -= text.length + JSON.stringify([...child]).length;
     if (budget.remaining < 0) return OVERSIZED_LABEL;
     const label = parsedDestructiveLabel(text, seen, child);
-    if (label) return label;
+    if (label && !isLabelSkipped(label)) return label;
   }
   return null;
 }
