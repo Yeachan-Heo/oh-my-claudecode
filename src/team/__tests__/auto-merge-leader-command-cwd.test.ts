@@ -166,7 +166,7 @@ describe('auto-merge leader command working directory', () => {
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
   });
 
-  async function mergeWithSharedSmudge(readMarker: (marker: string) => string | undefined): Promise<{ sha: string }> {
+  async function mergeWithPrintedPath(printed: string, exists: boolean): Promise<{ sha: string }> {
     const { repoRoot } = config;
     writeFileSync(join(repoRoot, '0-marker.txt'), 'old\n');
     writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
@@ -175,10 +175,9 @@ describe('auto-merge leader command working directory', () => {
     const policy = leaderPolicy();
     git(repoRoot, 'config', '--file', policy, 'filter.shared.clean', 'cat');
     git(repoRoot, 'config', '--file', policy, 'filter.shared.smudge',
-      "cat; cat 0-marker.txt; printf '%s\\n' .git/local");
+      `cat; cat 0-marker.txt; ${printed} .git/local`);
     git(repoRoot, 'config', '--file', policy, 'filter.shared.required', 'true');
-    const marker = readMarker(repoRoot);
-    if (marker !== undefined) writeFileSync(join(repoRoot, '.git', 'local'), marker);
+    if (exists) writeFileSync(join(repoRoot, '.git', 'local'), 'present\n');
     installGitHook('pre-merge-commit', 'grep -qx new 0-marker.txt && grep -qx new data.txt || exit 1');
 
     const worker = fixture.workers[0];
@@ -195,23 +194,39 @@ describe('auto-merge leader command working directory', () => {
     return { sha };
   }
 
-  it('runs a shared smudge filter in the merger when a printed .git path is missing in the leader', async () => {
+  it.each([
+    ["printf '%s\\n'", false],
+    ["printf '%s\\n'", true],
+    ['echo', true],
+  ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
-    const { sha } = await mergeWithSharedSmudge(() => undefined);
+    const { sha } = await mergeWithPrintedPath(printed, exists);
 
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(ancestryStatus(sha)).toBe(0);
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
   });
 
-  it('keeps the leader checkout when a printed .git path exists in the leader', async () => {
-    // The path only appears as printf data, but an existing path cannot be told
-    // apart from one the command uses, so the command runs from the leader.
-    const { sha } = await mergeWithSharedSmudge(() => 'present\n');
+  it.each([
+    ['a printed path another command opens', "cat; printf '%s\\n' .git/extra | xargs cat"],
+    ['a path read by redirection after printf', "cat; printf '%s\\n' private < .git/extra"],
+    ['a log the filter creates', "tee -a .git/filter.log && echo private"],
+  ])('runs a filter with %s from the leader checkout', async (_name, smudge) => {
+    const { repoRoot, leaderBranch } = config;
+    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=opened\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.opened.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.opened.smudge', smudge);
+    git(repoRoot, 'config', '--file', policy, 'filter.opened.required', 'true');
 
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
-    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
-    expect(ancestryStatus(sha)).toBe(1);
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
   });
 
   it('uses git rev-parse --show-toplevel and the Git environment of native Git inside a filter', async () => {

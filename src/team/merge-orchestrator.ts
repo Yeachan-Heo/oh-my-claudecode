@@ -468,37 +468,26 @@ function shellQuotePath(value: string): string {
 }
 
 /**
- * Whether a word in a filter or driver command names a path that counts as a
- * leader-only dependency right now. A missing path is only data or a path the
- * candidate checkout can resolve; an output redirection may create its missing
- * leaf under an existing directory. An existing path that is only printed still
- * counts, because without a shell parser it cannot be told apart from one the
- * command uses.
- */
-function commandPathInLeader(cwd: string, value: string, outputRedirection: boolean): boolean {
-  const privatePath = absoluteLeaderPrivatePath(cwd, value);
-  if (privatePath === undefined && leaderTracksPath(cwd, value)) return false;
-  const resolved = privatePath ?? resolve(cwd, value);
-  return existsSync(resolved) || (outputRedirection && existsSync(dirname(resolved)));
-}
-
-/**
  * Whether a shell command mentions a relative path that exists only in the
  * leader checkout. This is only a yes/no trigger: the command itself is never
- * rewritten.
+ * rewritten. A path that printf or echo only prints is data, so it does not
+ * count. A command with a pipe, a substitution or an output redirection may
+ * pass printed text on to something that opens it, so there every path counts.
  */
 function commandMentionsLeaderPath(cwd: string, command: string): boolean {
   let word = '';
   let started = false;
   let quote = '';
-  let outputTarget = false;
+  let program: string | undefined;
+  const printedTextIsData = !/[|`>]|\$\(|<\(/.test(command);
   const check = (): boolean => {
     if (!started) return false;
-    const found = isLeaderCommandPath(word) && commandPathInLeader(cwd, word, outputTarget);
+    const printed = printedTextIsData && (program === 'printf' || program === 'echo');
+    if (!printed && isLeaderCommandPath(word) && absoluteLeaderTreePath(cwd, word) !== undefined) return true;
+    program ??= word;
     word = '';
     started = false;
-    outputTarget = false;
-    return found;
+    return false;
   };
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
@@ -533,13 +522,11 @@ function commandMentionsLeaderPath(cwd: string, command: string): boolean {
       started = true;
       continue;
     }
-    if (isGitSpace(char)) {
+    if (isGitSpace(char) || ';|&<>()'.includes(char)) {
       if (check()) return true;
-      continue;
-    }
-    if (';|&<>()'.includes(char)) {
-      if (check()) return true;
-      outputTarget = char === '>';
+      // An input redirection is opened by the shell, whatever the program is.
+      if (char === '<') program = '<';
+      else if (!isGitSpace(char) || char === '\n') program = undefined;
       continue;
     }
     if (char === "'" || char === '"') {
