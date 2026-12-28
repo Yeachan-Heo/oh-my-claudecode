@@ -195,6 +195,21 @@ describe('OMC_IMAGE_DOWNSCALE copies and prompt prerequisites', () => {
     expect(completedNames(stateOf(sb) as string)).toEqual(['first.png']);
   });
 
+  it.skipIf(copyOff || process.platform === 'win32')('does not open a recorded source that became a FIFO after the Read was rewritten', () => {
+    const sb = sandbox();
+    const source = join(sb.project, 'src', 'first.png');
+    writeFileSync(source, picture(180));
+    submit(sb, 'ralph fix src/first.png, ok?\n\n## CONTEXT\nRead `src/first.png` and `src/notes.md` before editing.\n');
+
+    const copy = copyOf(preTool(sb, 'Read', { file_path: 'src/first.png' }, DOWNSCALE));
+    expect(existsSync(copy)).toBe(true);
+    rmSync(source);
+    execFileSync('mkfifo', [source]);
+    // Opening a FIFO without a writer blocks, so a hook that opens it runs into the timeout of runScript.
+    postTool(sb, 'Read', { file_path: copy }, DOWNSCALE);
+    expect(completedNames(stateOf(sb) as string)).toEqual([]);
+  }, 60_000);
+
   it.skipIf(copyOff)('keeps no source record in a session without prerequisites', () => {
     const sb = sandbox();
     writeFileSync(join(sb.project, 'src', 'first.png'), picture(180));
