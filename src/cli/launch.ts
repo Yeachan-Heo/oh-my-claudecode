@@ -2241,7 +2241,7 @@ export async function launchCommand(args: string[]): Promise<void> {
     console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
     process.exit(1);
   }
-  // Without --profile the switches of the default settings.json apply to the gate; a --profile launch reads its own folder.
+  // Without a profile folder (no --profile and no sticky profile from `omc profile use`) the switches of the default settings.json apply to the gate. A launch with a profile folder reads no settings from it: the gate sees only the process environment.
   if (headroomEnabled) {
     const headroom = await resolveHeadroomLaunch(profileDir === undefined ? withLoadedSwitches(loaded, process.env) : process.env);
     if (!headroom.ok) {

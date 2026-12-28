@@ -425,7 +425,8 @@ Parse `{{ARGUMENTS}}` to determine:
 
      slug=$(printf '%s' "$issue_title" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | cut -c1-30)
      branch_name="fix/$issue_number-$slug"
-     worktree_path="$HOME/.psm/worktrees/$project_alias/issue-$issue_number"
+     psm_init > /dev/null || return 1
+     worktree_path="$(psm_get_worktree_root)/$project_alias/issue-$issue_number"
      cd "$local_path" || return 1
      git fetch origin main || return 1
      # PSM's own files must not make the new worktree dirty: kill and cleanup keep a dirty worktree.
@@ -471,12 +472,12 @@ Parse `{{ARGUMENTS}}` to determine:
        echo "error|invalid issue number: $issue_number"
        return 1
      fi
-     local worktree_path="$HOME/.psm/worktrees/$project_alias/issue-$issue_number"
+     psm_init > /dev/null || return 1
+     local worktree_path="$(psm_get_worktree_root)/$project_alias/issue-$issue_number"
      if [[ ! -f "$worktree_path/.psm-session.json" ]]; then
        echo "error|missing $worktree_path/.psm-session.json"
        return 1
      fi
-     psm_init > /dev/null || return 1
      local meta="$worktree_path/.psm-session.json"
      psm_add_session "$(jq -r '.id' "$meta")" fix "$(jq -r '.project' "$meta")" "$(jq -r '.ref' "$meta")" \
        "$(jq -r '.branch' "$meta")" "$(jq -r '.base' "$meta")" "$(jq -r '.tmux_session' "$meta")" \
@@ -517,7 +518,8 @@ Parse `{{ARGUMENTS}}` to determine:
      fi
      git check-ref-format "refs/heads/feature/$feature_name" || return 1
      branch_name="feature/$feature_name"
-     worktree_path="$HOME/.psm/worktrees/$project_alias/feat-$feature_name"
+     psm_init > /dev/null || return 1
+     worktree_path="$(psm_get_worktree_root)/$project_alias/feat-$feature_name"
      cd "$local_path" || return 1
      git fetch origin main || return 1
      # -b creates the branch in the new worktree and leaves the local checkout alone.
@@ -543,12 +545,12 @@ Parse `{{ARGUMENTS}}` to determine:
        return 1
      fi
      local branch_name="feature/$feature_name"
-     local worktree_path="$HOME/.psm/worktrees/$project_alias/feat-$feature_name"
+     psm_init > /dev/null || return 1
+     local worktree_path="$(psm_get_worktree_root)/$project_alias/feat-$feature_name"
      if [[ ! -d "$worktree_path" ]]; then
        echo "error|missing worktree $worktree_path; step 2 must create it first"
        return 1
      fi
-     psm_init > /dev/null || return 1
      psm_add_session "${project_alias}:feat-$feature_name" feature "$project_alias" "feat-$feature_name" \
        "$branch_name" main "psm_${project_alias}_feat-$feature_name" "$worktree_path" "$local_path" "{}" github "" \
        || { echo "error|could not register the session in ~/.psm/sessions.json"; return 1; }
@@ -584,7 +586,10 @@ Parse `{{ARGUMENTS}}` to determine:
 
 3. **Check worktrees**:
    ```bash
-   ls -la ~/.psm/worktrees/*/ 2>/dev/null
+   PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/config.sh"
+   psm_init > /dev/null || exit 1
+   ls -la "$(psm_get_worktree_root)"/*/ 2>/dev/null
    ```
 
 4. **Format output**:

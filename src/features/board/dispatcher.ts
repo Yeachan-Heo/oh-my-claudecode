@@ -186,7 +186,7 @@ async function dispatch(options: BoardRunOptions, env: RunEnv): Promise<number> 
   const board = openBoard(options.cwd);
   const { tasks, refused } = await readSnapshot(options.cwd, board);
   if (refused.length > 0) {
-    for (const line of refused) env.warn(`omc board run: refused: ${line}`);
+    for (const line of refused) env.warn(`omc board run: refused: ${terminalText(line)}`);
     return 1;
   }
   if (tasks.length === 0) {
