@@ -291,14 +291,16 @@ describe('own agent definitions in linked subdirectories of .claude/agents', () 
   });
 
   it('a link to an ancestor of the agents directory is not entered: a definition only reachable through it does not count', () => {
-    mkdirSync(join(tmp.dir, 'ancestor-defs'), { recursive: true });
-    writeFileSync(join(tmp.dir, 'ancestor-defs', 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
+    // The link goes to the parent of the agents directory, not to tmp.dir: tmp.dir lies above the test home, so a link to it
+    // is refused as a broad directory, which is another rule.
+    mkdirSync(join(tmp.dir, '.claude', 'ancestor-defs'), { recursive: true });
+    writeFileSync(join(tmp.dir, '.claude', 'ancestor-defs', 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
     mkdirSync(agentsDir(), { recursive: true });
-    symlinkSync(tmp.dir, join(agentsDir(), 'up'), linkType);
+    symlinkSync(join(tmp.dir, '.claude'), join(agentsDir(), 'up'), linkType);
     try {
       expect(modelOf()).toBe('fable');
     } finally {
-      rmSync(join(tmp.dir, 'ancestor-defs'), { recursive: true, force: true });
+      rmSync(join(tmp.dir, '.claude', 'ancestor-defs'), { recursive: true, force: true });
     }
   });
 

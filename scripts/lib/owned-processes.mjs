@@ -72,6 +72,8 @@ export function groupAlive(pid) {
 // running: the process and the one that registered it are alive. orphan: the process lives on, its registering process is gone,
 // or a group leader has ended while another member of its group lives on. gone: the pid no longer holds that process (it ended, or
 // another process has the pid). unknown: an identity cannot be read now or was not recorded, so neither is confirmed.
+// Limit: a group record reads as orphan on the group of its pid, not on its own group. When another group leader took that pid, ended,
+// and its group still has members, the record may read as orphan although its own group has none.
 function classify(record) {
   const current = processStartIdentity(record.pid);
   if (current === 'absent') return record.group && groupAlive(record.pid) ? 'orphan' : 'gone';

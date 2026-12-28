@@ -258,7 +258,9 @@ Parse `{{ARGUMENTS}}` to determine:
 
    psm_review_context() {
      psm_init > /dev/null || return 1
-     worktree_path="$(psm_get_worktree_root)/$project_alias/pr-$pr_number"
+     local worktree_root
+     worktree_root="$(psm_get_worktree_root)" || return 1
+     worktree_path="$worktree_root/$project_alias/pr-$pr_number"
      local created=0
 
      # Stop when the worktree already exists: it may hold the user's work. Only a worktree
@@ -343,7 +345,8 @@ Parse `{{ARGUMENTS}}` to determine:
    source "$PSM_SKILL_DIR/lib/review-trust.sh"
    psm_review_skill_guard 7 || exit 4
    psm_init > /dev/null || exit 1
-   worktree_path="$(psm_get_worktree_root)/$project_alias/pr-$pr_number"
+   worktree_root="$(psm_get_worktree_root)" || exit 1
+   worktree_path="$worktree_root/$project_alias/pr-$pr_number"
    tmux new-session -d -s "psm_${project_alias}_pr-$pr_number" -c "$worktree_path"
    ```
 
@@ -362,7 +365,9 @@ Parse `{{ARGUMENTS}}` to determine:
        echo "error|invalid PR number: $pr_number"
        return 1
      fi
-     local worktree_path="$(psm_get_worktree_root)/$project_alias/pr-$pr_number"
+     local worktree_root
+     worktree_root="$(psm_get_worktree_root)" || return 1
+     local worktree_path="$worktree_root/$project_alias/pr-$pr_number"
      if [[ ! -f "$worktree_path/.psm-session.json" ]]; then
        echo "error|missing $worktree_path/.psm-session.json"
        return 1
@@ -387,7 +392,7 @@ Parse `{{ARGUMENTS}}` to determine:
    To attach: tmux attach -t psm_omc_pr-123   (or: psm attach omc:pr-123)
    ```
 
-   `<worktree root>` is the configured one: `psm_get_worktree_root` prints it (`defaults.worktree_root` in `~/.psm/projects.json`, `~/.psm/worktrees` when unset; a relative value counts from `$HOME`). Print the path it gives, the same one steps 4, 7 and 8 use. Worktrees created earlier under the clone directory by a relative root are not found there: remove each with `git worktree remove <path>`, or set `defaults.worktree_root` to an absolute path where they are. To print it alone:
+   `<worktree root>` is the configured one: `psm_get_worktree_root` prints it (`defaults.worktree_root` in `~/.psm/projects.json`, `~/.psm/worktrees` when unset; a relative value counts from `$HOME`). Print the path it gives, the same one steps 4, 7 and 8 use. Worktrees created earlier under the clone directory by a relative root are not found there: remove each with `git worktree remove <path>`, or set `defaults.worktree_root` to an absolute path where they are. This applies to each clone separately: repeat it for every clone that has worktrees under a relative root. To print it alone:
 
    ```bash
    source "<skill directory>/lib/config.sh" && psm_init >/dev/null && psm_get_worktree_root
@@ -430,7 +435,9 @@ Parse `{{ARGUMENTS}}` to determine:
      slug=$(printf '%s' "$issue_title" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | cut -c1-30)
      branch_name="fix/$issue_number-$slug"
      psm_init > /dev/null || return 1
-     worktree_path="$(psm_get_worktree_root)/$project_alias/issue-$issue_number"
+     local worktree_root
+     worktree_root="$(psm_get_worktree_root)" || return 1
+     worktree_path="$worktree_root/$project_alias/issue-$issue_number"
      cd "$local_path" || return 1
      git fetch origin main || return 1
      # PSM's own files must not make the new worktree dirty: kill and cleanup keep a dirty worktree.
@@ -477,7 +484,9 @@ Parse `{{ARGUMENTS}}` to determine:
        return 1
      fi
      psm_init > /dev/null || return 1
-     local worktree_path="$(psm_get_worktree_root)/$project_alias/issue-$issue_number"
+     local worktree_root
+     worktree_root="$(psm_get_worktree_root)" || return 1
+     local worktree_path="$worktree_root/$project_alias/issue-$issue_number"
      if [[ ! -f "$worktree_path/.psm-session.json" ]]; then
        echo "error|missing $worktree_path/.psm-session.json"
        return 1
@@ -523,7 +532,9 @@ Parse `{{ARGUMENTS}}` to determine:
      git check-ref-format "refs/heads/feature/$feature_name" || return 1
      branch_name="feature/$feature_name"
      psm_init > /dev/null || return 1
-     worktree_path="$(psm_get_worktree_root)/$project_alias/feat-$feature_name"
+     local worktree_root
+     worktree_root="$(psm_get_worktree_root)" || return 1
+     worktree_path="$worktree_root/$project_alias/feat-$feature_name"
      cd "$local_path" || return 1
      git fetch origin main || return 1
      # -b creates the branch in the new worktree and leaves the local checkout alone.
@@ -550,7 +561,9 @@ Parse `{{ARGUMENTS}}` to determine:
      fi
      local branch_name="feature/$feature_name"
      psm_init > /dev/null || return 1
-     local worktree_path="$(psm_get_worktree_root)/$project_alias/feat-$feature_name"
+     local worktree_root
+     worktree_root="$(psm_get_worktree_root)" || return 1
+     local worktree_path="$worktree_root/$project_alias/feat-$feature_name"
      if [[ ! -d "$worktree_path" ]]; then
        echo "error|missing worktree $worktree_path; step 2 must create it first"
        return 1
@@ -593,7 +606,8 @@ Parse `{{ARGUMENTS}}` to determine:
    PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
    source "$PSM_SKILL_DIR/lib/config.sh"
    psm_init > /dev/null || exit 1
-   ls -la "$(psm_get_worktree_root)"/*/ 2>/dev/null
+   worktree_root="$(psm_get_worktree_root)" || exit 1
+   ls -la "$worktree_root"/*/ 2>/dev/null
    ```
 
 4. **Format output**:

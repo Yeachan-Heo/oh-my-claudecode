@@ -645,6 +645,19 @@ run_psm OMC_PSM_PR_CONSENT=1 review o/r#7 false false
 review_ok "read-only with claude and tmux: psm review succeeds"
 check_eq "read-only with claude and tmux: no warning is printed" no "$(grep -qF -- "$READONLY_WARN" "$OUT" && echo yes || echo no)"
 
+new_fork_case readonly-tmux-exists
+: > "$TMUX_STATE"
+run_psm OMC_PSM_PR_CONSENT=1 review o/r#7 false false
+review_ok "read-only with a tmux session that exists: psm review succeeds"
+check_eq "read-only with a tmux session that exists: the warning is printed" yes "$(grep -qF -- "$READONLY_WARN" "$OUT" && echo yes || echo no)"
+check_eq "read-only with a tmux session that exists: claude is not started" no "$(logged '--strict-mcp-config')"
+
+new_fork_case readonly-tmux-not-created
+run_psm TMUX_STATE="${CASE_DIR}/no-such-dir/tmux-state" OMC_PSM_PR_CONSENT=1 review o/r#7 false false
+review_ok "read-only with a tmux session that cannot be created: psm review succeeds"
+check_eq "read-only with a tmux session that cannot be created: the warning is printed" yes "$(grep -qF -- "$READONLY_WARN" "$OUT" && echo yes || echo no)"
+check_eq "read-only with a tmux session that cannot be created: claude is not started" no "$(logged '--strict-mcp-config')"
+
 # --- review, approve, review: the second review recreates the session with the normal arguments ---
 
 new_fork_case approve-cycle

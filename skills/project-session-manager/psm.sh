@@ -224,8 +224,9 @@ psm_render_precheck() {
 psm_consent_prepare_worktree() {
     local local_repo="$1" alias="$2" pr_number="$3" access="$4" head_sha="$5"
     local session_id="${alias}:pr-${pr_number}"
-    local worktree_path session_json registered_access registered_sha registered_tmux
-    worktree_path="$(psm_get_worktree_root)/${alias}/pr-${pr_number}"
+    local worktree_path session_json registered_access registered_sha registered_tmux worktree_root
+    worktree_root="$(psm_get_worktree_root)" || return 1
+    worktree_path="${worktree_root}/${alias}/pr-${pr_number}"
     session_json=$(psm_get_session "$session_id")
 
     if [[ -z "$session_json" ]]; then
@@ -1191,7 +1192,8 @@ cmd_status() {
 
     # Check if we're in a worktree
     local cwd=$(pwd)
-    local worktree_root=$(psm_get_worktree_root)
+    local worktree_root
+    worktree_root=$(psm_get_worktree_root) || return 1
 
     if [[ "$cwd" == "$worktree_root"* ]]; then
         local meta_file="${cwd}/.psm-session.json"

@@ -247,7 +247,7 @@ for mode in required auto tiered requierd; do
     run_block psm-review-context "$case_dir" "$mode"
     assert_equals "switch ${mode}: step 4 exits 4" "4" "$BLOCK_RC"
     assert_contains "switch ${mode}: step 4 gives the step 2 command with the flags" 'bash "<skill directory>/psm.sh" review "<ref>" <no_claude> <no_tmux>' "$BLOCK_OUT"
-    assert_equals "switch ${mode}: step 4 gives no cd form" "no" "$(case "$BLOCK_OUT" in *'(cd '*) echo yes ;; *) echo no ;; esac)"
+    assert_equals "switch ${mode}: step 4 gives no cd form" "no" "$(case "$BLOCK_OUT" in (*'(cd '*) echo yes ;; *) echo no ;; esac)"
     assert_equals "switch ${mode}: step 4 creates no worktree" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
     assert_equals "switch ${mode}: step 4 fetches no PR branch" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
     assert_equals "switch ${mode}: step 4 calls no gh" "no" "$(exists "${case_dir}/gh.log")"
@@ -264,7 +264,7 @@ for mode in required auto tiered requierd; do
     run_block psm-review-send "$case_dir" "$mode"
     assert_equals "switch ${mode}: step 8 exits 4" "4" "$BLOCK_RC"
     assert_contains "switch ${mode}: step 8 gives the step 2 command with the flags" 'bash "<skill directory>/psm.sh" review "<ref>" <no_claude> <no_tmux>' "$BLOCK_OUT"
-    assert_equals "switch ${mode}: step 8 gives no cd form" "no" "$(case "$BLOCK_OUT" in *'(cd '*) echo yes ;; *) echo no ;; esac)"
+    assert_equals "switch ${mode}: step 8 gives no cd form" "no" "$(case "$BLOCK_OUT" in (*'(cd '*) echo yes ;; *) echo no ;; esac)"
     assert_equals "switch ${mode}: step 8 sends no prompt" "no" "$(exists "${case_dir}/tmux.log")"
     assert_equals "switch ${mode}: step 8 starts no claude" "no" "$(exists "${case_dir}/claude.log")"
 done
@@ -628,6 +628,33 @@ out="$(
     echo "rc=${rc}"
 )"
 assert_equals "empty filter value under set -u: psm_relative_filter returns 1 and does not stop the shell" "rc=1" "$out"
+
+i=0
+for filter_cmd in "env -i sh smudge.sh" "env -u VAR sh smudge.sh" "env -i -u VAR sh smudge.sh"; do
+    i=$((i + 1))
+    case_dir="$(new_case "env-option-filter-${i}")"
+    make_pr_repo "$case_dir"
+    git -C "${case_dir}/local" config filter.rel.smudge "$filter_cmd"
+    rc=0
+    out="$(
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_relative_filter "${case_dir}/local"
+    )" || rc=$?
+    assert_equals "filter '${filter_cmd}': the relative script behind env options is refused" "0" "$rc"
+    assert_equals "filter '${filter_cmd}': the refused key is printed" "filter.rel.smudge" "$out"
+done
+
+case_dir="$(new_case "env-option-absolute")"
+make_pr_repo "$case_dir"
+git -C "${case_dir}/local" config filter.rel.smudge "env -i sh /bin/cat"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_relative_filter "${case_dir}/local"
+)" || rc=$?
+assert_equals "filter 'env -i sh /bin/cat': an absolute script behind env options is not a relative filter" "1" "$rc"
 
 echo ""
 echo "=== psm.sh review: #1 from the clone reads example/demo; no_claude decides whether claude is sent ==="

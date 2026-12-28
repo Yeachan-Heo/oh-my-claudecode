@@ -163,7 +163,7 @@ psm_disable_worktree_hooks() {
 # Prints the key of the first smudge or process filter of the clone whose command has a relative path, and returns 0; returns 1
 # when none has. worktree add runs those filters on the PR tree (it skips only the hooks), so a relative command is a file of the PR.
 # A word of the command counts as relative when it has a '/' and does not start with '/' or '~'. A command whose first word
-# is an interpreter (sh, bash, dash, zsh, python, python3, python3.*, node, perl, ruby), after any env and NAME=value words, is also
+# is an interpreter (sh, bash, dash, zsh, python, python3, python3.*, node, perl, ruby), after any env (with its options) and NAME=value words, is also
 # relative when its first argument that is not an option is relative, because the interpreter runs that file.
 # The operand of an option (python3 -c 'code', python3 -m name, node -r name, perl -I dir) counts as that argument on purpose: such a filter can
 # load a file of the PR tree too. python3 -c 'import json' runs a json.py of the PR, because python3 -c looks for modules in the work tree first.
@@ -191,7 +191,17 @@ psm_relative_filter() {
         first=0
         while (( first < ${#words[@]} )); do
             case "${words[first]##*/}" in
-                env|*=*) first=$((first + 1)) ;;
+                env)
+                    first=$((first + 1))
+                    # env options before the command: -u and --unset take a NAME, the others take none.
+                    while (( first < ${#words[@]} )) && [[ "${words[first]}" == -* ]]; do
+                        case "${words[first]}" in
+                            -u|--unset) first=$((first + 2)) ;;
+                            *) first=$((first + 1)) ;;
+                        esac
+                    done
+                    ;;
+                *=*) first=$((first + 1)) ;;
                 *) break ;;
             esac
         done
@@ -227,7 +237,8 @@ psm_create_pr_worktree() {
     local assessed_sha="${5:-}"
     local skip_deps="${6:-0}"
 
-    local worktree_root=$(psm_get_worktree_root)
+    local worktree_root
+    worktree_root=$(psm_get_worktree_root) || return 1
     local worktree_path="${worktree_root}/${alias}/pr-${pr_number}"
 
     # Check if worktree already exists
@@ -307,7 +318,8 @@ psm_create_issue_worktree() {
     local slug="$4"
     local base_branch="${5:-main}"
 
-    local worktree_root=$(psm_get_worktree_root)
+    local worktree_root
+    worktree_root=$(psm_get_worktree_root) || return 1
     local worktree_path="${worktree_root}/${alias}/issue-${issue_number}"
     local branch_name="fix/${issue_number}-${slug}"
 
@@ -356,7 +368,8 @@ psm_create_feature_worktree() {
     local feature_name="$3"
     local base_branch="${4:-main}"
 
-    local worktree_root=$(psm_get_worktree_root)
+    local worktree_root
+    worktree_root=$(psm_get_worktree_root) || return 1
     local safe_name=$(psm_sanitize "$feature_name")
     local worktree_path="${worktree_root}/${alias}/feat-${safe_name}"
     local branch_name="feature/${safe_name}"
@@ -582,7 +595,8 @@ psm_discard_new_worktree() {
 
 # List all PSM worktrees
 psm_list_worktrees() {
-    local worktree_root=$(psm_get_worktree_root)
+    local worktree_root
+    worktree_root=$(psm_get_worktree_root) || return 1
 
     if [[ ! -d "$worktree_root" ]]; then
         return 0

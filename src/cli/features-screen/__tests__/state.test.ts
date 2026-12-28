@@ -345,6 +345,11 @@ const STORED = feature('stored', 'Stored unknown value', { state: 'off', source:
 const SHELL_KNOWN = feature('shellknown', 'Shell known value', { state: 'off', source: 'shell' });
 const NEEDS_STORED = feature('needs-stored', 'Needs the stored value', { group: 'messages', missing: ['Turn on stored first.'] });
 const NEEDS_SHELL = feature('needs-shell', 'Needs the shell value', { group: 'messages', missing: ['Turn on shellknown first.'] });
+const NEEDS_THREE = feature('needs-three', 'Needs three features', {
+  group: 'messages',
+  missing: ['Turn on stored first.', 'Turn on shellknown first.', 'Turn on channel first.'],
+});
+const NEEDS_EARLIER = feature('needs-earlier', 'Needs the earlier value', { group: 'messages', missing: ['Turn on stored first.'] });
 const withFeatures = (...extra: FeatureView[]): PanelModel => sample({ features: [...sample().features, ...extra] });
 
 describe('features screen: collecting changes', () => {
@@ -421,6 +426,24 @@ describe('features screen: collecting changes', () => {
     const driver = new Driver(withFeatures(STORED, NEEDS_STORED)).find('needs-stored').press(' ', 'enter', 'down', 'enter');
     expect(driver.state.pending.get('feature:stored')).toMatchObject({ to: 'on', force: true });
     expect([...driver.state.pending.keys()]).toEqual(['feature:needs-stored', 'feature:stored']);
+  });
+
+  it('goes on with the other needs when the user keeps the value the panel does not know', () => {
+    const driver = new Driver(withFeatures(STORED, SHELL_KNOWN, NEEDS_THREE)).find('needs-three').press(' ', 'enter');
+    expect(driver.text()).toContain('Replace the value of Stored unknown value?');
+    expect(driver.press('enter').text()).toContain('Also turn on Shell known value');
+    expect(driver.press('enter').text()).toContain('Also turn on Channel server');
+    driver.press('enter');
+    expect([...driver.state.pending.keys()]).toEqual(['feature:needs-three', 'feature:shellknown', 'feature:channel']);
+  });
+
+  it('takes a replacement the user agreed to earlier into "Also turn on" without asking again', () => {
+    const driver = new Driver(withFeatures(STORED, NEEDS_EARLIER)).find('stored').press('enter', 'enter', 'enter', 'down', 'enter');
+    expect(driver.state.pending.get('feature:stored')).toMatchObject({ to: 'off', force: true });
+    driver.press('escape').find('needs-earlier').press(' ', 'enter');
+    expect(driver.text()).not.toContain('Replace the value of');
+    expect(driver.state.pending.get('feature:stored')).toMatchObject({ to: 'on', force: true });
+    expect([...driver.state.pending.keys()]).toEqual(['feature:stored', 'feature:needs-earlier']);
   });
 
   it('turns on the needed feature without a question when it holds no value to replace', () => {
