@@ -8,7 +8,7 @@
  */
 
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { findOnPath } from '../../../scripts/lib/browser-detect.mjs';
 import { commandInvocation } from '../../../scripts/lib/windows-shim.mjs';
@@ -142,15 +142,24 @@ function shellOf(env: NodeJS.ProcessEnv, loaded: ReadonlyMap<string, string>): N
   return shell;
 }
 
+/** The real place of a path, as panel.ts `locationOf` reads it: a link to a file is that file. A path that does not exist is itself. */
+function locationOf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 /**
  * The project settings files of the directory the command runs in. In the home directory the shared file is the user's own
- * settings.json, so it is not read as a project file.
+ * settings.json, so it is not read as a project file. The places are compared by their real paths.
  */
 function projectFiles(deps: DiagnoseDeps): Files['project'] {
-  const user = resolve(getClaudeConfigDir(), USER_SETTINGS);
+  const user = locationOf(resolve(getClaudeConfigDir(), USER_SETTINGS));
   return [LOCAL_SETTINGS, SHARED_SETTINGS]
     .map((label) => ({ label, path: resolve(deps.cwd, label) }))
-    .filter((file) => file.path !== user)
+    .filter((file) => locationOf(file.path) !== user)
     .map((file) => ({ label: file.label, obj: jsonObject(file.path) }));
 }
 
@@ -411,7 +420,8 @@ function hookFindings(run: Run): Finding[] {
 function disableToolsFindings(run: Run): Finding[] {
   const disabled = lookupOf(run.files, 'OMC_DISABLE_TOOLS');
   if (disabled === undefined || typeof disabled.value !== 'string') return [];
-  const offItems = disabled.value.split(',').map((item) => item.trim());
+  // The tool registry matches a group name without case (scripts/lib/tool-groups.mjs), so the names are read the same way.
+  const offItems = disabled.value.split(',').map((item) => item.trim().toLowerCase());
   const groups = new Set<string>();
   const sw = run.entry.switch;
   if (sw.kind === 'list' && sw.env === 'OMC_ENABLE_TOOLS') groups.add(sw.item);

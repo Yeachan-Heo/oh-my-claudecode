@@ -264,7 +264,7 @@ const features: FeatureEntry[] = [
     switch: {
       kind: 'manual',
       howTo:
-        'Set accountPool.enabled and accountPool.fallbackOnOutage to true in the provider profile, next to accountPool.fallbackProfile, which must name another defined profile. Without accountPool.enabled no fallback runs. Only POST /v1/messages requests of the main account pool take the fallback.',
+        'Set accountPool.enabled and accountPool.fallbackProfile (the name of another defined profile) in the provider profile. An exhausted account pool then goes to the fallback profile. For a provider outage also set accountPool.fallbackOnOutage to true; that path takes only POST /v1/messages requests of the main account pool. Without accountPool.enabled no fallback runs.',
     },
     whenUnset: OFF,
     effects: [

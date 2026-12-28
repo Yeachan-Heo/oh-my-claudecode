@@ -512,6 +512,37 @@ assert_equals "absolute filter: the worktree function succeeds" "0" "$rc"
 assert_contains "absolute filter: the result is a created record" "created|" "$out"
 
 echo ""
+echo "=== an interpreter that runs a relative script is refused; an ordinary filter is not ==="
+
+for command in "sh smudge.sh" "python3 filter.py"; do
+    case_dir="$(new_case "interpreter-${command// /-}")"
+    make_pr_repo "$case_dir"
+    git -C "${case_dir}/local" config filter.rel.smudge "$command"
+    rc=0
+    out="$(
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/config.sh"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_init >/dev/null
+        psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+    )" || rc=$?
+    assert_equals "interpreter '${command}': the worktree function fails" "1" "$rc"
+    assert_contains "interpreter '${command}': the result is the refusal" "error|A git filter uses a relative path" "$out"
+    assert_equals "interpreter '${command}': no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+done
+
+case_dir="$(new_case "plain-filter")"
+make_pr_repo "$case_dir"
+git -C "${case_dir}/local" config filter.lfs.smudge "git-lfs smudge -- %f"
+rc=0
+(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_relative_filter "${case_dir}/local"
+) > "${case_dir}/out" 2>&1 || rc=$?
+assert_equals "plain filter 'git-lfs smudge -- %f': no relative filter is found" "1" "$rc"
+
+echo ""
 echo "=== psm.sh review: #1 from the clone reads example/demo; no_claude decides whether claude is sent ==="
 
 case_dir="$(new_case "ref-from-clone")"

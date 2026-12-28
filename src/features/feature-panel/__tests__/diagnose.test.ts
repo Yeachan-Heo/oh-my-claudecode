@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -813,6 +813,24 @@ describe('diagnoseFeatureWith', () => {
     });
   });
 
+  it('names a tool group that OMC_DISABLE_TOOLS turns off in capitals, as the tool registry reads it', async () => {
+    const group = feature({
+      id: 'group-ssh',
+      switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'ssh' },
+    });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_DISABLE_TOOLS: 'SSH' }, registry: registryOf([group]) }),
+      'group-ssh',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({
+        message: 'ssh is turned off by OMC_DISABLE_TOOLS in the shell.',
+        nextStep: 'Remove ssh from OMC_DISABLE_TOOLS in the shell.',
+      }),
+    ]);
+  });
+
   it('names a tool group that OMC_DISABLE_TOOLS turns off', async () => {
     const group = feature({
       id: 'group',
@@ -1119,6 +1137,61 @@ describe('diagnoseFeatureWith', () => {
     );
     expect(problems(findings).find((finding) => finding.message.includes('loaded OMC_TEST_SWITCH'))).toBeDefined();
     expect(JSON.stringify(findings)).not.toContain('.claude/settings.json');
+  });
+
+  it.skipIf(process.platform === 'win32')('does not read settings.json of a linked home directory as a project file', async () => {
+    const home = join(root, 'home');
+    const link = join(root, 'home-link');
+    process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');
+    writeJson(join(home, '.claude', 'settings.json'), { env: { OMC_TEST_SWITCH: '1' } });
+    symlinkSync(home, link);
+    const findings = await diagnoseFeatureWith(
+      depsWith({ cwd: link, registry: registryOf([feature({ id: 'linked-home' })]) }),
+      'linked-home',
+      ctxWith({ OMC_TEST_SWITCH: '0' }),
+    );
+    expect(problems(findings).find((finding) => finding.message.includes('loaded OMC_TEST_SWITCH'))).toBeDefined();
+    expect(JSON.stringify(findings)).not.toContain('.claude/settings.json');
+  });
+
+  it.skipIf(process.platform === 'win32')('does not read settings.json of a home directory as a project file through a linked config directory', async () => {
+    const home = join(root, 'home');
+    const link = join(root, 'config-link');
+    mkdirSync(home, { recursive: true });
+    writeJson(join(home, '.claude', 'settings.json'), { env: { OMC_TEST_SWITCH: '1' } });
+    symlinkSync(join(home, '.claude'), link);
+    process.env.CLAUDE_CONFIG_DIR = link;
+    const findings = await diagnoseFeatureWith(
+      depsWith({ cwd: home, registry: registryOf([feature({ id: 'linked-config' })]) }),
+      'linked-config',
+      ctxWith({ OMC_TEST_SWITCH: '0' }),
+    );
+    expect(problems(findings).find((finding) => finding.message.includes('loaded OMC_TEST_SWITCH'))).toBeDefined();
+    expect(JSON.stringify(findings)).not.toContain('.claude/settings.json');
+  });
+
+  it('does not judge a vision model of a profile that extends a catalog and has no model id, which loadProfile rejects', async () => {
+    const file = join(root, 'providers.jsonc');
+    writeJson(file, {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          extends: 'catalog:acme',
+          models: { sonnet: { id: 'acme-large' } },
+          extraModels: { v: { id: 'acme-text', vision: false } },
+        },
+      },
+    });
+    const vision = feature({ id: 'vision-profile', needs: [{ kind: 'check', name: 'vision-model' }] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_PROVIDER_PROFILES_FILE: file }, registry: registryOf([vision]) }),
+      'vision-profile',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([]);
+    expect(findings).toContainEqual(
+      expect.objectContaining({ status: 'unknown', message: 'Not checked by the panel: Fix the provider profiles file.' }),
+    );
   });
 
   it('gives every problem a next step across the real registry', async () => {

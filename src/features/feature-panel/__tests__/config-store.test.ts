@@ -157,6 +157,33 @@ describe('config-store', () => {
     expect(readConfigKey('omc-config', 'nested.only')).toEqual({ ok: true, present: false });
   });
 
+  it('removes the only key of an object with a trailing comma on the same line, comma included', () => {
+    const file = fileOf('omc-jsonc');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '{ "only": true, }\n');
+
+    expect(removeConfigKey('omc-jsonc', 'only', { present: true, value: true }).status).toBe('changed');
+    expect(readFileSync(file, 'utf8')).toBe('{  }\n');
+  });
+
+  it('removes the only key of an object without a comma and keeps the braces on their lines', () => {
+    const file = fileOf('omc-jsonc');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '{\n  "only": true\n}\n');
+
+    expect(removeConfigKey('omc-jsonc', 'only', { present: true, value: true }).status).toBe('changed');
+    expect(readFileSync(file, 'utf8')).toBe('{\n}\n');
+  });
+
+  it('removes the only key with a trailing comma from a CRLF file and keeps the CRLF line ends', () => {
+    const file = fileOf('omc-jsonc');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '{\r\n  "only": true,\r\n}\r\n');
+
+    expect(removeConfigKey('omc-jsonc', 'only', { present: true, value: true }).status).toBe('changed');
+    expect(readFileSync(file, 'utf8')).toBe('{\r\n}\r\n');
+  });
+
   it('removes a key that has a trailing comma and leaves valid JSON', () => {
     const file = fileOf('omc-jsonc');
     mkdirSync(dirname(file), { recursive: true });
