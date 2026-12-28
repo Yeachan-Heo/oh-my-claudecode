@@ -111,6 +111,24 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(result.stderr).toContain('blocked "git alias to inspect"');
   });
 
+  // A DEBUG action runs before each later command, and a signal can arrive before it, so either changes the variable git reads.
+  it.each([
+    'trap X=reset DEBUG',
+    "trap 'X=reset' DEBUG",
+    "builtin trap 'eval X=reset' DEBUG",
+    'trap -- X=reset EXIT USR1',
+  ])('refuses an alias from a variable that %s can change first', (trap) => {
+    const command = `export X=status; ${trap}; git --config-env=alias.x=X x --hard`;
+    const refused = runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root);
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('blocked "git alias to inspect"');
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, dirtyRepo()).status).toBe(2);
+  });
+
+  it.each(['trap X=reset EXIT', "trap 'Y=reset' DEBUG"])('allows the alias when %s cannot change its variable first', (trap) => {
+    expect(runGuard(`export X=status; ${trap}; git --config-env=alias.x=X x`, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(0);
+  });
+
   it('never hides a discard label the same line gives without the trap', () => {
     const pairs = [
       ['git reset --hard>/dev/null', "trap 'git push' EXIT; git reset --hard>/dev/null"],
