@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, rm, writeFile, readFile, access, readdir } from 'fs/promises';
+import { appendFile, mkdtemp, mkdir, rm, writeFile, readFile, access, readdir } from 'fs/promises';
 import * as fsPromises from 'fs/promises';
 import { createHash } from 'crypto';
 import { join } from 'path';
@@ -1102,6 +1102,50 @@ describe('runtime-v2 role routing — processCliWorkerVerdicts (AC-7)', () => {
       .toMatch(/^[a-f0-9]{64}$/);
     const events = (await readFile(eventPath, 'utf-8'))
       .trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    expect(events.filter(event => event.reason === 'cli_worker_verdict_transition_failed:worker-1:1:lease_expired'))
+      .toHaveLength(1);
+  });
+
+  it('deduplicates the transition failure event across a restart when the event log has a malformed trailing line', async () => {
+    cwd = await mkdtempFixture('omc-runtime-routing-cursor-transition-marker-retry-');
+    const { outputFile, taskPath, instanceId } = await bootstrap({
+      verdict: 'approve',
+      paneAlive: true,
+      workerCli: 'cursor',
+      verdictRole: 'critic',
+      expiredLease: true,
+    });
+
+    const { processCliWorkerVerdicts } = await import('../runtime-v2.js');
+    const results = await processCliWorkerVerdicts('role-routing-team', cwd, instanceId);
+
+    expect(results[0]).toMatchObject({
+      status: 'skipped',
+      taskId: '1',
+      verdict: 'approve',
+      reason: 'lease_expired',
+    });
+    expect(JSON.parse(await readFile(taskPath, 'utf-8'))).toMatchObject({
+      status: 'in_progress',
+      version: 1,
+    });
+    await expect(access(outputFile)).rejects.toThrow();
+    await expect(access(outputFile + '.processing')).resolves.toBeUndefined();
+    const eventPath = absPath(cwd, TeamPaths.events('role-routing-team'));
+    await appendFile(eventPath, '{malformed trailing event\n', 'utf-8');
+
+    vi.resetModules();
+    const { processCliWorkerVerdicts: retryProcess } = await import('../runtime-v2.js');
+    expect(await retryProcess('role-routing-team', cwd, instanceId)).toMatchObject([{
+      status: 'skipped',
+      reason: 'lease_expired',
+    }]);
+    const marker = (await readFile(outputFile + '.transition-failure', 'utf-8')).trim();
+    expect(marker).toMatch(/^[a-f0-9]{64}$/);
+    const events = (await readFile(eventPath, 'utf-8'))
+      .trim().split('\n').filter(Boolean).flatMap(line => {
+        try { return [JSON.parse(line)]; } catch { return []; }
+      });
     expect(events.filter(event => event.reason === 'cli_worker_verdict_transition_failed:worker-1:1:lease_expired'))
       .toHaveLength(1);
   });
