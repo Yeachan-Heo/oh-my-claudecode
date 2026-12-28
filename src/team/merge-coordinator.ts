@@ -330,7 +330,11 @@ export function checkMergeConflicts(
   try {
     execFileSync(
       'git', [...mergeConfigArgs(repoRoot, mergeConfig), 'merge-tree', '--write-tree', baseBranch, workerBranch],
-      { cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+      {
+        cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        // Stable English CONFLICT lines for the parser below, whatever locale Git reports in.
+        env: { ...process.env, LC_ALL: 'C' },
+      }
     );
     // Exit code 0 means no conflicts
     return [];
@@ -392,7 +396,9 @@ interface PinnedMergeTarget {
  * Create a temporary hooks directory whose wrappers forward every configured
  * hook except `post-merge` to the hook resolved for the checkout Git runs it
  * in. Callers that ran post-merge separately install it with
- * `-c core.hooksPath=<dir>` and remove the directory when done.
+ * `-c core.hooksPath=<dir>` and `-c hook.post-merge.enabled=false` (which
+ * suppresses only the post-merge event for config-defined hooks in newer Git)
+ * and remove the directory when done.
  */
 export function createPostMergeSuppressedHookDir(): string {
   const hooksDir = mkdtempSync(join(tmpdir(), 'omc-merge-hooks-'));
@@ -514,7 +520,12 @@ export function mergeWorkerBranch(
       ...(target?.mergeConfig ?? []),
       ...(target?.mergeOptions ? [`branch.HEAD.mergeOptions=${target.mergeOptions}`] : []),
     ]);
-    if (candidateHooks) mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
+    if (candidateHooks) {
+      mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
+      // Config-defined hooks (hook.<name>.event) are not under core.hooksPath.
+      // Disable only their post-merge event so other events still run.
+      mergeConfig.push('-c', 'hook.post-merge.enabled=false');
+    }
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true,
       maxBuffer: GIT_MERGE_OUTPUT_LIMIT,

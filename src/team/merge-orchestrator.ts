@@ -127,6 +127,7 @@ export interface OrchestratorHandle {
 
 interface PersistedState {
   lastShas: Record<string, string>;
+  baseShas?: Record<string, string>;
   service?: { generation: number; attemptId: string };
   pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
 }
@@ -603,15 +604,20 @@ function gitErrorText(err: unknown): string {
 /**
  * Git gained `git hook` in 2.36. Probe the command itself so a hook that
  * fails with its own "is not a git command" diagnostic is not mistaken for
- * an unsupported Git and executed a second time.
+ * an unsupported Git and executed a second time. Run only this probe in the
+ * C locale so the probe's English diagnostic is independent of the user's
+ * Git messages; the hook itself runs with the inherited environment.
  */
 function supportsGitHookCommand(cwd: string, configArgs: string[]): boolean {
+  const probeEnv: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C', LC_MESSAGES: 'C' };
+  delete probeEnv.LANGUAGE;
   try {
     execFileSync('git', [...configArgs, 'hook', '-h'], {
       cwd,
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
+      env: probeEnv,
     });
     return true;
   } catch (err) {
@@ -630,17 +636,12 @@ function supportsGitHookCommand(cwd: string, configArgs: string[]): boolean {
 function runHook(cwd: string, hookName: string, hookArgs: string[], settings: string[]): void {
   const configArgs = mergeConfigArgs(cwd, settings);
   if (supportsGitHookCommand(cwd, configArgs)) {
-    try {
-      execFileSync('git', [...configArgs, 'hook', 'run', hookName, '--', ...hookArgs], {
-        cwd,
-        encoding: 'utf-8',
-        stdio: 'pipe',
-        windowsHide: true,
-      });
-    } catch (err) {
-      if (isMissingHookError(err, hookName)) return;
-      throw err;
-    }
+    execFileSync('git', [...configArgs, 'hook', 'run', '--ignore-missing', hookName, '--', ...hookArgs], {
+      cwd,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    });
     return;
   }
   // Native Git supplies the repository-local hook environment. This is the
@@ -676,15 +677,6 @@ function runHook(cwd: string, hookName: string, hookArgs: string[], settings: st
   } else {
     execFileSync(hookPath, hookArgs, { cwd, stdio: 'pipe', windowsHide: true, env });
   }
-}
-
-function isMissingHookError(err: unknown, hookName: string): boolean {
-  const output = [
-    String((err as { stdout?: unknown }).stdout ?? ''),
-    String((err as { stderr?: unknown }).stderr ?? ''),
-    err instanceof Error ? err.message : '',
-  ].join('\n');
-  return output.includes(`cannot find a hook named ${hookName}`);
 }
 
 function runPostMergeHook(cwd: string, settings: string[]): void {
@@ -737,6 +729,9 @@ function fastForwardLeaderWorktree(
     if (suppressHooks) {
       suppressedHooks = createPostMergeSuppressedHookDir();
       hookArgs.push('-c', `core.hooksPath=${suppressedHooks}`);
+      // Config-defined hooks (hook.<name>.event) ignore core.hooksPath.
+      // Disable only their post-merge event so other events still run.
+      hookArgs.push('-c', 'hook.post-merge.enabled=false');
     }
     before = leaderCheckoutState(leaderWt);
     gitOutput(leaderWt, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
@@ -942,6 +937,8 @@ export async function startMergeOrchestrator(
   // Registration writes state one worker at a time. Keep pending publications
   // independently so registering a receiver first cannot erase the sender.
   const pendingFanOut = new Map<string, PendingPublication>();
+  // Verified receiver bases survive a restart while their publication is pending.
+  const workerBaseShas = new Map<string, string>();
   if (existsSync(persistedPath)) {
     try {
       const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
@@ -955,6 +952,17 @@ export async function startMergeOrchestrator(
             )) pendingFanOut.set(name, tips);
         }
       }
+      if (saved.baseShas && typeof saved.baseShas === 'object' && !Array.isArray(saved.baseShas)) {
+        const pendingReceivers = new Set<string>();
+        for (const publication of pendingFanOut.values()) {
+          for (const name of Object.keys(publication.receiverBases ?? {})) pendingReceivers.add(name);
+        }
+        for (const [name, sha] of Object.entries(saved.baseShas)) {
+          if (pendingReceivers.has(name) && typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
+            workerBaseShas.set(name, sha);
+          }
+        }
+      }
     } catch {
       // Missing or unreadable state cannot establish a pending publication.
     }
@@ -966,10 +974,18 @@ export async function startMergeOrchestrator(
   let pollCycleCount = 0;
 
   function persistState(): void {
+    const pendingReceivers = new Set<string>();
+    for (const publication of pendingFanOut.values()) {
+      for (const name of Object.keys(publication.receiverBases ?? {})) pendingReceivers.add(name);
+    }
+    const baseShas = Object.fromEntries(
+      Array.from(workerBaseShas).filter(([name]) => pendingReceivers.has(name)),
+    );
     const payload: PersistedState = {
       lastShas: Object.fromEntries(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
       ),
+      ...(Object.keys(baseShas).length ? { baseShas } : {}),
       ...(service ? { service } : {}),
       ...(pendingFanOut.size ? {
         pendingFanOut: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(pendingFanOut) },
@@ -1118,7 +1134,7 @@ export async function startMergeOrchestrator(
   ): 'integrated' | 'inherited' | 'eligible' | 'unknown' {
     const { workerSha, leaderSha } = tips;
     if (isAncestor(workerSha, leaderSha)) {
-      entry.baseSha = workerSha;
+      setWorkerBase(entry, workerSha);
       entry.consecutiveFailures = 0;
       entry.publicationBlocker = undefined;
       return 'integrated';
@@ -1126,7 +1142,7 @@ export async function startMergeOrchestrator(
     if (isInheritedTip(entry, workerSha)) return 'inherited';
     const baseSha = freshWorktreeBaseSha ?? entry.baseSha;
     if (baseSha && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
-      entry.baseSha = baseSha;
+      setWorkerBase(entry, baseSha);
       return 'eligible';
     }
     return 'unknown';
@@ -1150,6 +1166,23 @@ export async function startMergeOrchestrator(
   function forgetReceiverBase(trackedBases: Record<string, string> | undefined, workerName: string): void {
     if (!trackedBases || !(workerName in trackedBases)) return;
     delete trackedBases[workerName];
+    persistState();
+  }
+
+  function setWorkerBase(entry: WorkerEntry, baseSha: string | undefined): void {
+    entry.baseSha = baseSha;
+    if (!baseSha) return;
+    const known = workerBaseShas.get(entry.workerName);
+    if (known === baseSha) return;
+    if (known) {
+      try {
+        // Never move the remembered verified base back to an older commit.
+        if (isAncestor(baseSha, known)) return;
+      } catch {
+        // Let the verified base replace an unreadable one.
+      }
+    }
+    workerBaseShas.set(entry.workerName, baseSha);
     persistState();
   }
 
@@ -1219,10 +1252,9 @@ export async function startMergeOrchestrator(
         if (other.rebase || isHookPaused(wtPath)) continue;
 
         const tips = readTips(other);
-        let status = workerStatus(other, tips, other.baseSha ?? savedBase);
-        if (status === 'unknown' && savedBase && other.baseSha && other.baseSha !== savedBase) {
-          status = workerStatus(other, tips, savedBase);
-        }
+        // An unknown receiver base is never rescued with an older saved base: if the leader was reset
+        // after the newer base was published, rebasing from the older one would replay removed work.
+        const status = workerStatus(other, tips, other.baseSha ?? savedBase);
         if (status === 'unknown' && savedBase) {
           if (other.baseSha === savedBase) other.baseSha = undefined;
           resetFanOutRetry(other.workerName);
@@ -1299,7 +1331,7 @@ export async function startMergeOrchestrator(
         other.baseSha = undefined;
         const rebased = readTips(other);
         if (rebased.leaderSha === tips.leaderSha && isAncestor(tips.leaderSha, rebased.workerSha)) {
-          other.baseSha = tips.leaderSha;
+          setWorkerBase(other, tips.leaderSha);
           other.rebaseBaseSha = tips.leaderSha;
         }
         resetFanOutRetry(other.workerName);
@@ -1402,7 +1434,7 @@ export async function startMergeOrchestrator(
     const pending = pendingFanOut.get(entry.workerName);
     const retrying = tips === pending;
     // On retry, preserve newer bases and leave unrelated tips unknown after restart.
-    if (!retrying || (!entry.baseSha && entry.lastObservedSha === tips.workerSha)) entry.baseSha = tips.workerSha;
+    if (!retrying || (!entry.baseSha && entry.lastObservedSha === tips.workerSha)) setWorkerBase(entry, tips.workerSha);
     entry.consecutiveFailures = 0;
     entry.publicationBlocker = undefined;
     if (retrying && deadline === undefined) {
@@ -1425,7 +1457,7 @@ export async function startMergeOrchestrator(
       const current = readTips(entry);
       observeTip(entry, current.workerSha);
       if (!isAncestor(current.workerSha, current.leaderSha)) return 'worker-base-unknown';
-      entry.baseSha = current.workerSha;
+      setWorkerBase(entry, current.workerSha);
     } else if (!retrying) {
       await fanOutRebase(entry.workerName, undefined, cycle);
       const currentPending = pendingFanOut.get(entry.workerName);
@@ -1717,7 +1749,7 @@ export async function startMergeOrchestrator(
       entry.baseSha = undefined;
       try {
         if (rebase.onto && isAncestor(rebase.onto, workerSha)) {
-          entry.baseSha = rebase.onto;
+          setWorkerBase(entry, rebase.onto);
           entry.rebaseBaseSha = rebase.onto;
         }
       } catch {
@@ -1794,6 +1826,8 @@ export async function startMergeOrchestrator(
         lastObservedSha: '',
         consecutiveFailures: 0,
       };
+      const knownBase = workerBaseShas.get(workerName);
+      if (knownBase) entry.baseSha = knownBase;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
         const rebaseDir = rebaseStateDir(workerWorktreePath);
@@ -1803,11 +1837,20 @@ export async function startMergeOrchestrator(
           if (freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
           adoptRebase(entry, rebaseDir);
         } else {
+          let startupBase = freshWorktreeBaseSha;
+          if (freshWorktreeBaseSha && knownBase) {
+            try {
+              // Prefer the remembered verified base when the startup metadata is older than it.
+              if (isAncestor(freshWorktreeBaseSha, knownBase)) startupBase = undefined;
+            } catch {
+              // A failed comparison keeps the startup base, which workerStatus verifies anyway.
+            }
+          }
           const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
           const status = workerStatus(
             entry,
             { workerSha: entry.lastObservedSha, leaderSha },
-            freshWorktreeBaseSha,
+            startupBase,
           );
           // Leave any eligible work observed during registration for the first poll.
           if (status !== 'eligible') entry.lastCheckedLeaderSha = leaderSha;
@@ -1825,7 +1868,8 @@ export async function startMergeOrchestrator(
       for (const pending of pendingFanOut.values()) {
         if (pending.receiverBases) delete pending.receiverBases[workerName];
       }
-      if (workers.delete(workerName)) persistState();
+      const hadBase = workerBaseShas.delete(workerName);
+      if (workers.delete(workerName) || hadBase) persistState();
     },
 
     setPaused(value: boolean): void {
