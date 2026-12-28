@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 // @ts-expect-error the script module has no type declarations
-import { destructiveCommandTargets } from '../../scripts/git-guardrails.mjs';
+import { deliveryTargets, destructiveCommandTargets } from '../../scripts/git-guardrails.mjs';
 
 const REPO_ROOT = resolve(__dirname, '..', '..');
 const GUARD = resolve(REPO_ROOT, 'scripts', 'git-guardrails.mjs');
@@ -199,6 +199,14 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
   ])('reads %s in an EXIT action', (_name, reader, status) => {
     const command = `export X=status\ntrap '${reader} <<E\nX=reset\nE\n' EXIT\ngit --config-env=alias.x=X x`;
     expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(status);
+  });
+
+  it.each([
+    ["sub=push; trap 'p=git' DEBUG; $p $sub origin main", 'push'],
+    ["sub=push; q=git; trap 'p=$q' DEBUG; $p $sub origin main", 'push'],
+    ["sub=merge; trap 'p=gh' DEBUG; $p pr $sub 1", 'merge'],
+  ])('reads the program a trap action assigns in the delivery check: %s', (command, kind) => {
+    expect(deliveryTargets(command, root).map((target: { stage: string }) => target.stage)).toEqual([kind]);
   });
 
   it('never hides a discard label the same line gives without the trap', () => {

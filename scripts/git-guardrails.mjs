@@ -1199,21 +1199,27 @@ function assignedValues(commands, inherited = new Map()) {
       if (!values.includes(known)) assign(name, [...values, known]);
     }
   }
-  // Whether a handler ran before the git command is not known, so its value is stored as unknown, like an append.
-  for (const name of new Set(handlerAssignedNames(commands))) assign(name, [...(assigned.get(name) ?? []), UNDECODED]);
+  // Whether a handler ran before the git command is not known, so its value is stored as unknown, like an append. The values it names are kept as well:
+  // the delivery check reads them for the program a variable may hold (programReadings).
+  const handled = new Map();
+  for (const { name, value } of handlerAssignments(commands)) {
+    if (!handled.has(name)) handled.set(name, new Set([UNDECODED]));
+    handled.get(name).add(value);
+  }
+  for (const [name, values] of handled) assign(name, [...new Set([...(assigned.get(name) ?? []), ...values])]);
   if (writesConfigSource(commands)) assign(CONFIG_WRITTEN, ['']);
   return assigned;
 }
 
-// The variables that a trap action assigns. A DEBUG action runs before each command after it, and a signal can arrive at any time. An EXIT action runs last,
+// The assignments of a trap action. A DEBUG action runs before each command after it, and a signal can arrive at any time. An EXIT action runs last,
 // but its own commands and every other handler read what it assigns, so it counts as well. A here-document body is data, unless the action sources it.
-function handlerAssignedNames(commands) {
+function handlerAssignments(commands) {
   const previousBudget = activeBudget;
   activeBudget = freshBudget();
   try {
     return commands.flatMap((words) => {
       const command = commandStart(words);
-      return command?.trap ? actionCommands(command.text).flatMap(assigningWords).map((word) => assignmentOf(word).name) : [];
+      return command?.trap ? actionCommands(command.text).flatMap(assigningWords).map(assignmentOf) : [];
     });
   } finally {
     activeBudget = previousBudget;
