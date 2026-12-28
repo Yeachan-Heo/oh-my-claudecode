@@ -75,6 +75,12 @@ export declare function recordMissionAgentStop(directory: string, input: Mission
  * Used by readers that have no session ids to aggregate.
  */
 export declare function discoverTeamMissionBoardState(directory: string, rawConfig?: MissionBoardConfig): MissionBoardState;
+/**
+ * The board of one session (its persisted state merged with the team missions), read only: nothing is written.
+ * Readers such as the live board and `omc mission-board` use this, so they never race the hook writers.
+ */
+export declare function readMissionBoardView(directory: string, rawConfig?: MissionBoardConfig, sessionId?: string): MissionBoardState;
+/** The board view of one session, written to its persisted state (used by the hud). */
 export declare function refreshMissionBoardState(directory: string, rawConfig?: MissionBoardConfig, sessionId?: string): MissionBoardState;
 /**
  * List session ids that have a persisted mission board state, newest first.

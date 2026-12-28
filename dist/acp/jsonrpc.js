@@ -8,6 +8,15 @@ export class AcpError extends Error {
         this.name = 'AcpError';
     }
 }
+/** A handler failure that answers the request with this JSON-RPC error code (for example -32601). */
+export class JsonRpcError extends Error {
+    code;
+    constructor(code, message) {
+        super(message);
+        this.code = code;
+        this.name = 'JsonRpcError';
+    }
+}
 /**
  * Limit for one incoming message, from OMC_ACP_MAX_MESSAGE_BYTES (default 64 MiB). 0 disables the limit.
  */
@@ -73,6 +82,7 @@ export class JsonRpcPeer {
         for (const entry of this.pending.values())
             entry.reject(error);
         this.pending.clear();
+        this.handlers.onFatal?.(error);
     }
     write(message) {
         this.output.write(`${JSON.stringify(message)}\n`);
@@ -125,7 +135,7 @@ export class JsonRpcPeer {
         }
         const { id, method, params } = message;
         if (typeof method === 'string' && (typeof id === 'number' || typeof id === 'string')) {
-            Promise.resolve().then(() => this.handlers.onRequest(method, params, id)).then((result) => this.respond(id, result), (error) => this.respondError(id, -32603, error instanceof Error ? error.message : String(error)));
+            Promise.resolve().then(() => this.handlers.onRequest(method, params, id)).then((result) => this.respond(id, result), (error) => this.respondError(id, error instanceof JsonRpcError ? error.code : -32603, error instanceof Error ? error.message : String(error)));
             return;
         }
         if (typeof method === 'string') {

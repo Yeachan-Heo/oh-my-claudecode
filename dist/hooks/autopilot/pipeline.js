@@ -296,6 +296,9 @@ export function getCurrentStageAdapter(tracking) {
         return null;
     }
     const currentStage = stages[currentStageIndex];
+    if (currentStage.status === "failed") {
+        return null;
+    }
     if (currentStage.status === "skipped" || currentStage.status === "complete") {
         // Find next active stage
         return getNextStageAdapter(tracking);
@@ -342,6 +345,9 @@ export function advanceStage(directory, sessionId) {
         return { adapter: null, phase: "complete" };
     }
     const currentStage = stages[currentStageIndex];
+    if (currentStage.status === "failed") {
+        return { adapter: null, phase: "failed" };
+    }
     if (currentStage.status !== "active") {
         return {
             adapter: getCurrentStageAdapter(tracking),
@@ -427,11 +433,7 @@ export function incrementStageIteration(directory, sessionId) {
  * Get the completion signal expected for the current pipeline stage.
  */
 export function getCurrentCompletionSignal(tracking) {
-    const { stages, currentStageIndex } = tracking;
-    if (currentStageIndex < 0 || currentStageIndex >= stages.length)
-        return null;
-    const adapter = getAdapterById(stages[currentStageIndex].id);
-    return adapter?.completionSignal ?? null;
+    return getCurrentStageAdapter(tracking)?.completionSignal ?? null;
 }
 /**
  * Map from all pipeline completion signals to their stage IDs.
@@ -516,7 +518,8 @@ export function getPipelineStatus(tracking) {
     const activeStages = tracking.stages.filter((s) => s.status !== "skipped");
     const completedCount = completed.length;
     const totalActive = activeStages.length;
-    const isComplete = current === null && pending.length === 0;
+    const hasFailed = tracking.stages.some((s) => s.status === "failed");
+    const isComplete = !hasFailed && current === null && pending.length === 0;
     const progress = `${completedCount}/${totalActive} stages`;
     return {
         currentStage: current,

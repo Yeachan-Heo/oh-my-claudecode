@@ -93,6 +93,13 @@ export function formatSessionEnd(payload) {
     return lines.join("\n");
 }
 /**
+ * The reply goes into a code block: Telegram parses the message as Markdown and rejects an unmatched _, * or ` (HTTP 400),
+ * and a ``` inside the reply would close the block early. The replacement keeps the length of the text.
+ */
+function fenceSafe(text) {
+    return text.replace(/`{3}/g, "'''");
+}
+/**
  * Format session-idle notification message.
  * Sent when Claude stops and no persistent mode is blocking (truly idle).
  */
@@ -105,6 +112,9 @@ export function formatSessionIdle(payload) {
     }
     if (payload.modesUsed && payload.modesUsed.length > 0) {
         lines.push(`**Modes:** ${payload.modesUsed.join(", ")}`);
+    }
+    if (payload.lastAssistantMessage) {
+        lines.push("", "**Last reply:**", "```", fenceSafe(payload.lastAssistantMessage), "```");
     }
     appendTmuxTail(lines, payload);
     lines.push("");
@@ -156,7 +166,10 @@ const GENERIC_HOOK_FAILURE_PROSE_RE = /^The Bash output indicates (?:a )?(?:comm
 const ISSUE_PROMPT_NOISE_RE = /^(?:fix|review|investigate|analyze|search|find|look\s+for|debug|harden)\b.*\b(?:issue|pr)\s*#\d+\b.*\b(?:error|errors?|fail(?:ed|ure|ures)?|conflict|conflicts)\b/i;
 const PERMISSION_DENIED_SCAN_LINE_RE = /^(?:find|grep|rg): .*permission denied$/i;
 const CLEAN_DIAGNOSTIC_QUERY_RE = /^(?:[$❯>#]\s*)?(?:rg|ripgrep|grep)\b.*\b(?:severity\s*[:=]\s*["']?error["']?|diagnostic(?:s)?|lsp_diagnostics(?:_directory)?)\b/i;
-const JSONISH_LINE_RE = /^(?:[{[]|"(?:[^"\\]|\\.)+"\s*:|'(?:[^'\\]|\\.)+'\s*:)/;
+// A line opening with "[" is a log tag (e.g. "[ERROR] ...") when "[" is followed by a bracketed
+// token with no JSON punctuation; every other "{" or "[" opening, including a wrapped fragment
+// with no closing bracket, is treated as JSON.
+const JSONISH_LINE_RE = /^(?:\{|\[(?![^\]"'{}\[,]+\])|"(?:[^"\\]|\\.)+"\s*:|'(?:[^'\\]|\\.)+'\s*:)/;
 const REQUEST_RESPONSE_LITERAL_RE = /^(?:payload|request|response|input|output|args|params|body|mcp)\s*[:=]\s*[{[]/i;
 const CODE_LITERAL_PREFIX_RE = /^(?:[+-]\s*(?:[{[]|"(?:[^"\\]|\\.)+"\s*:|'(?:[^'\\]|\\.)+'\s*:|(?:const|let|var|return|throw|if|await|expect|mock|vi\.)\b|[A-Za-z_$][\w$-]*\s*:)|(?:const|let|var|return|throw|if|await|expect|mock|vi\.)\b)/;
 /** Default maximum number of meaningful lines to include in a notification.
@@ -205,7 +218,7 @@ function looksLikeStructuredAlertLiteral(line) {
     const trimmed = line.trim();
     if (!STRUCTURED_ALERT_KEYWORD_RE.test(trimmed))
         return false;
-    if (/^(?:\{.*\}|\[.*\])$/.test(trimmed) && /["'{\[\]}:,]/.test(trimmed))
+    if (/^(?:\{.*\}|\[.*\])$/.test(trimmed) && JSONISH_LINE_RE.test(trimmed) && /["'{\[\]}:,]/.test(trimmed))
         return true;
     if (JSONISH_LINE_RE.test(trimmed))
         return true;
@@ -301,7 +314,7 @@ export function parseTmuxTail(raw, maxLines = DEFAULT_MAX_TAIL_LINES) {
         if (looksLikeStructuredAlertLiteral(trimmed))
             continue;
         // Alphanumeric density check: drop lines mostly composed of special characters
-        const alnumCount = (trimmed.match(/[a-zA-Z0-9]/g) || []).length;
+        const alnumCount = (trimmed.match(/[\p{L}\p{N}]/gu) || []).length;
         if (trimmed.length >= 8 && alnumCount / trimmed.length < MIN_ALNUM_RATIO)
             continue;
         meaningful.push(stripped.trimEnd());

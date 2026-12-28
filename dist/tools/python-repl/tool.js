@@ -16,13 +16,19 @@ import { z } from 'zod';
 import { validatePathSegment } from './paths.js';
 import { SessionLock, LockTimeoutError } from './session-lock.js';
 import { sendSocketRequest, SocketConnectionError, SocketTimeoutError, JsonRpcError } from './socket-client.js';
-import { ensureBridge, killBridgeWithEscalation, spawnBridgeServer } from './bridge-manager.js';
+import { ensureBridge, findLiveBridge, killBridgeWithEscalation, spawnBridgeServer, } from './bridge-manager.js';
 import { PYTHON_REPL_SANDBOX_BOUNDARY } from './sandbox.js';
+import { TOOL_CATEGORIES } from '../../constants/index.js';
+import { appendCell, executionCell, readRun, researchRunDir, timeoutCell, writeRun, } from '../../lib/research-notebook.js';
+import { isToolGroupEnabled } from '../../../scripts/lib/tool-groups.mjs';
 // =============================================================================
 // CONSTANTS
 // =============================================================================
 const DEFAULT_EXECUTION_TIMEOUT_MS = 300000; // 5 minutes
 const DEFAULT_QUEUE_TIMEOUT_MS = 30000; // 30 seconds
+// Largest execution timeout whose socket wait (plus the 10 s response allowance)
+// still fits Node's 32-bit setTimeout limit; larger values fire at once.
+const MAX_EXECUTION_TIMEOUT_MS = 2147483647 - 10000;
 // JSON-RPC error codes
 const _ERROR_INVALID_ACTION = -32600;
 const _ERROR_QUEUE_TIMEOUT = -32004;
@@ -58,6 +64,7 @@ export const pythonReplSchema = z.object({
     executionTimeout: z
         .number()
         .positive()
+        .max(MAX_EXECUTION_TIMEOUT_MS)
         .default(DEFAULT_EXECUTION_TIMEOUT_MS)
         .describe('Timeout for code execution in milliseconds (default: 300000 = 5 min)'),
     queueTimeout: z
@@ -277,6 +284,31 @@ function formatGeneralError(error, sessionId, action) {
 // ACTION HANDLERS
 // =============================================================================
 /**
+ * Adds a cell for this execution to the notebook of the research run with the same id, when the research group is
+ * enabled and the run is not closed. A drafted run (status incomplete) becomes active again with the cell. The caller
+ * holds the session lock. A write error goes to stderr and leaves the result of the execution as it is.
+ */
+async function recordResearchCell(sessionId, cell) {
+    if (!isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
+        return;
+    }
+    try {
+        const runDir = researchRunDir(sessionId);
+        const run = await readRun(runDir);
+        if (run === null || run.status === 'closed')
+            return;
+        await appendCell(runDir, cell);
+        if (run.status === 'incomplete') {
+            run.status = 'active';
+            run.updatedAt = new Date().toISOString();
+            await writeRun(runDir, run);
+        }
+    }
+    catch (error) {
+        console.error(`python_repl: the research notebook was not updated: ${error.message}`);
+    }
+}
+/**
  * Handle the 'execute' action - run Python code.
  */
 async function handleExecute(sessionId, socketPath, code, executionTimeout, executionLabel) {
@@ -285,6 +317,16 @@ async function handleExecute(sessionId, socketPath, code, executionTimeout, exec
         // Send execute request with extra time for response
         const result = await sendSocketRequest(socketPath, 'execute', { code, timeout: executionTimeout / 1000 }, executionTimeout + 10000 // Allow extra time for response
         );
+        await recordResearchCell(sessionId, executionCell({
+            source: 'python_repl',
+            code,
+            success: result.success,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            error: result.error
+                ? { name: result.error.type, message: result.error.message, traceback: result.error.traceback }
+                : null,
+        }));
         return formatExecuteResult(result, sessionId, executionLabel, executionCount);
     }
     catch (error) {
@@ -294,6 +336,7 @@ async function handleExecute(sessionId, socketPath, code, executionTimeout, exec
         }
         if (error instanceof SocketTimeoutError) {
             // Execution timeout - the code took too long
+            await recordResearchCell(sessionId, timeoutCell('python_repl', code, executionTimeout / 1000));
             return [
                 '=== Execution Timeout ===',
                 `Session: ${sessionId}`,
@@ -449,6 +492,21 @@ export async function pythonReplHandler(input) {
             '  code: "print(\'Hello!\')"',
         ].join('\n');
     }
+    // Interrupt runs without the session lock: the lock is held by the execute it must
+    // stop, and it spawns no bridge, since a session without one has nothing to stop.
+    if (action === 'interrupt') {
+        const liveBridge = await findLiveBridge(sessionId);
+        if (!liveBridge) {
+            return [
+                '=== Python REPL Interrupt ===',
+                `Session: ${sessionId}`,
+                'Status: idle',
+                '',
+                'No bridge is running for this session. Nothing to interrupt.',
+            ].join('\n');
+        }
+        return await handleInterrupt(sessionId, liveBridge.socketPath);
+    }
     // Step 4: Acquire session lock
     const lock = new SessionLock(sessionId);
     try {
@@ -461,6 +519,16 @@ export async function pythonReplHandler(input) {
         return formatGeneralError(error, sessionId, action);
     }
     try {
+        // Reset on a session without a bridge has nothing to clear: report that instead of spawning one.
+        if (action === 'reset' && !(await findLiveBridge(sessionId))) {
+            return [
+                '=== Python REPL Reset ===',
+                `Session: ${sessionId}`,
+                'Status: idle',
+                '',
+                'No bridge is running for this session. Nothing to clear.',
+            ].join('\n');
+        }
         // Step 5: Ensure bridge is running
         let meta;
         try {
@@ -510,8 +578,6 @@ export async function pythonReplHandler(input) {
                     }
                     return formatGeneralError(error, sessionId, action);
                 }
-            case 'interrupt':
-                return await handleInterrupt(sessionId, meta.socketPath);
             default:
                 return [
                     '=== Unknown Action ===',

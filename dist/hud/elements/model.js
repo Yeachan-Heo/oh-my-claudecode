@@ -69,9 +69,9 @@ export function formatModelName(modelId, format = 'short') {
 /**
  * Render model element.
  */
-export function renderModel(modelId, format = 'versioned', labels = DEFAULT_HUD_LABELS) {
+export function renderModel(modelId, format = 'versioned', labels = DEFAULT_HUD_LABELS, brackets = true) {
     const name = formatModelName(modelId, format);
     if (!name)
         return null;
-    return cyan(`${labels.model}:[${name}]`);
+    return cyan(brackets ? `${labels.model}:[${name}]` : `${labels.model}: ${name}`);
 }

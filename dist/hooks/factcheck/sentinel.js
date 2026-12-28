@@ -95,6 +95,9 @@ export function analyzeLog(logPath) {
             // Skip malformed lines
             continue;
         }
+        // Skip lines that parse to a non-object (null, numbers, arrays)
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+            continue;
         stats.total_runs++;
         const verdict = extractVerdict(entry);
         if (verdict === 'PASS')

@@ -9,7 +9,7 @@
 import { join } from "path";
 import { atomicWriteJsonSync, } from "../../lib/atomic-write.js";
 import { resolveRunDirHandle } from "./run-dir.js";
-import { readContainedFileNoFollow, withContainedOperations } from "./safe-fs.js";
+import { readContainedFileNoFollow, removeOrphanedRollbackLinks, withContainedOperations, } from "./safe-fs.js";
 const DESCRIPTOR_HASH_PATTERN = /^[a-f0-9]{64}$/;
 const PROJECTION_FILE_NAME = "projection.json";
 /** Closed error surface for projection snapshot failures. */
@@ -74,6 +74,16 @@ export function sameSnapshotBinding(left, right) {
         left.run_id === right.run_id &&
         left.revision_id === right.revision_id);
 }
+/** Clears the orphaned rollback link of `projection.json`; a run directory that does not exist has none. */
+function clearOrphanedSnapshotLink(runDir) {
+    try {
+        withContainedOperations(runDir, (operations) => removeOrphanedRollbackLinks(operations, PROJECTION_FILE_NAME));
+    }
+    catch (error) {
+        if (error.code !== "ENOENT")
+            throw error;
+    }
+}
 /** Load/save surface over one run's `<run_id>/projection.json`. */
 export class FileProjectionStore {
     runsRoot;
@@ -131,6 +141,7 @@ export class FileProjectionStore {
     async load() {
         const runDir = this.runDir();
         const filePath = join(runDir.path, PROJECTION_FILE_NAME);
+        clearOrphanedSnapshotLink(runDir);
         let content;
         try {
             content = readContainedFileNoFollow(runDir, PROJECTION_FILE_NAME);

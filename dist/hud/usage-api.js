@@ -546,7 +546,7 @@ function readKeychainCredential(serviceName, account) {
 /**
  * Read OAuth credentials from macOS Keychain
  */
-function readKeychainCredentials() {
+export function readKeychainCredentials() {
     if (process.platform !== 'darwin')
         return { status: 'missing' };
     const serviceName = getKeychainServiceName();

@@ -13,15 +13,21 @@
 /** Lifecycle events present in hooks/hooks.json (the installed registration). */
 export const HOOK_EVENTS = [
     'UserPromptSubmit',
+    'UserPromptExpansion',
     'SessionStart',
+    'ConfigChange',
     'PreToolUse',
     'PermissionRequest',
+    'Notification',
     'PostToolUse',
     'PostToolUseFailure',
     'SubagentStart',
     'SubagentStop',
     'PreCompact',
+    'PostCompact',
     'Stop',
+    'StopFailure',
     'SessionEnd',
     'InstructionsLoaded',
+    'Interrupt',
 ];

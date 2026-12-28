@@ -13,6 +13,7 @@
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { uptime } from 'os';
 /** The unattended modes whose lifecycle edges are recorded. */
 export const WATCHED_RUN_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 const LEDGER_TAIL_LINES = 1000;
@@ -93,7 +94,8 @@ export function appendRunLedger(omcRoot, entry) {
         mkdirSync(dir, { recursive: true });
         const path = ledgerPath(omcRoot);
         rotateIfNeeded(path);
-        appendFileSync(path, `${JSON.stringify(entry)}\n`, 'utf8');
+        const row = entry.event === 'start' ? { ...entry, bootTime: Math.round(Date.now() / 1000 - uptime()) } : entry;
+        appendFileSync(path, `${JSON.stringify(row)}\n`, 'utf8');
     }
     catch {
         // evidence by contract

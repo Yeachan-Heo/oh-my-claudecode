@@ -38,7 +38,8 @@ export declare function readOmcConfig(): OmcGlobalConfig | null;
  */
 export declare function isCodeSimplifierEnabled(): boolean;
 /**
- * Get list of recently modified source files via `git diff HEAD --name-only`.
+ * Get list of recently modified source files via `git diff HEAD --name-only`. Deleted files are left out
+ * (--diff-filter=d) and paths are printed unquoted (core.quotepath=false), so non-ASCII names match the extensions.
  * Returns an empty array if git is unavailable or no files are modified.
  */
 export declare function getModifiedFiles(cwd: string, extensions?: string[], maxFiles?: number): string[];

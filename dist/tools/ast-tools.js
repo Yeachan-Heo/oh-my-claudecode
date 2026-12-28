@@ -15,6 +15,9 @@ import { formatGroupedFiles, groupedOutputRoot, isGroupedOutputEnabled, } from "
 import { isToolPathRestricted } from "../lib/security-config.js";
 import { safeRealpath } from "../lib/safe-realpath.js";
 import { atomicReplaceUserFileSync } from "../lib/atomic-write.js";
+import { AST_GREP_INSTALL_COMMAND } from "../features/enclosing-symbol/index.js";
+export { enclosingSymbols } from "../features/enclosing-symbol/index.js";
+export { codegraphExecutable, runCodegraphCli } from "./codegraph-tools.js";
 // Dynamic import for @ast-grep/napi
 // Graceful degradation: if the module is not available (e.g., in bundled/plugin context),
 // tools will return a helpful error message instead of crashing
@@ -26,7 +29,6 @@ import { atomicReplaceUserFileSync } from "../lib/atomic-write.js";
 let sgModule = null;
 let sgLoadFailed = false;
 let sgLoadError = "";
-const AST_GREP_INSTALL_COMMAND = "npm install -g @ast-grep/napi@0.31";
 export const AST_GREP_RECOVERY_GUIDANCE = `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}\n` +
     "Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.";
 export async function getSgModule() {
@@ -191,18 +193,37 @@ export const EXT_TO_LANG = {
 /**
  * Get files matching the language in a directory
  */
-export function getFilesForLanguage(dirPath, language, maxFiles = 1000) {
-    const files = [];
-    const extensions = Object.entries(EXT_TO_LANG)
-        .filter(([_, lang]) => lang === language)
-        .map(([ext]) => ext);
+export function getFilesForLanguage(dirPath, language, maxFiles = 1000, limit) {
+    return getFilesForLanguages(dirPath, [language], maxFiles, limit).get(language) ?? [];
+}
+/**
+ * Get the files matching each language in a directory, in one walk. `maxFiles` caps each language. `limit` counts every entry
+ * once, so the languages share it; when it stops the walk, `limit.stopped` is set and the listing is incomplete.
+ */
+export function getFilesForLanguages(dirPath, languages, maxFiles = 1000, limit) {
+    const files = new Map(languages.map((lang) => [lang, []]));
+    const langOf = new Map();
+    for (const [ext, lang] of Object.entries(EXT_TO_LANG)) {
+        if (files.has(lang))
+            langOf.set(ext, lang);
+    }
+    // The walk stops when every language is full or at the limit: checked before each directory is read and before each entry.
+    const done = () => {
+        if (limit && (limit.seen > limit.maxEntries || Date.now() > limit.deadline)) {
+            limit.stopped = true;
+            return true;
+        }
+        return [...files.values()].every((list) => list.length >= maxFiles);
+    };
     function walk(dir) {
-        if (files.length >= maxFiles)
+        if (done())
             return;
         try {
             const entries = readdirSync(dir, { withFileTypes: true });
             for (const entry of entries) {
-                if (files.length >= maxFiles)
+                if (limit)
+                    limit.seen += 1;
+                if (done())
                     return;
                 const fullPath = join(dir, entry.name);
                 // Skip common non-source directories
@@ -220,10 +241,9 @@ export function getFilesForLanguage(dirPath, language, maxFiles = 1000) {
                     }
                 }
                 else if (entry.isFile()) {
-                    const ext = extname(entry.name).toLowerCase();
-                    if (extensions.includes(ext)) {
-                        files.push(fullPath);
-                    }
+                    const lang = langOf.get(extname(entry.name).toLowerCase());
+                    if (lang !== undefined)
+                        files.get(lang)?.push(fullPath);
                 }
             }
         }
@@ -240,7 +260,9 @@ export function getFilesForLanguage(dirPath, language, maxFiles = 1000) {
         throw new Error(`Cannot access path "${resolvedPath}": ${err.message}`);
     }
     if (stat.isFile()) {
-        return [resolvedPath];
+        for (const lang of languages)
+            files.set(lang, [resolvedPath]);
+        return files;
     }
     walk(resolvedPath);
     return files;

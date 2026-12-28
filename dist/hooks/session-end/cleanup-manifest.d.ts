@@ -59,6 +59,12 @@ export interface SessionEndJobV1 {
         terminalDigest: string;
         terminalRevision: number;
     };
+    /** The job's one presence reading, recorded by its owner before the callback or notification action; absent when no switch needed it. */
+    presence?: {
+        state: 'active' | 'away' | 'unknown';
+        idleSeconds?: number;
+        source: string;
+    };
     /**
      * Why the job last landed in `recoverable-failure` (issue #4076). Without
      * this a CI-only failure reports `phase=recoverable-failure error=none` and
@@ -101,6 +107,14 @@ export interface SessionEndActionAuthority {
     runnerNonce: string;
 }
 export declare function updateSessionEndActionPayload(directory: string, sessionId: string, authority: SessionEndActionAuthority, actionNames: readonly SessionEndActionName[], payload: Record<string, unknown>): SessionEndJobV1 | null;
+/** Sets the off-record state on the egress actions of a job that an earlier end of the same session prepared. A finished job is left alone. */
+export declare function setSessionEndOffRecord(directory: string, sessionId: string, offRecord: boolean): SessionEndJobV1 | null;
+/**
+ * Prepares the core manifest of a session end and returns it. The off-record flag is read here, where the hook still has the
+ * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end gets the job of the first end
+ * back, so the flag of this end is written to the egress actions when it differs.
+ */
+export declare function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null;
 export declare function prepareCoreManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null;
 /** Foreground cleanup is idempotent local work; its durable result is the prerequisite for producer-grace sealing. */
 export declare function completeForegroundCleanup(directory: string, sessionId: string, outcome: Record<string, unknown>): SessionEndJobV1 | null;
@@ -122,6 +136,12 @@ export declare function updateSessionEndJob(directory: string, sessionId: string
 export declare function claimSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, deadlineAt: number): SessionEndJobV1 | null;
 export declare function markSessionEndActionRunner(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, phase: 'started' | 'armed' | 'result-recorded'): SessionEndJobV1 | null;
 export declare function finishSessionEndAction(directory: string, sessionId: string, ownerNonce: string, name: SessionEndActionName, runnerNonce: string, completed: boolean, code: string): SessionEndJobV1 | null;
+/** Records the job's presence reading under its owner's nonce; the notification actions read it from the manifest. */
+export declare function recordSessionEndPresence(directory: string, sessionId: string, ownerNonce: string, presence: {
+    state: 'active' | 'away' | 'unknown';
+    idleSeconds?: number;
+    source: string;
+}): SessionEndJobV1 | null;
 /** Claims fair durable discovery tickets and retires tickets whose manifests are terminal. */
 export declare function claimSessionEndDiscoveryTickets(directory: string, limit?: number, leaseMs?: number): Array<{
     sessionId: string;

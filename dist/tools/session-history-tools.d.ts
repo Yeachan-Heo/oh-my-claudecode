@@ -4,6 +4,7 @@ export declare const sessionSearchTool: ToolDefinition<{
     query: z.ZodString;
     limit: z.ZodOptional<z.ZodNumber>;
     sessionId: z.ZodOptional<z.ZodString>;
+    excludeSessionId: z.ZodOptional<z.ZodString>;
     since: z.ZodOptional<z.ZodString>;
     project: z.ZodOptional<z.ZodString>;
     caseSensitive: z.ZodOptional<z.ZodBoolean>;
@@ -14,6 +15,7 @@ export declare const sessionHistoryTools: ToolDefinition<{
     query: z.ZodString;
     limit: z.ZodOptional<z.ZodNumber>;
     sessionId: z.ZodOptional<z.ZodString>;
+    excludeSessionId: z.ZodOptional<z.ZodString>;
     since: z.ZodOptional<z.ZodString>;
     project: z.ZodOptional<z.ZodString>;
     caseSensitive: z.ZodOptional<z.ZodBoolean>;

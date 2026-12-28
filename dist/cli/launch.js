@@ -3,20 +3,24 @@
  * Launches Claude Code with tmux session management
  */
 import { execFileSync, spawnSync } from 'child_process';
-import { chmodSync, cpSync, copyFileSync, existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, } from 'fs';
+import { appendFileSync, chmodSync, cpSync, copyFileSync, existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, isAbsolute, join, resolve } from 'path';
+import { createHash } from 'crypto';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../lib/file-lock.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
-import { getClaudeMcpConfigPath, isDefaultClaudeConfigDirPath, stripRetiredTeamMcpServers, } from '../installer/mcp-registry.js';
+import { getClaudeJsonPathForConfigDir, getClaudeMcpConfigPath, isDefaultClaudeConfigDirPath, stripRetiredTeamMcpServers, } from '../installer/mcp-registry.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { resolveLaunchProfileDir } from './commands/profile.js';
 import { resolveLaunchPolicy, buildTmuxSessionName, buildTmuxShellCommand, buildTmuxShellCommandWithEnv, escapeForCmdSet, isNativeWindowsShell, wrapWithLoginShell, isClaudeAvailable, isTmuxAvailable, quoteShellArg, quoteForCmd, tmuxExec, } from './tmux-utils.js';
 import { configureTmuxClipboardForCurrentSession, configureTmuxClipboardForSession } from './tmux-clipboard.js';
 import { ensureHerdrServer, herdrCreateWorkerTab, herdrCreateWorkspace, herdrCloseWorkspace, herdrClosePane, herdrRunPaneCommand, } from '../team/herdr-session.js';
 import { resolveTeamMultiplexer } from '../team/tmux-session.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
+import { loadConfig } from '../config/loader.js';
+import { listModelProfileNames } from '../config/model-profiles.js';
 // Flag mapping
 const MADMAX_FLAG = '--madmax';
 const YOLO_FLAG = '--yolo';
@@ -27,6 +31,7 @@ const TELEGRAM_FLAG = '--telegram';
 const DISCORD_FLAG = '--discord';
 const SLACK_FLAG = '--slack';
 const WEBHOOK_FLAG = '--webhook';
+const MODEL_PROFILE_FLAG = '--model-profile';
 const OMC_RUNTIME_DIRNAME = '.omc-launch';
 function hasOmcMarkers(path) {
     if (!existsSync(path))
@@ -38,7 +43,7 @@ function ensureMirroredPath(sourcePath, targetPath, options = {}) {
     if (!existsSync(sourcePath))
         return;
     try {
-        const sourceStat = lstatSync(sourcePath);
+        const sourceStat = statSync(sourcePath);
         const targetExists = existsSync(targetPath);
         if (targetExists) {
             const targetStat = lstatSync(targetPath);
@@ -57,9 +62,10 @@ function ensureMirroredPath(sourcePath, targetPath, options = {}) {
         if (options.allowCopyFallback === false) {
             return;
         }
-        const sourceStat = lstatSync(sourcePath);
+        const sourceStat = statSync(sourcePath);
         if (sourceStat.isDirectory()) {
-            cpSync(sourcePath, targetPath, { recursive: true });
+            // Resolve only the root: nested symlinks stay links, so a cycle cannot recurse.
+            cpSync(realpathSync(sourcePath), targetPath, { recursive: true });
             return;
         }
         copyFileSync(sourcePath, targetPath);
@@ -70,6 +76,13 @@ function isJsonObject(value) {
 }
 function hasOwn(value, key) {
     return Object.prototype.hasOwnProperty.call(value, key);
+}
+function jsonObjectField(value, key) {
+    const field = value?.[key];
+    return isJsonObject(field) ? field : {};
+}
+function sha256Json(value) {
+    return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 function readJsonObject(path) {
     try {
@@ -288,7 +301,11 @@ function compareOnboardingVersion(left, right) {
     }
     return 0;
 }
-function refreshRuntimeClaudeJson(baseConfigDir, runtimeClaudeJsonPath, sourceClaudeJson = readJsonObject(join(dirname(baseConfigDir), '.claude.json')), mcpServersSourceJson = readJsonObject(getClaudeMcpConfigPath(baseConfigDir))) {
+function mcpServerNames(json) {
+    const servers = json?.mcpServers;
+    return isJsonObject(servers) ? Object.keys(servers) : [];
+}
+function refreshRuntimeClaudeJson(baseConfigDir, runtimeClaudeJsonPath, sourceClaudeJson = readJsonObject(getClaudeJsonPathForConfigDir(baseConfigDir)), mcpServersSourceJson = readJsonObject(getClaudeMcpConfigPath(baseConfigDir)), previousMcpServerNames = [], previousProjectSha256 = null) {
     if (!sourceClaudeJson && !mcpServersSourceJson)
         return;
     const runtimeClaudeJson = readJsonObject(runtimeClaudeJsonPath) ?? {};
@@ -326,7 +343,30 @@ function refreshRuntimeClaudeJson(baseConfigDir, runtimeClaudeJsonPath, sourceCl
     }
     const sourceMcpServers = mcpServersSourceJson?.mcpServers;
     if (isJsonObject(sourceMcpServers)) {
-        runtimeClaudeJson.mcpServers = sourceMcpServers;
+        // Servers the session added survive. A base server wins over a runtime server with the same name, and a server
+        // the base dropped since the last start is removed rather than kept from the runtime copy.
+        const runtimeMcpServers = isJsonObject(runtimeClaudeJson.mcpServers) ? runtimeClaudeJson.mcpServers : {};
+        const sessionMcpServers = Object.fromEntries(Object.entries(runtimeMcpServers).filter(([name]) => previousMcpServerNames !== null && !previousMcpServerNames.includes(name)));
+        runtimeClaudeJson.mcpServers = { ...sessionMcpServers, ...sourceMcpServers };
+        changed = true;
+    }
+    // A project entry the session changed survives while the base entry is the one the last start took. A base entry
+    // changed since then, or new in the base, wins. Project paths only the session has are kept as they are.
+    const sourceProjects = jsonObjectField(sourceClaudeJson, 'projects');
+    if (Object.keys(sourceProjects).length > 0) {
+        const mergedProjects = { ...jsonObjectField(runtimeClaudeJson, 'projects') };
+        for (const [projectPath, baseEntry] of Object.entries(sourceProjects)) {
+            // A profile without sourceProjectSha256 has no record of what the last start took, so session entries stay.
+            if (previousProjectSha256 === null) {
+                if (!hasOwn(mergedProjects, projectPath))
+                    mergedProjects[projectPath] = baseEntry;
+                continue;
+            }
+            if (previousProjectSha256[projectPath] === sha256Json(baseEntry))
+                continue;
+            mergedProjects[projectPath] = baseEntry;
+        }
+        runtimeClaudeJson.projects = mergedProjects;
         changed = true;
     }
     if (changed) {
@@ -373,6 +413,47 @@ function pathExists(path) {
         return false;
     }
 }
+// A Claude Code login keeps a refresh token under claudeAiOauth; a credentials file without one is not a login.
+function hasClaudeLoginShape(path) {
+    try {
+        const parsed = JSON.parse(readFileSync(path, 'utf-8'));
+        return isJsonObject(parsed) && isJsonObject(parsed.claudeAiOauth)
+            && typeof parsed.claudeAiOauth.refreshToken === 'string' && parsed.claudeAiOauth.refreshToken !== '';
+    }
+    catch {
+        return false;
+    }
+}
+// The first login of a session writes .credentials.json into the runtime dir, which the swap deletes. When the base has
+// no credentials file, the runtime file moves to the base dir here, as 0600, so the next start links it. A base file
+// is never replaced by this step.
+function adoptRuntimeCredentials(baseConfigDir, runtimeCredentialsPath, sourceClaudeJson, preservedRuntimeClaudeJson, baseHadCredentialsAtLastStart) {
+    if (!lstatOrNull(runtimeCredentialsPath)?.isFile())
+        return;
+    const baseCredentialsPath = join(baseConfigDir, '.credentials.json');
+    if (lstatOrNull(baseCredentialsPath))
+        return;
+    // Adopt only a real login that the last start also found with no base login. A base login present at the last start and
+    // missing now is a logout, so nothing comes back.
+    if (baseHadCredentialsAtLastStart !== false || !hasClaudeLoginShape(runtimeCredentialsPath))
+        return;
+    // A base that names an account takes the runtime login only for the same account. Otherwise the base login stays and
+    // the runtime login is dropped with the old runtime dir.
+    if (isJsonObject(sourceClaudeJson?.oauthAccount) && !accountsProvenSame(sourceClaudeJson, preservedRuntimeClaudeJson)) {
+        console.error('[omc] A session login belongs to another account than the base config; the base login is kept.');
+        return;
+    }
+    const tempPath = `${baseCredentialsPath}.${process.pid}.tmp`;
+    rmSync(tempPath, { force: true });
+    try {
+        writeFileSync(tempPath, readFileSync(runtimeCredentialsPath), { mode: 0o600 });
+        renameSync(tempPath, baseCredentialsPath);
+    }
+    finally {
+        rmSync(tempPath, { force: true });
+    }
+    rmSync(runtimeCredentialsPath, { force: true });
+}
 function reconcileRuntimeCredentials(baseConfigDir, runtimeCredentialsPath, sourceClaudeJson, preservedRuntimeClaudeJson) {
     const runtimeInspection = inspectCredentialFile(runtimeCredentialsPath);
     const runtimeCandidate = runtimeInspection.candidate;
@@ -408,6 +489,303 @@ function reconcileRuntimeCredentials(baseConfigDir, runtimeCredentialsPath, sour
         Object.assign(mergedBaseCredentials, runtimeCandidate.fields);
     }
     atomicWriteJsonSync(baseInspection.writePath ?? baseCredentialsPath, mergedBaseCredentials);
+}
+function lstatOrNull(path) {
+    try {
+        return lstatSync(path);
+    }
+    catch {
+        return null;
+    }
+}
+function sameFileContent(left, right) {
+    try {
+        return readFileSync(left).equals(readFileSync(right));
+    }
+    catch {
+        return false;
+    }
+}
+// Entries prepare links from the base dir into each runtime dir.
+const OMC_MIRRORED_ENTRIES = [
+    'agents',
+    'commands',
+    'hooks',
+    'hud',
+    'plugins',
+    'projects',
+    'rules',
+    'skills',
+    'themes',
+    OMC_CONFIG_FILE_REL,
+    '.omc-version.json',
+    '.omc-silent-update.json',
+    'keybindings.json',
+    'settings.json',
+    'settings.local.json',
+];
+// Session state Claude Code keeps in its config dir. It lives in the base dir and the runtime dir links to it, so
+// the swap of the runtime dir never deletes it.
+const OMC_SESSION_DATA_ENTRIES = [
+    { name: 'history.jsonl', kind: 'file' },
+    { name: 'file-history', kind: 'dir' },
+    { name: 'projects', kind: 'dir' },
+    { name: 'tasks', kind: 'dir' },
+    { name: 'todos', kind: 'dir' },
+    { name: 'session-env', kind: 'dir' },
+    { name: 'shell-snapshots', kind: 'dir' },
+    { name: 'paste-cache', kind: 'dir' },
+    { name: 'plans', kind: 'dir' },
+    { name: 'image-cache', kind: 'dir' },
+    { name: 'usage-data', kind: 'dir' },
+    { name: 'debug', kind: 'dir' },
+    { name: 'backups', kind: 'dir' },
+    { name: 'uploads', kind: 'dir' },
+    { name: 'dev-mods', kind: 'dir' },
+    { name: 'sessions', kind: 'dir' },
+    { name: 'child-logs', kind: 'dir' },
+    { name: 'agent-memory', kind: 'dir' },
+];
+function isEnoent(error) {
+    return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
+}
+function fileSha256(path) {
+    try {
+        return createHash('sha256').update(readFileSync(path)).digest('hex');
+    }
+    catch {
+        return null;
+    }
+}
+// Copies what the target lacks. It never overwrites or deletes, so nothing is written through a link into the base
+// dir. A link inside a session dir is moved as a link (see copyMissingLink). A file or dir that vanishes mid-copy is skipped alone; the rest is still copied.
+function copyMissingEntry(source, sourceStat, target, unmovedLinks) {
+    if (!sourceStat.isDirectory()) {
+        copyMissingFile(source, sourceStat, target);
+        return;
+    }
+    const targetStat = lstatOrNull(target);
+    if (!targetStat)
+        mkdirSync(target);
+    else if (!targetStat.isDirectory())
+        return;
+    let children;
+    try {
+        children = readdirSync(source);
+    }
+    catch (error) {
+        if (isEnoent(error))
+            return;
+        throw error;
+    }
+    for (const child of children) {
+        const childSource = join(source, child);
+        const childStat = lstatOrNull(childSource);
+        if (!childStat)
+            continue;
+        const childTarget = join(target, child);
+        if (childStat.isSymbolicLink())
+            copyMissingLink(childSource, childTarget, unmovedLinks);
+        else
+            copyMissingEntry(childSource, childStat, childTarget, unmovedLinks);
+    }
+}
+// A link a session made inside a session dir moves to the base dir as a link, so the base never gets a copy of what it
+// points to. A link the base already has is kept as it is. A link that cannot be made (Windows without privilege) is
+// recorded in unmovedLinks and does not stop the launch.
+function copyMissingLink(source, target, unmovedLinks) {
+    if (lstatOrNull(target))
+        return;
+    try {
+        const isDirectory = statSync(source, { throwIfNoEntry: false })?.isDirectory() ?? false;
+        symlinkSync(readlinkSync(source), target, isDirectory ? 'dir' : 'file');
+    }
+    catch (error) {
+        if (!isEnoent(error))
+            unmovedLinks.push(source);
+    }
+}
+// The copy goes to a temp name in the target dir and is renamed into place, so an interrupted copy never leaves a
+// truncated file under the entry name. The lock around the migration keeps a second start from creating the target.
+function copyMissingFile(source, sourceStat, target) {
+    if (lstatOrNull(target))
+        return;
+    const tempPath = `${target}.${process.pid}.tmp`;
+    try {
+        copyFileSync(source, tempPath);
+        utimesSync(tempPath, sourceStat.atime, sourceStat.mtime);
+        renameSync(tempPath, target);
+    }
+    catch (error) {
+        if (!isEnoent(error))
+            throw error;
+    }
+    finally {
+        rmSync(tempPath, { force: true });
+    }
+}
+// A base session dir that is a link (e.g. projects on another disk) takes the session data where the link points.
+// A dangling link stays as it is.
+function linkedSessionDir(path) {
+    if (!lstatOrNull(path)?.isSymbolicLink())
+        return path;
+    return statSync(path, { throwIfNoEntry: false })?.isDirectory() ? realpathSync(path) : path;
+}
+// history.jsonl holds one record per line, so the base gets the lines it lacks and keeps its own otherwise.
+function appendMissingLines(sourcePath, targetPath) {
+    const targetText = readFileSync(targetPath, 'utf-8');
+    const known = new Set(targetText.split('\n'));
+    const missing = [];
+    for (const line of readFileSync(sourcePath, 'utf-8').split('\n')) {
+        if (line === '' || known.has(line))
+            continue;
+        known.add(line);
+        missing.push(line);
+    }
+    if (missing.length === 0)
+        return;
+    const separator = targetText === '' || targetText.endsWith('\n') ? '' : '\n';
+    appendFileSync(targetPath, `${separator}${missing.join('\n')}\n`);
+}
+// A base entry that is a link to nothing has no target for session data to land in.
+function danglingLinkTarget(path) {
+    if (!lstatOrNull(path)?.isSymbolicLink())
+        return null;
+    if (statSync(path, { throwIfNoEntry: false }))
+        return null;
+    return resolve(dirname(path), readlinkSync(path));
+}
+// A top-level link in the old runtime dir is recreated in the base dir when the base has no entry there. The link keeps
+// its target, resolved from the old dir so a relative link still points at the same place. A base entry is never replaced.
+// A link whose target is the base entry itself, or that points at nothing, is not recreated: a link to basePath would
+// point at itself, and a dangling link has nothing for the session to keep.
+function recreateTopLink(sourcePath, basePath, unmovedLinks) {
+    if (lstatOrNull(basePath))
+        return;
+    const linkTarget = resolve(dirname(sourcePath), readlinkSync(sourcePath));
+    if (linkTarget === basePath)
+        return;
+    const targetStat = linkTargetStat(sourcePath);
+    if (!targetStat)
+        return;
+    try {
+        symlinkSync(linkTarget, basePath, targetStat.isDirectory() ? 'dir' : 'file');
+    }
+    catch (error) {
+        if (!isEnoent(error))
+            unmovedLinks.push(sourcePath);
+    }
+}
+// A symlink loop has no target, so it is reported like a missing one.
+function linkTargetStat(path) {
+    try {
+        return statSync(path, { throwIfNoEntry: false });
+    }
+    catch (error) {
+        if (error.code === 'ELOOP')
+            return undefined;
+        throw error;
+    }
+}
+// Whether a runtime session entry holds anything to move: a file with a non-blank line, or a dir with an entry.
+function hasSessionData(sourcePath, kind) {
+    if (kind === 'file')
+        return readFileSync(sourcePath, 'utf-8').trim() !== '';
+    return readdirSync(sourcePath).length > 0;
+}
+// Moves session data an older runtime dir holds into the base dir. Only the missing part is copied; later starts find
+// links in the runtime dir and copy nothing.
+// Returns the session links that could not be moved into the base dir.
+function migrateSessionData(runtimeConfigDir, baseConfigDir) {
+    const unmovedLinks = [];
+    // An unfinished swap leaves the previous dir behind; read it only when the runtime dir is gone.
+    const fromDir = pathExists(runtimeConfigDir) ? runtimeConfigDir : `${runtimeConfigDir}.prev`;
+    for (const { name, kind } of OMC_SESSION_DATA_ENTRIES) {
+        try {
+            const sourcePath = join(fromDir, name);
+            const sourceStat = lstatOrNull(sourcePath);
+            if (!sourceStat)
+                continue;
+            const basePath = join(baseConfigDir, name);
+            if (sourceStat.isSymbolicLink()) {
+                recreateTopLink(sourcePath, basePath, unmovedLinks);
+                continue;
+            }
+            const linkTarget = danglingLinkTarget(basePath);
+            // Stops before the swap, so the runtime dir and its session data stay where they are.
+            if (linkTarget !== null && hasSessionData(sourcePath, kind)) {
+                throw new Error(`Cannot move session data from ${sourcePath}: ${basePath} links to ${linkTarget}, which does not exist. Nothing was deleted; fix or remove the link and start again.`);
+            }
+            const targetPath = kind === 'dir' ? linkedSessionDir(basePath) : basePath;
+            // A dir cannot be merged into a base entry that is not a dir. Stops before the swap, like the dangling-link guard.
+            const targetStat = lstatOrNull(targetPath);
+            if (sourceStat.isDirectory() && targetStat && !targetStat.isDirectory() && hasSessionData(sourcePath, 'dir')) {
+                throw new Error(`Cannot move session data from ${sourcePath}: ${targetPath} exists and is not a directory. Nothing was deleted; fix or remove the entry and start again.`);
+            }
+            if (kind === 'file' && lstatOrNull(targetPath))
+                appendMissingLines(sourcePath, targetPath);
+            else
+                copyMissingEntry(sourcePath, sourceStat, targetPath, unmovedLinks);
+        }
+        catch (error) {
+            // An entry the session removed mid-copy is not data to keep.
+            if (!isEnoent(error))
+                throw error;
+        }
+    }
+    return unmovedLinks;
+}
+// A session file is linked symbolically, then by hard link, which needs no privilege on Windows. When neither works
+// the base content is copied; the next start appends what the session wrote to the base.
+function linkSessionFile(source, target) {
+    try {
+        symlinkSync(source, target, 'file');
+    }
+    catch {
+        try {
+            linkSync(source, target);
+        }
+        catch {
+            copyFileSync(source, target);
+        }
+    }
+}
+// Links the next runtime dir to session data in the base dir, the way base entries are linked. An entry the base
+// lacks is created there first, so the session has somewhere to write and launch never deletes it.
+function linkSessionData(nextConfigDir, baseConfigDir) {
+    for (const { name, kind } of OMC_SESSION_DATA_ENTRIES) {
+        const source = join(baseConfigDir, name);
+        if (!lstatOrNull(source)) {
+            if (kind === 'dir')
+                mkdirSync(source, { recursive: true });
+            else
+                writeFileSync(source, '');
+        }
+        const target = join(nextConfigDir, name);
+        if (kind === 'file')
+            linkSessionFile(source, target);
+        // No copy fallback for dirs: a copied dir would be copied again on every start.
+        else
+            ensureMirroredPath(source, target, { allowCopyFallback: false });
+    }
+}
+// A session may replace a mirrored file with its own regular file (an atomic save swaps the symlink out). Such a
+// file survives the swap only while the base file is unchanged since the last start; otherwise the base file wins.
+function carrySessionFileWrites(runtimeConfigDir, nextConfigDir, baseConfigDir, previousFileHashes) {
+    const previous = isJsonObject(previousFileHashes) ? previousFileHashes : {};
+    for (const entry of OMC_MIRRORED_ENTRIES) {
+        const name = basename(entry);
+        const sourceStat = lstatOrNull(join(runtimeConfigDir, name));
+        if (!sourceStat?.isFile())
+            continue;
+        const basePath = join(baseConfigDir, entry);
+        if (sameFileContent(join(runtimeConfigDir, name), basePath))
+            continue;
+        if ((previous[entry] ?? null) !== fileSha256(basePath))
+            continue;
+        rmSync(join(nextConfigDir, name), { recursive: true, force: true });
+        cpSync(join(runtimeConfigDir, name), join(nextConfigDir, name), { preserveTimestamps: true });
+    }
 }
 function swapRuntimeConfigDir(runtimeConfigDir, nextConfigDir) {
     const previousConfigDir = `${runtimeConfigDir}.prev`;
@@ -448,7 +826,7 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()) 
     const nextConfigDir = `${runtimeConfigDir}.next`;
     const runtimeClaudeJsonPath = join(runtimeConfigDir, '.claude.json');
     const runtimeCredentialsPath = join(runtimeConfigDir, '.credentials.json');
-    const sourceClaudeJsonPath = join(dirname(baseConfigDir), '.claude.json');
+    const sourceClaudeJsonPath = getClaudeJsonPathForConfigDir(baseConfigDir);
     // User-scoped MCP servers come from the file `omc setup` syncs the registry
     // into: CLAUDE_MCP_CONFIG_PATH when set, otherwise the .claude.json Claude Code
     // reads for this config dir (a CLAUDE_CONFIG_DIR profile's own file, or for the
@@ -461,41 +839,47 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()) 
             : null;
         const preservedRuntimeClaudeJson = readJsonObject(runtimeClaudeJsonPath);
         const sourceClaudeJson = readJsonObject(sourceClaudeJsonPath);
+        // The previous launch profile records what the last start took from the base, so a base change can be told apart from a session change.
+        const previousProfile = readJsonObject(join(runtimeConfigDir, '.omc-launch-profile.json'));
+        const previousFileHashes = previousProfile?.mirroredFileSha256;
+        const storedMcpNames = previousProfile?.sourceMcpServerNames;
+        const storedProjectSha256 = previousProfile?.sourceProjectSha256;
+        const previousProjectSha256 = isJsonObject(storedProjectSha256) ? storedProjectSha256 : null;
+        // A profile written before sourceMcpServerNames existed does not record the base servers. Then null tells the
+        // refresh that the base map replaces every runtime server, instead of the runtime servers counting as session servers.
+        let previousMcpServerNames = [];
+        if (Array.isArray(storedMcpNames)) {
+            previousMcpServerNames = storedMcpNames.filter((name) => typeof name === 'string');
+        }
+        else if (previousProfile) {
+            previousMcpServerNames = null;
+        }
         const mcpServersSourceJson = mcpServersSourcePath === sourceClaudeJsonPath
             ? sourceClaudeJson
             : readJsonObject(mcpServersSourcePath);
+        adoptRuntimeCredentials(baseConfigDir, runtimeCredentialsPath, sourceClaudeJson, preservedRuntimeClaudeJson, typeof previousProfile?.baseHadCredentials === 'boolean' ? previousProfile.baseHadCredentials : undefined);
+        // Counted after the adoption: a login this start moved into the base makes the base have one for the next start.
+        const baseHadCredentials = lstatOrNull(join(baseConfigDir, '.credentials.json')) !== null;
         reconcileRuntimeCredentials(baseConfigDir, runtimeCredentialsPath, sourceClaudeJson, preservedRuntimeClaudeJson);
         rmSync(nextConfigDir, { recursive: true, force: true });
+        let unmovedSessionLinks = [];
         try {
             mkdirSync(nextConfigDir, { recursive: true });
             const nextClaudeJsonPath = join(nextConfigDir, '.claude.json');
             if (preservedClaudeJson) {
                 writeFileSync(nextClaudeJsonPath, preservedClaudeJson);
             }
-            refreshRuntimeClaudeJson(baseConfigDir, nextClaudeJsonPath, sourceClaudeJson, mcpServersSourceJson);
+            refreshRuntimeClaudeJson(baseConfigDir, nextClaudeJsonPath, sourceClaudeJson, mcpServersSourceJson, previousMcpServerNames, previousProjectSha256);
             copyFileSync(companionPath, join(nextConfigDir, 'CLAUDE.md'));
-            for (const entry of [
-                'agents',
-                'commands',
-                'hooks',
-                'hud',
-                'plugins',
-                'projects',
-                'rules',
-                'skills',
-                'themes',
-                OMC_CONFIG_FILE_REL,
-                '.omc-version.json',
-                '.omc-silent-update.json',
-                'keybindings.json',
-                'settings.json',
-                'settings.local.json',
-            ]) {
+            for (const entry of OMC_MIRRORED_ENTRIES) {
                 ensureMirroredPath(join(baseConfigDir, entry), join(nextConfigDir, basename(entry)));
             }
             const baseCredentialsPath = join(baseConfigDir, '.credentials.json');
             const baseCredentialInspection = inspectCredentialFile(baseCredentialsPath);
             ensureMirroredCredentials(baseCredentialsPath, join(nextConfigDir, '.credentials.json'), hasLinkableCredentials(baseCredentialInspection));
+            carrySessionFileWrites(runtimeConfigDir, nextConfigDir, baseConfigDir, previousFileHashes);
+            unmovedSessionLinks = migrateSessionData(runtimeConfigDir, baseConfigDir);
+            linkSessionData(nextConfigDir, baseConfigDir);
             const runtimeSettingsPath = join(nextConfigDir, 'settings.json');
             if (existsSync(runtimeSettingsPath)) {
                 try {
@@ -510,13 +894,23 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()) 
                     // settings file cannot be parsed or rewritten.
                 }
             }
-            writeFileSync(join(nextConfigDir, '.omc-launch-profile.json'), JSON.stringify({ sourceConfigDir: baseConfigDir, sourceClaudeMd: companionPath }, null, 2));
+            writeFileSync(join(nextConfigDir, '.omc-launch-profile.json'), JSON.stringify({
+                baseHadCredentials,
+                sourceConfigDir: baseConfigDir,
+                sourceClaudeMd: companionPath,
+                sourceMcpServerNames: mcpServerNames(mcpServersSourceJson),
+                sourceProjectSha256: Object.fromEntries(Object.entries(jsonObjectField(sourceClaudeJson, 'projects')).map(([path, entry]) => [path, sha256Json(entry)])),
+                mirroredFileSha256: Object.fromEntries(OMC_MIRRORED_ENTRIES.map((entry) => [entry, fileSha256(join(baseConfigDir, entry))])),
+            }, null, 2));
         }
         catch (error) {
             rmSync(nextConfigDir, { recursive: true, force: true });
             throw error;
         }
         swapRuntimeConfigDir(runtimeConfigDir, nextConfigDir);
+        if (unmovedSessionLinks.length > 0) {
+            console.error(`[omc] Could not move ${unmovedSessionLinks.length} session symlink(s) to ${baseConfigDir}; they are not kept.`);
+        }
         return runtimeConfigDir;
     }, { timeoutMs: 5000, retryDelayMs: 50 });
 }
@@ -528,10 +922,13 @@ export function prepareOmcLaunchConfigDir(baseConfigDir = getClaudeConfigDir()) 
  */
 export function extractNotifyFlag(args) {
     let notifyEnabled = true;
+    let notifyFlagPresent = false;
     const remainingArgs = [];
     for (let i = 0; i < args.length; i++) {
         const arg = args[i];
         if (arg === NOTIFY_FLAG) {
+            notifyFlagPresent = true;
+            notifyEnabled = true;
             const next = args[i + 1];
             if (next !== undefined) {
                 const lowered = next.toLowerCase();
@@ -542,6 +939,7 @@ export function extractNotifyFlag(args) {
             }
         }
         else if (arg.startsWith(`${NOTIFY_FLAG}=`)) {
+            notifyFlagPresent = true;
             const val = arg.slice(NOTIFY_FLAG.length + 1).toLowerCase();
             notifyEnabled = val !== 'false' && val !== '0';
         }
@@ -549,7 +947,7 @@ export function extractNotifyFlag(args) {
             remainingArgs.push(arg);
         }
     }
-    return { notifyEnabled, remainingArgs };
+    return { notifyEnabled, notifyFlagPresent, remainingArgs };
 }
 /**
  * Extract the OMC-specific --openclaw flag from launch args.
@@ -640,6 +1038,40 @@ export function extractDiscordFlag(args) {
     return { discordEnabled, remainingArgs };
 }
 /**
+ * Extract the OMC-specific --profile <name> (or --profile=<name>, -P <name>) flag.
+ * Selects the omc profile directory for this launch and is stripped before Claude CLI.
+ * Throws when the flag has no value. Stops at the `--` terminator: it and every argument after it
+ * pass through unchanged, so task text after `--` is never read as an OMC option.
+ */
+export function extractProfileFlag(args) {
+    let profileName = undefined;
+    const remainingArgs = [];
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === '--') {
+            remainingArgs.push(...args.slice(i));
+            break;
+        }
+        if (arg === '--profile' || arg === '-P') {
+            const value = args[i + 1];
+            if (value === undefined || value.startsWith('-'))
+                throw new Error(`${arg} needs a profile name`);
+            profileName = value;
+            i++;
+            continue;
+        }
+        if (arg.startsWith('--profile=')) {
+            const value = arg.slice('--profile='.length);
+            if (!value)
+                throw new Error('--profile needs a profile name');
+            profileName = value;
+            continue;
+        }
+        remainingArgs.push(arg);
+    }
+    return { profileName, remainingArgs };
+}
+/**
  * Extract the OMC-specific --slack flag from launch args.
  * Purely presence-based:
  *   --slack        -> enable Slack notifications (OMC_SLACK=1)
@@ -696,6 +1128,63 @@ export function extractWebhookFlag(args) {
         remainingArgs.push(arg);
     }
     return { webhookEnabled, remainingArgs };
+}
+/**
+ * Extract the OMC-specific --model-profile <name> flag (or --model-profile=<name>).
+ * Consumes the profile name. A missing name (end of args, a following flag, or an
+ * empty value) sets missingName and does not consume the next flag. Stops at the `--`
+ * terminator: it and every argument after it pass through unchanged.
+ */
+export function extractModelProfileFlag(args) {
+    let modelProfile = undefined;
+    let missingName = false;
+    const remainingArgs = [];
+    for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === '--') {
+            remainingArgs.push(...args.slice(i));
+            break;
+        }
+        if (arg === MODEL_PROFILE_FLAG) {
+            const next = args[i + 1];
+            if (next !== undefined && !next.startsWith('-')) {
+                i++;
+                if (next.trim())
+                    modelProfile = next.trim();
+                else
+                    missingName = true;
+            }
+            else {
+                missingName = true;
+            }
+            continue;
+        }
+        if (arg.startsWith(`${MODEL_PROFILE_FLAG}=`)) {
+            const value = arg.slice(MODEL_PROFILE_FLAG.length + 1).trim();
+            if (value)
+                modelProfile = value;
+            else
+                missingName = true;
+            continue;
+        }
+        remainingArgs.push(arg);
+    }
+    return { modelProfile, missingName, remainingArgs };
+}
+/**
+ * Add `--model <main>` for the profile's main model, unless the call already
+ * names a model. Without a main model the args are returned unchanged. The flag
+ * goes before a bare `--`: claude reads everything after it as positional text.
+ */
+export function withProfileMainModel(args, main) {
+    if (!main)
+        return args;
+    const end = args.indexOf('--');
+    const flags = end === -1 ? args : args.slice(0, end);
+    if (flags.some((arg) => arg === '--model' || arg.startsWith('--model=')))
+        return args;
+    const at = end === -1 ? args.length : end;
+    return [...args.slice(0, at), '--model', main, ...args.slice(at)];
 }
 /**
  * Normalize Claude launch arguments
@@ -803,7 +1292,7 @@ async function runClaudeInHerdrWorkspace(cwd, args) {
     const label = sanitizeHerdrWorkspaceLabel(buildTmuxSessionName(cwd));
     let launch;
     try {
-        launch = buildTmuxClaudeLaunch(args, { useExec: false, preflight: '' });
+        launch = buildTmuxClaudeLaunch(args, { useExec: false, preflight: '', inTmux: false });
     }
     catch (error) {
         console.error(`[omc] Error: unable to prepare Claude launch: ${error instanceof Error ? error.message : error}`);
@@ -866,7 +1355,7 @@ async function runClaudeInHerdrWorkspace(cwd, args) {
  * launch also satisfies this requirement (the Herdr server, not this
  * process, owns the Claude pane).
  */
-export async function runClaude(cwd, args, sessionId) {
+export async function runClaude(cwd, args, sessionId, options = {}) {
     // Print mode must bypass tmux so stdout flows to the parent process (issue #1665)
     if (isPrintMode(args)) {
         runClaudeDirect(cwd, args);
@@ -883,7 +1372,7 @@ export async function runClaude(cwd, args, sessionId) {
             // fall through to the standard tmux/direct policy below
         }
     }
-    const requireTmux = process.platform === 'darwin' && hasMadmaxFlag(args);
+    const requireTmux = process.platform === 'darwin' && (options.madmaxRequested ?? hasMadmaxFlag(args));
     try {
         if (requireTmux && !process.env.TMUX && !isTmuxAvailable()) {
             abortMadmaxRequiresTmux('missing');
@@ -950,7 +1439,7 @@ function runClaudeInsideTmux(cwd, args) {
     }
     let launch;
     try {
-        launch = buildTmuxClaudeLaunch(args, { useExec: true, preflight: '' });
+        launch = buildTmuxClaudeLaunch(args, { useExec: true, preflight: '', inTmux: true });
     }
     catch (error) {
         console.error(`[omc] Error: unable to prepare Claude launch: ${error instanceof Error ? error.message : error}`);
@@ -1049,9 +1538,15 @@ export const TMUX_ENV_FORWARD = [
  * rather than enumerated so a newly supported provider key is contained by
  * default instead of leaking until someone remembers to add it.
  */
-export function isSensitiveTmuxEnvironmentVariable(name) {
+export function isSensitiveTmuxEnvironmentVariable(name, value) {
     return /(?:_API_KEY|_AUTH_TOKEN|_SESSION_TOKEN|_ACCESS_KEY_ID|SECRET|PASSWORD|PASSWD|_CREDENTIALS?|_TOKEN)$/i.test(name)
-        || /^(?:AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)$/i.test(name);
+        // Secret segments may sit mid-name (OMC_WEBHOOK_SECRET_V2, ANTHROPIC_API_KEY_BACKUP).
+        || /(?:^|_)(?:API_KEY|AUTH_TOKEN|SESSION_TOKEN|ACCESS_KEY_ID|SECRET|PASSWORD|PASSWD|CREDENTIALS?|TOKEN)(?:_|$)/i.test(name)
+        // Webhook URLs and custom headers carry credentials in their values.
+        || /_(?:WEBHOOK_URL|CUSTOM_HEADERS)$/i.test(name)
+        || /^(?:AWS_SECRET_ACCESS_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)$/i.test(name)
+        // A proxy URL with userinfo (scheme://user:pass@host) carries credentials.
+        || (/^(?:HTTP|HTTPS|ALL)_PROXY$/.test(name) && value !== undefined && /:\/\/[^/?#\s]*@/.test(value));
 }
 function normalizeTmuxEnvironmentName(name) {
     return process.platform === 'win32' ? name.toUpperCase() : name;
@@ -1072,12 +1567,15 @@ function getProcessEnvironmentValue(name) {
 export function buildEnvExportPrefix(vars) {
     const parts = [];
     for (const name of vars) {
-        if (isSensitiveTmuxEnvironmentVariable(name))
-            continue;
         const value = getProcessEnvironmentValue(name);
-        if (value !== undefined) {
-            parts.push(`export ${name}=${quoteShellArg(value)}`);
+        // A variable missing from this shell is unset in the pane, or the value of an old tmux server would stay.
+        if (value === undefined) {
+            parts.push(`unset ${name}`);
+            continue;
         }
+        if (isSensitiveTmuxEnvironmentVariable(name, value))
+            continue;
+        parts.push(`export ${name}=${quoteShellArg(value)}`);
     }
     return parts.length > 0 ? parts.join('; ') + '; ' : '';
 }
@@ -1115,7 +1613,10 @@ function removeSensitiveEnvArtifacts(file, dir) {
  * values retain the existing percent escaping and NUL/CR/LF rejection.
  */
 export function buildSensitiveEnvFilePrefix(vars) {
-    const sensitive = vars.filter((name) => isSensitiveTmuxEnvironmentVariable(name) && getProcessEnvironmentValue(name) !== undefined);
+    const sensitive = vars.filter((name) => {
+        const value = getProcessEnvironmentValue(name);
+        return value !== undefined && isSensitiveTmuxEnvironmentVariable(name, value);
+    });
     if (sensitive.length === 0)
         return emptySensitiveEnvTransport();
     const nativeWindows = isNativeWindowsShell();
@@ -1213,32 +1714,72 @@ function getEffectiveTmuxEnvironment() {
     }
     return forwarded;
 }
+// Basics a shell needs stay out of the unset list, so a pane keeps PATH, HOME and the like.
+const TMUX_ENV_NEVER_UNSET = new Set([
+    'PATH', 'HOME', 'USERPROFILE', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR', 'TMP', 'TEMP',
+]);
+// Names the tmux server exports to panes, from the session and the global scope.
+// A failed query contributes no names, and the launch continues.
+function tmuxServerEnvironmentNames() {
+    const names = [];
+    for (const args of [['show-environment'], ['show-environment', '-g']]) {
+        try {
+            for (const line of tmuxExec(args, { stdio: ['ignore', 'pipe', 'ignore'] }).split('\n')) {
+                const separator = line.indexOf('=');
+                if (separator > 0)
+                    names.push(line.slice(0, separator));
+            }
+        }
+        catch {
+            // No tmux server or no session: this scope contributes no names to unset.
+        }
+    }
+    return names;
+}
+// Supported variables this launcher's shell does not set, as they may still sit in a reused pane.
+function tmuxEnvironmentNamesToUnset() {
+    const names = new Set(TMUX_ENV_FORWARD);
+    for (const name of tmuxServerEnvironmentNames()) {
+        const canonicalName = canonicalTmuxEnvironmentName(name);
+        if (canonicalName)
+            names.add(canonicalName);
+    }
+    // The Windows launch sets NoDefaultCurrentDirectoryInExePath itself before the unsets run; unsetting it here would clear that guard.
+    return [...names].filter((name) => (!TMUX_ENV_NEVER_UNSET.has(normalizeTmuxEnvironmentName(name))
+        && normalizeTmuxEnvironmentName(name) !== 'NODEFAULTCURRENTDIRECTORYINEXEPATH'
+        && getProcessEnvironmentValue(name) === undefined));
+}
 function withoutSensitiveEnv(env) {
-    return Object.fromEntries(Object.entries(env).filter(([name]) => !isSensitiveTmuxEnvironmentVariable(name)));
+    return Object.fromEntries(Object.entries(env).filter(([name, value]) => !isSensitiveTmuxEnvironmentVariable(name, value)));
 }
 function buildTmuxClaudeLaunch(args, options) {
     const forwardedEnv = getEffectiveTmuxEnvironment();
     const forwardedEnvNames = Object.keys(forwardedEnv);
+    // Supported variables this shell lacks are unset in a tmux pane; a reused pane would keep their stale values.
+    // Only a command that goes to tmux reads the tmux server environment.
+    const unsetNames = options.inTmux ? tmuxEnvironmentNamesToUnset() : [];
     const nativeWindows = isNativeWindowsShell();
     const transport = buildSensitiveEnvFilePrefix(forwardedEnvNames);
     try {
         const rawClaudeCmd = nativeWindows
             ? buildTmuxShellCommandWithEnv('claude', args, withoutSensitiveEnv(forwardedEnv))
             : buildTmuxShellCommand('claude', args);
-        const envPrefix = forwardedEnvNames.length === 0
-            ? ''
-            : nativeWindows
-                ? transport.prefix
-                : `${buildEnvExportPrefix(forwardedEnvNames)}${transport.prefix}`;
-        // On Windows, set NoDefaultCurrentDirectoryInExePath=1 BEFORE the 'where claude' check
-        // to prevent execution of planted executables in the current directory.
+        const envPrefix = nativeWindows
+            ? transport.prefix
+            : `${buildEnvExportPrefix(forwardedEnvNames)}${transport.prefix}`;
+        // On Windows, the cmd wrapper runs NoDefaultCurrentDirectoryInExePath=1 first, then the unsets, then the
+        // 'where claude' check. The wrapper is needed because the pane shell may be PowerShell, where a bare `&` is invalid.
         const windowsSecurityPrefix = nativeWindows
             ? 'set "NoDefaultCurrentDirectoryInExePath=1" && '
+            : '';
+        const windowsUnsetPrefix = nativeWindows
+            ? unsetNames.map((name) => `set "${name}=" & `).join('')
             : '';
         const missingBinaryGuard = nativeWindows
             ? '(where claude >nul 2>nul || (echo [omc] Error: claude CLI not found in PATH. 1>&2 & exit /b 1)) && '
             : "command -v claude >/dev/null 2>&1 || { echo '[omc] Error: claude CLI not found in PATH.' >&2; exit 127; }; ";
-        const command = wrapWithLoginShell(`${envPrefix}${options.preflight}${windowsSecurityPrefix}${missingBinaryGuard}${options.useExec ? 'exec ' : ''}${rawClaudeCmd}`);
+        // Unix unsets run in the login shell's exec line, before the RC files, so RC values survive.
+        const command = wrapWithLoginShell(`${windowsSecurityPrefix}${windowsUnsetPrefix}${envPrefix}${options.preflight}${missingBinaryGuard}${options.useExec ? 'exec ' : ''}${rawClaudeCmd}`, nativeWindows ? [] : unsetNames);
         return { command, cleanup: transport.cleanup };
     }
     catch (error) {
@@ -1247,7 +1788,7 @@ function buildTmuxClaudeLaunch(args, options) {
     }
 }
 export function buildTmuxClaudeCommand(args) {
-    return buildTmuxClaudeLaunch(args, { useExec: true, preflight: '' }).command;
+    return buildTmuxClaudeLaunch(args, { useExec: true, preflight: '', inTmux: true }).command;
 }
 /**
  * Run Claude outside tmux - create new session.
@@ -1268,7 +1809,7 @@ function runClaudeOutsideTmux(cwd, args, _sessionId, options = {}) {
     const sessionName = buildTmuxSessionName(cwd);
     let launch;
     try {
-        launch = buildTmuxClaudeLaunch(args, { useExec: false, preflight });
+        launch = buildTmuxClaudeLaunch(args, { useExec: false, preflight, inTmux: true });
     }
     catch (error) {
         console.error(`[omc] Error: unable to prepare Claude launch: ${error instanceof Error ? error.message : error}`);
@@ -1411,9 +1952,13 @@ export async function launchCommand(args) {
         process.env[OMC_PLUGIN_ROOT_ENV] = pluginDir;
     }
     // Extract OMC-specific --notify flag before passing remaining args to Claude CLI
-    const { notifyEnabled, remainingArgs } = extractNotifyFlag(args);
+    const { notifyEnabled, notifyFlagPresent, remainingArgs } = extractNotifyFlag(args);
     if (!notifyEnabled) {
         process.env.OMC_NOTIFY = '0';
+    }
+    else if (notifyFlagPresent) {
+        // An explicit --notify true overrides an inherited OMC_NOTIFY=0.
+        process.env.OMC_NOTIFY = '1';
     }
     // Extract OMC-specific --openclaw flag (presence-based, no value consumption)
     const { openclawEnabled, remainingArgs: argsAfterOpenclaw } = extractOpenClawFlag(remainingArgs);
@@ -1455,6 +2000,14 @@ export async function launchCommand(args) {
     else if (webhookEnabled === false) {
         process.env.OMC_WEBHOOK = '0';
     }
+    let profileFlag;
+    try {
+        profileFlag = extractProfileFlag(argsAfterWebhook);
+    }
+    catch (err) {
+        console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
+        process.exit(1);
+    }
     const cwd = process.cwd();
     // Pre-flight: check for nested session
     if (process.env.CLAUDECODE) {
@@ -1467,14 +2020,50 @@ export async function launchCommand(args) {
         console.error('  https://code.claude.com/docs/en/setup');
         process.exit(1);
     }
-    const launchConfigDir = prepareOmcLaunchConfigDir();
+    let profileDir;
+    try {
+        profileDir = resolveLaunchProfileDir(profileFlag.profileName);
+    }
+    catch (err) {
+        console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
+        process.exit(1);
+    }
+    const launchConfigDir = prepareOmcLaunchConfigDir(profileDir);
     if (isDefaultClaudeConfigDirPath(launchConfigDir)) {
         delete process.env.CLAUDE_CONFIG_DIR;
     }
     else {
         process.env.CLAUDE_CONFIG_DIR = launchConfigDir;
     }
-    const normalizedArgs = normalizeClaudeLaunchArgs(argsAfterWebhook);
+    // --model-profile selects the profile for this launch; its main model fills --model
+    const { modelProfile, missingName, remainingArgs: argsAfterProfile } = extractModelProfileFlag(profileFlag.remainingArgs);
+    if (missingName) {
+        console.error('[omc] Error: --model-profile requires a profile name.');
+        process.exit(1);
+    }
+    let launchArgs = argsAfterProfile;
+    if (modelProfile) {
+        // The environment names the profile before the config loads: the loader then takes this name, so a stale
+        // activeModelProfile in the file (a profile deleted by hand) does not stop the launch that is meant to pass it.
+        const envBefore = process.env.OMC_MODEL_PROFILE;
+        process.env.OMC_MODEL_PROFILE = modelProfile;
+        // A name that no config defines is refused here: the loader only warns about an unknown name it is given by the environment,
+        // and the launch would then run on the default models without the user noticing.
+        const config = loadConfig(process.cwd());
+        const defined = listModelProfileNames(config);
+        if (!defined.includes(modelProfile)) {
+            if (envBefore === undefined)
+                delete process.env.OMC_MODEL_PROFILE;
+            else
+                process.env.OMC_MODEL_PROFILE = envBefore;
+            console.error(`[omc] Error: model profile "${modelProfile}" is not defined. Defined: ${defined.join(', ') || 'none'}`);
+            process.exit(1);
+        }
+        launchArgs = withProfileMainModel(argsAfterProfile, config.modelProfiles?.[modelProfile]?.main);
+    }
+    // Read the raw flag before normalization maps --madmax/--yolo away.
+    const madmaxRequested = hasMadmaxFlag(launchArgs);
+    const normalizedArgs = normalizeClaudeLaunchArgs(launchArgs);
     const sessionId = `omc-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
     // Phase 1: preLaunch
     try {
@@ -1486,7 +2075,7 @@ export async function launchCommand(args) {
     }
     // Phase 2: run
     try {
-        await runClaude(cwd, normalizedArgs, sessionId);
+        await runClaude(cwd, normalizedArgs, sessionId, { madmaxRequested });
     }
     finally {
         // Phase 3: postLaunch

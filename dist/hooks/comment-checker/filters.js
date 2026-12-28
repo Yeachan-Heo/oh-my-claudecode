@@ -7,6 +7,23 @@
  */
 import { BDD_KEYWORDS, TYPE_CHECKER_PREFIXES } from './constants.js';
 /**
+ * Where a comment body can start: at the start of each line (after its
+ * delimiter: //, #, slash-star, --, HTML, ;, *), and after a second #, // or
+ * slash-star that follows a space on the same line.
+ */
+const BODY_START = /(?<=^|\n)[ \t]*(?:\/\/+|\/\*+|<!--|--|#+|;+|\*)?[ \t]*|(?<=\s)(?:\/\/+|\/\*+|#+)[ \t]*/g;
+/**
+ * True when the text, or a comment body inside it, starts with `phrase`. A
+ * phrase ending in a letter or digit must end there as well, so 'region' does
+ * not match 'regional'.
+ */
+function startsWithPhrase(text, phrase) {
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const end = /[a-z0-9]$/.test(phrase) ? '(?![a-z0-9])' : '';
+    const pattern = new RegExp(`^${escaped}${end}`);
+    return [...text.matchAll(BODY_START)].some((match) => match.index !== undefined && pattern.test(text.slice(match.index + match[0].length)));
+}
+/**
  * Filter for shebang comments (#!/usr/bin/env ...)
  */
 export function filterShebangComments(comment) {
@@ -25,17 +42,10 @@ export function filterBddComments(comment) {
         return { shouldSkip: false };
     }
     const text = comment.text.toLowerCase().trim();
-    // Check for BDD keywords
+    // Only a comment that starts with a keyword is a BDD comment
     for (const keyword of BDD_KEYWORDS) {
-        if (text.startsWith(`#${keyword}`) || text.startsWith(`// ${keyword}`)) {
+        if (startsWithPhrase(text, keyword)) {
             return { shouldSkip: true, reason: `BDD keyword: ${keyword}` };
-        }
-        if (text.includes(keyword)) {
-            // More lenient check for keywords anywhere in comment
-            const words = text.split(/\s+/);
-            if (words.some(w => BDD_KEYWORDS.has(w.replace(/[^a-z&]/g, '')))) {
-                return { shouldSkip: true, reason: `BDD keyword detected` };
-            }
         }
     }
     return { shouldSkip: false };
@@ -46,7 +56,7 @@ export function filterBddComments(comment) {
 export function filterDirectiveComments(comment) {
     const text = comment.text.toLowerCase().trim();
     for (const prefix of TYPE_CHECKER_PREFIXES) {
-        if (text.includes(prefix.toLowerCase())) {
+        if (startsWithPhrase(text, prefix.toLowerCase())) {
             return { shouldSkip: true, reason: `directive: ${prefix}` };
         }
     }
@@ -91,7 +101,7 @@ export function filterTodoComments(comment) {
     const text = comment.text.toUpperCase();
     const todoPatterns = ['TODO', 'FIXME', 'HACK', 'XXX', 'NOTE', 'REVIEW'];
     for (const pattern of todoPatterns) {
-        if (text.includes(pattern)) {
+        if (new RegExp(`\\b${pattern}\\b`).test(text)) {
             return { shouldSkip: true, reason: `todo marker: ${pattern}` };
         }
     }

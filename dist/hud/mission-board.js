@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { parseJsonLines } from '../lib/jsonl.js';
-import { getOmcRoot, getProcessSessionId, isLegacyStateMigrationEnabled, resolveSessionStatePaths, validateSessionId, } from '../lib/worktree-paths.js';
+import { getOmcRoot, getProcessSessionId, isLegacyStateMigrationEnabled, resolveSessionStatePaths, validateSessionId, resolveSessionStateAnchor, } from '../lib/worktree-paths.js';
 import { truncateToWidth } from '../utils/string-width.js';
 import { canonicalizeWorkers } from '../team/worker-canonicalization.js';
 const DEFAULT_CONFIG = {
@@ -413,13 +413,20 @@ function mergeMissions(previous, teamMissions, config) {
         .slice(0, config.maxMissions);
 }
 function collectTeamMissions(directory, config) {
-    const teamsRoot = join(getOmcRoot(directory), 'state', 'team');
-    return existsSync(teamsRoot)
-        ? readdirSync(teamsRoot, { withFileTypes: true })
-            .filter((entry) => entry.isDirectory())
-            .map((entry) => collectTeamMission(join(teamsRoot, entry.name), entry.name, config))
-            .filter((mission) => Boolean(mission))
-        : [];
+    // Team state lives under the repository's session anchor, whatever subdirectory the team was started from.
+    const missions = [];
+    const teamsRoot = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'team');
+    if (existsSync(teamsRoot)) {
+        for (const entry of readdirSync(teamsRoot, { withFileTypes: true })) {
+            if (!entry.isDirectory())
+                continue;
+            const mission = collectTeamMission(join(teamsRoot, entry.name), entry.name, config);
+            if (!mission)
+                continue;
+            missions.push(mission);
+        }
+    }
+    return missions;
 }
 /**
  * Build a team-only board view without reading or persisting session snapshots.
@@ -429,16 +436,23 @@ export function discoverTeamMissionBoardState(directory, rawConfig = DEFAULT_CON
     const config = resolveConfig(rawConfig);
     return mergeMissionBoardStates([{ updatedAt: new Date().toISOString(), missions: collectTeamMissions(directory, config) }], config);
 }
-export function refreshMissionBoardState(directory, rawConfig = DEFAULT_CONFIG, sessionId) {
+/**
+ * The board of one session (its persisted state merged with the team missions), read only: nothing is written.
+ * Readers such as the live board and `omc mission-board` use this, so they never race the hook writers.
+ */
+export function readMissionBoardView(directory, rawConfig = DEFAULT_CONFIG, sessionId) {
     const effectiveSessionId = sessionId ?? getProcessSessionId();
     const config = resolveConfig(rawConfig);
     const previous = readMissionBoardState(directory, effectiveSessionId);
-    const teamMissions = collectTeamMissions(directory, config);
-    const state = {
+    return {
         updatedAt: new Date().toISOString(),
-        missions: mergeMissions(previous, teamMissions, config),
+        missions: mergeMissions(previous, collectTeamMissions(directory, config), config),
     };
-    return writeState(directory, state, effectiveSessionId);
+}
+/** The board view of one session, written to its persisted state (used by the hud). */
+export function refreshMissionBoardState(directory, rawConfig = DEFAULT_CONFIG, sessionId) {
+    const effectiveSessionId = sessionId ?? getProcessSessionId();
+    return writeState(directory, readMissionBoardView(directory, rawConfig, effectiveSessionId), effectiveSessionId);
 }
 /**
  * List session ids that have a persisted mission board state, newest first.
@@ -448,7 +462,7 @@ export function refreshMissionBoardState(directory, rawConfig = DEFAULT_CONFIG, 
  * directories are per-process scratch files that never name a [CC] session.
  */
 export function listMissionBoardSessionIds(directory) {
-    const sessionsRoot = join(getOmcRoot(directory), 'state', 'sessions');
+    const sessionsRoot = join(getOmcRoot(resolveSessionStateAnchor(directory)), 'state', 'sessions');
     if (!existsSync(sessionsRoot))
         return [];
     const sessions = [];

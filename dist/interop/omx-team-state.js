@@ -212,23 +212,6 @@ export async function broadcastOmxMessage(teamName, fromWorker, body, cwd) {
     }
     return delivered;
 }
-/**
- * Mark a message as delivered in an omx worker's mailbox
- *
- * @deprecated Interop active write path must go through broker -> OMX team_* MCP APIs.
- */
-export async function markOmxMessageDelivered(teamName, workerName, messageId, cwd) {
-    const mailbox = await readOmxMailbox(teamName, workerName, cwd);
-    const msg = mailbox.messages.find((m) => m.message_id === messageId);
-    if (!msg)
-        return false;
-    if (!msg.delivered_at) {
-        msg.delivered_at = new Date().toISOString();
-        const p = mailboxPath(teamName, workerName, cwd);
-        await atomicWriteJson(p, mailbox);
-    }
-    return true;
-}
 // ============================================================================
 // Tasks
 // ============================================================================

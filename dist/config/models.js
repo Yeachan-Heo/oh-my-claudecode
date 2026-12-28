@@ -23,7 +23,7 @@ function isAccountPoolGateway(baseUrl) {
         return false;
     try {
         const url = new URL(baseUrl);
-        return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+        return url.protocol === 'http:' && url.hostname === '127.0.0.1' && (url.port || '80') === String(port);
     }
     catch {
         return false;
@@ -57,7 +57,7 @@ const TIER_ENV_KEYS = {
  * This matches SessionStart's behavior: CLAUDE_CODE_USE_BEDROCK=true
  * or CLAUDE_CODE_USE_BEDROCK=1 both enable Bedrock.
  */
-function isTruthyProviderFlag(value) {
+export function isTruthyProviderFlag(value) {
     const normalized = String(value ?? '').trim().toLowerCase();
     return normalized === '1' || normalized === 'true';
 }
@@ -116,36 +116,36 @@ export const BUILTIN_EXTERNAL_MODEL_DEFAULTS = {
  * User/project config overrides are applied later by the config loader
  * via deepMerge, so they take precedence over these defaults.
  */
-function readEnvValue(key) {
-    const value = process.env[key]?.trim();
+function readEnvValue(key, env = process.env) {
+    const value = env[key]?.trim();
     return value || undefined;
 }
-function resolveTierModelFromEnv(tier) {
+function resolveTierModelFromEnv(tier, env = process.env) {
     for (const key of TIER_ENV_KEYS[tier]) {
-        const value = readEnvValue(key);
+        const value = readEnvValue(key, env);
         if (value) {
             return value;
         }
     }
     return undefined;
 }
-function getDirectModelEnvValue() {
+function getDirectModelEnvValue(env = process.env) {
     for (const key of DIRECT_MODEL_ENV_KEYS) {
-        const value = readEnvValue(key);
+        const value = readEnvValue(key, env);
         if (value) {
             return value;
         }
     }
     return undefined;
 }
-function getProviderDetectionModelEnvValues() {
-    const directModel = getDirectModelEnvValue();
+function getProviderDetectionModelEnvValues(env = process.env) {
+    const directModel = getDirectModelEnvValue(env);
     if (directModel) {
         return [directModel];
     }
     const values = new Set();
     for (const tier of INHERIT_TIER_PRIORITY) {
-        const value = resolveTierModelFromEnv(tier);
+        const value = resolveTierModelFromEnv(tier, env);
         if (value) {
             values.add(value);
         }
@@ -254,16 +254,16 @@ function hasBedrockModelId(modelIds) {
  * agents causes 400 errors because the provider expects full Bedrock
  * model IDs with region/inference-profile prefixes.
  */
-export function isBedrock() {
+export function isBedrock(env = process.env) {
     // Primary signal: Claude Code's own env var
-    if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_BEDROCK)) {
+    if (isTruthyProviderFlag(env.CLAUDE_CODE_USE_BEDROCK)) {
         return true;
     }
     // Fallback: detect Bedrock model ID patterns in the active model env value.
     // Direct session model env vars win over lower-precedence tier defaults, so a
     // stale tier/default env must not mark a standard Claude session as Bedrock.
     // Covers region prefixes (us, eu, ap), cross-region (global), and bare (anthropic.)
-    return hasBedrockModelId(getProviderDetectionModelEnvValues());
+    return hasBedrockModelId(getProviderDetectionModelEnvValues(env));
 }
 /**
  * Check whether a model ID is a provider-specific identifier that should NOT
@@ -345,12 +345,12 @@ export function isAltProviderModelId(modelId) {
  * On Vertex, passing bare tier names causes errors because the provider
  * expects full Vertex model paths.
  */
-export function isVertexAI() {
-    if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_VERTEX)) {
+export function isVertexAI(env = process.env) {
+    if (isTruthyProviderFlag(env.CLAUDE_CODE_USE_VERTEX)) {
         return true;
     }
     // Fallback: detect vertex_ai/ prefix in the active model env value.
-    return hasVertexModelId(getProviderDetectionModelEnvValues());
+    return hasVertexModelId(getProviderDetectionModelEnvValues(env));
 }
 function hasVertexModelId(modelIds) {
     return modelIds.some((modelId) => modelId.toLowerCase().startsWith('vertex_ai/'));

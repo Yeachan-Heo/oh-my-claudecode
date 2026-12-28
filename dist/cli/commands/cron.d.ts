@@ -46,6 +46,7 @@ export interface AddCronOptions {
     platforms?: string[];
     timeoutSec?: number;
 }
+export declare function defaultCronEnv(): CronEnv;
 /** Register a job: validate, install the crontab entry or scheduled task, then record it. */
 export declare function addCronJob(options: AddCronOptions, overrides?: Partial<CronEnv>): CronResult;
 export declare function listCronJobs(cwd: string): CronJob[];

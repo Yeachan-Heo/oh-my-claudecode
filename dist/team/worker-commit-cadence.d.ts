@@ -1,9 +1,10 @@
 import { readFile, writeFile } from 'fs/promises';
+import type { CliAgentType } from './model-contract.js';
 export interface WorkerCadenceContext {
     teamName: string;
     workerName: string;
     worktreePath: string;
-    agentType: 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+    agentType: CliAgentType;
     enabled: boolean;
 }
 /** Service ownership fence supplied by the persistent runtime owner. */
@@ -34,6 +35,11 @@ export declare function resumeHookViaSentinel(worktreePath: string): Promise<voi
  * Synchronous for use inside shell-hook preamble checks and tight loops.
  */
 export declare function isHookPaused(worktreePath: string): boolean;
+/**
+ * Why a worker worktree must not be committed right now, undefined when it may be. It applies the preamble of the auto-commit hook:
+ * an unfinished rebase or merge, or the `.hook-paused` sentinel the leader sets while it rebases the worktree.
+ */
+export declare function workerWorktreeCommitBlock(worktreePath: string): string | undefined;
 export interface FallbackPollerHandle {
     stop: () => void;
 }

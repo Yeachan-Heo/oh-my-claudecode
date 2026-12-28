@@ -43,6 +43,13 @@ export declare function validateTeamConfig(config: PluginConfig): void;
 /** Validate the closed v1 workflow block without changing legacy config validation. */
 export declare function validateAutopilotWorkflows(config: unknown, source: string): void;
 export declare function validateAutopilotConfig(config: PluginConfig): void;
+/**
+ * Register the custom providers for a team directory. Recovery owners, service repair and scale-up
+ * run in processes that never started the team, so they call this before they resolve a provider.
+ * Only the user config is read, and only when the switch is on: an error in any other section or in
+ * the project file must not stop recovery, repair, scale-up or the Stop hook.
+ */
+export declare function registerTeamCustomProviders(teamCwd: string): void;
 export declare function loadConfig(workingDirectory?: string): PluginConfig;
 export declare function compactOmcStartupGuidance(content: string): string;
 /**

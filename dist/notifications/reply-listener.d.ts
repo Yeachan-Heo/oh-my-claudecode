@@ -16,9 +16,21 @@
  * Follows the daemon pattern from src/features/rate-limit-wait/daemon.ts
  */
 import { type SessionMapping } from "./session-registry.js";
+import { type InboundMessage, type RouteMatch } from "./inbound-router.js";
+import { type InboundDisposition } from "./platforms/registry.js";
+import { type StartupFailure, type StartupPlatform } from "./startup-failures.js";
+import { type DiscordAttachment, type SlackFile } from "./inbound-media.js";
 import type { ReplyConfig } from "./types.js";
+import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
+import { type ReactionPlatform } from "./phase-reactions.js";
 import { type FeishuDomain } from "./feishu.js";
 import { SlackConnectionStateTracker, type SlackValidationResult } from "./slack-socket.js";
+/**
+ * Takes the provider credentials out of the daemon's environment and returns them. No child of the daemon inherits them
+ * from its environment; they are never logged or saved.
+ * @internal Exported for testing only.
+ */
+export declare function takeAgentCredentials(): Record<string, string>;
 /** Reply listener daemon state */
 export interface ReplyListenerState {
     isRunning: boolean;
@@ -27,6 +39,10 @@ export interface ReplyListenerState {
     lastPollAt: string | null;
     telegramLastUpdateId: number | null;
     discordLastMessageId: string | null;
+    /** Discord: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+    discordCutoffAt?: string | null;
+    /** Telegram: messages sent before this time are not routed. Set by the first poll that finds the cursor empty. */
+    telegramCutoffAt?: string | null;
     /** Feishu cursor: create_time (ms) of the newest message handled; null until the first run sets it */
     feishuLastCreateTimeMs?: number | null;
     /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
@@ -38,6 +54,15 @@ export interface ReplyListenerState {
     generation?: string;
     /** Platform-provided start identity that prevents PID-reuse signalling. */
     processStartIdentity?: string;
+    /** The last Telegram voice message delivered to a session; enables voice replies to that session for 10 minutes. */
+    voiceOrigin?: VoiceOrigin;
+    /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
+    startupFailures?: StartupFailure[];
+}
+/** When a Telegram voice message reached a session (ISO time), and which session it was. */
+export interface VoiceOrigin {
+    at: string;
+    sessionId: string;
 }
 /** Daemon configuration (written to state file) */
 export interface ReplyListenerDaemonConfig extends ReplyConfig {
@@ -77,7 +102,11 @@ export interface DaemonResponse {
  * Only includes allowlisted variables to prevent credential leakage.
  * @internal Exported for testing only.
  */
-export declare function createMinimalDaemonEnv(): NodeJS.ProcessEnv;
+export declare function createMinimalDaemonEnv(xEnabled?: boolean): NodeJS.ProcessEnv;
+/** The last Telegram voice message delivered to a session, or null. */
+export declare function getVoiceOrigin(): VoiceOrigin | null;
+/** Appends a line to the reply listener log (the same redaction and rotation as the daemon). */
+export declare function logReplyListener(message: string): void;
 /**
  * Build daemon config from notification config.
  * Derives bot tokens, channel IDs, and reply settings from getNotificationConfig().
@@ -117,9 +146,49 @@ declare class RateLimiter {
     private timestamps;
     private readonly windowMs;
     constructor(maxPerMinute: number);
+    /** True when a slot is free. Takes no slot: call record() once the message is accepted. */
+    hasCapacity(): boolean;
+    /** Takes a slot. */
+    record(): void;
     canProceed(): boolean;
     reset(): void;
 }
+/**
+ * What routeMessage did with a message. `unrouted`: no route covers it, so the reply path takes it. `consumed`: the route
+ * settled it at once (cut-off, no pane, a repeat, a room message). `queued`: it waits in the chat batcher until its text is
+ * injected or released.
+ */
+export type RouteResult = "unrouted" | "consumed" | "queued";
+/**
+ * Hand a message that is not a reply to a registered notification to the route that covers it. Returns false when
+ * the switch is off or no route covers the message: the reply path then handles the message as before. A covering route
+ * whose session has no pane drops the message with a warning (without its text) and returns true.
+ */
+export declare function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig, cutoff: number | null): boolean;
+/** A match whose route's session has a pane: the only kind of match a message is accepted into. */
+type PanedMatch = RouteMatch & {
+    paneId: string;
+};
+/**
+ * The disposition of a message accepted into a route with a pane. Only a session route names its session: the latest
+ * registry entry of a pane may belong to an earlier session in that pane, so a pane route leaves its waiting entry
+ * to match by pane.
+ */
+export declare function routeDisposition(match: PanedMatch): InboundDisposition;
+/**
+ * Start the inbound loop of every active chat adapter that takes input. Each message is bound to its adapter and passed
+ * to `handle` (handleAdapterMessage in the daemon). The loops run until `signal` aborts.
+ */
+export declare function startAdapterInbound(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter, signal: AbortSignal, log: (message: string) => void, handle?: (message: InboundMessage, config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter) => Promise<InboundDisposition>): void;
+/** @internal Exported for testing only. Forgets the cached bot identities and the outage records. */
+export declare function resetBotIdentitiesForTests(): void;
+/**
+ * Inject the routed texts that are due. The activation of each conversation decides which texts go into its pane;
+ * the rate limiter applies to every injection, as it does to replies.
+ */
+export declare function deliverRoutedMessages(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: {
+    canProceed(): boolean;
+}): Promise<void>;
 /**
  * Inject reply text into a tmux pane after verification and sanitization.
  *
@@ -132,6 +201,13 @@ export type ReplyInjectionStep = {
     kind: "key";
     value: string;
 };
+/**
+ * Marks where the attachment parts start in an inbound text. composeInboundText removes it from the sender's text, so
+ * buildReplyInjectionSteps can cut the sender's text to maxMessageLength and keep every saved file's part whole.
+ */
+export declare const PARTS_SEPARATOR = "\uE000";
+/** The sender's text, then its attachment parts after PARTS_SEPARATOR. Empty parts are dropped. */
+export declare function composeInboundText(text: string, parts: readonly string[]): string;
 /**
  * The first 50 characters of the injected reply for the daemon log. The reply is redacted before it is cut
  * (see redactedPreview), not after: a key that starts shortly before the cut would otherwise be logged as
@@ -152,6 +228,72 @@ export declare function sendReplyInjectionSteps(paneId: string, steps: ReplyInje
  */
 export declare function injectReplyIntoHerdrPane(paneId: string, text: string, platform: string, config: ReplyListenerDaemonConfig, mapping?: SessionMapping): Promise<boolean>;
 /**
+ * True when a reply is exactly the /stop command, ignoring surrounding whitespace and letter case.
+ * @internal Exported for testing only.
+ */
+export declare function isStopCommand(text: string): boolean;
+/**
+ * The confirmation sent back to the chat once a reply was delivered. A /stop that
+ * interrupted the session is confirmed as such; every other reply keeps the injection text.
+ * @internal Exported for testing only.
+ */
+export declare function replyConfirmationText(text: string): string;
+/**
+ * Send Escape to the session in a pane, which interrupts the current response or tool call.
+ * Herdr panes go through the agent surface; tmux panes through send-keys.
+ */
+export declare function sendInterruptToPane(paneId: string): Promise<boolean>;
+/**
+ * Deliver one reply to the pane of its session; true when it reached the pane.
+ * @internal Exported for testing only.
+ */
+export declare function injectReply(paneId: string, text: string, platform: string, config: ReplyListenerDaemonConfig, mapping?: SessionMapping): Promise<boolean>;
+/** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1 or a webhook channel runs. */
+export declare function drainIngressQueue(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void>;
+/**
+ * The platforms the poll cycle and the Slack listener act on, under the same conditions. Feishu and X are
+ * included so that the daemon exits 1 only when every poller failed, not when the platforms above did.
+ * @internal Exported for testing only.
+ */
+export declare function configuredPlatforms(config: ReplyListenerDaemonConfig): StartupPlatform[];
+/**
+ * Poll Discord for new replies and inject them.
+ */
+export declare function pollDiscord(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void>;
+/**
+ * Poll Telegram for new replies and inject them.
+ * Uses httpsRequest with family:4 to match sendTelegram() pattern.
+ */
+export declare function pollTelegram(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void>;
+/**
+ * Shows the phase of the turn that an injected message started, as a reaction on that message (OMC_CHANNEL_MEDIA=1).
+ * `injectedAt` (ms, taken before the injection) keeps only the progress rows of this turn. The follow ends with the turn.
+ * An answer to AskUserQuestion enters a running turn with no start row of its own, so its follow takes the turn's rows as
+ * they come. /stop (with OMC_REPLY_STOP=1) shows Stopped at once and starts no follow: on an idle session no interrupt row
+ * comes, and a follow would take the next turn's rows for this message.
+ * The turn's progress rows come from the channel stream (OMC_CHANNEL_STREAM=progress). A failed reaction is logged;
+ * the reply is not affected.
+ */
+export declare function followPhaseReactions(config: ReplyListenerDaemonConfig, platform: ReactionPlatform, messageRef: string, mapping: SessionMapping, injectedAt: number, text: string): void;
+/**
+ * The text of a Discord message with its attachments: the content, then one part per saved file. Its files go to the
+ * inbox of the session's project under the message id.
+ */
+export declare function discordMessageText(config: ReplyListenerDaemonConfig, mapping: SessionMapping, message: {
+    id: string;
+    content: string;
+    attachments?: DiscordAttachment[];
+}): Promise<string>;
+/**
+ * The text of a Slack message with its files: the text, then one part per saved file. Files go to the inbox of the
+ * session's project under the message timestamp. Without a project path the text is injected alone.
+ */
+export declare function slackMessageText(config: ReplyListenerDaemonConfig, botToken: string, mapping: SessionMapping | undefined, event: {
+    ts: string;
+    text: string;
+    files?: SlackFile[];
+}): Promise<string>;
+/**
  * Poll the Feishu or Lark group for replies and inject them.
  *
  * A reply is taken only from an authorized open_id, only when it mentions the bot, and only when it replies
@@ -162,8 +304,27 @@ export declare function injectReplyIntoHerdrPane(paneId: string, text: string, p
  */
 export declare function pollFeishu(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void>;
 /**
+ * The state a daemon starts from: the saved state, or a fresh one, with this process as the pid. Failures saved by
+ * an earlier run describe credentials that may since have been fixed, so they are cleared here.
+ * @internal Exported for testing only.
+ */
+export declare function resumeDaemonState(saved: ReplyListenerState | null): ReplyListenerState;
+/**
+ * Record this daemon's own start identity in its state and PID record. The parent
+ * records it asynchronously and may exit first, and the poll loop rewrites the state
+ * from its own copy on every tick, which would drop an identity written later.
+ * @internal Exported for testing only.
+ */
+export declare function recordDaemonStartIdentity(state: ReplyListenerState): Promise<void>;
+/**
  * Main daemon polling loop
  */
+/**
+ * Starts the Discord voice channel when both switches are on and a bot token is set. Resolves with the session, or with
+ * null when the channel stays off or fails to start. A start failure is logged and never ends the poll loop. The
+ * channel's own log lines (speech recognition, /vc) go to the same log, not to the stderr of the detached daemon.
+ */
+export declare function startDiscordVoiceChannel(discordBotToken: string | undefined, authorizedDiscordUserIds: string[], env: NodeJS.ProcessEnv, logMessage: (message: string) => void): Promise<DiscordVoiceSession | null>;
 declare function pollLoop(): Promise<void>;
 /**
  * Start the reply listener daemon.

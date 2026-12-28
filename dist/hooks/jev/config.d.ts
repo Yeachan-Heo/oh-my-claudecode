@@ -31,6 +31,12 @@
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
  *   a bearer token, except to a literal loopback address (no key is sent there).
+ * - OMC_JEV_ENDPOINT_PROFILE: name of a kind "jev" profile in the endpoint
+ *   registry (endpoints.jsonc, scripts/lib/endpoint-profiles.mjs); its address,
+ *   model and key slot replace OMC_JEV_ENDPOINT, OMC_JEV_MODEL and the key.
+ *   OMC_JEV_FALLBACK_PROFILE: the profile taken while the shared breaker of the
+ *   primary endpoint is open (the script and hook paths read that breaker; this
+ *   config reads the primary only). See scripts/lib/jev-profile.mjs.
  * - OMC_JEV_MODEL: model named in the request body, default the `jev-latest`
  *   alias. Surrounding whitespace is trimmed; absent or empty asks for the
  *   default. Pin a version instead of the alias when a threshold is tuned to
@@ -64,9 +70,7 @@ export declare const JEV_DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemon
 /** Points currently promoted to active. Empty until the promotion ticket (07). */
 export declare const ACTIVATED_POINTS: ReadonlySet<string>;
 /**
- * Points that `all` and `all:active` never enable: they send more than the
- * bounded excerpts of the other points (`compaction` sends tool results and
- * user messages from the conversation), or are asked outside the hooks' own
+ * Points that `all` and `all:active` never enable: they are asked outside the hooks' own
  * judgment path (`delegation` of a coordinator session, `session-routing` of
  * scripts/jev-session.mjs), so each needs its own entry in OMC_JEV.
  */
@@ -97,6 +101,10 @@ export interface JevConfig {
     /** OMC_JEV_EXCERPT_CHARS_<POINT> overrides, keyed by the upper-cased variable suffix. */
     pointExcerptChars: Readonly<Record<string, number>>;
     endpoint: string;
+    /** The named endpoint profile (OMC_JEV_ENDPOINT_PROFILE or OMC_JEV_FALLBACK_PROFILE) that is used; absent when none is named or it cannot be used. */
+    endpointProfile?: string | null;
+    /** Why the named endpoint profile cannot be used (a code, see endpointProfileText): Jev is off while it is set. */
+    endpointProfileReason?: string | null;
     /** Model named in the request body (OMC_JEV_MODEL, trimmed; default the `jev-latest` alias). */
     model: string;
     logDir: string;
@@ -109,7 +117,7 @@ export interface JevConfig {
  * The part of the configuration that the state of the points and of the breaker needs. It names no directory, so
  * reading it starts no process; parseJevConfig adds the log directory, which asks git for the project root.
  */
-export type JevCoreConfig = Pick<JevConfig, 'apiKey' | 'masterOff' | 'points' | 'allPoints' | 'activatedPoints' | 'offPoints' | 'shadowPoints' | 'activateAll' | 'profile' | 'profileKnown' | 'endpoint'>;
+export type JevCoreConfig = Pick<JevConfig, 'apiKey' | 'masterOff' | 'points' | 'allPoints' | 'activatedPoints' | 'offPoints' | 'shadowPoints' | 'activateAll' | 'profile' | 'profileKnown' | 'endpoint' | 'endpointProfile' | 'endpointProfileReason'>;
 export declare function parseJevCore(env?: NodeJS.ProcessEnv): JevCoreConfig;
 /**
  * The whole configuration of the hooks and of `omc jev status`; the log directory defaults to the project's state.
@@ -124,18 +132,16 @@ export declare function parseJevConfig(env?: NodeJS.ProcessEnv, warn?: (message:
  * (scripts/persistent-mode.mjs) sends the last assistant message, which it
  * already bounds to 2000 characters, and a 200-character cut keeps only its
  * opening. Here the state carries the continuation message only.
- * compaction judges tool results by their start and end and the user's last
- * messages (hooks/jev-compaction.mjs bounds them itself, at most 4000
- * characters). task-size, skill-trigger and intent judge the user's prompt and
+ * task-size, skill-trigger and intent judge the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
  * loop-continuation. The values are the registry's (scripts/lib/jev-points.mjs), which
- * hooks/jev-compaction.mjs and scripts/jev-resolve.mjs read as well.
+ * scripts/jev-resolve.mjs reads as well.
  */
 export declare const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>>;
 /**
  * Excerpt limit for one point: its own variable, else the point's default
- * (POINT_DEFAULT_EXCERPT_CHARS: model-routing, task-size, skill-trigger, intent, learner-extraction, loop-continuation, compaction), else OMC_JEV_EXCERPT_CHARS.
+ * (POINT_DEFAULT_EXCERPT_CHARS: model-routing, task-size, skill-trigger, intent, learner-extraction, loop-continuation), else OMC_JEV_EXCERPT_CHARS.
  * The global variable does not apply to a point with its own default.
  */
 export declare function excerptCharsFor(point: string, config: JevConfig): number;
@@ -157,7 +163,9 @@ export declare function isJevStateOmitIdsEnabled(env?: NodeJS.ProcessEnv): boole
  * Master gate: is Jev enabled at all, independent of per-point state? A key
  * enables it, and so does a literal loopback endpoint, which needs no key.
  */
-export declare function isJevEnabled(config: Pick<JevCoreConfig, 'apiKey' | 'masterOff' | 'endpoint'>): boolean;
+export declare function isJevEnabled(config: Pick<JevCoreConfig, 'apiKey' | 'masterOff' | 'endpoint' | 'endpointProfileReason'>): boolean;
+/** Why a named endpoint profile is not used, as text for `omc jev status` and `omc jev doctor` (the code names no value). */
+export declare function endpointProfileText(reason: string): string;
 /**
  * Tri-state for one point: off | shadow | active.
  * Config gates first (key presence, master off, opt-in incl. the `all`

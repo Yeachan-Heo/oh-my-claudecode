@@ -12,10 +12,22 @@ import { type PermissionContext } from './permissions.js';
  * (the process env may hold `Path`), so there the names are compared upper-cased; the original key is kept.
  */
 export declare function adapterEnv(envAllow: string[], env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform): NodeJS.ProcessEnv;
+export interface AdapterInvocation {
+    command: string;
+    args: string[];
+    /** Passed to spawn on Windows so cmd.exe receives the already quoted command line unchanged. */
+    windowsVerbatimArguments?: boolean;
+}
 /**
- * Stops the adapter's whole process tree. On POSIX the adapter's process group is signalled. Windows has no process group, and the adapter
- * is started through cmd.exe (shell: true): a kill of that shell leaves the adapter and its children running. There taskkill /T /F ends the
- * tree, and the plain kill of the shell is only the fallback when taskkill cannot run or fails.
+ * The process to spawn for an adapter. Off Windows the command and args go straight to spawn. On Windows a .cmd or .bat shim
+ * (including a bare command such as npx, found through PATH and PATHEXT) runs through COMSPEC with every value quoted for it;
+ * any other adapter is spawned directly with no shell (issue #6093).
+ */
+export declare function resolveAdapterInvocation(command: string, args: string[], platform?: NodeJS.Platform, env?: NodeJS.ProcessEnv, exists?: (file: string) => boolean, cwd?: string): AdapterInvocation;
+/**
+ * Stops the adapter's whole process tree. On POSIX the adapter's process group is signalled. Windows has no process group, and a
+ * batch shim is started through cmd.exe: a kill of that shell leaves the adapter and its children running. There taskkill /T /F ends
+ * the tree, and the plain kill of the shell is only the fallback when taskkill cannot run or fails.
  */
 export declare function signalAdapter(child: ChildProcess, signal: NodeJS.Signals, platform?: NodeJS.Platform, spawnTaskkill?: (pid: number) => ChildProcess): void;
 export interface OpenOptions {
