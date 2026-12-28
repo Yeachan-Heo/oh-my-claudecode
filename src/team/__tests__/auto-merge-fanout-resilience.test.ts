@@ -55,7 +55,7 @@ describe('auto-merge fan-out recovery', () => {
     writeFileSync(join(shimDir, 'git'), [
       '#!/bin/sh',
       `real_git=${JSON.stringify(realGit)}`,
-      'if [ "$1" = "merge-base" ] && [ "$2" = "--is-ancestor" ] && [ "$3" = "--" ] && [ "$4" = ' + JSON.stringify(receiverSha) + ' ]; then',
+      'if [ "$1" = "merge-base" ] && [ "$2" = "--is-ancestor" ] && [ "$3" = "--" ] && [ "$5" = ' + JSON.stringify(receiverSha) + ' ]; then',
       '  echo "simulated transient git read failure" >&2',
       '  exit 128',
       'fi',

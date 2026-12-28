@@ -49,9 +49,9 @@ describe('auto-merge publication', () => {
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
-    // The merger checkout runs this hook. Touching leaves stale stat data in the index
-    // without changing the content, so the dirty check must still see a clean tree.
-    installGitHook('post-checkout', 'touch README.md');
+    // The merger checkout runs this hook. A fixed old mtime keeps the index stat data stale even when
+    // the touch lands in the same second as the index write; the content is unchanged, so the tree must still be clean.
+    installGitHook('post-checkout', 'touch -t 200001010000 README.md');
 
     await handle.pollOnce();
 

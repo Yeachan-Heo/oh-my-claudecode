@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 import { atomicWriteJson } from '../fs-utils.js';
 
 describe('auto-merge pending receiver bases', () => {
   const context = useMergeFixture({ workerCount: 3 });
-  const { start, ancestryStatus } = context;
+  const { start, ancestryStatus, events, installGitHook } = context;
   let fixture: typeof context.fixture;
   let config: typeof context.config;
   let persistedPath: string;
@@ -33,12 +33,10 @@ describe('auto-merge pending receiver bases', () => {
     const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
     const oldWorkerSha = await fixture.commitFile(oldSender.name, 'old.txt', 'old work\n');
     const newWorkerSha = await fixture.commitFile(newSender.name, 'new.txt', 'new work\n');
-    const oldTree = git(repoRoot, 'merge-tree', '--write-tree', base, oldWorkerSha).split('\n')[0];
-    const oldCandidate = commitTree(repoRoot, oldTree, [base, oldWorkerSha], 'merge old');
-    const newTree = git(repoRoot, 'merge-tree', '--write-tree', oldCandidate, newWorkerSha).split('\n')[0];
-    const newCandidate = commitTree(repoRoot, newTree, [oldCandidate, newWorkerSha], 'merge new');
-    git(repoRoot, 'update-ref', `refs/heads/${leaderBranch}`, newCandidate, base);
-    git(repoRoot, 'reset', '--hard', newCandidate);
+    git(repoRoot, 'merge', '--no-ff', '-m', 'merge old', oldWorkerSha);
+    const oldCandidate = git(repoRoot, 'rev-parse', 'HEAD');
+    git(repoRoot, 'merge', '--no-ff', '-m', 'merge new', newWorkerSha);
+    const newCandidate = git(repoRoot, 'rev-parse', 'HEAD');
     const invalidBase = commitTree(repoRoot, `${base}^{tree}`, [], 'orphan base');
 
     atomicWriteJson(persistedPath, {
@@ -74,6 +72,40 @@ describe('auto-merge pending receiver bases', () => {
     expect(ancestryStatus(oldWorkerSha, receiver.branch)).toBe(0);
     expect(ancestryStatus(newWorkerSha, receiver.branch)).toBe(0);
     expect(ancestryStatus(newWorkerSha)).toBe(0);
+  });
+
+  it('retires a delivered receiver from every pending sender, not only the publishing one', async () => {
+    const [firstSender, receiver, secondSender] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(firstSender.name);
+    await handle.registerWorker(receiver.name);
+    await handle.registerWorker(secondSender.name);
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits');
+    const firstSha = await fixture.commitFile(firstSender.name, 'first.txt', 'first\n');
+    await handle.pollOnce();
+
+    expect(ancestryStatus(firstSha)).toBe(0);
+    const pending = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
+      pendingFanOut?: { workers?: Record<string, { receiverBases?: Record<string, string> }> };
+    };
+    expect(pending.pendingFanOut?.workers?.[firstSender.name]?.receiverBases?.[receiver.name]).toBeTruthy();
+
+    // Installed after the first publication, so it runs only during the second. Git gives hooks GIT_DIR and
+    // GIT_PREFIX of the repository being merged; clear them so -C targets the receiver worktree.
+    installGitHook('post-merge', `env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_PREFIX git -C ${JSON.stringify(receiver.worktreePath)} checkout -- README.md`);
+    const secondSha = await fixture.commitFile(secondSender.name, 'second.txt', 'second\n');
+    await handle.pollOnce();
+
+    expect(ancestryStatus(secondSha)).toBe(0);
+    expect(ancestryStatus(firstSha, receiver.branch)).toBe(0);
+    expect(ancestryStatus(secondSha, receiver.branch)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'rebase_succeeded', worker: receiver.name }));
+    const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
+      pendingFanOut?: { workers?: Record<string, { receiverBases?: Record<string, string> }> };
+    };
+    // The first sender's record survives; only the delivered receiver key is retired from it.
+    expect(saved.pendingFanOut?.workers?.[firstSender.name]).toBeDefined();
+    expect(saved.pendingFanOut?.workers?.[firstSender.name]?.receiverBases?.[receiver.name]).toBeUndefined();
   });
 });
 
@@ -151,6 +183,16 @@ describe('auto-merge pending checkout confirmation', () => {
     expect(blocked.pendingFanOut?.workers?.[sender.name]?.checkoutRequired).toBe(true);
 
     git(repoRoot, 'checkout', leaderBranch);
+    // A leader ref lock makes publication fail after the checkout check, so only the resume can clear the block.
+    const leaderLock = join(repoRoot, '.git', 'refs', 'heads', `${leaderBranch}.lock`);
+    writeFileSync(leaderLock, '');
+    await restarted.pollOnce();
+    expect(ancestryStatus(second)).toBe(1);
+    const resumed = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
+      pendingFanOut?: { workers?: Record<string, { checkoutRequired?: boolean }> };
+    };
+    expect(resumed.pendingFanOut?.workers?.[sender.name]?.checkoutRequired).toBe(false);
+    rmSync(leaderLock);
     await restarted.pollOnce();
     expect(ancestryStatus(second)).toBe(0);
     const cleared = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {

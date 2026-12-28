@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 import { atomicWriteJson } from '../fs-utils.js';
@@ -22,7 +22,7 @@ describe('auto-merge reset after a receiver publication', () => {
     await handle.registerWorker(receiver.name);
     const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
     const hook = installGitHook('pre-rebase', [
-      `[ "$(git rev-parse --show-toplevel)" = ${JSON.stringify(receiver.worktreePath)} ] && exit 1`,
+      `[ "$(git rev-parse --show-toplevel)" = ${JSON.stringify(realpathSync(receiver.worktreePath))} ] && exit 1`,
     ].join('\n'));
     await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
     await handle.pollOnce();

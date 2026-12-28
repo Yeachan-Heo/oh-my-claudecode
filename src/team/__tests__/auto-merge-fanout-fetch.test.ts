@@ -131,8 +131,10 @@ describe('auto-merge fan-out fetch throttling', () => {
       for (const sha of workerShas) expect(ancestryStatus(sha)).toBe(0);
       rmSync(fetchLog, { force: true });
 
+      // Poll 2 is still inside the backoff window; poll 3 is the first poll where every receiver retries.
       await handle.pollOnce();
-      expect(countFetches(fetchLog)).toBeLessThanOrEqual(1);
+      await handle.pollOnce();
+      expect(countFetches(fetchLog)).toBe(1);
     } finally {
       vi.stubEnv('PATH', realPath);
     }

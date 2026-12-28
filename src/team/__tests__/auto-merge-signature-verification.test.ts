@@ -249,7 +249,7 @@ describe('auto-merge publication signature verification', () => {
     ["--no-ff '--verify-signatures'", false],
     ['--verify\\-signatures', false],
     ['--verify-sig', false],
-    ['"--verify-signatures', false],
+    ['"--verify-signatures', false, true],
     ['--verify-signatures "--no-verify-signatures"', true],
     ['--verify', true],
     ['--verify-signatures -m --no-verify-signatures', false],
@@ -261,12 +261,14 @@ describe('auto-merge publication signature verification', () => {
     ['--verify-signatures --log --no-verify-signatures', true],
     // Older Git versions reject this option themselves.
     ...(gitMergeHelp.includes('compact-summary') ? [['--compact-summary', true] as [string, boolean]] : []),
-  ] as Array<[string, boolean]>)('applies branch merge options set by a hook like Git does: %s', async (options, published) => {
+  ] as Array<[string, boolean, boolean?]>)('applies branch merge options set by a hook like Git does: %s', async (options, published, detached) => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
     const value = join(repoRoot, '.git', 'merge-options');
     writeFileSync(value, options);
     installGitHook('pre-merge-commit', `git config --local branch.${leaderBranch}.mergeOptions "$(cat ${JSON.stringify(value)})"`);
+    // Git's own `merge --ff-only` refuses an unclosed quote in mergeOptions; a detached leader keeps it out of publication.
+    if (detached) git(repoRoot, 'checkout', '--detach');
     const base = fixture.getBranchSha(leaderBranch);
     const handle = await start();
     await handle.registerWorker(worker.name);
@@ -402,8 +404,9 @@ describe('auto-merge publication signature verification', () => {
   });
 
   it.each(['1', '01', '1k', 'on'])('refuses an unsigned worker when merge.verifySignatures is true under Git rules: %s', async (value) => {
-    const { repoRoot, leaderBranch } = config;
-    git(repoRoot, 'config', 'merge.verifySignatures', value);
+    const { leaderBranch } = config;
+    // Set after the trial merge's own signature check, so the orchestrator's publication check decides.
+    installGitHook('pre-merge-commit', `git config --local merge.verifySignatures '${value}'`);
     const base = fixture.getBranchSha(leaderBranch);
     const handle = await start();
     await handle.registerWorker('worker-1');
@@ -418,7 +421,10 @@ describe('auto-merge publication signature verification', () => {
 
   it.each(['not-a-boolean', 'k', '08'])('fails closed on an invalid merge.verifySignatures value: %s', async (value) => {
     const { repoRoot, leaderBranch } = config;
-    git(repoRoot, 'config', 'merge.verifySignatures', value);
+    // Set by the hook, so the trial merge never parses the invalid value; only the publication check does.
+    installGitHook('pre-merge-commit', `git config --local merge.verifySignatures '${value}'`);
+    // A checked-out leader would let `merge --ff-only` parse the value and refuse there, so detach keeps Git out of it.
+    git(repoRoot, 'checkout', '--detach');
     const base = fixture.getBranchSha(leaderBranch);
     const handle = await start();
     await handle.registerWorker('worker-1');
