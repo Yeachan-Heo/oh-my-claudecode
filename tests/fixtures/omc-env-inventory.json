@@ -2574,6 +2574,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_SCALE_UP_OPERATION",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_SCALING_ENABLED",
       "class": "internal"
     },

@@ -77,6 +77,8 @@ export function inspectScaleUpDescendants(
   }
   const expected = `${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`;
   const alive: number[] = [];
+  // One unreadable process must not hide a descendant that is known to be alive.
+  const unknown: Array<{ pid: number; reason: string }> = [];
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
@@ -87,7 +89,8 @@ export function inspectScaleUpDescendants(
       stat = readLinuxProcStat(pid);
     } catch {
       if (linuxProcOwnedByCurrentUser(pid) === false) continue;
-      return { status: 'unknown', pids: [pid], reason: `proc_stat_unreadable:${pid}` };
+      unknown.push({ pid, reason: `proc_stat_unreadable:${pid}` });
+      continue;
     }
     if (!stat || stat.state === 'Z' || stat.state === 'X') continue;
     // A descendant cannot have started before the scaling process that spawned it.
@@ -104,7 +107,8 @@ export function inspectScaleUpDescendants(
       try {
         recheck = readLinuxProcStat(pid);
       } catch {
-        return { status: 'unknown', pids: [pid], reason: `proc_stat_recheck_unreadable:${pid}` };
+        unknown.push({ pid, reason: `proc_stat_recheck_unreadable:${pid}` });
+        continue;
       }
       if (!recheck || recheck.state === 'Z' || recheck.state === 'X' || recheck.startTicks !== stat.startTicks) continue;
       if (linuxProcOwnedByCurrentUser(pid) === false) continue;
@@ -116,11 +120,15 @@ export function inspectScaleUpDescendants(
       } catch {
         // Keep the unknown answer when ownership cannot be read.
       }
-      return { status: 'unknown', pids: [pid], reason: `proc_environ_unreadable:${pid}` };
+      unknown.push({ pid, reason: `proc_environ_unreadable:${pid}` });
+      continue;
     }
     if (raw.split('\0').includes(expected)) alive.push(pid);
   }
   if (alive.length > 0) return { status: 'alive', pids: uniquePids(alive) };
+  if (unknown.length > 0) {
+    return { status: 'unknown', pids: uniquePids(unknown.map(({ pid }) => pid)), reason: unknown[0]!.reason };
+  }
   return { status: 'stopped' };
 }
 

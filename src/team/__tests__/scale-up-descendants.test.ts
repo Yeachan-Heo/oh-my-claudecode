@@ -29,9 +29,28 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-import { inspectScaleUpDescendants, SCALE_UP_DESCENDANT_ENV_KEY } from '../scale-up-descendants.js';
+import {
+  inspectScaleUpDescendants, readLinuxProcStat, SCALE_UP_DESCENDANT_ENV_KEY,
+} from '../scale-up-descendants.js';
 
 const children: ChildProcess[] = [];
+
+/** Leaves out processes older than this test, such as a user service manager whose environment is unreadable. */
+function testStartIdentity(): string {
+  const stat = readLinuxProcStat(process.pid);
+  if (!stat) throw new Error('test process stat unavailable');
+  return `linux:${stat.startTicks}`;
+}
+
+function spawnChild(marker?: string): number {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    env: { ...process.env, ...(marker ? { [SCALE_UP_DESCENDANT_ENV_KEY]: marker } : {}) },
+    stdio: 'ignore',
+  });
+  children.push(child);
+  if (!child.pid) throw new Error('child did not start');
+  return child.pid;
+}
 
 afterEach(() => {
   fault.environPid = 0;
@@ -52,19 +71,28 @@ describe('scale-up descendant inspection', () => {
     'reports unknown when the environ read fails and the stat recheck throws',
     () => {
       const marker = `scale-up-recheck-${process.pid}`;
-      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-        env: { ...process.env, [SCALE_UP_DESCENDANT_ENV_KEY]: marker },
-        stdio: 'ignore',
-      });
-      children.push(child);
-      if (!child.pid) throw new Error('child did not start');
-      fault.environPid = child.pid;
-      fault.statPid = child.pid;
+      const pid = spawnChild(marker);
+      fault.environPid = pid;
+      fault.statPid = pid;
       fault.statReads = 0;
       fault.failStatAfter = 1;
 
-      const result = inspectScaleUpDescendants(marker);
-      expect(result).toMatchObject({ status: 'unknown', pids: [child.pid] });
+      const result = inspectScaleUpDescendants(marker, testStartIdentity());
+      expect(result).toMatchObject({ status: 'unknown', pids: [pid] });
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'reports a live descendant although an earlier process cannot be read',
+    async () => {
+      const marker = `scale-up-hidden-${process.pid}`;
+      fault.environPid = spawnChild();
+      const pid = spawnChild(marker);
+
+      // The child shows its own environment only once it has executed.
+      await vi.waitFor(() => {
+        expect(inspectScaleUpDescendants(marker, testStartIdentity())).toEqual({ status: 'alive', pids: [pid] });
+      }, { timeout: 5_000 });
     },
   );
 });
