@@ -835,6 +835,47 @@ function supportsGitHookCommand(cwd: string, configArgs: string[]): boolean {
 }
 
 /**
+ * Resolve a `git rev-parse` path report to an absolute path. Git 2.30 and
+ * older lack `--path-format=absolute` (Git 2.31) and print `--git-path`
+ * relative to the command's cwd, so resolve that against the cwd.
+ */
+function resolveGitReportedPath(cwd: string, reported: string): string {
+  if (!reported) return reported;
+  return isAbsolute(reported) ? reported : resolve(cwd, reported);
+}
+
+/**
+ * Shell Git for Windows uses to run a hook: Git's bundled sh.exe under the
+ * install root derived from `git --exec-path` first, then PATH.
+ */
+function findGitShell(cwd: string, execPath: string, envPath: string): string | undefined {
+  let dir = isAbsolute(execPath) ? execPath : resolve(cwd, execPath);
+  for (;;) {
+    for (const candidate of [join(dir, 'usr', 'bin', 'sh.exe'), join(dir, 'bin', 'sh.exe')]) {
+      if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  for (const entry of envPath.split(delimiter)) {
+    if (!entry) continue;
+    for (const name of ['sh.exe', 'sh']) {
+      const candidate = join(entry, name);
+      if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+    }
+  }
+  return undefined;
+}
+
+class MissingHookShellError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MissingHookShellError';
+  }
+}
+
+/**
  * Run a configured hook via Git's `hook run` (which supplies the hook
  * environment and configuration), falling back on older Git to executing the
  * resolved hook directly. Settings the published tree already has are not
@@ -861,7 +902,7 @@ function runHook(cwd: string, hookName: string, hookArgs: string[], settings: st
   let execPath: string;
   let prefix: string;
   try {
-    hookPath = gitOutput(cwd, ...configArgs, 'rev-parse', '--path-format=absolute', '--git-path', `hooks/${hookName}`);
+    hookPath = resolveGitReportedPath(cwd, gitOutput(cwd, ...configArgs, 'rev-parse', '--git-path', `hooks/${hookName}`));
     gitDir = gitOutput(cwd, ...configArgs, 'rev-parse', '--absolute-git-dir');
     execPath = gitOutput(cwd, ...configArgs, '--exec-path');
     prefix = gitOutput(cwd, ...configArgs, 'rev-parse', '--show-prefix');
@@ -879,9 +920,15 @@ function runHook(cwd: string, hookName: string, hookArgs: string[], settings: st
     PATH: inheritedPath ? `${execPath}${delimiter}${inheritedPath}` : execPath,
   };
   if (process.platform === 'win32') {
+    const shell = findGitShell(cwd, execPath, inheritedPath);
+    if (!shell) {
+      throw new MissingHookShellError(
+        `Could not run ${hookName} hook at ${hookPath}: no sh.exe found from Git's exec path (${execPath}) or PATH`,
+      );
+    }
     // Git for Windows runs hooks through sh so their shebang decides the interpreter;
     // passing the path to sh as a script would parse non-shell hooks as shell code.
-    execFileSync('sh', ['-c', '"$0" "$@"', hookPath, ...hookArgs], { cwd, stdio: 'pipe', windowsHide: true, env });
+    execFileSync(shell, ['-c', '"$0" "$@"', hookPath, ...hookArgs], { cwd, stdio: 'pipe', windowsHide: true, env });
   } else {
     execFileSync(hookPath, hookArgs, { cwd, stdio: 'pipe', windowsHide: true, env });
   }
@@ -890,7 +937,11 @@ function runHook(cwd: string, hookName: string, hookArgs: string[], settings: st
 function runPostMergeHook(cwd: string, settings: string[]): void {
   try {
     runHook(cwd, 'post-merge', ['0'], settings);
-  } catch {
+  } catch (err) {
+    if (err instanceof MissingHookShellError) {
+      process.stderr.write(`[team/merge-orchestrator] WARNING: ${err.message}\n`);
+      throw err;
+    }
     // A post-merge hook cannot change the result of the candidate merge.
   }
 }
@@ -932,7 +983,7 @@ function fastForwardLeaderWorktree(
   let mergeEnv: NodeJS.ProcessEnv | undefined;
   let before: string | undefined;
   try {
-    const lock = gitOutput(leaderWt, 'rev-parse', '--path-format=absolute', '--git-path', `refs/heads/${leaderBranch}.lock`);
+    const lock = resolveGitReportedPath(leaderWt, gitOutput(leaderWt, 'rev-parse', '--git-path', `refs/heads/${leaderBranch}.lock`));
     if (existsSync(lock)) return { status: 'blocked', worktreePath: leaderWt, detail: `Leader ref is locked: ${lock}` };
     const hookArgs: string[] = [];
     if (suppressHooks) {
