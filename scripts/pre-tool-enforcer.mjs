@@ -5825,10 +5825,15 @@ async function main() {
     // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
     let downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
     if (downscale && SESSION_ID_PATTERN.test(sessionId)) {
-      // Without the record PostToolUse cannot credit a required picture, so a Read whose source cannot be recorded keeps the original.
+      // Only prompt prerequisites read the record, so it is written only while the session has them. Without it PostToolUse cannot credit a required
+      // picture, so a Read whose source cannot be recorded keeps the original.
       try {
-        const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(data.tool_use_id || data.toolUseId), sessionId, { omcRoot: dirname(stateDir) });
-        rememberDownscaledSource(sessionScopedPath, downscale.updatedInput.file_path, downscale.source);
+        const options = { omcRoot: dirname(stateDir) };
+        const { sessionScopedPath: prerequisitesPath } = await resolveSessionStatePathsForHook(directory, 'prompt-prerequisites', sessionId, options);
+        if (existsSync(prerequisitesPath)) {
+          const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(data.tool_use_id || data.toolUseId), sessionId, options);
+          rememberDownscaledSource(sessionScopedPath, downscale.updatedInput.file_path, downscale.source);
+        }
       } catch {
         downscale = null;
       }

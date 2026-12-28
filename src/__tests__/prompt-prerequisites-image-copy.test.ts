@@ -181,6 +181,17 @@ describe('OMC_IMAGE_DOWNSCALE copies and prompt prerequisites', () => {
     expect(records()).toEqual([]);
   });
 
+  it.skipIf(copyOff)('keeps no source record in a session without prerequisites', () => {
+    const sb = sandbox();
+    writeFileSync(join(sb.project, 'src', 'first.png'), picture(180));
+
+    const copy = copyOf(preTool(sb, 'Read', { file_path: 'src/first.png' }, DOWNSCALE));
+    const records = () => entriesUnder(dirname(dirname(copy))).filter((path) => basename(path).startsWith('image-source-'));
+    expect(records()).toEqual([]);
+    postTool(sb, 'Read', { file_path: copy }, DOWNSCALE);
+    expect(records()).toEqual([]);
+  });
+
   it.skipIf(copyOff)('does not read an oversized required PNG before the image copy being read', () => {
     const sb = sandbox();
     const oversized = join(sb.project, 'src', 'oversized.png');
