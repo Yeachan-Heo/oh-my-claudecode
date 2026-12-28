@@ -205,9 +205,23 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     ["sub=push; trap 'p=git' DEBUG; $p $sub origin main", 'push'],
     ["sub=push; q=git; trap 'p=$q' DEBUG; $p $sub origin main", 'push'],
     ["sub=merge; trap 'p=gh' DEBUG; $p pr $sub 1", 'merge'],
+    ["sub=push; trap 'p=echo; trap p=git DEBUG' DEBUG; :; $p $sub origin main", 'push'],
+    [`sub=push; eval "trap 'p=git' DEBUG"; :; $p $sub origin main`, 'push'],
+    [`sub=push; trap '${'eval '.repeat(120)}p=git' DEBUG; :; $p $sub origin main`, 'push'],
   ])('reads the program a trap action assigns in the delivery check: %s', (command, kind) => {
     expect(deliveryTargets(command, root).map((target: { stage: string }) => target.stage)).toEqual([kind]);
   });
+
+  it.each([
+    ['in a trap action', `trap '${'eval '.repeat(24_000)}p=git' DEBUG`],
+    ['on the command line', `${'eval '.repeat(24_000)}p=git`],
+  ])('refuses a long eval chain %s before the hook times out', (_where, chain) => {
+    const started = Date.now();
+    const labels = destructiveCommandTargets(`${chain}; git reset --hard`, root).map((target: { label: string }) => target.label);
+    expect(labels).toContain('git reset --hard');
+    expect(deliveryTargets(`${chain}; sub=push; $p $sub origin main`, root)).not.toEqual([]);
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 60_000);
 
   it('never hides a discard label the same line gives without the trap', () => {
     const pairs = [

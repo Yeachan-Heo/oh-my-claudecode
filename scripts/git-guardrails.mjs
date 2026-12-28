@@ -115,6 +115,12 @@ let activeBudget = null;
 function freshBudget() {
   return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map() };
 }
+// The budget of the reads that collect assignments ahead of the scan (handlerAssignments, writesConfigSource). One scan shares it: each level of a nested
+// text reads the levels below it, so a budget per level would let a long eval chain outlast the hook's time limit. Past it, those reads assume the worst.
+function collectorBudget() {
+  if (activeBudget === null) return freshBudget();
+  return (activeBudget.collector ??= freshBudget());
+}
 // Charges the words a tail scan copies to the budget of the pass; false once it is spent, and the scan is refused rather than finished.
 function chargeScan(words) {
   if (activeBudget === null) return true;
@@ -1215,15 +1221,26 @@ function assignedValues(commands, inherited = new Map()) {
 // but its own commands and every other handler read what it assigns, so it counts as well. A here-document body is data, unless the action sources it.
 function handlerAssignments(commands) {
   const previousBudget = activeBudget;
-  activeBudget = freshBudget();
+  activeBudget = collectorBudget();
   try {
-    return commands.flatMap((words) => {
-      const command = commandStart(words);
-      return command?.trap ? actionCommands(command.text).flatMap(assigningWords).map(assignmentOf) : [];
-    });
+    return handlerAssignmentsAt(commands, 0, false);
   } finally {
     activeBudget = previousBudget;
   }
+}
+
+// An action can set another trap or run eval, and an eval can set a trap, so those texts are read as well, under the budget of this check. Past the budget or the
+// depth limit every NAME=value of the text counts: that may only add assignments.
+function handlerAssignmentsAt(commands, depth, handler) {
+  return commands.flatMap((words) => {
+    const own = handler ? assigningWords(words).map(assignmentOf) : [];
+    const command = commandStart(words);
+    const text = command?.trap || runsInShell(words) ? command?.text : undefined;
+    if (!text) return own;
+    activeBudget.remaining -= text.length;
+    if (depth >= GIT_ALIAS_DEPTH || activeBudget.remaining < 0) return [...own, ...(text.match(/[A-Za-z_]\w*\+?=[^\s;&|'"\\]*/g) ?? []).map(assignmentOf)];
+    return [...own, ...handlerAssignmentsAt(actionCommands(text), depth + 1, handler || Boolean(command?.trap))];
+  });
 }
 
 // The commands of a trap action, without its here-document bodies. An action that sources a file may run a body in this shell (. /dev/stdin <<E), and one
@@ -1241,7 +1258,7 @@ function actionCommands(text) {
 // one that is too large, so a text this check cannot read (OVERSIZED) is not taken as writing a source.
 function writesConfigSource(commands) {
   const previousBudget = activeBudget;
-  activeBudget = freshBudget();
+  activeBudget = collectorBudget();
   try {
     return writesConfigSourceAt(commands, 0, false);
   } finally {
@@ -1286,7 +1303,9 @@ function writesConfigSourceAt(commands, depth, child) {
   return commands.some((words) => {
     if (configWrite(words) || (!child && setsShellSource(words)) || depth >= GIT_ALIAS_DEPTH) return true;
     const text = shellCommand(words);
-    if (text === null || text.includes(OVERSIZED)) return false;
+    if (text === null) return false;
+    if (activeBudget.remaining < 0 || activeBudget.texts < 0 || activeBudget.scan < 0) return true;
+    if (text.includes(OVERSIZED)) return false;
     if (text.includes(INPUT_TEXT) || text.includes(UNDECODED)) return true;
     const inShell = runsInShell(words);
     return writesConfigSourceAt(shellCommands(text), depth + 1, child || !inShell);
@@ -1629,6 +1648,11 @@ function readShellCommand(tokens, budget) {
   if (!command) return { text: null, trap: false };
   const texts = command.text === undefined ? [] : [command.text];
   const trap = command.trap === true;
+  // Each level of an eval or trap text is read again, so its length is charged: a long eval chain is refused, not read past the hook's time limit.
+  if (command.text !== undefined) {
+    budget.remaining -= command.text.length;
+    if (budget.remaining < 0) return { text: OVERSIZED, trap };
+  }
   if (SHELL_NAMES.has(command.executable)) {
     const spec = SHELL_OPTIONS.get(command.executable) ?? POSIX_SHELL_OPTIONS;
     const readings = spec.readings.map((nextValue) => readShellOptions(command, tokens, spec, nextValue, budget));
@@ -2844,7 +2868,10 @@ export function parsedDeliveryStages(command, inherited = new Map(), out = []) {
       }
       // A shell text the command runs itself (sh -c TEXT) is read as part of this text, with its variables. An alias text (an expansion) is not read.
       const nestedCommand = words === subcommand ? shellCommand(words) : null;
-      if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) parsedDeliveryStages(nestedCommand, assigned, out);
+      // One too large to read gets the mark of an unread alias, which the delivery check refuses.
+      if (nestedCommand === null) continue;
+      if (nestedCommand.includes(OVERSIZED)) out.push('alias');
+      else parsedDeliveryStages(nestedCommand, assigned, out);
     }
   }
   return out;
@@ -2945,7 +2972,7 @@ export function deliveryTargets(command, cwd) {
     for (let index = 0; index < commands.length; index += 1) {
       const tokens = commands[index];
       const nestedCommand = shellCommand(tokens);
-      // An oversized text is not read here; commandLabels reports it, and the delivery check refuses a command with a label it does not know.
+      // An oversized text is not read here; parsedDeliveryStages marks it, and the delivery check refuses the call.
       if (nestedCommand !== null && !nestedCommand.includes(OVERSIZED)) appendAll(commands, shellCommands(nestedCommand));
       // The commands the words run as destructiveCommandLabel reads them: the words as they stand (the first), then each alias expansion. Only a
       // command with an alias, a push or a merge is placed; the cursor moves past those alone.
