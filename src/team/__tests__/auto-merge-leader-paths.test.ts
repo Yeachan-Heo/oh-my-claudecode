@@ -638,7 +638,11 @@ describe('auto-merge leader path settings', () => {
     expect(readFileSync(argsFile, 'utf-8')).toBe('--flag\ntwo words\n');
   });
 
-  it('keeps a filter whose command only compares a leader path as a string in the merger', async () => {
+  it.each([
+    'test a != .git/local && [ a != .git/x ] && false .git/v && expr .git/y : .git/y; : .git/z && true .git/w; record-cwd-filter',
+    'if test a != .git/local; then record-cwd-filter; fi',
+    'test a != .git/local < /dev/null && record-cwd-filter',
+  ])('keeps a filter that only uses a leader path as a string in the merger: %s', async (command) => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const marker = join(repoRoot, '..', 'filter-cwd');
@@ -656,7 +660,6 @@ describe('auto-merge leader path settings', () => {
     git(repoRoot, 'commit', '-m', 'base data');
     const base = git(repoRoot, 'rev-parse', 'HEAD');
     git(worker.worktreePath, 'reset', '--hard', base);
-    const command = 'test a != .git/local && [ a != .git/x ] && false && expr .git/y : .git/y && : .git/z && true .git/w && false .git/v; record-cwd-filter';
     const policy = leaderPolicy();
     git(repoRoot, 'config', '--file', policy, 'filter.cwd.clean', command);
     git(repoRoot, 'config', '--file', policy, 'filter.cwd.smudge', command);
@@ -674,7 +677,11 @@ describe('auto-merge leader path settings', () => {
     expect(cwds).toContain(join(repoRoot, '.omc', 'team', fixture.teamName, 'merger'));
   });
 
-  it('keeps a filter with file test operators on leader paths in the leader checkout', async () => {
+  it.each([
+    'test -f .git/local && [ -s .git/x ] && [ .git/a -nt .git/b ] && record-cwd-filter',
+    'if test -f .git/local; then record-cwd-filter; fi',
+    ': < .git/local && record-cwd-filter',
+  ])('runs a filter that opens or tests a leader path in the leader checkout: %s', async (command) => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];
     const marker = join(repoRoot, '..', 'filter-cwd');
@@ -698,7 +705,6 @@ describe('auto-merge leader path settings', () => {
     git(repoRoot, 'commit', '-m', 'base data');
     const base = git(repoRoot, 'rev-parse', 'HEAD');
     git(worker.worktreePath, 'reset', '--hard', base);
-    const command = 'test -f .git/local && [ -s .git/x ] && [ .git/a -nt .git/b ] && record-cwd-filter';
     const policy = leaderPolicy();
     git(repoRoot, 'config', '--file', policy, 'filter.cwd.clean', command);
     git(repoRoot, 'config', '--file', policy, 'filter.cwd.smudge', command);

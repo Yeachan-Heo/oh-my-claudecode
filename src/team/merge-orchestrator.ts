@@ -431,6 +431,9 @@ const TEST_FILE_OPERATORS = new Set([
   '-nt', '-ot', '-ef',
 ]);
 
+// Words that can stand before the program of a simple command.
+const SHELL_PREFIX_WORDS = new Set(['!', '{', 'if', 'then', 'elif', 'else', 'while', 'until', 'do']);
+
 type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'filter-command' | 'merge-driver' | 'default-key-command';
 
 /**
@@ -490,6 +493,8 @@ function commandMentionsLeaderPath(cwd: string, command: string): boolean {
   let program: string | undefined;
   let mentionsPath = false;
   let testFileOperator = false;
+  let inputRedirection = false;
+  let opensPath = false;
   const printedTextIsData = !/[|`>]|\$\(|<\(/.test(command);
   const stringOnlyCommand = (): boolean => {
     if (program === undefined) return false;
@@ -498,13 +503,21 @@ function commandMentionsLeaderPath(cwd: string, command: string): boolean {
   };
   const check = (): void => {
     if (!started) return;
-    if (program === undefined) program = word;
-    else if ((program === 'test' || program === '[') && TEST_FILE_OPERATORS.has(word)) testFileOperator = true;
-    if (isLeaderCommandPath(word) && absoluteLeaderTreePath(cwd, word) !== undefined) mentionsPath = true;
+    const leaderPath = isLeaderCommandPath(word) && absoluteLeaderTreePath(cwd, word) !== undefined;
+    if (inputRedirection) {
+      // The shell opens an input redirection, whatever the program is.
+      if (leaderPath) opensPath = true;
+      inputRedirection = false;
+    } else if (program === undefined) {
+      if (!SHELL_PREFIX_WORDS.has(word)) program = word;
+    } else if ((program === 'test' || program === '[') && TEST_FILE_OPERATORS.has(word)) {
+      testFileOperator = true;
+    }
+    if (leaderPath) mentionsPath = true;
     word = '';
     started = false;
   };
-  const mentionsFile = (): boolean => mentionsPath && !(printedTextIsData && stringOnlyCommand());
+  const mentionsFile = (): boolean => opensPath || (mentionsPath && !(printedTextIsData && stringOnlyCommand()));
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
     if (quote === "'") {
@@ -541,8 +554,7 @@ function commandMentionsLeaderPath(cwd: string, command: string): boolean {
     if (isGitSpace(char) || ';|&<>()'.includes(char)) {
       check();
       if (char === '<') {
-        // An input redirection is opened by the shell, whatever the program is.
-        program = '<';
+        inputRedirection = true;
       } else if (!isGitSpace(char) || char === '\n') {
         if (mentionsFile()) return true;
         program = undefined;
