@@ -7,8 +7,8 @@
  * Group, status, broadcast and newsletter messages are dropped: their author is not someone who wrote to the bot, and a
  * pairing code must not be sent for that author.
  * Outbound: text to OMC_WHATSAPP_HOME_CHANNEL (a JID such as 15551234567@s.whatsapp.net or a group JID).
- * Baileys is not an official WhatsApp API; the account can be restricted for automation, and this is stated in the
- * setup notes of the channel (docs/NOTIFICATIONS.md).
+ * Baileys is not an official WhatsApp API; the account can be restricted for automation. The adapter neither connects
+ * nor sends until the owner has accepted that risk with `omc setup whatsapp --accept-ban-risk` (whatsapp-consent.ts).
  *
  * Limit of sending: a send opens a second socket on the same auth directory. Baileys maps the stream "conflict" to
  * connectionReplaced (440), so while the send socket is open the inbound socket is replaced and closed. The inbound
@@ -24,6 +24,7 @@ import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
 import { removePairingQr, writePairingQr } from "./pairing-qr.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
+import { WHATSAPP_NOT_ACCEPTED, whatsAppBanRiskAccepted } from "../whatsapp-consent.js";
 
 const OPEN_TIMEOUT_MS = 30_000;
 const QR_FILE = "pairing-qr.txt";
@@ -31,6 +32,8 @@ const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
 // A connection must stay open this long before a close restarts the reconnect pause from one second.
 const STABLE_CONNECTION_MS = 60_000;
+/** Longest text sent in one WhatsApp message; longer text is sent as several messages. */
+export const WHATSAPP_MAX_TEXT_CHARS = 4096;
 
 export interface WhatsAppSettings {
   authDir: string;
@@ -297,6 +300,16 @@ function whenOpen(socket: BaileysSocket, timeoutMs: number): Promise<void> {
   });
 }
 
+/** The text in parts of at most WHATSAPP_MAX_TEXT_CHARS characters, never inside a code point. */
+export function splitForWhatsApp(text: string): string[] {
+  const characters = Array.from(text.trim());
+  const parts: string[] = [];
+  for (let i = 0; i < characters.length; i += WHATSAPP_MAX_TEXT_CHARS) {
+    parts.push(characters.slice(i, i + WHATSAPP_MAX_TEXT_CHARS).join(""));
+  }
+  return parts;
+}
+
 /** Sends the notification to the home chat. */
 export async function sendWhatsApp(
   payload: NotificationPayload,
@@ -316,7 +329,9 @@ export async function sendWhatsApp(
     socket = baileys.makeWASocket({ auth: state });
     socket.ev.on("creds.update", credentials.save);
     await whenOpen(socket, OPEN_TIMEOUT_MS);
-    await socket.sendMessage(settings.homeChannel, { text: payload.message });
+    for (const part of splitForWhatsApp(payload.message)) {
+      await socket.sendMessage(settings.homeChannel, { text: part });
+    }
     await credentials.settled();
     return { platform: "whatsapp", success: true };
   } catch (error) {
@@ -328,8 +343,15 @@ export async function sendWhatsApp(
 
 export const whatsAppAdapter: PlatformAdapter = {
   id: "whatsapp",
-  send: (payload) => sendWhatsApp(payload),
+  async send(payload) {
+    if (!whatsAppBanRiskAccepted()) return { platform: "whatsapp", success: false, error: WHATSAPP_NOT_ACCEPTED };
+    return sendWhatsApp(payload);
+  },
   async startInbound(onMessage, signal, log) {
+    if (!whatsAppBanRiskAccepted()) {
+      log(`ERROR: WhatsApp listener not started: ${WHATSAPP_NOT_ACCEPTED}`);
+      return;
+    }
     await runWhatsAppInbound({ settings: whatsAppSettings(), onMessage, signal, log });
   },
 };
