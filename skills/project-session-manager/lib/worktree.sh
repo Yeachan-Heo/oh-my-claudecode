@@ -163,20 +163,20 @@ psm_disable_worktree_hooks() {
 # Prints the key of the first smudge or process filter of the clone whose command has a relative path, and returns 0; returns 1
 # when none has. worktree add runs those filters on the PR tree (it skips only the hooks), so a relative command is a file of the PR.
 # A word of the command counts as relative when it has a '/' and does not start with '/' or '~'. A command whose first word
-# is an interpreter (sh, bash, dash, zsh, python, python3, node, perl, ruby) is also relative when its first argument that is
-# not an option is relative, because the interpreter runs that file.
+# is an interpreter (sh, bash, dash, zsh, python, python3, python3.*, node, perl, ruby), after any env and NAME=value words, is also
+# relative when its first argument that is not an option is relative, because the interpreter runs that file.
 # The operand of an option (python3 -c 'code', python3 -m name, node -r name, perl -I dir) counts as that argument on purpose: such a filter can
 # load a file of the PR tree too. python3 -c 'import json' runs a json.py of the PR, because python3 -c looks for modules in the work tree first.
 # Usage: psm_relative_filter <local_repo>
 psm_relative_filter() {
     local local_repo="$1"
-    local entry key value word interp arg i
+    local entry key value word interp arg i first k
     local -a words=()
     while IFS= read -r -d '' entry; do
         [[ "$entry" == *$'\n'* ]] || continue
         key="${entry%%$'\n'*}"
         value="${entry#*$'\n'}"
-        read -r -a words <<< "$value"
+        read -r -d '' -a words <<< "$value" || true
         (( ${#words[@]} )) || continue
         for i in "${!words[@]}"; do
             words[i]="${words[i]//[\"\']/}"
@@ -187,12 +187,22 @@ psm_relative_filter() {
                 return 0
             fi
         done
-        interp="${words[0]##*/}"
+        # env and NAME=value words in front of the interpreter do not change what runs.
+        first=0
+        while (( first < ${#words[@]} )); do
+            case "${words[first]##*/}" in
+                env|*=*) first=$((first + 1)) ;;
+                *) break ;;
+            esac
+        done
+        (( first < ${#words[@]} )) || continue
+        interp="${words[first]##*/}"
         case "$interp" in
-            sh|bash|dash|zsh|python|python3|node|perl|ruby) ;;
+            sh|bash|dash|zsh|python|python3|python3.*|node|perl|ruby) ;;
             *) continue ;;
         esac
-        for arg in "${words[@]:1}"; do
+        for (( k = first + 1; k < ${#words[@]}; k++ )); do
+            arg="${words[k]}"
             [[ "$arg" == -* ]] && continue
             if [[ "$arg" != /* && "$arg" != '~'* ]]; then
                 printf '%s\n' "$key"
@@ -237,8 +247,9 @@ psm_create_pr_worktree() {
     }
 
     # worktree add runs the clone's smudge and process filters on the PR tree. A relative command would be a file of that tree.
-    if psm_relative_filter "$local_repo" >/dev/null; then
-        echo "error|A git filter uses a relative path and would run code from the PR; review refused."
+    local relative_key=""
+    if relative_key="$(psm_relative_filter "$local_repo")"; then
+        echo "error|A git filter (${relative_key}) uses a relative path and would run code from the PR; review refused."
         return 1
     fi
 

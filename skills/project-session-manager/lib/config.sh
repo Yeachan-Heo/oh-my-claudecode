@@ -123,10 +123,15 @@ psm_set_project() {
         "$PSM_PROJECTS" > "$tmp" && mv "$tmp" "$PSM_PROJECTS"
 }
 
-# Get default worktree root
+# Get default worktree root. A relative value counts from $HOME, the base of the ~ expansion, so every caller gets the same path.
 psm_get_worktree_root() {
     local root=$(jq -r '.defaults.worktree_root // "~/.psm/worktrees"' "$PSM_PROJECTS")
-    echo "${root/#\~/$HOME}"
+    root="${root/#\~/$HOME}"
+    case "$root" in
+        /*) ;;
+        *) root="$HOME/$root" ;;
+    esac
+    echo "$root"
 }
 
 # Get cleanup days setting

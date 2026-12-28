@@ -144,7 +144,7 @@ function visionResult(env: NodeJS.ProcessEnv): CheckResult {
   const tiers = (input as { models?: unknown }).models;
   const idOf = (tier: 'opus' | 'sonnet'): unknown =>
     tiers !== null && typeof tiers === 'object' ? (tiers as Record<string, { id?: unknown } | undefined>)[tier]?.id : undefined;
-  const hasTierIds = typeof idOf('opus') === 'string' && typeof idOf('sonnet') === 'string';
+  const hasTierIds = [idOf('opus'), idOf('sonnet')].every((id) => typeof id === 'string' && id.trim() !== '');
   if (!hasTierIds) return { met: null, text: PROFILE_CONFIG_TEXT };
   const extra = (input as { extraModels?: unknown }).extraModels;
   const entries = extra !== null && typeof extra === 'object' ? Object.entries(extra as Record<string, unknown>) : [];

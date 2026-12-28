@@ -267,6 +267,17 @@ describe('checks: met, not met, and not checked', () => {
     expect(checkResult('vision-model', checkCtx({ OMC_PROVIDER_PROFILES_FILE: file })).met).toBeNull();
   });
 
+  it('vision-model is not checked for a profile whose opus id is blank, which loadProfile rejects', () => {
+    const file = join(root, 'blank-opus.jsonc');
+    const profile = {
+      baseUrl: 'https://llm.acme.example/anthropic',
+      models: { opus: { id: ' ' }, sonnet: { id: 'acme-large' } },
+      extraModels: { v: { id: 'acme-vision', vision: true } },
+    };
+    writeFileSync(file, JSON.stringify({ defaultProfile: 'acme', profiles: { acme: profile } }));
+    expect(checkResult('vision-model', checkCtx({ OMC_PROVIDER_PROFILES_FILE: file })).met).toBeNull();
+  });
+
   it('media-provider is met by a model with its key, or by a command', () => {
     writeConfig({ media: { models: { video: { fal: 'fal-model' } } } });
     expect(checkResult('media-provider', checkCtx({ FAL_KEY: 'key' })).met).toBe(true);

@@ -138,7 +138,7 @@ function projectEnv(path: string): { env: Record<string, unknown>; problem?: str
 }
 
 /** The location a path names: its real place when it exists, so that a link to a user file is that user file. */
-function locationOf(path: string): string {
+export function locationOf(path: string): string {
   try {
     return realpathSync(path);
   } catch {

@@ -489,8 +489,6 @@ STUB
         echo "feature_name=\"${BLOCK_FEATURE_NAME-}\""
         echo "local_path=\"${repo}\""
         echo "no_claude=\"${BLOCK_NO_CLAUDE:-false}\""
-        echo "source \"${SCRIPT_DIR}/../lib/config.sh\""
-        echo "psm_init >/dev/null"
         extract_skill_block "$marker"
     } > "$script"
     BLOCK_RC=0
@@ -920,6 +918,18 @@ if _psm_pane_has_claude_prompt "$frame_pane" zsh; then
 else
     pass "recorded input box in a zsh pane is not the prompt"
 fi
+
+echo ""
+echo "=== a relative defaults.worktree_root counts from HOME, whatever the directory ==="
+
+case_dir="$(new_case "relative-root")"
+home="${case_dir}/home"
+mkdir -p "${home}/.psm"
+jq -n '{aliases: {}, defaults: {worktree_root: "custom/wt"}}' > "${home}/.psm/projects.json"
+root_here="$(cd "$case_dir" && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
+root_elsewhere="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
+assert_equals "relative root from the case directory is HOME/custom/wt" "${home}/custom/wt" "$root_here"
+assert_equals "relative root from / is HOME/custom/wt" "${home}/custom/wt" "$root_elsewhere"
 
 echo "Results: ${PASS} passed, ${FAIL} failed"
 

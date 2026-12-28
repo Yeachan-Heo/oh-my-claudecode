@@ -169,6 +169,8 @@ describe('session-start.mjs off-record session', () => {
    * The detached refresh child writes the update cache after its registry request, under a lock that it releases last.
    * waitForFile cannot tell the stale cache from the refreshed one, so this waits for the registry field and the released lock.
    * The cache is read before the lock is checked: the field is only written while the lock is held.
+   * It assumes one write of claudeCodeCheckedAt: only the Claude Code check writes that field. The fake plugin package.json has no
+   * version; it feeds currentVersion only, never this field.
    */
   async function waitForUpdateCacheRefresh(timeoutMs = 15_000): Promise<void> {
     const cachePath = join(claudeDir, '.omc', 'update-check.json');
