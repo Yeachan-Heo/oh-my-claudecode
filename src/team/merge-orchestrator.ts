@@ -1204,10 +1204,24 @@ export async function startMergeOrchestrator(
 
   // A withdrawal fence blocks every saved base while the worker keeps the withdrawn tip's history.
   // A reset or rebase onto the leader that drops that history clears the fence and recovers.
+  // A withdrawn tip that the leader later accepted ends the fence without claiming the leader tip as
+  // the worker's base; the caller adopts the withdrawn tip when both branches still contain it.
   // A pruned withdrawn object can no longer be in the worker history; a real Git failure still blocks.
-  function withdrawalDisposition(entry: WorkerEntry, tips: WorkerTips): 'none' | 'recovered' | 'blocked' {
+  function withdrawalDisposition(
+    entry: WorkerEntry,
+    tips: WorkerTips,
+  ): 'none' | 'recovered' | 'blocked' | { accepted: string } {
     const withdrawn = withdrawnTips.get(entry.workerName);
     if (!withdrawn) return 'none';
+    try {
+      if (isAncestor(withdrawn, tips.leaderSha)) {
+        withdrawnTips.delete(entry.workerName);
+        persistState();
+        return { accepted: withdrawn };
+      }
+    } catch {
+      if (!isMissingObject(withdrawn)) return 'blocked';
+    }
     try {
       if (!isAncestor(tips.leaderSha, tips.workerSha)) return 'blocked';
     } catch {
@@ -1243,6 +1257,12 @@ export async function startMergeOrchestrator(
       return 'eligible';
     }
     if (isInheritedTip(entry, workerSha)) return 'inherited';
+    if (withdrawal !== 'none' && isAncestor(withdrawal.accepted, workerSha)) {
+      // Anchor on the accepted tip, not the leader tip: a later leader reset removing it must not
+      // make the worker eligible to republish the removed history.
+      setWorkerBase(entry, withdrawal.accepted);
+      return 'eligible';
+    }
     const baseSha = freshWorktreeBaseSha ?? entry.baseSha;
     if (baseSha && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
       setWorkerBase(entry, baseSha);

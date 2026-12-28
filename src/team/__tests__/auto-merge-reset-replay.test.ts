@@ -252,4 +252,73 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded', worker: receiver.name }));
     await drain(restarted);
   });
+
+  function acceptWithdrawnTip(receiverBranch: string): string {
+    git(config.repoRoot, 'merge', '--no-ff', '--no-edit', receiverBranch);
+    return fixture.getBranchSha(config.leaderBranch);
+  }
+
+  it('publishes a new worker commit after the leader accepts the withdrawn tip', async () => {
+    const { repoRoot } = config;
+    const { handle, receiver, receiverSha } = await withdrawReceiverPublication();
+    acceptWithdrawnTip(receiver.branch);
+    expect(ancestryStatus(receiverSha)).toBe(0);
+
+    const after = await fixture.commitFile(receiver.name, 'after-accepted.txt', 'work after accepted withdrawal\n');
+    await handle.pollOnce();
+
+    expect(ancestryStatus(after)).toBe(0);
+    expect(existsSync(join(repoRoot, 'after-accepted.txt'))).toBe(true);
+  });
+
+  it('publishes a new worker commit rebased onto the leader after the leader accepts the withdrawn tip', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, receiver, receiverSha } = await withdrawReceiverPublication();
+    acceptWithdrawnTip(receiver.branch);
+    await fixture.commitFile(receiver.name, 'after-rebase-accepted.txt', 'work after accepted withdrawal\n');
+    git(receiver.worktreePath, 'rebase', leaderBranch);
+    const after = fixture.getBranchSha(receiver.branch);
+    expect(ancestryStatus(receiverSha)).toBe(0);
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(after)).toBe(0);
+    expect(existsSync(join(repoRoot, 'after-rebase-accepted.txt'))).toBe(true);
+  });
+
+  it('publishes a new worker commit after a restart when the leader accepts the withdrawn tip', async () => {
+    const { repoRoot } = config;
+    const { handle, receiver, receiverSha, base } = await withdrawReceiverPublication();
+    await drain(handle);
+    acceptWithdrawnTip(receiver.branch);
+    expect(ancestryStatus(receiverSha)).toBe(0);
+
+    const after = await fixture.commitFile(receiver.name, 'after-restart-accepted.txt', 'work after accepted withdrawal\n');
+    const restarted = await start();
+    await restarted.registerWorker(receiver.name, base);
+    await restarted.registerWorker(fixture.workers[0].name);
+    await restarted.pollOnce();
+
+    expect(ancestryStatus(after)).toBe(0);
+    expect(existsSync(join(repoRoot, 'after-restart-accepted.txt'))).toBe(true);
+  });
+
+  it('does not republish work after the leader accepts the withdrawn tip and then resets it away', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, receiver, receiverSha, leader } = await withdrawReceiverPublication();
+    acceptWithdrawnTip(receiver.branch);
+    expect(ancestryStatus(receiverSha)).toBe(0);
+    const after = await fixture.commitFile(receiver.name, 'after-removed.txt', 'work after accepted withdrawal\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(after)).toBe(0);
+
+    git(repoRoot, 'reset', '--hard', leader);
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    expect(ancestryStatus(receiverSha)).toBe(1);
+    expect(ancestryStatus(after)).toBe(1);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
+    expect(existsSync(join(repoRoot, 'after-removed.txt'))).toBe(false);
+  });
 });
