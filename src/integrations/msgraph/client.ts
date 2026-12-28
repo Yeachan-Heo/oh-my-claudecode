@@ -53,7 +53,7 @@ export interface GraphClient {
   listSubscriptions(): Promise<GraphSubscription[]>;
   updateSubscriptionExpiration(id: string, expirationDateTime: string): Promise<GraphSubscription>;
   /**
-   * The transcript as WebVTT, or null when Graph has no content for it (yet). An application token reads a meeting only
+   * The transcript text (WebVTT, or plain text when speaker attribution is off), or null when Graph has no content for it (yet). An application token reads a meeting only
    * through the user who organized it, so the path names that user.
    */
   transcriptContent(userId: string, meetingId: string, transcriptId: string): Promise<string | null>;
@@ -187,7 +187,7 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
     async transcriptContent(userId, meetingId, transcriptId) {
       const path = `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/transcripts/${encodeURIComponent(transcriptId)}/content`;
       let response = await request('GET', `${path}?$format=text/vtt`, undefined, 'text/vtt');
-      // A tenant that turns speaker attribution off refuses the VTT format. The same transcript comes without the format.
+      // A tenant that turns speaker attribution off refuses the VTT format. The same transcript comes back as plain text without it.
       if (response.status === 403 && (await innerErrorCode(response.clone())) === 'SpeakerAttributionNotAllowed') {
         response = await request('GET', path, undefined, 'application/vnd.microsoft.graph.transcript+text');
       }

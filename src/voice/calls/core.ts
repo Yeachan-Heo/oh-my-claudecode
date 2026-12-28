@@ -161,7 +161,8 @@ export class CallManager {
       if (latest.state === 'answered' || latest.state === 'completed') return latest;
       const failure = `initiate: ${reason(error)}`;
       this.write({ ...latest, state: 'failed', failure });
-      throw new Error(failure);
+      // The call id lets the agent end the call with end_call if the provider placed it after all.
+      throw new Error(`${failure} (call ${record.callId})`);
     }
     const latest = this.get(record.callId);
     // An id that a webhook has already bound names the call itself; the reply can carry only the id of the request.
@@ -186,7 +187,10 @@ export class CallManager {
       await this.options.provider.hangup({ callId, providerCallId: providerCallId! });
     } catch (error) {
       const latest = this.get(callId);
-      return latest.hungUp ? latest : this.write({ ...latest, state: 'failed', failure: latest.failure ?? `hangup: ${reason(error)}` });
+      if (latest.hungUp) return latest;
+      // The process log names the call, never the number: the record in calls.jsonl keeps the number for end_call to retry.
+      console.error(`[omc-voice] call ${callId}: hangup failed (${reason(error)}); end_call can retry it`);
+      return this.write({ ...latest, state: 'failed', failure: latest.failure ?? `hangup: ${reason(error)}` });
     }
     return this.write({ ...this.get(callId), hungUp: true });
   }

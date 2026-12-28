@@ -205,7 +205,7 @@ describe('Telnyx call control', () => {
       now: () => NOW,
       newId: () => 'call-1',
     });
-    await expect(manager.initiate({ to: '+48500000000', task: 'umów wizytę' })).rejects.toThrow('reply lost');
+    await expect(manager.initiate({ to: '+48500000000', task: 'umów wizytę' })).rejects.toThrow('initiate: reply lost (call call-1)');
     const answered = JSON.stringify({ data: { event_type: 'call.answered', payload: { call_control_id: 'mock-call-1' } } });
     const timestamp = String(NOW_SECONDS);
     const headers = {
@@ -231,7 +231,12 @@ describe('Telnyx call control', () => {
   });
 
   it('keeps the leg id when the hangup fails, so end_call can hang the leg up again', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const { manager, provider, setFailing } = await endedWithoutId('ended-retry.jsonl', true);
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining('call call-1: hangup failed (telnyx request failed with HTTP 500)')));
+    // The process log names the call and the reason, never the callee's number.
+    expect(log.mock.calls.flat().join('\n')).not.toContain('+48500000000');
+    log.mockRestore();
     await vi.waitFor(() => expect(manager.get('call-1').providerCallId).toBe('mock-call-1'));
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(manager.get('call-1')).toMatchObject({ state: 'failed', providerCallId: 'mock-call-1' });

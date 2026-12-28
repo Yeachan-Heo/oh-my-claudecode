@@ -412,7 +412,8 @@ function changeKey(item: Record<string, unknown>, fields: string[]): string {
  * that was subscribed to, so an entry for a subscription that sends it covers it too.
  */
 function acceptedResource(resource: string, accepted: readonly string[]): boolean {
-  const names = [resource];
+  // Graph writes a user id as users('id') or as users/id; an entry names the second form.
+  const names = [resource, resource.replace(/^users\('([^']+)'\)\//, 'users/$1/')];
   const transcript = parseTranscriptResource(resource);
   if (transcript) {
     names.push(

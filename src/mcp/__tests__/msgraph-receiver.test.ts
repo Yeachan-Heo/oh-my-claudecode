@@ -125,6 +125,15 @@ describe('msgraph receiver response codes', () => {
     expect(await call(port, 'POST', '/msgraph', batch('s-1', resource))).toMatchObject({ status });
   });
 
+  it.each([
+    ['users/*', 202],
+    ['users/USER-2/onlineMeetings(*', 400],
+  ])('checks a recording with a quoted user id against the accepted entry %s', async (accepted, status) => {
+    const { port } = await start({ acceptedResources: [accepted] });
+    const resource = "users('USER-1')/onlineMeetings('MEET-1')/recordings('REC-1')";
+    expect(await call(port, 'POST', '/msgraph', batch('q-1', resource))).toMatchObject({ status });
+  });
+
   it('takes a notification without an id, once per event', async () => {
     const { port, onNotification } = await start({ acceptedResources: ['chats*'] });
     const post = (item: Record<string, unknown>) =>
