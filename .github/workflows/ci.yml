@@ -30,12 +30,13 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          # Nothing here loads better-sqlite3. On Node 20 `npm ci` spends about a minute on it (12.10+ ships no
-          # Node 20 prebuild); the Node 20 test and build jobs keep that install path tested.
+          # On Node 20 `npm ci` spends about a minute on better-sqlite3 (12.10+ ships no Node 20 prebuild); the
+          # Node 20 test and build jobs keep that install path tested.
           node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies
+        id: install
         run: npm ci
 
       - name: Type check
@@ -46,6 +47,12 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=8192
         run: npm run lint --if-present
+
+      # The test shards run these files too, but report them only when the whole shard ends.
+      # inventory-graph-drift.test.ts stays in the shards: it takes minutes on its own.
+      - name: Contract tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run test:contracts
 
   test-shard:
     name: Test (shard ${{ matrix.shard }}/2)
@@ -555,8 +562,10 @@ jobs:
         with:
           node-version: '20'
 
+      # A head that predates this script proves nothing, so the hold below applies.
       - name: Decide whether Release Build Freshness proved the generated delta
         id: release-freshness
+        if: hashFiles('scripts/ci/release-artifact-acceptance.mjs') != ''
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}

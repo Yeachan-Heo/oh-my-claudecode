@@ -24,6 +24,7 @@ import {
   SHELL_NAMES,
   SHELL_OPTIONS,
   shellWord,
+  trapActionIndex,
   UNDECODED,
 } from './shell-options.mjs';
 import { DEV_WRAPPERS, GIT_WRAPPERS, longOption, wrapperTakesValue } from './shell-wrappers.mjs';
@@ -714,6 +715,19 @@ function classify(words, heredocs, depth, fdInputs = new Map()) {
     const label = gitLabel(argWords);
     if (label) return label;
     return xargs ? UNREADABLE_LABEL : null;
+  }
+  if (name === 'trap') {
+    const operands = argWords.map((word) => readValue(word) ?? '');
+    if (/^-[lpP]/.test(operands[0] ?? '')) return null; // prints, whatever the words after it expand to
+    const at = trapActionIndex(operands);
+    // One word that expands to several can hold the text and its signal: trap "${args[@]}", trap {'rm -rf x',EXIT}.
+    if (argWords.slice(0, at === -1 ? argWords.length : at + 1).some((word) => word.canSplit || word.expanded)) return UNREADABLE_LABEL;
+    if (at === -1) return null;
+    // A plain variable in the text is read as written, so `trap "kill $pid" EXIT` is not asked about. Any other expansion can add commands to the
+    // text (${x:+; rm -rf y}). A substitution is not read here either: its commands are segments already, and a nest would be read twice at every level.
+    const { value, dynamic } = argWords[at];
+    if (value === null || (dynamic && /[$`]|[<>]\(/.test(value.replace(/\$(?:\w+|[!$?#]|\{\w+\})/g, '')))) return UNREADABLE_LABEL;
+    return classifyText(value, heredocs, depth + 1, fdInputs);
   }
   if (SQL_CLIENTS.has(name)) {
     // An ANSI-C SQL text that does not decode (a \n or a \t), or an expansion, is unreadable: its text is not the one the client gets.

@@ -1600,6 +1600,22 @@ function resultText(toolName, value) {
   return null;
 }
 
+// OMC_READ_SKELETON redirects a Read to a skeleton file in the state root (PreToolUse updatedInput), and PostToolUse gets that path. The
+// skeleton's file name is a hash, so its first line is the only record of the file it shows (code-skeleton.mjs): the path relative to the
+// working directory. Returns the input naming that file, else the input as it is.
+const SKELETON_HEADER = /^(?:\/\/|#) skeleton of (.+); line numbers in markers refer to the original\r?$/;
+function readInputBeforeSkeleton(toolInput, directory, omcRoot) {
+  if (typeof toolInput?.file_path !== 'string') return toolInput;
+  const file = resolve(directory, toolInput.file_path);
+  if (dirname(file) !== resolve(omcRoot, 'state', 'skeleton')) return toolInput;
+  try {
+    const header = SKELETON_HEADER.exec(readFileSync(file, 'utf8').split('\n', 1)[0]);
+    return header ? { ...toolInput, file_path: resolve(directory, header[1]) } : toolInput;
+  } catch {
+    return toolInput;
+  }
+}
+
 // The command of a Bash call, or null. The input is either the object of the call or its command text. A secret proxy wrapper is
 // unwrapped to the command it runs, so the rules and the filter of that command apply.
 function bashCommand(data) {
@@ -2091,7 +2107,7 @@ async function main() {
         const { sessionScopedPath: prerequisiteStatePath } = await resolveSessionStatePathsForHook(directory, 'prompt-prerequisites', prerequisiteSessionId, { omcRoot: prerequisiteOmcRoot });
         if (prerequisiteStatePath && existsSync(prerequisiteStatePath)) {
           const { recordPromptPrerequisiteProgressOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'prompt-prerequisites.mjs')).href);
-          await recordPromptPrerequisiteProgressOnSuccess({ omcRoot: prerequisiteOmcRoot, directory, sessionId: prerequisiteSessionId, toolName, toolInput });
+          await recordPromptPrerequisiteProgressOnSuccess({ omcRoot: prerequisiteOmcRoot, directory, sessionId: prerequisiteSessionId, toolName, toolInput: readInputBeforeSkeleton(toolInput, directory, prerequisiteOmcRoot) });
         }
       } catch { /* best-effort: a failed record leaves the progress as it was */ }
     }

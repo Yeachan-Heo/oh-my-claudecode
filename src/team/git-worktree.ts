@@ -474,13 +474,15 @@ export function restoreWorktreeRootAgents(
   }
 
   const agentsPath = join(resolvedWorktreePath, 'AGENTS.md');
-  validateResolvedPath(agentsPath, resolvedWorktreePath);
   // lstat before any branch: a link is judged by its own target and is never read through or replaced.
+  // A replaced link is reported before validateResolvedPath, which would follow it and reject a target outside the worktree.
   const agentsStat = lstatSync(agentsPath, { throwIfNoEntry: false });
   const linkTarget = agentsStat?.isSymbolicLink() ? readlinkSync(agentsPath) : undefined;
   if (linkTarget !== undefined && linkTarget !== backup.originalLink) {
     return { restored: false, reason: 'agents_dirty' };
   }
+  // Checked before any content read or write. A kept link is only resolved here, never read or written through.
+  validateResolvedPath(agentsPath, resolvedWorktreePath);
   const currentContent = agentsStat && linkTarget === undefined ? readFileSync(agentsPath, 'utf-8') : undefined;
 
   const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? '');

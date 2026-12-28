@@ -112,6 +112,17 @@ export function envSplitWords(text) {
   return words;
 }
 export const shellWord = (word) => `'${word.replace(/'/g, "'\\''")}'`;
+// The index in args (the words after trap) of the text that trap runs when a signal arrives, or -1 when it sets none: trap -l, -p and -P print, and a
+// single operand is a signal to reset.
+export function trapActionIndex(args) {
+  let index = 0;
+  while (index < args.length && /^-./.test(args[index]) && args[index] !== '--') {
+    if (/^-[lpP]/.test(args[index])) return -1;
+    index += 1;
+  }
+  if (args[index] === '--') index += 1;
+  return index + 1 < args.length ? index : -1;
+}
 export const isReplaced = (word, replace) => word.includes('{') || (replace !== undefined && word.includes(replace));
 // A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
 export const isDescriptorName = (token) =>
