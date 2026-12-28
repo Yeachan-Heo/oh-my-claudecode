@@ -132,6 +132,24 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard('git push -u origin HEAD && gh pr merge 12', PR_FLOW_WORKER)).toBe(2);
   });
 
+  it.each([
+    "trap 'git push origin main' EXIT",
+    "trap -- 'git push origin main' EXIT",
+    "builtin trap 'git push origin main' EXIT",
+    "builtin eval 'git push origin main'",
+    "trap 'gh pr merge 12' EXIT",
+    "trap 'git push origin HEAD' EXIT; git checkout main",
+    "trap 'git push origin HEAD' EXIT; cd /tmp",
+  ])('blocks %s', (command) => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard(command, PR_FLOW_WORKER)).toBe(2);
+  });
+
+  it.each(["trap 'git push -u origin HEAD' EXIT", "trap 'rm -f x' EXIT", 'trap - EXIT', 'trap -p EXIT'])('allows %s', (command) => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard(command, PR_FLOW_WORKER)).toBe(0);
+  });
+
   it('keeps gh pr create and the worker push working', () => {
     setBranch(WORKER_BRANCH);
     expect(runGuard('gh pr create --fill --base main', PR_FLOW_WORKER)).toBe(0);
