@@ -323,6 +323,18 @@ describe('Factcheck Guard review findings', () => {
     expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
   });
 
+  it('project under .omc/: a .. that resolves back inside the project is not an exit, so a command naming its .omc/ still is FAIL', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+
+    claims.commands_executed = [`rm -rf ${worktree}/src/../build`];
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+
+    claims.commands_executed = [`rm -rf ${worktree}/src/../.omc/state`];
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
   it('run from the .omc/ directory of a git project: the project is its git root, so a relative path into .omc/ is FAIL', () => {
     const repo = join(tempDir, 'repo');
     const state = join(repo, '.omc', 'state');

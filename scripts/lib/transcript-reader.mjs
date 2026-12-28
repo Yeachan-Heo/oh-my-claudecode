@@ -96,14 +96,22 @@ export function isHookAttachment(record) {
   return record.type === 'attachment' && isObject(record.attachment) && HOOK_ATTACHMENT_TYPES.has(record.attachment.type);
 }
 
-// The text of a hook attachment that entered the context: the `content` string of a hook_success, the joined strings of the
-// content list of a hook_additional_context. '' when the field is missing. The stdout of a hook_success is the hook's own output
-// (often JSON for the host) and is not context text.
+// Text of one element of a hook_additional_context content: a plain string, or an object with a string `text` (a text block).
+// The same shapes hook-context-dedup.mjs reads.
+function hookElementText(element) {
+  if (typeof element === 'string') return element;
+  if (element && typeof element.text === 'string') return element.text;
+  return '';
+}
+
+// The text of a hook attachment that entered the context: the `content` string of a hook_success, the joined text of the
+// content of a hook_additional_context (a string, a list of strings, or a list of text blocks). '' when the field is missing.
+// The stdout of a hook_success is the hook's own output (often JSON for the host) and is not context text.
 function hookAttachmentText(record) {
   const attachment = record.attachment;
   if (attachment.type === 'hook_success') return typeof attachment.content === 'string' ? attachment.content : '';
-  if (!Array.isArray(attachment.content)) return '';
-  return attachment.content.filter((item) => typeof item === 'string').join('');
+  const elements = Array.isArray(attachment.content) ? attachment.content : [attachment.content];
+  return elements.map(hookElementText).join('');
 }
 
 // Entries of one record (one JSONL line). The serialized tool input (`inputJson`) is kept only with `withInput`; hook attachments

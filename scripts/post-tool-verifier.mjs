@@ -846,7 +846,7 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory, 
   });
   
   // In active mode, use Jev's action instead of heuristic, but only below the
-  // critical threshold: at or above it the hook always asks for /compact.
+  // critical threshold: at or above it the hook always emits the critical message.
   // OMC_JEV_APPLIED_LOG: the action Jev changed, written with the message it led to.
   let appliedPruning;
   if (jevResult && jevResult.mode === 'active' && jevResult.answer && percentUsed < criticalThreshold) {
@@ -2088,7 +2088,8 @@ async function main() {
     if (SESSION_ID_ALLOWLIST.test(prerequisiteSessionId)) {
       try {
         const prerequisiteOmcRoot = await resolveOmcStateRoot(directory);
-        if (existsSync(join(prerequisiteOmcRoot, 'state', 'sessions', prerequisiteSessionId, 'prompt-prerequisites-state.json'))) {
+        const { sessionScopedPath: prerequisiteStatePath } = await resolveSessionStatePathsForHook(directory, 'prompt-prerequisites', prerequisiteSessionId, { omcRoot: prerequisiteOmcRoot });
+        if (prerequisiteStatePath && existsSync(prerequisiteStatePath)) {
           const { recordPromptPrerequisiteProgressOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'prompt-prerequisites.mjs')).href);
           await recordPromptPrerequisiteProgressOnSuccess({ omcRoot: prerequisiteOmcRoot, directory, sessionId: prerequisiteSessionId, toolName, toolInput });
         }
