@@ -329,8 +329,8 @@ export async function notify(
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
-    // agent-stuck is sent only when its entry is explicitly enabled in the profile selected above (a missing entry is not enough).
-    if (event === "agent-stuck" && config.events?.["agent-stuck"]?.enabled !== true) {
+    // agent-stuck and session-stop are sent only when their entry is explicitly enabled in the profile selected above (a missing entry is not enough).
+    if ((event === "agent-stuck" || event === "session-stop") && config.events?.[event]?.enabled !== true) {
       return null;
     }
 

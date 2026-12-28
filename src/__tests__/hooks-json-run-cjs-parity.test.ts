@@ -223,7 +223,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'tcg-stop', script: 'text-toolcall-guard.mjs', env: { OMC_TEXT_TOOLCALL_GUARD: '1' }, payload: stop('<tool_call>{"name":"Read"}</tool_call>') },
   { id: 'persist-stop', script: 'persistent-mode.mjs', payload: stop('Partially done, more to do.') },
   { id: 'acommit-stop', script: 'auto-commit.mjs', payload: stop('Done.') },
-  { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
+  { id: 'budget-stop', script: 'budget-guard.mjs', env: { OMC_RUN_BUDGET_TOKENS: '1000' }, payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
   { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'ac-stop', script: 'auto-check.mjs', args: ['stop'], env: { OMC_AUTO_CHECK: '1' }, payload: stop('Done.') },
@@ -232,6 +232,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
   { id: 'cs-stopfailure', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-cs', error: 'rate_limit' } },
+  // With OMC_JEV_STOP_FAILURE unset run.cjs ends the record before its script starts, and direct execution writes nothing.
+  { id: 'sfr-stopfailure', script: 'stop-failure-record.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-sfr', error: 'rate_limit' } },
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
   { id: 'an-stop', script: 'accounts-notice.mjs', args: ['stop'], payload: stop('Done.') },
   { id: 'an-prompt', script: 'accounts-notice.mjs', args: ['prompt'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },

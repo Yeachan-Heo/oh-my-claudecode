@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# psm review under OMC_PSM_REVIEW_SANDBOX: the review steps of SKILL.md and psm.sh review.
-# With the switch set (not empty, not off; an unknown value counts as set) steps 4, 7 and 8 of SKILL.md refuse with exit 4
-# before they create a worktree, start tmux or send a prompt, and psm.sh review refuses the same review before any worktree.
+# psm review under OMC_PSM_REVIEW_SANDBOX and OMC_PSM_PR_CONSENT: the review steps of SKILL.md and psm.sh review.
+# With the switch set (not empty, not off; an unknown value counts as set) or with OMC_PSM_PR_CONSENT=1, steps 4, 7 and 8 of
+# SKILL.md refuse with exit 4 before they create a worktree, start tmux or send a prompt, and psm.sh review refuses the same
+# review before any worktree. The consent route of SKILL.md tells the user to type the approve line that psm.sh prints in their own terminal; no bash
+# block of SKILL.md runs it.
 # With the switch unset, empty or off the steps run as before. Everything runs in a temporary directory; gh, tmux and
 # claude are stubs that log their calls. Nothing calls the real gh, tmux or claude.
 
@@ -179,15 +181,20 @@ extract_skill_block() {
 
 # Runs the block of SKILL.md that follows <!-- MARKER --> for project demo and PR 1 in <case>, with the fixture clone
 # <case>/local as local_path and the stubs first in PATH. $3 is the value of OMC_PSM_REVIEW_SANDBOX, or unset for no
-# variable. Sets BLOCK_RC and BLOCK_OUT.
+# variable. $4 is the value of OMC_PSM_PR_CONSENT, or unset for no variable (default). Sets BLOCK_RC and BLOCK_OUT.
 run_block() {
-    local marker="$1" case_dir="$2" mode="$3"
+    local marker="$1" case_dir="$2" mode="$3" consent="${4:-unset}"
     local script="${case_dir}/block.sh"
     {
         if [[ "$mode" == unset ]]; then
             echo "unset OMC_PSM_REVIEW_SANDBOX"
         else
             echo "export OMC_PSM_REVIEW_SANDBOX='${mode}'"
+        fi
+        if [[ "$consent" == unset ]]; then
+            echo "unset OMC_PSM_PR_CONSENT"
+        else
+            echo "export OMC_PSM_PR_CONSENT='${consent}'"
         fi
         echo "project_alias=demo"
         echo "project=demo"
@@ -258,6 +265,51 @@ for mode in required auto tiered requierd; do
     assert_equals "switch ${mode}: step 8 sends no prompt" "no" "$(exists "${case_dir}/tmux.log")"
     assert_equals "switch ${mode}: step 8 starts no claude" "no" "$(exists "${case_dir}/claude.log")"
 done
+
+echo ""
+echo "=== SKILL.md review steps 4, 7 and 8 refuse with consent on, whatever the sandbox switch says ==="
+
+for mode in unset off required; do
+    case_dir="$(new_case "refuse-consent-step4-${mode}")"
+    setup_case "$case_dir" false
+    run_block psm-review-context "$case_dir" "$mode" 1
+    assert_equals "consent on, switch ${mode}: step 4 exits 4" "4" "$BLOCK_RC"
+    assert_contains "consent on, switch ${mode}: step 4 names the consent switch" "OMC_PSM_PR_CONSENT=1" "$BLOCK_OUT"
+    assert_equals "consent on, switch ${mode}: step 4 creates no worktree" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+    assert_equals "consent on, switch ${mode}: step 4 fetches no PR branch" "no" "$(branch_exists "${case_dir}/local" pr-1-review)"
+    assert_equals "consent on, switch ${mode}: step 4 calls no gh" "no" "$(exists "${case_dir}/gh.log")"
+
+    case_dir="$(new_case "refuse-consent-step7-${mode}")"
+    setup_case "$case_dir" false
+    run_block psm-review-tmux "$case_dir" "$mode" 1
+    assert_equals "consent on, switch ${mode}: step 7 exits 4" "4" "$BLOCK_RC"
+    assert_equals "consent on, switch ${mode}: step 7 starts no tmux session" "no" "$(exists "${case_dir}/tmux.log")"
+
+    case_dir="$(new_case "refuse-consent-step8-${mode}")"
+    setup_case "$case_dir" false
+    make_worktree_with_metadata "$case_dir"
+    run_block psm-review-send "$case_dir" "$mode" 1
+    assert_equals "consent on, switch ${mode}: step 8 exits 4" "4" "$BLOCK_RC"
+    assert_equals "consent on, switch ${mode}: step 8 sends no prompt" "no" "$(exists "${case_dir}/tmux.log")"
+    assert_equals "consent on, switch ${mode}: step 8 starts no claude" "no" "$(exists "${case_dir}/claude.log")"
+done
+
+echo ""
+echo "=== SKILL.md consent route: the user decides and types approve, the skill never runs it ==="
+
+# The bash blocks of SKILL.md, without their fences.
+skill_bash="$(awk '/^ *```bash$/ { inside = 1; next } inside && /^ *```$/ { inside = 0; next } inside { print }' "${SCRIPT_DIR}/../SKILL.md")"
+assert_equals "no bash block of SKILL.md runs approve" "no" "$([[ "$skill_bash" == *approve* ]] && echo yes || echo no)"
+assert_contains "consent route: step 2 stops with consent on too" 'or `OMC_PSM_PR_CONSENT=1`, stop here' "$skill_text"
+assert_contains "consent route: the user is asked to type the approve command in their own terminal" 'type this line in their own terminal' "$skill_text"
+assert_contains "consent route: the approve line is given as text" 'OMC_PSM_PR_CONSENT=1 bash <path to psm.sh> approve "<repo>#<number>" --sha "<sha>"' "$skill_text"
+assert_contains "consent route: the approve line is copied unchanged, not built" 'Copy that line unchanged; do not build your own' "$skill_text"
+assert_contains "consent route: the review is run again after the user says it is done" 'run the review again' "$skill_text"
+assert_contains "consent route: a new commit needs a new consent" 'needs a new consent' "$skill_text"
+assert_contains "consent route: the consent record is not a security boundary" 'not a security boundary' "$skill_text"
+question_line="$(grep -n -m 1 'Do you agree' "${SCRIPT_DIR}/../SKILL.md" | cut -d: -f1)"
+approve_line="$(grep -n -m 1 'psm approve' "${SCRIPT_DIR}/../SKILL.md" | cut -d: -f1)"
+assert_equals "consent route: the user question comes before the approve command" "yes" "$([[ -n "$question_line" && -n "$approve_line" ]] && (( question_line < approve_line )) && echo yes || echo no)"
 
 echo ""
 echo "=== SKILL.md review steps run as before with the switch unset, empty or off ==="

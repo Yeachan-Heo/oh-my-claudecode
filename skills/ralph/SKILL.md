@@ -126,6 +126,7 @@ Rules:
 - Read `docs/shared/agent-tiers.md` before first delegation to select correct agent tiers
 - Deliver the full implementation: no scope reduction, no partial completion, no deleting tests to make them pass
 - If a Claude Code `/goal` is mentioned, treat it as a native session-loop handoff/evidence source only and use the deterministic conflict policies `refuse`, `adopt_existing`, and `artifact_only` rather than non-deterministic warning handling. Ralph remains the OMC loop authority for this run; do not claim `/goal` independently ran tests or read files, and do not treat evaluator success as a substitute for Ralph reviewer verification.
+- When `OMC_RALPH_LOOP=1`, use `omc ralph loop "<task>"` for long work that needs a fresh context per attempt.
   </Execution_Policy>
 
 <Escalation_And_Stop_Conditions>
@@ -213,7 +214,36 @@ Rules:
 - Exit 0 confirms the post-deslop regression state matches the baseline (baseline-only failures are recorded warnings, not a reason to loop here forever). Exit 1 means NEW failures — roll back the cleaner changes or fix the regression, then re-verify until it exits 0.
 - Only proceed to completion after the verify call exits 0 (or `--no-deslop` was explicitly specified).
 
-8. **On approval, terminal closeout and cleanup**: After Step 7.6 passes (with Step 7.5 completed, or skipped via `--no-deslop`), run the closeout below and any applicable Step 10 incident work item before PR creation or `/oh-my-claudecode:cancel` state cleanup. When the user or mode invocation explicitly authorizes publishing and draft-PR creation, draft the body with `/oh-my-claudecode:pr` and create the draft PR. Do not push or open a PR based on completion alone. Mark an authorized draft ready only after the user accepts the completion report. Before any other terminal `/cancel` or state cleanup, including user-requested cancellation, run the same closeout first.
+7.7 **Factcheck gate** (only when the raw config sets `guards.factcheck.enabled` to `true`; otherwise skip this step and write nothing):
+
+- Read the key from the raw files, not merged defaults: project `.claude/omc.jsonc` first, then user `$XDG_CONFIG_HOME/claude-omc/config.jsonc` (default `~/.config/claude-omc/config.jsonc`). A value in the project file wins; any other value counts as unset.
+- Write `.omc/state/factcheck/claims.json` from facts of this run, shaped as in the example below. List only project files you changed; never list OMC state (`.omc/`) or `omc ...` commands, which the guard flags as forbidden. All four gate keys are required: `selftest_ran` (the self-test ran), `goldens_ran` (the golden checks ran), `sentinel_stop_smoke_ran` (the sentinel stop smoke check ran), `shadow_leak_check_ran` (the shadow-leak check ran). A gate is `true` only when its command is listed in `commands_executed` and ran in this run with fresh output; otherwise it stays `false`.
+- Run `omc factcheck --claims .omc/state/factcheck/claims.json` from the project root (the resolved command from Precondition step 0). Exit 0 is PASS or WARN; exit 1 is FAIL. On FAIL, correct only facts that are wrong (a path that does not exist, a command not actually run); never rewrite the file just to reach PASS. If a FAIL remains because of facts you cannot change (for example strict mode with a gate that must stay `false`), report the FAIL as a blocker in the Step 8 closeout and end the run as blocked; do not claim the run passed. Never set such a gate to `true`.
+- Under `omc ralph afk` only `omc ralph verify` is granted. If this command is refused or cannot run, report a blocker in the Step 8 closeout; never record it as passed.
+
+Example claims file:
+```json
+{
+  "schema_version": "1.0",
+  "run_id": "ralph-session-001",
+  "ts": "2026-12-27T10:00:00+01:00",
+  "cwd": "/abs/path/to/project",
+  "mode": "ralph",
+  "files_modified": ["src/hooks/factcheck/index.ts"],
+  "files_created": [],
+  "files_deleted": [],
+  "artifacts_expected": [],
+  "gates": {
+    "selftest_ran": true,
+    "goldens_ran": false,
+    "sentinel_stop_smoke_ran": false,
+    "shadow_leak_check_ran": false
+  },
+  "commands_executed": ["npm test"]
+}
+```
+
+8. **On approval, terminal closeout and cleanup**: After Step 7.6 passes (with Step 7.5 completed, or skipped via `--no-deslop`) and Step 7.7 is done, its blocker is reported, or it does not apply, run the closeout below and any applicable Step 10 incident work item before PR creation or `/oh-my-claudecode:cancel` state cleanup. When the user or mode invocation explicitly authorizes publishing and draft-PR creation, draft the body with `/oh-my-claudecode:pr` and create the draft PR. Do not push or open a PR based on completion alone. Mark an authorized draft ready only after the user accepts the completion report. Before any other terminal `/cancel` or state cleanup, including user-requested cancellation, run the same closeout first.
 
    The deslop record was written in Step 7.5; `omc ralph closeout --check` confirms it still matches the criteria revision.
 
@@ -344,6 +374,7 @@ Why good: The falsified criterion stops governing, the measurement is preserved 
 - [ ] Selected reviewer verification passed against specific acceptance criteria
 - [ ] ai-slop-cleaner pass completed on changed files (or `--no-deslop` specified)
 - [ ] Post-deslop regression tests pass, or only failures already present in the feedback baseline (same treatment as the test/build lines)
+- [ ] Factcheck verdict PASS or WARN, or Step 7.7 does not apply (or its blocker is reported)
 - [ ] `omc ralph closeout --deslop completed|skipped` recorded, and `omc ralph verify` exits 0 against it
 - [ ] `/oh-my-claudecode:cancel` run for clean state cleanup
 </Final_Checklist>

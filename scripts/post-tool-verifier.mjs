@@ -20,6 +20,7 @@ import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { isTddWriteCall, isTestCommand, readTddRules, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { isBackgroundCall } from './lib/background-call.mjs';
 import { unwrapSecretProxy } from './lib/secret-substitute.mjs';
 import { resolveAutoCompactAnchor, resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -221,14 +222,14 @@ function getPreemptiveCriticalThreshold() {
 // Get the directory of this script to resolve the dist module
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const distDir = join(__dirname, '..', 'dist', 'hooks', 'notepad');
 
 // Try to import notepad functions (may fail if not built)
 let addWorkingMemoryEntry = null;
 let addPriorityNote = null;
 if (!HOOK_DISABLED) {
   try {
-    const notepadModule = await import(pathToFileURL(join(distDir, 'index.js')).href);
+    // Literal dist path, checked by scripts/plugin-shipping-surface.mjs.
+    const notepadModule = await import(pathToFileURL(join(__dirname, '..', 'dist', 'hooks', 'notepad', 'index.js')).href);
     addWorkingMemoryEntry = notepadModule.addWorkingMemoryEntry;
     addPriorityNote = notepadModule.addPriorityNote;
   } catch {
@@ -1559,6 +1560,18 @@ async function loopWarningText(data) {
   }
 }
 
+// The stall warning of lib/stall-warning.mjs (OMC_STALL_WARNING=log|warn, off by default): a note for the model and a system message for
+// the user, both null unless a streak of results that brought nothing new completes here. The module loads only with the switch set. Fail-open.
+async function stallWarningOf(data, directory) {
+  if (!['log', 'warn'].includes(String(process.env.OMC_STALL_WARNING ?? '').trim())) return null;
+  try {
+    const { evaluateStallWarning } = await import('./lib/stall-warning.mjs');
+    return await evaluateStallWarning(data, directory);
+  } catch {
+    return null;
+  }
+}
+
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 const CUT_FAILED_NOTICE = '[OBSERVE] the element tree was not trimmed';
 
@@ -1966,6 +1979,42 @@ async function agentYieldMessage(toolName, data, rawResponse, directory, secretL
   }
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs). A background call's
+// reservation becomes a running record when the host's response names its task, and is dropped otherwise. TaskStop, and a TaskOutput whose
+// result is finished, drop the record of the task they name. Which calls count is decided by background-call.mjs. Fail-open.
+async function settleBackgroundLimitPost(payload) {
+  const toolName = payload.tool_name || payload.toolName || '';
+  const toolInput = payload.tool_input || payload.toolInput || {};
+  const response = payload.tool_response ?? payload.toolOutput;
+  const launch = isBackgroundCall(toolName, toolInput, payload);
+  const stops = /^taskstop$/i.test(toolName);
+  const reads = /^taskoutput$/i.test(toolName);
+  if ((!launch && !stops && !reads) || typeof payload.session_id !== 'string') return;
+  try {
+    const lib = await import(pathToFileURL(join(__dirname, 'lib', 'background-limit.mjs')).href);
+    const directory = payload.cwd || payload.directory || process.cwd();
+    if (lib.backgroundTaskLimit(directory, process.env) === null) return;
+    const omcRoot = await resolveOmcStateRoot(directory);
+    if (launch) {
+      lib.settleBackgroundLaunch({
+        omcRoot,
+        sessionId: payload.session_id,
+        toolName,
+        toolUseId: typeof payload.tool_use_id === 'string' ? payload.tool_use_id : undefined,
+        response,
+      });
+      return;
+    }
+    // The id a TaskStop or TaskOutput names: the same rule as the TaskOutput of the TDD guard. A TaskOutput poll counts as finished only with a
+    // terminal status; a TaskStop always does.
+    const taskId = tddTaskOutputTaskId(toolInput, response);
+    const status = tddTaskOutputStatus(response);
+    if (taskId && (stops || (status !== null && tddTaskOutputTerminal(status)))) {
+      lib.releaseTaskRecord({ omcRoot, sessionId: payload.session_id, taskId });
+    }
+  } catch { /* fail-open: the record ends at the next Stop or its expiry */ }
+}
+
 async function main() {
   if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
@@ -1983,6 +2032,7 @@ async function main() {
     // The TDD verdict reads the real result in memory; the files and the messages get `data` or `maskedData` only.
     const realResponse = parsed.tool_response || parsed.toolOutput || '';
     const maskedData = maskedCallData(data, secretLiterals);
+    await settleBackgroundLimitPost(parsed);
     // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
     if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, maskedData);
     if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('PostToolUse', maskedData), () => {});
@@ -2135,6 +2185,16 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Event trace (OMC_TRACE_EVENTS=1): one tool_end event per call in the session trace. Without a session id nothing is recorded.
+    // The module loads only with the variable set, and a failure there never changes the hook.
+    const traceSessionId = data.session_id || data.sessionId;
+    if (process.env.OMC_TRACE_EVENTS === '1' && traceSessionId) {
+      try {
+        const { recordToolEvent } = await import('../dist/hooks/subagent-tracker/session-replay.js');
+        recordToolEvent(directory, traceSessionId, data.agent_id || 'main', toolName, 'tool_end', data.duration_ms, !structuredWriteFailure);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Research gate (OMC_RESEARCH_GATE=1): the research_* tools refresh the marker that the Stop hook reads.
     if (process.env.OMC_RESEARCH_GATE === '1') {
       const { syncResearchGateMarker } = await import(pathToFileURL(join(__dirname, 'lib', 'research-gate.mjs')).href);
@@ -2168,6 +2228,7 @@ async function main() {
       } catch { /* the advisor never breaks the hook */ }
     }
     const loopWarning = await loopWarningText(data);
+    const stallWarning = await stallWarningOf(maskedData, directory);
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -2339,6 +2400,7 @@ async function main() {
       }),
       await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory, data, secretLiterals),
       loopWarning,
+      stallWarning?.note,
       prWatchText,
     );
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
@@ -2375,6 +2437,7 @@ async function main() {
     );
 
     const response = { continue: true };
+    if (stallWarning?.systemMessage) response.systemMessage = stallWarning.systemMessage;
     const hookOutput = {};
     // The items of the background recall worker (async delivery), once: they follow the message of this tool call. A call inside a
     // subagent never takes them: the answer belongs to the main thread.

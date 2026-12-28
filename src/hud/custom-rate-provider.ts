@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { isHudDebugOn } from './debug.js';
 import type {
   RateLimitsProviderConfig,
   CustomBucket,
@@ -222,7 +223,7 @@ export async function executeCustomProvider(
     const buckets = parseOutput(stdout, config.periods);
 
     if (buckets === null) {
-      if (process.env.OMC_DEBUG) {
+      if (isHudDebugOn()) {
         console.error('[custom-rate-provider] Invalid output format from command');
       }
       if (cache) return { buckets: cache.buckets, stale: true };
@@ -232,7 +233,7 @@ export async function executeCustomProvider(
     writeCache(buckets, identity);
     return { buckets, stale: false };
   } catch (err) {
-    if (process.env.OMC_DEBUG) {
+    if (isHudDebugOn()) {
       console.error(
         '[custom-rate-provider] Command failed:',
         err instanceof Error ? err.message : err,

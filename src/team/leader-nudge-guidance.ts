@@ -1,3 +1,5 @@
+import type { TeamSnapshotV2 } from './runtime-v2.js';
+
 export type TeamLeaderNextAction =
   | 'shutdown'
   | 'reuse-current-team'
@@ -28,6 +30,35 @@ export interface TeamLeaderGuidance {
 
 function activeTaskCount(input: TeamLeaderGuidanceInput): number {
   return input.tasks.pending + input.tasks.blocked + input.tasks.inProgress;
+}
+
+/**
+ * Builds the guidance input from a team snapshot. With OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS=1,
+ * a worker whose provider is dead is neither alive nor idle, even if its pane still exists.
+ * Dead providers never reach nonReportingWorkers, so that count needs no filter.
+ */
+export function buildTeamLeaderGuidanceInput(
+  snapshot: Pick<TeamSnapshotV2, 'tasks' | 'workers' | 'nonReportingWorkers'>,
+): TeamLeaderGuidanceInput {
+  const excludeDeadProviders = process.env.OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS === '1';
+  const countedWorkers = snapshot.workers.filter(
+    (worker) => !excludeDeadProviders || worker.providerLiveness !== 'dead',
+  );
+  return {
+    tasks: {
+      pending: snapshot.tasks.pending,
+      blocked: snapshot.tasks.blocked,
+      inProgress: snapshot.tasks.in_progress,
+      completed: snapshot.tasks.completed,
+      failed: snapshot.tasks.failed,
+    },
+    workers: {
+      total: snapshot.workers.length,
+      alive: countedWorkers.filter((worker) => worker.alive).length,
+      idle: countedWorkers.filter((worker) => worker.alive && (worker.status.state === 'idle' || worker.status.state === 'done')).length,
+      nonReporting: snapshot.nonReportingWorkers.length,
+    },
+  };
 }
 
 export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLeaderGuidance {

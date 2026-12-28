@@ -150,7 +150,8 @@ Use AskUserQuestion to prompt:
 - If local exists, run: `bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-claude-md.sh" local`
 - If only global exists, run: `bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-claude-md.sh" global`
 - Run Phase 2 Step 2.4 to clear the retired `defaultExecutionMode` key
-- Skip all other steps after the cleanup
+- Run Phase 2 Step 2.4b to build the SQLite native module when it is missing
+- Skip all other steps after these two
 - Report success and exit
 
 **If user chooses "Run full setup again":**
@@ -211,7 +212,7 @@ After installing oh-my-claudecode updates (via npm or plugin update):
 
 **Automatic**: Just run `/oh-my-claudecode:omc-setup` - it will detect you've already configured and offer a quick "Update CLAUDE.md and clear retired setup values" option that skips the rest of the wizard.
 
-The quick update path must still perform Phase 2 Step 2.4 so upgrades remove the retired `defaultExecutionMode` value; it must not write any replacement execution-mode setting.
+The quick update path must still perform Phase 2 Step 2.4 so upgrades remove the retired `defaultExecutionMode` value, and Step 2.4b, because each plugin version has a new directory that may lack the SQLite native module; it must not write any replacement execution-mode setting.
 
 **Manual options**:
 - `/oh-my-claudecode:omc-setup --local` to update project config only

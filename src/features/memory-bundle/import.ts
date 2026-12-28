@@ -480,20 +480,24 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
 }
 
 /**
- * The version of every element the project holds now, by key: what a prune compares with the journal. The element is not masked, so a secret
- * or a private block added after the import counts as a change. A skill or the notepad that cannot be read is left out and named in `unreadable`.
+ * The version of every element the project holds now, by key: what a prune compares with the journal. The version covers the meta as well
+ * as the body, so a changed recall, priority or tag counts as a change. The element is not masked, so a secret or a private block added after
+ * the import counts as a change too. A skill or the notepad that cannot be read is left out and named in `unreadable`.
  */
-async function localVersions(projectRoot: string, unreadable: string[]): Promise<Map<string, string>> {
-  const versions = new Map<string, string>();
-  const elements = await collectElements(projectRoot, { events: false, masked: false, unreadable });
-  for (const element of elements) versions.set(keyOf(element), versionOf(element));
+async function localVersions(projectRoot: string, unreadable: string[] = []): Promise<Map<string, string | null>> {
+  const versions = new Map<string, string | null>();
+  for (const element of await collectElements(projectRoot, { events: false, masked: false, unreadable })) {
+    const key = keyOf(element);
+    // Two elements with one key (skill files `a/b.md` and `a--b.md` both give `omc--skills--a--b`) get no version: neither can be told apart.
+    versions.set(key, versions.has(key) ? null : versionOf(element));
+  }
   return versions;
 }
 
 /**
- * Removes the stale elements an import created. An element whose text or metadata changed since that import is spared. So is one that cannot
- * be read (a skill under an unreadable folder, a wiki page, the project memory) and one whose file is the same file as a file the bundle
- * holds under another name. Returns how many were removed and the keys that were spared.
+ * Removes the stale elements an import created. An element whose text or metadata changed since that import, or whose key two elements
+ * share, is spared. So is one that cannot be read (a skill under an unreadable folder, a wiki page, the project memory) and one whose file
+ * is the same file as a file the bundle holds under another name. Returns how many were removed and the keys that were spared.
  */
 async function removeStaleElements(
   projectRoot: string,
@@ -537,6 +541,7 @@ async function removeStaleElements(
       warnings.push(`${label} was not removed: the bundle holds the same file under another name`);
       return false;
     }
+    // `null`, a key that two elements share, never matches: neither file is removed.
     if (version !== entry.version) {
       spared.add(key);
       return false;
@@ -636,6 +641,8 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
 
   const outcome = new Map<string, Outcome>();
   const kept: KeptLocal[] = [];
+  // The versions before the writes: the journal adopts a page only when nobody changed it since this import last wrote it.
+  const before = dryRun ? new Map<string, string | null>() : await localVersions(projectRoot);
   const memory = await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun, kept);
   if (memory.warning !== undefined) warnings.push(memory.warning);
   for (const [key, value] of memory.outcome) outcome.set(key, value);
@@ -666,21 +673,29 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
     }
   }
   if (dryRun) return { ...empty, code: warnings.length > 0 ? 1 : 0, written: 0, unchanged, wouldWrite: written, warnings, lint };
+  // The versions after the writes, read back from the project, so the journal records what is on disk and not the bundle's text.
+  const after = await localVersions(projectRoot);
 
-  // The journal keeps the elements this import created, and the ones it wrote that it created earlier, with the version it wrote.
+  // The journal keeps the elements this import created, and the ones it wrote over an element it had written before and that nobody changed
+  // since. An element the import left as it was, or that someone changed before this import, keeps the entry it had.
   const owned = new Map(journalled);
   for (const element of elements) {
     if (!PRUNABLE.has(element.kind)) continue;
     const key = keyOf(element);
     const how = outcome.get(key);
-    if (how === 'created' || (how !== undefined && owned.has(key))) {
-      owned.set(key, {
-        kind: element.kind,
-        id: element.id,
-        version: versionOf(element),
-        ...(element.kind === 'skill' ? { location: String(element.meta.location) } : {}),
-      });
-    }
+    const adopt = how === 'created' || (how === 'updated' && owned.has(key) && owned.get(key)?.version === before.get(key));
+    const version = after.get(key);
+    // A key with no version after the write (shared by two elements, or gone) is not journaled: the journal claims only files it can tell apart.
+    if (!adopt || typeof version !== 'string') continue;
+    // A skill is journaled only when the file on disk is the bundle's element: the same text and the same location. A key can name another file
+    // (an own `a--b-2.md` holds the id of a bundle's `a--b.md`), and a journaled entry for that file would make a prune remove it.
+    if (element.kind === 'skill' && version !== versionOf(element)) continue;
+    owned.set(key, {
+      kind: element.kind,
+      id: element.id,
+      version,
+      ...(element.kind === 'skill' ? { location: String(element.meta.location) } : {}),
+    });
   }
 
   let removed: number | null = null;

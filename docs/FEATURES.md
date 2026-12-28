@@ -122,7 +122,7 @@ export interface AutopilotState {
 }
 
 export interface AutopilotConfig {
-  maxIterations?: number;              // default: 10
+  maxIterations?: number;              // no default: the built-in limit of 20 resumptions applies; 1-19 lower it; named --workflow runs ignore it
   maxExpansionIterations?: number;     // default: 2
   maxArchitectIterations?: number;     // default: 5
   maxQaCycles?: number;                // default: 5
@@ -680,7 +680,40 @@ The note is a fixed block of at most 520 bytes. It names the agent roles to use 
 
 ### Feature panel (`omc features`)
 
-`omc features list [--json]` shows the features of `src/features/feature-panel/registry.ts` with their state: `on`, `off`, `not set` (the code default applies) or `other` (a value the registry does not know). `omc features enable <id>` and `omc features disable <id>` write the feature's switch into the `env` block of the user's `settings.json` and keep the other keys. The file from before the first change is kept as `settings.json.bak`, the copy that `omc whats-new record` also uses. A value the registry does not know is kept unless `--force` is given. A `settings.json` that cannot be read is left as it was. A change applies to the next Claude Code session. Each registry entry names `id`, `env`, the `on` and `off` values and a `summary`; a feature that gets a switch adds one entry.
+`omc features` shows the switchable features of `src/features/feature-panel/registry.ts`: each one's state, what it changes, what it needs, and a diagnosis. In an interactive terminal it opens a screen; otherwise it prints the same text as `omc features list`. The `features` skill uses these commands to answer what OMC can do and why a feature does not work.
+
+| Command | What it does |
+|---------|--------------|
+| `omc features list [--json] [--group <id>] [--on]` | Lists the features with their state: `on`, `off`, `not set` (the code default applies) or `other` (a value the registry does not know). A feature that is on but lacks something it needs is marked as such. `--group` shows one group, `--on` only the switched-on features. `--json` prints `id`, `title`, `state` and `missing` only. |
+| `omc features show <id> [--json]` | Everything about one feature: where its state comes from, its modes, its effects, what is missing, when it takes effect, its documentation and its sub-switches. `--json` leaves out the internal `revision`. |
+| `omc features enable <id> [--mode <value>] [--force]` | Shows the effects first, then writes the switch. `--mode` picks one of the feature's modes. `--force` replaces a value the registry does not know. |
+| `omc features disable <id> [--force]` | Shows the effects first, then writes the switch that turns the feature off. `--force` as for `enable`. |
+| `omc features reset <id>` | Removes the feature's switch, so the code default applies. Not every feature has a reset. |
+| `omc features set <id> <name> <on\|off\|mode>` | Sets a sub-switch of a feature. |
+| `omc features unset <id> <name>` | Removes a sub-switch of a feature. |
+| `omc features doctor [<id>] [--json]` | Diagnoses the switched-on features, or only `<id>` when it is given. |
+
+Exit codes: 0 when the change was made or was already set, 2 when it was refused, 1 when it failed.
+
+**Doctor.** It checks the settings and config files it reads, the value of each switch and where that value comes from, the hook kill switches and the hook file, the required programs and their versions, the keys, the features a feature needs, and the system. It changes nothing and makes no network call. A program it starts has a 3 s limit; no answer is reported as `unknown`. When a value that a command needs is set only in `settings.json`, doctor asks you to set it in the shell and does not print it.
+
+**Screen.** Keys: arrows or `j`/`k` move, `Tab` goes to the next group, `Enter` opens the details (which hold the sub-switches), `Space` changes a switch, `/` searches by id, title, description and search names, `d` runs doctor, `s` saves, `?` shows help, `Esc` goes back, `q` or `Ctrl+C` quits. The screen suggests enabling a feature's required feature together with it and never does so itself. A `custom` value needs a separate confirmation. Below 60 columns the descriptions are hidden; below 40x10 the screen asks you to enlarge the window. `NO_COLOR` is respected, and `TERM=dumb` gives plain text.
+
+**How a change is saved.** Changes wait until you save. A save is one batch, applied in this order:
+
+1. `settings.json`: the switches go into the `env` block in one write.
+2. The user's OMC config files: one key at a time, each under its own lock and compared with the value that was read before the change.
+3. The commands of the switches that run one, one after another. A command does not run when a settings file could not be written or when a feature it needs did not change.
+
+Each change gets its own result: changed, already set, refused, skipped or failed. A failed write stops the batch before its commands run. Nothing is switched on by the panel itself: listing, showing and doctor change nothing, and a switch is written only by `enable`, `disable`, `set`, `unset` or `reset`, or by a save on the screen after you confirm it. The panel sets no default of its own.
+
+**How omc reads these switches.** `omc` commands read the switches saved in the `env` block of the user's `settings.json` when they start. A variable set in the shell wins over that file, even when it is empty. Only the user's file is read for this: a project file cannot switch a command on. Only values the registry knows are loaded. Claude Code passes the same `env` to sessions and hooks when they start, so a change reaches them in the next session.
+
+**Keys.** The panel never prints or stores a key. A value from `settings.json` or a config file is shown only as `set` or `not set`. The panel writes no value item; keys are set in the shell or in your own files.
+
+**`settings.json.bak`.** The first write that OMC makes to `settings.json` (from the panel or from `omc whats-new record`) keeps a copy of the file as `settings.json.bak`. Later writes leave that copy as it is, so it is the file from before the first write, not from before the last save. A `settings.json` that cannot be read is left as it was.
+
+Each registry entry names `id`, `env`, the `on` and `off` values and a `summary`; a feature that gets a switch adds one entry.
 
 ## Task List
 

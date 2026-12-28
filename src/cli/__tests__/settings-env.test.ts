@@ -1,0 +1,229 @@
+/**
+ * Switches read from the user's settings.json by the `omc` commands (settings-env.ts).
+ *
+ * The registry is replaced by one invented feature, so the tests use invented variable names only.
+ */
+
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import type { FeatureEntry } from '../../features/feature-panel/types.js';
+import { REGISTRY } from '../../features/feature-panel/registry.js';
+import { resolveHeadroomLaunch } from '../commands/headroom.js';
+
+type SettingsEnvModule = typeof import('../settings-env.js');
+type ProfileModule = typeof import('../commands/profile.js');
+
+const SWITCH = 'OMC_INVENTED_CLI_SWITCH';
+
+const feature: FeatureEntry = {
+  id: 'invented-cli-feature',
+  group: 'planning',
+  title: 'Invented feature',
+  summary: 'A switch that exists only in these tests.',
+  switch: { kind: 'env', env: SWITCH, on: '1', off: '0' },
+  whenUnset: { state: 'off' },
+  effects: [],
+  surface: 'cli',
+  needs: [],
+  docs: 'docs/INVENTED.md',
+};
+
+let root = '';
+let settingsEnv: SettingsEnvModule;
+let profile: ProfileModule;
+
+beforeAll(async () => {
+  root = mkdtempSync(join(tmpdir(), 'omc-settings-env-'));
+  // Importing the module loads the real settings.json unless the skip flag is set; the tests load their own files.
+  vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+  settingsEnv = await import('../settings-env.js');
+  profile = await import('../commands/profile.js');
+  vi.unstubAllEnvs();
+});
+
+afterAll(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** A config directory whose settings.json holds `content` (an object is written as JSON, a string as it is). */
+function configDir(name: string, content: unknown): string {
+  const dir = join(root, name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'settings.json'), typeof content === 'string' ? content : JSON.stringify(content));
+  return dir;
+}
+
+function load(
+  env: NodeJS.ProcessEnv,
+  dir: string,
+  reportError = vi.fn(),
+  argv: readonly string[] = ['node', 'omc', 'status'],
+): Map<string, string> {
+  return settingsEnv.loadSettingsSwitches({ env, argv, configDir: dir, features: [feature], settings: [], reportError });
+}
+
+describe('settings.json switches of the omc commands', () => {
+  it('a value the shell sets wins, also "0" and an empty string', () => {
+    const dir = configDir('shell-wins', { env: { [SWITCH]: '1' } });
+    for (const shell of ['1', '0', '']) {
+      const env: NodeJS.ProcessEnv = { [SWITCH]: shell };
+      expect(load(env, dir).has(SWITCH)).toBe(false);
+      expect(env[SWITCH]).toBe(shell);
+    }
+    // Control: with the shell unset, the file value is set.
+    const unset: NodeJS.ProcessEnv = {};
+    expect(load(unset, dir).get(SWITCH)).toBe('1');
+    expect(unset[SWITCH]).toBe('1');
+  });
+
+  it('a broken settings.json prints one fixed line and the command goes on', () => {
+    const dir = configDir('broken', '{ "env": ');
+    const reportError = vi.fn();
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = load(env, dir, reportError);
+    expect(loaded.size).toBe(0);
+    expect(env[SWITCH]).toBeUndefined();
+    expect(reportError).toHaveBeenCalledTimes(1);
+    expect(reportError).toHaveBeenCalledWith(`settings.json is not valid JSON: ${join(dir, 'settings.json')}`);
+  });
+
+  it('a project file switches nothing on', () => {
+    // Only the user's config dir is read. A project's .claude files that set the switch change nothing.
+    const user = configDir('project-user', {});
+    const project = join(root, 'project-repo');
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    const projectJson = JSON.stringify({ env: { [SWITCH]: '1' } });
+    writeFileSync(join(project, '.claude', 'settings.json'), projectJson);
+    writeFileSync(join(project, '.claude', 'settings.local.json'), projectJson);
+    const env: NodeJS.ProcessEnv = {};
+    expect(load(env, user).size).toBe(0);
+    expect(env[SWITCH]).toBeUndefined();
+  });
+
+  it('a switch of the default folder does not reach profile X', () => {
+    const defaultDir = configDir('default-folder', { env: { [SWITCH]: '1' } });
+    const profileDir = join(root, 'profile-x');
+    mkdirSync(profileDir, { recursive: true });
+    const parentEnv: NodeJS.ProcessEnv = {};
+    const loaded = load(parentEnv, defaultDir);
+    // Control: the default folder's switch is loaded for omc itself.
+    expect(loaded.get(SWITCH)).toBe('1');
+
+    const setupEnv = profile.profileSetupEnv(profileDir, parentEnv, loaded);
+    expect(setupEnv[SWITCH]).toBeUndefined();
+    expect(setupEnv.CLAUDE_CONFIG_DIR).toBe(profileDir);
+
+    // A value the shell sets is not removed.
+    const shellEnv = profile.profileSetupEnv(profileDir, { [SWITCH]: '0' }, new Map());
+    expect(shellEnv[SWITCH]).toBe('0');
+  });
+
+  it('nothing happens with OMC_CLI_SKIP_PARSE or when argv[2] starts with --hook=', () => {
+    const dir = configDir('skip-or-hook', { env: { [SWITCH]: '1' } });
+    // Control: the same file loads with a normal argument list.
+    expect(load({}, dir).get(SWITCH)).toBe('1');
+
+    const skipEnv: NodeJS.ProcessEnv = { OMC_CLI_SKIP_PARSE: '1' };
+    expect(load(skipEnv, dir).size).toBe(0);
+    expect(skipEnv[SWITCH]).toBeUndefined();
+
+    const hookEnv: NodeJS.ProcessEnv = {};
+    expect(load(hookEnv, dir, vi.fn(), ['node', 'omc', '--hook=stop-continuation']).size).toBe(0);
+    expect(hookEnv[SWITCH]).toBeUndefined();
+
+    // A broken file is not even read in those cases.
+    const broken = configDir('skip-broken', '{ "env": ');
+    const reportError = vi.fn();
+    load({ OMC_CLI_SKIP_PARSE: '1' }, broken, reportError);
+    load({}, broken, reportError, ['node', 'omc', '--hook=stop-continuation']);
+    expect(reportError).not.toHaveBeenCalled();
+  });
+});
+
+/** The variable and on/off values of a registry feature whose switch is an env variable. The name is read from the registry. */
+function envSwitchOf(id: string): { env: string; on: string; off: string } {
+  const sw = REGISTRY.features.find((feature) => feature.id === id)?.switch;
+  if (sw?.kind !== 'env') throw new Error(`${id} has no env switch`);
+  return { env: sw.env, on: sw.on, off: sw.off };
+}
+
+describe('registry switches that omc loads at start', () => {
+  it('the ralph loop switch from the registry is loaded for omc ralph loop', () => {
+    const ralph = envSwitchOf('ralph-loop');
+    const argv = ['node', 'omc', 'ralph', 'loop'];
+    const dir = configDir('registry-ralph', { env: { [ralph.env]: ralph.on } });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = settingsEnv.loadSettingsSwitches({
+      env, argv, configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(loaded.get(ralph.env)).toBe(ralph.on);
+    expect(env[ralph.env]).toBe(ralph.on);
+
+    // Control: a value the registry does not know is not loaded.
+    const unknown = configDir('registry-ralph-unknown', { env: { [ralph.env]: 'not-a-known-value' } });
+    const unknownLoaded = settingsEnv.loadSettingsSwitches({
+      env: {}, argv, configDir: unknown, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(unknownLoaded.has(ralph.env)).toBe(false);
+  });
+
+  it('the headroom switch from the registry reaches the headroom launch, and a shell value wins', async () => {
+    const headroom = envSwitchOf('headroom');
+    const argv = ['node', 'omc', 'launch', '--headroom'];
+    const dir = configDir('registry-headroom', { env: { [headroom.env]: headroom.on } });
+    // The launch reads the settings of CLAUDE_CONFIG_DIR and of the project: both are kept empty here.
+    const claude = join(root, 'registry-headroom-claude');
+    const project = join(root, 'registry-headroom-project');
+    mkdirSync(claude, { recursive: true });
+    mkdirSync(project, { recursive: true });
+    vi.stubEnv('CLAUDE_CONFIG_DIR', claude);
+    try {
+      const fromFile = settingsEnv.loadSettingsSwitches({
+        env: {}, argv, configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+      });
+      // The switch is on, so the launch passes its first refusal and stops at the missing API key.
+      const launch = await resolveHeadroomLaunch(settingsEnv.withLoadedSwitches(Object.fromEntries(fromFile), {}), project);
+      expect(launch).toMatchObject({ ok: false, message: expect.stringContaining('works only with an API key') });
+
+      // A shell value wins over the file: the launch is refused for the switch itself.
+      const shell: NodeJS.ProcessEnv = { [headroom.env]: '0' };
+      const shellLoaded = settingsEnv.loadSettingsSwitches({
+        env: shell, argv, configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+      });
+      expect(shellLoaded.size).toBe(0);
+      const refused = await resolveHeadroomLaunch(settingsEnv.withLoadedSwitches(Object.fromEntries(shellLoaded), shell), project);
+      expect(refused).toEqual({ ok: false, message: '--headroom needs OMC_HEADROOM=1 in the environment.' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('the rtk-check switch from the registry is loaded for omc rtk-check, and a shell value wins', () => {
+    const rtk = envSwitchOf('rtk-check');
+    const argv = ['node', 'omc', 'rtk-check', 'git', 'status'];
+    const dir = configDir('registry-rtk-check', { env: { [rtk.env]: rtk.on } });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = settingsEnv.loadSettingsSwitches({
+      env, argv, configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(loaded.get(rtk.env)).toBe(rtk.on);
+    expect(env[rtk.env]).toBe(rtk.on);
+
+    // Control: a value the registry does not know is not loaded.
+    const unknown = configDir('registry-rtk-check-unknown', { env: { [rtk.env]: 'not-a-known-value' } });
+    const unknownLoaded = settingsEnv.loadSettingsSwitches({
+      env: {}, argv, configDir: unknown, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(unknownLoaded.has(rtk.env)).toBe(false);
+
+    // A shell value wins over the file, also the off value.
+    const shell: NodeJS.ProcessEnv = { [rtk.env]: rtk.off };
+    const shellLoaded = settingsEnv.loadSettingsSwitches({
+      env: shell, argv, configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(shellLoaded.has(rtk.env)).toBe(false);
+    expect(shell[rtk.env]).toBe(rtk.off);
+  });
+});

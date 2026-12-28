@@ -88,6 +88,7 @@
     "bench:prompts": "tsx benchmarks/run-all.ts",
     "bench:prompts:save": "tsx benchmarks/run-all.ts --save-baseline",
     "bench:prompts:compare": "tsx benchmarks/run-all.ts --compare",
+    "bench:panel": "tsx benchmarks/panel/run-panel.ts",
     "test:ui": "vitest --ui --exclude \"tests/perf/**\"",
     "test:run": "vitest run --exclude \"tests/perf/**\"",
     "check:native-fusion": "node scripts/check-native-capabilities.mjs",
@@ -113,6 +114,7 @@
     "generate:prompt-projections": "node scripts/generate-prompt-projections.mjs",
     "verify:prompt-projections": "node scripts/generate-prompt-projections.mjs --verify",
     "eval:plugin": "npm run build && claude plugin eval . --scaffold --allow-tools Write Edit",
+    "eval:tasks": "npm run build && claude plugin eval . --eval-dir evals-tasks --scaffold --allow-tools Bash Write Edit",
     "build:contained-fs": "node scripts/build-contained-fs.mjs",
     "postinstall": "node scripts/postinstall-contained-fs.mjs"
   },
@@ -121,6 +123,7 @@
     "@ast-grep/napi": "^0.31.0",
     "@modelcontextprotocol/sdk": "^1.32.0",
     "@modelcontextprotocol/server": "^2.6.0",
+    "@msgpack/msgpack": "^3.1.3",
     "@types/better-sqlite3": "^7.6.13",
     "ajv": "^8.18.0",
     "better-sqlite3": "^12.10.0",

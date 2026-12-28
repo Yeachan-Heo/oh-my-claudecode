@@ -43,7 +43,7 @@ Published plugin hooks use exec form: `command` is `node` and `args` names `scri
 
 Hook output is injected into Claude via `<system-reminder>` tags. Additional context is passed through `hookSpecificOutput.additionalContext`.
 
-**Hook timing (opt-in).** With `OMC_HOOK_TIMING=1` (only the value `1`; anything else leaves it off) `scripts/run.cjs` appends one row `{ts, hook, ms}` to `hook-timing.jsonl` in the Jev log directory (`OMC_JEV_LOG_DIR`, default `~/.omc/state/jev`; `run.cjs` does not resolve a project state root, so without the variable the file is in your home directory, not under the project's state root; set `OMC_JEV_LOG_DIR` when you switch timing on to keep it next to the other Jev logs of the project; the diagnostic tool reads both places when it is not given a directory) whenever it starts a hook. `ms` is the time from the start of the whole `run.cjs` process to its exit, node start included, so it is the cost the host pays for the hook, not the hook logic alone. `hook` is the script file name plus its arguments (for example `subagent-tracker.mjs start`; the runner does not know the hook event), with control characters replaced by spaces and cut to 200 characters. The row is written synchronously when the process exits, so a hook that fails, times out or ends through `process.exit` still has a row; a run that never starts a hook (no target, an unknown target, `git-guardrails.mjs` while it is switched off) has none. The file follows `OMC_JEV_LOG_MAX_MB` like the other Jev logs (same value rules; unset means no rotation): before the next append a file above the limit is renamed to `hook-timing-YYYYMMDD-HHmmss-<pid>.jsonl` (UTC time and the process ID, see [Log rotation](JEV.md#log-rotation)). Unlike the other Jev logs, which keep every rotated file, this file keeps only the newest two rotated files and deletes older ones, because it gains a row per hook run. A failed write, rotation or delete is ignored: nothing is printed and neither the exit code nor the output of the hook changes. A run leaves no row when it ends without an `exit` event: a process killed with SIGKILL, and a SIGTERM, SIGINT or SIGHUP that reaches a hook run through the worker path (for example `keyword-detector` and `skill-injector` on `UserPromptSubmit`, `git-guardrails` on `PreToolUse`) or the `SessionEnd` path; the generic path handles those three signals and still writes its row. Without the variable the runner does one environment check and nothing else. `tools/diagnostics/hook_latency_p95.mjs` reads these rows (see `tools/diagnostics/README.md`).
+**Hook timing (opt-in).** With `OMC_HOOK_TIMING=1` (only the value `1`; anything else leaves it off) `scripts/run.cjs` appends one row `{ts, hook, ms}` to `hook-timing.jsonl` in the Jev log directory (`OMC_JEV_LOG_DIR`, default `~/.omc/state/jev`; `run.cjs` does not resolve a project state root, so without the variable the file is in your home directory, not under the project's state root; set `OMC_JEV_LOG_DIR` when you switch timing on to keep it next to the other Jev logs of the project; the diagnostic tool reads both places when it is not given a directory) whenever it starts a hook. `ms` is the time from the start of the whole `run.cjs` process to its exit, node start included, so it is the cost the host pays for the hook, not the hook logic alone. `hook` is the script file name plus its arguments (for example `subagent-tracker.mjs start`; the runner does not know the hook event), with control characters replaced by spaces and cut to 200 characters. The row is written synchronously when the process exits, so a hook that fails, times out or ends through `process.exit` still has a row; a run that never starts a hook (no target, an unknown target, `git-guardrails.mjs` while it is switched off) has none. The file follows `OMC_JEV_LOG_MAX_MB` like the other Jev logs (same value rules; unset means no rotation): before the next append a file above the limit is renamed to `hook-timing-YYYYMMDD-HHmmss-<pid>.jsonl` (UTC time and the process ID, see [Log rotation](JEV.md#log-rotation)). Unlike the other Jev logs, which keep every rotated file, this file keeps only the newest two rotated files and deletes older ones, because it gains a row per hook run. A failed write, rotation or delete is ignored: nothing is printed and neither the exit code nor the output of the hook changes. A run leaves no row when it ends without an `exit` event: a process killed with SIGKILL, and a SIGTERM, SIGINT or SIGHUP that reaches a hook run through the worker path (for example `keyword-detector` and `skill-injector` on `UserPromptSubmit`, `git-guardrails` on `PreToolUse`) or the `SessionEnd` path; the generic path handles those three signals and still writes its row. Without the variable the runner does one environment check and nothing else. `tools/diagnostics/hook_latency_p95.mjs` reads these rows (see `tools/diagnostics/README.md`). With `OMC_TRACE_EVENTS=1` (only the value `1`) the same file is written too, and each row also has `session` (the session id from the payload of a worker hook, when known), `owner` (the process ID of the Claude Code process that started the hook) and `code` (the exit code). With `OMC_HOOK_TIMING=1` alone the row stays `{ts, hook, ms}`. `trace_timeline` and `trace_summary` show a row only when it can be attributed to a session through its `session` or `owner`.
 
 ## Hook Categories
 
@@ -67,6 +67,8 @@ Manage memory, project state, and compaction.
 | notepad | Compaction-resistant memory system |
 | project-memory | Manages project-level memory |
 | pre-compact | Processes state before compaction |
+
+`scripts/project-memory-precompact.mjs` is not registered in `hooks/hooks.json`, so nothing runs it. After a compaction the SessionStart hook (`scripts/session-start.mjs`, source `compact`) adds the project memory summary again.
 
 ### Quality / Verification Hooks
 
@@ -124,7 +126,7 @@ With `OMC_OFF_RECORD=1` (default off), a prompt whose first line is one of these
 
 `scripts/memory-recall.mjs` runs on `UserPromptSubmit` (third entry), `PreCompact` and `PostCompact`. It runs only with the plugin: a standalone install (without the plugin) neither copies nor registers it, and the script loads its modules from the plugin's `dist/`, so `OMC_MEMORY_RECALL` has no effect there. It is off unless `OMC_MEMORY_RECALL` is `on` (inject) or `shadow` (write `.omc/state/memory-recall/shadow.jsonl` only; read it with `omc memory recall-log --tail`; shadow does not simulate the dedupe, the reminders, the judge breaker or the hints, so a row shows the candidates of one turn, not what `on` would inject after earlier turns). `OMC_MEMORY_RECALL_GATE` sets when it runs: `escalate` (the default) only when the user asks about the past; `always` for every user prompt, including the wiki search and any request to the judge. When it runs, it injects approved memory: wiki pages with `recall: true` and a `recall_summary`, claims with a `recall_summary`, project directives and notes. Conflicted, withdrawn or superseded items are never injected. With `OMC_UNTRUSTED_ENVELOPE` on, the text is framed as untrusted data. An item injected in the last eight turns is not repeated, whether it was approved or chosen by the judge or reranker; a removed or changed approved item gets one reminder. Project directives and notes count as approved as stored: the directive detector writes each explicit pattern hit of a user message as a directive.
 
-Optional: `OMC_MEMORY_JUDGE_URL` (with `OMC_MEMORY_JUDGE_MODEL`, `OMC_MEMORY_JUDGE_API=openai|anthropic`, `OMC_MEMORY_JUDGE_KEY_ENV` naming the `OMC_MEMORY_` variable that holds the key (any other name is ignored and no key is sent), and `OMC_MEMORY_JUDGE_MODE=select|summarize`) judges the wiki search hits, which need `OMC_MEMORY_INDEX=1`. `OMC_MEMORY_RERANK_URL` with `OMC_MEMORY_RERANK_THRESHOLD` reranks them instead. `OMC_MEMORY_RERANK_THRESHOLD` defaults to 0.6 when it is unset, empty, or not a number from 0 to 1. Only wiki pages with `recall: true` have their text sent to the judge or the reranker; other wiki hits are shown as titles only when neither a judge nor a reranker is set and no approved item is injected; with a judge or a reranker they are left out. The judge's hint is given only for a question about the past, or with `OMC_MEMORY_RECALL_GATE=always`. Without a judge or reranker, approved items are injected and search hits are shown as titles only. Endpoints are https or, on a literal `127.0.0.1` or `[::1]`, http. An address that is private, link-local, CGNAT, reserved or cloud metadata is refused, and so is `localhost`; a host name is not resolved, so a name that points at a private address is not refused. The hook spends at most 4 s per prompt and gives up silently. The external memory search (`autoRecall`, when configured) runs beside them with its own `timeoutMs` (at most 5 s) inside the same 4 s: a search that has not answered by then drops the whole injection of that prompt. Its items are not deduplicated: an external item may repeat on each later past-question prompt.
+Optional: `OMC_MEMORY_JUDGE_URL` (with `OMC_MEMORY_JUDGE_MODEL`, `OMC_MEMORY_JUDGE_API=openai|anthropic`, `OMC_MEMORY_JUDGE_KEY_ENV` naming the `OMC_MEMORY_` variable that holds the key (any other name is ignored and no key is sent), and `OMC_MEMORY_JUDGE_MODE=select|summarize`) judges the wiki search hits, which need `OMC_MEMORY_INDEX=1`. `OMC_MEMORY_RERANK_URL` with `OMC_MEMORY_RERANK_THRESHOLD` reranks them instead. `OMC_MEMORY_RERANK_THRESHOLD` defaults to 0.6 when it is unset, empty, or not a number from 0 to 1. Under `security.disableExternalLLM` (user config, the project file of the working directory or of the project root, or `OMC_SECURITY=strict`) an address other than a literal `127.0.0.1` or `[::1]` gets no request: the hook works as if that address were not set, so a local reranker still runs beside a refused remote judge. `localhost` counts as remote here. The same rule holds for the embedding service of the memory index (`OMC_EMBED_URL`): with a remote address the search uses words only. Only wiki pages with `recall: true` have their text sent to the judge or the reranker; other wiki hits are shown as titles only when neither a judge nor a reranker is set and no approved item is injected; with a judge or a reranker they are left out. The judge's hint is given only for a question about the past, or with `OMC_MEMORY_RECALL_GATE=always`. Without a judge or reranker, approved items are injected and search hits are shown as titles only. Endpoints are https or, on a literal `127.0.0.1` or `[::1]`, http. An address that is private, link-local, CGNAT, reserved or cloud metadata is refused, and so is `localhost`; a host name is not resolved, so a name that points at a private address is not refused. The hook spends at most 4 s per prompt and gives up silently. The external memory search (`autoRecall`, when configured) runs beside them with its own `timeoutMs` (at most 5 s) inside the same 4 s: a search that has not answered by then drops the whole injection of that prompt. Its items are not deduplicated: an external item may repeat on each later past-question prompt.
 
 ## Memory utility (opt-in, OMC_MEMORY_UTILITY=1)
 
@@ -147,7 +149,7 @@ Optional, all off by default:
 
 - `OMC_MEMORY_RECALL_DELIVERY=async` (with `OMC_MEMORY_RECALL=on`): the hook always answers with the synchronous recall at once, and starts a detached worker per prompt that selects among the approved items (by shared words, or with `OMC_MEMORY_SELECTOR=model` by the claude child). The hook waits `OMC_RECALL_WAIT_MS` (default 100, at most 5000) for the worker. If the worker settles within the wait, its items join the synchronous answer of the same prompt. Otherwise they are delivered at the next `PostToolUse`, once. An item the state already holds as injected within the dedupe window is never delivered again, by either path. A prompt the recall does not serve (a slash command, a host message, the no-recall line) starts no worker and delivers nothing. A new prompt stops the previous worker, but only when the process still has the start identity recorded for it. The wiki search, the judge, the reranker and the hints run only without `OMC_MEMORY_RECALL_DELIVERY=async`; with async the answer is the deterministic recall alone.
 - `OMC_MEMORY_SELECTOR=model`: the worker asks the claude child (no tools, no settings, no session written) which approved items answer the question. An unknown identifier rejects the whole answer; a failed call injects nothing and writes a `recall_failed` row to `.omc/state/memory-recall/recall-failed.jsonl`.
-- `OMC_MEMORY_EXTERNAL_CONFIG` with `"provider": {"type": "claude-mem", ...}`: the claude-mem context endpoint serves the prompt recall and the session start, as untrusted text of at most 6 KB. Addresses follow the same rules as the other providers (https, or http on a literal loopback address). With `disableExternalLLM` in the security configuration no request is made, and an off-record session asks nothing at its start.
+- `OMC_MEMORY_EXTERNAL_CONFIG` with `"provider": {"type": "claude-mem", ...}`: the claude-mem context endpoint serves the prompt recall and the session start, as untrusted text of at most 6 KB. Addresses follow the same rules as the other providers (https, or http on a literal loopback address). With `disableExternalLLM` in the security configuration no request is made, also to a loopback address, and an off-record session asks nothing at its start. A generic provider of this file (`mem0` or `http`) is searched by the recall hook under `disableExternalLLM` only at a literal `127.0.0.1` or `[::1]`; any other address returns nothing. The `external_memory_*` tools follow the same rule: under `disableExternalLLM` they are registered only for such an address, and a call made after the switch was written is refused without a request.
 - `OMC_MEMORY_REMOTE_INGEST=1` with `OMC_MEMORY_REMOTE_URL` and `OMC_MEMORY_REMOTE_KEY_ENV` (the name of the variable that holds the key): the capture hook sends each tool call, after the private blocks are removed and the secrets masked, to `POST /api/hooks/ingest`. The spool is `.omc/state/memory-remote/spool.jsonl`; a session that is off-record sends and stores nothing. The stored secret literals are masked too, and nothing is queued while the secret store cannot be read or the output of the call is withheld. With `disableExternalLLM` in the security configuration nothing is queued or sent. The same rules hold at the send: an envelope of a session that is off-record by then is removed unsent (one `off_record` row with the count), and the others are masked again. The service answers each envelope of a batch, and the answers are settled as follows. An envelope refused alone (400, 422 or 413) leaves the spool at once, even when no other envelope of its batch was accepted or the budget ends before the first 202. It is written with its body and reason to `.omc/state/memory-remote/dropped.jsonl`, which is private (mode 0600) and keeps the newest 500 rows with a body and the newest 100 rows without one (the pauses and the cap of the spool), each group capped apart, so neither kind pushes out the other. Three refusals in a row with no envelope accepted between them stop the send: the refusals still in the spool stay at its head, nothing is sent for 60 s, doubled at each further stop with no accepted envelope in between, up to 15 min, and one `remote_paused` row is written. The pause resets when an envelope is accepted. The next calls start after the envelopes held at the head, so a permanently bad envelope there does not block them; when a later envelope is accepted, the held ones are settled as refused, with their body and reason. A 429 waits its `Retry-After`, and a failed request keeps the spool for the next call.
 
 ## Five-hour limit guard (opt-in, not part of the plugin hook set)
@@ -173,7 +175,7 @@ Fires when the user submits a prompt.
 
 Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected. The off-record switch (`omc: off-record`, `omc: on-record`) works only with the plugin: the standalone copy of this hook answers either command with a systemMessage that the switch did not start (see `docs/JEV.md`, Off-record sessions).
 
-`skill-injector.mjs` matches skills stored in the project (`.omc/skills` and `.agents/skills`) by default. Set `OMC_TRUST_PROJECT_SKILLS=0` (or `false`, `off`, `no`; any case, spaces ignored) to match only the user-level skills; a project skill is then not injected, and it still appears in the skill list of the MCP tools. Any other value, or unset, keeps project skills on.
+`skill-injector.mjs` matches skills stored in the project (`.omc/skills` and `.agents/skills`) by default. Set `OMC_TRUST_PROJECT_SKILLS=0` (or `false`, `off`, `no`; any case, spaces ignored) to match only the user-level skills; a project skill is then not injected, and it still appears in the skill list of the MCP tools. `security.disableProjectSkills` (user config, project file for its own directory, or `OMC_SECURITY=strict`) stops the matching as well, and the skill tools then neither list nor load project skills. Any other value, or unset, keeps project skills on.
 
 The top-of-mind block is added by `skill-injector.mjs`, first in its output. It adds nothing unless one of its sources is set. `OMC_TOP_OF_MIND_TEXT` and `OMC_TOP_OF_MIND_FILE` (a leading `~/` is expanded) give the text; the text comes first, then the file. `OMC_TOP_OF_MIND_DIRECTIVES=1` adds the `priority: "high"` user directives of the project memory. `OMC_TOP_OF_MIND_MAX_CHARS` (default 4000, at most 9500, smaller values than 54 fall back to the default) limits the whole block, frame included. The host caps each `additionalContext` field at 10 000 characters, and the learned skills of the same prompt share that field, so the block gets at most 9500 minus their length (they are at most 3000 characters). A longer block is cut at a character boundary and ends with `[top-of-mind truncated]`.
 
@@ -200,6 +202,10 @@ Fires when a new session begins.
 | `session-archive.mjs` | `*` | Copies transcripts that the host is about to clean up into the OMC archive (opt-in `OMC_SESSION_ARCHIVE=1`, async). With the switch off, `DISABLE_OMC=1` or `OMC_SKIP_HOOKS=session-archive` it exits before loading anything | 30s |
 
 The `maintenance` matcher only runs in special cases. For normal session starts, `session-start.mjs` and `beads-prime.mjs` (matcher `*`) execute, and `session-archive.mjs` too, as a process that does nothing unless its switch is on.
+
+Lean team worker start (`OMC_WORKER_LEAN_START=1`, with `OMC_TEAM_WORKER` set): `session-start.mjs` skips the wiki index, auto memory, the observation index, the version drift and update checks, the HUD check and its reminder marker, the ralph restore, the pending-task count, wishes and the what's-new notice. The model routing override, project memory, notepad, discipline mode, guards and state writes stay. When the wiki index is skipped, its rescan child is released at once. Without the variable the start is unchanged.
+
+Native-first line (`OMC_NATIVE_FIRST=1`): a top-level session (not a subagent, team worker or headless run) gets one line that asks for `/init`, `/code-review` or `/security-review` for a plain request when available, and for OMC when the user names OMC, another model or a stricter review. It is one more start message, so the context budget can cut it. Both switches are read by the plugin's `session-start.mjs` only; the standalone hook template does not have them.
 
 ### PreToolUse
 
@@ -738,7 +744,8 @@ Enforces continuation when an execution mode is active. This is the hook that ke
 - **Behavior**: Checks `.omc/state/` for active mode state files. If any current mode (ralph, ultragoal, autopilot, team) or legacy/retired state (ultrawork, pipeline) is active, injects a reinforcement message to prevent Claude from stopping.
 
 - **Reinforcement message**: "The boulder never stops" — prompts Claude to continue working
-- **Staleness check**: States older than 2 hours are treated as inactive to prevent stale state from blocking new sessions
+- **Staleness check**: a state whose newest of `last_checked_at`, `updated_at` and `started_at` is older than 2 hours is treated as inactive, so a stale state does not block a new session. Each Stop that continues an autoresearch mission stamps its `last_checked_at`, so the mission does not expire between prompts while each Stop comes within 2 hours of the one before. A single turn, or a background wait, with no Stop for over 2 hours leaves the mission stale, and then it no longer blocks the Stop.
+- **Autoresearch loop** (`OMC_AUTORESEARCH_LOOP=1`; off by default, and any other value is off): without it, an autoresearch mission blocks the Stop once per prompt, and the re-entrant Stop that follows is released. With it, a re-entrant Stop (`stop_hook_active`) of a live mission blocks again, at most 3 times per mission iteration. The count is kept in `state/sessions/<session>/autoresearch-loop.json` and starts over when the mission start or the iteration changes. It needs a valid session id and a deadline that has not passed (`deadline_at`, or `started_at` plus `max_runtime_ms`). A cancel, a user abort or a rate-limit stop, an active ralph, autopilot or ultragoal state, and a lock or counter file that cannot be used all release the Stop. The standalone template (`templates/hooks/persistent-mode.mjs`) has the same function.
 - **Notification**: Sends Discord/Telegram/Slack notification on first stop (if configured)
 - **Cancel**: Use `/oh-my-claudecode:cancel` to deactivate modes
 
@@ -755,7 +762,7 @@ Enforces `OMC_RUN_BUDGET_TOKENS` for unattended sessions: when an active unatten
 On a Stop re-entry (`stop_hook_active` or `stopHookActive`), it records a pass and never blocks again, avoiding a self-reinforcing loop.
 
 - **Event**: Stop
-- **Token accounting**: reads the session's usage ledger `.omc/usage/<session>.jsonl` after an incremental scan of the transcript (a cursor of byte offset, inode, size and mtime, so no window bounds the count; a transcript whose cursor still matches is not read). Each assistant message counts once, with its latest usage snapshot, including cache tokens. The ledger is kept for every session, whether or not a budget is set. A missing or unreadable transcript degrades to a logged pass; the hook never blocks on absent evidence.
+- **Token accounting**: reads the session's usage ledger `.omc/usage/<session>.jsonl` after an incremental scan of the transcript (a cursor of byte offset, inode, size and mtime, so no window bounds the count; a transcript whose cursor still matches is not read). Each assistant message counts once, with its latest usage snapshot, including cache tokens. The ledger is written on each Stop of every session that has a transcript, whether or not a budget is set. `budget-guard.mjs` writes it when `run.cjs` starts it. `run.cjs` does not start it when no positive `OMC_RUN_BUDGET_TOKENS` is set, `OMC_STOP_PRIMARY` is not `1`, and `persistent-mode` is not skipped; then `persistent-mode.mjs` writes it on the same Stop. `budget-gate.mjs` also writes it on the tool calls of an unattended run that has a token or USD limit. With `OMC_BUDGET_ENFORCE=off` none of these writes it, with one exception: a subagent launch under a hard token spend ceiling (`OMC_SPEND_CEILING_TOKENS` with `OMC_SPEND_MODE=hard`) still scans that subagent's transcript, because that ceiling has its own switch. The standalone templates write no ledger. A missing or unreadable transcript degrades to a logged pass; the hook never blocks on absent evidence.
 - **Rollout (tri-state, mirrors the jev off/shadow/active protocol)**: `OMC_BUDGET_ENFORCE=off` does nothing; `shadow` (default) logs judgments to `.omc/state/enforcement/shadow.jsonl` and never blocks or warns; `active` warns at 90% (system message) and blocks at 100% (exit 2, budget-report contract in the refusal); `hard` blocks like `active` here and adds the tool gate below.
 - **Evidence**: every judgment is appended to the shadow log (`{ts, rule, mode, outcome, detail, latencyMs}`) — the promotion evidence for moving the default from shadow to active. A rule promotes only after enough samples with zero false blocks.
 
@@ -933,9 +940,11 @@ While the session's ultragoal state is active (the same state the `/goal` guard 
 
 Set `OMC_TOOL_ERROR_TRACE=1` and `post-tool-use-failure.mjs` writes one `tool_error` event to the session replay file for each failed tool call, interrupts included. The event carries `tool`, `error_class` (`interrupted`, `user_rejected`, `permission_denied`, `timeout`, `not_found`, `invalid_input`, `exit_nonzero`, `mcp_error`, `other`), `error_excerpt` (the error text with secrets masked, one line, at most 200 characters) and, for a Bash or PowerShell error that a shell-checks class recognizes (`shell-checks.mjs`), `shell_class`. `trace_timeline` takes `filter: "errors"`, and `trace_summary` adds a Tool Errors section with the counts per class and per tool. Without the variable the hook writes nothing and the trace is unchanged.
 
+Set `OMC_TRACE_EVENTS=1` and `post-tool-verifier.mjs` (PostToolUse) and `post-tool-use-failure.mjs` (PostToolUseFailure) each write one `tool_end` event to the session replay file per tool call that carries a session id. The event has the tool name, `duration_ms` when the host reports it, and `success`. `success` is false for a failed call (PostToolUseFailure) and for a Write or Edit whose result reports a failure; otherwise it is true. The event holds no arguments and no output.
+
 #### Repeated Failure Series (`scripts/lib/jev-failure-signature.mjs`)
 
-Steering for repeated tool failures in `post-tool-use-failure.mjs`, on by default. Set `OMC_JEV_FAILURE_SERIES=0` to turn all counting off: the hook then keeps its base text and writes retry count 1 with no series state. The plugin script no longer keeps the bare tool-name counter. The standalone template (`templates/hooks/post-tool-use-failure.mjs`) still does: a 60-second window and its "has failed N times" text at the fifth failure; it has no series.
+Steering for repeated tool failures in `post-tool-use-failure.mjs`, on by default. Set `OMC_JEV_FAILURE_SERIES=0` to turn all counting off: the hook then keeps its base text and writes retry count 1 with no series state. The plugin script no longer keeps the bare tool-name counter. The standalone template (`templates/hooks/post-tool-use-failure.mjs`) counts the series the same way: it loads the same `lib/failure-series-state.mjs`, which the installer copies. It reads no transcript, so it has no package key and uses the 2-second time gap between failures for the one-attempt rule.
 
 Each failure is keyed by `(tool, error signature)`. The signature is the first non-empty line of the error with volatile details masked (temp paths, UUIDs, datetimes, times of day, epoch milliseconds, long hex, remaining numbers), so line numbers and timestamps do not split one retry loop into many series. A first line `Exit code N` (how Claude Code reports a failed shell call) keeps its exit code and adds the next non-empty line, the output, to the signature. A shell call that fails with `Exit code N` is also keyed by a hash of its whole command (insignificant shell whitespace collapsed; quoted and escaped whitespace kept as written), so unrelated failing commands do not form one series, whatever prefix they share (`cd <dir> &&`, env assignments, `python -m`, `bash -c`). The signature reads only the first output line: a command that prints the same first line on every run (for example a test banner) still forms one series across its reruns. A mutating shell command (`rm`, `mv`, `sed -i`, `tee`, `git apply`) with a recognized target path keys the series by `(tool, path hash)` instead, so the same file caught in a circle by different commands is one series. Only hashes reach the state file, never error text or paths.
 
@@ -1013,6 +1022,10 @@ The rewrites are not made for a multi-line command, a command with `pipefail` al
 Risk of the `tail` rewrite: after `pipefail` a command whose producer fails returns as a failed result. Claude Code keeps only the start and the end of a failed result, up to 10 000 characters. A script that relies on the exit code 0 of a pipeline despite a failing producer will see the failure. This is the intended signal.
 
 The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that the active `cat` or `search` rule refuses: `cat`, `head` and `tail` with `cat`, and `grep`, `rg` and `find` with `search`.
+
+#### Large-output hint (`sandbox-run` group)
+
+Judged only while `OMC_ENABLE_TOOLS` names the `sandbox-run` group and `OMC_DISABLE_TOOLS` does not (see [Enabling Tool Groups](./TOOLS.md#enabling-tool-groups)). Before a `Bash` call that would print a whole large file (`cat`, `sort`, `jq`, `awk` or `sed` on a regular file of 256 KB or more) or a log with no line limit (`git log` without `-n`, `docker logs` without `--tail`, `journalctl` without `-n`), the model is told once per session that the `sandbox_run` tool keeps the output bounded. The hint never refuses or rewrites the call. Only one simple command is judged: a pipe, a redirect, a list operator, quotes, a substitution or a newline leaves the call unjudged.
 
 #### Content Rules (`OMC_CONTENT_RULES`)
 
@@ -1606,7 +1619,7 @@ The text that a hook writes is cleaned in one place, where the hook emits it, so
 - `session-start.mjs`: the checkpoint restore, the project memory summary and the notepad context are cleaned as blocks, and the project registers block is cleaned in its child step (the branch as host text, the file name as an identifier); the restored Ralph prompt is cleaned and cut to 500 characters. The identifiers in them are written exactly before that: in the checkpoint restore text the mode names (over 80 characters as the notice) and the PRD file, plan file and raw checkpoint paths that the text tells the model to consult (over 250 characters as the notice); a restore text over its limit is cut by whole lines. In the project memory summary the hot paths (over 200 characters as the notice) and the build, test and lint commands (over 120) are written exactly and the summary is cut to its 650 characters by whole lines; this needs a build of the project memory formatter that takes the cleaning writers as its third argument, and with an older build the summary is cleaned as a block, as before (a release build contains both). The framed summary (`OMC_PROJECT_MEMORY_FRAME`) writes its identifiers the same way and cleans its prose with the module whether or not `OMC_CONTEXT_TEXT_SANITIZE` is on. On a workspace start it also runs the project memory rescan (`rescanProjectMemory`, which saves the memory), then reads the wiki index and the memory summary, which see the saved memory. The rescan, the wiki index and the run advisories each run as a child process with a 1 s budget; the summary is read in-process and only when the rescan finished, so a rescan cut off by its budget leaves the summary out. A step is skipped when less than 1.75 s of the 5 s budget is left. Outside a git repository the rescan, the wiki index and the memory summary do not run.
 - `pre-tool-enforcer.mjs`: every text of every output is cleaned and cut to 20000 characters in `emitPreToolUseOutput()` (a refusal that quotes a path or a model name from the tool input, the model routing notices, the warnings of the shell checks, the reminders; `updatedInput` and the decision are not touched). The objective of the current /goal in the ultragoal deny reason is cleaned and cut to 500 characters. The expected objective is cleaned and not cut by the hook, because the model has to type it as a goal (the bound of 20000 characters applies to the text around it, so a reason with a long objective can be longer than that), and the guard compares the two objectives in their cleaned form, so a goal typed from the deny text matches an expected objective that contains a removed character.
 - `persistent-mode.mjs`: every text of every Stop output is cleaned and cut to 20000 characters in `emit()`: the tool error notice that eight modes append (its tool name and error come from a state file), the mode lines (the autopilot phase), the stage prompts of a named workflow, and the reviewer prompt that the bridge composes. The Ralph task line is cut to 500 characters; the /goal objective in the Stop block is not cut (the bound applies to the text around it). The reviewer prompt quotes the original task, the completion claim and the earlier reviewer feedback verbatim, so when the bridge answers, the hook cuts the three of them to 2000, 1000 and 2000 characters (the bridge is not changed), and then `emit()` cleans the whole prompt. A story id in the approval tag is written as a JSON string when it holds a removed character, because the model has to copy the tag, and it is not cut either; the tag then carries the escapes and the prompt ends with the line that says to decode them.
-- `post-tool-rules-injector.mjs` (directory context part, `scripts/post-tool-directory-context-injector.mjs`): the README and AGENTS text read from disk is cleaned before it is injected. The header `[Project README: <path>]` and the truncation notice, which tells the model to read that file for the rest, name the file, so its path is an identifier: it is written exactly (`getContextFilesForFile` gives the paths), also in the notice of a file over the injector limit, and the text around it is cleaned. The text of a README or AGENTS file in a dependency directory (`node_modules`, `vendor`, `third_party`) or in a nested repository (a directory with its own `.git`, including submodules) is wrapped in `<foreign-data-…>` tags with a line that says it is data, not instructions. The closing tag gets a fresh random suffix on every injection, so the file cannot end the block. The project's own nested README and AGENTS files are injected as before.
+- `post-tool-rules-injector.mjs` (directory context part, `scripts/post-tool-directory-context-injector.mjs`): the README and AGENTS text read from disk is cleaned before it is injected. The header `[Project README: <path>]` and the truncation notice, which tells the model to read that file for the rest, name the file, so its path is an identifier: it is written exactly (`getContextFilesForFile` gives the paths), also in the notice of a file over the injector limit, and the text around it is cleaned. The text of every README file, and of an AGENTS file in a dependency directory (`node_modules`, `vendor`, `third_party`) or in a nested repository (a directory with its own `.git`, including submodules), is wrapped in `<foreign-data-…>` tags with a line that says it is data from a repository file, not instructions. The closing tag gets a fresh random suffix on every injection, so the file cannot end the block. The project's own AGENTS files are injected as plain text, without the data frame.
 - `post-tool-rules-injector.mjs`: the text of the rules files read from disk is cleaned before it is injected. The path in each `[Rule: <path>]` header names the rule file, and the glob in `[Match: glob: <pattern>]` is the pattern that the model can match against a path, so both are identifiers and are written exactly (`getRulesForFile` gives them). `[Match: alwaysApply]` is fixed text.
 - `top-of-mind.mjs` (through `skill-injector.mjs`): with `OMC_TOP_OF_MIND_DIRECTIVES=1` each high-priority directive of project memory is cleaned as a text block. `OMC_TOP_OF_MIND_TEXT` and `OMC_TOP_OF_MIND_FILE` are the user's own configuration and are written as they are.
 - `skill-injector.mjs`: the name and the summary of each learned skill descriptor are cleaned before they are injected. The path is an identifier, because the model is told to read it: it is written exactly in the load line (as a JSON string, with a note that says so, when it holds a removed character) and, with every removed character as a `\uXXXX` escape, in the metadata JSON. The descriptor limit of 1000 characters counts the written text, after the escapes. The heading and the load line with the whole path always stay; the metadata tag stays whole or is left out, so it is never cut off before its closing tag; the summary is cut to the room that is left and is left out when less than 40 characters remain. When the heading and the load line alone are over 1000 characters, the limit yields and the 3000-character budget of the whole message decides whether the descriptor fits. A path whose written form is over 2000 characters is replaced by the notice in the load line.
@@ -1911,6 +1924,92 @@ stopomc
 
 ---
 
+### Custom magic words
+
+The project file is `.claude/omc.jsonc` in the project folder. The user file is `~/.config/claude-omc/config.jsonc` (on Windows, `%APPDATA%\claude-omc\config.jsonc`). Both accept comments. The sections below say "the project file" and "the user file" for these two.
+
+**What it does:** adds your own words that start the deep-search (`search`), analyze (`analyze`) and ultrathink modes.
+
+**How to enable:** in the project file or the user file:
+
+```jsonc
+{
+  "magicKeywords": {
+    "search": ["grep"],
+    "analyze": ["debug"],
+    "ultrathink": ["deepthink"]
+  }
+}
+```
+
+**Default:** only the built-in words.
+
+**Limits:**
+
+- The project file's list is used when it has one; otherwise the user file's list is used. The two lists are not merged.
+- Words are case-insensitive and match whole words only. A word that begins or ends with a symbol, such as `#deep` or `c++`, still matches.
+- Words inside code blocks and inline code are ignored.
+- The hook drops a word that is one of the defaults of its category: `search`, `find`, `locate` (search); `analyze`, `investigate`, `examine` (analyze); `ultrathink`, `think`, `reason`, `ponder` (ultrathink). Listing one of them there does nothing.
+- A word starts its mode only where the hook's own trigger for that mode would. The hook has no built-in trigger for `ultrathink`, so the words you list there are its only triggers.
+- The SDK (`createOmcSession().detectKeywords`) uses your list instead of the defaults. To keep the defaults in the SDK too, list them.
+
+**Where it works:** the plugin and the standalone install (both hooks read the words the same way), and the SDK as described above.
+
+### Alias warning
+
+**What it does:** records slash commands that use an old workflow name, and slash commands that use the current workflow name, in `.omc/state/` (`alias-telemetry.jsonl` and `alias-receipts.json`). No alias shows a warning to you today.
+
+**How to enable:** set `OMC_ALIAS_RESOLVER_ENABLED=1` or `OMC_WORKFLOW_REGISTRY=1` in the environment. Either one is enough.
+
+**Default:** off.
+
+**Limits:**
+
+- Only the first word of a slash command is read.
+- A command or skill that you defined yourself with that name is skipped, unless the prompt uses the `omc:` or `oh-my-claudecode:` prefix.
+- `release` and `psm` never show a warning.
+
+**Where it works:** the plugin only.
+
+### Task-size filter
+
+**What it does:** when a prompt is small, the filter stops `ralph`, `autopilot` and `ralplan` from starting. The model and you are told why, and how to start the mode anyway.
+
+**How to enable:** in the project file or the user file:
+
+```jsonc
+{
+  "taskSizeDetection": { "enabled": true }
+}
+```
+
+Optional keys: `smallWordLimit` (default 50), `largeWordLimit` (default 200), and `suppressHeavyModesForSmallTasks: false`, which turns the filter off while `enabled` stays on.
+
+**Default:** off. Without `enabled: true` nothing changes.
+
+**How a prompt is sized.** The first rule that matches decides:
+
+1. It starts with an escape prefix (`quick:`, `simple:`, `tiny:`, `minor:`, `small:`, `just:` or `only:`): small.
+2. It contains a large-scope word, such as `refactor`, `architecture`, `migrate`, `entire codebase`, `end-to-end` or `comprehensive`: large.
+3. It has more than `largeWordLimit` words: large.
+4. It contains a small-scope phrase, such as `typo`, `rename X to`, `this function`, `single file` or `quick fix`: small.
+5. It has `smallWordLimit` words or fewer: small.
+6. Otherwise: medium.
+
+So a 150-word prompt that mentions a typo is small, and a 5-word prompt that says "refactor" is large. Only small prompts are muted. Code blocks and inline code are not counted; all other text is, including quoted text and specifications inside tags.
+
+**What is not muted:**
+
+- A mode whose own state for this session is active and was updated within the last 2 hours. A state with a `workflow` field is always kept.
+- A prompt that starts with `force:` or `!`.
+- A short `ralph` prompt: 15 words or fewer, with no file path, symbol or issue number. It is not muted but sent to `ralplan` for planning first, with or without this filter, and the slash form `/ralph` is included. `force: ralph …` runs `ralph` directly.
+- A prompt that starts with `/`, unless `OMC_SLASH_SEED_AFTER_FILTERS=1` is set and the slash is `/ralph` or `/autopilot` (see REFERENCE.md).
+- `team`: the hook does not start it from a word, so the filter has nothing to mute.
+
+**What you see:** a muted mode does not start, and the Stop hook does not hold the run. The model gets a note with the reason and how to start the mode (put `force:` before the prompt). A muted slash command still runs as its skill, so you also get a system message.
+
+**Where it works:** the plugin only. The classifier is part of the built package; without a build, no prompt is muted.
+
 ## Provider Worker-Panel Quota Wait
 
 The rate-limit-wait daemon can wait out a provider quota error shown on an `omc team` worker pane instead of leaving the task stopped. It is opt-in: with `OMC_PANEL_QUOTA_WAIT` unset or not `1`, the daemon reads nothing, sends no keys and writes no state.
@@ -1962,7 +2061,7 @@ Five opt-in additions around the Jev hooks; each is off unless its variable is s
 | `OMC_JEV_LOOP_WARNING_STATE_DAYS` | `2` | Age in days after which a state file in `OMC_JEV_LOOP_WARNING_STATE_DIR` is swept (every 100th call; the session state files are not swept). |
 | `OMC_JEV_LOOP_WARNING_MCP_SUFFIXES` | `__state_list_active,__state_get_status,__state_read` | Comma-separated name suffixes of MCP tools treated as status polling. |
 | `OMC_JEV_LOOP_WARNING_STATE_DIR` | (unset) | Directory for the state files, named by the digest of the context, instead of the session state path; the warnings journal `tool-loop-warnings.jsonl` sits in its parent (with the variable unset, in `~/.omc/state`). Unset, each context's state is `<state root>/state/sessions/<session>/tool-loop-<main or agent id>.json`, resolved by the canonical session path helper like the other session files, and stays in the session directory (it is not swept); a session id the helper does not accept has no state (the hook passes and writes an error row). |
-| `OMC_JEV_STOP_FAILURE` | (unset) | Set to `1` to make `scripts/stop-failure-record.mjs` record the error code and class of a session's last API failure (an `error.json` in the session's state directory, `<state root>/state/sessions/<session>/error.json` from the canonical session path helper, and a line in `errors.jsonl`). `StopFailure` is registered in `hooks/hooks.json`, where it runs `accounts-notice.mjs` (see the accounts-notice section) and `channel-stream-hook.mjs` (see the channel stream section). The script `stop-failure-record.mjs` is **not registered** by default: register it yourself under `StopFailure` only if you want this record; it then runs next to the plugin's `StopFailure` hook. |
+| `OMC_JEV_STOP_FAILURE` | (unset) | Set to `1` to make `scripts/stop-failure-record.mjs` record the error code and class of a session's last API failure (an `error.json` in the session's state directory, `<state root>/state/sessions/<session>/error.json` from the canonical session path helper, and a line in `errors.jsonl`). `StopFailure` is registered in `hooks/hooks.json`, where it runs `accounts-notice.mjs` (see the accounts-notice section), `channel-stream-hook.mjs` (see the channel stream section) and `stop-failure-record.mjs`; `run.cjs` ends the last one before it starts unless the variable is exactly `1`. Do not register the script again by hand: a second registration writes every row twice. |
 | `OMC_JEV_STOP_FAILURE_DIR` | (unset) | Directory for both records, the files `<session>.error.json` and `errors.jsonl`, instead of the session state path and the Jev log directory. |
 | `OMC_JEV_STOP_FAILURE_MAX_B` | `1048576` | Size at which `errors.jsonl` is rotated to `errors.jsonl.1`. |
 | `OMC_JEV_BREAKER_TIMEOUT_LOW` | (unset) | Set to `1` (with `OMC_JEV_BREAKER=1`) to count requests without a response by the priority of their point: three within a minute of medium- or high-priority points hold back every point as before, three within a minute of any points hold back only the low-priority points (the breaker file then carries `scope: "low"`), every opening of the breaker is logged as a file in `<breaker dir>/openings/`, and the one-time outage notice is shown for a no-response outage only when it holds back every point and lasts more than 10 minutes (an outage of low-priority points only never shows it). |
@@ -1996,6 +2095,15 @@ The count is kept per session and per agent, and per prompt id: a new prompt sta
 `OMC_LOOP_GUARD=warn` or `stop` also turns on the repeat warning of `tool-loop-warning.mjs` inside `post-tool-verifier.mjs`, so the warning reaches the PostToolUse output without a registration of its own.
 
 With `OMC_REPORT_STUCK=1` (the `report_stuck` tool, see [TOOLS.md](./TOOLS.md#stuck-report)), the failure-series final state, a loop-guard refusal and a loop-guard warn note end with the line "If you are stuck, call report_stuck with a category.". Unset, none of these outputs carries it.
+
+#### Stall warning (`OMC_STALL_WARNING`)
+
+Opt-in, off by default: `OMC_STALL_WARNING=log` or `warn` (any other value is off). It catches different calls that keep returning results already seen, which the tool-loop warning above does not count. A result is new when its SHA-256 is not among the last 64 result hashes of the same session and agent; only hashes are stored, never text. After 6 results in a row that bring nothing new, the streak is recorded once:
+
+- `log` writes one line to `stall-warnings.jsonl` in the session directory and changes nothing else.
+- `warn` also gives the model one note and the user one system message.
+
+Not counted: results under 32 bytes and the calls the tool-loop warning exempts (sleep, `gh run watch`, status tools, Agent and Task). A successful `Write`, `Edit` or `MultiEdit` resets the count. A compact or clear of the session forgets its counts. Every error is fail-open: a broken state file never blocks a tool.
 
 ## Graph Run Switches
 
@@ -2080,19 +2188,140 @@ Both features are off unless their variable is set; the command is not registere
 | `OMC_CRON` | (unset) | `1` registers `omc cron`. `omc cron add` writes `OMC_CRON=1` into the scheduled command (crontab line, or the `cmd /c` task on Windows), so the host scheduler runs the job without the switch in its own environment. |
 | `OMC_PLANS` | (unset) | `1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders. |
 
-## Prompt Prerequisite Switches
+## Background task limit
 
-The prompt prerequisites hook (`src/hooks/prompt-prerequisites`) reads these variables. Each changes nothing unless it is set to `1`.
+**What it does:** caps how many background commands and subagents one session can run at once. A call over the cap is refused, and the refusal gives the count and the setting that sets the limit.
+
+**How to enable:** in the project file or the user file (see Custom magic words for both paths):
+
+```jsonc
+{
+  "permissions": { "maxBackgroundTasks": 3 }
+}
+```
+
+Or set `OMC_MAX_BACKGROUND_TASKS=3` in the environment. The variable overrides both files.
+
+**Default:** off. Nothing is counted and no state file is written.
+
+**What counts:**
+
+- A Bash or PowerShell command with `run_in_background: true`.
+- An Agent or Task call with `run_in_background: true`.
+- An Agent or Task call with no `run_in_background` field. The host starts such a subagent in the background by default. These calls do not count when they come from inside a subagent, or while `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` is `1` or `true`. An explicit `run_in_background: true` counts in every case.
+- An Agent or Task call with `run_in_background: false` never counts.
+
+**What does not count:**
+
+- Monitor and every other tool.
+- A command moved to the background after it started. Its first call had no `run_in_background: true`.
+- A call whose response names no task id.
+
+**When a slot is freed:**
+
+- A subagent: when it stops.
+- A background command: at a Stop whose task list no longer includes it, when you stop it with TaskStop, or when TaskOutput shows it finished. A command that the host never lists expires after 30 minutes.
+- A call that starts but never reports back: after 60 seconds.
+- A call that fails: at once.
+
+So a finished command can hold its slot until the next Stop, which comes when the turn ends. The refusal message says so.
+
+**Limits:**
+
+- A value that is not a whole number from 1 to 50 is ignored.
+- The configuration is read again at each background call and at every Stop, subagent stop, TaskStop and TaskOutput, so a change applies from the next of these events.
+
+**Where it works:** the plugin only. The standalone install does not enforce this limit.
+
+## Prompt prerequisites
+
+**What it does:** when a ralph or autopilot run starts from a prompt, the prompt's required items are saved: files to read and tools to call. The hook shows the model what is still open before the blocking tools (by default, file edits and subagent calls).
+
+**How to enable:** in the project file or the user file:
+
+```jsonc
+{
+  "promptPrerequisites": { "enabled": true }
+}
+```
+
+**Default:** off. Nothing is saved, and a session's state file is read only when it already exists.
+
+**What counts as a requirement.** Write Markdown headings (lines starting with `#`) in the prompt. Under a heading:
+
+- A file path, such as `src/app.ts`, becomes a required file. Reading it counts as done.
+- The words `notepad_read`, `project_memory_read` or a supermemory search become required tool calls. Other tool names are ignored.
+
+Default heading names:
+
+- memory: `MÉMOIRE`, `MEMOIRE` or `MEMORY`
+- skills: `SKILLS`
+- verify first: `VERIFY-FIRST`, `VERIFY FIRST` or `VERIFY_FIRST`
+- context: `CONTEXT`
+
+**Settings you can add:**
+
+- `executionKeywords` chooses which modes start requirements. Only `ralph`, `autopilot`, `ultragoal` and `ralplan` count. The default is `ralph` and `autopilot`.
+- `sectionNames` adds heading names for each kind. Lists from every file are added together.
+- `blockingTools` replaces the tools that get the advice. The default is `Edit`, `MultiEdit`, `Write`, `Agent` and `Task`.
+
+The settings are read from the folder of the session, then the project root, then the user file. For each key the nearest value wins; `sectionNames` lists are added together.
+
+**What happens:**
+
+- Advice (the default): before a blocking tool runs while requirements are open, the output of that call gets a line that starts with `[PROMPT PREREQUISITES] Advice only` and lists what is still open.
+- Refusal: only when the tool hook is rolled back or switched off. That means `OMC_HOOK_ROLLBACK` (or `OMC_HOOK_DISPATCHER_ROLLBACK`) names `PreToolUse` or `*`, or `OMC_HOOK_DISPATCHER` (or `OMC_HOOK_CUTOVER`) is `0`, `false`, `off` or `disabled`. Then the first 3 blocked calls after the requirements are saved are refused. After that the hook only advises.
+- A file that is missing or unreadable drops out of the requirements, so it never blocks.
+- The requirements end with the run: when none of the run's modes is active in the session any more, they are cleared.
+- A new run that starts without requirements clears the earlier ones.
+- A ralph continuation prompt saves no new requirements.
+- The requirements are cleared by a prompt that contains `cancelomc` or `stopomc`, a prompt that starts with `/cancel` or `/oh-my-claudecode:cancel`, a Skill call of `cancel`, or any `state_clear` call.
+- Another session's requirements are not affected.
+
+Two variables change how headings and paths are read. Each does nothing unless it is set to `1`, and each is read only when the requirements are saved, so it needs `promptPrerequisites.enabled: true`:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_PROMPT_PREREQUISITES_SKIP_FENCES` | (unset) | `1` ignores a heading inside a fenced code block (a backtick or tilde fence closes by the CommonMark rules), so such a heading neither starts nor ends a section. Unset, a heading inside a fence counts, as before. Skipping fences can hide a required section: a fence left open hides every later section. |
-| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-segment absolute token without an extension, such as `/ralph` or `/Makefile`, as a slash command and not as a required file. Unset, such a token is a required file path, as before. `./Makefile` and absolute paths with more than one segment or an extension are required paths in both cases. |
+| `OMC_PROMPT_PREREQUISITES_SKIP_FENCES` | (unset) | `1` ignores a heading inside a fenced code block, so it neither starts nor ends a section. Unset, such a heading counts. Skipping fences can hide a required section: a fence left open hides every later section. |
+| `OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS` | (unset) | `1` treats a single-word path that starts with `/` and has no extension, such as `/ralph` or `/Makefile`, as a command and not as a required file. Unset, it is a required file. `./Makefile` and paths with more than one segment or an extension are required files either way. |
 
-## Autopilot Switches
+**Where it works:** the plugin only.
 
-The autopilot validation reads this variable. It changes nothing unless it is set.
+## Autopilot switches
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OMC_AUTOPILOT_NEEDS_FIX_FAILS` | (unset) | `1` makes a `NEEDS_FIX` validation verdict count as a failure: `shouldRetryValidation` asks for another round while rounds remain, and `getIssuesToFix` returns that verdict's issues. Unset, only `REJECTED` counts, as on dev. Retries stay bounded by `maxRounds`. |
+### Resumption cap (`autopilot.maxIterations`)
+
+**What it does:** limits how many times the Stop hook sends an autopilot run back to work. At the cap the hook stops blocking for autopilot, and the state is kept so the run can be resumed later.
+
+**How to enable:** in the project file or the user file:
+
+```jsonc
+{
+  "autopilot": { "maxIterations": 5 }
+}
+```
+
+**Default:** no user cap. The built-in limit of 20 resumptions applies.
+
+**Limits:**
+
+- A whole number from 1 to 19 sets the cap. The last allowed resumption is announced in a system message.
+- 20 or more means no user cap, so the built-in 20 applies. A value that is not a positive whole number is skipped, and the next file is read.
+- The project file decides first. If it sets a valid number, the user file is not read. So a project value of 25 hides a user value of 5.
+- Named workflow runs (`--workflow`) ignore this key and the built-in limit.
+
+**Where it works:** the plugin and the standalone install.
+
+### `OMC_AUTOPILOT_NEEDS_FIX_FAILS`
+
+**What it does:** would count a `NEEDS_FIX` verdict from the autopilot validation as a failure, so the validation runs another round.
+
+**Status:** no hook, script, CLI command or standalone template calls the validation code that reads this variable. Setting it changes no run today.
+
+**How to enable:** set `OMC_AUTOPILOT_NEEDS_FIX_FAILS=1` in the environment. It has no effect until a caller exists.
+
+**Default:** off. Only `REJECTED` counts.
+
+**Note:** the autopilot skill text says that `NEEDS_FIX` always uses a validation round. That is the behaviour with this variable set to `1`. With the default, the skill and the code disagree.
+
+**Where it works:** nowhere yet.

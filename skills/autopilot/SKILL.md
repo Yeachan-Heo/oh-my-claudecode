@@ -31,7 +31,7 @@ Most non-trivial software tasks require coordinated phases: understanding requir
 <Execution_Policy>
 - Each phase must complete before the next begins
 - Parallel execution is used within phases where possible (Phase 2 and Phase 4)
-- QA cycles repeat up to 5 times; if the same error persists 3 times, stop and report the fundamental issue
+- QA cycles repeat up to `maxQaCycles` times (default 5); if the same error persists 3 times, stop and report the fundamental issue
 - Validation requires approval from all reviewers; rejected items get fixed and re-validated
 - Budget stop (opt-in): when `OMC_RUN_BUDGET_TOKENS` is set, compare session token spend against it at each phase boundary (with `OMC_BUDGET_ENFORCE=hard` the budget-gate hook denies tools at 100% instead) — the `trace_summary` MCP tool reports token usage. At 90% of budget, finish the current phase; at 100%, stop with a budget report, state preserved for resume. Budget exhaustion is a stop condition, not a failure.
 - Cancel with `/oh-my-claudecode:cancel` at any time; before terminal state cleanup, run the Phase 5 closeout, and preserve resumable progress artifacts
@@ -92,29 +92,34 @@ Before the first unit of work, ask the user once, in one sentence in their langu
    - **If the redirect cannot be answered** (headless/AFK invocation, an unanswered offer, or the user choosing to expand directly): proceed under the **AFK assumption protocol** — never stall on a missing human and never guess silently (see Escalation_And_Stop_Conditions)
    - **Otherwise**: Analyst (Opus) extracts requirements, Architect (Opus) creates technical specification
    - Output: `.omc/autopilot/spec.md`
+   - Config: with `planning: ralplan` or `false`, follow Config keys instead of the steps above. `pauseAfterExpansion` applies after this phase.
 
 2. **Phase 1 - Planning**: Create an implementation plan from the spec
    - **If ralplan consensus plan exists**: Skip — already done in the 3-stage pipeline
    - Architect (Opus): Create plan (direct mode, no interview)
    - Critic (Opus): Validate plan
    - Output: `.omc/plans/autopilot-impl.md`
+   - Config: skipped with `planning: false`; already done under `planning: ralplan`. `pauseAfterPlanning` applies after this phase.
 
 3. **Phase 2 - Execution**: Implement the plan using executor agents with Ralph persistence when needed
    - Executor (Haiku): Simple tasks
    - Executor (Sonnet): Standard tasks
    - Executor (Opus): Complex tasks
    - Run independent tasks in parallel. Each parallel executor carries `verification: parent` and runs only its own diagnostics and tests; the build and the full test suite run once, in Phase 3.
+   - Config: with `execution: team`, run this phase through the team runtime (see Config keys).
 
 4. **Phase 3 - QA**: Cycle until all tests pass
    - Build, lint, test, fix failures
-   - Repeat up to 5 cycles
+   - Repeat up to `maxQaCycles` cycles (default 5)
    - Stop early if the same error repeats 3 times (indicates a fundamental issue)
+   - Skipped with `qa: false` or `skipQa: true`; name the skip in the completion report
 
 5. **Phase 4 - Validation**: Multi-perspective review in parallel
    - Architect: Functional completeness
    - Security-reviewer: Vulnerability check
    - Code-reviewer: Quality review
    - All must approve; fix and re-validate on rejection
+   - Re-validation rounds are capped by `maxValidationRounds` (default 3). Skipped with `skipValidation: true`; name the skip in the completion report. `NEEDS_FIX` is never an approval: it uses a re-validation round, as a rejection does, and the fix is re-validated.
 
 6. **Phase 5 - Closeout and Cleanup**:
    - **Run closeout (before state cleanup)**: Append at most three factual lines to `.omc/notepads/autopilot/problems.md` (blockers additionally in `.omc/notepads/autopilot/issues.md`) — what broke (3-strike QA errors, validation rejections) and what dragged (missing checks, unreachable information, environment friction). Preserve existing entries: append only and never replace the shared file. If there are no observations, append nothing; an empty closeout is valid, so do not write “no lessons.” Observations only — landing them on repo surfaces is `refit`'s job, with the user's approval. When the run ends in a stop-and-report escalation, also draft an incident work item with the failure signature, evidence pointers, and reopen path. Post it to a tracker only with explicit user or mode authorization; otherwise append it to `.omc/notepads/autopilot/issues.md`.
@@ -156,14 +161,14 @@ Why bad: This is an exploration/brainstorming request. Respond conversationally 
 
 <Escalation_And_Stop_Conditions>
 - Stop and report when the same QA error persists across 3 cycles (fundamental issue requiring human input)
-- Stop and report when validation keeps failing after 3 re-validation rounds
+- Stop and report when validation keeps failing after `maxValidationRounds` re-validation rounds (default 3)
 - Stop when the user says "stop", "cancel", or "abort"
 - If requirements were too vague and expansion produces an unclear spec, offer redirect to `/deep-interview` for Socratic clarification, or pause and ask the user for clarification before proceeding
 - **AFK assumption protocol** (when no answer is available — headless run, unanswered redirect offer, or the user choosing to expand anyway): proceed, but never silently. Every guess that would have been an interview question is recorded as an assumption — statement, basis, reversibility — in the spec's `## Assumptions` section. A guess that passes the ADR test (hard to reverse, surprising without context, a real trade-off) is NOT assumed: it lands in `.omc/autopilot/decisions-pending.md` (options, recommendation, reversibility note) and the affected scope is implemented only in its reversible direction, or deferred. The completion report leads with the Open Assumptions ranked by how much a returning human would want to veto them.
 </Escalation_And_Stop_Conditions>
 
 <Final_Checklist>
-- [ ] All 5 phases completed (Expansion, Planning, Execution, QA, Validation)
+- [ ] All 5 phases completed (Expansion, Planning, Execution, QA, Validation), or skipped by config and named in the completion report
 - [ ] All validators approved in Phase 4
 - [ ] Tests pass (verified with fresh test run output)
 - [ ] Build succeeds (verified with fresh build output)
@@ -178,6 +183,25 @@ Why bad: This is an exploration/brainstorming request. Respond conversationally 
 - **Plan id (when applicable):** Autopilot state is session-scoped. Two autopilots in the same workspace require distinct session IDs.
 - **Parallel verdict:** supported (session-scoped state)
 
+## Config keys
+
+Read these keys before Phase 0 from the `autopilot` object in `~/.config/claude-omc/config.jsonc` and `.claude/omc.jsonc` (raw JSONC; a missing file counts as empty). Merge per key: the project value wins, the user value fills the rest, and a key set in neither keeps its default. Apply only the keys below. A value outside the allowed type or list is ignored: keep the default and name the ignored key in the completion report.
+
+Most keys below are instructions for you, the model. They are not a hard block: no plugin hook enforces them. The exception is `maxIterations`, which the plugin's Stop hook enforces when the key is set in `.claude/omc.jsonc` or the user config (see Configuration).
+
+- `maxIterations` (positive integer; no default, so with the key unset there is no cap): the number of resumptions the Stop hook allows for an autopilot run. A resumption is each time the hook blocks a Stop and sends the run back to work with the message `Autopilot not complete. Continue working.` A Stop that arrives with `stop_hook_active` true is a re-entry of a continuation: the hook does not block it for autopilot and does not count it. The hook counts resumptions in `reinforcement_count` in the autopilot state file, and while the key is set that message also carries `Iteration k of N`. The resumption that reaches N names itself as the last one before the cap in the system message of its block. After N resumptions the hook stops blocking for autopilot: the next Stop is not an autopilot block, so the other active modes of the session (Ralph, ultragoal, team, autoresearch) get their usual say, and if none blocks, the Stop is released. The autopilot state is kept for resume, and the release says that the `autopilot.maxIterations` cap was reached. Raising the key works while the autopilot state is current: the hook ignores a state whose last heartbeat is older than 2 hours, so after that run `/autopilot` again to resume. You do not count iterations; the hook does. `/oh-my-claudecode:cancel` ends the resumptions: it clears this session's autopilot state files, so the hook has nothing left to block. A value of 20 or more leaves the built-in cap of 20 in place (with `OMC_JEV_LOOP_RELEASE_ONLY=1`, a Jev answer can keep the run going past that cap). A value the hook does not take (0, a negative number, a fraction, a string) sets nothing, and the next file is read: a bad project value gives the user file its say. A project value of 20 or more is taken and keeps the built-in cap; it does not fall back to the user file. `--workflow` runs do not use this key: the hook advances them by stage.
+- `planning` (`"ralplan"`, `"direct"` or `false`; default `"direct"`): `direct` runs Phases 0 and 1 as written below. `ralplan` replaces both with `/oh-my-claudecode:ralplan` consensus (Planner, Architect, Critic), which writes the spec and the plan. `false` skips both; execution then has no spec or plan from autopilot.
+- `execution` (`"solo"` or `"team"`; default `"solo"`): `solo` runs Phase 2 as written. `team` runs executor-style work through the CLI team runtime: `omc team 1:<type> "<task>"`, where `<type>` is the first CLI worker type in `team.agentTypes`. Review roles stay with native agents. With no CLI type listed, use Claude Code's native agent team.
+- `team.agentTypes` (array of worker provider names; no default): preferred worker types for `execution: "team"`. Ignored for `solo`.
+- `verification` (`{ "engine": "ralph", "maxIterations": N }` or `false`; no default cap): the verification loop of the Ralph stage. No plugin hook counts it; you do. A pass is one re-run of the verification reviewers after a fix; the first round is not counted. After N re-runs, stop and report that the cap was reached. With the key unset, set no cap. `false` skips the Ralph verification stage.
+- `qa` (boolean, default `true`) and `skipQa` (boolean, default `false`): `qa: false` or `skipQa: true` skips Phase 3.
+- `maxQaCycles` (number, default 5): cap on Phase 3 cycles.
+- `skipValidation` (boolean, default `false`): skips Phase 4.
+- `maxValidationRounds` (number, default 3): cap on Phase 4 re-validation rounds.
+- `pauseAfterExpansion` and `pauseAfterPlanning` (booleans, default `false`): stop after that phase and ask the user to confirm before continuing. In a headless run, end the run with state saved; it resumes with `/autopilot`.
+
+With `--workflow`, the profile's stage list is the schedule; these keys do not add stages to it. Every skipped phase and every ignored key goes into the completion report with its reason.
+
 <Advanced>
 ## Configuration
 
@@ -186,7 +210,6 @@ Optional settings in `.claude/omc.jsonc` (project) or `~/.config/claude-omc/conf
 ```jsonc
 {
   "autopilot": {
-    "maxIterations": 10,
     "maxQaCycles": 5,
     "maxValidationRounds": 3,
     "pauseAfterExpansion": false,
@@ -197,6 +220,8 @@ Optional settings in `.claude/omc.jsonc` (project) or `~/.config/claude-omc/conf
   }
 }
 ```
+
+`maxIterations` is not in this example: it has no default. Set it to a positive integer to turn on the Stop-hook limit described in the key list.
 
 To run autopilot implementation through the tmux CLI team runtime and prefer Cursor executor workers:
 

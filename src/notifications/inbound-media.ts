@@ -90,6 +90,11 @@ export function messageLead(text: string, fileCount: number, parts: readonly str
   return hasTranscript ? text : attachmentPlaceholder(text, fileCount);
 }
 
+/** The whole text of a message with files: its lead, then the parts that name them. */
+export function messageText(text: string, fileCount: number, parts: readonly string[]): string {
+  return [messageLead(text, fileCount, parts), ...parts].filter((part) => part !== "").join(" ");
+}
+
 /**
  * Saves the files of one message and returns the pane parts that name them, in order. An audio file is not kept: it
  * is transcribed and its text is returned as "[voice] <text>". A file that fails to download leaves no partial file

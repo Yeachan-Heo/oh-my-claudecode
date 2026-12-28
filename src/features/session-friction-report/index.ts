@@ -666,7 +666,7 @@ export async function generateSessionFrictionReportWithMatchCount(
       sessions: sessionReports.length,
       transcriptBytes: sessionReports.reduce((sum, session) => sum + session.transcriptBytes, 0),
       transcriptLines: sessionReports.reduce((sum, session) => sum + session.transcriptLines, 0),
-      toolCalls: sessionReports.reduce((sum, session) => sum + session.toolCalls + session.replayToolCalls, 0),
+      toolCalls: sessionReports.reduce((sum, session) => sum + Math.max(session.toolCalls, session.replayToolCalls), 0),
       errorResults: sessionReports.reduce((sum, session) => sum + session.errorResults + session.replayAgentsFailed, 0),
       criticalSignals,
       warningSignals,

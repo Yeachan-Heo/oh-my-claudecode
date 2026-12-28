@@ -169,6 +169,22 @@ async function saveAgentResult(omcRoot, data, result) {
   } catch { /* fail-open: the stop was answered already */ }
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs): a stopped agent drops its own
+// running record, by its agent_id. A SubagentStop that carries background_tasks also settles the records against the host's list. Called only for a
+// stop that is not blocked. The state file exists only when the limit was set, so nothing is read without it. Fail-open.
+async function settleBackgroundRecords(data) {
+  try {
+    const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+    const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
+    const lib = await import('./lib/background-limit.mjs');
+    if (lib.backgroundTaskLimit(cwd, process.env) === null) return;
+    const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+    const omcRoot = await resolveOmcStateRoot(cwd);
+    lib.releaseAgentRecord({ omcRoot, sessionId, agentId: data.agent_id });
+    if (Array.isArray(data.background_tasks)) lib.reconcileWithHost(omcRoot, sessionId, data.background_tasks);
+  } catch { /* fail-open */ }
+}
+
 async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
@@ -235,7 +251,10 @@ async function main() {
         result = contentBlock ?? await handleSubagentStop(data, { yieldPending, ownedTasks: await ownedTasksOf(data) });
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
-        if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') await runAgentPool(data);
+        if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') {
+          await runAgentPool(data);
+          await settleBackgroundRecords(data);
+        }
       }
     } else {
       console.error(`[subagent-tracker] Unknown action: ${action}`);

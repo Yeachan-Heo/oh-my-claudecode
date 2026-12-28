@@ -62,6 +62,7 @@ import {
   queueDelivery,
   resolveSecret,
 } from "./outbox.js";
+import { renderBodyTemplate } from "./template-engine.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -1242,6 +1243,11 @@ export async function sendWebhook(
     };
   }
 
+  const template = config.bodyTemplate;
+  if (template !== undefined && (typeof template !== "object" || template === null || Array.isArray(template))) {
+    return { platform: "webhook", success: false, error: "bodyTemplate must be a JSON object" };
+  }
+
   const outbox = outboxEnabled();
   let secret: string | undefined;
   if (outbox && config.secretEnv) {
@@ -1252,29 +1258,32 @@ export async function sendWebhook(
   }
   const requestId = randomUUID();
   const createdAt = new Date().toISOString();
-  const body = {
-    event: payload.event,
-    session_id: payload.sessionId,
-    message: redactTokens(payload.message, { tokenShapedAuthorization: true }),
-    timestamp: payload.timestamp,
-    tmux_session: payload.tmuxSession,
-    project_name: payload.projectName,
-    project_path: payload.projectPath,
-    modes_used: payload.modesUsed,
-    duration_ms: payload.durationMs,
-    reason: payload.reason,
-    active_mode: payload.activeMode,
-    question: payload.question && redactTokens(payload.question, { tokenShapedAuthorization: true }),
-    // Every string in the prompts (question, header, option labels and descriptions) is masked.
-    ask_user_question_prompts:
-      payload.askUserQuestionPrompts &&
-      JSON.parse(JSON.stringify(payload.askUserQuestionPrompts), (_key, value: unknown) =>
-        typeof value === "string" ? redactTokens(value, { tokenShapedAuthorization: true }) : value,
-      ),
-    ...(payload.replyChannel && { channel: payload.replyChannel }),
-    ...(payload.replyTarget && { to: payload.replyTarget }),
-    ...(payload.replyThread && { thread_id: payload.replyThread }),
-  };
+  const body: Record<string, unknown> =
+    template === undefined
+      ? {
+          event: payload.event,
+          session_id: payload.sessionId,
+          message: redactTokens(payload.message, { tokenShapedAuthorization: true }),
+          timestamp: payload.timestamp,
+          tmux_session: payload.tmuxSession,
+          project_name: payload.projectName,
+          project_path: payload.projectPath,
+          modes_used: payload.modesUsed,
+          duration_ms: payload.durationMs,
+          reason: payload.reason,
+          active_mode: payload.activeMode,
+          question: payload.question && redactTokens(payload.question, { tokenShapedAuthorization: true }),
+          // Every string in the prompts (question, header, option labels and descriptions) is masked.
+          ask_user_question_prompts:
+            payload.askUserQuestionPrompts &&
+            JSON.parse(JSON.stringify(payload.askUserQuestionPrompts), (_key, value: unknown) =>
+              typeof value === "string" ? redactTokens(value, { tokenShapedAuthorization: true }) : value,
+            ),
+          ...(payload.replyChannel && { channel: payload.replyChannel }),
+          ...(payload.replyTarget && { to: payload.replyTarget }),
+          ...(payload.replyThread && { thread_id: payload.replyThread }),
+        }
+      : renderBodyTemplate(template, payload, (text) => redactTokens(text, { tokenShapedAuthorization: true }));
 
   try {
     const method = config.method || "POST";
@@ -1286,6 +1295,7 @@ export async function sendWebhook(
           headers: { ...config.headers },
           body,
           createdAt,
+          exactBody: template !== undefined,
           secret,
         })
       : await fetch(config.url, {
@@ -1297,7 +1307,7 @@ export async function sendWebhook(
 
     if (!response.ok) {
       if (outbox && shouldQueueWebhookStatus(response.status)) {
-        queueWebhook(requestId, config, body, createdAt);
+        queueWebhook(requestId, config, body, createdAt, payload.sessionId);
       }
       return {
         platform: "webhook",
@@ -1309,7 +1319,7 @@ export async function sendWebhook(
     if (outbox) drainAfterSuccess();
     return { platform: "webhook", success: true };
   } catch (error) {
-    if (outbox) queueWebhook(requestId, config, body, createdAt);
+    if (outbox) queueWebhook(requestId, config, body, createdAt, payload.sessionId);
     return {
       platform: "webhook",
       success: false,
@@ -1328,6 +1338,7 @@ function queueWebhook(
   config: WebhookNotificationConfig,
   body: Record<string, unknown>,
   createdAt: string,
+  sessionId: string,
 ): void {
   if (config.retry === false) return;
   // Custom headers may carry credentials, so the queue never stores them (see outbox.ts). A
@@ -1340,9 +1351,10 @@ function queueWebhook(
     url: config.url,
     method: config.method === "PUT" ? "PUT" : "POST",
     secretEnv: config.secretEnv ?? null,
-    // Read from the body before it is masked.
-    sessionIds: deliverySessionIds(body.session_id),
+    // The payload's session: a body template may leave session_id out of the body.
+    sessionIds: deliverySessionIds(sessionId),
     createdAt,
+    ...(config.bodyTemplate !== undefined && { exactBody: true as const }),
     body: queued,
   });
 }

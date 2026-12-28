@@ -1059,11 +1059,20 @@ function codeSimplifierPreCheck(targetPath, env = process.env) {
   return readGlobalOmcConfigSync(env)?.codeSimplifier?.enabled === true ? null : 0;
 }
 
-// budget-guard.mjs exits at once only for OMC_BUDGET_ENFORCE=off (its own first check, before it reads stdin). With OMC_STOP_PRIMARY=1
-// the hook answers continue first (yieldToDispatcher), so that case still runs the hook. Returns 0 to exit, or null to run it.
+// budget-guard.mjs keeps the usage ledger and enforces OMC_RUN_BUDGET_TOKENS. Returns 0 to exit without starting it, or null to run it:
+// - OMC_STOP_PRIMARY=1: it runs; it answers continue first (yieldToDispatcher) and the dispatcher starts it again as a child.
+// - OMC_BUDGET_ENFORCE=off: it exits at once (its own first check, before it reads stdin).
+// - persistent-mode or stop-continuation in OMC_SKIP_HOOKS: persistent-mode does not run, so budget-guard keeps the ledger.
+// - a finite positive OMC_RUN_BUDGET_TOKENS: it enforces the limit.
+// Otherwise it exits here, and persistent-mode.mjs keeps the ledger instead (see the scan there).
 function budgetGuardPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'budget-guard.mjs') return null;
-  return env.OMC_BUDGET_ENFORCE === 'off' && env.OMC_STOP_PRIMARY !== '1' ? 0 : null;
+  if (env.OMC_STOP_PRIMARY === '1') return null;
+  if (env.OMC_BUDGET_ENFORCE === 'off') return 0;
+  const skipHooks = String(env.OMC_SKIP_HOOKS ?? '').split(',').map((hook) => hook.trim());
+  if (skipHooks.includes('persistent-mode') || skipHooks.includes('stop-continuation')) return null;
+  const budget = Number(env.OMC_RUN_BUDGET_TOKENS);
+  return Number.isFinite(budget) && budget > 0 ? null : 0;
 }
 
 function disableOmcPreCheck(targetPath, env = process.env) {
@@ -1094,6 +1103,13 @@ function grepContextPreCheck(targetPath, env = process.env) {
 function channelStreamPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'channel-stream-hook.mjs') return null;
   return env.OMC_CHANNEL_STREAM ? null : 0;
+}
+
+// stop-failure-record.mjs does nothing unless OMC_JEV_STOP_FAILURE is 1 (the same test the script makes). Returns 0 to exit
+// without starting it, or null to run it. It is registered for StopFailure, so with the switch off only run.cjs itself starts.
+function stopFailureRecordPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'stop-failure-record.mjs') return null;
+  return String(env.OMC_JEV_STOP_FAILURE ?? '').trim() === '1' ? null : 0;
 }
 
 // The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
@@ -1138,6 +1154,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
     payloadBytes += chunk.length;
   };
   const payloadSession = () => sessionIdOf(Buffer.concat(payloadHead).toString('utf8'));
+  hookTimingSession = payloadSession;
   sink.install();
 
   const cleanupInput = () => {
@@ -1204,6 +1221,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         if (process.stdin.readableEnded) worker.stdin.end();
         else {
           if (process.env.OMC_CRASH_LOG === '1') process.stdin.on('data', tapPayload);
+          else if (hookTimingSession && process.env.OMC_TRACE_EVENTS === '1') process.stdin.on('data', tapPayload);
           process.stdin.pipe(worker.stdin);
         }
         worker.stdout.on('data', chunk => { if (!discardOutput) stdout.push(chunk); });
@@ -1223,6 +1241,8 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
   }
 }
 
+let hookTimingSession;
+
 // Hook timing (opt-in): with OMC_HOOK_TIMING=1 (only the value 1) every hook run appends one row {ts, hook, ms} to hook-timing.jsonl
 // in the Jev log directory (OMC_JEV_LOG_DIR, default ~/.omc/state/jev). The write is synchronous in the 'exit' handler, so it covers
 // every way out that runs 'exit' handlers (worker, session end, generic child, timeout, process.exit, and on the generic path
@@ -1232,9 +1252,10 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
 // A failed write is swallowed: nothing is printed and the exit code is never changed. Rotation follows OMC_JEV_LOG_MAX_MB like the
 // other Jev logs (a canonical positive integer of MiB, otherwise off): a larger file is renamed to
 // hook-timing-YYYYMMDD-HHmmss-<pid>.jsonl (UTC) before the append, and only the newest two renamed files are kept. Not called at all
-// when the switch is off.
+// when the switch is off. With OMC_TRACE_EVENTS=1 the row also gets session (the payload session of a worker hook, when known), owner
+// (process.ppid, the Claude Code process) and code (the exit code), so the rows can be joined with the Jev trace.
 function startHookTiming(targetPath, args) {
-  process.once('exit', () => {
+  process.once('exit', code => {
     try {
       const ms = Math.round(process.uptime() * 1000);
       const hook = Array.from([basename(targetPath), ...args].join(' ').replace(/[\u0000-\u001f\u007f]/g, ' ')).slice(0, 200).join(''); // 200 code points, never a lone surrogate
@@ -1256,7 +1277,14 @@ function startHookTiming(targetPath, args) {
           }
         } catch { /* no file yet, a lost rename race or a failed delete: append anyway */ }
       }
-      fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), hook, ms }) + '\n', 'utf8');
+      const row = { ts: new Date().toISOString(), hook, ms };
+      if (process.env.OMC_TRACE_EVENTS === '1') {
+        const session = hookTimingSession?.();
+        if (session) row.session = session;
+        row.owner = process.ppid;
+        row.code = code;
+      }
+      fs.appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
     } catch { /* fail-open: a timing row never changes the hook outcome */ }
   });
 }
@@ -1378,7 +1406,7 @@ function hookIntegrityOutcome(entryPath) {
 }
 
 if (require.main === module) {
-  const hookTiming = process.env.OMC_HOOK_TIMING === '1';
+  const hookTiming = process.env.OMC_HOOK_TIMING === '1' || process.env.OMC_TRACE_EVENTS === '1';
   ensureProcessDestGuards();
   const target = process.argv[2];
   if (target === '--generic-child-supervisor') {
@@ -1387,7 +1415,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
     process.exitCode = 0;
   } else if (codeSimplifierPreCheck(target) === 0) {
     process.stdout.write(CONTINUE_LINE);
@@ -1467,6 +1495,7 @@ module.exports = {
   disableOmcPreCheck,
   grepContextPreCheck,
   channelStreamPreCheck,
+  stopFailureRecordPreCheck,
   accountsNoticePreCheck,
   deliveryCheckPreCheck,
   visionBridgePreCheck,

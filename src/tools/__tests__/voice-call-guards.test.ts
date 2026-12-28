@@ -18,6 +18,7 @@ interface FakeOptions {
   provider?: string;
   mode?: 'classic' | 'realtime';
   state?: string;
+  fishVoiceId?: string;
 }
 
 /** A runtime whose manager answers from a small state; the tests check which calls reach it. */
@@ -51,7 +52,7 @@ function fakeRuntime(options: FakeOptions = {}) {
   };
   const report = vi.fn(async () => ({ delivered: true, notes: [] as string[] }));
   const runtime = {
-    config: { provider: options.provider ?? 'twilio', defaultPolicy: 'none' },
+    config: { provider: options.provider ?? 'twilio', defaultPolicy: 'none', defaultMode: 'classic', fishVoiceId: options.fishVoiceId },
     manager,
     ensureReceiver: vi.fn(async () => undefined),
     report,
@@ -205,5 +206,32 @@ describe('realtime key from the secrets helper', () => {
     const result = await voiceCallHandler(() => runtime)({ action: 'initiate_call', to: TO, task: TASK, mode: 'realtime', policy: 'owner' });
     expect(result.isError).toBe(true);
     expect(manager.initiate).not.toHaveBeenCalled();
+  });
+});
+
+describe('stream keys from the secrets helper', () => {
+  beforeEach(() => {
+    env.dir = mkdtempSync(join(tmpdir(), 'voice-stream-secrets-'));
+    const line = `console.log('OMC_FISH_API_KEY=${['sk', 'fish', 'key'].join('-')}\\nOMC_DEEPGRAM_API_KEY=${['sk', 'deepgram', 'key'].join('-')}')`;
+    writeFileSync(join(env.dir, '.omc-config.json'), JSON.stringify({ secrets: { command: [process.execPath, '-e', line] } }));
+    delete process.env.OMC_FISH_API_KEY;
+    delete process.env.OMC_DEEPGRAM_API_KEY;
+    process.env.OMC_SECRETS_HELPER = '1';
+  });
+
+  afterEach(() => {
+    rmSync(env.dir, { recursive: true, force: true });
+    delete process.env.OMC_FISH_API_KEY;
+    delete process.env.OMC_DEEPGRAM_API_KEY;
+  });
+
+  it('starts a named stream call when both keys are only in the helper', async () => {
+    // A fresh module: the helper's memo of the earlier tests in this file must not answer for this one.
+    vi.resetModules();
+    const fresh = await import('../voice-call-tools.js');
+    const { runtime, manager } = fakeRuntime({ fishVoiceId: 'test-voice-id' });
+    const result = await fresh.voiceCallHandler(() => runtime)({ action: 'initiate_call', to: TO, task: TASK, mode: 'stream', policy: 'owner' });
+    expect(result.isError).toBeUndefined();
+    expect(manager.initiate).toHaveBeenCalledTimes(1);
   });
 });

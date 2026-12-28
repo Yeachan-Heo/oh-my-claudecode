@@ -56,7 +56,8 @@ import { JEV_PROFILE_NAMES, NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POI
 import { resolveOmcStateRoot } from "./lib/state-root.mjs";
 import { appendRegularFile, readRegularFile } from "./lib/regular-file.mjs";
 import { isLoopbackJevEndpoint } from "./lib/jev-endpoint.mjs";
-import { jevEnvWithProfile, jevRegistryText, jevSelectionMayAsk, jevSelectionUsable, selectJevProfile } from "./lib/jev-profile.mjs";
+import { jevEnvWithProfile, jevRegistryText, jevSelectionMayAsk, jevSelectionUsable, resolveJevProfile, selectJevProfile } from "./lib/jev-profile.mjs";
+import { externalLlmDisabled } from "./lib/external-llm.mjs";
 
 const DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_TIMEOUT_MS = 2000;
@@ -558,7 +559,7 @@ export { jevSessionStrict };
  * switch is read by parseJevEnv).
  */
 export function jevMayAsk(env = process.env) {
-  return jevSelectionMayAsk(env);
+  return jevSelectionMayAsk(env, externalLlmDisabled(process.cwd(), env));
 }
 
 /** The model the requests ask for: OMC_JEV_MODEL trimmed, else the default alias. Mirror of `model` in config.ts. */
@@ -694,11 +695,16 @@ async function writeShadowLog(entry, logDir, maxBytes = resolveJevLogMaxBytes())
  * OMC_JEV_FALLBACK_PROFILE is taken while the shared breaker of the primary endpoint is open. Without either variable the
  * environment is returned as it is.
  */
-async function withEndpointProfile(env) {
+async function withEndpointProfile(env, externalDisabled) {
   const hasPrimary = String(env.OMC_JEV_ENDPOINT_PROFILE ?? "").trim() !== "";
   const hasFallback = String(env.OMC_JEV_FALLBACK_PROFILE ?? "").trim() !== "";
-  if (!hasPrimary && !hasFallback) return { env, unusable: false };
-  const chosen = selectJevProfile(env, jevRegistryText(env));
+  if (!hasPrimary && !hasFallback) {
+    // Without profile variables the environment's own address is the request's: only the external LLM switch refuses it, and a refusal
+    // makes the request off whatever the mode asks for (a spawn mode included). Without the switch nothing changes.
+    const chosen = resolveJevProfile(env, undefined, false, externalDisabled);
+    return chosen.reason ? { env: jevEnvWithProfile(env, chosen), unusable: true } : { env, unusable: false };
+  }
+  const chosen = selectJevProfile(env, jevRegistryText(env), externalDisabled);
   // The selection of the actual breaker state is the request's. One that cannot be used (a named profile refused, or the default
   // address with no key) makes the request off, whatever the mode asks for (a spawn mode included).
   return { env: jevEnvWithProfile(env, chosen), unusable: !jevSelectionUsable(chosen) };
@@ -715,7 +721,7 @@ export async function resolveRequest(
   fetchFn = fetch,
 ) {
   const startedAt = Date.now();
-  const profiled = await withEndpointProfile(env);
+  const profiled = await withEndpointProfile(env, externalLlmDisabled(process.cwd(), env));
   env = profiled.env;
   const mode = profiled.unusable ? "off" : request.spawnMode ?? parseJevEnv(request.point, env, request.permissionMode);
   if (mode === "off") {

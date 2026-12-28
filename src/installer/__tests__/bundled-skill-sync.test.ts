@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
+import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 
 const SAVED_ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CLAUDE_PLUGIN_ROOT', 'OMC_PLUGIN_ROOT', 'OMC_DEV'] as const;
 const ORIG_ENV: Record<(typeof SAVED_ENV_KEYS)[number], string | undefined> = {
@@ -156,7 +157,7 @@ describe('install() bundled skill destination collisions', () => {
     writeFileSync(join(targetDir, 'stale-user-file.txt'), 'preserved by directory merge\n');
 
     const { result } = await installBundledSkills();
-    const { getRuntimePackageRoot } = await freshInstaller();
+    await freshInstaller();
     const bundledContent = readFileSync(
       join(getRuntimePackageRoot(), 'skills', COLLIDING_SKILL, 'SKILL.md'),
       'utf8',
@@ -179,7 +180,7 @@ describe('install() bundled skill destination collisions', () => {
     chmodSync(join(targetDir, 'SKILL.md'), 0o444);
 
     const { result } = await installBundledSkills();
-    const { getRuntimePackageRoot } = await freshInstaller();
+    await freshInstaller();
     const bundledPath = join(getRuntimePackageRoot(), 'skills', COLLIDING_SKILL, 'SKILL.md');
 
     expect(result.success).toBe(true);
@@ -213,7 +214,7 @@ describe('install() bundled skill destination collisions', () => {
     expect(result.success).toBe(true);
     expect(readdirSync(join(configDir, 'skills')).some(name => name.includes('.bak-'))).toBe(false);
     expect(logs.split('\n').some(line => line.includes('Backed up'))).toBe(false);
-    const { getRuntimePackageRoot } = await freshInstaller();
+    await freshInstaller();
     expect(markerEntries(join(targetDir, '.omc-managed'))).toEqual(bundledMarkerEntries(join(getRuntimePackageRoot(), 'skills', COLLIDING_SKILL)));
   });
 
@@ -263,7 +264,7 @@ describe('install() bundled skill destination collisions', () => {
     symlinkSync(external, join(libDir, 'state-root.mjs'));
 
     const { result } = await installBundledSkills();
-    const { getRuntimePackageRoot } = await freshInstaller();
+    await freshInstaller();
 
     expect(result.success).toBe(true);
     expect(lstatSync(join(libDir, 'state-root.mjs')).isSymbolicLink()).toBe(false);
@@ -308,7 +309,7 @@ describe('install() bundled skill destination collisions', () => {
 
   it('records the installed package root beside the standalone script helpers', async () => {
     const { result } = await installBundledSkills();
-    const { getRuntimePackageRoot } = await freshInstaller();
+    await freshInstaller();
 
     expect(result.success).toBe(true);
     const record = join(configDir, 'scripts', 'lib', 'omc-package-root.json');
@@ -324,7 +325,7 @@ describe('install() bundled skill destination collisions', () => {
     symlinkSync(external, record);
 
     const { result } = await installBundledSkills();
-    const { getRuntimePackageRoot } = await freshInstaller();
+    await freshInstaller();
 
     expect(result.success).toBe(true);
     expect(lstatSync(record).isSymbolicLink()).toBe(false);

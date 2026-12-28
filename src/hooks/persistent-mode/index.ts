@@ -24,10 +24,12 @@ import {
   clearModeStateFile,
   clearStateFileLockedIf,
   canClearStateForSession,
+  getStateSessionOwner,
   readModeState,
   readModeStateWithMeta,
   recoverEmergencyStateFile,
   writeModeState,
+  writeStateFileLockedIf,
   withStateFileMutationLock,
   type ModeStateCleanupSnapshot,
 } from '../../lib/mode-state-io.js';
@@ -76,6 +78,8 @@ import type { AutopilotState } from '../autopilot/types.js';
 import { checkResearchGate } from '../../../scripts/lib/research-gate.mjs';
 
 export interface ToolErrorState {
+  /** 2 for a repeated-failure series state (post-tool-use-failure hook); absent for the plain error. */
+  version?: number;
   tool_name: string;
   tool_input_preview?: string;
   error: string;
@@ -568,9 +572,20 @@ function resolveToolErrorStatePath(directory: string, sessionId?: string): strin
     : resolveSessionStatePaths('last-tool-error', undefined, directory, { fileName: 'last-tool-error.json' }).legacy;
 }
 
+// Failure-series window and nudge threshold: the same rule as scripts/lib/jev-failure-signature.mjs (SERIES_WINDOW_MS,
+// nudgeThreshold). Keep the two in step.
+const SERIES_WINDOW_MS = 30 * 60 * 1000;
+const DEFAULT_SERIES_NUDGE_THRESHOLD = 3;
+
+function seriesNudgeThreshold(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number.parseInt(String(env.OMC_JEV_FAILURE_SERIES_NUDGE ?? ''), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SERIES_NUDGE_THRESHOLD;
+}
+
 /**
  * Read the last tool error recorded for this session.
- * Returns null if file doesn't exist or error is stale (>60 seconds old).
+ * Returns null if file doesn't exist or error is stale. A failure series (version 2) at the nudge
+ * threshold stays readable for the series window; any other error for 60 seconds.
  */
 export function readLastToolError(directory: string, sessionId?: string): ToolErrorState | null {
   try {
@@ -586,13 +601,15 @@ export function readLastToolError(directory: string, sessionId?: string): ToolEr
       return null;
     }
 
-    // Check staleness - errors older than 60 seconds are ignored
+    // Check staleness - plain errors older than 60 seconds are ignored, series states older than the series window
     const parsedTime = new Date(toolError.timestamp).getTime();
     if (!Number.isFinite(parsedTime)) {
       return null;
     }
     const age = Date.now() - parsedTime;
-    if (age > 60000) {
+    const seriesWindow = toolError.version === 2 && Number(toolError.retry_count) >= seriesNudgeThreshold();
+    const maxAgeMs = seriesWindow ? SERIES_WINDOW_MS : 60000;
+    if (age > maxAgeMs) {
       return null;
     }
 
@@ -2222,6 +2239,7 @@ interface AutoresearchStopState {
   session_id?: string;
   current_phase?: string;
   updated_at?: string;
+  last_checked_at?: string;
   started_at?: string;
   completed_at?: string;
   max_runtime_ms?: number;
@@ -2249,40 +2267,100 @@ function getAutoresearchDeadlineMs(state: AutoresearchStopState): number | null 
   return null;
 }
 
+// The autoresearch state a Stop acts on. Autoresearch predates session-scoped state files: strict sessioned reads come
+// first, then a narrow legacy bridge for matching or unbound state. sourceSessionId is unset when the legacy file was read.
+function readAutoresearchStopState(
+  workingDir: string,
+  sessionId?: string,
+): { state: AutoresearchStopState | null; sourceSessionId?: string } {
+  const state = readModeState<AutoresearchStopState>('autoresearch', workingDir, sessionId);
+  if (state || !sessionId) {
+    return { state, sourceSessionId: sessionId };
+  }
+
+  const legacyEnvelope = readModeStateWithMeta<Record<string, unknown>>('autoresearch', workingDir);
+  const legacyState = legacyEnvelope && canClearStateForSession(legacyEnvelope, sessionId)
+    ? (() => {
+      const { _meta: _, ...payload } = legacyEnvelope;
+      return payload as unknown as AutoresearchStopState;
+    })()
+    : null;
+  if (legacyState && (!legacyState.session_id || legacyState.session_id === sessionId)) {
+    return { state: legacyState };
+  }
+  return { state: null, sourceSessionId: sessionId };
+}
+
+// The file the state was loaded from: the session file for a session's own state, else the legacy file.
+function autoresearchStatePath(workingDir: string, sourceSessionId?: string): string {
+  const paths = resolveSessionStatePaths('autoresearch', sourceSessionId, workingDir);
+  return sourceSessionId ? paths.sessionScoped : paths.legacy;
+}
+
+// A mission is stale only when it carries timestamps and they are old.
+function isStaleAutoresearch(state: AutoresearchStopState): boolean {
+  const record = state as unknown as Record<string, unknown>;
+  const hasTimestampFields = ['updated_at', 'started_at'].some((key) =>
+    typeof record[key] === 'string' && String(record[key]).length > 0,
+  );
+  return hasTimestampFields && isStaleState(state);
+}
+
+// complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1. Unset, they keep
+// blocking the stop as on dev, where only completed, cancelled, failed and stopped are terminal.
+function isTerminalAutoresearchPhase(currentPhase: unknown): boolean {
+  const phase = typeof currentPhase === 'string' ? currentPhase.trim().toLowerCase() : '';
+  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === '1';
+  return phase === 'completed'
+    || phase === 'cancelled'
+    || phase === 'failed'
+    || phase === 'stopped'
+    || (inactiveFallthrough && (phase === 'complete' || phase === 'canceled'));
+}
+
+// Stamps last_checked_at on the file a live mission was loaded from, so isStaleState() keeps it while the loop runs.
+// The predicate re-reads the file under its lock. Best-effort: a failed or skipped write never changes the Stop answer.
+function touchAutoresearchHeartbeat(path: string, loaded: AutoresearchStopState): void {
+  try {
+    const owner = getStateSessionOwner(loaded as unknown as Record<string, unknown>);
+    writeStateFileLockedIf(
+      path,
+      (current) => current.active === true
+        && current.mission_slug === loaded.mission_slug
+        && getStateSessionOwner(current) === owner
+        && !isTerminalAutoresearchPhase(current.current_phase),
+      (current) => ({ ...current, last_checked_at: new Date().toISOString() }),
+    );
+  } catch {
+    // Best-effort: the Stop answer does not depend on the heartbeat.
+  }
+}
+
+// Keeps a live mission's heartbeat fresh while a Stop releases for pending owned async work. Another session's state, a
+// stale, expired, terminal or cancelled mission is left alone.
+function refreshAutoresearchHeartbeat(workingDir: string, sessionId: string | undefined, cancelInProgress: boolean): void {
+  try {
+    const { state, sourceSessionId } = readAutoresearchStopState(workingDir, sessionId);
+    if (!state || !state.active || cancelInProgress) return;
+    if (sessionId && state.session_id && state.session_id !== sessionId) return;
+    if (isStaleAutoresearch(state) || isTerminalAutoresearchPhase(state.current_phase)) return;
+    const deadlineMs = getAutoresearchDeadlineMs(state);
+    if (deadlineMs != null && Date.now() >= deadlineMs) return;
+    touchAutoresearchHeartbeat(autoresearchStatePath(workingDir, sourceSessionId), state);
+  } catch {
+    // Best-effort: the release does not depend on the heartbeat.
+  }
+}
+
 async function checkAutoresearch(
   sessionId?: string,
   directory?: string,
   cancelInProgress?: boolean
 ): Promise<PersistentModeResult | null> {
   const workingDir = resolveToWorktreeRoot(directory);
-  let stateSourceSessionId = sessionId;
-  let state = readModeState<AutoresearchStopState>('autoresearch', workingDir, sessionId);
+  const { state, sourceSessionId: stateSourceSessionId } = readAutoresearchStopState(workingDir, sessionId);
 
-  // Autoresearch predates session-scoped state files. Preserve strict sessioned reads
-  // first, then allow a narrow legacy/shared bridge only for matching or unbound state.
-  if (!state && sessionId) {
-    const legacyEnvelope = readModeStateWithMeta<Record<string, unknown>>('autoresearch', workingDir);
-    const legacyState = legacyEnvelope && canClearStateForSession(legacyEnvelope, sessionId)
-      ? (() => {
-        const { _meta: _, ...payload } = legacyEnvelope;
-        return payload as unknown as AutoresearchStopState;
-      })()
-      : null;
-    if (legacyState && (!legacyState.session_id || legacyState.session_id === sessionId)) {
-      state = legacyState;
-      stateSourceSessionId = undefined;
-    }
-  }
-
-  const stateRecord = state as Record<string, unknown> | null;
-  const hasTimestampFields = Boolean(
-    stateRecord
-    && ['updated_at', 'started_at'].some((key) =>
-      typeof stateRecord[key] === 'string' && String(stateRecord[key]).length > 0,
-    ),
-  );
-
-  if (!state || !state.active || (hasTimestampFields && isStaleState(state))) {
+  if (!state || !state.active || isStaleAutoresearch(state)) {
     return null;
   }
 
@@ -2298,19 +2376,7 @@ async function checkAutoresearch(
     });
   }
 
-  const phase = typeof state.current_phase === 'string'
-    ? state.current_phase.trim().toLowerCase()
-    : '';
-  // complete and canceled are terminal only with OMC_STOP_GATE_INACTIVE_FALLTHROUGH=1. Unset, they keep
-  // blocking the stop as on dev, where only completed, cancelled, failed and stopped are terminal.
-  const inactiveFallthrough = process.env.OMC_STOP_GATE_INACTIVE_FALLTHROUGH === '1';
-  if (
-    phase === 'completed'
-    || phase === 'cancelled'
-    || phase === 'failed'
-    || phase === 'stopped'
-    || (inactiveFallthrough && (phase === 'complete' || phase === 'canceled'))
-  ) {
+  if (isTerminalAutoresearchPhase(state.current_phase)) {
     const terminal: PersistentModeResult = {
       shouldBlock: false,
       message: '',
@@ -2347,6 +2413,7 @@ async function checkAutoresearch(
     ? state.mission_slug
     : 'unknown-mission';
 
+  touchAutoresearchHeartbeat(autoresearchStatePath(workingDir, stateSourceSessionId), state);
   return {
     shouldBlock: true,
     message: `<autoresearch-continuation>
@@ -2681,6 +2748,7 @@ async function resolvePersistentModeBlock(
   // Code will notify on background completion or resume via ScheduleWakeup.
   // Do not convert that waiting window into a Ralph/persistent-mode stall loop.
   if (hasPendingOwnedAsyncWork(workingDir, sessionId)) {
+    refreshAutoresearchHeartbeat(workingDir, sessionId, cancelInProgress);
     return {
       shouldBlock: false,
       message: '',

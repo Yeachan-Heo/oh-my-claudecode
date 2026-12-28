@@ -59,9 +59,10 @@ try {
 // The store of the injected rules (dist), used only by the context dedup path (OMC_CONTEXT_DEDUP=1).
 let ruleStore = null;
 try {
-  const ruleModules = join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector');
-  const storage = await import(pathToFileURL(join(ruleModules, 'storage.js')).href);
-  const matcher = await import(pathToFileURL(join(ruleModules, 'matcher.js')).href);
+  // Literal dist path, checked by scripts/plugin-shipping-surface.mjs.
+  const runtimeBase = getRuntimeBaseDir();
+  const storage = await import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'storage.js')).href);
+  const matcher = await import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'matcher.js')).href);
   ruleStore = {
     load: storage.loadInjectedRules,
     save: storage.saveInjectedRules,

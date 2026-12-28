@@ -83,9 +83,6 @@ export function selectRelated(args: {
   timeoutMs?: number;
 }): Promise<Selection | { ok: false; reason: 'selector-unavailable' | 'no-time-left' }>;
 
-/** The dist/ folder of the package that holds startDir. */
-export function mediaDistRootOf(startDir: string): string;
-
 /** The store a recall goes to: the named session, the caller's own, or the one other session that holds the handle. */
 export function locateMediaSession(args: {
   omcRoot: string;

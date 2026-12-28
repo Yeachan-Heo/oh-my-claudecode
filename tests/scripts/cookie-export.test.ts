@@ -226,6 +226,12 @@ describe('cookie export from a dedicated browser profile', () => {
       ['chromium', join(home, '.config', 'vivaldi-snapshot', 'Default')],
       ['chromium', join(home, 'snap', 'brave', 'current', '.config', 'BraveSoftware', 'Brave-Browser', 'Default')],
       ['chromium', join(home, '.var', 'app', 'com.vivaldi.Vivaldi', 'config', 'vivaldi', 'Default')],
+      ['chromium', join(home, '.config', 'opera', 'Default')],
+      ['chromium', join(home, '.config', 'opera')],
+      ['chromium', join(home, '.config', 'opera-beta', 'Default')],
+      ['chromium', join(home, '.config', 'opera-developer', 'Default')],
+      ['chromium', join(home, 'snap', 'opera', 'current', '.config', 'opera', 'Default')],
+      ['chromium', join(home, '.var', 'app', 'com.opera.Opera', 'config', 'opera', 'Default')],
     ];
     for (const [browser, profileDir] of cases) {
       expect(refusalCode(() => readCookies({ browser, profileDir, domain: 'ex.com', env, platform: 'linux' })), profileDir).toBe('live_profile');

@@ -1,0 +1,118 @@
+/**
+ * guards.factcheck.strict_project_patterns: the mode a run takes when the caller names none.
+ * Tested through runFactcheck (what the command calls) and through factcheckClaimsCommand itself.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { join } from 'path';
+import { tmpdir } from 'os';
+import { runFactcheck } from '../index.js';
+import { factcheckClaimsCommand } from '../../../cli/commands/factcheck.js';
+import { getWorktreeRoot } from '../../../lib/worktree-paths.js';
+
+// Wraps the real getWorktreeRoot so a test can assert whether a run probes git at all.
+vi.mock('../../../lib/worktree-paths.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../lib/worktree-paths.js')>();
+  return { ...actual, getWorktreeRoot: vi.fn(actual.getWorktreeRoot) };
+});
+
+let root: string;
+let projectDir: string;
+
+function writeUserGuards(factcheck: unknown): void {
+  const dir = join(root, 'config', 'claude-omc');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'config.jsonc'), JSON.stringify({ guards: { factcheck } }));
+}
+
+function claimsFor(cwd: string): Record<string, unknown> {
+  return {
+    schema_version: '1.0',
+    run_id: 'run-1',
+    ts: '2026-12-27T10:00:00+01:00',
+    cwd,
+    mode: 'ralph',
+    files_modified: [],
+    files_created: [],
+    artifacts_expected: [],
+    gates: {
+      selftest_ran: true,
+      goldens_ran: true,
+      sentinel_stop_smoke_ran: true,
+      shadow_leak_check_ran: true,
+    },
+    commands_executed: [],
+  };
+}
+
+function modeOf(factcheck: unknown, options: { mode?: 'strict' | 'quick' | 'manual' } = {}): string {
+  writeUserGuards(factcheck);
+  return runFactcheck(claimsFor(projectDir), { workspace: projectDir, ...options }).mode;
+}
+
+beforeEach(() => {
+  vi.mocked(getWorktreeRoot).mockClear();
+  root = mkdtempSync(join(tmpdir(), 'factcheck-strict-'));
+  projectDir = join(root, 'my-app');
+  mkdirSync(projectDir);
+  vi.stubEnv('XDG_CONFIG_HOME', join(root, 'config'));
+  // loadConfig reads the project file from process.cwd(); keep it on the temp project.
+  vi.spyOn(process, 'cwd').mockReturnValue(projectDir);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('guards.factcheck.strict_project_patterns', () => {
+  it('a matching project directory name runs in strict mode when no mode is named', () => {
+    expect(modeOf({ mode: 'quick', strict_project_patterns: ['my-*'] })).toBe('strict');
+  });
+
+  it('strict mode applies: a false gate fails the check', () => {
+    writeUserGuards({ mode: 'quick', strict_project_patterns: ['my-?pp'] });
+    const claims = claimsFor(projectDir);
+    (claims.gates as Record<string, boolean>).goldens_ran = false;
+    expect(runFactcheck(claims, { workspace: projectDir }).verdict).toBe('FAIL');
+  });
+
+  it('a mode passed by the caller wins over a matching pattern', () => {
+    expect(modeOf({ mode: 'quick', strict_project_patterns: ['my-*'] }, { mode: 'quick' })).toBe('quick');
+  });
+
+  it('no matching pattern uses guards.factcheck.mode', () => {
+    expect(modeOf({ mode: 'manual', strict_project_patterns: ['other-*'] })).toBe('manual');
+  });
+
+  it('an empty list uses guards.factcheck.mode', () => {
+    expect(modeOf({ mode: 'manual', strict_project_patterns: [] })).toBe('manual');
+  });
+
+  it('a non-list value is ignored and does not throw', () => {
+    // As a string, the pattern would be walked character by character, and its '*' would match anything.
+    expect(modeOf({ mode: 'manual', strict_project_patterns: 'my-*' })).toBe('manual');
+  });
+
+  it('non-string entries are skipped while string entries still match', () => {
+    expect(modeOf({ mode: 'manual', strict_project_patterns: [42, null, 'my-*'] })).toBe('strict');
+    expect(modeOf({ mode: 'manual', strict_project_patterns: [42, null] })).toBe('manual');
+  });
+
+  it('an empty list does not probe git for the project root', () => {
+    expect(modeOf({ mode: 'manual', strict_project_patterns: [] })).toBe('manual');
+    expect(getWorktreeRoot).not.toHaveBeenCalled();
+  });
+
+  it('omc factcheck --claims runs the same mode selection', () => {
+    writeUserGuards({ mode: 'quick', strict_project_patterns: ['my-*'] });
+    const claimsPath = join(root, 'claims.json');
+    writeFileSync(claimsPath, JSON.stringify(claimsFor(projectDir)));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(factcheckClaimsCommand(claimsPath)).toBe(0);
+    expect(log).toHaveBeenCalledWith('PASS (mode strict)');
+  });
+});

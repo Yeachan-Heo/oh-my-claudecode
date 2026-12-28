@@ -507,19 +507,15 @@ async function runSelectorModel(prompt, timeoutMs = SELECTOR_TIMEOUT_MS) {
   return answerText(result);
 }
 
-/** The dist/ folder of the package that holds startDir: scripts/lib in the source tree, bridge/ in the bundled CLI. */
-export function mediaDistRootOf(startDir) {
-  return join(packageRootOf(startDir), 'dist');
-}
-
 /**
  * The speech function and the selector of the built product (dist/). Speech is available only when the speech recognizer is
  * configured (OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL); each one is null when it cannot be loaded.
  */
 export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileURLToPath(import.meta.url))) {
-  let distRoot;
+  // Literal dist paths, checked by scripts/plugin-shipping-surface.mjs.
+  let packageRoot;
   try {
-    distRoot = mediaDistRootOf(moduleDir);
+    packageRoot = packageRootOf(moduleDir);
   } catch {
     return { transcribe: null, select: null };
   }
@@ -527,14 +523,14 @@ export async function loadMediaDeps(env = process.env, moduleDir = dirname(fileU
   let select = null;
   if (env.OMC_VOICE_STT_CMD?.trim() || env.OMC_VOICE_STT_URL?.trim()) {
     try {
-      const stt = await import(pathToFileURL(join(distRoot, 'voice', 'stt.js')).href);
+      const stt = await import(pathToFileURL(join(packageRoot, 'dist', 'voice', 'stt.js')).href);
       transcribe = (audioPath, options) => stt.transcribe(audioPath, { ...options, env });
     } catch {
       transcribe = null;
     }
   }
   try {
-    const selector = await import(pathToFileURL(join(distRoot, 'hooks', 'memory-recall', 'selector.js')).href);
+    const selector = await import(pathToFileURL(join(packageRoot, 'dist', 'hooks', 'memory-recall', 'selector.js')).href);
     select = (question, pool, { timeoutMs }) => selector.selectWithModel(question, pool, (prompt) => runSelectorModel(prompt, timeoutMs));
   } catch {
     select = null;

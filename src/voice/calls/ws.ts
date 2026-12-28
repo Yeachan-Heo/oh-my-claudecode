@@ -1,7 +1,7 @@
 /**
  * A small WebSocket (RFC 6455) for the voice media streams: the server side that Twilio connects to, and the client that
- * the realtime voice session is reached through. Text messages only, no extensions, fragments are joined, control frames
- * are answered. Client frames are masked and server frames are not; a frame of the wrong kind closes the connection.
+ * the realtime voice session is reached through. Text and binary messages, no extensions, fragments are joined, control
+ * frames are answered. Client frames are masked and server frames are not; a frame of the wrong kind closes the connection.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -24,12 +24,17 @@ export function websocketAccept(key: string): string {
   return createHash('sha1').update(key + GUID).digest('base64');
 }
 
-/** One open connection. Emits `message` with the text of each complete message, and `close` once when it ends. */
+/**
+ * One open connection. Emits `message` with the text of each complete message, and `close` once when it ends. A binary
+ * message goes to `binary` as bytes when a `binary` listener is attached; otherwise it is emitted as `message` text.
+ */
 export class WsConnection extends EventEmitter {
   private buffer: Buffer = Buffer.alloc(0);
   private fragments: Buffer[] = [];
   private fragmentBytes = 0;
+  private fragmentOpcode = OP_TEXT;
   private closed = false;
+  private started = false;
 
   /** `masking` is true on the client side, where every frame sent is masked. */
   constructor(
@@ -52,16 +57,35 @@ export class WsConnection extends EventEmitter {
     return !this.closed;
   }
 
-  /** Bytes that arrived with the handshake, or any bytes handed over by the caller. */
+  /** Bytes that arrived with the handshake, or any bytes handed over by the caller. They are parsed once `start` has run. */
   push(chunk: Buffer): void {
     if (this.closed) return;
     this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+    if (this.started) this.parse();
+  }
+
+  /**
+   * Starts delivering messages. Until then nothing is emitted, so a caller that attaches its listeners in the same turn sees
+   * every message in order, including the ones that came with the handshake.
+   */
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    if (this.closed) {
+      this.emit('close');
+      return;
+    }
     this.parse();
   }
 
   send(text: string): void {
     if (this.closed) return;
     this.write(OP_TEXT, Buffer.from(text, 'utf8'));
+  }
+
+  sendBinary(bytes: Uint8Array): void {
+    if (this.closed) return;
+    this.write(OP_BINARY, Buffer.from(bytes));
   }
 
   /** Sends a close frame and ends the socket. */
@@ -119,14 +143,18 @@ export class WsConnection extends EventEmitter {
     if (opcode === OP_PING) return void this.write(OP_PONG, payload);
     if (opcode === OP_PONG) return;
     if (opcode !== OP_TEXT && opcode !== OP_BINARY && opcode !== OP_CONTINUATION) return this.fail(CLOSE_PROTOCOL);
+    if (this.fragments.length === 0 && opcode !== OP_CONTINUATION) this.fragmentOpcode = opcode;
     this.fragments.push(payload);
     this.fragmentBytes += payload.length;
     if (this.fragmentBytes > MAX_MESSAGE_BYTES) return this.fail(CLOSE_TOO_BIG);
     if (!fin) return;
-    const message = Buffer.concat(this.fragments).toString('utf8');
+    const message = Buffer.concat(this.fragments);
+    const binary = this.fragmentOpcode === OP_BINARY;
     this.fragments = [];
     this.fragmentBytes = 0;
-    this.emit('message', message);
+    this.fragmentOpcode = OP_TEXT;
+    if (binary && this.listenerCount('binary') > 0) this.emit('binary', message);
+    else this.emit('message', message.toString('utf8'));
   }
 
   private write(opcode: number, payload: Buffer): void {
@@ -151,7 +179,8 @@ export class WsConnection extends EventEmitter {
   private finish(): void {
     if (this.closed) return;
     this.closed = true;
-    this.emit('close');
+    // Before start() the close event waits for start(), so the caller hears it.
+    if (this.started) this.emit('close');
   }
 }
 
@@ -201,6 +230,8 @@ export function acceptWebSocket(request: IncomingMessage, socket: Duplex, head: 
   );
   const connection = new WsConnection(socket, false);
   if (head.length > 0) connection.push(head);
+  // The caller takes the connection in this turn and attaches its listeners; messages are delivered after that turn.
+  setImmediate(() => connection.start());
   return connection;
 }
 
@@ -244,6 +275,8 @@ export function connectWebSocket(url: string, headers: Readonly<Record<string, s
       const connection = new WsConnection(socket, true);
       if (head.length > 0) connection.push(head);
       resolve(connection);
+      // The caller attaches its listeners in the turn that the promise resolves in; messages are delivered after that turn.
+      setImmediate(() => connection.start());
     });
     request.on('response', (response: IncomingMessage) => {
       clearTimeout(timer);
