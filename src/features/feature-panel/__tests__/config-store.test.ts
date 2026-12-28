@@ -166,10 +166,48 @@ describe('config-store', () => {
     expect(readConfigKey('omc-jsonc', 'only')).toEqual({ ok: true, present: false });
     expect(readFileSync(file, 'utf8')).toBe('{\n}\n');
 
-    writeFileSync(file, '{\n  "a": 1,\n  "b": 2,\n}\n');
+    writeFileSync(file, '{\n  // kept\n  "a": 1,\n  "b": 2,\n}\n');
     expect(removeConfigKey('omc-jsonc', 'b', { present: true, value: 2 }).status).toBe('changed');
-    expect(readConfigKey('omc-jsonc', 'a')).toEqual({ ok: true, present: true, value: 1 });
+    expect(readFileSync(file, 'utf8')).toBe('{\n  // kept\n  "a": 1,\n}\n');
     expect(readConfigKey('omc-jsonc', 'b')).toEqual({ ok: true, present: false });
+  });
+
+  it('refuses to set a key that the file repeats, and leaves the file byte for byte', () => {
+    const file = fileOf('omc-jsonc');
+    mkdirSync(dirname(file), { recursive: true });
+    const original = '{\n  "a": 1,\n  "a": 2\n}\n';
+    writeFileSync(file, original);
+
+    const result = setConfigKey('omc-jsonc', 'a', 3, { present: true, value: 2 });
+    expect(result.status).toBe('failed');
+    expect(result.message).toBe('a in omc-jsonc: "a" appears more than once; keep one and try again. Nothing was written');
+    expect(readFileSync(file, 'utf8')).toBe(original);
+    expect(readConfigKey('omc-jsonc', 'a')).toEqual({ ok: true, present: true, value: 2 });
+  });
+
+  it('refuses to remove a key whose parent object the file repeats, and leaves the file byte for byte', () => {
+    const file = fileOf('omc-jsonc');
+    mkdirSync(dirname(file), { recursive: true });
+    const original = '{\n  "nested": {\n    "x": 1\n  },\n  "nested": {\n    "x": 2\n  }\n}\n';
+    writeFileSync(file, original);
+
+    const result = removeConfigKey('omc-jsonc', 'nested.x', { present: true, value: 2 });
+    expect(result.status).toBe('failed');
+    expect(result.message).toBe(
+      'nested.x in omc-jsonc: "nested" appears more than once; keep one and try again. Nothing was written',
+    );
+    expect(readFileSync(file, 'utf8')).toBe(original);
+    expect(readConfigKey('omc-jsonc', 'nested.x')).toEqual({ ok: true, present: true, value: 2 });
+  });
+
+  it('sets a key that is not repeated, although another key in the object is', () => {
+    const file = fileOf('omc-jsonc');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '{\n  "a": 1,\n  "a": 2,\n  "b": 2\n}\n');
+
+    expect(setConfigKey('omc-jsonc', 'b', 3, { present: true, value: 2 }).status).toBe('changed');
+    expect(readFileSync(file, 'utf8')).toBe('{\n  "a": 1,\n  "a": 2,\n  "b": 3\n}\n');
+    expect(readConfigKey('omc-jsonc', 'b')).toEqual({ ok: true, present: true, value: 3 });
   });
 
   it('removing a key keeps the comments beside the other keys', () => {
