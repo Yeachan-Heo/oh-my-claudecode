@@ -1,0 +1,251 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { git, useMergeFixture } from './helpers/merge-fixture.js';
+
+function hasSshKeygen(): boolean {
+  const probe = spawnSync('ssh-keygen', ['-Y'], { encoding: 'utf-8' });
+  if (probe.error) return false;
+  const output = `${probe.stdout ?? ''}\n${probe.stderr ?? ''}`;
+  return /(?:^|\s)sign(?:\s|$)/.test(output) && /(?:^|\s)verify(?:\s|$)/.test(output);
+}
+
+const sshSigningAvailable = hasSshKeygen();
+
+describe('auto-merge leader path settings', () => {
+  const context = useMergeFixture();
+  const { start, events, ancestryStatus, leaderPolicy } = context;
+  let fixture: typeof context.fixture;
+  let config: typeof context.config;
+
+  beforeEach(() => {
+    ({ fixture, config } = context);
+  });
+
+  function createKey(repoRoot: string, name: string): { key: string; pub: string } {
+    const key = join(repoRoot, '.git', name);
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key], { stdio: 'pipe' });
+    return { key, pub: readFileSync(key + '.pub', 'utf-8').trim() };
+  }
+
+  function configureSshFormat(repoRoot: string, key: string): void {
+    git(repoRoot, 'config', 'gpg.format', 'ssh');
+    git(repoRoot, 'config', 'user.signingKey', key);
+  }
+
+  function configureLeaderVerification(repoRoot: string, settings: Record<string, string>): void {
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'merge.verifySignatures', 'true');
+    for (const [name, value] of Object.entries(settings)) {
+      git(repoRoot, 'config', '--file', policy, name, value);
+    }
+  }
+
+  async function commitSignedWorker(workerName: string, workerWorktreePath: string, branch: string, file: string, content: string): Promise<string> {
+    await fixture.commitFile(workerName, file, content);
+    git(workerWorktreePath, 'commit', '--amend', '--no-edit', '-S');
+    return fixture.getBranchSha(branch);
+  }
+
+  it.skipIf(!sshSigningAvailable)(
+    'publishes an SSH-signed worker when allowedSignersFile is .git-relative in a branch-conditioned include',
+    async () => {
+      const { repoRoot } = config;
+      const worker = fixture.workers[0];
+      const { key, pub } = createKey(repoRoot, 'worker-key');
+      configureSshFormat(repoRoot, key);
+      writeFileSync(join(repoRoot, '.git', 'allowed_signers'), `test@example.com ${pub}\n`);
+      configureLeaderVerification(repoRoot, {
+        'gpg.ssh.allowedSignersFile': '.git/allowed_signers',
+      });
+      const handle = await start();
+      await handle.registerWorker(worker.name);
+      const sha = await commitSignedWorker(worker.name, worker.worktreePath, worker.branch, 'result.txt', 'worker\n');
+
+      await handle.pollOnce();
+
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(readFileSync(join(repoRoot, 'result.txt'), 'utf-8')).toBe('worker\n');
+    },
+  );
+
+  it.skipIf(!sshSigningAvailable)(
+    'keeps an untrusted signer unmerged with a .git-relative allowedSignersFile',
+    async () => {
+      const { repoRoot } = config;
+      const worker = fixture.workers[0];
+      const { key } = createKey(repoRoot, 'worker-key');
+      const other = createKey(repoRoot, 'other-key');
+      configureSshFormat(repoRoot, key);
+      writeFileSync(join(repoRoot, '.git', 'allowed_signers'), `test@example.com ${other.pub}\n`);
+      configureLeaderVerification(repoRoot, {
+        'gpg.ssh.allowedSignersFile': '.git/allowed_signers',
+      });
+      const base = fixture.getBranchSha(config.leaderBranch);
+      const handle = await start();
+      await handle.registerWorker(worker.name);
+      const sha = await commitSignedWorker(worker.name, worker.worktreePath, worker.branch, 'result.txt', 'worker\n');
+
+      await handle.pollOnce();
+
+      expect(ancestryStatus(sha)).toBe(1);
+      expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+      expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    },
+  );
+
+  it.skipIf(!sshSigningAvailable)(
+    'publishes an SSH-signed worker when the .git-relative allowedSignersFile contains a space',
+    async () => {
+      const { repoRoot } = config;
+      const worker = fixture.workers[0];
+      const { key, pub } = createKey(repoRoot, 'worker-key');
+      configureSshFormat(repoRoot, key);
+      writeFileSync(join(repoRoot, '.git', 'allowed signers'), `test@example.com ${pub}\n`);
+      configureLeaderVerification(repoRoot, {
+        'gpg.ssh.allowedSignersFile': '.git/allowed signers',
+      });
+      const handle = await start();
+      await handle.registerWorker(worker.name);
+      const sha = await commitSignedWorker(worker.name, worker.worktreePath, worker.branch, 'result.txt', 'worker\n');
+
+      await handle.pollOnce();
+
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(ancestryStatus(sha)).toBe(0);
+    },
+  );
+
+  it.skipIf(!sshSigningAvailable)(
+    'still expands a ~/ allowedSignersFile in the merger',
+    async () => {
+      const { repoRoot } = config;
+      const worker = fixture.workers[0];
+      const { key, pub } = createKey(repoRoot, 'worker-key');
+      configureSshFormat(repoRoot, key);
+      const home = join(repoRoot, '..', 'home');
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, 'allowed_signers'), `test@example.com ${pub}\n`);
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('USERPROFILE', home);
+      configureLeaderVerification(repoRoot, {
+        'gpg.ssh.allowedSignersFile': '~/allowed_signers',
+      });
+      const handle = await start();
+      await handle.registerWorker(worker.name);
+      const sha = await commitSignedWorker(worker.name, worker.worktreePath, worker.branch, 'result.txt', 'worker\n');
+
+      await handle.pollOnce();
+
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(ancestryStatus(sha)).toBe(0);
+    },
+  );
+
+  it.skipIf(!sshSigningAvailable)(
+    'keeps a worker unmerged when a .git-relative revocationFile revokes the signer',
+    async () => {
+      const { repoRoot } = config;
+      const worker = fixture.workers[0];
+      const { key, pub } = createKey(repoRoot, 'worker-key');
+      configureSshFormat(repoRoot, key);
+      writeFileSync(join(repoRoot, '.git', 'allowed_signers'), `test@example.com ${pub}\n`);
+      writeFileSync(join(repoRoot, '.git', 'revoked_signers'), `${pub}\n`);
+      configureLeaderVerification(repoRoot, {
+        'gpg.ssh.allowedSignersFile': join(repoRoot, '.git', 'allowed_signers'),
+        'gpg.ssh.revocationFile': '.git/revoked_signers',
+      });
+      const base = fixture.getBranchSha(config.leaderBranch);
+      const handle = await start();
+      await handle.registerWorker(worker.name);
+      const sha = await commitSignedWorker(worker.name, worker.worktreePath, worker.branch, 'result.txt', 'worker\n');
+
+      await handle.pollOnce();
+
+      expect(ancestryStatus(sha)).toBe(1);
+      expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+      expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    },
+  );
+
+  it('reads a .git-relative core.attributesFile from the leader in the merger', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, 'shared.txt'), 'base\n');
+    git(repoRoot, 'add', 'shared.txt');
+    git(repoRoot, 'commit', '-m', 'add shared file');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(repoRoot, '.git', 'merge-attrs'), 'shared.txt merge=leaderkeep\n');
+    git(repoRoot, 'config', 'merge.leaderkeep.driver', 'true');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.attributesFile', '.git/merge-attrs');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    context.commit(repoRoot, 'shared.txt', 'leader\n');
+    const sha = await fixture.commitFile(worker.name, 'shared.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:shared.txt`)).toBe('leader');
+  });
+
+  it.skipIf(!sshSigningAvailable || process.platform === 'win32')(
+    'executes a .git-relative gpg.ssh.program in the merger',
+    async () => {
+      const { repoRoot } = config;
+      const worker = fixture.workers[0];
+      const { key, pub } = createKey(repoRoot, 'worker-key');
+      configureSshFormat(repoRoot, key);
+      writeFileSync(join(repoRoot, '.git', 'allowed_signers'), `test@example.com ${pub}\n`);
+      const marker = join(repoRoot, '..', 'keygen-calls');
+      const wrapper = join(repoRoot, '.git', 'ssh-keygen-wrapper');
+      writeFileSync(wrapper, [
+        '#!/bin/sh',
+        `echo call >> ${JSON.stringify(marker)}`,
+        'exec ssh-keygen "$@"',
+        '',
+      ].join('\n'), { mode: 0o755 });
+      configureLeaderVerification(repoRoot, {
+        'gpg.ssh.allowedSignersFile': '.git/allowed_signers',
+        'gpg.ssh.program': '.git/ssh-keygen-wrapper',
+      });
+      const handle = await start();
+      await handle.registerWorker(worker.name);
+      const sha = await commitSignedWorker(worker.name, worker.worktreePath, worker.branch, 'result.txt', 'worker\n');
+
+      await handle.pollOnce();
+
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(readFileSync(marker, 'utf-8')).toContain('call');
+    },
+  );
+
+  it.skipIf(!sshSigningAvailable)(
+    'signs the merge commit with a .git-relative user.signingKey from the leader include',
+    async () => {
+      const { repoRoot } = config;
+      const worker = fixture.workers[0];
+      const { key, pub } = createKey(repoRoot, 'worker-key');
+      configureSshFormat(repoRoot, key);
+      writeFileSync(join(repoRoot, '.git', 'allowed_signers'), `test@example.com ${pub}\n`);
+      const policy = leaderPolicy();
+      git(repoRoot, 'config', '--file', policy, 'merge.verifySignatures', 'true');
+      git(repoRoot, 'config', '--file', policy, 'commit.gpgSign', 'true');
+      git(repoRoot, 'config', '--file', policy, 'gpg.ssh.allowedSignersFile', '.git/allowed_signers');
+      git(repoRoot, 'config', '--file', policy, 'user.signingKey', '.git/worker-key');
+      const handle = await start();
+      await handle.registerWorker(worker.name);
+      const sha = await commitSignedWorker(worker.name, worker.worktreePath, worker.branch, 'result.txt', 'worker\n');
+
+      await handle.pollOnce();
+
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(ancestryStatus(sha)).toBe(0);
+    },
+  );
+});

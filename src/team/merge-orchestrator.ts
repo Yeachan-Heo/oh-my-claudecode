@@ -355,6 +355,7 @@ function currentBranch(cwd: string): string | undefined {
 }
 
 const HOOKS_PATH_KEY = 'core.hookspath';
+const OPTIONAL_PATH_PREFIX = ':(optional)';
 
 /**
  * A relative core.hooksPath such as .git/hooks means the leader checkout's own
@@ -383,27 +384,89 @@ function absoluteLeaderHooksPath(cwd: string, value: string): string | undefined
   return resolved;
 }
 
+type LeaderPathKind = 'config-path' | 'hooks-path' | 'program-path' | 'signing-key';
+
+/**
+ * Git settings forwarded by readMergeConfig() whose values are paths or
+ * program paths. Git resolves a relative config pathname (core.hooksPath,
+ * core.attributesFile, gpg.ssh.allowedSignersFile, gpg.ssh.revocationFile)
+ * against the process working directory after expanding `~` and
+ * `%(prefix)/`; a program pathname (gpg.program, gpg.<format>.program) is
+ * executed directly and only looks in PATH when it has no path separator.
+ * `user.signingKey` names a key file for SSH signing unless it is a literal key.
+ */
+function leaderPathKind(key: string, gpgFormat: string): LeaderPathKind | undefined {
+  if (key === HOOKS_PATH_KEY) return 'hooks-path';
+  if (key === 'core.attributesfile' || key === 'core.excludesfile' || key === 'commit.template'
+    || key === 'gpg.ssh.allowedsignersfile' || key === 'gpg.ssh.revocationfile') return 'config-path';
+  if (key === 'gpg.program' || /^gpg\.(?:[^.]+\.)?program$/.test(key)) return 'program-path';
+  if (key === 'user.signingkey' && gpgFormat === 'ssh') return 'signing-key';
+  return undefined;
+}
+
+function hasPathSeparator(value: string): boolean {
+  return value.includes('/') || (sep === '\\' && value.includes('\\'));
+}
+
+/** Values Git expands itself without consulting the checkout directory. */
+function gitExpandsConfigPath(path: string): boolean {
+  return path.startsWith('~') || path.startsWith('%(prefix)/');
+}
+
+/**
+ * Translate a path value read from the leader's config context into the path
+ * that resolves to the same file when the merger worktree runs Git. Leave
+ * absolute paths, Git-expanded paths, PATH program names and literal SSH keys
+ * alone. `:(optional)` is part of Git's config pathname syntax, not the path.
+ */
+function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string): string | undefined {
+  if (!value) return undefined;
+  if (kind === 'program-path') {
+    if (isAbsolute(value) || !hasPathSeparator(value)) return undefined;
+    return resolve(cwd, value);
+  }
+  if (kind === 'signing-key') {
+    if (value.startsWith('ssh-') || value.startsWith('key::') || isAbsolute(value) || gitExpandsConfigPath(value)) return undefined;
+    return resolve(cwd, value);
+  }
+  const optional = value.startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
+  const path = value.slice(optional.length);
+  if (!path || isAbsolute(path) || gitExpandsConfigPath(path)) return undefined;
+  if (kind === 'hooks-path') {
+    const absolute = absoluteLeaderHooksPath(cwd, path);
+    return absolute === undefined ? undefined : `${optional}${absolute}`;
+  }
+  return `${optional}${resolve(cwd, path)}`;
+}
+
 // Detached HEAD skips onbranch includes. Share only merge-related settings
 // in Git's config order, leaving credentials and worktree routing local.
 function readMergeConfig(cwd: string): string[] {
   let settings: string[];
   try {
     settings = gitOutput(cwd, 'config', '--null', '--get-regexp',
-      '^(core\\.(hookspath|attributesfile|autocrlf|eol|safecrlf)|commit\\.gpgsign|gpg\\..*|' +
-      'filter\\..+\\.(clean|smudge|process|required)|' +
-      'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
-      'merge\\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\\.(driver|recursive)))$')
+      '^(core\.(hookspath|attributesfile|autocrlf|eol|safecrlf)|commit\.gpgsign|gpg\..*|' +
+      'filter\..+\.(clean|smudge|process|required)|' +
+      'user\.(signingkey|useconfigonly)|(user|author|committer)\.(name|email)|' +
+      'merge\.(verifysignatures|default|renormalize|renames|renamelimit|directoryrenames|.+\.(driver|recursive)))$')
       .split('\0').filter(Boolean).map(setting => setting.replace('\n', '='));
   } catch (err) {
     if ((err as { status?: number }).status === 1) return []; // No matching keys.
     throw err;
   }
+  const gpgFormat = settings.reduce((format, setting) => {
+    const separator = setting.indexOf('=');
+    if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== 'gpg.format') return format;
+    return setting.slice(separator + 1);
+  }, 'openpgp');
   return settings.map(setting => {
     const separator = setting.indexOf('=');
-    if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== HOOKS_PATH_KEY) return setting;
-    const value = setting.slice(separator + 1);
-    const absolute = absoluteLeaderHooksPath(cwd, value);
-    return absolute === undefined ? setting : `${setting.slice(0, separator + 1)}${absolute}`;
+    if (separator < 0) return setting;
+    const keyText = setting.slice(0, separator);
+    const kind = leaderPathKind(canonicalConfigKey(keyText), gpgFormat);
+    if (!kind) return setting;
+    const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1));
+    return resolved === undefined ? setting : `${keyText}=${resolved}`;
   });
 }
 
