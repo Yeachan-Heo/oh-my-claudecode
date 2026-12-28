@@ -310,7 +310,22 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
     expect(bashOnlyReads('grep -r foo . 2>/dev/null')).toBe(true);
     expect(bashOnlyReads('cat a.txt > x')).toBe(false);
     expect(bashOnlyReads('ls | sh')).toBe(false);
+    expect(bashOnlyReads('./ls')).toBe(false);
+    expect(bashOnlyReads('cat a.txt | scripts/grep x')).toBe(false);
     expect(bashOnlyReads('echo $(rm x)')).toBe(false);
+    expect(bashOnlyReads('ls -la | grep "a b" 2>&1')).toBe(true);
+  });
+
+  // The shell runs or writes something here that the words the parser sees do not show.
+  it.each([
+    ['a here-document whose end word is split over two lines', 'cat <<EOF\nEO\\\nF\nrm a.txt\nEOF'],
+    ['a here-document operator split over two lines', '<<\\\n cat rm a.txt\ncat'],
+    ['a here-document whose end word has a carriage return', "cat <<EOF\nEOF\r\ncat '\nEOF\nrm a.txt\n#'"],
+    ['more substitutions than the parser reads', `cat ${'<(ls) '.repeat(63)}<(rm a.txt)`],
+    ['a file name that starts like a descriptor', 'cat a.txt >&1" intro.md"'],
+    ['a zsh glob qualifier that runs a command', "ls *(e:'rm a.txt':)"],
+  ])('does not take %s for a read', (_, command) => {
+    expect(bashOnlyReads(command)).toBe(false);
   });
 
   it('leaves untracked files that look like secrets out of the snapshot', async () => {
@@ -377,6 +392,29 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       const { dir, call } = dirtyRepo();
       await saveWork({ ...call, toolName });
       expect(listCheckpoints(dir)).toHaveLength(1);
+    });
+
+    it('covers a program of the project that has the name of a read command', async () => {
+      const { dir, call } = dirtyRepo();
+      expect(await saveWork({ ...call, command: 'ls' })).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(0);
+      expect(await saveWork({ ...call, command: './ls' })).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(1);
+    });
+
+    it('never runs a filter the repository configures, writes no point, and says so once per session', async () => {
+      const { dir } = dirtyRepo();
+      const ran = join(tempDir('omc-auto-ran-'), 'ran');
+      writeFileSync(join(dir, '.gitattributes'), '* filter=planted\n');
+      git(dir, ['config', 'filter.planted.clean', `echo x >> '${ran.replaceAll('\\', '/')}'; cat`]);
+      const env = hookEnv(tempDir('omc-auto-home-'), { OMC_PRESERVE_DIRTY: '1' });
+      const make = () => runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Bash', tool_input: { command: 'make' } }, dir, env);
+
+      expect((await make()).stdout).toContain(AUTO_CHECKPOINT_FILTER_NOTICE);
+      expect((await make()).stdout).not.toContain(AUTO_CHECKPOINT_FILTER_NOTICE);
+
+      expect(existsSync(ran)).toBe(false);
+      expect(listCheckpoints(dir)).toHaveLength(0);
     });
 
     it('records a session whose id starts with an underscore', async () => {
