@@ -235,9 +235,8 @@ describe('generated-artifact base trust root workflow', () => {
     expect(workflow).not.toMatch(/^\x20{2}pull_request:/m);
     expect(workflow).toContain('contents: read');
     expect(workflow).toContain('pull-requests: read');
-    expect(workflow).toContain('checks: read');
-    expect(workflow).not.toMatch(/\b(?:write|id-token|issues|actions):/);
-    expect(workflow).toContain('timeout-minutes: 15');
+    expect(workflow).not.toMatch(/\b(?:write|id-token|issues|checks|actions):/);
+    expect(workflow).toContain('timeout-minutes: 5');
     expect(workflow).toContain('uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683');
     expect(workflow).toContain('ref: ${{ github.event.pull_request.base.sha }}');
     expect(workflow).toContain('path: trusted-base');
@@ -410,49 +409,6 @@ describe('generated-artifact base-owned authorization decision', () => {
         generatedDelta: exactAuthorization.generatedDelta,
       },
     });
-  });
-
-  it('accepts a release PR into main only when Release Build Freshness proves a version change', () => {
-    const baseInput = authorizedInput();
-    const baseManifest = clone(manifest);
-    baseManifest.authorizations = [];
-    baseInput.manifest = baseManifest;
-    const freshness = {
-      baseVersion: '5.30.0',
-      headVersion: '5.30.1',
-      checkRunId: 123,
-      checkRunName: 'Release Build Freshness',
-      checkRunStatus: 'completed',
-      checkRunConclusion: 'success',
-      checkRunAppSlug: 'github-actions',
-      checkRunHeadSha: HEAD_SHA,
-      checkRunPullNumber: PULL_NUMBER,
-    };
-    const allowed = verifier.evaluateGeneratedArtifactAuthorization({
-      ...baseInput,
-      releaseBuildFreshness: freshness,
-    });
-    expect(allowed).toMatchObject({
-      allowed: true,
-      decision: {
-        requiresAuthorization: false,
-        pullNumber: PULL_NUMBER,
-        releaseBuildFreshness: freshness,
-      },
-    });
-
-    for (const [mutate, reason] of [
-      [() => { freshness.checkRunConclusion = 'failure'; }, 'did not succeed'],
-      [() => { freshness.checkRunConclusion = 'success'; freshness.checkRunHeadSha = 'b'.repeat(40); }, 'exact live head SHA'],
-      [() => { freshness.checkRunHeadSha = HEAD_SHA; freshness.baseVersion = freshness.headVersion; }, 'version change'],
-      [() => { freshness.baseVersion = '5.30.0'; freshness.headVersion = '5.30.1'; freshness.checkRunName = 'Other'; }, 'check name'],
-    ] as Array<[() => void, string]>) {
-      const deniedInput = { ...authorizedInput(), manifest: baseManifest, releaseBuildFreshness: freshness };
-      mutate();
-      const result = verifier.evaluateGeneratedArtifactAuthorization(deniedInput);
-      expect(result.allowed).toBe(false);
-      expect(result.reason).toContain(reason);
-    }
   });
 
   it('allows ordinary contributor pull requests with no generated changes and no authorization entry', () => {
@@ -701,77 +657,6 @@ describe('generated-artifact base-owned authorization decision', () => {
       allowed: false,
       reason: 'generated-artifact authorization has expired',
     });
-  });
-
-  it('verifies a main release PR live from package version contents and Release Build Freshness', async () => {
-    const checkoutRoot = mkdtempSync(join(tmpdir(), 'generated-artifact-authorization-release-'));
-    mkdirSync(join(checkoutRoot, '.git'));
-    writeFileSync(join(checkoutRoot, '.git', 'HEAD'), `${LIVE_BASE_SHA}\n`);
-    try {
-      const input = authorizedInput();
-      input.manifest.authorizations = [];
-      input.files = [
-        { status: 'modified', filename: 'package.json', sha: 'a'.repeat(40) },
-        { status: 'modified', filename: 'dist/index.js', sha: 'b'.repeat(40) },
-      ];
-      input.livePull.changed_files = 2;
-      const encoded = (version: string) => Buffer.from(JSON.stringify({ version })).toString('base64');
-      const fetchImpl: typeof fetch = async request => {
-        const url = new URL(
-          typeof request === 'string' ? request : request instanceof URL ? request.href : request.url,
-        );
-        const path = `${url.pathname}${url.search}`;
-        let body: unknown;
-        if (path === `/repos/${REPOSITORY}`) body = input.repositoryMetadata;
-        else if (path === `/repos/${REPOSITORY}/commits/main`) body = input.runtimeCommit;
-        else if (path === `/repos/${REPOSITORY}/pulls/${PULL_NUMBER}`) body = input.livePull;
-        else if (path.includes(`/pulls/${PULL_NUMBER}/files`) && path.endsWith('page=1')) body = input.files;
-        else if (path.includes(`/pulls/${PULL_NUMBER}/files`) && path.endsWith('page=2')) body = [];
-        else if (path.startsWith(`/repos/${REPOSITORY}/compare/`)) body = input.compare;
-        else if (path === `/repos/${REPOSITORY}/commits/${HEAD_SHA}`) body = input.commit;
-        else if (path === `/repos/${REPOSITORY}/contents/package.json?ref=${LIVE_BASE_SHA}`) {
-          body = { encoding: 'base64', content: encoded('5.30.0') };
-        } else if (path === `/repos/${REPOSITORY}/contents/package.json?ref=${HEAD_SHA}`) {
-          body = { encoding: 'base64', content: encoded('5.30.1') };
-        } else if (path === `/repos/${REPOSITORY}/commits/${HEAD_SHA}/check-runs?per_page=100&page=1`) {
-          body = {
-            total_count: 1,
-            check_runs: [{
-              id: 42,
-              name: 'Release Build Freshness',
-              status: 'completed',
-              conclusion: 'success',
-              head_sha: HEAD_SHA,
-              app: { slug: 'github-actions' },
-              pull_requests: [{ number: PULL_NUMBER }],
-            }],
-          };
-        } else if (path === '/graphql') body = { data: { repository: { object: input.signature } } };
-        else throw new Error(`Unexpected GitHub API path ${path}`);
-        return { ok: true, json: async () => body } as Response;
-      };
-
-      await expect(verifier.verifyLiveGeneratedArtifactAuthorization({
-        event: input.event,
-        manifest: input.manifest,
-        environment: input.environment,
-        token: 'test-token',
-        fetchImpl,
-        repositoryRoot: checkoutRoot,
-        now: input.now,
-      })).resolves.toMatchObject({
-        requiresAuthorization: false,
-        pullNumber: PULL_NUMBER,
-        releaseBuildFreshness: {
-          baseVersion: '5.30.0',
-          headVersion: '5.30.1',
-          checkRunId: 42,
-          checkRunConclusion: 'success',
-        },
-      });
-    } finally {
-      rmSync(checkoutRoot, { recursive: true, force: true });
-    }
   });
 
   it('keeps the live decision green under a wall clock far past the fixture expiry', async () => {

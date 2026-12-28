@@ -15,13 +15,12 @@ on:
 permissions:
   contents: read
   pull-requests: read
-  checks: read
 
 jobs:
   authorize-generated-artifacts:
     name: Authorize generated artifacts from base trust root
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - name: Check out the immutable event base
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -41,5 +40,4 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TRUSTED_EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
           TRUSTED_EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          RELEASE_FRESHNESS_WAIT_SECONDS: 600
         run: node scripts/verify-generated-artifact-authorization.mjs
