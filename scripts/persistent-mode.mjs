@@ -2611,7 +2611,7 @@ async function main() {
         }
       }
 
-      if (currentAutopilot && autopilot.state?.active === true && hasNamedWorkflowMarkers(currentAutopilot)) {
+      if (currentAutopilot && autopilot.state?.active === true && !isAutopilotPaused(currentAutopilot) && hasNamedWorkflowMarkers(currentAutopilot)) {
         // Check if workflow has advanced to a new stage or completed
         const workflowAdvance = advanceWorkflowOnStop(currentAutopilot, data, sessionId);
         if (workflowAdvance) {
@@ -2749,7 +2749,7 @@ async function main() {
           ? autopilot.state?.session_id === sessionId
           : !autopilot.state?.session_id || autopilot.state.session_id === sessionId;
         const hasActiveAutopilotForSession = Boolean(
-          autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) &&
+          autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) && !isAutopilotPaused(autopilot.state) &&
           (!isStaleState(autopilot.state) || autopilot.state.workflow) &&
           isStateForCurrentProject(autopilot.state, directory, autopilot.isGlobal) &&
           autopilotSessionMatches

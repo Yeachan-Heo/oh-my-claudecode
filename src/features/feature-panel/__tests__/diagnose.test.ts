@@ -502,6 +502,50 @@ describe('diagnoseFeatureWith', () => {
     ]);
   });
 
+  it('uses the required value of an env need in its next step', async () => {
+    const valued = feature({
+      id: 'env-valued',
+      needs: [{ kind: 'env', anyOf: ['OMC_TEST_FLAG'], values: { OMC_TEST_FLAG: '1' } }],
+    });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_TEST_FLAG: 'yes' }, registry: registryOf([valued]) }),
+      'env-valued',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({
+        message: 'Set OMC_TEST_FLAG=1.',
+        nextStep: 'Set OMC_TEST_FLAG=1 in your shell or in settings.json.',
+      }),
+    ]);
+  });
+
+  it('does not blame a valid command switch variable when the adapter cannot read its file', async () => {
+    const command = feature({
+      id: 'command-custom',
+      switch: { kind: 'command', adapter: 'gui', env: { env: 'OMC_TEST_SWITCH', on: '1', off: '0' } },
+      whenUnset: { state: 'off' },
+    });
+    const adapters = {
+      ...defaultDeps().adapters,
+      gui: {
+        read: () => ({ state: 'custom' as const, note: 'The MCP registry cannot be read.' }),
+        apply: async () => ({ ok: true, message: '' }),
+      },
+    };
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_TEST_SWITCH: '1' }, registry: registryOf([command]), adapters }),
+      'command-custom',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({
+        message: 'The MCP registry cannot be read.',
+        nextStep: 'Fix the file or state named above, then run: omc features list.',
+      }),
+    ]);
+  });
+
   it('kills the process tree of a Windows version probe that is still running when it fails', async () => {
     vi.mocked(killProcessTreeSync).mockClear();
     writeFileSync(join(bin, 'omc-test-win.EXE'), '');
@@ -807,6 +851,21 @@ describe('diagnoseFeatureWith', () => {
       expect.objectContaining({ status: 'ok', message: 'Commands in a plain shell do not see OMC_TEST_KEY; set it in the shell too.' }),
     );
     expect(JSON.stringify(findings)).not.toContain('secret-value-both-9e4d');
+  });
+
+  it('shows the plain-shell note for an env need inside an any', async () => {
+    userSettings({ env: { OMC_TEST_ANY_KEY: 'secret-value-any-6f3a' } });
+    const both = feature({
+      id: 'both-any-note',
+      surface: 'both',
+      needs: [{ kind: 'any', of: [{ kind: 'env', anyOf: ['OMC_TEST_ANY_KEY'] }] }],
+    });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([both]) }), 'both-any-note', ctxWith());
+    expect(problems(findings)).toEqual([]);
+    expect(findings).toContainEqual(
+      expect.objectContaining({ status: 'ok', message: 'Commands in a plain shell do not see OMC_TEST_ANY_KEY; set it in the shell too.' }),
+    );
+    expect(JSON.stringify(findings)).not.toContain('secret-value-any-6f3a');
   });
 
   it('does not report a variable that the session reads from settings.json, for a command-line feature', async () => {

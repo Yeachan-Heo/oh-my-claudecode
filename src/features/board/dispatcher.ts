@@ -376,9 +376,15 @@ async function runSession(
   }
 }
 
-/** A permission rule for every file under `dir`. Claude Code reads a leading `//` as an absolute path. */
-function absoluteDirRule(tool: string, dir: string): string {
-  return `${tool}(/${dir.replace(/\\/g, '/')}/**)`;
+/**
+ * A permission rule for every file under `dir`. Claude Code reads a leading `//` as an absolute path: a POSIX path already
+ * starts with `/`, while a Windows drive path needs a slash before the drive letter (`//C:/...`).
+ * @internal Exported for testing.
+ */
+export function absoluteDirRule(tool: string, dir: string): string {
+  const slashed = dir.replace(/\\/g, '/').replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\//, '');
+  const rooted = slashed.startsWith('/') ? slashed : `/${slashed}`;
+  return `${tool}(/${rooted.replace(/\/+$/, '')}/**)`;
 }
 
 /**
@@ -395,7 +401,7 @@ function restrictSessionArgv(argv: string[], boardDir: string): string[] {
   const sourcesIdx = argv.indexOf('--setting-sources');
   if (sourcesIdx === -1) throw new Error('the session argv has no --setting-sources');
   argv[sourcesIdx + 1] = 'project,local';
-  argv.push('--disallowedTools', [absoluteDirRule('Edit', boardDir), absoluteDirRule('Write', boardDir)].join(','));
+  argv.push('--disallowedTools', ['Edit', 'Write', 'MultiEdit'].map((tool) => absoluteDirRule(tool, boardDir)).join(','));
   return argv;
 }
 
