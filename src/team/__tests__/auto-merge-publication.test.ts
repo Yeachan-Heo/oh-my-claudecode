@@ -45,6 +45,33 @@ describe('auto-merge publication', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it('publishes when a post-checkout hook only touches a tracked file', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    // The merger checkout runs this hook. Touching leaves stale stat data in the index
+    // without changing the content, so the dirty check must still see a clean tree.
+    installGitHook('post-checkout', 'touch README.md');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it('refuses the merge when a post-checkout hook edits a tracked file', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+    installGitHook('post-checkout', 'printf "hook edit\n" > README.md');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
   it('lets a pre-merge-commit hook update repository config and read it back', async () => {
     const { repoRoot } = config;
     const handle = await start();

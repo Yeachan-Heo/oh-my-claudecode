@@ -701,7 +701,8 @@ function fastForwardLeaderWorktree(
         preconditionProblem = 'its worktree deletions could not be read before the merge';
       }
     }
-    if (!preconditionProblem) {
+    // Windows cannot read an executable bit, so core.fileMode=true reports every 100755 file as changed.
+    if (!preconditionProblem && process.platform !== 'win32') {
       try {
         const raw = gitNulPaths(leaderWt, '-c', 'core.fileMode=true', 'diff-files', '--raw');
         const modeChanged: string[] = [];

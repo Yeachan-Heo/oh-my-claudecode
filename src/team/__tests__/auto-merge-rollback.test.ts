@@ -404,6 +404,28 @@ describe('auto-merge leader rollback', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it.skipIf(process.platform === 'win32')('does not skip rollback for a mode difference when running on win32', async () => {
+    const base = baseWithCandidate();
+    const { repoRoot } = config;
+    git(repoRoot, 'config', 'core.fileMode', 'false');
+    chmodSync(join(repoRoot, 'mode.sh'), 0o755);
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const { after } = await publishWithRejectingHook(base);
+
+      expect(after.ref).toBe(base);
+      expect(after.head).toBe(base);
+      expect(after.status).toBe('');
+      expect(after.files['README.md']).toEqual({ content: '# base\n', executable: false });
+      expect(after.files['mode.sh']).toEqual({ content: '#!/bin/sh\n', executable: false });
+      const blocked = events().find(event => event.type === 'leader_blocked');
+      expect(String(blocked?.reason)).not.toContain('Rollback skipped');
+    } finally {
+      if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+    }
+  });
+
   it('rolls back a rejected fast-forward when the leader checkout is clean', async () => {
     const base = baseWithCandidate();
     const { repoRoot } = config;

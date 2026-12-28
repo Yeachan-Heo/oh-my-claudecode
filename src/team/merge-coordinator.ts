@@ -450,8 +450,17 @@ export function mergeWorkerBranch(
     // Check smudged files with the same clean filters as the candidate merge.
     // Abort if working tree has uncommitted changes to tracked files to prevent clobbering.
     // Uses diff-index which ignores untracked files (e.g. .omc/ worktree metadata).
+    const dirtyConfig = mergeConfigArgs(repoRoot, target?.mergeConfig ?? []);
+    // A post-checkout hook can touch a tracked file without changing it, leaving stale
+    // stat data that diff-index reports as an edit. Refresh first; a non-zero exit means
+    // real changes exist, which diff-index below still reports.
     try {
-      execFileSync('git', [...mergeConfigArgs(repoRoot, target?.mergeConfig ?? []), 'diff-index', '--quiet', 'HEAD', '--'], {
+      execFileSync('git', [...dirtyConfig, 'update-index', '-q', '--refresh'], {
+        cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      });
+    } catch { /* real changes remain for diff-index */ }
+    try {
+      execFileSync('git', [...dirtyConfig, 'diff-index', '--quiet', 'HEAD', '--'], {
         cwd: repoRoot, stdio: 'pipe', windowsHide: true
       });
     } catch {
