@@ -66,7 +66,8 @@ function isSchemaFile(wikiDir: string, filename: string): boolean {
   return isSameFile(join(wikiDir, SCHEMA_FILE), join(wikiDir, filename));
 }
 
-function isSameFile(first: string, second: string): boolean {
+/** Whether two paths name the same file: the same device and inode. False when either cannot be read. */
+export function isSameFile(first: string, second: string): boolean {
   try {
     const a = statSync(first);
     const b = statSync(second);
@@ -139,6 +140,11 @@ export function withWikiLock<T>(root: string, fn: () => T, options?: WikiLockOpt
 // Frontmatter Parsing
 // ============================================================================
 
+/** A YAML boolean as people write it by hand: true, True, yes or on. */
+function isYamlTrue(value: string | undefined): boolean {
+  return value !== undefined && /^(true|yes|on)$/i.test(value);
+}
+
 /**
  * Parse YAML frontmatter from markdown content.
  * Expects content starting with `---\n...\n---\n`.
@@ -196,9 +202,9 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(fm.valid_until ? { valid_until: fm.valid_until } : {}),
       ...(fm.lifecycle_at ? { lifecycle_at: fm.lifecycle_at } : {}),
       ...(fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {}),
-      ...(fm.conflicted === 'true' ? { conflicted: true } : {}),
+      ...(isYamlTrue(fm.conflicted) ? { conflicted: true } : {}),
       ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
-      ...(fm.recall === 'true' ? { recall: true } : {}),
+      ...(isYamlTrue(fm.recall) ? { recall: true } : {}),
       ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };

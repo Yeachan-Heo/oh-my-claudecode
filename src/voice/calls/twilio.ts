@@ -5,7 +5,7 @@
  * public URL followed by each POST parameter name and value, sorted by name, base64 encoded.
  * Reference: https://www.twilio.com/docs/usage/webhooks/webhooks-security
  */
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IngressRequest, IngressResult } from '../../ingress/http.js';
 import { WEBHOOK_WAIT_MS, type CallManager, type CallProvider, type CallRecord, type CallTarget } from './core.js';
 
@@ -16,6 +16,31 @@ const MAX_SILENT_ROUNDS = 3;
 const POLL_PAUSE_SECONDS = 1;
 /** The CallStatus values of a call that has ended. */
 const ENDED_STATUSES = ['completed', 'busy', 'failed', 'no-answer', 'canceled'];
+/** How many webhook responses are kept per manager for redelivered requests. */
+const KEPT_RESPONSES = 64;
+
+/** The response of each webhook delivery, from its start: a redelivery gets the same one, during the turn and after it. */
+const deliveries = new WeakMap<CallManager, Map<string, Promise<IngressResult>>>();
+
+/** An address of the call for one request: Twilio posts the end of one Gather, or one Redirect, to it. */
+function deliveryUrl(publicBaseUrl: string, callId: string): string {
+  return `${publicBaseUrl}${twilioAnswerPath(callId)}&delivery=${randomUUID()}`;
+}
+
+/** Answers a delivery once: `respond` runs for the first request with this key, and every other one gets its response. */
+function answerOnce(manager: CallManager, key: string, respond: () => Promise<IngressResult>): Promise<IngressResult> {
+  let kept = deliveries.get(manager);
+  if (kept === undefined) deliveries.set(manager, (kept = new Map()));
+  const responses = kept;
+  const known = responses.get(key);
+  if (known !== undefined) return known;
+  const response = respond();
+  responses.set(key, response);
+  // A request that threw has no response to repeat.
+  response.catch(() => responses.delete(key));
+  if (responses.size > KEPT_RESPONSES) responses.delete(responses.keys().next().value as string);
+  return response;
+}
 
 export function twilioSignature(authToken: string, url: string, params: Readonly<Record<string, string>>): string {
   let data = url;
@@ -130,7 +155,7 @@ export class TwilioProvider implements CallProvider {
   }
 
   async say(target: CallTarget, text: string): Promise<void> {
-    const action = this.settings.publicBaseUrl + twilioAnswerPath(target.callId);
+    const action = deliveryUrl(this.settings.publicBaseUrl, target.callId);
     await this.post(`/Calls/${encodeURIComponent(target.providerCallId)}.json`, {
       Twiml: gatherTwiml(action, this.settings.language, this.settings.voice, text),
     });
@@ -164,8 +189,8 @@ export interface TwilioWebhookDeps {
  * The answer and gather webhook of a call. A bad signature is refused with 403 before anything is read from the call.
  * The first request answers the call and the agent opens it. A gather with speech is one turn. A gather with no speech
  * keeps listening without a new turn. A turn runs in the background: while it runs past the webhook wait, the call is held
- * with a pause and a redirect back to this address, and a repeated webhook starts no second turn. The status of an ended
- * call ends the record without a turn, on this address too. A turn that fails ends the call with failed:turn.
+ * with a pause and a redirect back to this address, and a redelivered webhook gets the response of the first one and
+ * starts no second turn. The status of an ended call ends the record without a turn, on this address too. A turn that fails ends the call with failed:turn.
  */
 export async function handleTwilioWebhook(
   deps: TwilioWebhookDeps,
@@ -199,10 +224,17 @@ export async function handleTwilioWebhook(
     deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
     return xml(streamTwiml(mediaUrl(deps.publicBaseUrl, record.streamSecret)));
   }
-  const action = deps.publicBaseUrl + twilioAnswerPath(callId);
+  // The address names the delivery. Only the opening request has an address without one, and its parameters tell it apart.
+  const sent = Object.keys(params).sort().map((name) => [name, params[name]]);
+  return answerOnce(deps.manager, JSON.stringify([request.target, sent]), () => answerTurn(deps, callId, params));
+}
+
+/** The TwiML for one delivery to a call that is not over: the agent's line, silence, or a hold while the turn runs. */
+async function answerTurn(deps: TwilioWebhookDeps, callId: string, params: Readonly<Record<string, string>>): Promise<IngressResult> {
   const waitMs = deps.waitMs ?? WEBHOOK_WAIT_MS;
   const speech = (params.SpeechResult ?? '').trim();
-  const firstHit = record.state === 'initiated' || record.state === 'ringing';
+  const { state } = deps.manager.get(callId);
+  const firstHit = state === 'initiated' || state === 'ringing';
   let turn = await deps.manager.takeTurn(callId, waitMs);
   if (turn.state === 'none') {
     // No turn in flight. A gather with no speech after the call began is a silent round and starts no turn.
@@ -211,7 +243,7 @@ export async function handleTwilioWebhook(
         deps.manager.setState(callId, 'completed');
         return xml(hangupTwiml());
       }
-      return xml(gatherTwiml(action, deps.language, deps.voice, ''));
+      return xml(gatherTwiml(deliveryUrl(deps.publicBaseUrl, callId), deps.language, deps.voice, ''));
     }
     // The webhook can overtake the reply that places the call, and that reply can be lost; the signed CallSid names the call.
     if (firstHit) deps.manager.setState(callId, 'answered', { providerCallId: params.CallSid });
@@ -225,10 +257,10 @@ export async function handleTwilioWebhook(
   }
   if (turn.state === 'running') {
     // The turn runs past the webhook wait: the call is held, and this address is asked again.
-    return xml(twiml(`<Pause length="${POLL_PAUSE_SECONDS}"/><Redirect method="POST">${xmlEscape(action)}</Redirect>`));
+    return xml(twiml(`<Pause length="${POLL_PAUSE_SECONDS}"/><Redirect method="POST">${xmlEscape(deliveryUrl(deps.publicBaseUrl, callId))}</Redirect>`));
   }
   // A ready turn is spoken once: it was taken above. A turn taken by another webhook leaves the gather silent.
-  return xml(gatherTwiml(action, deps.language, deps.voice, turn.state === 'ready' ? turn.spoken : ''));
+  return xml(gatherTwiml(deliveryUrl(deps.publicBaseUrl, callId), deps.language, deps.voice, turn.state === 'ready' ? turn.spoken : ''));
 }
 
 /** Twilio reports how a call ended. A final status ends the call here; a repeated report finds the call final and changes nothing. */

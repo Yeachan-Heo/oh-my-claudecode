@@ -222,7 +222,7 @@ function defaultHappyPath(repoRoot: string, leaderBranch: string): void {
     },
   );
   on(
-    (args, cwd) => args[0] === 'merge' && args.includes('--ff-only') && cwd === repoRoot,
+    (args, cwd) => args.includes('merge') && args.includes('--ff-only') && cwd === repoRoot,
     (args) => {
       leaderTip = args[args.length - 1];
       leaderHistory.add(workerTip);
@@ -466,8 +466,13 @@ describe('commit watcher + auto-merge', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker(workerName);
 
-      // Wait for the poller to fire at least twice.
-      await new Promise((r) => setTimeout(r, 200));
+      // Wait for the poller to observe the new SHA and attempt the merge.
+      await vi.waitFor(() => {
+        const mergeAttempts = mocks.calls.filter(
+          (c) => c.cmd === 'git' && c.args.includes('merge') && c.args.includes('--no-ff'),
+        );
+        expect(mergeAttempts.map((call) => call.args.at(-1))).toEqual(['sha-B']);
+      }, { timeout: 5000, interval: 20 });
 
       const mergeAttempts = mocks.calls.filter(
         (c) => c.cmd === 'git' && c.args.includes('merge') && c.args.includes('--no-ff'),
@@ -476,6 +481,22 @@ describe('commit watcher + auto-merge', () => {
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         args: ['merge-tree', '--write-tree', leaderHeadSha, 'sha-B'],
       }));
+
+      // Let two more poll cycles observe the branch before checking that no second merge fired.
+      await vi.waitFor(() => {
+        const calls = mocks.calls;
+        const mergeIndex = calls.findIndex(
+          (c) => c.cmd === 'git' && c.args.includes('merge') && c.args.includes('--no-ff'),
+        );
+        expect(mergeIndex).toBeGreaterThanOrEqual(0);
+        const laterPolls = calls.slice(mergeIndex + 1).filter(
+          (c) => c.cmd === 'git' && c.args[0] === 'rev-parse' && c.args[1] === `refs/heads/${branchName}`,
+        );
+        expect(laterPolls.length).toBeGreaterThanOrEqual(2);
+      }, { timeout: 5000, interval: 20 });
+      expect(
+        mocks.calls.filter((c) => c.cmd === 'git' && c.args.includes('merge') && c.args.includes('--no-ff')),
+      ).toHaveLength(1);
 
       await handle.drainAndStop();
     } finally {
@@ -507,8 +528,6 @@ describe('commit watcher + auto-merge', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker(workerName);
 
-      await new Promise((r) => setTimeout(r, 200));
-
       const persistedPath = omcPath(
         repoRoot,
         'state',
@@ -516,6 +535,14 @@ describe('commit watcher + auto-merge', () => {
         sanitizeName(cfg.teamName),
         'auto-merge-state.json',
       );
+      await vi.waitFor(() => {
+        expect(existsSync(persistedPath)).toBe(true);
+        const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
+          lastShas: Record<string, string>;
+        };
+        expect(persisted.lastShas[workerName]).toBe('next-sha');
+      }, { timeout: 5000, interval: 20 });
+
       expect(existsSync(persistedPath)).toBe(true);
       const parsed = JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
         lastShas: Record<string, string>;
@@ -560,7 +587,36 @@ describe('commit watcher + auto-merge', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      await new Promise((r) => setTimeout(r, 250));
+      // Wait until Alice's change is merged; Bob never advances.
+      await vi.waitFor(() => {
+        const aliceMerges = mocks.calls.filter(
+          (c) => c.cmd === 'git' && c.args.includes('merge') && c.args.includes('--no-ff') && c.args.some((a) => a.includes('alice')),
+        );
+        expect(aliceMerges.length).toBeGreaterThanOrEqual(1);
+      }, { timeout: 5000, interval: 20 });
+
+      // Wait until Bob's own poll after Alice's merge has read Bob's branch and finished its worker pass.
+      await vi.waitFor(() => {
+        const calls = mocks.calls.filter((c) => c.cmd === 'git');
+        const aliceMergeIndex = calls.findIndex(
+          (c) => c.args.includes('merge') && c.args.includes('--no-ff') && c.args.some((a) => a.includes('alice')),
+        );
+        expect(aliceMergeIndex).toBeGreaterThanOrEqual(0);
+        const afterAlice = calls.slice(aliceMergeIndex + 1);
+        const bobPollStart = afterAlice.findIndex(
+          (c) => c.args[0] === 'rev-parse' && c.args[1] === '--git-common-dir',
+        );
+        expect(bobPollStart).toBeGreaterThanOrEqual(0);
+        const bobBranchRead = afterAlice.findIndex(
+          (c, i) => i > bobPollStart && c.args[0] === 'rev-parse' && c.args[1] === `refs/heads/${branchB}`,
+        );
+        expect(bobBranchRead).toBeGreaterThan(bobPollStart);
+        expect(
+          afterAlice.findIndex(
+            (c, i) => i > bobBranchRead && c.args[0] === 'rev-parse' && c.args[1] === '--git-common-dir',
+          ),
+        ).toBeGreaterThan(bobBranchRead);
+      }, { timeout: 5000, interval: 20 });
 
       const mergeAttempts = mocks.calls.filter(
         (c) => c.cmd === 'git' && c.args.includes('merge') && c.args.includes('--no-ff'),
@@ -585,7 +641,7 @@ describe('commit watcher + auto-merge', () => {
       const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 60_000 };
       let branch = cfg.leaderBranch;
       on((args, cwd) => cwd === repoRoot && args[0] === 'branch', () => branch);
-      on((args) => args[0] === 'merge' && args.includes('--ff-only'), () => {
+      on((args) => args.includes('merge') && args.includes('--ff-only'), () => {
         branch = 'other';
         return '';
       });
@@ -646,7 +702,7 @@ describe('commit watcher + auto-merge', () => {
   it('bases the next candidate on the published merge when fan-out rebase cannot start', async () => {
     const repoRoot = makeRepoRoot();
     try {
-      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000, drainTimeoutMs: 5000 };
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
       const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
@@ -690,6 +746,74 @@ describe('commit watcher + auto-merge', () => {
       ]);
 
       await handle.drainAndStop();
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('serialises concurrent merges via the mutex', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000, drainTimeoutMs: 5000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
+      const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
+      let aCount = 0;
+      let bCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => {
+          aCount += 1;
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => {
+          bCount += 1;
+          return bCount === 1 ? `${leaderHeadSha}\n` : 'b-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'merge-tree',
+        () => '',
+      );
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+
+      // Two concurrent drains enter processWorker for both workers; the mutex must run each merge sequence whole.
+      const drains = [handle.drainAndStop(), handle.drainAndStop()];
+      await vi.waitFor(() => {
+        const merges = mocks.calls.filter(
+          (c) => c.cmd === 'git' && c.args.includes('merge') && c.args.includes('--no-ff'),
+        );
+        expect(merges.some((c) => c.args.some((a) => a.includes('alice')))).toBe(true);
+        expect(merges.some((c) => c.args.some((a) => a.includes('bob')))).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+      expect(await Promise.all(drains)).toEqual([{ unmerged: [] }, { unmerged: [] }]);
+
+      const calls = mocks.calls.filter((c) => c.cmd === 'git');
+      const milestones = calls
+        .map((c, index) => ({ c, index }))
+        .filter(({ c }) => c.args.includes('merge') && (c.args.includes('--no-ff') || c.args.includes('--ff-only')));
+      expect(milestones.map(({ c }) => (c.args.includes('--no-ff') ? 'merge' : 'fast-forward'))).toEqual([
+        'merge', 'fast-forward', 'merge', 'fast-forward',
+      ]);
+      for (let i = 0; i < milestones.length; i += 2) {
+        const merge = milestones[i];
+        const fastForward = milestones[i + 1];
+        expect(merge.index).toBeLessThan(fastForward.index);
+        const workerSha = merge.c.args.at(-1);
+        const sequence = calls.slice(0, merge.index + 1);
+        expect(sequence.some((c) => c.args.includes('merge-tree') && c.args.at(-1) === workerSha)).toBe(true);
+        expect(sequence.some((c) => c.args.includes('checkout') && c.args.includes('--detach'))).toBe(true);
+        expect(calls.slice(0, fastForward.index + 1).filter(
+          (c) => c.args.includes('merge') && c.args.includes('--no-ff'),
+        )).toHaveLength(i / 2 + 1);
+      }
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
@@ -1065,16 +1189,27 @@ describe('M4 dirty-tree audit', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      // Wait for the merge + rebase fan-out to fire.
-      await new Promise((r) => setTimeout(r, 250));
+      // Wait for the merge + rebase fan-out to record the conflict before resolving it.
+      const eventLog = omcPath(
+        repoRoot,
+        'state',
+        'team',
+        sanitizeName(cfg.teamName),
+        'orchestrator-events.jsonl',
+      );
+      await vi.waitFor(() => {
+        expect(existsSync(eventLog)).toBe(true);
+        const events = readFileSync(eventLog, 'utf-8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as { type: string; worker?: string });
+        expect(events.some((e) => e.type === 'rebase_conflict' && e.worker === 'bob')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
 
       // Now simulate bob resolving the rebase by removing .git/rebase-merge.
       rmSync(join(bobWtPath, '.git', 'rebase-merge'), { recursive: true, force: true });
 
-      // Wait for the resolution watcher to detect.
-      await new Promise((r) => setTimeout(r, 250));
-
-      // Inbox should contain the audit message.
+      // Inbox should contain the audit message once the resolution watcher detects it.
       const inboxPath = omcPath(
         repoRoot,
         'state',
@@ -1084,6 +1219,10 @@ describe('M4 dirty-tree audit', () => {
         'bob',
         'inbox.md',
       );
+      await vi.waitFor(() => {
+        expect(existsSync(inboxPath)).toBe(true);
+        expect(readFileSync(inboxPath, 'utf-8')).toContain('Auto-commit audit');
+      }, { timeout: 5000, interval: 20 });
       expect(existsSync(inboxPath)).toBe(true);
       const inboxContent = readFileSync(inboxPath, 'utf-8');
       expect(inboxContent).toContain('Auto-commit audit');
@@ -1232,8 +1371,22 @@ describe('drainAndStop', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker('alice');
 
-      // Wait long enough for the watcher to observe the SHA change & try to merge.
-      await new Promise((r) => setTimeout(r, 150));
+      // Wait for the watcher to observe the SHA change and record the merge conflict.
+      const eventLog = omcPath(
+        repoRoot,
+        'state',
+        'team',
+        sanitizeName(cfg.teamName),
+        'orchestrator-events.jsonl',
+      );
+      await vi.waitFor(() => {
+        expect(existsSync(eventLog)).toBe(true);
+        const events = readFileSync(eventLog, 'utf-8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as { type: string; worker?: string });
+        expect(events.some((e) => e.type === 'merge_conflict' && e.worker === 'alice')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
 
       const result = await handle.drainAndStop();
       // Alice's lastObservedSha differs from lastMergedSha (merge conflict),
@@ -1660,7 +1813,21 @@ describe('leader ref prefix and merger reuse', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      await new Promise((r) => setTimeout(r, 250));
+      const eventLog = omcPath(
+        repoRoot,
+        'state',
+        'team',
+        sanitizeName(cfg.teamName),
+        'orchestrator-events.jsonl',
+      );
+      await vi.waitFor(() => {
+        expect(existsSync(eventLog)).toBe(true);
+        const events = readFileSync(eventLog, 'utf-8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as { type: string; worker?: string });
+        expect(events.some((e) => e.type === 'rebase_succeeded' && e.worker === 'bob')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
       await handle.drainAndStop();
 
       expect(mocks.calls).toContainEqual(expect.objectContaining({
@@ -1794,9 +1961,6 @@ describe('rebase that git refuses to start', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      await new Promise((r) => setTimeout(r, 250));
-      await handle.drainAndStop();
-
       const eventLog = omcPath(
         repoRoot,
         'state',
@@ -1804,6 +1968,16 @@ describe('rebase that git refuses to start', () => {
         sanitizeName(cfg.teamName),
         'orchestrator-events.jsonl',
       );
+      await vi.waitFor(() => {
+        expect(existsSync(eventLog)).toBe(true);
+        const events = readFileSync(eventLog, 'utf-8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as { type: string; worker?: string });
+        expect(events.some((e) => e.type === 'rebase_start_failed' && e.worker === 'bob')).toBe(true);
+      }, { timeout: 5000, interval: 20 });
+      await handle.drainAndStop();
+
       const events = readFileSync(eventLog, 'utf-8')
         .trim()
         .split('\n')

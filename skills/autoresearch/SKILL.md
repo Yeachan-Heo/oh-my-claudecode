@@ -61,7 +61,7 @@ Reuse existing runtime artifacts when available rather than duplicating them unn
    - evaluator reference
    - iteration count
    - started/updated timestamps
-   - explicit max-runtime or deadline
+   - explicit deadline as `deadline_at` (ISO timestamp), or `max_runtime_ms` measured from `started_at`
    - `best_iteration` and `best_score`, computed only from unflagged passing iterations
 3. Before each new iteration, review the previous iterations and set `flagged: true` with a `flag_reason` on any that:
    - changed a file in `protected_paths` instead of product code (check with `git diff --name-only` against that list)

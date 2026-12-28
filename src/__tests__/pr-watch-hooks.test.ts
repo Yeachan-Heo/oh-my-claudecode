@@ -69,6 +69,10 @@ describe('pr-watch hooks, through run.cjs', () => {
       CLAUDE_PLUGIN_ROOT: REPO_ROOT,
       OMC_PR_WATCH: '1',
       LANG: 'C.UTF-8',
+      // Keep session-start from starting the detached tool-failure stabilizer, which writes and locks
+      // proj/.omc/state for 30 seconds after the hook returns and races the cleanup below.
+      NODE_ENV: 'test',
+      OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '0',
     };
     addWatch({ ...PR, url: PR_URL, cwd: proj, sessionId: 's1', nowMs: 1 }, root);
     setPending([{ key: 'ci_failure:abc', summary: 'PR #12 ci_failure on abc: failing checks: build' }]);

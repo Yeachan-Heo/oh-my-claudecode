@@ -24,6 +24,8 @@ const ATTEMPTS = 3;
 const PAGE_SIZE = 100;
 /** Notifications from this long before the previous poll are listed again; the seen keys drop what was decided. */
 const OVERLAP_MS = 10 * 60 * 1000;
+/** A stored answer holds the poll window at its cursor for at most this long while its thread keeps failing. */
+const ANSWER_HOLD_MS = 24 * 60 * 60 * 1000;
 /** A reply segment, in UTF-8 bytes. 48 KiB is at most 49 152 characters, under GitHub's 65 536-character comment cap. */
 export const REPLY_SEGMENT_BYTES = 48 * 1024;
 /** Posted once for an explicit request that failed on every attempt. */
@@ -65,7 +67,9 @@ export type ChannelDecision =
   /** A reply or error comment for this request is already on record: an earlier poll posted it and stopped before saving the key. */
   | { routeKey: string; key: string; outcome: "already_answered" }
   /** The thread failed on every attempt in this poll; it stays unread, and a later poll tries it again while it is in the window. */
-  | { routeKey: string; key: string; outcome: "thread_failed"; attempts: number; error: string };
+  | { routeKey: string; key: string; outcome: "thread_failed"; attempts: number; error: string }
+  /** A stored answer was dropped without being posted: its thread held the window past ANSWER_HOLD_MS, or the poll did not decide its request. */
+  | { key: string; outcome: "answer_dropped"; reason: "hold_expired" | "not_listed" };
 
 interface Actor {
   login: string;
@@ -135,7 +139,7 @@ interface Request extends Target {
 interface PollState {
   /** Time the channel was first started. Nothing from before it is answered. */
   connectedAt: string;
-  /** Start of the last completed poll; null before the first one */
+  /** Start of the last completed poll; null before the first one. While a failed thread leaves a stored answer, it stays at the old start, for up to ANSWER_HOLD_MS. */
   cursor: string | null;
   /** Keys of the requests already decided, oldest first */
   seen: string[];
@@ -559,10 +563,18 @@ async function pollLocked(options: GithubChannelOptions, dir: string): Promise<C
     }
   }
 
-  // A failed thread can be listed again by the next poll, so its stored answer is kept for that poll. The first poll without
-  // a failed thread drops every answer that is still stored.
-  if (!decisions.some((decision) => decision.outcome === "thread_failed")) answers.clear();
-  save(started);
+  // A failed thread can be listed again by the next poll, so its stored answer is kept, and the window stays at the stored
+  // cursor, for up to ANSWER_HOLD_MS after that cursor. Past that limit, or when no thread failed, a stored answer is dropped
+  // and logged, so one thread that keeps failing cannot hold the window open for ever.
+  const threadFailed = decisions.some((decision) => decision.outcome === "thread_failed");
+  const hold = threadFailed && answers.size > 0 && Date.parse(started) - Date.parse(cursor ?? connectedAt) < ANSWER_HOLD_MS;
+  if (!hold) {
+    for (const key of answers.keys()) {
+      decisions.push({ key, outcome: "answer_dropped", reason: threadFailed ? "hold_expired" : "not_listed" });
+    }
+    answers.clear();
+  }
+  save(hold ? cursor : started);
   return decisions;
 }
 

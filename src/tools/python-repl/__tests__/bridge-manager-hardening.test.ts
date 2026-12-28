@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
+import { fileURLToPath } from 'url';
 
 import { ensureBridge, killBridgeWithEscalation, spawnBridgeServer } from '../bridge-manager.js';
 import {
@@ -192,6 +193,26 @@ describe('bridge-manager hardening', () => {
       fs.chmodSync(python, 0o644);
 
       await expect(spawnBridgeServer('spawn-eacces-session', projectDir)).rejects.toThrow(/EACCES/);
+    }
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'starts the gyoshu_bridge.py beside the module, not a bridge/ copy that was not rebuilt',
+    async () => {
+      delete process.env.OMC_BRIDGE_SCRIPT;
+      const projectDir = fs.mkdtempSync(path.join(tmpRuntimeRoot, 'project-'));
+      const venvBin = path.join(projectDir, '.venv', 'bin');
+      fs.mkdirSync(venvBin, { recursive: true });
+      // A fake interpreter that records the script it is given and exits, so the spawn fails at once.
+      const recorded = path.join(projectDir, 'script-argument.txt');
+      const python = path.join(venvBin, 'python');
+      fs.writeFileSync(python, `#!/bin/sh\nprintf '%s' "$1" > '${recorded}'\nexit 1\n`, 'utf-8');
+      fs.chmodSync(python, 0o755);
+
+      await expect(spawnBridgeServer('module-bridge-session', projectDir)).rejects.toThrow();
+
+      const moduleBridge = fileURLToPath(new URL('../gyoshu_bridge.py', import.meta.url));
+      expect(fs.readFileSync(recorded, 'utf-8')).toBe(moduleBridge);
     }
   );
 });

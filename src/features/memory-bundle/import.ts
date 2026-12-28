@@ -3,7 +3,7 @@
  * through the existing paths (project memory, wiki pages, skill and notepad files, the events database) only when the live element
  * differs from the bundle once both are masked the same way. A live element that holds a secret or a private block, and that the bundle
  * changes, is kept as it is: the bundle's version goes to the sync conflicts folder and the import warns with the element's name. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
- * locally since that import is spared.
+ * locally since that import is spared. An element that cannot be read is spared too, with a warning.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync } from 'node:fs';
@@ -13,7 +13,17 @@ import { SCHEMA_VERSION } from '../../hooks/project-memory/constants.js';
 import { getMemoryPath, loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
 import { STATE_KEYS } from '../../hooks/wiki/lifecycle.js';
-import { deletePage, readPage, serializePage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
+import {
+  deletePage,
+  getWikiDir,
+  isSameFile,
+  pageFileExists,
+  readPage,
+  serializePage,
+  updateIndexUnsafe,
+  withWikiLock,
+  writePageUnsafe,
+} from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { getOmcRoot, getWorktreeNotepadPath } from '../../lib/worktree-paths.js';
@@ -69,6 +79,20 @@ export interface ImportReport {
 
 /** Elements of kinds that --prune can remove: the ones an import writes into the project memory, the wiki and the skills. */
 const PRUNABLE = new Set(['note', 'directive', 'wiki', 'skill']);
+
+/**
+ * The file a prunable element writes: a wiki page's file or a skill's file. Undefined for the other kinds, and for a skill whose location
+ * cannot be written (it goes through a symbolic link).
+ */
+function fileOf(projectRoot: string, entry: { kind: string; id: string; location?: unknown }): string | undefined {
+  if (entry.kind === 'wiki') return join(getWikiDir(projectRoot), `${entry.id}.md`);
+  if (entry.kind !== 'skill' || typeof entry.location !== 'string') return undefined;
+  try {
+    return skillPathOf(projectRoot, entry.location);
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Throws `BLACKLISTED:<id>` when a text the bundle would write matches an entry (OMC_MEMORY_GUARD=1). Called before the first write, so one
@@ -307,7 +331,13 @@ function comparableFrontmatter(filename: string, frontmatter: WikiPageFrontmatte
 }
 
 /** The wiki pages of the bundle: written when the live page differs in its body (once masked) or its frontmatter. */
-function importWikiElements(projectRoot: string, elements: BundleElement[], dryRun: boolean, kept: KeptLocal[]): Map<string, Outcome> {
+function importWikiElements(
+  projectRoot: string,
+  elements: BundleElement[],
+  dryRun: boolean,
+  kept: KeptLocal[],
+  warnings: string[],
+): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
   const toWrite: WikiPage[] = [];
   for (const element of elements) {
@@ -315,6 +345,11 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
     const frontmatter = element.meta.frontmatter as WikiPageFrontmatter;
     const filename = `${element.id}.md`;
     const live = readPage(projectRoot, filename);
+    // A page that exists but cannot be read is not replaced, and it is not journalled as created by this import.
+    if (live === null && pageFileExists(projectRoot, filename)) {
+      warnings.push(`wiki page ${filename} was not imported: it cannot be read or its frontmatter is not valid`);
+      continue;
+    }
     if (live === null) {
       outcome.set(key, 'created');
       toWrite.push({ filename, frontmatter: withLocalRecall(frontmatter, null), content: element.body });
@@ -350,19 +385,27 @@ function importWikiElements(projectRoot: string, elements: BundleElement[], dryR
 }
 
 /** The skill files and the notepad: written when the live file differs once masked, keeping its lines that only masking changed. */
-function importFileElements(projectRoot: string, elements: BundleElement[], dryRun: boolean, kept: KeptLocal[]): Map<string, Outcome> {
+function importFileElements(projectRoot: string, elements: BundleElement[], dryRun: boolean, kept: KeptLocal[], warnings: string[]): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
   for (const element of elements) {
     const key = keyOf(element);
+    const label = element.kind === 'skill' ? `skill ${String(element.meta.location)}` : element.kind;
     const target = element.kind === 'notepad' ? getWorktreeNotepadPath(projectRoot) : skillPathOf(projectRoot, element.meta.location);
-    const live = existsSync(target) ? readFileSync(target, 'utf8') : null;
+    let live: string | null;
+    try {
+      live = existsSync(target) ? readFileSync(target, 'utf8') : null;
+    } catch (error) {
+      // A file that cannot be read is not overwritten: the element is skipped and the warning names it.
+      warnings.push(`${label} was not imported: it cannot be read (${(error as Error).message})`);
+      continue;
+    }
     if (live !== null && maskBundleText(live) === element.body) {
       outcome.set(key, 'unchanged');
       continue;
     }
     if (live !== null && holdsPrivate(live)) {
       outcome.set(key, 'unchanged');
-      kept.push({ key, label: element.kind === 'skill' ? `skill ${String(element.meta.location)}` : element.kind });
+      kept.push({ key, label });
       continue;
     }
     outcome.set(key, live === null ? 'created' : 'updated');
@@ -438,26 +481,64 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
 
 /**
  * The version of every element the project holds now, by key: what a prune compares with the journal. The element is not masked, so a secret
- * or a private block added after the import counts as a change.
+ * or a private block added after the import counts as a change. A skill or the notepad that cannot be read is left out and named in `unreadable`.
  */
-async function localVersions(projectRoot: string): Promise<Map<string, string>> {
+async function localVersions(projectRoot: string, unreadable: string[]): Promise<Map<string, string>> {
   const versions = new Map<string, string>();
-  for (const element of await collectElements(projectRoot, { events: false, masked: false })) versions.set(keyOf(element), versionOf(element));
+  const elements = await collectElements(projectRoot, { events: false, masked: false, unreadable });
+  for (const element of elements) versions.set(keyOf(element), versionOf(element));
   return versions;
 }
 
 /**
- * Removes the stale elements an import created. An element whose text or metadata changed since that import is spared. Returns how many were
- * removed and the keys that were spared.
+ * Removes the stale elements an import created. An element whose text or metadata changed since that import is spared. So is one that cannot
+ * be read (a skill under an unreadable folder, a wiki page, the project memory) and one whose file is the same file as a file the bundle
+ * holds under another name. Returns how many were removed and the keys that were spared.
  */
-async function removeStaleElements(projectRoot: string, stale: JournalEntry[]): Promise<{ removed: number; spared: Set<string> }> {
-  const versions = await localVersions(projectRoot);
+async function removeStaleElements(
+  projectRoot: string,
+  stale: JournalEntry[],
+  presentPaths: string[],
+  warnings: string[],
+): Promise<{ removed: number; spared: Set<string> }> {
+  const unreadable: string[] = [];
+  const versions = await localVersions(projectRoot, unreadable);
+  for (const name of unreadable) warnings.push(`${name} cannot be read: --prune leaves it in place`);
+  const memoryUnreadable = existsSync(getMemoryPath(projectRoot)) && (await loadProjectMemory(projectRoot)) === null;
+  if (memoryUnreadable) warnings.push('the project memory file cannot be read: --prune leaves its notes and directives in place');
   const spared = new Set<string>();
+  const isUnreadable = (entry: JournalEntry): boolean => {
+    if (entry.kind === 'note' || entry.kind === 'directive') return memoryUnreadable;
+    if (entry.kind === 'wiki') {
+      const unread = versions.get(keyOf(entry)) === undefined && pageFileExists(projectRoot, `${entry.id}.md`);
+      if (unread) warnings.push(`wiki page ${entry.id}.md cannot be read: --prune leaves it in place`);
+      return unread;
+    }
+    const location = typeof entry.location === 'string' ? entry.location : '';
+    return unreadable.some((name) => location === name || location.startsWith(`${name}/`));
+  };
   const removable = stale.filter((entry) => {
-    const version = versions.get(keyOf(entry));
+    const key = keyOf(entry);
+    if (isUnreadable(entry)) {
+      spared.add(key);
+      return false;
+    }
+    const version = versions.get(key);
     if (version === undefined) return false;
+    const file = fileOf(projectRoot, entry);
+    if (entry.kind === 'skill' && file === undefined) {
+      spared.add(key);
+      warnings.push(`skill ${String(entry.location)} was not removed: its location cannot be written`);
+      return false;
+    }
+    if (file !== undefined && presentPaths.some((present) => isSameFile(file, present))) {
+      spared.add(key);
+      const label = entry.kind === 'skill' ? String(entry.location) : `wiki page ${entry.id}.md`;
+      warnings.push(`${label} was not removed: the bundle holds the same file under another name`);
+      return false;
+    }
     if (version !== entry.version) {
-      spared.add(keyOf(entry));
+      spared.add(key);
       return false;
     }
     return true;
@@ -487,8 +568,8 @@ async function removeStaleElements(projectRoot: string, stale: JournalEntry[]): 
   for (const entry of removable) {
     if (entry.kind === 'wiki' && deletePage(projectRoot, `${entry.id}.md`)) removed++;
     if (entry.kind === 'skill') {
-      const target = skillPathOf(projectRoot, entry.location);
-      if (existsSync(target)) {
+      const target = fileOf(projectRoot, entry);
+      if (target !== undefined && existsSync(target)) {
         unlinkSync(target);
         removed++;
       }
@@ -558,8 +639,8 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   const memory = await importMemoryElements(projectRoot, byKind(['note', 'directive']), dryRun, kept);
   if (memory.warning !== undefined) warnings.push(memory.warning);
   for (const [key, value] of memory.outcome) outcome.set(key, value);
-  for (const [key, value] of importWikiElements(projectRoot, byKind(['wiki']), dryRun, kept)) outcome.set(key, value);
-  for (const [key, value] of importFileElements(projectRoot, byKind(['skill', 'notepad']), dryRun, kept)) outcome.set(key, value);
+  for (const [key, value] of importWikiElements(projectRoot, byKind(['wiki']), dryRun, kept, warnings)) outcome.set(key, value);
+  for (const [key, value] of importFileElements(projectRoot, byKind(['skill', 'notepad']), dryRun, kept, warnings)) outcome.set(key, value);
   for (const [key, value] of importEventElements(omcRoot, byKind(['observation', 'summary']), dryRun, warnings)) outcome.set(key, value);
   // A kept element is not replaced. Its bundle version goes to the conflicts folder, as the sync keeps it, and the warning names it.
   for (const { label } of kept) warnings.push(`${label} was not replaced: it holds a secret or a private block that the bundle changes; the bundle's version is in state/memory-sync/conflicts/`);
@@ -574,11 +655,20 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   const results = [...outcome.values()];
   const written = results.filter((value) => value !== 'unchanged').length;
   const unchanged = results.length - written;
+
+  const journal = readJournal(omcRoot);
+  const journalled = new Map((journal[bundleId] ?? []).map((entry) => [keyOf(entry), entry] as const));
+  // A skill the earlier import wrote at another location: its old file is kept and no longer tracked, so a prune never removes it.
+  for (const element of elements) {
+    const prior = journalled.get(keyOf(element))?.location;
+    if (element.kind === 'skill' && prior !== undefined && prior !== String(element.meta.location) && existsSync(join(projectRoot, prior))) {
+      warnings.push(`skill ${prior} moved to ${String(element.meta.location)} in the bundle: the file at ${prior} is kept and a prune will not remove it`);
+    }
+  }
   if (dryRun) return { ...empty, code: warnings.length > 0 ? 1 : 0, written: 0, unchanged, wouldWrite: written, warnings, lint };
 
   // The journal keeps the elements this import created, and the ones it wrote that it created earlier, with the version it wrote.
-  const journal = readJournal(omcRoot);
-  const owned = new Map((journal[bundleId] ?? []).map((entry) => [keyOf(entry), entry] as const));
+  const owned = new Map(journalled);
   for (const element of elements) {
     if (!PRUNABLE.has(element.kind)) continue;
     const key = keyOf(element);
@@ -602,8 +692,13 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   }
   if (options.prune === true && pruneRefused === undefined) {
     const present = new Set(elements.map(keyOf));
+    // The files the bundle holds: a stale file that is one of them under another name, on a case-insensitive file system, is spared.
+    const presentPaths = elements.flatMap((element) => {
+      const path = fileOf(projectRoot, { kind: element.kind, id: element.id, location: element.meta.location });
+      return path === undefined ? [] : [path];
+    });
     const stale = [...owned.values()].filter((entry) => PRUNABLE.has(entry.kind) && !present.has(keyOf(entry)));
-    const result = await removeStaleElements(projectRoot, stale);
+    const result = await removeStaleElements(projectRoot, stale, presentPaths, warnings);
     removed = result.removed;
     for (const entry of stale) {
       if (!result.spared.has(keyOf(entry))) owned.delete(keyOf(entry));
