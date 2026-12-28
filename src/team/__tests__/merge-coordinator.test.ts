@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, postMergeHookConfigOverrides, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
+import { canonicalConfigKey, checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, postMergeHookConfigOverrides, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 
 describe('harness merge ledger', () => {
@@ -572,5 +572,13 @@ describe('config-defined post-merge hook suppression', () => {
       OMC_HOOK_EVENT_0: '',
       OMC_HOOK_EVENT_1: 'pre-merge-commit',
     });
+  });
+});
+
+describe('config key canonicalization', () => {
+  it('folds only ASCII letters like Git config keys', () => {
+    expect(canonicalConfigKey('MERGE.VERIFYSIGNATURES')).toBe('merge.verifysignatures');
+    expect(canonicalConfigKey('Branch.FEATURE.MergeOptions')).toBe('branch.FEATURE.mergeoptions');
+    expect(canonicalConfigKey('GPG.\u212aEY')).toBe('gpg.\u212aey');
   });
 });

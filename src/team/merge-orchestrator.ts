@@ -67,7 +67,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { canonicalConfigKey, checkMergeConflicts, createPostMergeSuppressedHookDir, mergeConfigArgs, mergeWorkerBranch, postMergeHookConfigOverrides, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
+import { asciiLowerCase, canonicalConfigKey, checkMergeConflicts, createPostMergeSuppressedHookDir, isGitSpace, mergeConfigArgs, mergeWorkerBranch, postMergeHookConfigOverrides, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -229,7 +229,7 @@ function orchestratorEventLogPath(repoRoot: string, teamName: string): string {
 // ---------------------------------------------------------------------------
 
 function assertLeaderBranchAllowed(leaderBranch: string): void {
-  const stripped = leaderBranch.replace(/^refs\/heads\//i, '').toLowerCase();
+  const stripped = asciiLowerCase(leaderBranch.replace(/^refs\/heads\//i, ''));
   if (stripped === 'main' || stripped === 'master') {
     throw new Error('auto-merge refuses main/master leader branch — use a feature branch');
   }
@@ -324,14 +324,23 @@ function rebaseWouldRefuseWorktree(worktreePath: string): boolean {
   return false;
 }
 
-function gitOutput(cwd: string, ...args: string[]): string {
+function gitOutputRaw(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf-8',
     stdio: 'pipe',
     windowsHide: true,
     maxBuffer: GIT_OUTPUT_MAX_BUFFER,
-  }).trim();
+  });
+}
+
+function gitOutput(cwd: string, ...args: string[]): string {
+  return gitOutputRaw(cwd, ...args).trim();
+}
+
+function gitConfigValue(cwd: string, key: string): string {
+  const output = gitOutputRaw(cwd, 'config', '--null', '--default', '', '--get', key);
+  return output.endsWith('\0') ? output.slice(0, -1) : output;
 }
 
 function gitOutputWithEnv(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]): string {
@@ -467,7 +476,7 @@ function resolveLeaderCommandPaths(cwd: string, command: string): string | undef
   const output: string[] = [];
   let changed = false;
   let index = 0;
-  const isDelimiter = (char: string): boolean => /\s/.test(char) || ';|&<>()'.includes(char);
+  const isDelimiter = (char: string): boolean => isGitSpace(char) || ';|&<>()'.includes(char);
   while (index < command.length) {
     const current = command[index]!;
     if (isDelimiter(current)) {
@@ -586,7 +595,7 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string): str
 function readMergeConfig(cwd: string): string[] {
   let settings: string[];
   try {
-    settings = gitOutput(cwd, 'config', '--null', '--get-regexp',
+    settings = gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
       '^(core\\.(hookspath|attributesfile|autocrlf|eol|safecrlf)|commit\\.gpgsign|gpg\\..*|' +
       'filter\\..+\\.(clean|smudge|process|required)|' +
       'user\\.(signingkey|useconfigonly)|(user|author|committer)\\.(name|email)|' +
@@ -620,7 +629,7 @@ interface MergeSignaturePolicy {
 function gitConfigBoolean(value: string | undefined): boolean {
   if (value === undefined) return true; // Implicit boolean key.
   if (value === '') return false;
-  const normalized = value.toLowerCase();
+  const normalized = asciiLowerCase(value);
   if (normalized === 'true' || normalized === 'yes' || normalized === 'on') return true;
   if (normalized === 'false' || normalized === 'no' || normalized === 'off') return false;
   // Git also accepts an integer with an optional unit suffix.
@@ -631,7 +640,7 @@ function gitConfigBoolean(value: string | undefined): boolean {
   const base = /^0[xX]/.test(digits) ? 16 : digits.length > 1 && digits.startsWith('0') ? 8 : 10;
   const magnitude = parseInt(digits, base);
   if (!Number.isFinite(magnitude) || magnitude > 2147483647) return true;
-  const unit = match[3]!.toLowerCase();
+  const unit = asciiLowerCase(match[3]!);
   const factor = unit === '' ? 1 : unit === 'k' ? 1024 : unit === 'm' ? 1024 * 1024 : 1024 * 1024 * 1024;
   // Git rejects values that overflow a signed int after applying the unit.
   if (magnitude > Math.floor(2147483647 / factor)) return true;
@@ -645,7 +654,7 @@ function splitGitCommandLine(value: string): string[] | undefined {
   let quote = '';
   for (let index = 0; index < value.length; index += 1) {
     let char = value[index]!;
-    if (!quote && /\s/.test(char)) {
+    if (!quote && isGitSpace(char)) {
       if (word !== undefined) words.push(word);
       word = undefined;
       continue;
@@ -881,7 +890,7 @@ function publicationSignatureRejected(
 ): boolean {
   const context = leaderConfigContext(repoRoot, leaderBranch, detachedFallback);
   const settings = readMergeConfig(context);
-  const mergeOptions = gitOutput(context, 'config', '--default', '', '--get', `branch.${leaderBranch}.mergeOptions`);
+  const mergeOptions = gitConfigValue(context, `branch.${leaderBranch}.mergeOptions`);
   const policy = mergeSignaturePolicy(settings, mergeOptions);
   return policy.verify && !verifyWorkerSignature(context, policy.gpg, workerSha);
 }
@@ -1722,6 +1731,7 @@ export async function startMergeOrchestrator(
           receiverBases[receiverName] = base;
           continue;
         }
+        if (pendingPublicationStatus(receiver) !== 'none') continue;
         let receiverSha: string;
         try {
           receiverSha = gitRevParseHead(config.repoRoot, receiver.workerBranch);
@@ -1846,11 +1856,52 @@ export async function startMergeOrchestrator(
     return { recovered: commonBase };
   }
 
+  // A publication the leader lost invalidates every saved base for this worker so an older pending
+  // fan-out or a later registration cannot make the withdrawn commits eligible again.
+  function withdrawPublication(entry: WorkerEntry, workerSha: string, published: string): void {
+    let changed = pendingFanOut.delete(entry.workerName);
+    if (retireReceiver(entry.workerName)) changed = true;
+    if (workerBaseShas.delete(entry.workerName)) changed = true;
+    const withdrawn = withdrawnTips.get(entry.workerName);
+    if (!withdrawn || withdrawn.tip !== workerSha || withdrawn.base !== published) {
+      withdrawnTips.set(entry.workerName, { tip: workerSha, base: published });
+      changed = true;
+    }
+    entry.baseSha = undefined;
+    if (changed) persistState();
+  }
+
+  // Check the worker's own pending publication before accepting any saved, fan-out or registration
+  // base. An unconfirmed publication the leader lost is withdrawn; an unreadable state keeps blocking.
+  function pendingPublicationStatus(
+    entry: WorkerEntry,
+  ): 'none' | 'confirmed' | 'withdrawn' | 'unreadable' {
+    const pending = pendingFanOut.get(entry.workerName);
+    if (!pending) return 'none';
+    let published: string;
+    try {
+      published = gitRevParseHead(config.repoRoot, leaderBranchName);
+    } catch {
+      return 'unreadable';
+    }
+    try {
+      if (isAncestor(pending.leaderSha, published) && isAncestor(pending.workerSha, published)) {
+        return 'confirmed';
+      }
+    } catch {
+      return 'unreadable';
+    }
+    withdrawPublication(entry, pending.workerSha, published);
+    return 'withdrawn';
+  }
+
   function workerStatus(
     entry: WorkerEntry,
     tips: WorkerTips,
     freshWorktreeBaseSha?: string,
   ): 'integrated' | 'inherited' | 'eligible' | 'unknown' {
+    const pending = pendingPublicationStatus(entry);
+    if (pending === 'withdrawn' || pending === 'unreadable') return 'unknown';
     const { workerSha, leaderSha } = tips;
     if (isAncestor(workerSha, leaderSha)) {
       if (withdrawnTips.delete(entry.workerName)) persistState();
@@ -2184,18 +2235,7 @@ export async function startMergeOrchestrator(
     const integrated = (published === candidate && !pendingFanOut.has(entry.workerName))
       || (isAncestor(tips.leaderSha, published) && isAncestor(tips.workerSha, published));
     if (!integrated) {
-      // A withdrawn publication invalidates every saved base for this worker, so an older pending
-      // fan-out or a later registration cannot make the withdrawn commits eligible again.
-      let changed = pendingFanOut.delete(entry.workerName);
-      if (retireReceiver(entry.workerName)) changed = true;
-      if (workerBaseShas.delete(entry.workerName)) changed = true;
-      const withdrawn = withdrawnTips.get(entry.workerName);
-      if (!withdrawn || withdrawn.tip !== tips.workerSha || withdrawn.base !== published) {
-        withdrawnTips.set(entry.workerName, { tip: tips.workerSha, base: published });
-        changed = true;
-      }
-      entry.baseSha = undefined;
-      if (changed) persistState();
+      withdrawPublication(entry, tips.workerSha, published);
       return 'worker-base-unknown';
     }
     const pending = pendingFanOut.get(entry.workerName);
@@ -2407,7 +2447,7 @@ export async function startMergeOrchestrator(
         mergeConfig = readMergeConfig(configContext);
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
-        const mergeOptions = gitOutput(configContext, 'config', '--default', '', '--get', `branch.${leaderBranchName}.mergeOptions`);
+        const mergeOptions = gitConfigValue(configContext, `branch.${leaderBranchName}.mergeOptions`);
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
           mergeOptions,
@@ -2624,14 +2664,18 @@ export async function startMergeOrchestrator(
       if (knownBase) entry.baseSha = knownBase;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
-        let rememberedBase = knownBase;
-        if (knownBase) {
+        const pendingState = pendingPublicationStatus(entry);
+        if (pendingState === 'unreadable') entry.baseSha = undefined;
+        const allowsSavedBase = pendingState === 'none' || pendingState === 'confirmed';
+        const acceptedKnownBase = allowsSavedBase ? workerBaseShas.get(workerName) : undefined;
+        let rememberedBase = acceptedKnownBase;
+        if (acceptedKnownBase) {
           try {
-            if (!isAncestor(knownBase, entry.lastObservedSha)) {
+            if (!isAncestor(acceptedKnownBase, entry.lastObservedSha)) {
               // The user reset the worker branch away from the remembered base.
               rememberedBase = undefined;
               workerBaseShas.delete(workerName);
-              if (entry.baseSha === knownBase) entry.baseSha = undefined;
+              if (entry.baseSha === acceptedKnownBase) entry.baseSha = undefined;
             }
           } catch {
             // A failed Git read keeps the remembered base.
@@ -2641,10 +2685,10 @@ export async function startMergeOrchestrator(
         if (rebaseDir) {
           // A rebase paused across the registration keeps its resolution and the commits after it. The base the worktree
           // started from is durable and is checked against both tips on every use, so it also survives an abort of this rebase.
-          if (freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
+          if (freshWorktreeBaseSha && allowsSavedBase) entry.baseSha = freshWorktreeBaseSha;
           adoptRebase(entry, rebaseDir);
         } else {
-          let startupBase = freshWorktreeBaseSha;
+          let startupBase = allowsSavedBase ? freshWorktreeBaseSha : undefined;
           if (freshWorktreeBaseSha && rememberedBase) {
             try {
               // Prefer the remembered verified base when the startup metadata is older than it.

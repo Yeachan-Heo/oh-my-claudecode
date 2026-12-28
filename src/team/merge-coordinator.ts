@@ -21,6 +21,16 @@ import { listTeamWorktrees } from './git-worktree.js';
 import { shellQuote } from './tmux-session.js';
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
+
+/** Git's sane isspace(): space, tab, LF and CR only (sane_ctype.h). */
+export function isGitSpace(char: string): boolean {
+  return char === ' ' || char === '\t' || char === '\n' || char === '\r';
+}
+
+/** ASCII-only case folding, matching Git's tolower() and strcasecmp(). */
+export function asciiLowerCase(value: string): string {
+  return value.replace(/[A-Z]/g, char => String.fromCharCode(char.charCodeAt(0) + 32));
+}
 const GIT_MERGE_OUTPUT_LIMIT = 256 * 1024 * 1024;
 
 // Git hooks forwarded by the temporary wrapper directory. The wrapper resolves
@@ -124,12 +134,14 @@ function isLiveLease(lease: string): boolean {
 
 function readMergeOursDriver(repoRoot: string): string | null {
   try {
-    return execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], {
+    const output = execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], {
       cwd: repoRoot,
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
-    }).trim();
+    });
+    if (output.endsWith('\r\n')) return output.slice(0, -2);
+    return output.endsWith('\n') ? output.slice(0, -1) : output;
   } catch {
     // Exit status 1: the key is not set.
     return null;
@@ -257,10 +269,10 @@ const CONFLICT_PATH_RES = [
  */
 export function canonicalConfigKey(key: string): string {
   const firstDot = key.indexOf('.');
-  if (firstDot < 0) return key.toLowerCase();
+  if (firstDot < 0) return asciiLowerCase(key);
   const lastDot = key.lastIndexOf('.');
-  const section = key.slice(0, firstDot).toLowerCase();
-  const variable = key.slice(lastDot + 1).toLowerCase();
+  const section = asciiLowerCase(key.slice(0, firstDot));
+  const variable = asciiLowerCase(key.slice(lastDot + 1));
   if (firstDot === lastDot) return `${section}.${variable}`;
   return `${section}${key.slice(firstDot, lastDot + 1)}${variable}`;
 }
@@ -270,8 +282,8 @@ function hookEventName(key: string): string | undefined {
   const firstDot = key.indexOf('.');
   const lastDot = key.lastIndexOf('.');
   if (firstDot < 0 || lastDot <= firstDot) return undefined;
-  if (key.slice(0, firstDot).toLowerCase() !== 'hook') return undefined;
-  if (key.slice(lastDot + 1).toLowerCase() !== 'event') return undefined;
+  if (asciiLowerCase(key.slice(0, firstDot)) !== 'hook') return undefined;
+  if (asciiLowerCase(key.slice(lastDot + 1)) !== 'event') return undefined;
   return key.slice(firstDot + 1, lastDot);
 }
 
@@ -374,7 +386,7 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
       encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
-    }).trim();
+    });
     for (const entry of output.split('\0').filter(Boolean)) {
       const newline = entry.indexOf('\n');
       const key = canonicalConfigKey(newline < 0 ? entry : entry.slice(0, newline));

@@ -279,6 +279,69 @@ describe('auto-merge publication signature verification', () => {
     if (!published) expect(fixture.getBranchSha(leaderBranch)).toBe(base);
   });
 
+  it('does not split merge options at a non-breaking space like Git', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const options = '--verify-signatures -m message\u00a0--no-verify-signatures';
+    const native = mkdtempSync(join(tmpdir(), 'omc-merge-options-'));
+    try {
+      git(native, 'init', '-q', '-b', 'main');
+      git(native, 'config', 'user.email', 'test@example.com');
+      git(native, 'config', 'user.name', 'Test');
+      writeFileSync(join(native, 'base.txt'), 'base\n');
+      git(native, 'add', 'base.txt');
+      git(native, 'commit', '-qm', 'base');
+      git(native, 'checkout', '-qb', 'worker');
+      writeFileSync(join(native, 'result.txt'), 'worker\n');
+      git(native, 'add', 'result.txt');
+      git(native, 'commit', '-qm', 'worker');
+      git(native, 'checkout', '-q', 'main');
+      git(native, 'config', 'branch.main.mergeOptions', options);
+      expect(spawnSync('git', ['merge', '--no-ff', 'worker'], { cwd: native }).status).not.toBe(0);
+    } finally {
+      rmSync(native, { recursive: true, force: true });
+    }
+    const value = join(repoRoot, '.git', 'merge-options');
+    writeFileSync(value, options);
+    installGitHook('pre-merge-commit', `git config --local branch.${leaderBranch}.mergeOptions "$(cat ${JSON.stringify(value)})"`);
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(execFileSync('git', ['config', '--get', `branch.${leaderBranch}.mergeOptions`], {
+      cwd: repoRoot, encoding: 'utf-8',
+    })).toBe(`${options}\n`);
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('preserves trailing Unicode whitespace in merge options', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const options = '--verify-signatures --no-verify-signatures\u00a0';
+    const value = join(repoRoot, '.git', 'merge-options');
+    writeFileSync(value, options);
+    installGitHook('pre-merge-commit', `git config --local branch.${leaderBranch}.mergeOptions "$(cat ${JSON.stringify(value)})"`);
+    git(repoRoot, 'checkout', '--detach');
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(execFileSync('git', ['config', '--get', `branch.${leaderBranch}.mergeOptions`], {
+      cwd: repoRoot, encoding: 'utf-8',
+    })).toBe(`${options}\n`);
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
   it('refuses an OpenPGP-signed worker with unknown trust in the public keyring', async (ctx) => {
     if (!gpgAvailable) ctx.skip('gpg is not installed for OpenPGP trust verification');
     const { leaderBranch } = config;

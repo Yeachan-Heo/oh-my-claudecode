@@ -471,6 +471,60 @@ describe('auto-merge reset after a receiver publication', () => {
     });
   });
 
+  async function leaveUnconfirmedReceiverPublication() {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(sender.name);
+    await handle.registerWorker(receiver.name);
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits');
+    await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    await handle.pollOnce();
+    const before = fixture.getBranchSha(leaderBranch);
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).not.toBe(before);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
+    rmSync(hook, { force: true });
+    git(repoRoot, 'checkout', leaderBranch);
+    git(repoRoot, 'reset', '--hard', before);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(before);
+    return { handle, receiver, receiverSha, before };
+  }
+
+  it('does not revive an unconfirmed receiver publication from an older pending fan-out', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, receiver, receiverSha, before } = await leaveUnconfirmedReceiverPublication();
+    git(receiver.worktreePath, 'checkout', '--', 'README.md');
+
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(before);
+    expect(fixture.getBranchSha(receiver.branch)).toBe(receiverSha);
+    expect(ancestryStatus(receiverSha)).toBe(1);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
+    expect(events().filter((event) => event.type === 'merge_succeeded' && event.worker === receiver.name)).toHaveLength(0);
+  });
+
+  it('does not revive an unconfirmed receiver publication from an older pending fan-out after a restart', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, receiver, receiverSha, before } = await leaveUnconfirmedReceiverPublication();
+    await drain(handle);
+    git(receiver.worktreePath, 'checkout', '--', 'README.md');
+
+    const restarted = await start();
+    await restarted.registerWorker(fixture.workers[0].name);
+    await restarted.registerWorker(receiver.name);
+    for (let poll = 0; poll < 6; poll += 1) await restarted.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(before);
+    expect(fixture.getBranchSha(receiver.branch)).toBe(receiverSha);
+    expect(ancestryStatus(receiverSha)).toBe(1);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
+    expect(events().filter((event) => event.type === 'merge_succeeded' && event.worker === receiver.name)).toHaveLength(0);
+  });
+
   it('keeps the fence when the recorded withdrawal base is unreadable', async () => {
     const { repoRoot, leaderBranch } = config;
     const { handle, receiver, receiverSha, leader, base } = await withdrawReceiverPublication();
