@@ -310,6 +310,18 @@ export async function checkPromptPrerequisites({ omcRoot, directory, sessionId, 
 }
 
 /**
+ * The required files of the session's prompt prerequisites that are PNG files, as the state saved them (absolute paths). Empty without a state.
+ * The PostToolUse hook compares a read of a downscaled copy with the copies of these files (post-tool-verifier.mjs).
+ */
+export async function requiredPngFilesOf({ omcRoot, directory, sessionId }) {
+  const file = stateFileOf(omcRoot, sessionId);
+  if (!file || !existsSync(file)) return [];
+  const dist = await loadPrerequisites();
+  const state = dist?.readPromptPrerequisiteState(directory, sessionId);
+  return (state?.required_file_paths ?? []).filter((path) => /\.png$/i.test(path));
+}
+
+/**
  * The PostToolUse record of one call that succeeded. PostToolUse does not fire for a refused or failed call, so only a call that ran counts
  * toward the requirements (a Read that read-budget refused does not). Saves the progress under the state file's lock. The caller checks that
  * the state file exists before loading this module. A lock that cannot be taken records nothing.

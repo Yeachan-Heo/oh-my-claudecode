@@ -27,6 +27,8 @@ const MAX_MAX_PX = 8000;
 const COPY_NAME = /^[0-9a-f]{12}\.png$/;
 const COPY_TEMP_NAME = /^[0-9a-f]{12}\.png\.[0-9a-f]{12}\.tmp$/;
 const COPY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+// The copies are kept in this directory of the state directory.
+const IMAGES_DIR = 'images';
 
 const CRC_TABLE = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
@@ -220,6 +222,15 @@ export function imageMaxPx(raw) {
   return value >= MIN_MAX_PX && value <= MAX_MAX_PX ? value : DEFAULT_MAX_PX;
 }
 
+/**
+ * The path of the copy of `bytes` at the bound `maxPx`: `<stateDir>/images/<sha12>.png`, sha12 the hash of the bound and the bytes. The copy of
+ * one picture at one bound always has this path, so a copy is recognised by its path alone.
+ */
+export function downscaledCopyPath(stateDir, bytes, maxPx) {
+  const sha12 = createHash('sha256').update(`${maxPx}\n`).update(bytes).digest('hex').slice(0, 12);
+  return join(stateDir, IMAGES_DIR, `${sha12}.png`);
+}
+
 // The first 24 bytes of a file: the signature and the IHDR chunk, which is all the size needs.
 function readPngHeader(path) {
   const fd = openSync(path, 'r');
@@ -312,10 +323,9 @@ export function downscaledReadInput({ toolName, toolInput, cwd, stateDir, env = 
     const image = decodePng(bytes);
     if (!image) return null;
     const copy = resizeRgba(image, maxPx);
-    const sha12 = createHash('sha256').update(`${maxPx}\n`).update(bytes).digest('hex').slice(0, 12);
-    const dir = join(stateDir, 'images');
+    const dir = join(stateDir, IMAGES_DIR);
     if (!isPlainDirectoryOrAbsent(dir)) return null;
-    const target = join(dir, `${sha12}.png`);
+    const target = downscaledCopyPath(stateDir, bytes, maxPx);
     if (isRegularFile(target)) {
       // A reused copy gets a fresh mtime, so the cleanup of writeCopy (copies older than COPY_MAX_AGE_MS) cannot remove it before the host reads it.
       const now = new Date();
