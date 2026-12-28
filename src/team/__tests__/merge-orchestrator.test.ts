@@ -691,7 +691,7 @@ describe('commit watcher + auto-merge', () => {
 
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cwd: handle.getState().mergerWorktreePath,
-        args: ['checkout', '--detach', '--force', leaderHeadSha],
+        args: ['checkout', '--detach', '--force', '--no-recurse-submodules', leaderHeadSha],
       }));
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cwd: repoRoot,
@@ -1865,7 +1865,7 @@ describe('leader ref prefix and merger reuse', () => {
       await handle.drainAndStop();
 
       const detach = mocks.calls.filter((c) => c.args[0] === 'checkout' && c.cwd === mergerPath);
-      expect(detach).toEqual([expect.objectContaining({ args: ['checkout', '--force', '--detach'] })]);
+      expect(detach).toEqual([expect.objectContaining({ args: ['checkout', '--force', '--detach', '--no-recurse-submodules'] })]);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
@@ -1891,7 +1891,7 @@ describe('leader ref prefix and merger reuse', () => {
       await handle.drainAndStop();
 
       expect(mocks.calls.filter((c) => c.args[0] === 'checkout' && c.cwd === mergerPath)).toEqual([
-        expect.objectContaining({ args: ['checkout', '--force', '--detach'] }),
+        expect.objectContaining({ args: ['checkout', '--force', '--detach', '--no-recurse-submodules'] }),
       ]);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });

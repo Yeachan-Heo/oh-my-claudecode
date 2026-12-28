@@ -346,6 +346,91 @@ describe('auto-merge leader path settings', () => {
     expect(existsSync(smudgeMarker) && readFileSync(smudgeMarker, 'utf-8')).toContain('ran');
   });
 
+  it('preserves a literal data argument in a filter command while translating the executable', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=literal\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.literal.clean', "grep -v '^.git/local$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.literal.smudge', "cat; printf '%s\\n' .git/local");
+    git(repoRoot, 'config', '--file', policy, 'filter.literal.required', 'true');
+    // Native Git in the leader checkout accepts the literal filter output as a clean file.
+    git(repoRoot, 'checkout', '--force', '--', 'data.txt');
+    expect(spawnSync('git', ['diff', '--quiet', 'HEAD', '--', 'data.txt'], { cwd: repoRoot, stdio: 'pipe' }).status).toBe(0);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:worker.txt`)).toBe('worker');
+  });
+
+  it('translates a shell script operand but preserves a quoted literal argument in filters', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '.git', 'smudge-script'), 'cat\n', { mode: 0o755 });
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=literal\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.literal.clean', "grep -v '^.git/local$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.literal.smudge', "sh .git/smudge-script; printf '%s\\n' '.git/local'");
+    git(repoRoot, 'config', '--file', policy, 'filter.literal.required', 'true');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'worker.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:worker.txt`)).toBe('worker');
+  });
+
+  it('preserves a literal argument in a merge driver while translating its executable', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const argsFile = join(repoRoot, '..', 'merge-driver-args');
+    writeFileSync(join(repoRoot, '.git', 'merge-driver'), [
+      '#!/bin/sh',
+      `printf '%s\\n' "$@" > ${JSON.stringify(argsFile)}`,
+      'cat "$3" > "$2"',
+      'exit 0',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(repoRoot, '.gitattributes'), 'conflict.txt merge=leader\n');
+    writeFileSync(join(repoRoot, 'conflict.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'conflict.txt');
+    git(repoRoot, 'commit', '-m', 'base conflict');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'merge.leader.driver', '.git/merge-driver %O %A %B %L %P .git/local');
+    writeFileSync(join(repoRoot, 'conflict.txt'), 'leader\n');
+    git(repoRoot, 'add', 'conflict.txt');
+    git(repoRoot, 'commit', '-m', 'leader change');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'conflict.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(argsFile, 'utf-8').split('\n').slice(-2)[0]).toBe('.git/local');
+  });
+
   it('replays a branch-conditioned merge driver that names a .git-private executable', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];

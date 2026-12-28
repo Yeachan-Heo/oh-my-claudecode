@@ -664,6 +664,8 @@ export function mergeWorkerBranch(
       ...(target?.mergeConfig ?? []),
       ...(target?.mergeOptions ? [`branch.HEAD.mergeOptions=${target.mergeOptions}`] : []),
     ]);
+    // The merger worktree is a scratch checkout: never let merge or abort recurse into submodules there.
+    if (target) mergeConfig.push('-c', 'submodule.recurse=false');
     let mergeEnv: NodeJS.ProcessEnv = target
       ? { ...process.env, OMC_TEAM_MERGE_TARGET_BRANCH: baseBranch }
       : process.env;
@@ -700,7 +702,9 @@ export function mergeWorkerBranch(
     // Abort only a merge this call started; a refusal before it must not touch a merge the user has in progress
     if (mergeStarted) {
       try {
-        execFileSync('git', ['merge', '--abort'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+        execFileSync('git', [...(target ? ['-c', 'submodule.recurse=false'] : []), 'merge', '--abort'], {
+          cwd: repoRoot, stdio: 'pipe', windowsHide: true
+        });
       } catch { /* may not be in merge state */ }
     }
 
