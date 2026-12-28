@@ -130,6 +130,33 @@ describe('auto-merge leader hooksPath', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it('runs a tracked pre-merge-commit hook added by the worker under an untracked leader hooksPath directory', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, '.hooks'), { recursive: true });
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.hooks');
+    const marker = join(repoRoot, '..', 'incoming-hook.log');
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    mkdirSync(join(worker.worktreePath, '.hooks'), { recursive: true });
+    writeFileSync(join(worker.worktreePath, '.hooks', 'pre-merge-commit'), [
+      '#!/bin/sh',
+      `echo ran >> ${JSON.stringify(marker)}`,
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(worker.worktreePath, 'add', '--', '.hooks/pre-merge-commit');
+    git(worker.worktreePath, 'commit', '-m', 'add pre-merge-commit hook');
+    const sha = fixture.getBranchSha(worker.branch);
+
+    await handle.pollOnce();
+
+    expect(readFileSync(marker, 'utf8')).toBe('ran\n');
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).not.toBe(sha);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
   it('keeps native no-hook behaviour when the leader checkout is a linked worktree', async () => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];

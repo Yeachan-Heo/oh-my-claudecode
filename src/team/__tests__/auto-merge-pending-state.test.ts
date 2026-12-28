@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 import { atomicWriteJson } from '../fs-utils.js';
@@ -111,7 +111,7 @@ describe('auto-merge pending receiver bases', () => {
 
 describe('auto-merge pending checkout confirmation', () => {
   const context = useMergeFixture();
-  const { start, drain, ancestryStatus } = context;
+  const { start, drain, ancestryStatus, events, installGitHook } = context;
   let fixture: typeof context.fixture;
   let config: typeof context.config;
   let persistedPath: string;
@@ -199,5 +199,42 @@ describe('auto-merge pending checkout confirmation', () => {
       pendingFanOut?: { workers?: Record<string, { checkoutRequired?: boolean }> };
     };
     expect(cleared.pendingFanOut?.workers?.[sender.name]?.checkoutRequired).toBe(false);
+  });
+
+  it('promotes an older fan-out base to the confirmed publication tip before retiring it', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(sender.name);
+    await handle.registerWorker(receiver.name);
+    const base = fixture.getBranchSha(leaderBranch);
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits');
+    await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).not.toBe(base);
+
+    // The receiver publishes while the leader checkout moves away, so confirmation is still pending.
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(receiverSha)).toBe(0);
+    expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
+    rmSync(hook, { force: true });
+
+    // Newer receiver work conflicts with the sender publication while confirmation runs.
+    const newer = await fixture.commitFile(receiver.name, 'sender.txt', 'newer receiver work\n');
+    git(repoRoot, 'checkout', leaderBranch);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(receiver.branch)).toBe(newer);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict', worker: receiver.name }));
+
+    // Restoring the leader reset and cleaning the receiver must not replay the retired publication.
+    git(repoRoot, 'reset', '--hard', base);
+    git(receiver.worktreePath, 'checkout', '--', 'README.md');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(ancestryStatus(receiverSha)).toBe(1);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
   });
 });

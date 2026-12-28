@@ -59,7 +59,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
@@ -412,17 +412,29 @@ function leaderTracksPath(cwd: string, path: string): boolean {
   }
 }
 
+function treeTracksPath(cwd: string, tree: string | undefined, path: string): boolean {
+  if (!tree || isAbsolute(path)) return false;
+  const normalized = path.split(/[\\/]+/).filter(part => part && part !== '.').join('/');
+  if (!normalized) return false;
+  try {
+    gitOutput(cwd, 'cat-file', '-e', `${tree}:${normalized}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A relative working-tree config path (attributes, excludes or template). An
  * untracked or ignored file exists only in the leader checkout, so it must be
  * resolved there; a versioned path stays relative so the candidate checkout
  * resolves it (a worker can update a tracked attributes or template file).
  */
-function absoluteLeaderTreePath(cwd: string, path: string): string | undefined {
+function absoluteLeaderTreePath(cwd: string, path: string, incomingTree?: string): string | undefined {
   const privatePath = absoluteLeaderPrivatePath(cwd, path);
   if (privatePath !== undefined) return privatePath;
   const resolved = resolve(cwd, path);
-  if (existsSync(resolved) && !leaderTracksPath(cwd, path)) return resolved;
+  if (existsSync(resolved) && !leaderTracksPath(cwd, path) && !treeTracksPath(cwd, incomingTree, path)) return resolved;
   return undefined;
 }
 
@@ -486,7 +498,7 @@ function shellQuotePath(value: string): string {
  * output redirection may pass printed text on to something that opens it, so
  * there every path counts.
  */
-function commandMentionsLeaderPath(cwd: string, command: string): boolean {
+function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: string): boolean {
   let word = '';
   let started = false;
   let quote = '';
@@ -503,7 +515,7 @@ function commandMentionsLeaderPath(cwd: string, command: string): boolean {
   };
   const check = (): void => {
     if (!started) return;
-    const leaderPath = isLeaderCommandPath(word) && absoluteLeaderTreePath(cwd, word) !== undefined;
+    const leaderPath = isLeaderCommandPath(word) && absoluteLeaderTreePath(cwd, word, incomingTree) !== undefined;
     if (inputRedirection) {
       // The shell opens an input redirection, whatever the program is.
       if (leaderPath) opensPath = true;
@@ -747,7 +759,7 @@ function gitExpandsConfigPath(path: string): boolean {
  * copy as native Git does. A command without such a path stays in the merger,
  * so its tracked scripts come from the candidate checkout.
  */
-function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, mergerRoot: string): string | undefined {
+function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, mergerRoot: string, incomingTree?: string): string | undefined {
   if (!value) return undefined;
   if (kind === 'program-path') {
     const optional = value.startsWith(OPTIONAL_PATH_PREFIX) ? OPTIONAL_PATH_PREFIX : '';
@@ -756,12 +768,12 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
     return `${optional}${resolve(cwd, path)}`;
   }
   if (kind === 'default-key-command') {
-    if (!commandMentionsLeaderPath(cwd, value)) return undefined;
+    if (!commandMentionsLeaderPath(cwd, value, incomingTree)) return undefined;
     const prefix = leaderShellCommandPrefix(cwd);
     return prefix === undefined ? undefined : `${prefix} ${value}`;
   }
   if (kind === 'filter-command' || kind === 'merge-driver') {
-    if (!commandMentionsLeaderPath(cwd, value)) return undefined;
+    if (!commandMentionsLeaderPath(cwd, value, incomingTree)) return undefined;
     let command = value;
     if (kind === 'merge-driver') {
       const relativeMerger = mergerPathRelativeToLeader(cwd, mergerRoot);
@@ -778,7 +790,7 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
   const path = value.slice(optional.length);
   if (!path || isAbsolute(path) || gitExpandsConfigPath(path)) return undefined;
   if (kind === 'hooks-path' || kind === 'tree-path') {
-    const absolute = absoluteLeaderTreePath(cwd, path);
+    const absolute = absoluteLeaderTreePath(cwd, path, incomingTree);
     return absolute === undefined ? undefined : `${optional}${absolute}`;
   }
   // Verification and program settings must never read the worker's copy.
@@ -787,7 +799,7 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
 
 // Detached HEAD skips onbranch includes. Share only merge-related settings
 // in Git's config order, leaving credentials and worktree routing local.
-function readMergeConfig(cwd: string, mergerRoot: string): string[] {
+function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string): string[] {
   let settings: string[];
   try {
     settings = gitOutputRaw(cwd, 'config', '--null', '--get-regexp',
@@ -811,7 +823,7 @@ function readMergeConfig(cwd: string, mergerRoot: string): string[] {
     const keyText = setting.slice(0, separator);
     const kind = leaderPathKind(canonicalConfigKey(keyText), gpgFormat);
     if (!kind) return setting;
-    const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1), mergerRoot);
+    const resolved = leaderConfigPath(cwd, kind, setting.slice(separator + 1), mergerRoot, incomingTree);
     return resolved === undefined ? setting : `${keyText}=${resolved}`;
   });
 }
@@ -1046,7 +1058,7 @@ function quoteGitCommandLineWord(word: string): string {
  * reads the same file native Git reads from the leader. Tracked paths stay
  * relative so the candidate checkout resolves them.
  */
-function leaderMergeOptions(cwd: string, mergeOptions: string): string {
+function leaderMergeOptions(cwd: string, mergeOptions: string, incomingTree?: string): string {
   if (!mergeOptions) return mergeOptions;
   const options = splitGitCommandLine(mergeOptions);
   if (!options) return mergeOptions;
@@ -1054,7 +1066,7 @@ function leaderMergeOptions(cwd: string, mergeOptions: string): string {
   const parsed = parseMergeOptions(options, (name, negated, value) => {
     if (negated || (name !== 'file' && name !== 'F') || value === undefined) return;
     if (!value.text || value.text === '-' || isAbsolute(value.text)) return;
-    const resolved = absoluteLeaderTreePath(cwd, value.text);
+    const resolved = absoluteLeaderTreePath(cwd, value.text, incomingTree);
     if (resolved === undefined) return;
     options[value.tokenIndex] = `${value.prefix}${resolved}`;
     changed = true;
@@ -1144,7 +1156,7 @@ function publicationSignatureRejected(
   workerSha: string,
 ): boolean {
   const context = leaderConfigContext(repoRoot, leaderBranch, detachedFallback);
-  const settings = readMergeConfig(context, detachedFallback);
+  const settings = readMergeConfig(context, detachedFallback, workerSha);
   const mergeOptions = gitConfigValue(context, `branch.${leaderBranch}.mergeOptions`);
   const policy = mergeSignaturePolicy(settings, mergeOptions);
   return policy.verify && !verifyWorkerSignature(context, policy.gpg, workerSha);
@@ -1169,8 +1181,8 @@ function leaderConfigContext(repoRoot: string, leaderBranch: string, detachedFal
   return detachedFallback ?? repoRoot;
 }
 
-function leaderMergeConfig(repoRoot: string, leaderBranch: string, mergerRoot: string, detachedFallback = mergerRoot): string[] {
-  return readMergeConfig(leaderConfigContext(repoRoot, leaderBranch, detachedFallback), mergerRoot);
+function leaderMergeConfig(repoRoot: string, leaderBranch: string, mergerRoot: string, detachedFallback = mergerRoot, incomingTree?: string): string[] {
+  return readMergeConfig(leaderConfigContext(repoRoot, leaderBranch, detachedFallback), mergerRoot, incomingTree);
 }
 
 // Materialize files with the leader's filters without enabling its checkout hooks.
@@ -1456,6 +1468,18 @@ function findGitShell(cwd: string, execPath: string, envPath: string): string | 
       if (statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
     }
   }
+  // Git 2.42+ reports the shell it runs hooks with; older Git lacks the variable.
+  try {
+    const reported = gitOutput(cwd, 'var', 'GIT_SHELL_PATH');
+    if (reported && isAbsolute(reported) && statSync(reported, { throwIfNoEntry: false })?.isFile()
+      && (process.platform !== 'win32' || asciiLowerCase(basename(reported)) === 'sh.exe')) {
+      return reported;
+    }
+  } catch {
+    // Fall back to Git's compiled default below.
+  }
+  // Git compiled on POSIX uses /bin/sh when GIT_SHELL_PATH is unavailable.
+  if (process.platform !== 'win32' && statSync('/bin/sh', { throwIfNoEntry: false })?.isFile()) return '/bin/sh';
   return undefined;
 }
 
@@ -2514,8 +2538,24 @@ export async function startMergeOrchestrator(
     }
     const pending = pendingFanOut.get(entry.workerName);
     const retrying = tips === pending;
-    // On retry, preserve newer bases and leave unrelated tips unknown after restart.
-    if (!retrying || (!entry.baseSha && entry.lastObservedSha === tips.workerSha)) setWorkerBase(entry, tips.workerSha);
+    if (!retrying) {
+      setWorkerBase(entry, tips.workerSha);
+    } else {
+      // An older fan-out can fill a pre-publication base before confirmation.
+      // Promote it to the confirmed tip only while the live worker still contains that tip and the base is older.
+      let promoteBase = false;
+      try {
+        const liveWorkerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+        const workerContainsTip = isAncestor(tips.workerSha, liveWorkerSha);
+        const baseIsOlder = entry.baseSha
+          ? isAncestor(entry.baseSha, tips.workerSha)
+          : entry.lastObservedSha === tips.workerSha;
+        promoteBase = workerContainsTip && baseIsOlder;
+      } catch {
+        promoteBase = false;
+      }
+      if (promoteBase) setWorkerBase(entry, tips.workerSha);
+    }
     entry.consecutiveFailures = 0;
     entry.publicationBlocker = undefined;
     if (retrying && deadline === undefined) {
@@ -2680,7 +2720,7 @@ export async function startMergeOrchestrator(
 
         // The conflict preview reads attributes from the merger worktree.
         const setupContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
-        const setupConfig = readMergeConfig(setupContext, mergerPath);
+        const setupConfig = readMergeConfig(setupContext, mergerPath, workerSha);
         const conversions = conversionArgs(mergerPath, setupConfig);
         let leaderWtBefore: string | undefined;
         try {
@@ -2698,7 +2738,7 @@ export async function startMergeOrchestrator(
 
         // Checkout can run a hook that changes repository config.
         let configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
-        let mergeConfig = readMergeConfig(configContext, mergerPath);
+        let mergeConfig = readMergeConfig(configContext, mergerPath, workerSha);
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
         const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath, mergeConfig);
         if (conflicts.length > 0) {
@@ -2718,12 +2758,13 @@ export async function startMergeOrchestrator(
 
         // The conflict preview and fetch can run hooks that change repository config.
         configContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
-        mergeConfig = readMergeConfig(configContext, mergerPath);
+        mergeConfig = readMergeConfig(configContext, mergerPath, workerSha);
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
         const mergeOptions = leaderMergeOptions(
           configContext,
           gitConfigValue(configContext, `branch.${leaderBranchName}.mergeOptions`),
+          workerSha,
         );
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
@@ -2783,7 +2824,7 @@ export async function startMergeOrchestrator(
 
         // Candidate merge hooks can change repository config before post-merge runs.
         const publicationContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
-        const hookConfig = readMergeConfig(publicationContext, mergerPath);
+        const hookConfig = readMergeConfig(publicationContext, mergerPath, tips.workerSha);
         const verifyBeforePublish = () => publicationSignatureRejected(
           config.repoRoot, leaderBranchName, mergerPath, tips.workerSha,
         );
