@@ -779,6 +779,29 @@ describe('diagnoseFeatureWith', () => {
     expect(findings).toContainEqual(expect.objectContaining({ status: 'ok', message: 'OMC_AGENT_TYPE_DENY: set in settings.json.' }));
   });
 
+  it('does not warn about OMC_RUN_BUDGET_TOKENS from settings.json in active mode, where only the Stop hook reads it', async () => {
+    userSettings({ env: { OMC_RUN_BUDGET_TOKENS: '1000' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: process.env.PATH ?? '', OMC_BUDGET_ENFORCE: 'active' } }),
+      'budget-enforce',
+      ctxWith(),
+    );
+    expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
+    expect(findings).toContainEqual(expect.objectContaining({ status: 'ok', message: 'OMC_RUN_BUDGET_TOKENS: set in settings.json.' }));
+  });
+
+  it('still warns about OMC_RUN_BUDGET_TOKENS from settings.json in hard mode, where a command of the feature runs in a plain shell', async () => {
+    userSettings({ env: { OMC_RUN_BUDGET_TOKENS: '1000' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: process.env.PATH ?? '', OMC_BUDGET_ENFORCE: 'hard' } }),
+      'budget-enforce',
+      ctxWith(),
+    );
+    expect(problems(findings)).toContainEqual(
+      expect.objectContaining({ message: 'OMC_RUN_BUDGET_TOKENS is set in settings.json only; commands in a plain shell do not see it.' }),
+    );
+  });
+
   describe('a manual switch with a variable (OMC_STATE_DIR)', () => {
     const stateDir = feature({
       id: 'state-dir',

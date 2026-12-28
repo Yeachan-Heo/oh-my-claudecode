@@ -253,9 +253,15 @@ function whenHolds(when: NeedWhen, context: NeedContext): boolean {
   return when.not === true ? !holds : holds;
 }
 
+/** Whether a need applies: a need without a condition always does, one with a condition only while the condition holds. */
+function conditionHolds(need: Need, context: NeedContext): boolean {
+  if (need.kind !== 'env' && need.kind !== 'any') return true;
+  return need.when === undefined || whenHolds(need.when, context);
+}
+
 function missingOf(need: Need, context: NeedContext): string[] {
   // A need with a condition is not checked while the condition does not hold.
-  if ((need.kind === 'env' || need.kind === 'any') && need.when !== undefined && !whenHolds(need.when, context)) return [];
+  if (!conditionHolds(need, context)) return [];
   switch (need.kind) {
     case 'program': {
       const found = need.anyOf.some((name) => findOnPath(name, context.processEnv) !== null);
@@ -316,6 +322,16 @@ function missingOf(need: Need, context: NeedContext): string[] {
 /** The sentences of every need that is not met, in the order of `needs`. */
 export function missingNeeds(needs: readonly Need[], context: NeedContext): string[] {
   return needs.flatMap((need) => missingOf(need, context));
+}
+
+/**
+ * The leaf needs that apply under the context: an `any` gives its members, and a need whose condition does not hold is left out with
+ * everything under it, as missingNeeds leaves it out.
+ */
+export function appliedLeaves(needs: readonly Need[], context: NeedContext): Need[] {
+  return needs
+    .filter((need) => conditionHolds(need, context))
+    .flatMap((need) => (need.kind === 'any' ? appliedLeaves(need.of, context) : [need]));
 }
 
 /**

@@ -17,7 +17,7 @@ import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { NOTE as BROWSER_NOTE } from './adapters/browser.js';
 import { readConfigKey } from './config-store.js';
-import { checkResult, envNeedNames, missingNeeds, type NeedContext } from './needs.js';
+import { appliedLeaves, checkResult, envNeedNames, missingNeeds, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, locationOf, type PanelDeps } from './panel.js';
 import { loadedBySettings, readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
 import {
@@ -637,8 +637,10 @@ function valueFindings(run: Run, name: string): Finding[] {
         ),
       ];
     }
-    // A command that the feature's needs run in a plain shell does not see a value that only settings.json holds.
-    const plainShell = run.entry.surface === 'session' && run.entry.needs.flatMap(leafNeeds).some((need) => need.kind === 'command');
+    // A command that the feature's needs run in a plain shell does not see a value that only settings.json holds. A need whose
+    // condition does not hold does not run that command now, so it does not count.
+    const context = needContextOf(run);
+    const plainShell = run.entry.surface === 'session' && appliedLeaves(run.entry.needs, context).some((need) => need.kind === 'command');
     if (found.source === 'settings' && plainShell && !HOOK_ONLY_VALUES.includes(name) && !loadedBySettings(run.deps.registry, name, found.value)) {
       return [
         problem(
