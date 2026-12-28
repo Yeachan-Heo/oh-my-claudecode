@@ -2060,7 +2060,7 @@ export function buildV2TaskInstruction(
         ...publishLines,
         `${completionStep}. On completion (use claim_token from step 1):`,
         `   ${completeTaskCommand}`,
-        `   The result field is required for completion evidence. For broad delegated tasks, include either "Subagent skip reason: <why no nested worker was needed/allowed>" or, only when explicitly allowed by the leader, "Subagent spawn evidence: <child task names/thread ids and integrated findings>".`,
+        `   The result field is required for completion evidence. For broad delegated tasks, include "Subagent skip reason: <why no nested worker was needed/allowed>".`,
         `${completionStep + 1}. On failure (use claim_token from step 1):`,
         `   ${failTaskCommand}`,
         persistentCursor

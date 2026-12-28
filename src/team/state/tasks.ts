@@ -287,11 +287,9 @@ function extractDelegationComplianceEvidence(
     }
   }
 
-  if (plan.skip_allowed_reason_required === true) {
-    const skipMatch = result.match(/^\s*Subagent skip reason:\s*(.+)$/im);
-    if (skipMatch?.[1]?.trim()) {
-      return { status: 'skipped', source: 'terminal_result', detail: skipMatch[1].trim(), recorded_at: new Date().toISOString() };
-    }
+  const skipMatch = result.match(/^\s*Subagent skip reason:\s*(.+)$/im);
+  if (skipMatch?.[1]?.trim()) {
+    return { status: 'skipped', source: 'terminal_result', detail: skipMatch[1].trim(), recorded_at: new Date().toISOString() };
   }
 
   return null;
