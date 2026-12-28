@@ -388,7 +388,14 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       expect(await saveWork(call)).toContain('locked.bin');
     });
 
-    it.each(['Monitor', 'mcp__t__sandbox_run', 'mcp__plugin_oh-my-claudecode_t__sandbox_batch'])('covers %s', async (toolName) => {
+    it.each([
+      'Monitor',
+      'mcp__t__sandbox_run',
+      'mcp__plugin_oh-my-claudecode_t__sandbox_batch',
+      'mcp__plugin_oh-my-claudecode_t__research_exec',
+      'mcp__t__debug',
+      'mcp__t__acp_run',
+    ])('covers %s', async (toolName) => {
       const { dir, call } = dirtyRepo();
       await saveWork({ ...call, toolName });
       expect(listCheckpoints(dir)).toHaveLength(1);
