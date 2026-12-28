@@ -21,7 +21,7 @@ import {
   isProcessIdentityDead,
   publishOwnerEpoch,
 } from '../team-owner-epoch.js';
-import { inspectScaleUpDescendants } from '../runtime-owner-process-tree.js';
+import { inspectScaleUpDescendants } from '../scale-up-descendants.js';
 
 const INSTANCE_ID = '44444444-4444-4444-8444-444444444444';
 

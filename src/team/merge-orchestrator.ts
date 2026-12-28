@@ -158,6 +158,10 @@ const OBJECT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 // GIT_REFLOG_ACTION-controlled (empty leaves just `(start): ...`), so match only the suffix and read the
 // real target from the entry's new SHA. A rewritten branch whose start text cannot be matched fails closed.
 const REBASE_START_ENTRY = /\(start\): checkout /;
+// Git closes an aborted rebase with `rebase (abort): returning to ...`. Only a conclusive abort
+// excludes an attempt's target; an unfinished or malformed log stays conservative.
+const REBASE_ABORT_ENTRY = /\(abort\):/;
+const REBASE_FINISH_ENTRY = /\(finish\):/;
 
 function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -822,10 +826,12 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * The rebase targets Git checked out in the worker worktree after `originalSha` was its tip.
-   * Undefined unless the HEAD reflog is readable and reaches back to originalSha, every recorded
-   * target is an ancestor of the current leader, and a missing start entry leaves originalSha
-   * in the worker tip (a rewrite without a matched start entry stays unknown).
+   * The rebase targets Git checked out in the worker worktree after `originalSha` was its tip,
+   * limited to the current retirement attempt. The scan is anchored to the latest occurrence of
+   * originalSha before the final rebase completion, and attempts that Git conclusively aborted
+   * are excluded. Undefined unless the HEAD reflog is readable and reaches back to originalSha,
+   * every recorded target is an ancestor of the current leader, and a missing start entry leaves
+   * originalSha in the worker tip (a rewrite without a matched start entry stays unknown).
    */
   function provenRebaseTargets(
     worktreePath: string,
@@ -835,12 +841,29 @@ export async function startMergeOrchestrator(
   ): { targets: string[]; allInLeader: boolean } | undefined {
     const entries = readHeadReflog(worktreePath);
     if (!entries || entries.length === 0) return undefined;
-    const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
-    if (boundary < 0) return undefined;
-    const targets: string[] = [];
-    for (let index = boundary; index < entries.length; index += 1) {
-      if (REBASE_START_ENTRY.test(entries[index].message)) targets.push(entries[index].newSha);
+    let finishBoundary = entries.length - 1;
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      if (REBASE_FINISH_ENTRY.test(entries[index].message) || REBASE_ABORT_ENTRY.test(entries[index].message)) {
+        finishBoundary = index;
+        break;
+      }
     }
+    let boundary = -1;
+    for (let index = 0; index <= finishBoundary; index += 1) {
+      const entry = entries[index];
+      if (entry.oldSha === originalSha || entry.newSha === originalSha) boundary = index;
+    }
+    if (boundary < 0) return undefined;
+    const attempts: Array<{ target: string; aborted: boolean }> = [];
+    for (let index = boundary; index <= finishBoundary; index += 1) {
+      const entry = entries[index];
+      if (REBASE_START_ENTRY.test(entry.message)) {
+        attempts.push({ target: entry.newSha, aborted: false });
+      } else if (attempts.length > 0 && REBASE_ABORT_ENTRY.test(entry.message)) {
+        attempts[attempts.length - 1].aborted = true;
+      }
+    }
+    const targets = attempts.filter((attempt) => !attempt.aborted).map((attempt) => attempt.target);
     try {
       if (targets.length === 0 && !isAncestor(originalSha, workerSha)) return undefined;
       let allInLeader = true;

@@ -18,13 +18,20 @@ vi.mock('../runtime-owner-process-tree.js', async (importOriginal) => {
       if (treeMocks.group !== null) return treeMocks.group as ReturnType<typeof actual.inspectServiceOwnerGroup>;
       return actual.inspectServiceOwnerGroup(...args);
     },
-    inspectScaleUpDescendants: (...args: Parameters<typeof actual.inspectScaleUpDescendants>) => {
-      if (treeMocks.descendants !== null) return treeMocks.descendants as ReturnType<typeof actual.inspectScaleUpDescendants>;
-      return actual.inspectScaleUpDescendants(...args);
-    },
     terminateServiceOwnerProcessGroup: async (...args: Parameters<typeof actual.terminateServiceOwnerProcessGroup>) => {
       if (treeMocks.group !== null) return treeMocks.terminateResult;
       return actual.terminateServiceOwnerProcessGroup(...args);
+    },
+  };
+});
+
+vi.mock('../scale-up-descendants.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../scale-up-descendants.js')>();
+  return {
+    ...actual,
+    inspectScaleUpDescendants: (...args: Parameters<typeof actual.inspectScaleUpDescendants>) => {
+      if (treeMocks.descendants !== null) return treeMocks.descendants as ReturnType<typeof actual.inspectScaleUpDescendants>;
+      return actual.inspectScaleUpDescendants(...args);
     },
   };
 });

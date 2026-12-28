@@ -122,7 +122,7 @@ import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
 } from "./team-owner-epoch.js";
-import { SCALE_UP_DESCENDANT_ENV_KEY } from "./runtime-owner-process-tree.js";
+import { SCALE_UP_DESCENDANT_ENV_KEY } from "./scale-up-descendants.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import {
   addToWorkerLaunchFencedCapture,

@@ -57,7 +57,7 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
 });
 
 import { reserveTeamInstance } from '../team-instance.js';
-import { inspectScaleUpDescendants } from '../runtime-owner-process-tree.js';
+import { inspectScaleUpDescendants } from '../scale-up-descendants.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
 import {
   currentProcessStartIdentity,

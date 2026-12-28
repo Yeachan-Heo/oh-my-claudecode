@@ -39,6 +39,30 @@ describe('auto-merge rebase target proof', () => {
     return isAncestor(repoRoot, sha, `refs/heads/${leaderBranch}`);
   }
 
+  function createForeignCommit(repoRoot: string, base: string, fileName: string, content: string): string {
+    const foreignPath = join(repoRoot, '.omc', `foreign-${randomUUID().slice(0, 8)}`);
+    git(repoRoot, 'worktree', 'add', '--detach', foreignPath, base);
+    try {
+      writeFileSync(join(foreignPath, fileName), content);
+      git(foreignPath, 'add', fileName);
+      git(foreignPath, 'commit', '-qm', 'foreign commit');
+      return git(foreignPath, 'rev-parse', 'HEAD');
+    } finally {
+      git(repoRoot, 'worktree', 'remove', '--force', foreignPath);
+    }
+  }
+
+  function abortRebase(worktreePath: string, onto: string): void {
+    let failed = false;
+    try {
+      git(worktreePath, 'rebase', onto);
+    } catch {
+      failed = true;
+    }
+    expect(failed).toBe(true);
+    git(worktreePath, 'rebase', '--abort');
+  }
+
   afterEach(async () => {
     for (const handle of handles) {
       try {
@@ -159,5 +183,142 @@ describe('auto-merge rebase target proof', () => {
     expect(drained.unmerged).toEqual([]);
     expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, leaderL2)).toBe(true);
     expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, rebasedSha)).toBe(true);
+  }, 30_000);
+
+  async function setupFanOut(teamName: string): Promise<{
+    repoRoot: string;
+    instanceId: string;
+    config: OrchestratorConfig;
+    handle: OrchestratorHandle;
+    base: string;
+    worker1Sha: string;
+    worker2Sha: string;
+  }> {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    fixture = await createGitFixture({ workerCount: 2, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    const instanceId = randomUUID();
+    const config: OrchestratorConfig = {
+      teamName,
+      instanceId,
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 5_000,
+    };
+    const handle = await startMergeOrchestrator(config);
+    handles.push(handle);
+    await handle.registerWorker('worker-1', base);
+    await handle.registerWorker('worker-2', base);
+    const worker1Sha = await fixture.commitFile('worker-1', 'worker-1.txt', 'worker one\n');
+    const worker2Sha = await fixture.commitFile('worker-2', 'worker-2.txt', 'worker two\n');
+    return { repoRoot, instanceId, config, handle, base, worker1Sha, worker2Sha };
+  }
+
+  it('merges after an aborted foreign rebase and a successful fan-out rebase', async () => {
+    const teamName = `rebase-abort-foreign-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, handle, worker1Sha, worker2Sha } = await setupFanOut(teamName);
+    const foreign = createForeignCommit(repoRoot, base, 'worker-2.txt', 'foreign conflict\n');
+    abortRebase(fixture.workers[1].worktreePath, foreign);
+    expect(git(fixture.workers[1].worktreePath, 'rev-parse', 'HEAD')).toBe(worker2Sha);
+
+    await handle.pollOnce();
+    let rebasedWorker2Sha = git(repoRoot, 'rev-parse', `refs/heads/${fixture.workers[1].branch}`);
+    if (!isAncestorOfLeader(repoRoot, fixture.leaderBranch, rebasedWorker2Sha)) {
+      await handle.pollOnce();
+      rebasedWorker2Sha = git(repoRoot, 'rev-parse', `refs/heads/${fixture.workers[1].branch}`);
+    }
+    const drained = await handle.drainAndStop();
+    handles = handles.filter((entry) => entry !== handle);
+
+    expect(drained.unmerged).toEqual([]);
+    expect(rebasedWorker2Sha).not.toBe(worker2Sha);
+    expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, worker1Sha)).toBe(true);
+    expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, rebasedWorker2Sha)).toBe(true);
+  }, 30_000);
+
+  it('merges after two aborted rebase attempts in a row', async () => {
+    const teamName = `rebase-two-aborts-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, handle, worker2Sha } = await setupFanOut(teamName);
+    const foreign = createForeignCommit(repoRoot, base, 'worker-2.txt', 'foreign conflict\n');
+    abortRebase(fixture.workers[1].worktreePath, foreign);
+    abortRebase(fixture.workers[1].worktreePath, foreign);
+    expect(git(fixture.workers[1].worktreePath, 'rev-parse', 'HEAD')).toBe(worker2Sha);
+
+    await handle.pollOnce();
+    let rebasedWorker2Sha = git(repoRoot, 'rev-parse', `refs/heads/${fixture.workers[1].branch}`);
+    if (!isAncestorOfLeader(repoRoot, fixture.leaderBranch, rebasedWorker2Sha)) {
+      await handle.pollOnce();
+      rebasedWorker2Sha = git(repoRoot, 'rev-parse', `refs/heads/${fixture.workers[1].branch}`);
+    }
+    const drained = await handle.drainAndStop();
+    handles = handles.filter((entry) => entry !== handle);
+
+    expect(drained.unmerged).toEqual([]);
+    expect(rebasedWorker2Sha).not.toBe(worker2Sha);
+    expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, rebasedWorker2Sha)).toBe(true);
+  }, 30_000);
+
+  it('restores the base when an aborted rebase returns to the same worker tip', async () => {
+    const teamName = `rebase-abort-same-tip-${randomUUID().slice(0, 12)}`;
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    writeFileSync(join(repoRoot, 'leader-advance.txt'), 'leader advance\n');
+    git(repoRoot, 'add', 'leader-advance.txt');
+    git(repoRoot, 'commit', '-qm', 'leader advance');
+    const leader = git(repoRoot, 'rev-parse', 'HEAD');
+    const worker = fixture.workers[0];
+    const originalSha = await fixture.commitFile(worker.name, 'worker.txt', 'worker result\n');
+    const foreign = createForeignCommit(repoRoot, base, 'worker.txt', 'foreign conflict\n');
+    abortRebase(worker.worktreePath, foreign);
+    expect(git(worker.worktreePath, 'rev-parse', 'HEAD')).toBe(originalSha);
+
+    const instanceId = randomUUID();
+    const stateDir = join(repoRoot, '.omc', 'state', 'team', teamName);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'auto-merge-state.json'), JSON.stringify({
+      lastShas: { [worker.name]: originalSha },
+      verified: {
+        instanceId,
+        leaderBranch: fixture.leaderBranch,
+        bases: {},
+        retiredBases: {
+          [worker.name]: {
+            baseSha: base,
+            originalSha,
+            ontoSha: leader,
+            kind: 'rebase',
+          },
+        },
+      },
+    }));
+    const handle = await startMergeOrchestrator({
+      teamName,
+      instanceId,
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 5_000,
+    });
+    handles.push(handle);
+    await handle.registerWorker(worker.name);
+    const drained = await handle.drainAndStop();
+    handles = handles.filter((entry) => entry !== handle);
+
+    expect(drained.unmerged).toEqual([]);
+    expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, originalSha)).toBe(true);
   }, 30_000);
 });

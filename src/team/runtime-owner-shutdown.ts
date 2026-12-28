@@ -4,7 +4,8 @@ import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { atomicWriteJson } from './fs-utils.js';
-import { inspectScaleUpDescendants, inspectServiceOwnerGroup, ownerTeamTreePaths, startIdentityProvesReboot, terminateServiceOwnerProcessGroup } from './runtime-owner-process-tree.js';
+import { inspectScaleUpDescendants, startIdentityProvesReboot } from './scale-up-descendants.js';
+import { inspectServiceOwnerGroup, ownerTeamTreePaths, terminateServiceOwnerProcessGroup } from './runtime-owner-process-tree.js';
 import type { ShutdownOptionsV2, ShutdownTeamV2Result } from './runtime-v2.js';
 import { assertTeamStatePathSafeSync, canonicalTeamStatePath, TeamPaths } from './state-paths.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
@@ -56,12 +57,6 @@ export interface DeadOwnerActiveFenceDecisions {
   detail?: { active_scale_up?: string };
 }
 
-/**
- * Decide which active fences survive a confirmed-dead owner. A scale record is
- * releasable only when the process it names is confirmed gone (or is the dead
- * owner itself); a recovery record only when it belongs to the dead owner's
- * epoch and nonce. Anything else keeps blocking shutdown.
- */
 function isFenceProcessStopped(record: { pid: number; process_started_at: string }): boolean {
   if (startIdentityProvesReboot(record.process_started_at)) return true;
   if (process.platform === 'linux' && isValidStrictProcessStartIdentity(record.process_started_at, 'linux')) {
@@ -116,6 +111,12 @@ function decideScaleUpFence(
   };
 }
 
+/**
+ * Decide which active fences survive a confirmed-dead owner. A scale record is
+ * releasable only when the process it names is confirmed gone (or is the dead
+ * owner itself); a recovery record only when it belongs to the dead owner's
+ * epoch and nonce. Anything else keeps blocking shutdown.
+ */
 export function decideDeadOwnerActiveFences(
   config: Pick<TeamConfig, 'active_recovery' | 'active_scale_down' | 'active_scale_up'>,
   deadOwner: Pick<TeamRuntimeOwnerEpoch, 'epoch' | 'nonce' | 'pid' | 'process_started_at'>,

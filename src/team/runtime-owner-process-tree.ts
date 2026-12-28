@@ -1,10 +1,11 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { captureOwnedProcessGroup, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import { readWindowsProcessTableSync } from '../platform/windows-process-table.js';
+import { readLinuxBootId, readLinuxProcStat, uniquePids } from './scale-up-descendants.js';
 import { teamOmcRoot } from './state-paths.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
 import { sanitizeName } from './tmux-session.js';
@@ -31,30 +32,6 @@ export type ServiceOwnerGroupState =
   | { status: 'ours-running'; pids: number[]; leaderAlive: boolean }
   | { status: 'unknown'; pids?: number[] };
 
-function readLinuxProcStat(pid: number): { state: string; pgid: number; session: number; startTicks: number } | null {
-  const stat = (() => {
-    try {
-      return readFileSync(`/proc/${pid}/stat`, 'utf8');
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ESRCH') return null;
-      throw error;
-    }
-  })();
-  if (stat === null) return null;
-  const close = stat.lastIndexOf(')');
-  if (close < 0) throw new Error('invalid_linux_proc_stat');
-  const fields = stat.slice(close + 2).trim().split(/\s+/);
-  const state = fields[0] ?? '';
-  const pgid = Number(fields[2]);
-  const session = Number(fields[3]);
-  const startTicks = Number(fields[19]);
-  if (!state || !Number.isInteger(pgid) || !Number.isInteger(session) || !Number.isFinite(startTicks)) {
-    throw new Error('invalid_linux_proc_stat');
-  }
-  return { state, pgid, session, startTicks };
-}
-
 function isProcessGroupConfirmedEmpty(groupId: number): boolean {
   try {
     process.kill(-groupId, 0);
@@ -62,121 +39,6 @@ function isProcessGroupConfirmedEmpty(groupId: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ESRCH';
   }
-}
-
-/** Environment entry a scale-up operation puts on its process and that Git/hook descendants inherit. */
-export const SCALE_UP_DESCENDANT_ENV_KEY = 'OMC_TEAM_SCALE_UP_OPERATION';
-
-export type ScaleUpDescendantState =
-  | { status: 'stopped' }
-  | { status: 'alive'; pids: number[] }
-  | { status: 'unknown'; reason: string; pids?: number[] };
-
-function linuxProcOwnedByCurrentUser(pid: number): boolean | null {
-  try {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-    return uid === undefined ? null : statSync(`/proc/${pid}`).uid === uid;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' || code === 'ESRCH' ? false : null;
-  }
-}
-
-/**
- * Inspect surviving descendants of a scale-up operation by the token it inherited in
- * its environment. A killed scaling process leaves its Git and hook children
- * reparented, so PID identity alone cannot prove the operation finished. Linux is
- * the only platform where /proc exposes another process's environment block; other
- * platforms return unknown (never a guessed kill on command-line evidence).
- */
-export function inspectScaleUpDescendants(
-  marker: string,
-  operationStartedAt?: string,
-  operationPid?: number,
-): ScaleUpDescendantState {
-  if (process.platform !== 'linux') {
-    return { status: 'unknown', reason: `scale_up_descendants_unverifiable:${process.platform}` };
-  }
-  if (startIdentityProvesReboot(operationStartedAt ?? '')) return { status: 'stopped' };
-  if (!marker || /[\u0000-\u001f\u007f]/.test(marker)) {
-    return { status: 'unknown', reason: 'scale_up_descendant_marker_invalid' };
-  }
-  const startedTicksMatch = /^linux:(?:[^:]+:)?([1-9]\d*)$/.exec(operationStartedAt ?? '');
-  const minTicks = startedTicksMatch ? Number(startedTicksMatch[1]) : undefined;
-  let entries: string[];
-  try {
-    entries = readdirSync('/proc');
-  } catch {
-    return { status: 'unknown', reason: 'proc_unreadable' };
-  }
-  const expected = `${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`;
-  const alive: number[] = [];
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
-    const pid = Number(entry);
-    // The shutdown process and the scaling process itself are not descendants to wait for.
-    if (pid <= 1 || pid === process.pid || pid === operationPid) continue;
-    let stat: ReturnType<typeof readLinuxProcStat>;
-    try {
-      stat = readLinuxProcStat(pid);
-    } catch {
-      if (linuxProcOwnedByCurrentUser(pid) === false) continue;
-      return { status: 'unknown', pids: [pid], reason: `proc_stat_unreadable:${pid}` };
-    }
-    if (!stat || stat.state === 'Z' || stat.state === 'X') continue;
-    // A descendant cannot have started before the scaling process that spawned it.
-    if (minTicks !== undefined && stat.startTicks < minTicks) continue;
-    let raw: string;
-    try {
-      raw = readFileSync(`/proc/${pid}/environ`, 'utf8');
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ESRCH') continue;
-      // A process exiting between the stat and environ reads can make its
-      // proc entry unreadable; only a still-living unreadable process is unknown.
-      let recheck: ReturnType<typeof readLinuxProcStat>;
-      try {
-        recheck = readLinuxProcStat(pid);
-      } catch {
-        recheck = null;
-      }
-      if (!recheck || recheck.state === 'Z' || recheck.state === 'X' || recheck.startTicks !== stat.startTicks) continue;
-      if (linuxProcOwnedByCurrentUser(pid) === false) continue;
-      // A non-dumpable process (for example a setuid/system daemon) has a root-owned
-      // environ file that cannot belong to a normal same-user Git/hook descendant.
-      try {
-        const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-        if (uid !== undefined && statSync(`/proc/${pid}/environ`).uid !== uid) continue;
-      } catch {
-        // Keep the unknown answer when ownership cannot be read.
-      }
-      return { status: 'unknown', pids: [pid], reason: `proc_environ_unreadable:${pid}` };
-    }
-    if (raw.split('\0').includes(expected)) alive.push(pid);
-  }
-  if (alive.length > 0) return { status: 'alive', pids: uniquePids(alive) };
-  return { status: 'stopped' };
-}
-
-function readLinuxBootId(): string | null {
-  try {
-    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-    return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(bootId) ? bootId : null;
-  } catch {
-    return null;
-  }
-}
-
-/** True only when a strict Linux start identity carries a different boot id than the running kernel. */
-export function startIdentityProvesReboot(processStartedAt: string): boolean {
-  if (process.platform !== 'linux' || !isValidStrictProcessStartIdentity(processStartedAt, 'linux')) return false;
-  const match = /^linux:([^:]+):([1-9]\d*)$/.exec(processStartedAt);
-  const bootId = readLinuxBootId();
-  return match !== null && bootId !== null && match[1] !== bootId;
-}
-
-function uniquePids(pids: number[]): number[] {
-  return Array.from(new Set(pids)).sort((a, b) => a - b);
 }
 
 const execFileAsync = promisify(execFile);
