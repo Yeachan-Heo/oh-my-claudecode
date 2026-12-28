@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import {
   externalWorkerPushGuardEnv,
   installExternalPushGuard,
@@ -168,7 +168,8 @@ describe("external worker push guard", () => {
   it("under the PR flow reads the push URL in the worker's environment and stores no credential of it", () => {
     const f = fixture();
     const config = join(f.root, "leader.gitconfig");
-    writeFileSync(config, `[url "https://user:TOKEN123@example.invalid/"]\n\tpushInsteadOf = ${f.root}/\n`);
+    // git reads a backslash in a value as an escape, so the Windows path is quoted.
+    writeFileSync(config, `[url "https://user:TOKEN123@example.invalid/"]\n\tpushInsteadOf = ${JSON.stringify(f.root + sep)}\n`);
     // The worker's environment drops GIT_CONFIG_GLOBAL, so its git does not see this rewrite of the leader.
     vi.stubEnv("GIT_CONFIG_GLOBAL", config);
     try {
