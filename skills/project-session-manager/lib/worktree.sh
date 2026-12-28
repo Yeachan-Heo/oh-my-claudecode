@@ -170,7 +170,7 @@ psm_disable_worktree_hooks() {
 # Usage: psm_relative_filter <local_repo>
 psm_relative_filter() {
     local local_repo="$1"
-    local entry key value word interp arg i first k rest ch consumed_next
+    local entry key value word interp arg i first k rest ch consumed_next head
     local -a words=()
     while IFS= read -r -d '' entry; do
         [[ "$entry" == *$'\n'* ]] || continue
@@ -181,6 +181,16 @@ psm_relative_filter() {
         for i in "${!words[@]}"; do
             words[i]="${words[i]//[\"\']/}"
         done
+        # Word splitting cannot see the bounds of a quoted argument, so a quoted env or NAME=value command is refused rather than parsed.
+        head="${words[0]//\\/}"
+        if [[ "${head##*/}" == env || "$head" == *=* ]]; then
+            case "$value" in
+                *\'*|*\"*|*\\*)
+                    printf '%s\n' "$key"
+                    return 0
+                    ;;
+            esac
+        fi
         for word in "${words[@]}"; do
             if [[ "$word" == */* && "$word" != /* && "$word" != '~'* ]]; then
                 printf '%s\n' "$key"

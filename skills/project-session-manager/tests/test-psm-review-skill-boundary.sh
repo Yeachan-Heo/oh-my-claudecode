@@ -611,7 +611,7 @@ for command in "env VAR=1 sh /bin/cat" "env -i sh /bin/cat" "env -u FOO -- VAR=1
 done
 
 # Ordinary filters are not refused: the env options before the command are skipped, the command is not an interpreter.
-for command in "git-lfs smudge -- %f" "env --unset=VAR git-lfs smudge -- %f"; do
+for command in "git-lfs smudge -- %f" "git-lfs smudge -- '%f'" "env --unset=VAR git-lfs smudge -- %f"; do
     case_dir="$(new_case "plain-filter-${command// /-}")"
     make_pr_repo "$case_dir"
     git -C "${case_dir}/local" config filter.lfs.smudge "$command"
@@ -639,7 +639,7 @@ out="$(
 assert_equals "empty filter value under set -u: psm_relative_filter returns 1 and does not stop the shell" "rc=1" "$out"
 
 i=0
-for filter_cmd in "env -i sh smudge.sh" "env -u VAR sh smudge.sh" "env -i -u VAR sh smudge.sh"; do
+for filter_cmd in "env -i sh smudge.sh" "env -u VAR sh smudge.sh" "env -i -u VAR sh smudge.sh" "env -C 'sub dir' sh smudge.sh" "env VAR=\"a b\" sh smudge.sh" "VAR=\"a b\" sh smudge.sh" "env -C sub\ dir sh smudge.sh"; do
     i=$((i + 1))
     case_dir="$(new_case "env-option-filter-${i}")"
     make_pr_repo "$case_dir"
