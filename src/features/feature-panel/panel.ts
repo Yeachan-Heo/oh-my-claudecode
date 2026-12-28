@@ -480,6 +480,15 @@ const MANUAL_VALUES: ReadonlyMap<string, (value: string) => ManualVerdict> = new
   ],
   // alias-resolver.ts isWarningOptedOut: exactly 1 hides the warnings.
   ['OMC_ALIAS_WARNINGS_DISABLED', (value) => (value === '1' ? 'on' : 'custom')],
+  // spend-admission.mjs positiveInteger: trimmed digits up to 15 digits; a number above 0 is the ceiling; any other value is rejected.
+  [
+    'OMC_SPEND_CEILING_TOKENS',
+    (value) => {
+      const trimmed = value.trim();
+      if (trimmed === '') return 'off';
+      return /^[0-9]{1,15}$/.test(trimmed) && Number(trimmed) > 0 ? 'on' : 'custom';
+    },
+  ],
 ]);
 
 function resolveManual(sw: ManualSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {

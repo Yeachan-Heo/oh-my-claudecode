@@ -369,6 +369,9 @@ describe('a manual switch whose value the code reads', () => {
     ['OMC_VIDEO_PROVIDER', 'openai', 'custom'],
     ['OMC_ALIAS_WARNINGS_DISABLED', '1', 'on'],
     ['OMC_ALIAS_WARNINGS_DISABLED', '0', 'custom'],
+    ['OMC_SPEND_CEILING_TOKENS', '500000', 'on'],
+    ['OMC_SPEND_CEILING_TOKENS', '0', 'custom'],
+    ['OMC_SPEND_CEILING_TOKENS', 'abc', 'custom'],
     ['OMC_SAMPLE_MANUAL', 'whatever', 'on'],
   ];
 

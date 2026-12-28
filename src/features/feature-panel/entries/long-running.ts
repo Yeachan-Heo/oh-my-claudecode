@@ -385,7 +385,7 @@ const features: FeatureEntry[] = [
     id: 'ultragoal-strict-gate',
     group: 'long-running',
     title: 'Strict ultragoal review gate',
-    summary: 'Plugin only: require reviewer records at the final ultragoal checkpoint; also guards the records file.',
+    summary: 'Require reviewer records at the final ultragoal checkpoint; only the plugin writes and guards those records.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_STRICT_GATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -485,7 +485,7 @@ const features: FeatureEntry[] = [
     id: 'stop-gate-strict-critic',
     group: 'long-running',
     title: 'Strict critic match at Stop',
-    summary: 'Plugin only: count a Codex critic run as the review only when the command is a single plain call.',
+    summary: 'Count a Codex critic run as the review only when the command is a single plain call.',
     switch: { kind: 'env', env: 'OMC_STOP_GATE_STRICT_CRITIC_MATCH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [

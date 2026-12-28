@@ -1077,6 +1077,12 @@ function isAwaitingConfirmation(state) {
   return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < AWAITING_CONFIRMATION_TTL_MS;
 }
 
+// paused_at (written by the autopilot skill before a pause, set to null on resume): a string that Date.parse reads pauses the run.
+// Missing, null or unparsable means not paused.
+function isAutopilotPaused(state) {
+  return typeof state?.paused_at === "string" && !Number.isNaN(Date.parse(state.paused_at));
+}
+
 function getAutopilotPhase(state) {
   const rawPhase = state?.phase ?? state?.current_phase ?? "unspecified";
   return typeof rawPhase === "string" && rawPhase.trim()
@@ -3131,7 +3137,7 @@ async function main() {
     }
 
     if (
-      autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) &&
+      autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) && !isAutopilotPaused(autopilot.state) &&
       (!isStaleState(autopilot.state) || autopilot.state.workflow) &&
       isStateForCurrentProject(autopilot.state, directory, autopilot.isGlobal)
     ) {

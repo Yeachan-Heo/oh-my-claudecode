@@ -771,6 +771,12 @@ function isValidNamedWorkflowState(state, sessionId) {
     : isStructurallyValidNamedWorkflowState(state, sessionId);
 }
 
+// paused_at (written by the autopilot skill before a pause, set to null on resume): a string that Date.parse reads pauses the run.
+// Missing, null or unparsable means not paused.
+function isAutopilotPaused(state) {
+  return typeof state?.paused_at === "string" && !Number.isNaN(Date.parse(state.paused_at));
+}
+
 function isEnforceableAutopilotCancellationTarget(state, directory, isGlobal, hasValidSessionId, sessionId) {
   if (!state?.active || isAwaitingConfirmation(state) || (isStaleState(state) && !hasNamedWorkflowMarkers(state))) return false;
   if (!isStateForCurrentProject(state, directory, isGlobal)) return false;
@@ -1875,7 +1881,7 @@ async function main() {
 
     // Priority 2: Autopilot (high-level orchestration)
     if (
-      autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) &&
+      autopilot.state?.active && !isAwaitingConfirmation(autopilot.state) && !isAutopilotPaused(autopilot.state) &&
       (!isStaleState(autopilot.state) || autopilot.state.workflow) &&
       isStateForCurrentProject(autopilot.state, directory, autopilot.isGlobal)
     ) {

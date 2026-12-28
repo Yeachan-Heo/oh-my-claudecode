@@ -598,7 +598,7 @@ const file: GroupFile = {
       id: 'task-size',
       group: 'planning',
       title: 'Keep heavy modes off for small tasks',
-      summary: 'Plugin only: holds back ralph, autopilot and ralplan for small plain prompts.',
+      summary: 'Plugin only: holds back heavy modes for small plain prompts; short ralph goes to ralplan unless approved.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -908,7 +908,7 @@ const file: GroupFile = {
       summary: 'Autopilot is told to stop after Expansion and ask you; no hook enforces the pause.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.pauseAfterExpansion', on: true, off: false },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'An instruction to the model, not enforced: the Stop hook has no pause and can send the run back to work with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
     },
     {
       kind: 'option',
@@ -918,7 +918,7 @@ const file: GroupFile = {
       summary: 'Autopilot is told to stop after Planning and ask you; no hook enforces the pause.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.pauseAfterPlanning', on: true, off: false },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'An instruction to the model, not enforced: the Stop hook has no pause and can send the run back to work with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
     },
     {
       kind: 'option',

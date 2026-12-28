@@ -304,8 +304,8 @@ describe('diagnoseFeatureWith', () => {
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([reply]) }), 'reply', ctxWith());
     expect(problems(findings)).toEqual([
       expect.objectContaining({
-        message: 'Add a Telegram bot token to the notification settings.',
-        nextStep: 'Add a Telegram bot token to the notification settings.',
+        message: 'Add a Telegram bot token and chat id to the notification settings.',
+        nextStep: 'Add a Telegram bot token and chat id to the notification settings.',
       }),
     ]);
   });

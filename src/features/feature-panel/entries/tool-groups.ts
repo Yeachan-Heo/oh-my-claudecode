@@ -510,11 +510,11 @@ const file: GroupFile = {
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'voice' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'sends-data', when: 'on', text: 'Call audio and transcripts go to the voice provider.' },
+        { kind: 'sends-data', when: 'on', text: 'Call audio and transcripts go to the voice provider; stream mode also sends the callee speech to Deepgram and the agent text to Fish Audio.' },
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Real calls are billed by the phone provider; a realtime call also opens a voice-model session, a fast or stream call runs a claude session, and a classic call with a policy other than none runs claude for its answers.',
+          text: 'Real calls are billed by the phone provider; realtime also bills a voice model, fast and stream run a claude session, stream also bills Deepgram and Fish Audio, and classic with a policy other than none runs claude for its answers.',
         },
       ],
       surface: 'session',

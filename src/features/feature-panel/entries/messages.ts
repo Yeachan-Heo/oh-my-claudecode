@@ -224,7 +224,7 @@ const group: GroupFile = {
       id: 'notify',
       group: 'messages',
       title: 'Session notifications',
-      summary: 'Send a chat notice on session end or idle; questions need events.ask-user-question.enabled at any verbosity.',
+      summary: 'Send a chat notice on session start, end or idle; questions need events.ask-user-question.enabled or verbose.',
       // notifications/index.ts: OMC_NOTIFY === "0" turns every notice off
       switch: { kind: 'env', env: 'OMC_NOTIFY', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'On when notifications.enabled is true in the config file; OMC_NOTIFY=0 turns it off.' },
@@ -896,7 +896,7 @@ const group: GroupFile = {
       effects: [
         { kind: 'costs-money', when: 'on', text: 'Each SMS part is one Messages.json request to Twilio, which bills it.' },
         { kind: 'sends-data', when: 'on', text: 'The message text and the phone numbers are sent to the Twilio API.' },
-        { kind: 'runs-program', when: 'on', text: 'With reply listening on and OMC_SMS_WEBHOOK_URL set, starts a webhook server on OMC_SMS_WEBHOOK_HOST and OMC_SMS_WEBHOOK_PORT (127.0.0.1:8080 by default) for Twilio replies; the development switch OMC_SMS_INSECURE_NO_SIGNATURE=true starts it without the URL, on a loopback host only.' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on and OMC_SMS_WEBHOOK_URL set, starts a webhook server on OMC_SMS_WEBHOOK_HOST and OMC_SMS_WEBHOOK_PORT (127.0.0.1:8080 by default) for Twilio replies; the development switch OMC_SMS_INSECURE_NO_SIGNATURE=true skips the signature check and starts it without the URL, on a loopback host only.' },
       ],
       surface: 'session',
       needs: [

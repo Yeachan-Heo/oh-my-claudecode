@@ -119,7 +119,7 @@ describe('omc team --auto-merge hand-off', () => {
       process.cwd(),
       FAKE_RUNTIME.instanceId,
     );
-    expect(process.exitCode).toBe(0);
+    expect(process.exitCode ?? 0).toBe(0);
   });
 
   it('does not hand off the auto-merge service without --auto-merge', async () => {

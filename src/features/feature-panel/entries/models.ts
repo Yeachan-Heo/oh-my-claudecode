@@ -311,7 +311,7 @@ const features: FeatureEntry[] = [
     id: 'provider-rescue',
     group: 'models',
     title: 'Provider rescue on repeated failures',
-    summary: 'In active mode, a repeatedly failing check is denied, asking for a paid advisor; three denials release it.',
+    summary: 'Active: denies a looping check until a paid advisor is asked or 3 denials; past the advisor limit, for good.',
     switch: {
       kind: 'env',
       env: 'OMC_PROVIDER_RESCUE',

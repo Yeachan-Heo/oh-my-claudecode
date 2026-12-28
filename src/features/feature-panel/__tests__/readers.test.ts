@@ -306,7 +306,7 @@ describe('checks: met, not met, and not checked', () => {
   it('a missing check gives its sentence, and a not-checked one says so', () => {
     writeConfig({});
     expect(missingNeeds([{ kind: 'check', name: 'telegram-token' }], checkCtx({ OMC_SECRETS_HELPER: '1' }))).toEqual([
-      'Not checked by the panel: Add a Telegram bot token to the notification settings.',
+      'Not checked by the panel: Add a Telegram bot token and chat id to the notification settings.',
     ]);
   });
 });
