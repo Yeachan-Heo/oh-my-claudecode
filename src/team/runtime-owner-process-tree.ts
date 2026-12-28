@@ -5,7 +5,9 @@ import { promisify } from 'node:util';
 
 import { captureOwnedProcessGroup, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import { readWindowsProcessTableSync } from '../platform/windows-process-table.js';
+import { teamOmcRoot } from './state-paths.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
+import { sanitizeName } from './tmux-session.js';
 
 interface OwnerGroupMember {
   pid: number;
@@ -109,8 +111,9 @@ export function ownerTeamTreePaths(
   add(cwd);
   add(config?.team_state_root);
   if (config?.name) {
-    add(join(cwd, '.omc', 'team', config.name));
-    add(join(cwd, '.omc', 'team', config.name, 'worktrees'));
+    const teamRoot = join(teamOmcRoot(cwd), 'team', sanitizeName(config.name));
+    add(teamRoot);
+    add(join(teamRoot, 'worktrees'));
   }
   for (const worker of config?.workers ?? []) {
     add(worker.working_dir);
@@ -142,6 +145,31 @@ function windowsCommandLineNamesTeam(commandLine: string, teamPaths: readonly st
     }
   }
   return false;
+}
+
+/** The shutdown process and its ancestors in the table are never the dead owner's hook orphans. */
+function windowsSelfAndAncestorPids(table: Map<number, { ppid: number; startTicks: string | null }>): Set<number> {
+  const pids = new Set<number>([process.pid]);
+  let cursor = process.pid;
+  for (;;) {
+    if (cursor <= 1) break;
+    const row = table.get(cursor);
+    if (!row) break;
+    const parentPid = row.ppid;
+    if (parentPid <= 1 || parentPid === cursor || pids.has(parentPid)) break;
+    const parent = table.get(parentPid);
+    if (!parent) break;
+    if (row.startTicks !== null && parent.startTicks !== null) {
+      try {
+        if (BigInt(parent.startTicks) > BigInt(row.startTicks)) break;
+      } catch {
+        break;
+      }
+    }
+    pids.add(parentPid);
+    cursor = parentPid;
+  }
+  return pids;
 }
 
 function windowsParentLinkIsBroken(table: Map<number, { ppid: number; startTicks: string | null }>, entry: { pid: number; ppid: number; startTicks: string | null }): boolean {
@@ -260,8 +288,10 @@ function readWindowsOwnerTree(
   }
   const orphanPids = new Set<number>();
   if (!rootAlive && teamPaths.length > 0) {
+    const selfAndAncestors = windowsSelfAndAncestorPids(table);
     for (const [candidatePid, entry] of table) {
-      if (candidatePid <= 1 || candidatePid === pid || seen.has(candidatePid)) continue;
+      if (candidatePid <= 1 || candidatePid === pid || seen.has(candidatePid)
+        || selfAndAncestors.has(candidatePid)) continue;
       if (entry.startTicks === null || !/^[1-9]\d*$/.test(entry.startTicks)) continue;
       let ticks: bigint;
       try {
