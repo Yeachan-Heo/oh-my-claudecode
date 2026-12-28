@@ -2826,9 +2826,12 @@ function parameterProgramHit(words) {
 // last part of a word decides it: a variable there is read (`G=/usr/bin/$p` holds what p holds), one in an earlier part is not (`PY="$ROOT/.venv/bin/python"`).
 // A value with neither name holds neither program (`CXX=g++`, `SUDO=""`). One `seen` set serves the whole read, so each variable of the text is read once and
 // the cost is linear in the size of the values; `seen` also stops `CXX="${CXX:-g++}"`.
+// A variable that a trap action sets (UNDECODED, see assignedValues) can hold either program, read as UNDECODED: the action can write it in ways that are not NAME=value words
+// (`printf -v p`, `read p`, `p[0]=git`, a nameref).
 function programReadings(name, assigned, seen = new Set([name])) {
   const readings = new Set();
   for (const value of assigned.get(name)) {
+    if (value === UNDECODED) readings.add(UNDECODED);
     for (const word of value.replace(DIRECTORY_EXPANSION, '').split(VALUE_SPLIT)) {
       const last = word.split(/[\\/]/).pop();
       const match = PATH_VARIABLE.exec(word);
@@ -2865,15 +2868,17 @@ function assignedProgramStages(words, assigned) {
   if (program === null || !assigned.has(program[1])) return [];
   const readings = assignedPrograms(program[1], assigned);
   const rest = words.slice(command.index + 1);
-  const stages = [];
-  if (readings.has('git')) {
-    const invocation = gitInvocation(['git', ...rest]);
-    if (invocation && !invocation.label && PARAMETER_TEXT.test(invocation.subcommand)) stages.push('push');
-  }
-  if (readings.has('gh')) {
-    if (PARAMETER_TEXT.test(ghGroup(['gh', ...rest]) ?? '') || PARAMETER_TEXT.test(ghPrAction(['gh', ...rest]) ?? '')) stages.push('merge');
-  }
-  return stages;
+  const stageAs = {
+    git: () => {
+      const invocation = gitInvocation(['git', ...rest]);
+      return invocation && !invocation.label && PARAMETER_TEXT.test(invocation.subcommand) ? ['push'] : [];
+    },
+    gh: () => (PARAMETER_TEXT.test(ghGroup(['gh', ...rest]) ?? '') || PARAMETER_TEXT.test(ghPrAction(['gh', ...rest]) ?? '') ? ['merge'] : []),
+  };
+  const stages = ['git', 'gh'].filter((name) => readings.has(name)).flatMap((name) => stageAs[name]());
+  if (stages.length > 0 || !readings.has(UNDECODED)) return stages;
+  // Either program: one stage is enough for the call to be refused.
+  return [...stageAs.git(), ...stageAs.gh()].slice(0, 1);
 }
 
 // The assigned-variable stages of a command: those of the call itself, or of each command that a find -exec runs.
