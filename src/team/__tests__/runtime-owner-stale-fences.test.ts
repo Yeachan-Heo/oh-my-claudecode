@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -57,6 +57,7 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
 });
 
 import { reserveTeamInstance } from '../team-instance.js';
+import { inspectScaleUpDescendants } from '../runtime-owner-process-tree.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
 import {
   currentProcessStartIdentity,
@@ -240,6 +241,8 @@ describe('shutdownTeamV2 stale crash fences of a stopped owner', () => {
       fenceProcessStartedAt?: string;
       recoveryOwnerEpoch?: number;
       recoveryOwnerNonce?: string;
+      descendantMarker?: string;
+      fencePhase?: 'reserved' | 'effects' | 'committed' | 'failed';
     } = {},
   ) {
     const tag = fence === 'active_recovery' ? 'rec' : fence === 'active_scale_down' ? 'down' : 'up';
@@ -259,6 +262,7 @@ describe('shutdownTeamV2 stale crash fences of a stopped owner', () => {
       state_revision: 2,
       pid: overrides.fencePid ?? owner.pid,
       process_started_at: overrides.fenceProcessStartedAt ?? owner.process_started_at,
+      ...(overrides.descendantMarker ? { descendant_marker: overrides.descendantMarker } : {}),
       created_at: now,
       updated_at: now,
     };
@@ -286,13 +290,94 @@ describe('shutdownTeamV2 stale crash fences of a stopped owner', () => {
         : {
             active_scale_up: {
               operation_id: 'stale-scale-up',
-              phase: 'effects',
+              phase: overrides.fencePhase ?? 'effects',
               ...fenceFields,
             },
           };
     const configPath = writeOwnerTeamConfig(teamName, owner, active);
     return { teamName, configPath };
   }
+
+  it.skipIf(process.platform !== 'linux')(
+    'keeps the scale-up fence while a killed scaling process leaves a surviving hook, then clears it',
+    async () => {
+      const token = `scale-up-${Date.now().toString(36)}-${teamSequence}`;
+      const started = join(repoDir, `hook-started-${token}`);
+      const finished = join(repoDir, `hook-finished-${token}`);
+      const release = join(repoDir, `hook-release-${token}`);
+      const hook = join(repoDir, '.git', 'hooks', 'post-checkout');
+      writeFileSync(hook, [
+        '#!/bin/sh',
+        `printf 'started\\n' > '${started}'`,
+        `i=0; while [ ! -f '${release}' ] && [ "$i" -lt 300 ]; do sleep 0.05; i=$((i + 1)); done`,
+        `printf 'finished\\n' > '${finished}'`,
+        'exit 0',
+        '',
+      ].join('\n'));
+      chmodSync(hook, 0o755);
+      const worktreePath = join(repoDir, 'scale-worktree');
+      const scaleScript = join(repoDir, 'scale-up-child.cjs');
+      writeFileSync(scaleScript, `
+        require('node:child_process').execFileSync('git',
+          ['worktree', 'add', '--detach', ${JSON.stringify(worktreePath)}, 'HEAD'],
+          { cwd: ${JSON.stringify(repoDir)}, stdio: 'ignore' });
+      `);
+      const scale = spawn(process.execPath, [scaleScript], {
+        env: { ...process.env, OMC_TEAM_SCALE_UP_OPERATION: token },
+        stdio: 'ignore',
+      });
+      if (!scale.pid) throw new Error('scale process did not start');
+      const scalePid = scale.pid;
+      startedPids.push(scalePid);
+      await waitFor(() => existsSync(started));
+      const scaleStart = currentProcessStartIdentity(scalePid);
+      if (!scaleStart) throw new Error('fixture process identity unavailable');
+      const { teamName, configPath } = await seedDeadOwnerWithFence('active_scale_up', {
+        fencePid: scalePid,
+        fenceProcessStartedAt: scaleStart,
+        descendantMarker: token,
+      });
+      try {
+        const scaleExit = new Promise<void>(resolve => scale.once('exit', () => resolve()));
+        process.kill(scalePid, 'SIGKILL');
+        await scaleExit;
+        await waitFor(() => isProcessIdentityDead({ pid: scalePid, process_started_at: scaleStart }));
+        // The unkilled Git/hook descendants still carry the operation marker in their environment.
+        expect(inspectScaleUpDescendants(token, scaleStart).status).toBe('alive');
+        const { shutdownTeamV2 } = await import('../runtime-v2.js');
+        await expect(shutdownTeamV2(teamName, repoDir, {
+          force: true,
+          timeoutMs: 0,
+          instanceId: INSTANCE_ID,
+        })).rejects.toThrow(new RegExp(`shutdown_blocked:active_scale_up:stale-scale-up:scale_up_descendants_alive:`));
+        const persisted = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+        expect(persisted.lifecycle_state).toBe('active');
+        expect(persisted.active_scale_up).toMatchObject({ operation_id: 'stale-scale-up', descendant_marker: token });
+
+        writeFileSync(release, 'release\n');
+        await waitFor(() => existsSync(finished));
+        await waitFor(() => inspectScaleUpDescendants(token, scaleStart).status === 'stopped');
+        await expect(shutdownTeamV2(teamName, repoDir, {
+          force: true,
+          timeoutMs: 0,
+          instanceId: INSTANCE_ID,
+        })).resolves.toEqual({ outcome: 'cleaned' });
+        expect(existsSync(configPath)).toBe(false);
+      } finally {
+        const survivors = inspectScaleUpDescendants(token, scaleStart);
+        if (survivors.status === 'alive') {
+          for (const pid of survivors.pids) {
+            try {
+              process.kill(pid, 'SIGKILL');
+            } catch {
+              // already gone
+            }
+          }
+        }
+      }
+    },
+    20_000,
+  );
 
   it.each(['active_recovery', 'active_scale_down', 'active_scale_up'] as const)(
     'cleans up a dead owner with a stale %s fence once its group is stopped',

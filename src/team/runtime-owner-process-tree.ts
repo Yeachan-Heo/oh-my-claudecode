@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -62,6 +62,99 @@ function isProcessGroupConfirmedEmpty(groupId: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ESRCH';
   }
+}
+
+/** Environment entry a scale-up operation puts on its process and that Git/hook descendants inherit. */
+export const SCALE_UP_DESCENDANT_ENV_KEY = 'OMC_TEAM_SCALE_UP_OPERATION';
+
+export type ScaleUpDescendantState =
+  | { status: 'stopped' }
+  | { status: 'alive'; pids: number[] }
+  | { status: 'unknown'; reason: string; pids?: number[] };
+
+function linuxProcOwnedByCurrentUser(pid: number): boolean | null {
+  try {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+    return uid === undefined ? null : statSync(`/proc/${pid}`).uid === uid;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ESRCH' ? false : null;
+  }
+}
+
+/**
+ * Inspect surviving descendants of a scale-up operation by the token it inherited in
+ * its environment. A killed scaling process leaves its Git and hook children
+ * reparented, so PID identity alone cannot prove the operation finished. Linux is
+ * the only platform where /proc exposes another process's environment block; other
+ * platforms return unknown (never a guessed kill on command-line evidence).
+ */
+export function inspectScaleUpDescendants(
+  marker: string,
+  operationStartedAt?: string,
+  operationPid?: number,
+): ScaleUpDescendantState {
+  if (process.platform !== 'linux') {
+    return { status: 'unknown', reason: `scale_up_descendants_unverifiable:${process.platform}` };
+  }
+  if (!marker || /[\u0000-\u001f\u007f]/.test(marker)) {
+    return { status: 'unknown', reason: 'scale_up_descendant_marker_invalid' };
+  }
+  const startedTicksMatch = /^linux:(?:[^:]+:)?([1-9]\d*)$/.exec(operationStartedAt ?? '');
+  const minTicks = startedTicksMatch ? Number(startedTicksMatch[1]) : undefined;
+  let entries: string[];
+  try {
+    entries = readdirSync('/proc');
+  } catch {
+    return { status: 'unknown', reason: 'proc_unreadable' };
+  }
+  const expected = `${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`;
+  const alive: number[] = [];
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    // The shutdown process and the scaling process itself are not descendants to wait for.
+    if (pid <= 1 || pid === process.pid || pid === operationPid) continue;
+    let stat: ReturnType<typeof readLinuxProcStat>;
+    try {
+      stat = readLinuxProcStat(pid);
+    } catch {
+      if (linuxProcOwnedByCurrentUser(pid) === false) continue;
+      return { status: 'unknown', pids: [pid], reason: `proc_stat_unreadable:${pid}` };
+    }
+    if (!stat || stat.state === 'Z' || stat.state === 'X') continue;
+    // A descendant cannot have started before the scaling process that spawned it.
+    if (minTicks !== undefined && stat.startTicks < minTicks) continue;
+    let raw: string;
+    try {
+      raw = readFileSync(`/proc/${pid}/environ`, 'utf8');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ESRCH') continue;
+      // A process exiting between the stat and environ reads can make its
+      // proc entry unreadable; only a still-living unreadable process is unknown.
+      let recheck: ReturnType<typeof readLinuxProcStat>;
+      try {
+        recheck = readLinuxProcStat(pid);
+      } catch {
+        recheck = null;
+      }
+      if (!recheck || recheck.state === 'Z' || recheck.state === 'X' || recheck.startTicks !== stat.startTicks) continue;
+      if (linuxProcOwnedByCurrentUser(pid) === false) continue;
+      // A non-dumpable process (for example a setuid/system daemon) has a root-owned
+      // environ file that cannot belong to a normal same-user Git/hook descendant.
+      try {
+        const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+        if (uid !== undefined && statSync(`/proc/${pid}/environ`).uid !== uid) continue;
+      } catch {
+        // Keep the unknown answer when ownership cannot be read.
+      }
+      return { status: 'unknown', pids: [pid], reason: `proc_environ_unreadable:${pid}` };
+    }
+    if (raw.split('\0').includes(expected)) alive.push(pid);
+  }
+  if (alive.length > 0) return { status: 'alive', pids: uniquePids(alive) };
+  return { status: 'stopped' };
 }
 
 function readLinuxBootId(): string | null {

@@ -4,7 +4,7 @@ import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { atomicWriteJson } from './fs-utils.js';
-import { inspectServiceOwnerGroup, ownerTeamTreePaths, terminateServiceOwnerProcessGroup } from './runtime-owner-process-tree.js';
+import { inspectScaleUpDescendants, inspectServiceOwnerGroup, ownerTeamTreePaths, terminateServiceOwnerProcessGroup } from './runtime-owner-process-tree.js';
 import type { ShutdownOptionsV2, ShutdownTeamV2Result } from './runtime-v2.js';
 import { assertTeamStatePathSafeSync, canonicalTeamStatePath, TeamPaths } from './state-paths.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
@@ -52,6 +52,8 @@ export interface DeadOwnerActiveFenceDecisions {
   release: { active_recovery: boolean; active_scale_down: boolean; active_scale_up: boolean };
   /** Fences still owned by live work that must keep blocking shutdown. */
   block: { active_recovery: boolean; active_scale_down: boolean; active_scale_up: boolean };
+  /** Why a blocked fence still blocks (used for clear shutdown errors). */
+  detail?: { active_scale_up?: string };
 }
 
 /**
@@ -66,6 +68,7 @@ export function decideDeadOwnerActiveFences(
 ): DeadOwnerActiveFenceDecisions {
   const release = { active_recovery: false, active_scale_down: false, active_scale_up: false };
   const block = { active_recovery: false, active_scale_down: false, active_scale_up: false };
+  const detail: { active_scale_up?: string } = {};
   const recovery = config.active_recovery;
   if (recovery) {
     if (recovery.owner_epoch === deadOwner.epoch && recovery.owner_nonce === deadOwner.nonce) {
@@ -83,10 +86,28 @@ export function decideDeadOwnerActiveFences(
   }
   const scaleUp = config.active_scale_up;
   if (scaleUp) {
-    if (processGone(scaleUp)) release.active_scale_up = true;
-    else if (scaleUp.phase !== 'committed') block.active_scale_up = true;
+    // A killed scaling process can leave reparented Git or hook children behind. Only the
+    // descendants' stopped state can release a fence when this operation recorded a marker.
+    const descendants = scaleUp.descendant_marker
+      ? inspectScaleUpDescendants(scaleUp.descendant_marker, scaleUp.process_started_at, scaleUp.pid)
+      : { status: 'stopped' as const };
+    const descendantDetail = descendants.status === 'alive'
+      ? `scale_up_descendants_alive:${descendants.pids.join(',')}`
+      : descendants.status === 'unknown'
+        ? `scale_up_descendants_unverified:${descendants.reason}`
+        : undefined;
+    if (processGone(scaleUp)) {
+      if (descendants.status === 'stopped') release.active_scale_up = true;
+      else {
+        block.active_scale_up = true;
+        if (descendantDetail) detail.active_scale_up = descendantDetail;
+      }
+    } else if (scaleUp.phase !== 'committed' || descendants.status !== 'stopped') {
+      block.active_scale_up = true;
+      if (descendantDetail) detail.active_scale_up = descendantDetail;
+    }
   }
-  return { release, block };
+  return { release, block, ...(detail.active_scale_up ? { detail: { active_scale_up: detail.active_scale_up } } : {}) };
 }
 
 /**
@@ -153,10 +174,22 @@ export async function retireServiceOwnerGroupUnderLock(
   // The owner and its group are confirmed gone (or its PID now names another
   // boot/process): stale crash fences do not block cleanup, and no signal is sent.
   if (group.status === 'stopped') return true;
+  const scaleUp = config.active_scale_up;
+  const scaleUpDescendants = scaleUp?.descendant_marker
+    ? inspectScaleUpDescendants(scaleUp.descendant_marker, scaleUp.process_started_at, scaleUp.pid)
+    : { status: 'stopped' as const };
+  const scaleUpDescendantDetail = scaleUpDescendants.status === 'alive'
+    ? `scale_up_descendants_alive:${scaleUpDescendants.pids.join(',')}`
+    : scaleUpDescendants.status === 'unknown'
+      ? `scale_up_descendants_unverified:${scaleUpDescendants.reason}`
+      : undefined;
   if (group.leaderAlive) {
     if (config.active_recovery) return 'recovering';
     if (config.active_scale_down
-      || (config.active_scale_up && config.active_scale_up.phase !== 'committed')) {
+      || (scaleUp && (scaleUp.phase !== 'committed' || scaleUpDescendants.status !== 'stopped'))) {
+      if (scaleUp && scaleUpDescendants.status !== 'stopped' && scaleUpDescendantDetail) {
+        throw new Error(`shutdown_blocked:active_scale_up:${scaleUp.operation_id}:${scaleUpDescendantDetail}`);
+      }
       throw new Error('shutdown_request_timeout');
     }
   } else {
@@ -164,6 +197,9 @@ export async function retireServiceOwnerGroupUnderLock(
     // separate processes and foreign recovery attempts still block the group.
     const fences = decideDeadOwnerActiveFences(config, owner);
     if (fences.block.active_recovery) return 'recovering';
+    if (fences.block.active_scale_up && fences.detail?.active_scale_up) {
+      throw new Error(`shutdown_blocked:active_scale_up:${config.active_scale_up?.operation_id ?? 'unknown'}:${fences.detail.active_scale_up}`);
+    }
     if (fences.block.active_scale_down || fences.block.active_scale_up) {
       throw new Error('shutdown_request_timeout');
     }

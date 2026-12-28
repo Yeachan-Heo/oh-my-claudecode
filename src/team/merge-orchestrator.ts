@@ -333,6 +333,20 @@ function gitRevParseHead(repoRoot: string, branch: string): string {
   return sha;
 }
 
+/** True only when Git positively reports `sha` as a missing object (for example pruned by gc). */
+function gitObjectMissing(repoRoot: string, sha: string): boolean {
+  const object = execFileSync('git', ['cat-file', '--batch-check'], {
+    cwd: repoRoot,
+    input: `${sha}\n`,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  }).trim();
+  if (object === `${sha} missing`) return true;
+  if (object.startsWith(`${sha} `)) return false;
+  throw new Error(`Unexpected git cat-file output for ${sha}: ${object}`);
+}
+
 interface HeadReflogEntry {
   oldSha: string;
   newSha: string;
@@ -907,6 +921,7 @@ export async function startMergeOrchestrator(
           return true;
         }
         // The leader rewound or the worker was published and removed: keep the base unknown for good.
+        // An inconclusive Git read throws above and keeps the retired evidence for a later poll.
         entry.retiredBase = undefined;
         if (config.instanceId) persistState();
         return false;
@@ -948,31 +963,43 @@ export async function startMergeOrchestrator(
 
   /**
    * True when the leader reflog shows a commit that contained both the merged worker and the old leader tip,
-   * or when the reflog cannot prove the worker was never published: unreadable, empty (disabled/expired),
-   * or missing the retirement snapshot ontoSha.
+   * or when the reflog cannot prove the worker was never published: empty (disabled/expired), or missing the
+   * retirement snapshot ontoSha. A Git read failure throws so the caller keeps the retired evidence for a
+   * later poll instead of restoring a base on incomplete ancestry evidence.
+   *
+   * A reflog entry whose commit object was pruned (verified with git cat-file, not a read error) cannot prove
+   * publication either. Entries older than the retirement snapshot ontoSha cannot have published this worker
+   * after retirement, so a pruned old tip is normal gc and is skipped. A pruned candidate newer than ontoSha is
+   * real doubt and stays inconclusive (throws) so missing evidence never authorizes restoring the base.
    */
   function workerWasPublishedAndRemoved(evidence: RetiredBaseEvidence, leaderSha: string): boolean {
-    try {
-      const entries = gitOutput(
-        config.repoRoot,
-        'reflog',
-        'show',
-        '--format=%H',
-        `refs/heads/${leaderBranchName}`,
-      ).split('\n').filter(Boolean);
-      if (!entries.includes(evidence.ontoSha)) return true;
-      return entries.some((sha) => {
-        if (sha === leaderSha) return false;
-        try {
-          return isAncestor(evidence.originalSha, sha) && isAncestor(evidence.ontoSha, sha);
-        } catch {
-          return false;
-        }
-      });
-    } catch {
-      // Without a readable reflog we cannot prove the worker was never published and removed.
-      return true;
+    const entries = gitOutput(
+      config.repoRoot,
+      'reflog',
+      'show',
+      '--format=%H',
+      `refs/heads/${leaderBranchName}`,
+    ).split('\n').filter(Boolean);
+    const ontoIndex = entries.lastIndexOf(evidence.ontoSha);
+    if (ontoIndex < 0) return true;
+    for (let index = 0; index < entries.length; index += 1) {
+      const sha = entries[index];
+      if (sha === leaderSha) continue;
+      let matched: boolean;
+      try {
+        matched = isAncestor(evidence.originalSha, sha) && isAncestor(evidence.ontoSha, sha);
+      } catch (error) {
+        const originalMissing = gitObjectMissing(config.repoRoot, evidence.originalSha);
+        const ontoMissing = gitObjectMissing(config.repoRoot, evidence.ontoSha);
+        const entryMissing = gitObjectMissing(config.repoRoot, sha);
+        if (!originalMissing && !ontoMissing && !entryMissing) throw error;
+        if (originalMissing || ontoMissing || index < ontoIndex) throw error;
+        // A pruned older reflog entry cannot prove publication; gc must not block the worker forever.
+        continue;
+      }
+      if (matched) return true;
     }
+    return false;
   }
 
   /** Restore or drop the base retired before a scratch merge once the attempt leaves Git. */
@@ -1126,6 +1153,17 @@ export async function startMergeOrchestrator(
           other.retiredBase = undefined;
         }
         if (resolved.landedOnto) other.rebaseBaseSha = resolved.landedOnto;
+        // With core.logAllRefUpdates=false there is no HEAD reflog to prove the target on later recovery.
+        // Within this process we just rebased and re-read the tips: accept the snapshot only when the leader
+        // did not move and its tip is an ancestor of the rebased branch. Recovery after a restart stays unknown.
+        const headReflog = resolved.base ? undefined : readHeadReflog(wtPath);
+        if (!resolved.base && (!headReflog || headReflog.length === 0)
+            && rebased.leaderSha === tips.leaderSha
+            && isAncestor(tips.leaderSha, rebased.workerSha)) {
+          other.baseSha = tips.leaderSha;
+          other.rebaseBaseSha = tips.leaderSha;
+          other.retiredBase = undefined;
+        }
         observeTip(other, rebased.workerSha);
         other.lastCheckedLeaderSha = undefined;
         // Save only the verified replacement; a failed verification keeps the base retired.

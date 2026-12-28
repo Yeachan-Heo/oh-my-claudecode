@@ -11886,10 +11886,12 @@ async function runShutdownTeamV2(
           throw new Error(
             `shutdown_blocked:active_scale_down:${current.config.active_scale_down.operation_id}`,
           );
-        if (deadOwnerFences.block.active_scale_up && current.config.active_scale_up)
+        if (deadOwnerFences.block.active_scale_up && current.config.active_scale_up) {
+          const detail = deadOwnerFences.detail?.active_scale_up;
           throw new Error(
-            `shutdown_blocked:active_scale_up:${current.config.active_scale_up.operation_id}`,
+            `shutdown_blocked:active_scale_up:${current.config.active_scale_up.operation_id}${detail ? `:${detail}` : ''}`,
           );
+        }
       } else {
         if (current.config.active_recovery)
           throw new Error(

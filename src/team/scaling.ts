@@ -122,6 +122,7 @@ import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
 } from "./team-owner-epoch.js";
+import { SCALE_UP_DESCENDANT_ENV_KEY } from "./runtime-owner-process-tree.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import {
   addToWorkerLaunchFencedCapture,
@@ -490,6 +491,12 @@ export async function scaleUpOwned(
       const processStartedAt = currentProcessStartIdentity();
       if (!processStartedAt)
         return { ok: false, error: "process_start_identity_unavailable" };
+      // Children spawned during the effects phase (Git, hooks) inherit this token so shutdown
+      // can prove them stopped even after this scaling process is killed. Provider launches
+      // build their own allowlisted environment and do not receive it.
+      const previousDescendantMarker = process.env[SCALE_UP_DESCENDANT_ENV_KEY];
+      process.env[SCALE_UP_DESCENDANT_ENV_KEY] = operationId;
+      try {
       const withScaleUpFenceRevision = (
         next: TeamConfig,
         stateRevision: number,
@@ -588,6 +595,7 @@ export async function scaleUpOwned(
                 phase: "reserved" as const,
                 pid: process.pid,
                 process_started_at: processStartedAt,
+                descendant_marker: operationId,
                 state_revision: nextRevision,
                 created_at: new Date().toISOString(),
                 updated_at: new Date().toISOString(),
@@ -1906,6 +1914,10 @@ export async function scaleUpOwned(
         nextWorkerIndex: nextIndex,
         servicesSync,
       };
+      } finally {
+        if (previousDescendantMarker === undefined) delete process.env[SCALE_UP_DESCENDANT_ENV_KEY];
+        else process.env[SCALE_UP_DESCENDANT_ENV_KEY] = previousDescendantMarker;
+      }
     },
   );
 }

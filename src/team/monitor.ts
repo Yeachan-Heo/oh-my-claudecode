@@ -221,6 +221,7 @@ function isScaleUpAttempt(value: unknown): boolean {
   return isRecord(value) && isNonEmptyString(value.operation_id) && ['reserved', 'effects', 'committed', 'failed'].includes(value.phase as string)
     && (value.instance_id === undefined || isValidTeamInstanceId(value.instance_id))
     && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.process_started_at) && isSafeCounter(value.state_revision)
+    && (value.descendant_marker === undefined || (typeof value.descendant_marker === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value.descendant_marker)))
     && isTimestamp(value.created_at) && isTimestamp(value.updated_at)
     && (value.failure_reason === undefined || typeof value.failure_reason === 'string');
 }
@@ -668,7 +669,8 @@ function phaseIndex(phases: readonly string[], phase: unknown): number {
 }
 
 function sameScaleOwner(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
-  return a.operation_id === b.operation_id && a.pid === b.pid && a.process_started_at === b.process_started_at;
+  return a.operation_id === b.operation_id && a.pid === b.pid && a.process_started_at === b.process_started_at
+    && a.descendant_marker === b.descendant_marker;
 }
 
 function sameRecoveryAttempt(a: Record<string, unknown>, b: Record<string, unknown>): boolean {

@@ -303,6 +303,8 @@ export interface TeamScaleUpAttempt {
   phase: 'reserved' | 'effects' | 'committed' | 'failed';
   pid: number;
   process_started_at: string;
+  /** Token inherited by this operation's child processes (Git/hooks) and read from their environment. */
+  descendant_marker?: string;
   state_revision: number;
   created_at: string;
   updated_at: string;
