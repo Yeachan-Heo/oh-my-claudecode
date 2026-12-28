@@ -1185,13 +1185,16 @@ function assigningWords(words) {
 // keeps every value, since the value in effect is not known. The values the text inherits (of the text a shell runs) come first.
 // A text that assigns nothing gets the inherited map itself, so many such commands do not copy it each time.
 function assignedValues(commands, inherited = new Map()) {
-  let assigned = inherited;
-  const assign = (name, values) => {
-    if (assigned === inherited) {
-      if (activeBudget !== null) activeBudget.inherited -= inherited.size * 10;
-      assigned = new Map(inherited);
+  const changed = new Map();
+  const add = (name, value) => {
+    let values = changed.get(name);
+    if (values === undefined) {
+      const known = inherited.get(name) ?? [];
+      // One name can hold many values, so reading them is charged like a copy of the map.
+      if (activeBudget !== null) activeBudget.inherited -= known.length * 10;
+      changed.set(name, (values = new Set(known)));
     }
-    assigned.set(name, values);
+    values.add(value);
   };
   for (const words of commands) {
     for (const word of assigningWords(words)) {
@@ -1199,21 +1202,22 @@ function assignedValues(commands, inherited = new Map()) {
       // NAME+=value appends to the value in effect, and the guard cannot read that value: the environment may set it, and the text may unset it before
       // the append. Composing the append with the values the text gives would be a guess, so the value is stored as unknown (UNDECODED), and the readers
       // of the name refuse it (unreadableConfig, hookConfigLabel).
-      const known = append ? UNDECODED + value : value;
-      // The same assignment read twice (the words of a command, and again through the inherited assignments that hold them) is one value.
-      const values = assigned.get(name) ?? [];
-      if (!values.includes(known)) assign(name, [...values, known]);
+      add(name, append ? UNDECODED + value : value);
     }
   }
   // Whether a handler ran before the git command is not known, so its value is stored as unknown, like an append. The values it names are kept as well:
   // the delivery check reads them for the program a variable may hold (programReadings).
-  const handled = new Map();
   for (const { name, value } of handlerAssignments(commands)) {
-    if (!handled.has(name)) handled.set(name, new Set([UNDECODED]));
-    handled.get(name).add(value);
+    add(name, UNDECODED);
+    add(name, value);
   }
-  for (const [name, values] of handled) assign(name, [...new Set([...(assigned.get(name) ?? []), ...values])]);
-  if (writesConfigSource(commands)) assign(CONFIG_WRITTEN, ['']);
+  if (writesConfigSource(commands)) add(CONFIG_WRITTEN, '');
+  // The same assignment read twice (the words of a command, and again through the inherited assignments that hold them) is one value.
+  const grown = [...changed].filter(([name, values]) => values.size > (inherited.get(name)?.length ?? 0));
+  if (grown.length === 0) return inherited;
+  if (activeBudget !== null) activeBudget.inherited -= inherited.size * 10;
+  const assigned = new Map(inherited);
+  for (const [name, values] of grown) assigned.set(name, [...values]);
   return assigned;
 }
 
@@ -2805,6 +2809,16 @@ function programReadings(name, assigned, seen = new Set([name])) {
   return readings;
 }
 
+// The programs of a variable, read once per map: a line can call one variable many times, and the variable can hold many values.
+const programsOf = new WeakMap();
+function assignedPrograms(name, assigned) {
+  let programs = programsOf.get(assigned);
+  if (programs === undefined) programsOf.set(assigned, (programs = new Map()));
+  let readings = programs.get(name);
+  if (readings === undefined) programs.set(name, (readings = programReadings(name, assigned)));
+  return readings;
+}
+
 // The stages of a call whose program is a variable that the text assigns (`c=git; sub=push; $c $sub origin main`), and whose subcommand, gh group or gh
 // action holds a parameter (PARAMETER_TEXT: `$sub`, `${sub:-push}`, `$a$b`, `"$@"`). The values assigned to the program say which program it is (programReadings).
 // A variable program the text does not assign is not read (`$cmd $args`, `"$PY" x.py merge`): the rule covers the variables of the same text, and the rest
@@ -2814,7 +2828,7 @@ function assignedProgramStages(words, assigned) {
   if (!command || command.label || command.scanner === 'find') return [];
   const program = SINGLE_VARIABLE.exec(words[command.index] ?? '');
   if (program === null || !assigned.has(program[1])) return [];
-  const readings = programReadings(program[1], assigned);
+  const readings = assignedPrograms(program[1], assigned);
   const rest = words.slice(command.index + 1);
   const stages = [];
   if (readings.has('git')) {
