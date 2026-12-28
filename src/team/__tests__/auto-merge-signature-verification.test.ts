@@ -20,6 +20,8 @@ function hasGpg(): boolean {
 const sshSigningAvailable = hasSshKeygen();
 const gpgAvailable = hasGpg();
 
+const gitMergeHelp = spawnSync('git', ['merge', '-h'], { encoding: 'utf-8' }).stdout ?? '';
+
 describe('auto-merge publication signature verification', () => {
   const context = useMergeFixture();
   const { start, events, ancestryStatus, installGitHook } = context;
@@ -257,7 +259,9 @@ describe('auto-merge publication signature verification', () => {
     ['--verify-signatures -qm --no-verify-signatures', false],
     ['--verify-signatures --mess --no-verify-signatures', false],
     ['--verify-signatures --log --no-verify-signatures', true],
-  ])('applies branch merge options set by a hook like Git does: %s', async (options, published) => {
+    // Older Git versions reject this option themselves.
+    ...(gitMergeHelp.includes('compact-summary') ? [['--compact-summary', true] as [string, boolean]] : []),
+  ] as Array<[string, boolean]>)('applies branch merge options set by a hook like Git does: %s', async (options, published) => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
     const value = join(repoRoot, '.git', 'merge-options');

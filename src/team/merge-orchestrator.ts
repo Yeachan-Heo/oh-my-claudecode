@@ -425,7 +425,7 @@ function leaderPathKind(key: string, gpgFormat: string): LeaderPathKind | undefi
   if (key === HOOKS_PATH_KEY) return 'hooks-path';
   if (key === 'core.attributesfile' || key === 'core.excludesfile' || key === 'commit.template') return 'tree-path';
   if (key === 'gpg.ssh.allowedsignersfile' || key === 'gpg.ssh.revocationfile') return 'leader-path';
-  if (key === 'gpg.program' || /^gpg\.(?:[^.]+.)?program$/.test(key)) return 'program-path';
+  if (key === 'gpg.program' || /^gpg\.(?:[^.]+\.)?program$/.test(key)) return 'program-path';
   if (key === 'user.signingkey' && gpgFormat === 'ssh') return 'signing-key';
   if (/^filter\..+\.(?:clean|smudge|process)$/.test(key) || /^merge\..+\.driver$/.test(key)) {
     return 'command-path';
@@ -662,6 +662,7 @@ interface MergeOptionDefinition {
 const MERGE_OPTION_DEFINITIONS: readonly MergeOptionDefinition[] = [
   { name: 'stat', argument: 'none' },
   { name: 'summary', argument: 'none' },
+  { name: 'compact-summary', argument: 'none' },
   { name: 'log', argument: 'optional' },
   { name: 'squash', argument: 'none' },
   { name: 'commit', argument: 'none' },
