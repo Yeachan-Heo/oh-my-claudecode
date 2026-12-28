@@ -143,6 +143,7 @@ function hasNormalClaudeActiveModel() {
   return getActiveModelIds().some(isNormalClaudeModelId);
 }
 function isConfigForceInheritProxyEnv() {
+  if (process.env.OMC_ROUTING_FORCE_INHERIT === 'false') return false;
   return routingForceInheritInConfigFiles() && !hasNormalClaudeActiveModel();
 }
 // A base URL is Anthropic's when its host is anthropic.com or ends in .anthropic.com: the host
