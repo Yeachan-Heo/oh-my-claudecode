@@ -555,8 +555,10 @@ jobs:
         with:
           node-version: '20'
 
+      # A head that predates this script proves nothing, so the hold below applies.
       - name: Decide whether Release Build Freshness proved the generated delta
         id: release-freshness
+        if: hashFiles('scripts/ci/release-artifact-acceptance.mjs') != ''
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
