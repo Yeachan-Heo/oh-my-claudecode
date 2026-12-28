@@ -128,7 +128,7 @@ export interface OrchestratorHandle {
 interface PersistedState {
   lastShas: Record<string, string>;
   baseShas?: Record<string, string>;
-  withdrawnShas?: Record<string, string>;
+  withdrawnShas?: { instanceId?: string; leaderBranch: string; workers: Record<string, string> };
   service?: { generation: number; attemptId: string; instanceId?: string };
   pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
 }
@@ -994,8 +994,16 @@ export async function startMergeOrchestrator(
           }
         }
       }
-      if (saved.withdrawnShas && typeof saved.withdrawnShas === 'object' && !Array.isArray(saved.withdrawnShas)) {
-        for (const [name, sha] of Object.entries(saved.withdrawnShas)) {
+      // A withdrawal fence belongs to one team instance and leader branch, matching pendingFanOut.
+      // With no instanceId configured, absent instanceIds compare equal, but the leader branch must still match.
+      const withdrawn = saved.withdrawnShas;
+      if (withdrawn
+        && withdrawn.leaderBranch === leaderBranchName
+        && withdrawn.instanceId === config.instanceId
+        && withdrawn.workers
+        && typeof withdrawn.workers === 'object'
+        && !Array.isArray(withdrawn.workers)) {
+        for (const [name, sha] of Object.entries(withdrawn.workers)) {
           if (typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) withdrawnTips.set(name, sha);
         }
       }
@@ -1039,7 +1047,9 @@ export async function startMergeOrchestrator(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
       ),
       ...(Object.keys(baseShas).length ? { baseShas } : {}),
-      ...(withdrawnTips.size ? { withdrawnShas: Object.fromEntries(withdrawnTips) } : {}),
+      ...(withdrawnTips.size ? {
+        withdrawnShas: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(withdrawnTips) },
+      } : {}),
       ...(service ? { service } : {}),
       ...(pendingFanOut.size ? {
         pendingFanOut: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(pendingFanOut) },
@@ -1162,6 +1172,22 @@ export async function startMergeOrchestrator(
     return true;
   }
 
+  // Only a successful object lookup confirms absence; any real Git failure answers false and stays blocking.
+  function isMissingObject(sha: string): boolean {
+    try {
+      const object = execFileSync('git', ['cat-file', '--batch-check'], {
+        cwd: config.repoRoot,
+        input: sha + '\n',
+        encoding: 'utf-8',
+        stdio: 'pipe',
+        windowsHide: true,
+      }).trim();
+      return object === sha + ' missing';
+    } catch {
+      return false;
+    }
+  }
+
   function isInheritedTip(entry: WorkerEntry, workerSha: string): boolean {
     const inheritedSha = entry.rebaseBaseSha;
     if (!inheritedSha) return false;
@@ -1169,14 +1195,7 @@ export async function startMergeOrchestrator(
       return isAncestor(workerSha, inheritedSha);
     } catch (err) {
       // A reset to a newly verified base can leave the previous rebase target unreachable.
-      const object = execFileSync('git', ['cat-file', '--batch-check'], {
-        cwd: config.repoRoot,
-        input: inheritedSha + '\n',
-        encoding: 'utf-8',
-        stdio: 'pipe',
-        windowsHide: true,
-      }).trim();
-      if (object !== inheritedSha + ' missing') throw err;
+      if (!isMissingObject(inheritedSha)) throw err;
       entry.rebaseBaseSha = undefined;
       if (entry.baseSha === inheritedSha) entry.baseSha = undefined;
       return false;
@@ -1185,13 +1204,19 @@ export async function startMergeOrchestrator(
 
   // A withdrawal fence blocks every saved base while the worker keeps the withdrawn tip's history.
   // A reset or rebase onto the leader that drops that history clears the fence and recovers.
+  // A pruned withdrawn object can no longer be in the worker history; a real Git failure still blocks.
   function withdrawalDisposition(entry: WorkerEntry, tips: WorkerTips): 'none' | 'recovered' | 'blocked' {
     const withdrawn = withdrawnTips.get(entry.workerName);
     if (!withdrawn) return 'none';
     try {
-      if (!isAncestor(tips.leaderSha, tips.workerSha) || isAncestor(withdrawn, tips.workerSha)) return 'blocked';
+      if (!isAncestor(tips.leaderSha, tips.workerSha)) return 'blocked';
     } catch {
       return 'blocked';
+    }
+    try {
+      if (isAncestor(withdrawn, tips.workerSha)) return 'blocked';
+    } catch {
+      if (!isMissingObject(withdrawn)) return 'blocked';
     }
     withdrawnTips.delete(entry.workerName);
     persistState();
@@ -1990,7 +2015,8 @@ export async function startMergeOrchestrator(
         if (pending.receiverBases) delete pending.receiverBases[workerName];
       }
       const hadBase = workerBaseShas.delete(workerName);
-      if (workers.delete(workerName) || hadBase) persistState();
+      const hadWithdrawn = withdrawnTips.delete(workerName);
+      if (workers.delete(workerName) || hadBase || hadWithdrawn) persistState();
     },
 
     setPaused(value: boolean): void {

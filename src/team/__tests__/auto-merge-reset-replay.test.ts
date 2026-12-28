@@ -157,6 +157,58 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(existsSync(join(repoRoot, 'after-rebase.txt'))).toBe(true);
   });
 
+  it('ignores a withdrawal fence saved by a different team instance', async () => {
+    const { repoRoot } = config;
+    const [, receiver] = fixture.workers;
+    config.instanceId = 'team-instance-old';
+    const { handle, receiverSha, base } = await withdrawReceiverPublication();
+    await drain(handle);
+    const persistedPath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
+    const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as { withdrawnShas?: unknown };
+    expect(persisted.withdrawnShas).toBeDefined();
+
+    config.instanceId = 'team-instance-new';
+    const next = await start();
+    await next.registerWorker(receiver.name, base);
+    await next.registerWorker(fixture.workers[0].name);
+    for (let poll = 0; poll < 6; poll += 1) await next.pollOnce();
+
+    expect(ancestryStatus(receiverSha)).toBe(0);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(true);
+  });
+
+  it('clears a withdrawal fence when the worker is unregistered', async () => {
+    const { repoRoot } = config;
+    const { handle, receiver, receiverSha, base } = await withdrawReceiverPublication();
+    await handle.unregisterWorker(receiver.name);
+    await handle.registerWorker(receiver.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(receiverSha)).toBe(0);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(true);
+  });
+
+  it('clears a withdrawal fence when the withdrawn commit has been pruned and the worker reset onto the leader', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, receiver, receiverSha, leader } = await withdrawReceiverPublication();
+    git(receiver.worktreePath, 'reset', '--hard', leader);
+    const mergerPath = handle.getState().mergerWorktreePath;
+    git(mergerPath, 'checkout', '--force', '--detach', leader);
+    git(repoRoot, 'reflog', 'expire', '--expire=now', '--all');
+    git(receiver.worktreePath, 'reflog', 'expire', '--expire=now', 'HEAD');
+    git(mergerPath, 'reflog', 'expire', '--expire=now', 'HEAD');
+    git(repoRoot, 'gc', '--prune=now');
+    expect(() => git(repoRoot, 'cat-file', '-e', receiverSha)).toThrow();
+
+    const after = await fixture.commitFile(receiver.name, 'after-gc.txt', 'work after gc\n');
+    expect(ancestryStatus(after)).toBe(1);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(after)).toBe(0);
+    expect(existsSync(join(repoRoot, 'after-gc.txt'))).toBe(true);
+    expect(fixture.getBranchSha(leaderBranch)).not.toBe(leader);
+  });
+
   it('publishes work after a restart when the worker was reset to an older base', async () => {
     const { repoRoot, leaderBranch } = config;
     const [sender, receiver] = fixture.workers;
