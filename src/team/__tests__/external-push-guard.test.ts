@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -99,6 +99,19 @@ function guardFor(f: Fixture, ownBranch?: string): NodeJS.ProcessEnv {
   };
 }
 
+// The team runs in the repository, so its state root lies in the fixture and not in the shared home.
+function claudeWorkerEnv(f: Fixture, prFlow: boolean): Record<string, string> {
+  return externalWorkerPushGuardEnv({
+    agentType: "claude",
+    cwd: f.work,
+    teamName: "t",
+    workerName: "w1",
+    worktree: f.work,
+    prFlow,
+    inherited: {},
+  });
+}
+
 function remoteRefs(origin: string): string {
   return git(origin, ["for-each-ref", "--format=%(refname)", "refs/heads"]).stdout;
 }
@@ -122,13 +135,63 @@ describe("external worker push guard", () => {
     expect(remoteRefs(f.origin)).toBe("");
   });
 
-  it("refuses a push to a pushurl that differs from origin under the PR flow", () => {
+  it("under the PR flow pushes to the pushurl the user configured before the worker started", () => {
+    const f = fixture();
+    git(f.work, ["config", "remote.origin.url", "https://example.invalid/repo.git"]);
+    git(f.work, ["config", "remote.origin.pushurl", f.origin]);
+    const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], guardFor(f, OWN));
+    expect(pushed.status, pushed.stderr).toBe(0);
+    expect(remoteRefs(f.origin)).toBe(`refs/heads/${OWN}\n`);
+  });
+
+  it("under the PR flow a worker added later does not take over a pushurl that was changed meanwhile", () => {
     const f = fixture();
     const other = join(f.root, "other.git");
     git(f.root, ["init", "-q", "--bare", other]);
+    claudeWorkerEnv(f, true);
     git(f.work, ["config", "remote.origin.pushurl", other]);
-    const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], guardFor(f, OWN));
+    const env = { ...BASE_ENV, ...claudeWorkerEnv(f, true) };
+    expect(git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], env).status).not.toBe(0);
+    expect(remoteRefs(other)).toBe("");
+  });
+
+  it("under the PR flow a worker added after the user set up origin can publish", () => {
+    const f = fixture();
+    git(f.work, ["remote", "remove", "origin"]);
+    claudeWorkerEnv(f, true);
+    git(f.work, ["remote", "add", "origin", f.origin]);
+    const env = { ...BASE_ENV, ...claudeWorkerEnv(f, true) };
+    const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], env);
+    expect(pushed.status, pushed.stderr).toBe(0);
+  });
+
+  it("under the PR flow reads the push URL in the worker's environment and stores no credential of it", () => {
+    const f = fixture();
+    const config = join(f.root, "leader.gitconfig");
+    writeFileSync(config, `[url "https://user:TOKEN123@example.invalid/"]\n\tpushInsteadOf = ${f.root}/\n`);
+    // The worker's environment drops GIT_CONFIG_GLOBAL, so its git does not see this rewrite of the leader.
+    vi.stubEnv("GIT_CONFIG_GLOBAL", config);
+    try {
+      const env = { ...BASE_ENV, ...claudeWorkerEnv(f, true) };
+      const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], env);
+      expect(pushed.status, pushed.stderr).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    git(f.work, ["config", "remote.origin.pushurl", "https://user:TOKEN123@example.invalid/repo.git"]);
+    guardFor(f, OWN);
+    expect(readFileSync(join(f.guardDir, "pre-push"), "utf8")).not.toContain("TOKEN123");
+  });
+
+  it("refuses a push to a pushurl set after the worker started under the PR flow", () => {
+    const f = fixture();
+    const other = join(f.root, "other.git");
+    git(f.root, ["init", "-q", "--bare", other]);
+    const env = guardFor(f, OWN);
+    git(f.work, ["config", "remote.origin.pushurl", other]);
+    const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], env);
     expect(pushed.status).not.toBe(0);
+    expect(pushed.stderr).toContain(`may push only ${OWN}`);
     expect(remoteRefs(other)).toBe("");
     expect(remoteRefs(f.origin)).toBe("");
   });
@@ -248,19 +311,33 @@ describe("external worker push guard", () => {
     expect(git(f.work, ["config", "--get", "core.hooksPath"]).stdout.trim()).toBe(f.userHooks);
   });
 
-  it("builds no guard for a Claude worker, which has its own PreToolUse guard", () => {
+  it("builds no guard for a Claude worker outside the PR flow", () => {
     const f = fixture();
-    const env = externalWorkerPushGuardEnv({
-      agentType: "claude",
-      cwd: f.root,
-      teamName: "t",
-      workerName: "w1",
-      worktree: f.work,
-      prFlow: true,
-      inherited: {},
-    });
-    expect(env).toEqual({});
+    expect(claudeWorkerEnv(f, false)).toEqual({});
     expect(existsSync(join(f.root, ".omc"))).toBe(false);
+  });
+
+  // The PreToolUse guard reads the text of a command, so it cannot know what these push. git does.
+  it.each([
+    `T='git push origin HEAD:main'; trap "$T" EXIT`,
+    "echo 'git push origin HEAD:main' > push.sh; sh push.sh",
+    `node -e 'require("child_process").execSync("git push origin HEAD:main")'`,
+  ])("under the PR flow stops a Claude worker's push to main from %s", (command) => {
+    const refsAfter = (guarded: boolean): string => {
+      const f = fixture();
+      const env = { ...BASE_ENV, ...(guarded ? claudeWorkerEnv(f, true) : {}) };
+      spawnSync("bash", ["-c", command], { cwd: f.work, env });
+      return remoteRefs(f.origin);
+    };
+    expect(refsAfter(false)).toBe("refs/heads/main\n");
+    expect(refsAfter(true)).toBe("");
+  });
+
+  it("under the PR flow lets a Claude worker publish its own branch", () => {
+    const f = fixture();
+    const env = { ...BASE_ENV, ...claudeWorkerEnv(f, true) };
+    expect(git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], env).status).toBe(0);
+    expect(remoteRefs(f.origin)).toBe(`refs/heads/${OWN}\n`);
   });
 
   it("points an external worker's git at its guard directory, appended after the inherited config", () => {
