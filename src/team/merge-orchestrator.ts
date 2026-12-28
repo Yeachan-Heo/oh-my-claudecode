@@ -645,7 +645,9 @@ function runPostMergeHook(cwd: string, settings: string[]): void {
   };
   try {
     if (process.platform === 'win32') {
-      execFileSync('sh', [hookPath, '0'], { cwd, stdio: 'pipe', windowsHide: true, env });
+      // Git for Windows runs hooks through sh so their shebang decides the interpreter;
+      // passing the path to sh as a script would parse non-shell hooks as shell code.
+      execFileSync('sh', ['-c', '"$0" "$@"', hookPath, '0'], { cwd, stdio: 'pipe', windowsHide: true, env });
     } else {
       execFileSync(hookPath, ['0'], { cwd, stdio: 'pipe', windowsHide: true, env });
     }

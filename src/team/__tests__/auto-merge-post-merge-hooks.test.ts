@@ -433,6 +433,48 @@ describe('auto-merge post-merge hooks', () => {
     expect(readFileSync(hook + '.toplevel', 'utf8').trim()).toBe(mergerPath);
   });
 
+  it.each([
+    ['a non-shell shebang', '#!/usr/bin/env node\nrequire("node:fs").appendFileSync(process.argv[1] + ".calls", "call\\n");\n'],
+    ['no shebang', 'echo call >> "$0.calls"\n'],
+  ])('runs the Windows legacy post-merge fallback for a hook with %s in a path with a space', async (_label, content) => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      const { repoRoot } = config;
+      git(repoRoot, 'checkout', '--detach');
+      const hooks = join(repoRoot, '..', 'hook dir with space');
+      mkdirSync(hooks);
+      const hook = join(hooks, 'post-merge');
+      writeFileSync(hook, content, { mode: 0o755 });
+      git(repoRoot, 'config', 'core.hooksPath', hooks);
+      const handle = await start();
+      await handle.registerWorker('worker-1');
+      const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+      const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).stdout.trim();
+      const shimDir = join(repoRoot, '..', 'old-git-win-shim');
+      mkdirSync(shimDir);
+      writeFileSync(join(shimDir, 'git'), [
+        '#!/bin/sh',
+        `real_git=${JSON.stringify(realGit)}`,
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "hook" ]; then',
+        '    echo "git: \'hook\' is not a git command. See \'git --help\'." >&2',
+        '    exit 1',
+        '  fi',
+        'done',
+        'exec "$real_git" "$@"',
+        '',
+      ].join('\n'), { mode: 0o755 });
+      vi.stubEnv('PATH', `${shimDir}:${process.env.PATH ?? ''}`);
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+
+      await handle.pollOnce();
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(readFileSync(hook + '.calls', 'utf8')).toBe('call\n');
+    } finally {
+      if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+    }
+  });
+
   it('updates a leader checkout created by the ref-only post-merge hook', async () => {
     const { repoRoot, leaderBranch } = config;
     commit(repoRoot, 'counter.txt', '0\n');

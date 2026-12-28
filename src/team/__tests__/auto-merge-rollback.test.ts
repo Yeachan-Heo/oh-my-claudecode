@@ -314,7 +314,7 @@ describe('auto-merge leader rollback', () => {
     const worker = fixture.workers[0];
     const clean = join(repoRoot, '..', 'hook-filter-clean.sh');
     const smudge = join(repoRoot, '..', 'hook-filter-smudge.sh');
-    writeFileSync(clean, "#!/bin/sh\nsed '/^# '/home/bellman/.gajaeway/broker/agent/local/21f2f246-cdc0-47c3-8bcc-338844943217/d''\n", { mode: 0o755 });
+    writeFileSync(clean, "#!/bin/sh\nsed '/^# local:/d'\n", { mode: 0o755 });
     writeFileSync(smudge, "#!/bin/sh\ncat\nprintf '# local:\\n'\n", { mode: 0o755 });
     const base = git(repoRoot, 'rev-parse', 'HEAD');
     git(worker.worktreePath, 'reset', '--hard', base);
@@ -332,6 +332,12 @@ describe('auto-merge leader rollback', () => {
 
     await handle.pollOnce();
 
+    const hashOf = (content: string, ...args: string[]) => execFileSync('git', [
+      'hash-object', ...args, '--stdin',
+    ], { cwd: repoRoot, input: content, encoding: 'utf-8' }).trim();
+    const cleaned = hashOf('candidate\n# local: hook\n', '--path=data.txt');
+    expect(cleaned).toBe(hashOf('candidate\n'));
+    expect(hashOf('candidate\n# local: hook\n')).not.toBe(cleaned);
     expect(readFileSync(join(repoRoot, 'data.txt'), 'utf8')).toBe('candidate\n# local: hook\n');
     expect(git(repoRoot, 'rev-parse', 'HEAD')).toBe(base);
     expect(events()).toContainEqual(expect.objectContaining({
