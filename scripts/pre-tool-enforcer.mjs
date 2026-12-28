@@ -17,7 +17,7 @@ import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { offRecordMarkedSync, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
-import { downscaledReadInput, isDownscaleCandidate } from './lib/png-resize.mjs';
+import { downscaledReadInput, downscaledSourceStateName, isDownscaleCandidate, rememberDownscaledSource } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
 import { CONFLICT_WRITE_TOOL, OFFLOAD_WRITE_TOOL, offloadTargetsOf, offloadWriteRoot, PATCH_UNDO_TOOL, PATCH_WRITE_TOOL, patchTargetsOf, patchWriterRoot } from './lib/patch-targets.mjs';
 import { carefulLabel, freezeVerdict, guardOmcRoot, readGuardState } from './lib/session-guard.mjs';
@@ -143,6 +143,7 @@ function hasNormalClaudeActiveModel() {
   return getActiveModelIds().some(isNormalClaudeModelId);
 }
 function isConfigForceInheritProxyEnv() {
+  if (process.env.OMC_ROUTING_FORCE_INHERIT === 'false') return false;
   return routingForceInheritInConfigFiles() && !hasNormalClaudeActiveModel();
 }
 // A base URL is Anthropic's when its host is anthropic.com or ends in .anthropic.com: the host
@@ -3061,6 +3062,7 @@ function imageDownscaleOf(toolName, toolInput, directory, stateDir, permissionMo
   if (!downscaled) return null;
   const { original: source, from, to } = downscaled;
   return {
+    source,
     updatedInput: downscaled.toolInput,
     note: `[OMC IMAGE DOWNSCALE] ${source} is ${from.width}x${from.height} px; this Read returns a ${to.width}x${to.height} px copy (OMC_IMAGE_DOWNSCALE=1).`,
   };
@@ -5821,7 +5823,21 @@ async function main() {
     const fileClaimNote = await evaluateFileEditClaim(toolName, data, directory, stateDir);
 
     // Image downscale (OMC_IMAGE_DOWNSCALE=1): the Read gets a copy of a large PNG, and the note rides on the output that carries the new input.
-    const downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
+    let downscale = imageDownscaleOf(toolName, data.toolInput || data.tool_input || {}, directory, stateDir, data.permission_mode);
+    if (downscale && SESSION_ID_PATTERN.test(sessionId)) {
+      // Only prompt prerequisites read the record, so it is written only while the session has them. Without it PostToolUse cannot credit a required
+      // picture, so a Read whose source cannot be recorded keeps the original.
+      try {
+        const options = { omcRoot: dirname(stateDir) };
+        const { sessionScopedPath: prerequisitesPath } = await resolveSessionStatePathsForHook(directory, 'prompt-prerequisites', sessionId, options);
+        if (existsSync(prerequisitesPath)) {
+          const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(data.tool_use_id || data.toolUseId), sessionId, options);
+          rememberDownscaledSource(sessionScopedPath, downscale.updatedInput.file_path, downscale.source);
+        }
+      } catch {
+        downscale = null;
+      }
+    }
     if (downscale) {
       updatedToolInput = downscale.updatedInput;
       updatedInputNote = downscale.note;

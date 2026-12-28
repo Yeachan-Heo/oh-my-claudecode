@@ -257,7 +257,8 @@ Parse `{{ARGUMENTS}}` to determine:
    psm_review_skill_guard 4 || exit 4
 
    psm_review_context() {
-     worktree_path="$HOME/.psm/worktrees/$project_alias/pr-$pr_number"
+     psm_init > /dev/null || return 1
+     worktree_path="$(psm_get_worktree_root)/$project_alias/pr-$pr_number"
      local created=0
 
      # Stop when the worktree already exists: it may hold the user's work. Only a worktree
@@ -291,21 +292,13 @@ Parse `{{ARGUMENTS}}` to determine:
      done
 
      cd "$local_path" || return 1
-     git fetch origin "pull/$pr_number/head:pr-$pr_number-review" || return 1
+     # psm_create_pr_worktree fetches the PR head, excludes PSM's files, refuses a relative git filter and a tracked .psm/,
+     # and turns off the PR-tree hooks of the worktree it adds. skip_deps 1 keeps the source node_modules out of it.
      # With the precheck on, the fetched head must be the commit it assessed. Replace <head_sha> with the value printed in step 2.
-     if [[ "$OMC_PSM_PR_PRECHECK" == 1 ]]; then
-       [[ "$(git rev-parse "pr-$pr_number-review^{commit}")" == "<head_sha>" ]] || { echo "PR head moved after the precheck: stop the review"; exit 1; }
-     fi
-     psm_exclude_psm_files "$local_path" || return 1
-     # As in psm_create_pr_worktree: the add runs without the PR tree's hooks, then the worktree gets its own
-     # core.hooksPath=/dev/null. A worktree whose hooks cannot be turned off is discarded.
-     git -c core.hooksPath=/dev/null worktree add "$worktree_path" "pr-$pr_number-review" || return 1
+     local assessed_sha=""
+     if [[ "$OMC_PSM_PR_PRECHECK" == 1 ]]; then assessed_sha="<head_sha>"; fi
+     psm_create_pr_worktree "$local_path" "$project_alias" "$pr_number" "$head_branch" "$assessed_sha" 1 || return 1
      created=1
-     if ! psm_disable_worktree_hooks "$local_path" "$worktree_path"; then
-       psm_discard_new_worktree "$local_path" "$worktree_path" >/dev/null 2>&1 || echo "Could not remove $worktree_path; delete it by hand"
-       echo "error|review refused: could not turn off the PR-tree hooks in the review worktree"
-       return 1
-     fi
 
      psm_write_worktree_file "$worktree_path" .psm-session.json \
        jq -n \
@@ -346,8 +339,11 @@ Parse `{{ARGUMENTS}}` to determine:
    <!-- psm-review-tmux -->
    ```bash
    PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/config.sh"
    source "$PSM_SKILL_DIR/lib/review-trust.sh"
    psm_review_skill_guard 7 || exit 4
+   psm_init > /dev/null || exit 1
+   worktree_path="$(psm_get_worktree_root)/$project_alias/pr-$pr_number"
    tmux new-session -d -s "psm_${project_alias}_pr-$pr_number" -c "$worktree_path"
    ```
 
@@ -355,16 +351,18 @@ Parse `{{ARGUMENTS}}` to determine:
    <!-- psm-review-send -->
    ```bash
    PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/config.sh"
    source "$PSM_SKILL_DIR/lib/tmux.sh"
    source "$PSM_SKILL_DIR/lib/review-trust.sh"
    psm_review_skill_guard 8 || exit 4
+   psm_init > /dev/null || exit 1
 
    psm_send_review_prompt() {
      if [[ ! "$pr_number" =~ ^[0-9]+$ ]]; then
        echo "error|invalid PR number: $pr_number"
        return 1
      fi
-     local worktree_path="$HOME/.psm/worktrees/$project_alias/pr-$pr_number"
+     local worktree_path="$(psm_get_worktree_root)/$project_alias/pr-$pr_number"
      if [[ ! -f "$worktree_path/.psm-session.json" ]]; then
        echo "error|missing $worktree_path/.psm-session.json"
        return 1
@@ -383,11 +381,13 @@ Parse `{{ARGUMENTS}}` to determine:
    Session ready!
 
      ID: omc:pr-123
-     Worktree: ~/.psm/worktrees/omc/pr-123
+     Worktree: <worktree root>/omc/pr-123
      Tmux: psm_omc_pr-123
 
    To attach: tmux attach -t psm_omc_pr-123   (or: psm attach omc:pr-123)
    ```
+
+   `<worktree root>` is the configured one: `psm_get_worktree_root` prints it (`defaults.worktree_root` in `~/.psm/projects.json`, `~/.psm/worktrees` when unset). Print the path it gives, the same one steps 4, 7 and 8 use.
 
 ### Subcommand: `fix <ref>`
 

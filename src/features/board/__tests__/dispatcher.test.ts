@@ -484,6 +484,9 @@ setInterval(() => {}, 1000);
     const pidFile = join(dir, 'leftover.pid');
     writeFakeClaude(String.raw`
 require('node:child_process').spawn('sh', ['-c', 'echo $$ > leftover.pid; exec sleep 30'], { stdio: 'ignore' }).unref();
+const pidWritten = setInterval(() => {
+  if (fs.existsSync('leftover.pid') && fs.readFileSync('leftover.pid', 'utf8').trim() !== '') clearInterval(pidWritten);
+}, 10);
 `);
     await openBoard(dir).addTask({ subject: 'leaves a process', description: '' });
     try {
@@ -493,7 +496,8 @@ require('node:child_process').spawn('sh', ['-c', 'echo $$ > leftover.pid; exec s
     } finally {
       if (existsSync(pidFile)) {
         try {
-          process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL');
+          const pid = Number(readFileSync(pidFile, 'utf8'));
+          if (pid > 0) process.kill(pid, 'SIGKILL');
         } catch {
           // The process has already ended.
         }
@@ -521,6 +525,9 @@ setInterval(() => {}, 1000);
     const pidFile = join(dir, 'grandchild.pid');
     writeFakeClaude(String.raw`
 require('node:child_process').spawn('sh', ['-c', 'echo $$ > grandchild.pid; exec sleep 600'], { stdio: ['ignore', 'inherit', 'ignore'] }).unref();
+const pidWritten = setInterval(() => {
+  if (fs.existsSync('grandchild.pid') && fs.readFileSync('grandchild.pid', 'utf8').trim() !== '') clearInterval(pidWritten);
+}, 10);
 `);
     const board = openBoard(dir);
     await board.addTask({ subject: 'leaves a child', description: '' });
@@ -532,7 +539,8 @@ require('node:child_process').spawn('sh', ['-c', 'echo $$ > grandchild.pid; exec
     } finally {
       if (existsSync(pidFile)) {
         try {
-          process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL');
+          const pid = Number(readFileSync(pidFile, 'utf8'));
+          if (pid > 0) process.kill(pid, 'SIGKILL');
         } catch {
           // The child has already ended.
         }

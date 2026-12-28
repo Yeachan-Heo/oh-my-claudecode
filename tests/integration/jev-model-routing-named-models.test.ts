@@ -499,6 +499,14 @@ describe("pre-tool-enforcer.mjs: Jev model-routing for calls that name a model (
       expect(requests).toHaveLength(1);
     }, 15000);
 
+    it("OMC_ROUTING_FORCE_INHERIT=false wins over routing.forceInherit true in the config file: no provider, Jev's answer is applied", async () => {
+      mkdirSync(join(cwd, "claude"), { recursive: true });
+      writeFileSync(join(cwd, "claude", ".omc-config.json"), JSON.stringify({ routing: { forceInherit: true } }));
+      const input = agentInput({ model: "fable" });
+      expect(await routedInput(input, { ...NAMED, OMC_ROUTING_FORCE_INHERIT: "false" })).toEqual({ ...input.tool_input, model: "sonnet", effort: "medium" });
+      expect(requests).toHaveLength(1);
+    }, 15000);
+
     it("forceInherit with a mapping the provider accepts: the alias is set", async () => {
       const routed = await routedInput(call(), {
         ...NAMED,

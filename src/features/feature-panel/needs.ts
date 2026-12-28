@@ -139,12 +139,13 @@ function visionResult(env: NodeJS.ProcessEnv): CheckResult {
   const chosen = chosenProfileName(doc, env);
   const input = chosen === null ? undefined : doc.profiles[chosen];
   if (input === null || typeof input !== 'object') return { met: null, text: PROFILE_CONFIG_TEXT };
-  // loadProfile rejects a profile without `extends` that has no model id for opus or sonnet, so such a file is not judged here.
+  // loadProfile rejects a profile that has no model id for opus or sonnet, with or without `extends`: requireFields runs after the
+  // catalog merge, and the merge adds no id (applyCatalogExtends). So such a file is not judged here.
   const tiers = (input as { models?: unknown }).models;
   const idOf = (tier: 'opus' | 'sonnet'): unknown =>
     tiers !== null && typeof tiers === 'object' ? (tiers as Record<string, { id?: unknown } | undefined>)[tier]?.id : undefined;
   const hasTierIds = typeof idOf('opus') === 'string' && typeof idOf('sonnet') === 'string';
-  if ((input as { extends?: unknown }).extends === undefined && !hasTierIds) return { met: null, text: PROFILE_CONFIG_TEXT };
+  if (!hasTierIds) return { met: null, text: PROFILE_CONFIG_TEXT };
   const extra = (input as { extraModels?: unknown }).extraModels;
   const entries = extra !== null && typeof extra === 'object' ? Object.entries(extra as Record<string, unknown>) : [];
   const visionModels = entries
