@@ -166,6 +166,14 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 30_000);
 
+  it.each(['git x;', 'HOME=/x git x;'])('refuses a reset in time after 2,000 times %s next to a trap action that assigns 8,000 variables', (call) => {
+    const action = Array.from({ length: 8_000 }, (_, index) => `X${index}=;`).join('');
+    const command = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=x; trap '${action}' EXIT; ${call.repeat(2_000)} git reset --hard`;
+    const started = Date.now();
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 30_000);
+
   it.each([
     ['a here-document that is only data', 'cat', 0],
     ['a here-document the action sources', '. /dev/stdin', 2],

@@ -1136,10 +1136,29 @@ function setsSource(words) {
   return command.executable === 'git' && includesSource(words, command.index);
 }
 
+// The derived maps below are kept by the map they come from: a map does not change after assignedValues returns it.
 // The variables of one simple command: the text's, plus CONFIG_WRITTEN when the command sets a config source of its own. The other commands of the text
 // read the text's variables only.
+const sourceAssigned = new WeakMap();
+const configKeysOf = new WeakMap();
 function ownAssigned(words, assigned) {
-  return assigned.has(CONFIG_WRITTEN) || !setsSource(words) ? assigned : new Map(assigned).set(CONFIG_WRITTEN, ['']);
+  if (assigned.has(CONFIG_WRITTEN) || !setsSource(words)) return assigned;
+  let own = sourceAssigned.get(assigned);
+  if (own === undefined) sourceAssigned.set(assigned, (own = new Map(assigned).set(CONFIG_WRITTEN, [''])));
+  return own;
+}
+
+// Each GIT_CONFIG_KEY_n the variables hold, as [n, keys]. A line reads its variables for every git command, so they are searched once per map.
+function configKeys(assigned) {
+  let found = configKeysOf.get(assigned);
+  if (found === undefined) {
+    found = [...assigned].flatMap(([name, keys]) => {
+      const number = /^GIT_CONFIG_KEY_(\d+)$/.exec(name)?.[1];
+      return number === undefined ? [] : [[number, keys]];
+    });
+    configKeysOf.set(assigned, found);
+  }
+  return found;
 }
 
 // The words of a simple command that assign a variable: the NAME=value words before its command word (a prefix, or the words env reads), every NAME=value
@@ -1259,9 +1278,7 @@ function aliasValues(invocation, assigned) {
       if (eq !== -1) define(env.slice(0, eq), assigned.get(env.slice(eq + 1)) ?? [null]);
     }
   }
-  for (const [name, keys] of assigned) {
-    const number = /^GIT_CONFIG_KEY_(\d+)$/.exec(name)?.[1];
-    if (number === undefined) continue;
+  for (const [number, keys] of configKeys(assigned)) {
     for (const key of keys) for (const value of assigned.get(`GIT_CONFIG_VALUE_${number}`) ?? []) define(key, [value]);
   }
   // GIT_CONFIG_PARAMETERS is the list of -c settings that git exports to the commands it runs (configParameterItems).
@@ -1301,9 +1318,7 @@ function unreadableConfig(invocation, assigned) {
     if (eq === -1 || unreadableName(text.slice(0, eq))) return true;
     if (env !== undefined && (assigned.get(env.slice(eq + 1)) ?? []).some(unknownValue)) return true;
   }
-  for (const [name, keys] of assigned) {
-    const number = /^GIT_CONFIG_KEY_(\d+)$/.exec(name)?.[1];
-    if (number === undefined) continue;
+  for (const [number, keys] of configKeys(assigned)) {
     const values = assigned.get(`GIT_CONFIG_VALUE_${number}`);
     if (keys.some(unreadableName) || values === undefined || values.some(unknownValue)) return true;
   }
@@ -1777,9 +1792,7 @@ function hookConfigLabel(invocation, assigned) {
   for (const { setting, env } of invocation.configs) {
     if (hooksPathName(settingName(setting ?? env))) return LABELS.hookConfig;
   }
-  for (const [name, keys] of assigned) {
-    if (/^GIT_CONFIG_KEY_\d+$/.test(name) && keys.some(hooksPathName)) return LABELS.hookConfig;
-  }
+  if (configKeys(assigned).some(([, keys]) => keys.some(hooksPathName))) return LABELS.hookConfig;
   for (const value of assigned.get('GIT_CONFIG_PARAMETERS') ?? []) {
     const items = configParameterItems(value);
     if (items === null) {
