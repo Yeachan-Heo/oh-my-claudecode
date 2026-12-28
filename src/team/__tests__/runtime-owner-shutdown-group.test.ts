@@ -226,7 +226,7 @@ describe('service owner shutdown verifies the detached process group', () => {
     20_000,
   );
 
-  it('fails closed for a dead owner without a strict service-owner identity', async () => {
+  it('allows local cleanup for a dead owner without a strict identity when its group is empty', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-no-strict-'));
     dirs.push(cwd);
     seedServiceTeam(cwd);
@@ -242,9 +242,8 @@ describe('service owner shutdown verifies the detached process group', () => {
     writeFileSync(configPath, JSON.stringify({ ...persisted, runtime_owner_epoch: owner }));
     const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
     const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
-    // A dead PID with a live process group cannot be verified without the strict token.
-    await expect(requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)())
-      .rejects.toThrow('shutdown_request_timeout');
-    expect(retryLocally).not.toHaveBeenCalled();
+    const result = await requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)();
+    expect(result).toEqual({ outcome: 'cleaned' });
+    expect(retryLocally).toHaveBeenCalledTimes(1);
   });
 });

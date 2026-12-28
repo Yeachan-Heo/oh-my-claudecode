@@ -1,0 +1,379 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  mkdirSync,
+  mkdtempSync as createTempDir,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  createRecoveryOwnerClient,
+  isServiceOwnerGroupConfirmedStopped,
+  requestOwnerShutdown,
+} from '../runtime-owner-client.js';
+import { canonicalRecoveryPayloadHash, reserveRecoveryRequest } from '../recovery-request-store.js';
+import { createTeamInstanceBinding } from '../team-instance.js';
+import { absPath, TeamPaths } from '../state-paths.js';
+import {
+  currentProcessStartIdentity,
+  currentStrictProcessStartIdentity,
+  isProcessIdentityDead,
+  isValidProcessStartIdentity,
+  publishOwnerEpoch,
+} from '../team-owner-epoch.js';
+
+const INSTANCE_ID = '33333333-3333-4333-8333-333333333333';
+const TEAM = 'owner-group-recovery-team';
+
+let previousHome: string | undefined;
+let previousUserProfile: string | undefined;
+let previousOmcStateDir: string | undefined;
+
+beforeEach(() => {
+  previousHome = process.env.HOME;
+  previousUserProfile = process.env.USERPROFILE;
+  previousOmcStateDir = process.env.OMC_STATE_DIR;
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = previousUserProfile;
+  if (previousOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = previousOmcStateDir;
+});
+
+function mkdtempSync(prefix: string): string {
+  const root = createTempDir(prefix);
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
+  delete process.env.OMC_STATE_DIR;
+  return root;
+}
+
+function seedInstanceReservation(cwd: string, teamName = TEAM): void {
+  const binding = createTeamInstanceBinding({ teamName, cwd, instanceId: INSTANCE_ID });
+  const reservationPath = absPath(cwd, TeamPaths.teamInstanceReservation(binding.workspace_hash, teamName));
+  mkdirSync(join(reservationPath, '..'), { recursive: true });
+  const now = new Date().toISOString();
+  const processStartedAt = currentProcessStartIdentity();
+  if (!processStartedAt) throw new Error('fixture process identity unavailable');
+  writeFileSync(reservationPath, JSON.stringify({
+    schema_version: 1,
+    kind: 'team-instance-reservation',
+    instance_id: binding.instance_id,
+    team_name: binding.team_name,
+    cwd: binding.cwd,
+    workspace_hash: binding.workspace_hash,
+    state_root: binding.state_root,
+    phase: 'active',
+    owner: { pid: process.pid, process_started_at: processStartedAt, nonce: 'fixture-owner' },
+    reservation_path: reservationPath,
+    lifecycle_lock_path: absPath(cwd, TeamPaths.recoveryLifecycleLock(binding.workspace_hash, teamName)),
+    created_at: now,
+    updated_at: now,
+  }));
+}
+
+function seedServiceTeam(cwd: string, teamName = TEAM, owner?: Record<string, unknown>): void {
+  seedInstanceReservation(cwd, teamName);
+  const now = new Date().toISOString();
+  const configPath = absPath(cwd, TeamPaths.config(teamName));
+  const manifestPath = absPath(cwd, TeamPaths.manifest(teamName));
+  mkdirSync(join(configPath, '..'), { recursive: true });
+  writeFileSync(configPath, JSON.stringify({
+    name: teamName,
+    instance_id: INSTANCE_ID,
+    task: 'owner group recovery',
+    agent_type: 'claude',
+    worker_launch_mode: 'interactive',
+    worker_count: 0,
+    max_workers: 20,
+    workers: [],
+    created_at: now,
+    tmux_session: `${teamName}:0`,
+    next_task_id: 1,
+    state_revision: 1,
+    lifecycle_state: 'active',
+    ...(owner ? { runtime_owner_epoch: owner } : {}),
+    service_descriptor: {
+      schema_version: 1,
+      service_generation: 1,
+      service_attempt_id: 'launch',
+      workspace_root: cwd,
+      leader_branch: 'feature',
+      auto_merge_enabled: true,
+      cadence_policy: 'worker-auto-commit-v1',
+    },
+  }));
+  writeFileSync(manifestPath, JSON.stringify({ schema_version: 2, instance_id: INSTANCE_ID }));
+}
+
+function writeOwnerIntoConfig(cwd: string, teamName: string, owner: unknown): void {
+  const configPath = absPath(cwd, TeamPaths.config(teamName));
+  const persisted = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+  writeFileSync(configPath, JSON.stringify({ ...persisted, runtime_owner_epoch: owner }));
+}
+
+function buildDeadIdentity(format: (value: string) => string): string {
+  const current = currentProcessStartIdentity();
+  if (!current) throw new Error('fixture process identity unavailable');
+  const dead = format(current);
+  if (!isValidProcessStartIdentity(dead) || isProcessIdentityDead({ pid: 2_147_483_647, process_started_at: dead }) !== true) {
+    throw new Error(`fixture dead identity invalid: ${dead}`);
+  }
+  return dead;
+}
+
+function bumpTicks(identity: string): string {
+  const linux = /^linux:(\d+)$/.exec(identity);
+  if (linux) return `linux:${Number(linux[1]) + 1}`;
+  const win32 = /^win32:(\d+)$/.exec(identity);
+  if (win32) return `win32:${Number(win32[1]) + 1}`;
+  const darwin = /^darwin:(\d+):(\d+)$/.exec(identity);
+  if (darwin) {
+    const micros = Number(darwin[2]);
+    return micros >= 999_999
+      ? `darwin:${Number(darwin[1]) + 1}:1`
+      : `darwin:${darwin[1]}:${micros + 1}`;
+  }
+  return `${identity}-different`;
+}
+
+function bumpStrict(identity: string): string {
+  const linux = /^linux:([^:]+):(\d+)$/.exec(identity);
+  if (linux) return `linux:${linux[1]}:${Number(linux[2]) + 1}`;
+  return bumpTicks(identity);
+}
+
+function spawnLiveChild(): ChildProcess {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  if (!child.pid) throw new Error('child process did not start');
+  return child;
+}
+
+async function stopChild(child: ChildProcess | undefined): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // already gone
+  }
+  await new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, 2_000);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+async function spawnOrphanGroupMember(): Promise<{ leaderPid: number; memberPid: number; cleanup: () => Promise<void> }> {
+  const script = `
+    const { spawn } = require('node:child_process');
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    process.stdout.write(String(child.pid));
+    child.unref();
+    setTimeout(() => process.exit(0), 50);
+  `;
+  const leader = spawn(process.execPath, ['-e', script], {
+    detached: true, stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (!leader.pid) throw new Error('detached leader did not start');
+  const leaderPid = leader.pid;
+  let output = '';
+  leader.stdout?.setEncoding('utf8');
+  leader.stdout?.on('data', chunk => { output += String(chunk); });
+  await new Promise<void>((resolve, reject) => {
+    leader.once('error', reject);
+    leader.once('exit', () => resolve());
+  });
+  const memberPid = Number(output.trim());
+  if (!Number.isInteger(memberPid) || memberPid <= 0) {
+    try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* best effort */ }
+    throw new Error(`orphan group member pid missing: ${output}`);
+  }
+  return {
+    leaderPid,
+    memberPid,
+    cleanup: async () => {
+      try { process.kill(memberPid, 'SIGKILL'); } catch { /* already gone */ }
+      try { process.kill(-leaderPid, 'SIGKILL'); } catch { /* already gone */ }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    },
+  };
+}
+
+describe('service owner group classification and recovery', () => {
+  const dirs: string[] = [];
+  const children: ChildProcess[] = [];
+  const memberCleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    for (const stop of memberCleanups.splice(0)) await stop();
+    for (const child of children.splice(0)) await stopChild(child);
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
+    'treats a reused PID as stopped, sends no signal, and allows cleanup',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-reused-pid-'));
+      dirs.push(cwd);
+      seedServiceTeam(cwd);
+      const child = spawnLiveChild();
+      children.push(child);
+      const liveStart = currentProcessStartIdentity(child.pid!);
+      const liveStrict = currentStrictProcessStartIdentity(child.pid!);
+      if (!liveStart || !liveStrict) throw new Error('fixture live identity unavailable');
+      const owner = publishOwnerEpoch(cwd, TEAM, 1, {
+        pid: child.pid!,
+        processStartedAt: bumpTicks(liveStart),
+        serviceOwnerStartedAt: bumpStrict(liveStrict),
+        nonce: 'reused-owner',
+      });
+      writeOwnerIntoConfig(cwd, TEAM, owner);
+      expect(isServiceOwnerGroupConfirmedStopped(child.pid!, owner.process_started_at, owner.service_owner_started_at)).toBe(true);
+      const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+      const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+      await expect(requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)())
+        .resolves.toEqual({ outcome: 'cleaned' });
+      expect(retryLocally).toHaveBeenCalledTimes(1);
+      expect(() => process.kill(child.pid!, 0)).not.toThrow();
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'treats a different boot id in the strict identity as stopped and sends no signal',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-different-boot-'));
+      dirs.push(cwd);
+      seedServiceTeam(cwd);
+      const child = spawnLiveChild();
+      children.push(child);
+      const liveStart = currentProcessStartIdentity(child.pid!);
+      const liveStrict = currentStrictProcessStartIdentity(child.pid!);
+      if (!liveStart || !liveStrict) throw new Error('fixture live identity unavailable');
+      const otherBootStrict = liveStrict.replace(
+        /^linux:([^:]+):/,
+        'linux:00000000-0000-0000-0000-000000000000:',
+      );
+      const owner = publishOwnerEpoch(cwd, TEAM, 1, {
+        pid: child.pid!,
+        processStartedAt: bumpTicks(liveStart),
+        serviceOwnerStartedAt: otherBootStrict,
+        nonce: 'other-boot-owner',
+      });
+      writeOwnerIntoConfig(cwd, TEAM, owner);
+      expect(isServiceOwnerGroupConfirmedStopped(child.pid!, owner.process_started_at, owner.service_owner_started_at)).toBe(true);
+      const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+      const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+      await expect(requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)())
+        .resolves.toEqual({ outcome: 'cleaned' });
+      expect(retryLocally).toHaveBeenCalledTimes(1);
+      expect(() => process.kill(child.pid!, 0)).not.toThrow();
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'refuses unproven group members with their pids and sends no signal when strict identity is missing',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-missing-strict-members-'));
+      dirs.push(cwd);
+      seedServiceTeam(cwd);
+      const group = await spawnOrphanGroupMember();
+      memberCleanups.push(group.cleanup);
+      const start = buildDeadIdentity(identity => bumpTicks(identity));
+      const owner = publishOwnerEpoch(cwd, TEAM, 1, {
+        pid: group.leaderPid,
+        processStartedAt: start,
+        nonce: 'unproven-group-owner',
+      });
+      writeOwnerIntoConfig(cwd, TEAM, owner);
+      expect(isServiceOwnerGroupConfirmedStopped(group.leaderPid, start)).toBe(false);
+      const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+      const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+      await expect(requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)())
+        .rejects.toThrow(new RegExp(`runtime_owner_group_unverified:pids=.*${group.memberPid}`));
+      expect(retryLocally).not.toHaveBeenCalled();
+      expect(() => process.kill(group.memberPid, 0)).not.toThrow();
+    },
+  );
+
+  it('classifies a positively dead owner as stopped on mocked win32 without process-group data', () => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      expect(isServiceOwnerGroupConfirmedStopped(2_147_483_647, 'win32:999999')).toBe(true);
+    } finally {
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  });
+
+  it('unblocks persistent recovery admission when a dead owner PID was reused', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-recovery-reused-'));
+    dirs.push(cwd);
+    seedServiceTeam(cwd);
+    const child = spawnLiveChild();
+    children.push(child);
+    const liveStart = currentProcessStartIdentity(child.pid!);
+    const liveStrict = currentStrictProcessStartIdentity(child.pid!);
+    if (!liveStart || !liveStrict) throw new Error('fixture live identity unavailable');
+    publishOwnerEpoch(cwd, TEAM, 1, {
+      pid: child.pid!,
+      processStartedAt: bumpTicks(liveStart),
+      serviceOwnerStartedAt: bumpStrict(liveStrict),
+      nonce: 'reused-recovery-owner',
+    });
+    const requestId = `reused-recovery-${randomUUID()}`;
+    const recoveryId = `reused-recovery-id-${randomUUID()}`;
+    const payload = {
+      operation: 'recover-worker' as const,
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'),
+      teamName: TEAM,
+      workerName: 'worker-1',
+      instanceId: INSTANCE_ID,
+    };
+    reserveRecoveryRequest(cwd, requestId, payload, recoveryId);
+    const intentPath = absPath(cwd, TeamPaths.recoveryIntent(TEAM, recoveryId));
+    mkdirSync(join(intentPath, '..'), { recursive: true });
+    writeFileSync(intentPath, JSON.stringify({
+      schema_version: 1,
+      kind: 'recover-worker',
+      request_id: requestId,
+      recovery_id: recoveryId,
+      operation: payload.operation,
+      workspace_hash: payload.workspaceHash,
+      payload_hash: canonicalRecoveryPayloadHash(payload),
+      team_name: TEAM,
+      worker_name: 'worker-1',
+      instance_id: INSTANCE_ID,
+      created_at: new Date().toISOString(),
+    }));
+    const bootstrapOwner = vi.fn(async () => false);
+    const client = createRecoveryOwnerClient(vi.fn(), {
+      persistentOwnerBootstrap: true,
+      minTimeoutMs: 100,
+      maxTimeoutMs: 100,
+      pollIntervalMs: 10,
+      bootstrapOwner,
+    });
+    await client.recoverDeadWorker({
+      teamName: TEAM,
+      cwd,
+      workerName: 'worker-1',
+      requestId,
+      instanceId: INSTANCE_ID,
+      timeoutMs: 100,
+    });
+    expect(bootstrapOwner).toHaveBeenCalledTimes(1);
+  });
+});

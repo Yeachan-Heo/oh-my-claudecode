@@ -31,6 +31,7 @@ import {
   currentStrictProcessStartIdentity,
   observeProcessIdentity,
   isProcessIdentityDead,
+  isValidProcessStartIdentity,
   isValidStrictProcessStartIdentity,
   readLatestOwnerEpoch,
 } from './team-owner-epoch.js';
@@ -328,8 +329,7 @@ function hasLiveOrUnknownBootstrapCandidate(
       ownRequest ? input : { ...input, requestId: value.request_id, workerName: value.worker_name },
       ownRequest ? recoveryId : value.recovery_id,
       expectedEpoch, value.nonce, value.pid, value.process_started_at, predecessor)
-      || !isProcessIdentityDead({ pid: value.pid, process_started_at: value.process_started_at })
-      || !isServiceOwnerGroupConfirmedStopped(value.pid, value.process_started_at)) return true;
+      || inspectServiceOwnerGroup(value.pid, value.process_started_at).status !== 'stopped') return true;
   }
   return false;
 }
@@ -475,10 +475,10 @@ function ownerAvailability(cwd: string, teamName: string): OwnerAvailability {
   let owner;
   try { owner = readLatestOwnerEpoch(cwd, teamName); } catch { return 'unknown'; }
   if (!owner) return 'missing';
-  if (isProcessIdentityDead(owner)) {
-    return isServiceOwnerGroupConfirmedStopped(owner.pid, owner.process_started_at, owner.service_owner_started_at)
-      ? 'dead' : 'unknown';
-  }
+  const group = inspectServiceOwnerGroup(owner.pid, owner.process_started_at, owner.service_owner_started_at);
+  if (group.status === 'stopped') return 'dead';
+  if (group.status === 'ours-running') return group.leaderAlive ? 'live' : 'unknown';
+  if (isProcessIdentityDead(owner)) return 'unknown';
   try {
     process.kill(owner.pid, 0);
     return currentProcessStartIdentity(owner.pid) === owner.process_started_at ? 'live' : 'unknown';
@@ -578,7 +578,7 @@ export async function startServiceOwner(
       const strictStartedAt = publishedOwner?.service_owner_started_at ?? childStrictStartedAt;
       let termination: ServiceOwnerGroupTermination | 'identity-unavailable' = 'unknown';
       try {
-        termination = startedAt && strictStartedAt
+        termination = startedAt
           ? await terminateServiceOwnerProcessGroup(pid, startedAt, strictStartedAt)
           : 'identity-unavailable';
       } catch {
@@ -635,8 +635,7 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
       try { predecessor = readLatestOwnerEpoch(input.cwd, input.teamName); } catch { return null; }
       const reservation = readRecoveryRequestReservation(input.cwd, input.requestId);
       if (priorEpoch !== (predecessor?.epoch ?? null)
-        || (predecessor && (!isProcessIdentityDead(predecessor)
-          || !isServiceOwnerGroupConfirmedStopped(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at)))
+        || (predecessor && inspectServiceOwnerGroup(predecessor.pid, predecessor.process_started_at, predecessor.service_owner_started_at).status !== 'stopped')
         || !reservation || reservation.kind !== 'reservation' || reservation.recovery_id.length === 0
         || reservation.team_name !== input.teamName || reservation.worker_name !== input.workerName
         || reservation.instance_id.toLowerCase() !== normalizeRecoveryInstanceId(input.instanceId)) return null;
@@ -934,18 +933,6 @@ function readShutdownMessage(cwd: string, path: string): ShutdownMessage | null 
   return JSON.parse(readFileSync(path, 'utf8')) as ShutdownMessage;
 }
 
-function ownerProcessGroupId(pid: number): number | undefined {
-  try {
-    const out = execFileSync('ps', ['-p', String(pid), '-o', 'pgid='], {
-      encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true,
-    }).trim();
-    const group = Number(out);
-    return Number.isInteger(group) && group > 0 ? group : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 interface OwnerGroupMember {
   pid: number;
   session: number;
@@ -956,6 +943,17 @@ type OwnerGroupInspection =
   | { status: 'stopped' }
   | { status: 'alive'; members: OwnerGroupMember[] }
   | { status: 'unknown' };
+
+/**
+ * The detached owner has a single source of truth for whether its process group is gone,
+ * still ours and running, or cannot be proven either way. `stopped` authorizes continuing
+ * cleanup without sending a signal; `ours-running` authorizes stopping our own group;
+ * `unknown` must fail closed (and names any processes that remain unproven).
+ */
+export type ServiceOwnerGroupState =
+  | { status: 'stopped' }
+  | { status: 'ours-running'; pids: number[]; leaderAlive: boolean }
+  | { status: 'unknown'; pids?: number[] };
 
 function readLinuxProcStat(pid: number): { state: string; pgid: number; session: number; startTicks: number } | null {
   try {
@@ -976,6 +974,19 @@ function readLinuxProcStat(pid: number): { state: string; pgid: number; session:
   }
 }
 
+function readLinuxBootId(): string | null {
+  try {
+    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(bootId) ? bootId : null;
+  } catch {
+    return null;
+  }
+}
+
+function uniquePids(pids: number[]): number[] {
+  return Array.from(new Set(pids)).sort((a, b) => a - b);
+}
+
 function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
   if (!Number.isInteger(groupId) || groupId <= 1) return { status: 'unknown' };
   if (process.platform === 'linux') {
@@ -992,7 +1003,10 @@ function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
       try {
         stat = readLinuxProcStat(Number(entry));
       } catch {
-        return { status: 'unknown' };
+        // A single unreadable /proc entry (hidepid, or an exiting process) must not
+        // make every inspection unknown on an ordinary system. Processes that can
+        // belong to our owner's detached group are owned by the same user and readable.
+        continue;
       }
       if (!stat || stat.pgid !== groupId) continue;
       // An unreaped zombie keeps the group visible even after all work has stopped.
@@ -1003,20 +1017,23 @@ function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
   }
   if (process.platform === 'darwin') {
     try {
-      const listing = execFileSync('ps', ['-ax', '-o', 'pid=,pgid=,sess=,stat='], {
+      // macOS `ps` reports its session column as a kernel session pointer (or 0), not a session id.
+      // Group membership comes from pgid. XNU forkproc() refuses a PID while it is still
+      // in pghash or the session table, so a live process at a reused PID cannot hide
+      // an older group that shares the id.
+      const listing = execFileSync('ps', ['-ax', '-o', 'pid=,pgid=,stat='], {
         encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true,
       });
       const members: OwnerGroupMember[] = [];
       for (const line of listing.split('\n')) {
         const fields = line.trim().split(/\s+/);
-        if (fields.length < 4) continue;
+        if (fields.length < 3) continue;
         const pid = Number(fields[0]);
         const pgid = Number(fields[1]);
-        const session = Number(fields[2]);
-        const state = fields[3] ?? '';
-        if (pgid !== groupId) continue;
+        const state = fields[2] ?? '';
+        if (!Number.isInteger(pid) || pid <= 0 || pgid !== groupId) continue;
         if (state.startsWith('Z') || state.startsWith('X')) continue;
-        members.push({ pid, session, startTicks: 0 });
+        members.push({ pid, session: groupId, startTicks: 0 });
       }
       return members.length > 0 ? { status: 'alive', members } : { status: 'stopped' };
     } catch {
@@ -1026,78 +1043,170 @@ function inspectOwnerGroup(groupId: number): OwnerGroupInspection {
   return { status: 'unknown' };
 }
 
-/** The detached owner runs in its own session: members keep pgid=sid=pid after the leader exits. */
-function ownerGroupMembershipMatches(groupId: number, strictStartedAt: string, members: OwnerGroupMember[]): boolean {
-  if (process.platform === 'linux') {
-    const match = /^linux:([^:]+):([1-9]\d*)$/.exec(strictStartedAt);
-    if (!match) return false;
-    let bootId: string;
+/** Inspect the detached owner and its process group as one stopped / ours-running / unknown answer. */
+export function inspectServiceOwnerGroup(
+  pid: number,
+  processStartedAt: string,
+  serviceOwnerStartedAt?: string,
+): ServiceOwnerGroupState {
+  if (!Number.isInteger(pid) || pid <= 1) return { status: 'unknown' };
+
+  // Windows has no POSIX process group to inspect: liveness and the creation-bound
+  // identity decide before any process-group metadata is requested.
+  if (process.platform === 'win32') {
+    let alive: 'alive' | 'dead' | 'unknown';
     try {
-      bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
-    } catch {
-      return false;
+      process.kill(pid, 0);
+      alive = 'alive';
+    } catch (error) {
+      alive = (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'dead' : 'unknown';
     }
-    if (bootId !== match[1]) return false;
-    const ownerTicks = Number(match[2]);
-    if (!Number.isSafeInteger(ownerTicks) || ownerTicks < 1) return false;
-    return members.every((member) => member.session === groupId && member.startTicks >= ownerTicks);
+    if (alive === 'unknown') return { status: 'unknown' };
+    if (alive === 'dead') return { status: 'stopped' };
+    const recorded = isValidStrictProcessStartIdentity(serviceOwnerStartedAt)
+      ? serviceOwnerStartedAt
+      : isValidStrictProcessStartIdentity(processStartedAt)
+        ? processStartedAt
+        : undefined;
+    if (!recorded) return { status: 'unknown', pids: [pid] };
+    if (pid === process.pid) {
+      const current = currentProcessStartIdentity(pid);
+      if (!current) return { status: 'unknown', pids: [pid] };
+      return current === processStartedAt || current === recorded
+        ? { status: 'ours-running', pids: [pid], leaderAlive: true }
+        : { status: 'stopped' };
+    }
+    const observed = observeProcessIdentity({ pid, process_started_at: recorded });
+    if (observed === 'unknown') return { status: 'unknown', pids: [pid] };
+    if (observed === 'dead') return { status: 'stopped' };
+    return { status: 'ours-running', pids: [pid], leaderAlive: true };
   }
+
+  if (pid === process.pid) {
+    // A PID reused by this process cannot still reference the old owner's live process group.
+    return isProcessIdentityDead({ pid, process_started_at: processStartedAt })
+      ? { status: 'stopped' }
+      : (() => {
+          const current = currentProcessStartIdentity(pid);
+          if (!current) return { status: 'unknown' } as const;
+          return current === processStartedAt
+            ? { status: 'ours-running', pids: [pid], leaderAlive: true } as const
+            : { status: 'unknown' } as const;
+        })();
+  }
+  const ownGroup = captureOwnedProcessGroup(process.pid)?.processGroupId;
+  if (ownGroup === undefined || ownGroup === pid) return { status: 'unknown' };
+
+  if (process.platform === 'linux') {
+    const match = serviceOwnerStartedAt ? /^linux:([^:]+):([1-9]\d*)$/.exec(serviceOwnerStartedAt) : null;
+    const strictTicks = match ? Number(match[2]) : NaN;
+    const strict = match && isValidStrictProcessStartIdentity(serviceOwnerStartedAt) && Number.isSafeInteger(strictTicks)
+      ? { bootId: match[1], ticks: strictTicks }
+      : undefined;
+    const bootId = readLinuxBootId();
+    // A different boot cannot contain the recorded owner or its group, even if this
+    // boot's PID table now happens to use the same pid/start-tick pair.
+    if (strict && bootId && strict.bootId !== bootId) return { status: 'stopped' };
+
+    let leaderStat: ReturnType<typeof readLinuxProcStat>;
+    try {
+      leaderStat = readLinuxProcStat(pid);
+    } catch {
+      return { status: 'unknown' };
+    }
+    if (leaderStat) {
+      const terminal = leaderStat.state === 'Z' || leaderStat.state === 'X';
+      if (strict) {
+        if (!bootId) return { status: 'unknown' };
+        const observed = observeProcessIdentity({ pid, process_started_at: serviceOwnerStartedAt! });
+        // Unknown or unreadable identity must fail closed; a different incarnation
+        // at this PID proves the old group is gone and must not be signalled.
+        if (observed === 'unknown') return { status: 'unknown' };
+        if (observed === 'dead') return { status: 'stopped' };
+        if (!terminal) {
+          if (leaderStat.pgid !== pid) return { status: 'unknown', pids: [pid] };
+          return { status: 'ours-running', pids: [pid], leaderAlive: true };
+        }
+      } else {
+        if (!isValidProcessStartIdentity(processStartedAt, 'linux')) {
+          return { status: 'unknown', pids: terminal ? undefined : [pid] };
+        }
+        if (`linux:${leaderStat.startTicks}` !== processStartedAt) return { status: 'stopped' };
+        if (!terminal) return { status: 'unknown', pids: [pid] };
+      }
+    }
+
+    const group = inspectOwnerGroup(pid);
+    if (group.status === 'unknown') return { status: 'unknown' };
+    if (group.status === 'stopped') return { status: 'stopped' };
+    const memberPids = uniquePids(group.members.map(member => member.pid));
+    const pids = leaderStat && leaderStat.state !== 'Z' && leaderStat.state !== 'X'
+      ? uniquePids([pid, ...memberPids])
+      : memberPids;
+    if (!strict || !bootId) return { status: 'unknown', pids };
+    if (!group.members.every(member => member.session === pid && member.startTicks >= strict.ticks)) {
+      return { status: 'unknown', pids };
+    }
+    return { status: 'ours-running', pids, leaderAlive: false };
+  }
+
   if (process.platform === 'darwin') {
-    return members.every((member) => member.session === groupId);
+    const strictValid = isValidStrictProcessStartIdentity(serviceOwnerStartedAt);
+    let alive: 'alive' | 'gone' | 'unknown';
+    try {
+      process.kill(pid, 0);
+      alive = 'alive';
+    } catch (error) {
+      alive = (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'gone' : 'unknown';
+    }
+    if (alive === 'unknown') return { status: 'unknown' };
+    if (alive === 'alive') {
+      if (!strictValid) return { status: 'unknown', pids: [pid] };
+      const observed = observeProcessIdentity({ pid, process_started_at: serviceOwnerStartedAt! });
+      if (observed === 'unknown') return { status: 'unknown' };
+      // XNU forkproc() refuses a PID while it is still in pghash or the session
+      // table, so a different incarnation at this PID proves the old group is gone.
+      if (observed === 'dead') return { status: 'stopped' };
+      const leader = inspectDarwinLeader(pid);
+      if (leader.status === 'unknown') return { status: 'unknown', pids: [pid] };
+      if (leader.status === 'gone') {
+        alive = 'gone';
+      } else if (leader.status === 'live') {
+        if (leader.pgid !== pid) return { status: 'unknown', pids: [pid] };
+        return { status: 'ours-running', pids: [pid], leaderAlive: true };
+      }
+    }
+    const group = inspectOwnerGroup(pid);
+    if (group.status === 'unknown') return { status: 'unknown' };
+    if (group.status === 'stopped') return { status: 'stopped' };
+    const pids = uniquePids(group.members.map(member => member.pid));
+    if (!strictValid) return { status: 'unknown', pids };
+    return { status: 'ours-running', pids, leaderAlive: false };
   }
-  return false;
+
+  return { status: 'unknown' };
 }
 
-type ServiceOwnerLeaderState = 'live' | 'dead' | 'reused' | 'unknown';
-
-function classifyServiceOwnerLeader(
-  pid: number, processStartedAt: string, serviceOwnerStartedAt: string,
-): ServiceOwnerLeaderState {
-  let alive: 'alive' | 'dead' | 'unknown';
+function inspectDarwinLeader(
+  pid: number,
+): { status: 'live' | 'zombie'; pgid: number } | { status: 'gone' } | { status: 'unknown' } {
   try {
-    process.kill(pid, 0);
-    alive = 'alive';
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    alive = code === 'ESRCH' ? 'dead' : 'unknown';
-  }
-  if (alive === 'unknown') return 'unknown';
-  if (alive === 'dead') return 'dead';
-  const observed = observeProcessIdentity({ pid, process_started_at: serviceOwnerStartedAt });
-  if (observed === 'unknown') return 'unknown';
-  // A live PID whose strict identity differs is a reused PID, not our owner.
-  if (observed === 'dead') return 'reused';
-  const current = currentProcessStartIdentity(pid);
-  if (!current) return 'unknown';
-  if (current !== processStartedAt) return 'reused';
-  if (process.platform === 'linux') {
-    let stat: ReturnType<typeof readLinuxProcStat>;
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'pgid=,stat='], {
+      encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true,
+    }).trim();
+    const fields = out.split(/\s+/);
+    const pgid = Number(fields[0]);
+    const state = fields[1] ?? '';
+    if (!Number.isInteger(pgid) || pgid <= 0 || !state) return { status: 'unknown' };
+    return { status: state.startsWith('Z') || state.startsWith('X') ? 'zombie' : 'live', pgid };
+  } catch {
     try {
-      stat = readLinuxProcStat(pid);
-    } catch {
-      return 'unknown';
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return { status: 'gone' };
     }
-    if (!stat) return 'dead';
-    if (stat.state === 'Z' || stat.state === 'X') return 'dead';
-    if (stat.pgid !== pid) return 'reused';
-    return 'live';
+    return { status: 'unknown' };
   }
-  if (process.platform === 'darwin') {
-    const group = ownerProcessGroupId(pid);
-    if (group === undefined) return 'unknown';
-    if (group !== pid) return 'reused';
-    try {
-      const state = execFileSync('ps', ['-p', String(pid), '-o', 'stat='], {
-        encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true,
-      }).trim();
-      if (!state) return 'unknown';
-      if (state.startsWith('Z') || state.startsWith('X')) return 'dead';
-    } catch {
-      return 'unknown';
-    }
-    return 'live';
-  }
-  return 'live';
 }
 
 type ServiceOwnerGroupTermination = 'terminated' | 'already-dead' | 'identity-mismatch' | 'unknown' | 'deadline-exceeded';
@@ -1106,85 +1215,61 @@ type ServiceOwnerGroupTermination = 'terminated' | 'already-dead' | 'identity-mi
 async function terminateServiceOwnerProcessGroup(
   pid: number,
   processStartedAt: string,
-  serviceOwnerStartedAt: string,
+  serviceOwnerStartedAt?: string,
   deadlineMs = 2_000,
 ): Promise<ServiceOwnerGroupTermination> {
   if (process.platform === 'win32') {
-    if (pid <= 1 || pid === process.pid || !serviceOwnerStartedAt) return 'identity-mismatch';
-    const leader = classifyServiceOwnerLeader(pid, processStartedAt, serviceOwnerStartedAt);
-    if (leader === 'reused' || leader === 'unknown') return leader === 'reused' ? 'identity-mismatch' : 'unknown';
+    if (pid <= 1 || pid === process.pid) return 'identity-mismatch';
+    const initial = inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt);
+    if (initial.status === 'stopped') return 'already-dead';
+    if (initial.status === 'unknown') return 'unknown';
     let result: ServiceOwnerGroupTermination = 'already-dead';
-    if (leader === 'live') {
-      try {
-        process.kill(pid, 'SIGKILL');
-        result = 'terminated';
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
-      }
+    try {
+      process.kill(pid, 'SIGKILL');
+      result = 'terminated';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
     }
-    const owner = { pid, process_started_at: processStartedAt };
     const deadline = Date.now() + deadlineMs;
-    while (!isProcessIdentityDead(owner)) {
+    while (true) {
+      const current = inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt);
+      if (current.status === 'stopped') return result;
+      if (current.status === 'unknown') return 'unknown';
       if (Date.now() >= deadline) return 'deadline-exceeded';
       await new Promise(resolve => setTimeout(resolve, 50));
     }
-    return result;
   }
   if (pid <= 1 || pid === process.pid) return 'identity-mismatch';
   const ownGroup = captureOwnedProcessGroup(process.pid)?.processGroupId;
   if (ownGroup === undefined) return 'unknown';
   if (ownGroup === pid) return 'identity-mismatch';
-  if (!serviceOwnerStartedAt || !isValidStrictProcessStartIdentity(serviceOwnerStartedAt)) return 'identity-mismatch';
-  const leader = classifyServiceOwnerLeader(pid, processStartedAt, serviceOwnerStartedAt);
-  if (leader === 'reused') return 'identity-mismatch';
-  if (leader === 'unknown') return 'unknown';
+  const initial = inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt);
+  if (initial.status === 'stopped') return 'already-dead';
+  if (initial.status === 'unknown') return 'unknown';
   const deadline = Date.now() + deadlineMs;
   let result: ServiceOwnerGroupTermination = 'already-dead';
-  let signaled = false;
-  if (leader === 'live') {
-    if (process.platform === 'linux') {
-      if (!processStartedAt.startsWith('linux:')) return 'identity-mismatch';
-      const terminated = await terminateOwnedProcessGroup({
-        pid, processGroupId: pid, expectedStartIdentity: processStartedAt.slice('linux:'.length),
-        deadlineAt: new Date(deadline).toISOString(), force: true,
-      });
-      if (terminated === 'identity-mismatch' || terminated === 'unknown' || terminated === 'deadline-exceeded') return terminated;
-      if (terminated === 'terminated') {
-        result = 'terminated';
-        signaled = true;
-      }
-    } else if (process.platform === 'darwin') {
-      // A synchronous Git or hook child inherited the detached owner's process group.
-      try {
-        process.kill(-pid, 'SIGKILL');
-        result = 'terminated';
-        signaled = true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
-      }
-    } else {
-      return 'unknown';
+  if (initial.leaderAlive && process.platform === 'linux') {
+    if (!processStartedAt.startsWith('linux:')) return 'identity-mismatch';
+    const terminated = await terminateOwnedProcessGroup({
+      pid, processGroupId: pid, expectedStartIdentity: processStartedAt.slice('linux:'.length),
+      deadlineAt: new Date(deadline).toISOString(), force: true,
+    });
+    if (terminated === 'identity-mismatch' || terminated === 'unknown' || terminated === 'deadline-exceeded') return terminated;
+    if (terminated === 'terminated') result = 'terminated';
+  } else {
+    // The leader is gone, a zombie, or a live Darwin session leader; the group was
+    // already proven ours by inspectServiceOwnerGroup.
+    try {
+      process.kill(-pid, 'SIGKILL');
+      result = 'terminated';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
     }
   }
-  if (!signaled) {
-    const group = inspectOwnerGroup(pid);
-    if (group.status === 'unknown') return 'unknown';
-    if (group.status === 'alive') {
-      // The leader is gone or a zombie; only signal a group proven to be its detached session.
-      if (!ownerGroupMembershipMatches(pid, serviceOwnerStartedAt, group.members)) return 'identity-mismatch';
-      try {
-        process.kill(-pid, 'SIGKILL');
-        result = 'terminated';
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
-      }
-    }
-  }
-  const owner = { pid, process_started_at: processStartedAt };
   while (true) {
-    const group = inspectOwnerGroup(pid);
-    if (group.status === 'unknown') return 'unknown';
-    if (isProcessIdentityDead(owner) && group.status === 'stopped') return result;
+    const current = inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt);
+    if (current.status === 'stopped') return result;
+    if (current.status === 'unknown') return 'unknown';
     if (Date.now() >= deadline) return 'deadline-exceeded';
     await new Promise(resolve => setTimeout(resolve, 50));
   }
@@ -1194,38 +1279,7 @@ async function terminateServiceOwnerProcessGroup(
 export function isServiceOwnerGroupConfirmedStopped(
   pid: number, processStartedAt: string, serviceOwnerStartedAt?: string,
 ): boolean {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  if (pid === process.pid) {
-    // A PID reused by this process cannot still reference the old owner's live process group.
-    return isProcessIdentityDead({ pid, process_started_at: processStartedAt });
-  }
-  const ownGroup = captureOwnedProcessGroup(process.pid)?.processGroupId;
-  if (ownGroup === undefined || ownGroup === pid) return false;
-  if (process.platform === 'win32') {
-    return isProcessIdentityDead({ pid, process_started_at: processStartedAt });
-  }
-  if (process.platform === 'linux') {
-    let stat: ReturnType<typeof readLinuxProcStat>;
-    try {
-      stat = readLinuxProcStat(pid);
-    } catch {
-      return false;
-    }
-    if (stat && stat.state !== 'Z' && stat.state !== 'X') return false;
-  } else {
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return false;
-    }
-  }
-  const group = inspectOwnerGroup(pid);
-  if (group.status === 'stopped') return true;
-  if (group.status !== 'alive') return false;
-  // An unrelated process group that reused the id is not our owner's remaining work.
-  if (!serviceOwnerStartedAt || !isValidStrictProcessStartIdentity(serviceOwnerStartedAt)) return false;
-  return !ownerGroupMembershipMatches(pid, serviceOwnerStartedAt, group.members);
+  return inspectServiceOwnerGroup(pid, processStartedAt, serviceOwnerStartedAt).status === 'stopped';
 }
 
 /** Caller must hold the team instance lifecycle lock. */
@@ -1240,18 +1294,30 @@ export async function retireServiceOwnerGroupUnderLock(
   if (!config?.service_descriptor?.auto_merge_enabled || config.instance_id !== binding.instance_id
     || !current || current.epoch !== owner.epoch || current.nonce !== owner.nonce
     || current.pid !== owner.pid || current.process_started_at !== owner.process_started_at
-    || !fence.ok || !fence.record.service_owner_started_at
-    || !isValidStrictProcessStartIdentity(fence.record.service_owner_started_at)
+    || !fence.ok
     || owner.pid <= 1 || owner.pid === process.pid
-    || config.lifecycle_state === 'stopped' || config.active_scale_down
+    || config.lifecycle_state === 'stopped') {
+    throw new Error('shutdown_request_timeout');
+  }
+  const group = inspectServiceOwnerGroup(
+    owner.pid, owner.process_started_at, fence.record.service_owner_started_at,
+  );
+  if (group.status === 'unknown') {
+    if (group.pids && group.pids.length > 0) {
+      throw new Error(`runtime_owner_group_unverified:pids=${group.pids.join(',')}`);
+    }
+    throw new Error('runtime_owner_fence_lost');
+  }
+  // The owner and its group are confirmed gone (or its PID now names another
+  // boot/process): stale crash fences do not block cleanup, and no signal is sent.
+  if (group.status === 'stopped') return true;
+  if (config.active_recovery) return 'recovering';
+  if (config.active_scale_down
     || (config.active_scale_up && config.active_scale_up.phase !== 'committed')) {
     throw new Error('shutdown_request_timeout');
   }
-  if (config.active_recovery) return 'recovering';
   if (allowDrain && config.lifecycle_state === 'shutting_down') return false;
-  const leader = classifyServiceOwnerLeader(owner.pid, owner.process_started_at, fence.record.service_owner_started_at);
-  if (leader === 'reused' || leader === 'unknown') throw new Error('runtime_owner_fence_lost');
-  if (leader === 'live') {
+  if (group.leaderAlive) {
     requireOwnerProcessIdentity(fence.record, owner.pid, owner.process_started_at);
     if (process.platform === 'linux') {
       let argv: string[];

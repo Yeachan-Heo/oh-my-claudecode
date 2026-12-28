@@ -770,6 +770,32 @@ export async function startMergeOrchestrator(
   }
 
   /**
+   * Resolve the durable base after a rewrite. A landed rewrite (onto is in the worker's history)
+   * authorizes only onto, and only while it is still in the leader's history; it never falls
+   * back to the pre-rewrite base. The retired base is restored only when onto is not in the
+   * worker's history and the original tip and ancestry still confirm the old base.
+   */
+  function resolveRewrittenBase(
+    evidence: { baseSha?: string; originalSha: string; ontoSha?: string },
+    workerSha: string,
+    leaderSha: string,
+  ): { base?: string; landedOnto?: string } {
+    if (evidence.ontoSha && isAncestor(evidence.ontoSha, workerSha)) {
+      return {
+        landedOnto: evidence.ontoSha,
+        ...(isAncestor(evidence.ontoSha, leaderSha) ? { base: evidence.ontoSha } : {}),
+      };
+    }
+    if (!evidence.baseSha) return {};
+    if (isAncestor(evidence.originalSha, workerSha)
+        && isAncestor(evidence.baseSha, workerSha)
+        && isAncestor(evidence.baseSha, leaderSha)) {
+      return { base: evidence.baseSha };
+    }
+    return {};
+  }
+
+  /**
    * Retry a base retired before a rewrite. It stays out of `baseSha` (never merges on
    * inherited evidence) and is restored only once the original tip and ancestry confirm it.
    */
@@ -790,21 +816,15 @@ export async function startMergeOrchestrator(
     try {
       const workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
       const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
-      if (isAncestor(pending.originalSha, workerSha)
-          && isAncestor(pending.baseSha, workerSha)
-          && isAncestor(pending.baseSha, leaderSha)) {
-        entry.baseSha = pending.baseSha;
+      const resolved = resolveRewrittenBase(pending, workerSha, leaderSha);
+      if (resolved.base) {
+        entry.baseSha = resolved.base;
+        if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
         entry.retiredBase = undefined;
         if (config.instanceId) persistState();
         return true;
       }
-      if (isAncestor(pending.ontoSha, workerSha) && isAncestor(pending.ontoSha, leaderSha)) {
-        entry.baseSha = pending.ontoSha;
-        entry.rebaseBaseSha = pending.ontoSha;
-        entry.retiredBase = undefined;
-        if (config.instanceId) persistState();
-        return true;
-      }
+      if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
     } catch {
       // Transient Git read failure: keep the evidence for the next poll or drain.
     }
@@ -1181,15 +1201,18 @@ export async function startMergeOrchestrator(
     });
   }
 
-  /** Restore the base retired before a rebase only when the abort kept its original tip and the base still forks the leader. */
+  /** Restore or keep the base after a rebase only when the rewrite evidence confirms it. */
   function restoreAbortedRebaseBase(entry: WorkerEntry, rebase: NonNullable<WorkerEntry['rebase']>, workerSha: string): void {
-    if (!rebase.baseSha) return;
+    if (!rebase.baseSha && !rebase.onto) return;
     try {
-      if (isAncestor(rebase.originalSha, workerSha)
-          && isAncestor(rebase.baseSha, workerSha)
-          && isAncestor(rebase.baseSha, gitRevParseHead(config.repoRoot, leaderBranchName))) {
-        entry.baseSha = rebase.baseSha;
-      }
+      const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+      const resolved = resolveRewrittenBase(
+        { baseSha: rebase.baseSha, originalSha: rebase.originalSha, ontoSha: rebase.onto },
+        workerSha,
+        leaderSha,
+      );
+      if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
+      if (resolved.base) entry.baseSha = resolved.base;
     } catch {
       // Leave the base unknown when its ancestry cannot be verified.
     }
@@ -1197,20 +1220,8 @@ export async function startMergeOrchestrator(
 
   async function handleRebaseResolution(entry: WorkerEntry, workerSha: string, deadline?: number): Promise<void> {
     const rebase = entry.rebase;
-    if (rebase && workerSha !== rebase.originalSha) {
-      entry.baseSha = undefined;
-      let restoredOnto = false;
-      try {
-        if (rebase.onto && isAncestor(rebase.onto, workerSha)) {
-          entry.baseSha = rebase.onto;
-          entry.rebaseBaseSha = rebase.onto;
-          restoredOnto = true;
-        }
-      } catch {
-        // An unverified tip can still resume cadence once Git leaves the rebase.
-      }
-      if (!restoredOnto) restoreAbortedRebaseBase(entry, rebase, workerSha);
-    } else if (rebase) {
+    if (rebase) {
+      if (workerSha !== rebase.originalSha) entry.baseSha = undefined;
       restoreAbortedRebaseBase(entry, rebase, workerSha);
     }
     entry.rebase = undefined;

@@ -146,6 +146,57 @@ describe('retired rebase base evidence survives a transient metadata read failur
     expect(persisted.verified?.retiredBases?.['worker-2']).toBeUndefined();
   }, 30_000);
 
+  it('does not restore a retired base after an idle peer was fast-forwarded and the leader rewound', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `ff-rewind-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = fixture.repoRoot;
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(fixture.leaderBranch);
+    writeFileSync(join(repoRoot, 'removed.txt'), 'removed by leader rewind\n');
+    git(repoRoot, 'add', 'removed.txt');
+    git(repoRoot, 'commit', '-qm', 'removed worker commit');
+    const oldLeader = fixture.getBranchSha(fixture.leaderBranch);
+    const worker = fixture.workers[0]!;
+    // The idle peer was fast-forwarded to the merged leader tip before the owner exited.
+    git(worker.worktreePath, 'reset', '--hard', oldLeader);
+    // The leader was rewound after the owner exited, before the replacement base was saved.
+    git(repoRoot, 'reset', '--hard', base);
+    const instanceId = randomUUID();
+    const stateDir = join(repoRoot, '.omc', 'state', 'team', teamName);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'auto-merge-state.json'), JSON.stringify({
+      lastShas: { [worker.name]: oldLeader },
+      verified: {
+        instanceId,
+        leaderBranch: fixture.leaderBranch,
+        bases: {},
+        retiredBases: { [worker.name]: { baseSha: base, originalSha: base, ontoSha: oldLeader } },
+      },
+    }));
+    const handle = await startMergeOrchestrator({
+      teamName,
+      instanceId,
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 5_000,
+    });
+    active = handle;
+    await handle.registerWorker(worker.name);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+    expect(isAncestorOfLeader(oldLeader)).toBe(false);
+    const persisted = JSON.parse(readFileSync(join(stateDir, 'auto-merge-state.json'), 'utf-8')) as {
+      verified?: { bases?: Record<string, string> };
+    };
+    expect(persisted.verified?.bases?.[worker.name]).toBeUndefined();
+  }, 30_000);
+
   it('verifies persisted retired-base evidence after a restart before merging', async () => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
