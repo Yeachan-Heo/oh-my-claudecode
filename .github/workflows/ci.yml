@@ -538,7 +538,9 @@ jobs:
     timeout-minutes: 15
     needs: release-build-freshness
     # This candidate-side classifier is credential-free containment only; it
-    # never authorizes generated artifacts or supplies merge approval.
+    # never authorizes generated artifacts or supplies merge approval. This job
+    # checks out pull-request head code, so the release-freshness acceptance
+    # step below is likewise not an authorization.
     if: github.event_name == 'pull_request' && always()
     steps:
       - uses: actions/checkout@v4
@@ -563,17 +565,7 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
           FRESHNESS_RESULT: ${{ needs.release-build-freshness.result }}
-        run: |
-          ACCEPT=false
-          if [ "$BASE_REF" = "main" ] && [ "$HEAD_REPO" = "$REPOSITORY" ] && [ "$AUTHOR_LOGIN" = "$REPOSITORY_OWNER" ] && [ "$FRESHNESS_RESULT" = "success" ]; then
-            BASE_VERSION=$(git show "$BASE_SHA:package.json" | node -e "let raw=''; process.stdin.on('data', chunk => raw += chunk).on('end', () => { const value = JSON.parse(raw).version; if (typeof value !== 'string' || !value) process.exit(1); process.stdout.write(value); });")
-            HEAD_VERSION=$(git show "$HEAD_SHA:package.json" | node -e "let raw=''; process.stdin.on('data', chunk => raw += chunk).on('end', () => { const value = JSON.parse(raw).version; if (typeof value !== 'string' || !value) process.exit(1); process.stdout.write(value); });")
-            if [ "$BASE_VERSION" != "$HEAD_VERSION" ]; then
-              ACCEPT=true
-              echo "Release PR into main changed version $BASE_VERSION -> $HEAD_VERSION and Release Build Freshness succeeded."
-            fi
-          fi
-          echo "accept=$ACCEPT" >> "$GITHUB_OUTPUT"
+        run: node scripts/ci/release-artifact-acceptance.mjs
 
       - name: Hold candidate generated changes
         if: steps.release-freshness.outputs.accept != 'true'
