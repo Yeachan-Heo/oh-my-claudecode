@@ -458,6 +458,29 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       expect(labels.filter((label) => label.startsWith('work s1/'))).toHaveLength(1);
     });
 
+    it.skipIf(process.platform === 'win32')('ends the pruning at the time limit of the snapshot, and leaves the rest to the next call', () => {
+      const { dir } = dirtyRepo();
+      vi.stubEnv('OMC_AUTO_CHECKPOINT_DAYS', '0');
+      for (let n = 0; n < 10; n++) git(dir, ['update-ref', `refs/omc/checkpoints/work/old${n}`, 'HEAD']);
+      const oldPoints = () => git(dir, ['for-each-ref', '--format=%(refname:lstrip=4)', 'refs/omc/checkpoints/work/']).split('\n').filter((name) => name.startsWith('old'));
+      const bin = tempDir('omc-auto-bin-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      // Each removal of a ref takes a second, so ten of them do not fit in the limit.
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" update-ref -d "*) sleep 1 >/dev/null 2>&1 ;; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+      const path = process.env.PATH ?? '';
+
+      vi.stubEnv('PATH', `${bin}:${path}`);
+      recordWorkPoint(dir, 'work s1/main: before Bash', { timeoutMs: 5000 });
+      vi.stubEnv('PATH', path);
+
+      expect(oldPoints().length).toBeGreaterThan(0);
+      expect(listCheckpoints(dir).filter((entry) => git(dir, ['show', `${entry.id}:a.txt`]) === 'later work')).toHaveLength(1);
+
+      writeFileSync(join(dir, 'a.txt'), 'still later work\n');
+      recordWorkPoint(dir, 'work s1/main: before Bash');
+      expect(oldPoints()).toEqual([]);
+    });
+
     describe('with 200 points already kept', () => {
       const LABEL = 'work s1/main: before Bash';
       const workPoints = (dir: string) => git(dir, ['for-each-ref', '--format=%(refname:lstrip=4)', 'refs/omc/checkpoints/work/']).split('\n');
