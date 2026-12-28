@@ -13,7 +13,7 @@
  * worker changes.
  */
 
-import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
@@ -87,6 +87,8 @@ interface WorktreeRootAgentsBackup {
   worktreePath: string;
   hadOriginal: boolean;
   originalContent?: string;
+  /** Target of a symlinked AGENTS.md, recorded by the first install. Restored as a link, even when the target is missing. */
+  originalLink?: string;
   installedContent: string;
   installedAt: string;
 }
@@ -411,12 +413,16 @@ export function installWorktreeRootAgents(
     throw error;
   }
 
+  const originalLink = !previous && lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()
+    ? readlinkSync(agentsPath)
+    : undefined;
   const backup: WorktreeRootAgentsBackup = previous
     ? { ...previous, worktreePath, installedContent: overlayContent, installedAt: new Date().toISOString() }
     : {
       worktreePath,
       hadOriginal: currentContent !== undefined,
       ...(currentContent !== undefined ? { originalContent: currentContent } : {}),
+      ...(originalLink !== undefined ? { originalLink } : {}),
       installedContent: overlayContent,
       installedAt: new Date().toISOString(),
     };
@@ -462,7 +468,20 @@ export function restoreWorktreeRootAgents(
     return { restored: false, reason: 'agents_dirty' };
   }
 
-  if (backup.hadOriginal) {
+  if (backup.originalLink !== undefined) {
+    // A link left by an interrupted install already points at the original target: keep it and never write through it.
+    const agentsStat = lstatSync(agentsPath, { throwIfNoEntry: false });
+    const linkTarget = agentsStat?.isSymbolicLink() ? readlinkSync(agentsPath) : undefined;
+    if (linkTarget !== backup.originalLink) {
+      if (agentsStat) unlinkSync(agentsPath);
+      try {
+        symlinkSync(backup.originalLink, agentsPath);
+      } catch {
+        // No permission to create links (e.g. Windows): restore the content as a plain file instead.
+        if (backup.hadOriginal) writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
+      }
+    }
+  } else if (backup.hadOriginal) {
     writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
   } else if (existsSync(agentsPath)) {
     unlinkSync(agentsPath);
