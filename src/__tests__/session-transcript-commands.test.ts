@@ -652,7 +652,7 @@ describe('omc session usage', () => {
     expect(cost.total).toBeCloseTo(0.000008, 12);
   });
 
-  it('adds no cost key to the JSON without --cost, and a cost key with it', async () => {
+  it('adds no cost or hookChars key to the JSON without --cost, and both with it', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), usageRows());
     const plain = newLogger();
     expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true }, plain)).toBe(0);
@@ -662,7 +662,7 @@ describe('omc session usage', () => {
     const priced = newLogger();
     expect(await sessionUsageCommand({ session: SESSION, workingDirectory: repoRoot, json: true, cost: true }, priced)).toBe(0);
     const pricedSession = (JSON.parse(String(priced.log.mock.calls[0][0])) as { sessions: Array<Record<string, unknown>> }).sessions[0];
-    expect(Object.keys(pricedSession).sort()).toEqual(['cost', 'models', 'sessionId', 'subagents']);
+    expect(Object.keys(pricedSession).sort()).toEqual(['cost', 'hookChars', 'models', 'sessionId', 'subagents']);
   });
 
   it('gives cost null and says no data for a session without usage rows', async () => {

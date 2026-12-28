@@ -503,6 +503,7 @@ require('node:child_process').spawn('sh', ['-c', 'echo $$ > leftover.pid; exec s
 
   it('a lost lease spends the whole budget before the run reports what is left', async () => {
     writeFakeClaude(String.raw`
+out = '';
 const file = path.join(process.env.FAKE_TASKS_DIR, 'task-1.json');
 const task = JSON.parse(fs.readFileSync(file, 'utf8'));
 task.claim.token = 'stolen';
