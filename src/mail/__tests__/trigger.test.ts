@@ -262,6 +262,8 @@ describe('mail trigger', () => {
     const envelopes = parseEnvelopeList(await runHimalaya(['envelope', 'list', '--page-size', '100', '--has-attachment', '--json'])).envelopes;
     await runTriggerPoll(trigger, envelopes, runHimalaya);
     await waitFor(() => callsOf(root).includes('message read 2 --raw'));
+    // The claude run of mail 2 ends before the test does: a late run would start in the next test's directory.
+    await waitFor(() => !mailJobsPending(trigger));
     expect(callsOf(root).some((call) => call.startsWith('message read 1 '))).toBe(false);
   });
 
