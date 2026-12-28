@@ -213,6 +213,65 @@ recall: no
 body`)!.frontmatter.recall).toBeUndefined();
     });
 
+    it('reads every item of a list that comment lines split, and keeps them through a write', () => {
+      const parsed = parseFrontmatter(`---
+title: "Test Page"
+supersedes:
+  - a.md
+  # kept by hand
+  - "b.md" # old name
+  - c.md
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+# Content here`);
+
+      expect(parsed!.frontmatter.supersedes).toEqual(['a.md', 'b.md', 'c.md']);
+      const again = parseFrontmatter(serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content }));
+      expect(again!.frontmatter.supersedes).toEqual(['a.md', 'b.md', 'c.md']);
+    });
+
+    it('takes a comment only outside quotes, also after a list key', () => {
+      const parsed = parseFrontmatter(`---
+title: Plan # draft
+tags: # the list follows
+  - "C # sharp"
+sources: []
+links: []
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+# Content here`);
+
+      expect(parsed!.frontmatter.title).toBe('Plan');
+      expect(parsed!.frontmatter.tags).toEqual(['C # sharp']);
+    });
+
+    it('keeps the lines of a list it cannot read as they are, and reads none of its items', () => {
+      const parsed = parseFrontmatter(`---
+title: "T"
+supersedes:
+  - a.md
+  note: written by hand
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+# Content here`)!;
+
+      expect(parsed.frontmatter.supersedes).toBeUndefined();
+      const written = serializePage({ filename: 'x.md', frontmatter: parsed.frontmatter, content: parsed.content });
+      expect(written).toContain('supersedes:\n  - a.md\n  note: written by hand');
+    });
+
+    it('does not read a page whose tags block it cannot read', () => {
+      expect(parseFrontmatter(`---
+tags:
+  note: written by hand
+created: 2025-01-01T00:00:00.000Z
+---
+# Content here`)).toBeNull();
+    });
+
     it('should return null for missing --- delimiters', () => {
       expect(parseFrontmatter('---\ntitle: test')).toBeNull();
     });

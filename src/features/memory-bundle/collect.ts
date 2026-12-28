@@ -6,7 +6,7 @@
  * from its masked text, so the same element has the same id on every device and in every import.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
@@ -41,7 +41,7 @@ export interface CollectOptions {
   events?: boolean;
   /** Receives what the bundle does not carry, as `path: reason`. */
   skipped?: string[];
-  /** Receives the locations of the skill files and the notepad that cannot be read, instead of failing the collection. */
+  /** Receives the locations of the skill files and folders and of the notepad that cannot be read, instead of failing the collection. */
   unreadable?: string[];
 }
 
@@ -193,9 +193,14 @@ const LINK_SKIPPED =
 /**
  * The skill files the learner finds under the project root: `.md` files at any depth of the skill folders, read as the learner reads them.
  * A symbolic link named like a skill, or whose target is not a regular file (a folder, a broken or looping link), is not followed; it is added to
- * `skipped`, with the other entries the bundle cannot carry.
+ * `skipped`, with the other entries the bundle cannot carry. A folder that cannot be read fails the walk, unless `unreadable` is given: then its
+ * location is named there and its files are left out.
  */
-function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: string; path: string; location: string }> {
+function projectSkillFiles(
+  projectRoot: string,
+  skipped: string[],
+  unreadable: string[] | undefined,
+): Array<{ id: string; path: string; location: string }> {
   const found: Array<{ id: string; path: string; location: string }> = [];
   const leftOut = leftOutSkillRoots(projectRoot);
   for (const rel of SKILL_ROOTS) {
@@ -207,7 +212,14 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
     }
     const walk = (dir: string, depth: number): void => {
       if (depth > SKILL_DEPTH || !existsSync(dir)) return;
-      const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      let entries: Dirent[];
+      try {
+        entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      } catch (error) {
+        if (unreadable === undefined) throw error;
+        unreadable.push(join(rel, relative(root, dir)).split(sep).join('/'));
+        return;
+      }
       for (const entry of entries) {
         const path = join(dir, entry.name);
         if (entry.isSymbolicLink()) {
@@ -240,7 +252,7 @@ function readTextOf(path: string, name: string, unreadable: string[] | undefined
 
 function skillElements(projectRoot: string, skipped: string[], unreadable: string[] | undefined): BundleElement[] {
   const elements: BundleElement[] = [];
-  for (const { id, path, location } of projectSkillFiles(projectRoot, skipped)) {
+  for (const { id, path, location } of projectSkillFiles(projectRoot, skipped, unreadable)) {
     const body = readTextOf(path, location, unreadable);
     if (body !== undefined) elements.push({ kind: 'skill', id, updated: fileTime(path), body, meta: { location } });
   }
