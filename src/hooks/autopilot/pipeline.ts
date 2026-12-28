@@ -42,7 +42,7 @@ import {
   resolveAutopilotPlanPath,
   resolveOpenQuestionsPlanPath,
 } from "../../config/plan-output.js";
-import { loadConfig } from "../../config/loader.js";
+import { loadPlanOutputConfig } from "./plan-config.js";
 import { validateNamedWorkflowStateStructure } from "./named-workflow-resume-validator.js";
 
 
@@ -737,7 +737,10 @@ function buildContext(
   tracking: PipelineTracking,
 ): PipelineContext {
   const namedWorkflow = hasNamedWorkflowMarkers(state);
-  const planConfig = loadConfig(state.project_path || process.cwd());
+  // A named workflow passes no plan path, so its adapters read the plan settings themselves.
+  const planConfig = namedWorkflow
+    ? undefined
+    : loadPlanOutputConfig(state.project_path || process.cwd());
   return {
     idea: namedWorkflow
       ? state.prompt || ""

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import {
@@ -190,7 +191,71 @@ describe('shadow log — file record while enabled', () => {
 
     const result = await runShadowObservation('keyword-detector', { continue: true }, 3);
     expect(result).not.toBeNull();
+    expect(result?.verdict).toBe('deferred');
+    expect(result?.errorClass).toBeUndefined();
     expect(readShadowLog()).toHaveLength(1);
+  });
+
+  it('keeps the newest 500 records of the log file', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const file = shadowLogPath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, Array.from({ length: 600 }, (_, seq) => JSON.stringify({ seq })).join('\n') + '\n');
+
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    const lines = readFileSync(file, 'utf-8').trim().split('\n');
+    expect(lines).toHaveLength(500);
+    // 601 lines before the bound: the first 101 (seq 0..100) are dropped.
+    expect(JSON.parse(lines[0])).toEqual({ seq: 101 });
+    expect(JSON.parse(lines[lines.length - 1])).toMatchObject({ hookType: 'keyword-detector' });
+  });
+
+  it('keeps the log file within 256 KiB', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const file = shadowLogPath();
+    mkdirSync(dirname(file), { recursive: true });
+    const padding = 'x'.repeat(1000);
+    writeFileSync(file, Array.from({ length: 400 }, (_, seq) => JSON.stringify({ seq, padding })).join('\n') + '\n');
+
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    expect(statSync(file).size).toBeLessThanOrEqual(256 * 1024);
+    expect(JSON.parse(readFileSync(file, 'utf-8').trim().split('\n').pop() ?? '')).toMatchObject({
+      hookType: 'keyword-detector',
+    });
+  });
+
+  it('records an observation error in the buffer and the log file', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    // The first read of `message` fails inside the observation; the error path reads it again and gets a value.
+    let reads = 0;
+    const legacy = {
+      continue: true,
+      get message(): string {
+        reads += 1;
+        if (reads === 1) throw new Error('probe failed');
+        return 'ok';
+      },
+    };
+
+    const result = await runShadowObservation('keyword-detector', legacy, 3);
+    expect(result).toMatchObject({ verdict: 'unmapped', errorClass: 'Error' });
+    expect(readShadowLog()).toHaveLength(1);
+    const logged = JSON.parse(readFileSync(shadowLogPath(), 'utf-8').trim());
+    expect(logged).toMatchObject({ verdict: 'unmapped', errorClass: 'Error' });
+  });
+
+  it('writes the log under the project given by the caller, not the working directory', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const project = mkdtempSync(join(tmpdir(), 'omc-shadow-project-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'pipe' });
+      await runShadowObservation('keyword-detector', { continue: true }, 3, project);
+      expect(shadowLogPath(project)).not.toBe(shadowLogPath());
+      expect(existsSync(shadowLogPath(project))).toBe(true);
+      expect(existsSync(shadowLogPath())).toBe(false);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
   });
 });
 

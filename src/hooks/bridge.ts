@@ -3774,6 +3774,7 @@ export async function processHook(
         hookType,
         output,
         performance.now() - legacyStarted,
+        projectDirectory,
       );
     } catch {
       // Shadow observation is advisory and must never change hook behavior.

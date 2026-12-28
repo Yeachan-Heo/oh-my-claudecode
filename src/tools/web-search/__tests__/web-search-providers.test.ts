@@ -39,6 +39,20 @@ function rowsOf(result: { content: Array<{ type: 'text'; text: string }> }): Arr
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
+// Runs the body with the strict security preset, which sets disableExternalLLM.
+async function withStrictSecurity(body: () => Promise<void>): Promise<void> {
+  const saved = process.env.OMC_SECURITY;
+  process.env.OMC_SECURITY = 'strict';
+  clearSecurityConfigCache();
+  try {
+    await body();
+  } finally {
+    if (saved === undefined) delete process.env.OMC_SECURITY;
+    else process.env.OMC_SECURITY = saved;
+    clearSecurityConfigCache();
+  }
+}
+
 beforeEach(() => clearCache());
 
 describe('web_search with Perplexity', () => {
@@ -100,10 +114,7 @@ describe('web_search with Perplexity', () => {
   });
 
   it('refuses both forms and sends nothing when disableExternalLLM is set', async () => {
-    const saved = process.env.OMC_SECURITY;
-    process.env.OMC_SECURITY = 'strict';
-    clearSecurityConfigCache();
-    try {
+    await withStrictSecurity(async () => {
       const { calls, fetchImpl } = routedFetch({
         'https://api.perplexity.ai': { body: { results: [] } },
         'https://openrouter.ai': { body: { choices: [] } },
@@ -114,11 +125,7 @@ describe('web_search with Perplexity', () => {
         expect(textOf(result)).toContain('disableExternalLLM');
       }
       expect(calls).toHaveLength(0);
-    } finally {
-      if (saved === undefined) delete process.env.OMC_SECURITY;
-      else process.env.OMC_SECURITY = saved;
-      clearSecurityConfigCache();
-    }
+    });
   });
 });
 
@@ -291,6 +298,19 @@ describe('web_search provider choice', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('EXA_API_KEY');
     expect(calls).toHaveLength(0);
+  });
+
+  it('skips Perplexity under disableExternalLLM while another provider is configured, and reports that provider\'s error', async () => {
+    await withStrictSecurity(async () => {
+      const { calls, fetchImpl } = routedFetch({
+        'https://api.search.brave.com': { status: 500, body: 'down' },
+        'https://api.perplexity.ai': { body: { results: [{ title: 'P', url: 'https://p.example/a' }] } },
+      });
+      const result = await search({ BRAVE_API_KEY: 'k', PERPLEXITY_API_KEY: 'pk' }, fetchImpl);
+      expect(calls.map((call) => new URL(call.url).origin)).toEqual(['https://api.search.brave.com']);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('HTTP 500');
+    });
   });
 
   it('rejects an unknown provider name and lists the valid ones', async () => {

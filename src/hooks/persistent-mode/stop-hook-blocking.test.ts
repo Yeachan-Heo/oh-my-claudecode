@@ -392,7 +392,9 @@ describe("Stop Hook Blocking Contract", () => {
       expect(result.mode).toBe("none");
     });
 
-    it("does not leak legacy autoresearch state whose session_id is not a string", async () => {
+    // Regression pin for the current behavior: the existing session_id check in persistent-mode/index.ts already rejects
+    // a numeric owner, so this test does not depend on a change of this patch.
+    it("pins that legacy autoresearch with a numeric session_id is not applied to another session", async () => {
       const sessionId = "autoresearch-session-c";
       writeLegacyModeState(tempDir, "autoresearch-state.json", {
         active: true,

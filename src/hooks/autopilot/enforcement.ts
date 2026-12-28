@@ -16,7 +16,7 @@ import {
   resolveAutopilotPlanPath,
   resolveOpenQuestionsPlanPath,
 } from "../../config/plan-output.js";
-import { loadConfig } from "../../config/loader.js";
+import { loadPlanOutputConfig } from "./plan-config.js";
 import {
   readAutopilotState,
   writeAutopilotState,
@@ -526,7 +526,7 @@ function generateContinuationPrompt(
   state.iteration += 1;
   writeAutopilotState(directory, state, sessionId);
 
-  const planConfig = loadConfig(state.project_path || directory);
+  const planConfig = loadPlanOutputConfig(state.project_path || directory);
   const phasePrompt = getPhasePrompt(state.phase, {
     idea: state.originalIdea || state.prompt || "",
     specPath: state.expansion?.spec_path || `.omc/autopilot/spec.md`,
@@ -660,7 +660,7 @@ function checkPipelineAutopilot(
       : null;
     const hudLine = updatedTracking ? formatPipelineHUD(updatedTracking) : "";
 
-    const planConfig = loadConfig(state.project_path || directory);
+    const planConfig = loadPlanOutputConfig(state.project_path || directory);
     const context = {
       idea: state.originalIdea || state.prompt || "",
       directory: state.project_path || directory,
@@ -715,7 +715,7 @@ ${stagePrompt}
   const updatedTracking = readPipelineTracking(current);
   const hudLine = updatedTracking ? formatPipelineHUD(updatedTracking) : "";
 
-  const planConfig = loadConfig(state.project_path || directory);
+  const planConfig = loadPlanOutputConfig(state.project_path || directory);
   const context = {
     idea: state.originalIdea || state.prompt || "",
     directory: state.project_path || directory,
