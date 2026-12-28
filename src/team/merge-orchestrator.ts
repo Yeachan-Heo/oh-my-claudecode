@@ -128,6 +128,7 @@ export interface OrchestratorHandle {
 interface PersistedState {
   lastShas: Record<string, string>;
   baseShas?: Record<string, string>;
+  withdrawnShas?: Record<string, string>;
   service?: { generation: number; attemptId: string; instanceId?: string };
   pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
 }
@@ -967,6 +968,8 @@ export async function startMergeOrchestrator(
   const pendingFanOut = new Map<string, PendingPublication>();
   // Verified receiver bases survive a restart while their publication is pending.
   const workerBaseShas = new Map<string, string>();
+  // Withdrawn worker tips stay ineligible on their old history until a reset or rebase onto the leader.
+  const withdrawnTips = new Map<string, string>();
   if (existsSync(persistedPath)) {
     try {
       const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
@@ -989,6 +992,11 @@ export async function startMergeOrchestrator(
           if (pendingReceivers.has(name) && typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
             workerBaseShas.set(name, sha);
           }
+        }
+      }
+      if (saved.withdrawnShas && typeof saved.withdrawnShas === 'object' && !Array.isArray(saved.withdrawnShas)) {
+        for (const [name, sha] of Object.entries(saved.withdrawnShas)) {
+          if (typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) withdrawnTips.set(name, sha);
         }
       }
     } catch {
@@ -1031,6 +1039,7 @@ export async function startMergeOrchestrator(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
       ),
       ...(Object.keys(baseShas).length ? { baseShas } : {}),
+      ...(withdrawnTips.size ? { withdrawnShas: Object.fromEntries(withdrawnTips) } : {}),
       ...(service ? { service } : {}),
       ...(pendingFanOut.size ? {
         pendingFanOut: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(pendingFanOut) },
@@ -1087,7 +1096,9 @@ export async function startMergeOrchestrator(
   function collectReceiverBases(workerName: string): Record<string, string> {
     const receiverBases: Record<string, string> = {};
     for (const other of workers.values()) {
-      if (other.workerName !== workerName && other.baseSha) receiverBases[other.workerName] = other.baseSha;
+      if (other.workerName !== workerName && other.baseSha && !withdrawnTips.has(other.workerName)) {
+        receiverBases[other.workerName] = other.baseSha;
+      }
     }
     return receiverBases;
   }
@@ -1108,7 +1119,7 @@ export async function startMergeOrchestrator(
     const previous = pendingFanOut.get(workerName)?.receiverBases;
     if (previous) {
       for (const [receiverName, base] of Object.entries(previous)) {
-        if (receiverName === workerName || receiverName in receiverBases) continue;
+        if (receiverName === workerName || receiverName in receiverBases || withdrawnTips.has(receiverName)) continue;
         const receiver = workers.get(receiverName);
         if (!receiver) {
           receiverBases[receiverName] = base;
@@ -1172,6 +1183,21 @@ export async function startMergeOrchestrator(
     }
   }
 
+  // A withdrawal fence blocks every saved base while the worker keeps the withdrawn tip's history.
+  // A reset or rebase onto the leader that drops that history clears the fence and recovers.
+  function withdrawalDisposition(entry: WorkerEntry, tips: WorkerTips): 'none' | 'recovered' | 'blocked' {
+    const withdrawn = withdrawnTips.get(entry.workerName);
+    if (!withdrawn) return 'none';
+    try {
+      if (!isAncestor(tips.leaderSha, tips.workerSha) || isAncestor(withdrawn, tips.workerSha)) return 'blocked';
+    } catch {
+      return 'blocked';
+    }
+    withdrawnTips.delete(entry.workerName);
+    persistState();
+    return 'recovered';
+  }
+
   function workerStatus(
     entry: WorkerEntry,
     tips: WorkerTips,
@@ -1179,10 +1205,17 @@ export async function startMergeOrchestrator(
   ): 'integrated' | 'inherited' | 'eligible' | 'unknown' {
     const { workerSha, leaderSha } = tips;
     if (isAncestor(workerSha, leaderSha)) {
+      if (withdrawnTips.delete(entry.workerName)) persistState();
       setWorkerBase(entry, workerSha);
       entry.consecutiveFailures = 0;
       entry.publicationBlocker = undefined;
       return 'integrated';
+    }
+    const withdrawal = withdrawalDisposition(entry, tips);
+    if (withdrawal === 'blocked') return 'unknown';
+    if (withdrawal === 'recovered') {
+      setWorkerBase(entry, leaderSha);
+      return 'eligible';
     }
     if (isInheritedTip(entry, workerSha)) return 'inherited';
     const baseSha = freshWorktreeBaseSha ?? entry.baseSha;
@@ -1489,7 +1522,17 @@ export async function startMergeOrchestrator(
     const integrated = (published === candidate && !pendingFanOut.has(entry.workerName))
       || (isAncestor(tips.leaderSha, published) && isAncestor(tips.workerSha, published));
     if (!integrated) {
-      if (pendingFanOut.delete(entry.workerName)) persistState();
+      // A withdrawn publication invalidates every saved base for this worker, so an older pending
+      // fan-out or a later registration cannot make the withdrawn commits eligible again.
+      let changed = pendingFanOut.delete(entry.workerName);
+      if (retireReceiver(entry.workerName)) changed = true;
+      if (workerBaseShas.delete(entry.workerName)) changed = true;
+      if (withdrawnTips.get(entry.workerName) !== tips.workerSha) {
+        withdrawnTips.set(entry.workerName, tips.workerSha);
+        changed = true;
+      }
+      entry.baseSha = undefined;
+      if (changed) persistState();
       return 'worker-base-unknown';
     }
     const pending = pendingFanOut.get(entry.workerName);

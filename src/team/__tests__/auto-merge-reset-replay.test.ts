@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 import { atomicWriteJson } from '../fs-utils.js';
@@ -65,6 +65,96 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(fixture.getBranchSha(receiver.branch)).toBe(receiverSha);
     expect(ancestryStatus(receiverSha)).toBe(1);
     expect(events().filter((event) => event.type === 'rebase_succeeded' && event.worker === receiver.name)).toHaveLength(0);
+  });
+
+  async function withdrawReceiverPublication() {
+    const { leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(sender.name);
+    await handle.registerWorker(receiver.name);
+    // The dirty receiver misses the sender's fan-out, so the pending publication keeps the older base.
+    writeFileSync(join(receiver.worktreePath, 'README.md'), 'local edits');
+    await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    const base = fixture.getBranchSha(leaderBranch);
+    await handle.pollOnce();
+    const leader = fixture.getBranchSha(leaderBranch);
+    const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    expect(ancestryStatus(receiverSha)).toBe(1);
+
+    // The receiver publishes, and the leader hook withdraws that publication.
+    const hook = installGitHook('post-merge', `git symbolic-ref -q HEAD && git reset --hard ${leader}`);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    expect(fixture.getBranchSha(receiver.branch)).toBe(receiverSha);
+    expect(ancestryStatus(receiverSha)).toBe(1);
+    rmSync(hook, { force: true });
+    git(receiver.worktreePath, 'checkout', '--', 'README.md');
+    expect(git(receiver.worktreePath, 'status', '--porcelain')).toBe('');
+    return { handle, sender, receiver, receiverSha, leader, base };
+  }
+
+  it('does not revive a withdrawn receiver publication from an older pending fan-out', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, receiver, receiverSha, leader } = await withdrawReceiverPublication();
+
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    expect(fixture.getBranchSha(receiver.branch)).toBe(receiverSha);
+    expect(ancestryStatus(receiverSha)).toBe(1);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: receiver.name, reason: 'worker-base-unknown' }],
+    });
+    const leaderInbox = readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md'), 'utf8');
+    expect(leaderInbox).toContain(receiver.name);
+  });
+
+  it('does not revive a withdrawn receiver publication after a restart', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, sender, receiver, receiverSha, leader, base } = await withdrawReceiverPublication();
+    await drain(handle);
+
+    const restarted = await start();
+    await restarted.registerWorker(receiver.name, base);
+    await restarted.registerWorker(sender.name);
+    for (let poll = 0; poll < 6; poll += 1) await restarted.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    expect(fixture.getBranchSha(receiver.branch)).toBe(receiverSha);
+    expect(ancestryStatus(receiverSha)).toBe(1);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
+  });
+
+  it('publishes work after a withdrawn receiver resets onto the leader', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, receiver, leader } = await withdrawReceiverPublication();
+
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    git(receiver.worktreePath, 'reset', '--hard', leader);
+    await handle.pollOnce();
+    const after = await fixture.commitFile(receiver.name, 'after.txt', 'work after withdrawal\n');
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(after)).toBe(0);
+    expect(existsSync(join(repoRoot, 'after.txt'))).toBe(true);
+    expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
+  });
+
+  it('publishes work after a withdrawn receiver rebases onto the leader', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { handle, receiver, leader } = await withdrawReceiverPublication();
+
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leader);
+    git(receiver.worktreePath, 'rebase', leaderBranch);
+    const after = await fixture.commitFile(receiver.name, 'after-rebase.txt', 'work after withdrawal\n');
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(after)).toBe(0);
+    expect(existsSync(join(repoRoot, 'after-rebase.txt'))).toBe(true);
   });
 
   it('publishes work after a restart when the worker was reset to an older base', async () => {
