@@ -640,10 +640,13 @@ describe('downscaledReadInput on files that are not read', () => {
     mkdirSync(images, { recursive: true });
     const eightDaysAgo = (Date.now() - 8 * 24 * 60 * 60 * 1000) / 1000;
     const old = join(images, 'aaaaaaaaaaaa.png');
+    const oldSource = join(images, 'aaaaaaaaaaaa.png.bbbbbbbbbbbb.source');
     const other = join(images, 'notes.txt');
     writeFileSync(old, 'old copy');
+    writeFileSync(oldSource, 'old source');
     writeFileSync(other, 'not a copy');
     utimesSync(old, eightDaysAgo, eightDaysAgo);
+    utimesSync(oldSource, eightDaysAgo, eightDaysAgo);
     utimesSync(other, eightDaysAgo, eightDaysAgo);
     const recent = join(images, 'bbbbbbbbbbbb.png');
     writeFileSync(recent, 'recent copy');
@@ -651,6 +654,7 @@ describe('downscaledReadInput on files that are not read', () => {
     writeFileSync(source, encodePng(solid(1000, 600, [30, 60, 90, 255])));
     expect(downscale(source)).not.toBeNull();
     expect(existsSync(old)).toBe(false);
+    expect(existsSync(oldSource)).toBe(false);
     expect(existsSync(recent)).toBe(true);
     expect(existsSync(other)).toBe(true);
   });
