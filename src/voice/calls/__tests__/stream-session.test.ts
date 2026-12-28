@@ -1094,6 +1094,57 @@ describe('stream session', () => {
     await waitUntil(() => !twilio.open);
   });
 
+  it('close does not report unheard for a turn that took the flag when the callee heard part of it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście');
+    // Claude has begun this reply, but no audio of it is sent: it is given back and the next turn takes the unheard flag.
+    rig.events.started();
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+
+    rig.events.ended('Nie.');
+    expect(rig.agent.turns[2]?.input.previousHeard).toBe('');
+    rig.agent.turns[2]?.say('Dwieście złotych, a ulgowy.');
+    rig.mouth.speeches[2]?.release(1);
+    // One second of audio is sent and one second has played: the first word of the reply was heard.
+    vi.setSystemTime(1_002_000);
+    expect(rig.live?.close()).toEqual({
+      lines: [
+        { who: 'callee', text: 'Nie.' },
+        { who: 'agent', text: 'Dwieście' },
+      ],
+      unanswered: null,
+      opening: false,
+    });
+    await waitUntil(() => !twilio.open);
+  });
+
+  it('close reports unheard when a cut reply had no words heard and the session ends', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.mouth.speeches[1]?.release(1);
+    // The callee speaks at once: none of the reply has played yet, so the callee heard none of it.
+    rig.events.started();
+    await waitUntil(() => twilio.count('clear') === 1);
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'Ile kosztuje bilet?']);
+
+    expect(rig.live?.close()).toEqual({ lines: [], unanswered: null, opening: false, unheard: true });
+    await waitUntil(() => !twilio.open);
+  });
+
   it('close leaves unheard out when no reply was cut', async () => {
     const rig = await startRig();
     await beginCall(rig);

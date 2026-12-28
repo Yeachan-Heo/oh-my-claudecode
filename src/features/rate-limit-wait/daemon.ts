@@ -789,12 +789,14 @@ export async function detectBlockedPanes(config?: DaemonConfig): Promise<DaemonR
     ...(herdrEnabled ? await scanForBlockedHerdrPanes(cfg.paneLinesToCapture) : []),
   ];
 
+  const running = isDaemonRunning(cfg);
+
   return {
     success: true,
     message: formatBlockedPanesSummary(blockedPanes),
     state: {
-      isRunning: isDaemonRunning(cfg),
-      pid: readPidFile(cfg),
+      isRunning: running,
+      pid: running ? readPidFile(cfg) : null,
       startedAt: null,
       lastPollAt: new Date(),
       rateLimitStatus,

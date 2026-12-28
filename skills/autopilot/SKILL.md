@@ -83,7 +83,7 @@ V1 does not support `stageModels`, model routing, provider or role selection; in
 
 Before the first unit of work, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Always ask, even when a limit is already set: an earlier run's amount does not carry over. Skip the question only when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` once the run's state file is active (the command needs an active run), and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
 
-At the start of every run, once its state file is active, write `paused_at: null` with `state_write(mode="autopilot", session_id=<current_session_id>, state={"paused_at": null})`. `state_write` merges into an existing autopilot state, so without this write a pause left by an earlier run would still release the new run from the Stop hook.
+At the start of every run, once its state file is active, write `paused_at: null` and `last_checked_at` (current ISO time) with `state_write(mode="autopilot", session_id=<current_session_id>, state={"paused_at": null, "last_checked_at": "<current ISO time>"})`. `state_write` merges into an existing autopilot state, so without this write a pause left by an earlier run would still release the new run from the Stop hook. The Stop hook treats a state older than 2 hours as abandoned, using the newest of `last_checked_at`, `updated_at` and `started_at`; the fresh `last_checked_at` keeps an inherited old `started_at` from leaving the new run unguarded. This applies to a run without `--workflow`: `state_write` refuses plain writes to a named workflow run's state.
 
 <Steps>
 1. **Phase 0 - Expansion**: Turn the user's idea into a detailed spec
@@ -249,7 +249,7 @@ Limitations:
 
 ## Resume
 
-If autopilot was cancelled or failed, run `/oh-my-claudecode:autopilot` again to resume from where it stopped. On resume, write `paused_at: null` and `last_checked_at` (current ISO time) with `state_write` (see `pauseAfterExpansion` in Configuration) for the same reason: the Stop hook treats a state older than 2 hours as abandoned.
+If autopilot was cancelled or failed, run `/oh-my-claudecode:autopilot` again to resume from where it stopped. On resume, write `paused_at: null` and `last_checked_at` (current ISO time) with `state_write` (see `pauseAfterExpansion` in Configuration) for the same reason: the Stop hook treats a state older than 2 hours as abandoned. This applies to a run without `--workflow`: `state_write` refuses plain writes to a named workflow run's state.
 
 ## Best Practices for Input
 

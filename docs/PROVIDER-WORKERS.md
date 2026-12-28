@@ -588,7 +588,7 @@ provider-accounts.cjs disable --settings <file>
 - `generate` writes its target atomically, and only when the model ended its answer itself (`end_turn` or `stop_sequence`); a cut answer leaves the target unchanged. It refuses a template that holds a secret shape.
 - `OMC_OFFLOAD_PROFILE=<name>` names the profile the worker reads; unset, the profile the provider tools choose is used. With a built-in task or this variable set, the answer names the host and the model that received the call.
 - Paths follow the advisor's input checks: a real path under the project root, no `.git`, `.claude` or `.omc` component, no key files. Known secret shapes are masked before the text is sent. A Kiro tier is refused.
-- Each call that the provider answered is one line in `offload/ledger.jsonl` of the provider state directory (cost only, no text); a call that fails or times out is not recorded. A call has 120 seconds.
+- Each call that the provider answered is one line in `offload/ledger.jsonl` of the provider state directory (cost only, no text), written before the answer is judged: a `generate` answer that is cut, empty or cannot be written returns an error, but its line stays. A call that fails or times out before the answer, or whose ledger write fails, returns an error and writes no line. A call has 120 seconds.
 - Risk: the text of the named files is sent to the provider of the chosen tier, and the cost is that provider's bill. Masking is best effort. The answer is the model's output and is not checked against the files.
 
 ## Security notes

@@ -215,21 +215,27 @@ class StreamSession implements LiveCall {
     const head = this.queue[0];
     // Only the head can be on the line. Its audio is cleared once, and what it made the callee hear is recorded below.
     const report = head?.sounding && head.audioSent && this.line !== undefined ? this.line.clear() : SILENT;
+    // Counted before the flags are read: a head the callee heard part of is not a reply the callee missed.
+    const headHeard = head?.sounding && head.audioSent ? heardWords(head, report) : '';
     const lines: SpokenLine[] = [];
     // The flag is set now, or a turn that took it leaves unfinished: the callee has not heard the last reply.
     let unheard = this.unheard;
+    // A cut that the callee heard nothing of, still held by the session or left with a turn that never sounded.
+    let missed = this.cutHeard === '';
     for (const turn of this.queue.splice(0)) {
-      if (turn.unheardBefore) unheard = true;
+      if (turn.unheardBefore && (turn !== head || headHeard === '')) unheard = true;
+      if (turn.previousHeard === '') missed = true;
       if (turn === head && turn.kind !== 'owner' && turn.sounding && turn.audioSent) {
-        lines.push(...spokenLines(turn, heardWords(turn, report)));
+        lines.push(...spokenLines(turn, headHeard));
       } else if (turn.kind === 'owner') {
-        if (turn === head && turn.sounding && turn.audioSent) lines.push(...spokenLines(turn, heardWords(turn, report)));
+        if (turn === head && turn.sounding && turn.audioSent) lines.push(...spokenLines(turn, headHeard));
       } else if (turn.kind === 'answer') {
         this.owed = joinWords(this.owed, turn.heard);
       }
       lines.push(...turn.after);
       stopTurn(turn);
     }
+    if (missed && headHeard === '') unheard = true;
     const unanswered = this.owed;
     this.owed = null;
     this.clearTimers();
