@@ -1,0 +1,306 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { git, useMergeFixture } from './helpers/merge-fixture.js';
+
+function hasSshKeygen(): boolean {
+  const probe = spawnSync('ssh-keygen', ['-Y'], { encoding: 'utf-8' });
+  if (probe.error) return false;
+  const output = `${probe.stdout ?? ''}\n${probe.stderr ?? ''}`;
+  return /(?:^|\s)sign(?:\s|$)/.test(output) && /(?:^|\s)verify(?:\s|$)/.test(output);
+}
+
+function hasGpg(): boolean {
+  const probe = spawnSync('gpg', ['--version'], { encoding: 'utf-8' });
+  return !probe.error && probe.status === 0;
+}
+
+const sshSigningAvailable = hasSshKeygen();
+const gpgAvailable = hasGpg();
+
+describe('auto-merge publication signature verification', () => {
+  const context = useMergeFixture();
+  const { start, events, ancestryStatus, installGitHook } = context;
+  let fixture: typeof context.fixture;
+  let config: typeof context.config;
+  const gpgHomes: string[] = [];
+
+  beforeEach(() => {
+    ({ fixture, config } = context);
+    gpgHomes.length = 0;
+  });
+
+  afterEach(() => {
+    for (const home of gpgHomes) {
+      try {
+        execFileSync('gpgconf', ['--kill', 'all'], {
+          env: { ...process.env, GNUPGHOME: home },
+          stdio: 'pipe',
+        });
+      } catch {
+        // A home gpg never started has no agent to stop.
+      }
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  function runGpg(home: string, args: string[], input?: string): string {
+    return execFileSync('gpg', args, {
+      env: { ...process.env, GNUPGHOME: home },
+      encoding: 'utf-8',
+      input,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    }).trim();
+  }
+
+  function makeGpgHome(): string {
+    // Keep the GNUPGHOME path short so gpg-agent socket paths stay under the Unix limit.
+    const home = mkdtempSync(join(tmpdir(), 'og-'));
+    gpgHomes.push(home);
+    return home;
+  }
+
+  function createOpenPgpKeyring(): { signHome: string; verifyHome: string; fingerprint: string } {
+    const signHome = makeGpgHome();
+    const verifyHome = makeGpgHome();
+    runGpg(signHome, [
+      '--batch', '--pinentry-mode', 'loopback', '--passphrase', '',
+      '--quick-generate-key', 'Test User <test@example.com>', 'default', 'default', 'never',
+    ]);
+    const listing = runGpg(signHome, ['--batch', '--with-colons', '--list-keys', 'test@example.com']);
+    const fingerprint = listing.split('\n')
+      .find(line => line.startsWith('fpr:'))
+      ?.split(':')[9];
+    if (!fingerprint) throw new Error('generated OpenPGP key has no fingerprint');
+    const exported = execFileSync('gpg', ['--batch', '--export', 'test@example.com'], {
+      env: { ...process.env, GNUPGHOME: signHome },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const pubPath = join(signHome, 'public.gpg');
+    writeFileSync(pubPath, exported);
+    runGpg(verifyHome, ['--batch', '--quiet', '--import', pubPath]);
+    runGpg(verifyHome, ['--batch', '--quiet', '--check-trustdb']);
+    return { signHome, verifyHome, fingerprint };
+  }
+
+  async function commitOpenPgpSignedWorker(
+    workerName: string,
+    signHome: string,
+    fingerprint: string,
+  ): Promise<string> {
+    const worker = fixture.workers.find(candidate => candidate.name === workerName);
+    if (!worker) throw new Error(`unknown worker ${workerName}`);
+    await fixture.commitFile(workerName, 'result.txt', 'worker\n');
+    execFileSync('git', ['commit', '--amend', '--no-edit', `-S${fingerprint}`], {
+      cwd: worker.worktreePath,
+      env: {
+        ...process.env,
+        GNUPGHOME: signHome,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_SYSTEM: '/dev/null',
+      },
+      stdio: 'pipe',
+    });
+    return fixture.getBranchSha(worker.branch);
+  }
+
+  function enableVerificationFromHook(): void {
+    installGitHook('pre-merge-commit', 'git config --local merge.verifySignatures true');
+  }
+
+  function configureSshSigning(repoRoot: string): { allowed: string; pub: string; otherPub: string } {
+    const signingKey = join(repoRoot, '.git', 'worker-key');
+    const otherKey = join(repoRoot, '.git', 'other-key');
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', signingKey], { stdio: 'pipe' });
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', otherKey], { stdio: 'pipe' });
+    const pub = readFileSync(signingKey + '.pub', 'utf-8').trim();
+    const otherPub = readFileSync(otherKey + '.pub', 'utf-8').trim();
+    const allowed = join(repoRoot, '.git', 'allowed_signers');
+    writeFileSync(allowed, `test@example.com ${pub}\n`);
+    git(repoRoot, 'config', 'gpg.format', 'ssh');
+    git(repoRoot, 'config', 'user.signingKey', signingKey);
+    git(repoRoot, 'config', 'gpg.ssh.allowedSignersFile', allowed);
+    git(repoRoot, 'config', 'merge.verifySignatures', 'true');
+    return { allowed, pub, otherPub };
+  }
+
+  it('refuses a signed worker when the merge hook overwrites allowedSignersFile in place, then publishes after restore', async (ctx) => {
+    if (!sshSigningAvailable) ctx.skip('ssh-keygen with signing support is not installed');
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const { allowed, pub, otherPub } = configureSshSigning(repoRoot);
+    const marker = join(repoRoot, '.git', 'allowed-overwritten');
+    installGitHook('pre-merge-commit', [
+      `if [ ! -e ${JSON.stringify(marker)} ]; then`,
+      `  printf 'test@example.com %s\\n' ${JSON.stringify(otherPub)} > ${JSON.stringify(allowed)}`,
+      `  touch ${JSON.stringify(marker)}`,
+      'fi',
+    ].join('\n'));
+
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+    git(worker.worktreePath, 'commit', '--amend', '--no-edit', '-S');
+    const sha = fixture.getBranchSha(worker.branch);
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(events()).toContainEqual(expect.objectContaining({
+      type: 'merge_conflict',
+      worker: worker.name,
+      data: { conflictingFiles: ['(merge failed after clean check)'], mergeBaseSha: 'unknown' },
+    }));
+    expect(readFileSync(allowed, 'utf-8')).toBe(`test@example.com ${otherPub}\n`);
+
+    // A second poll while the trust material is still broken stays refused without a second inbox message.
+    const inbox = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'leader', 'inbox.md');
+    const inboxBefore = readFileSync(inbox, 'utf-8');
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(readFileSync(inbox, 'utf-8')).toBe(inboxBefore);
+    expect(events().filter(event => event.type === 'merge_conflict')).toHaveLength(1);
+
+    writeFileSync(allowed, `test@example.com ${pub}\n`);
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('refuses publication when a post-merge hook overwrites allowedSignersFile without a leader checkout', async (ctx) => {
+    if (!sshSigningAvailable) ctx.skip('ssh-keygen with signing support is not installed');
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const { allowed, pub, otherPub } = configureSshSigning(repoRoot);
+    const marker = join(repoRoot, '.git', 'post-merge-overwritten');
+    installGitHook('post-merge', [
+      `if [ ! -e ${JSON.stringify(marker)} ]; then`,
+      `  printf 'test@example.com %s\\n' ${JSON.stringify(otherPub)} > ${JSON.stringify(allowed)}`,
+      `  touch ${JSON.stringify(marker)}`,
+      'fi',
+    ].join('\n'));
+    git(repoRoot, 'checkout', '--detach');
+
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+    git(worker.worktreePath, 'commit', '--amend', '--no-edit', '-S');
+    const sha = fixture.getBranchSha(worker.branch);
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict', worker: worker.name }));
+    expect(readFileSync(allowed, 'utf-8')).toBe(`test@example.com ${otherPub}\n`);
+
+    writeFileSync(allowed, `test@example.com ${pub}\n`);
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(fixture.getBranchSha(leaderBranch)).not.toBe(base);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('retries an unsigned worker after a one-shot verification policy is turned off', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const marker = join(repoRoot, '.git', 'verification-enabled');
+    installGitHook('pre-merge-commit', [
+      `if [ ! -e ${JSON.stringify(marker)} ]; then`,
+      `  touch ${JSON.stringify(marker)}`,
+      '  git config --local merge.verifySignatures true',
+      'fi',
+    ].join('\n'));
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict', worker: worker.name }));
+
+    // A repeated poll under the rejecting policy is still retried, not remembered as terminal.
+    await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(events().filter(event => event.type === 'merge_conflict')).toHaveLength(1);
+
+    git(repoRoot, 'config', '--unset', 'merge.verifySignatures');
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  it('refuses an OpenPGP-signed worker with unknown trust in the public keyring', async (ctx) => {
+    if (!gpgAvailable) ctx.skip('gpg is not installed for OpenPGP trust verification');
+    const { leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const { signHome, verifyHome, fingerprint } = createOpenPgpKeyring();
+    enableVerificationFromHook();
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await commitOpenPgpSignedWorker(worker.name, signHome, fingerprint);
+    vi.stubEnv('GNUPGHOME', verifyHome);
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict', worker: worker.name }));
+  });
+
+  it('accepts an OpenPGP-signed worker when the same key has ultimate trust', async (ctx) => {
+    if (!gpgAvailable) ctx.skip('gpg is not installed for OpenPGP trust verification');
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const { signHome, verifyHome, fingerprint } = createOpenPgpKeyring();
+    execFileSync('gpg', ['--batch', '--quiet', '--import-ownertrust'], {
+      env: { ...process.env, GNUPGHOME: verifyHome },
+      input: `${fingerprint}:6:\n`,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    runGpg(verifyHome, ['--batch', '--quiet', '--check-trustdb']);
+    enableVerificationFromHook();
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await commitOpenPgpSignedWorker(worker.name, signHome, fingerprint);
+    vi.stubEnv('GNUPGHOME', verifyHome);
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(join(repoRoot, 'result.txt'), 'utf-8')).toBe('worker\n');
+  });
+
+  it('accepts an OpenPGP-signed worker with unknown trust when gpg.minTrustLevel is undefined', async (ctx) => {
+    if (!gpgAvailable) ctx.skip('gpg is not installed for OpenPGP trust verification');
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const { signHome, verifyHome, fingerprint } = createOpenPgpKeyring();
+    git(repoRoot, 'config', 'gpg.minTrustLevel', 'undefined');
+    enableVerificationFromHook();
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await commitOpenPgpSignedWorker(worker.name, signHome, fingerprint);
+    vi.stubEnv('GNUPGHOME', verifyHome);
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+});

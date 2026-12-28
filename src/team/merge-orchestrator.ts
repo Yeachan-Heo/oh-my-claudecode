@@ -150,6 +150,8 @@ interface WorkerEntry {
   rebase?: { originalSha: string; onto?: string };
   /** `${leaderSha}:${workerSha}` of the last leader-sync refusal reported to the leader inbox. */
   leaderBlockedKey?: string;
+  /** `${leaderSha}:${workerSha}` of the last publication signature refusal reported to the leader inbox. */
+  signatureBlockedKey?: string;
   consecutiveFailures: number;
   /** Fan-out rebase failures and the poll cycle before retrying this receiver. */
   fanOutFailures?: number;
@@ -537,31 +539,38 @@ function mergeSignaturePolicy(settings: string[], mergeOptions: string): MergeSi
   return { verify, gpg };
 }
 
-function signatureSettingsSnapshot(settings: string[]): string {
-  const grouped = new Map<string, string[]>();
-  for (const setting of settings) {
+function hasGpgMinTrustLevel(settings: string[]): boolean {
+  return settings.some(setting => {
     const separator = setting.indexOf('=');
     const key = separator < 0 ? setting : setting.slice(0, separator);
-    const value = separator < 0 ? '' : setting.slice(separator + 1);
-    const canonical = canonicalConfigKey(key);
-    const values = grouped.get(canonical) ?? [];
-    values.push(value);
-    grouped.set(canonical, values);
-  }
-  return JSON.stringify(
-    [...grouped.entries()].sort(([left], [right]) => left.localeCompare(right)),
-  );
+    return canonicalConfigKey(key) === 'gpg.mintrustlevel';
+  });
 }
 
-/** Verify the worker tip with Git's signature check, without running any hooks. */
+/**
+ * Verify the worker tip with the same rules as `git merge --verify-signatures`,
+ * without running any hooks. Without gpg.minTrustLevel, merge requires at least
+ * marginal trust (reported as `G` by `%G?`); with it set, merge defers to Git's
+ * configured signature threshold, which `verify-commit` enforces.
+ */
 function verifyWorkerSignature(context: string, settings: string[], workerSha: string): boolean {
+  const configArgs = mergeConfigArgs(context, settings);
   try {
-    execFileSync('git', [...mergeConfigArgs(context, settings), 'verify-commit', workerSha], {
+    if (hasGpgMinTrustLevel(settings)) {
+      execFileSync('git', [...configArgs, 'verify-commit', workerSha], {
+        cwd: context,
+        stdio: 'pipe',
+        windowsHide: true,
+      });
+      return true;
+    }
+    const validity = execFileSync('git', ['--no-pager', ...configArgs, 'log', '-1', '--format=%G?', workerSha], {
       cwd: context,
+      encoding: 'utf-8',
       stdio: 'pipe',
       windowsHide: true,
-    });
-    return true;
+    }).trim();
+    return validity === 'G';
   } catch {
     return false;
   }
@@ -569,23 +578,21 @@ function verifyWorkerSignature(context: string, settings: string[], workerSha: s
 
 /**
  * Whether the effective leader policy right now requires a fresh signature
- * check of `workerSha`: verification is on and either it was off for the
- * scratch merge or its gpg.* settings changed after that merge.
+ * check of `workerSha`. Re-verify against the current trust material on every
+ * publication: hooks can change the keyring, allowed signers or revocation
+ * file without changing any gpg.* setting.
  */
 function publicationSignatureRejected(
   repoRoot: string,
   leaderBranch: string,
   detachedFallback: string,
-  scratch: MergeSignaturePolicy,
   workerSha: string,
 ): boolean {
   const context = leaderConfigContext(repoRoot, leaderBranch, detachedFallback);
   const settings = readMergeConfig(context);
   const mergeOptions = gitOutput(context, 'config', '--default', '', '--get', `branch.${leaderBranch}.mergeOptions`);
   const policy = mergeSignaturePolicy(settings, mergeOptions);
-  return policy.verify
-    && (!scratch.verify || signatureSettingsSnapshot(scratch.gpg) !== signatureSettingsSnapshot(policy.gpg))
-    && !verifyWorkerSignature(context, policy.gpg, workerSha);
+  return policy.verify && !verifyWorkerSignature(context, policy.gpg, workerSha);
 }
 
 /**
@@ -1680,12 +1687,11 @@ export async function startMergeOrchestrator(
     }
   }
 
-  async function reportMergeConflict(
+  async function notifyMergeConflict(
     entry: WorkerEntry,
     conflictingFiles: string[],
     mergeBaseSha: string,
   ): Promise<void> {
-    entry.consecutiveFailures += 1;
     const message = formatMergeConflictForLeader({
       workerName: entry.workerName,
       workerBranch: entry.workerBranch,
@@ -1701,6 +1707,15 @@ export async function startMergeOrchestrator(
       worker: entry.workerName,
       data: { conflictingFiles, mergeBaseSha },
     });
+  }
+
+  async function reportMergeConflict(
+    entry: WorkerEntry,
+    conflictingFiles: string[],
+    mergeBaseSha: string,
+  ): Promise<void> {
+    entry.consecutiveFailures += 1;
+    await notifyMergeConflict(entry, conflictingFiles, mergeBaseSha);
   }
 
   async function reportBlocked(entry: WorkerEntry, reason: string): Promise<PendingReason> {
@@ -1890,6 +1905,16 @@ export async function startMergeOrchestrator(
         if (idle && workerSha === entry.baseSha) return;
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
         if (idle && tips.leaderSha === entry.lastCheckedLeaderSha) return;
+        const rejectSignature = async (): Promise<PendingReason> => {
+          // Keep the worker eligible for the next poll: trust material or policy may change.
+          entry.consecutiveFailures += 1;
+          const key = `${tips.leaderSha}:${tips.workerSha}`;
+          if (entry.signatureBlockedKey !== key) {
+            entry.signatureBlockedKey = key;
+            await notifyMergeConflict(entry, ['(merge failed after clean check)'], 'unknown');
+          }
+          return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
+        };
 
         if (observeTip(entry, workerSha)) {
           await logEvent({ type: 'commit_observed', worker: entry.workerName, data: { sha: workerSha } });
@@ -1968,7 +1993,6 @@ export async function startMergeOrchestrator(
         // Checkout can run a hook. Check the worker phase again at the actual merge.
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
         const mergeOptions = gitOutput(configContext, 'config', '--default', '', '--get', `branch.${leaderBranchName}.mergeOptions`);
-        const scratchSignature = mergeSignaturePolicy(mergeConfig, mergeOptions);
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {
           ...tips,
           mergeOptions,
@@ -1982,6 +2006,10 @@ export async function startMergeOrchestrator(
           return rebaseStateDir(wtPath) ? 'rebase-in-progress' : 'worker-base-unknown';
         }
         if (!result.success) {
+          // A signature-verifying merge can fail here while trust material changes; keep it retryable.
+          if (publicationSignatureRejected(config.repoRoot, leaderBranchName, mergerPath, tips.workerSha)) {
+            return rejectSignature();
+          }
           entry.lastCheckedLeaderSha = tips.leaderSha;
           const files = result.conflicts.length ? result.conflicts : ['(merge failed after clean check)'];
           await reportMergeConflict(entry, files, 'unknown');
@@ -2025,7 +2053,7 @@ export async function startMergeOrchestrator(
         const publicationContext = leaderConfigContext(config.repoRoot, leaderBranchName, mergerPath);
         const hookConfig = readMergeConfig(publicationContext);
         const verifyBeforePublish = () => publicationSignatureRejected(
-          config.repoRoot, leaderBranchName, mergerPath, scratchSignature, tips.workerSha,
+          config.repoRoot, leaderBranchName, mergerPath, tips.workerSha,
         );
         const landed = advanceLeader(
           config.repoRoot, leaderBranchName, tips.leaderSha, candidate, hookConfig, mergerPath, tips.workerSha, verifyBeforePublish,
@@ -2035,14 +2063,13 @@ export async function startMergeOrchestrator(
           return 'worker-base-unknown';
         }
         if (landed.status === 'signature-rejected') {
-          entry.lastCheckedLeaderSha = tips.leaderSha;
-          await reportMergeConflict(entry, ['(merge failed after clean check)'], 'unknown');
-          return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
+          return rejectSignature();
         }
         if (landed.status === 'blocked') {
           return reportLeaderBlocked(entry, tips.leaderSha, workerSha, landed.detail, landed.worktreePath);
         }
         entry.leaderBlockedKey = undefined;
+        entry.signatureBlockedKey = undefined;
         entry.baseSha = undefined;
         rememberPendingFanOut(entry.workerName, tips, candidate, landed.checkoutRequired !== false);
         if (landed.rejectedHookTip) {
