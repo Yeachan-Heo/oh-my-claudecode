@@ -863,6 +863,13 @@ describe('missingNeeds', () => {
     expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_NEED_B' ? '1' : undefined) }))).toEqual([]);
   });
 
+  it('needs the value in values when one is given, and any value without it', () => {
+    const needs = [{ kind: 'env' as const, anyOf: ['X'], values: { X: '1' } }];
+    expect(missingNeeds(needs, context({ envValue: () => '0' }))).toEqual(['Set X=1.']);
+    expect(missingNeeds(needs, context({ envValue: () => '1' }))).toEqual([]);
+    expect(missingNeeds([{ kind: 'env' as const, anyOf: ['X'] }], context({ envValue: () => '0' }))).toEqual([]);
+  });
+
   it('names a feature that must be on, and a list item that is not in its list', () => {
     expect(missingNeeds([{ kind: 'feature', anyOf: ['alpha'] }], context())).toEqual(['Turn on alpha first.']);
     expect(
@@ -887,6 +894,37 @@ describe('missingNeeds', () => {
     const other = process.platform === 'win32' ? 'linux' : 'win32';
     expect(missingNeeds([{ kind: 'platform', os: [other] }], context())).toEqual([`Works only on ${other}.`]);
     expect(missingNeeds([{ kind: 'node', major: 9999 }], context())).toEqual(['Needs Node.js 9999 or newer.']);
+  });
+
+  it('counts a named global on an older Node, and only an existing one', () => {
+    expect(missingNeeds([{ kind: 'node', major: 9999, global: 'Array' }], context())).toEqual([]);
+    expect(missingNeeds([{ kind: 'node', major: 9999, global: 'no-such-global-omc-test' }], context())).toEqual([
+      'Needs Node.js 9999 or newer.',
+    ]);
+  });
+
+  it('gives no notifications.enabled sentence without a notifications block, and one with a block that lacks it', () => {
+    const need = [{ kind: 'config' as const, file: 'omc-config' as const, path: 'notifications.enabled' }];
+    const noBlock = context({ config: () => ({ ok: true, present: false }) });
+    expect(missingNeeds(need, noBlock)).toEqual([]);
+    const blockWithoutEnabled = context({
+      config: (_file, path) =>
+        path === 'notifications' ? { ok: true, present: true, value: { telegram: { enabled: true } } } : { ok: true, present: false },
+    });
+    expect(missingNeeds(need, blockWithoutEnabled)).toEqual(['Set notifications.enabled in the config file.']);
+  });
+
+  it('counts reply listening on through OMC_REPLY_ENABLED or the reply section, and off otherwise', () => {
+    const need = [{ kind: 'check' as const, name: 'reply-listening' as const }];
+    const text = 'Turn on reply listening: set OMC_REPLY_ENABLED=true or notifications.reply.enabled.';
+    expect(missingNeeds(need, context({ envValue: (name) => (name === 'OMC_REPLY_ENABLED' ? 'true' : undefined) }))).toEqual([]);
+    expect(missingNeeds(need, context({ envValue: (name) => (name === 'OMC_REPLY_ENABLED' ? 'false' : undefined) }))).toEqual([text]);
+    const fileOn = context({
+      config: (_file, path) =>
+        path === 'notifications.reply.enabled' ? { ok: true, present: true, value: true } : { ok: true, present: false },
+    });
+    expect(missingNeeds(need, fileOn)).toEqual([]);
+    expect(missingNeeds(need, context())).toEqual([text]);
   });
 
   it('says a program version is not checked here', () => {

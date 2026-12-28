@@ -145,7 +145,7 @@ const file: GroupFile = {
       id: 'claude-md-management',
       group: 'sessions',
       title: 'Manage the OMC block in CLAUDE.md',
-      summary: 'Setup and updates write the OMC block to global CLAUDE.md and warn when it is stale. Off skips both.',
+      summary: 'Setup and updates write the OMC block to global CLAUDE.md; the plugin warns when it is stale. Off skips both.',
       switch: { kind: 'config', file: 'omc-config', path: 'claudeMdEnabled', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
@@ -186,7 +186,7 @@ const file: GroupFile = {
       id: 'code-simplifier',
       group: 'code',
       title: 'Simplify uncommitted files at Stop',
-      summary: 'While git shows uncommitted source changes, Stop asks the agent to simplify and edit those files.',
+      summary: 'While tracked source files differ from HEAD, Stop asks the agent to simplify and edit them.',
       switch: { kind: 'config', file: 'global', path: 'codeSimplifier.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -198,7 +198,7 @@ const file: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Each Stop while uncommitted source files exist asks the agent for a simplification pass, which uses more model time.',
+          text: 'While tracked source files have uncommitted changes, every other Stop asks the agent for a simplification pass, which uses more model time.',
         },
         {
           kind: 'writes-files',
@@ -208,7 +208,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Every other Stop is held with a request to simplify, while uncommitted source files exist.',
+          text: 'Every other Stop is held with a request to simplify, while tracked source files have uncommitted changes.',
         },
       ],
       surface: 'session',
@@ -219,7 +219,7 @@ const file: GroupFile = {
       id: 'routing-force-inherit',
       group: 'models',
       title: 'Agent models under force-inherit',
-      summary: 'Plugin: agents keep their model. Hooks skip omc.jsonc; OMC_ROUTING_FORCE_INHERIT=true refuses some Agent calls',
+      summary: 'Plugin: agents keep their model. Hooks skip this key; OMC_ROUTING_FORCE_INHERIT=true refuses some Agent calls',
       switch: {
         kind: 'config',
         file: 'omc-jsonc',
@@ -764,7 +764,7 @@ const file: GroupFile = {
       name: 'policy:infra-docker-destroy',
       feature: 'tool-policies',
       title: 'Refuse docker rm -f and prune',
-      summary: 'Plugin only: refuse docker rm -f (also for volumes, images, networks) and docker system prune.',
+      summary: 'Plugin only: refuse docker rm -f (also volume, image, network rm -f) and system prune; rmi -f passes.',
       switch: { kind: 'command', adapter: 'policy', item: 'infra-docker-destroy' },
       whenUnset: { state: 'off' },
       effects: [

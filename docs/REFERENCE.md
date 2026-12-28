@@ -15,6 +15,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [CLI Commands: ask/team/session](#cli-commands-askteamsession)
 - [CLI Commands: refine](#cli-commands-refine)
 - [CLI Commands: review](#cli-commands-review)
+- [Rate limit auto-resume (omc wait)](#rate-limit-auto-resume-omc-wait)
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
@@ -1979,6 +1980,10 @@ A run that starts from a hook has a budget of 1 s; the run is stopped at that li
 - `--remember <name>` (1 to 64 letters, digits, `.`, `_` or `-`) stores the SHA-256 of each file in the global OMC state (`skill-scan/<name>.json`) and lists the new, changed and removed files since the last `--remember` of that name. Only a complete scan is stored.
 - No findings do not prove the package is safe.
 - With `OMC_SKILL_SCAN=1` the skill import runs this scan on the downloaded file and waits for your decision; exit 2 also needs an explicit decision. See [`skills/skill/SKILL.md`](../skills/skill/SKILL.md).
+
+## Rate limit auto-resume (omc wait)
+
+`omc wait --start` (or `omc wait daemon start`) runs a daemon that resumes rate-limited tmux sessions once the limit resets. `omc wait --stop` stops it. It does not survive a computer restart.
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 

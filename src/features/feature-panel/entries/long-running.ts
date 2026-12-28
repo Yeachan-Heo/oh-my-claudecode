@@ -153,7 +153,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'on',
-        text: 'The stop is let through after 3 blocks for the same commit, and on the stop right after a finalize block.',
+        text: 'The stop is let through after 3 blocks for the same commit, on the stop right after a finalize block, and when only the owner can decide the verdict.',
       },
       {
         kind: 'blocks',
@@ -177,7 +177,7 @@ const features: FeatureEntry[] = [
     id: 'change-window',
     group: 'long-running',
     title: 'Change window status at start',
-    summary: 'Show the change window status at session start. The commit and push blocks come from its hooks.',
+    summary: 'Show the change window status at start while it blocks or changes wait. Its git hooks do the blocking.',
     switch: { kind: 'env', env: 'OMC_CHANGE_WINDOW', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -273,7 +273,7 @@ const features: FeatureEntry[] = [
     title: 'Limit background tasks',
     summary: 'Refuse a background call once the session already runs as many background tasks as the limit allows.',
     switch: { kind: 'manual', env: 'OMC_MAX_BACKGROUND_TASKS', howTo: 'Set permissions.maxBackgroundTasks to an integer from 1 to 50 in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"permissions": {"maxBackgroundTasks": 4}}, or set OMC_MAX_BACKGROUND_TASKS to the same integer. The variable wins over the files. Unset, nothing is limited.' },
-    whenUnset: { state: 'off' },
+    whenUnset: { state: 'depends', note: 'Off unless permissions.maxBackgroundTasks is set in a config file.' },
     effects: [
       {
         kind: 'blocks',
@@ -314,7 +314,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'A subagent stop is held while a background job it started still runs, as the host lists it.',
+        text: 'A subagent stop is held, at most 3 times, while a background job it started still runs, as the host lists it.',
       },
       {
         kind: 'removes-protection',
@@ -335,7 +335,7 @@ const features: FeatureEntry[] = [
     id: 'ultragoal-boundary-review',
     group: 'long-running',
     title: 'Review each ultragoal checkpoint',
-    summary: 'Refuses a complete checkpoint without reviewer records for its tree; guards the record file. Plugin only.',
+    summary: 'Refuses a complete checkpoint without reviewer records; only the plugin writes and guards those records.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_BOUNDARY_REVIEW', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -347,7 +347,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'costs-money',
         when: 'on',
-        text: 'Reviewer agents must run at each complete checkpoint, which uses usage.',
+        text: 'Reviewer agents must run for each new tree state at a complete checkpoint, which uses usage; records of an unchanged tree are reused.',
       },
       {
         kind: 'blocks',
@@ -402,7 +402,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'Agents may write review-records.jsonl directly again.',
+        text: 'Agents may write review-records.jsonl directly again, unless OMC_ULTRAGOAL_BOUNDARY_REVIEW=1 or OMC_ULTRAGOAL_STRICT_REVIEWERS still guards it.',
       },
     ],
     surface: 'session',
@@ -413,7 +413,7 @@ const features: FeatureEntry[] = [
     id: 'ultragoal-ask-guard',
     group: 'long-running',
     title: 'Ultragoal question guard',
-    summary: 'In an active ultragoal run, log the agent questions to the user; refuse them with OMC_JEV_STOP_PROGRESS.',
+    summary: 'In an active ultragoal run, refuse unblocked questions with OMC_JEV_STOP_PROGRESS=1; else only log them.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_ASK_GUARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -448,8 +448,8 @@ const features: FeatureEntry[] = [
   {
     id: 'stop-primary',
     group: 'long-running',
-    title: 'One Stop instruction per turn',
-    summary: 'Run the Stop hooks through one dispatcher that joins their answers, the highest-priority block first.',
+    title: 'One dispatcher for the Stop hooks',
+    summary: 'Run five Stop hooks through one dispatcher that joins their answers, the highest-priority block first.',
     switch: { kind: 'env', env: 'OMC_STOP_PRIMARY', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -558,7 +558,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'Repeated tool calls are no longer counted, noted or refused.',
+        text: 'Repeated tool calls are no longer counted, noted or refused, except for agent types that OMC_LOOP_GUARD_AGENTS sets to warn or stop.',
       },
     ],
     surface: 'session',
@@ -569,7 +569,7 @@ const features: FeatureEntry[] = [
     id: 'session-replay-cycles',
     group: 'sessions',
     title: 'Agent cycles in the trace',
-    summary: 'Look for repeating agent cycles only in the newest 200 entries of a session trace.',
+    summary: 'Search the newest 200 agent starts for cycles that begin anywhere, not only at the first start.',
     switch: { kind: 'env', env: 'OMC_REPLAY_CYCLE_RECENT_200', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -643,7 +643,10 @@ const features: FeatureEntry[] = [
       },
     ],
     surface: 'cli',
-    needs: [{ kind: 'program', anyOf: ['docker', 'podman', 'kubectl'] }],
+    needs: [
+      { kind: 'program', anyOf: ['docker', 'podman', 'kubectl'] },
+      { kind: 'command', run: 'omc graph target add <name> --kind <kind> --image <image>, then omc graph run --target <name>' },
+    ],
     docs: 'docs/HOOKS.md#graph-run-switches',
   },
   {
@@ -668,7 +671,7 @@ const features: FeatureEntry[] = [
     id: 'graph-output-route',
     group: 'long-running',
     title: 'Route from the first output line',
-    summary: 'Route a succeeded command node by its first ROUTE: or SCORE: stdout line, if the named edge exists.',
+    summary: 'Route a succeeded node whose first non-empty output line is ROUTE: or SCORE:, if the named edge exists.',
     switch: { kind: 'env', env: 'OMC_GRAPH_OUTPUT_ROUTE', on: 'on', off: 'off' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -680,7 +683,7 @@ const features: FeatureEntry[] = [
     id: 'graph-signal-cleanup',
     group: 'long-running',
     title: 'Clean up graph runs on interrupt',
-    summary: 'Interrupting a graph run stops the processes it started, and removes their containers and pods.',
+    summary: 'Interrupting a graph run stops its command-node processes and removes their containers and pods.',
     switch: { kind: 'env', env: 'OMC_GRAPH_SIGNAL_CLEANUP', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -771,7 +774,7 @@ const features: FeatureEntry[] = [
     id: 'event-watch',
     group: 'long-running',
     title: 'Watch git, GitHub and tmux events',
-    summary: 'Send a notification for each git or tmux change, and for GitHub changes with --gh.',
+    summary: 'Notify on git changes, stale or keyword tmux panes, and GitHub, status page or websocket events you set.',
     switch: { kind: 'env', env: 'OMC_EVENT_WATCH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -796,6 +799,7 @@ const features: FeatureEntry[] = [
       { kind: 'program', anyOf: ['git'] },
       { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       { kind: 'env', anyOf: ['OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_FEISHU', 'OMC_WEBHOOK'] },
+      { kind: 'command', run: 'omc event-watch start' },
     ],
     docs: 'docs/EVENT-WATCH.md',
   },
@@ -843,7 +847,7 @@ const features: FeatureEntry[] = [
         kind: 'blocks',
         when: 'on',
         mode: 'deny',
-        text: 'In deny mode, a Bash command that writes is refused for the roles in the role map; a PowerShell call is only logged.',
+        text: 'In deny mode, writing Bash commands are refused for mapped roles; read-only roles get only listed commands and no file-writing tools. A PowerShell call is only logged.',
       },
       {
         kind: 'removes-protection',
@@ -853,7 +857,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'off',
-        text: 'Judging stops and no rows are logged. The default shadow mode refused nothing either.',
+        text: 'Judging stops and no rows are logged, except for guarded read-only team workers, which stay judged. The default shadow mode refused nothing either.',
       },
     ],
     surface: 'session',
@@ -871,7 +875,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'Read-only Codex runs lose their MCP servers, web search and native subagents; read-only Claude runs lose their MCP servers. Team workers are restricted only under OMC_TEAM_WORKER_PERMISSIONS=guarded; the default bypass ignores this switch.',
+        text: 'Read-only Codex runs lose their MCP servers, web search and native subagents; read-only Claude runs lose their MCP servers. Team workers are restricted only under OMC_TEAM_WORKER_PERMISSIONS=guarded; the default bypass ignores this switch. A guarded Codex worker keeps its MCP servers when OMC_TEAM_WORKER_ENV_PASSTHROUGH names CODEX_HOME and its role has no account; this is only logged.',
       },
       {
         kind: 'removes-protection',
@@ -914,7 +918,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS',
     feature: 'ralph-loop',
     title: 'Limit each ralph loop session',
-    summary: 'Caps the seconds one worker or reviewer session may run; a session over the cap is killed.',
+    summary: 'Caps the seconds of one ralph loop or board run session; a session over the cap is killed.',
     switch: {
       kind: 'manual',
       env: 'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS',
@@ -925,7 +929,7 @@ const settings: SettingEntry[] = [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'A worker or reviewer session that runs past the cap is killed and its iteration fails.',
+        text: 'A ralph loop or board run session that runs past the cap is killed and ends as a failure.',
       },
     ],
   },

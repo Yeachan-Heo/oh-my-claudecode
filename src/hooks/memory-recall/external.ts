@@ -5,7 +5,7 @@
  * The claude-mem provider answers with a context text instead of records; it is used for the prompt and for session start.
  */
 
-import { isInsideRepository, loadClaudeMemConfig, loadProviderConfig } from '../../lib/memory-provider/config.js';
+import { isInsideRepository, loadClaudeMemConfig, loadProviderConfig, projectRootOf } from '../../lib/memory-provider/config.js';
 import { claudeMemContext, claudeMemEnvelope } from '../../lib/memory-provider/claude-mem.js';
 import { createMemoryProvider, EXTERNAL_NOTICE, externalEnvelope } from '../../lib/memory-provider/provider.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
@@ -39,13 +39,15 @@ export async function externalRecallText(
 
 /**
  * The claude-mem context of a session start, as the envelope text; null when the service is off, out of scope, or empty.
- * The switch counts from the working directory, from the project root and from the configured repository root.
+ * The switch counts from the working directory, from the project root and from the configured repository root and the
+ * project root of that repository root.
  */
 export async function externalSessionStartText(cwd: string, env: NodeJS.ProcessEnv): Promise<string | null> {
   const config = loadClaudeMemConfig(env, cwd);
   if (config === null || !isInsideRepository(config.repositoryRoot, cwd)) return null;
   // The switch is read from the project root, as the prompt path reads it, as well as from the directory and the configured root.
-  if (isExternalLLMDisabled(cwd) || isExternalLLMDisabled(resolveAnchoredProjectMemoryRoot(cwd)) || isExternalLLMDisabled(config.repositoryRoot)) return null;
+  // A configured root below the project does not hide the switch of the project root: projectRootOf walks up to its .git entry.
+  if (isExternalLLMDisabled(cwd) || isExternalLLMDisabled(resolveAnchoredProjectMemoryRoot(cwd)) || isExternalLLMDisabled(config.repositoryRoot) || isExternalLLMDisabled(projectRootOf(config.repositoryRoot))) return null;
   const context = await claudeMemContext(config, env, { scope: 'session-start' });
   return context === null ? null : claudeMemEnvelope(context);
 }

@@ -91,8 +91,8 @@ const file: GroupFile = {
         { kind: 'feature', anyOf: ['reply-enabled'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.reply.rooms' },
         { kind: 'config', file: 'omc-config', path: 'notifications.reply.routes' },
-        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'] },
-        { kind: 'env', anyOf: ['OMC_ROOM_EVENTS'] },
+        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'], values: { OMC_REPLY_ROUTES: '1' } },
+        { kind: 'env', anyOf: ['OMC_ROOM_EVENTS'], values: { OMC_ROOM_EVENTS: '1' } },
       ],
       docs: 'docs/TOOLS.md#rooms',
     },
@@ -144,7 +144,7 @@ const file: GroupFile = {
         howTo:
           'Start the session with OMC_CHANNEL=1 omc channel launch --sources inbox. --sources takes a comma list and defaults to inbox; launch sets OMC_CHANNEL_SOURCES from it.',
       },
-      whenUnset: { state: 'depends', note: 'On when a session runs the omc-channel server with inbox in its sources, as omc channel launch does by default.' },
+      whenUnset: { state: 'depends', note: 'On in a session with OMC_CHANNEL=1 that has inbox in the omc-channel sources, as omc channel launch does by default.' },
       effects: [
         {
           kind: 'writes-files',
@@ -191,7 +191,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Mail is dropped without OMC_EMAIL_AUTHSERV_ID or OMC_EMAIL_TRUST_FROM=1, and from senders not listed as email:<sender> in OMC_CHANNEL_ALLOWED_SENDERS.',
+          text: 'Mail is dropped without OMC_EMAIL_AUTHSERV_ID, unless OMC_EMAIL_TRUST_FROM=1 turns sender authentication off (From can be forged). Senders not listed as email:<sender> in OMC_CHANNEL_ALLOWED_SENDERS are dropped.',
         },
       ],
       surface: 'session',
@@ -225,7 +225,7 @@ const file: GroupFile = {
       needs: [
         { kind: 'feature', anyOf: ['channel'] },
         { kind: 'env', anyOf: ['HASS_TOKEN'] },
-        { kind: 'env', anyOf: ['OMC_HA_WATCH_DOMAINS', 'OMC_HA_WATCH_ENTITIES', 'OMC_HA_WATCH_ALL'] },
+        { kind: 'env', anyOf: ['OMC_HA_WATCH_DOMAINS', 'OMC_HA_WATCH_ENTITIES', 'OMC_HA_WATCH_ALL'], values: { OMC_HA_WATCH_ALL: '1' } },
         { kind: 'node', major: 22 },
       ],
       docs: 'docs/REFERENCE.md',
@@ -514,7 +514,7 @@ const file: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Real calls are billed by the phone provider; a realtime call also opens a voice-model session.',
+          text: 'Real calls are billed by the phone provider; a realtime call also opens a voice-model session, a fast or stream call runs a claude session, and a classic call with a policy other than none runs claude for its answers.',
         },
       ],
       surface: 'session',
@@ -1087,7 +1087,7 @@ const file: GroupFile = {
       switch: {
         kind: 'manual',
         howTo:
-          'Set qualityGates in the project .claude/omc.jsonc or the user config (~/.config/claude-omc/config.jsonc). The keys are deep-interview, ralplan and omc-review; each takes a list of skills, and a project list replaces the user list. A gate blocks only with mode "blocking" (the default is advisory). Check with omc quality-gates list --stage ralplan.',
+          'Set qualityGates in the project .claude/omc.jsonc or the user config (~/.config/claude-omc/config.jsonc). The keys are deep-interview, ralplan and omc-review; each takes a list of skill names or {skill, mode} objects, and a project list replaces the user list. A gate blocks only with mode "blocking" (the default is advisory). Check with omc quality-gates list --stage ralplan.',
       },
       whenUnset: { state: 'off' },
       effects: [

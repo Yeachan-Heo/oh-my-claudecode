@@ -700,7 +700,7 @@
             "strict_project_patterns": {
               "type": "array",
               "items": { "type": "string" },
-              "description": "Project directory name patterns (* and ? wildcards). When the name of the project directory matches a pattern, factcheck runs in strict mode instead of guards.factcheck.mode. Applies to omc factcheck --claims. Non-list values and non-string entries are ignored; an empty list changes nothing."
+              "description": "Project directory name patterns (* and ? wildcards). When the name of the project directory matches a pattern, factcheck runs in strict mode instead of guards.factcheck.mode. In a linked worktree the worktree directory counts; in a submodule, the superproject directory. Applies to omc factcheck --claims. Non-list values and non-string entries are ignored; an empty list changes nothing."
             },
             "forbidden_path_prefixes": { "type": "array", "items": { "type": "string" } },
             "forbidden_path_substrings": { "type": "array", "items": { "type": "string" } },

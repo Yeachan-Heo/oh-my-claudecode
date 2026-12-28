@@ -593,7 +593,7 @@ const file: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'After Claude calls the tdd skill (a slash command does not count), each write or Bash command that names a guarded source file starts one claude call.',
+          text: 'After Claude calls the tdd skill (a slash command does not count), each write to a guarded source file, also by Bash, can start one claude call.',
         },
         {
           kind: 'sends-data',

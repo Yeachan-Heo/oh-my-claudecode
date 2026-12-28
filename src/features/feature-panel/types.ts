@@ -29,7 +29,7 @@ export interface Group {
 }
 
 /** Checks that `needs` and the diagnosis name. */
-export type CheckName = 'telegram-token' | 'vision-model' | 'media-provider' | 'browser-found';
+export type CheckName = 'telegram-token' | 'vision-model' | 'media-provider' | 'browser-found' | 'reply-listening';
 
 /** Names of the readers that give a second source for a switch (see `FeatureEntry.reader`). */
 export type ReaderName =
@@ -112,15 +112,19 @@ export interface Effect {
 
 export type Need =
   | { kind: 'program'; anyOf: string[]; minVersion?: string }
-  /** `readBy: 'session'`: a hook, skill or script that Claude runs reads the variable from the shell, settings.json or the project settings files, so those count for a command-line feature too. */
-  | { kind: 'env'; anyOf: string[]; readBy?: 'session' }
+  /**
+   * One of the names must hold: set to its `values` entry when there is one, otherwise non-empty.
+   * `readBy: 'session'`: a hook, skill or script that Claude runs reads the variable from the shell, settings.json or the project settings files, so those count for a command-line feature too.
+   */
+  | { kind: 'env'; anyOf: string[]; values?: Record<string, string>; readBy?: 'session' }
   | { kind: 'feature'; anyOf: string[] }
   | ({ kind: 'listed' } & ListItem)
   | { kind: 'config'; file: ConfigFile; path: string }
   /** A command the user must run, e.g. 'omc pr-watch daemon start'. */
   | { kind: 'command'; run: string; check?: CheckName }
   | { kind: 'platform'; os: NodeJS.Platform[] }
-  | { kind: 'node'; major: number }
+  /** Node.js `major` or newer. `global` is a global name that also meets the need on an older Node (WebSocket behind a flag on Node 20 and 21). */
+  | { kind: 'node'; major: number; global?: string }
   | { kind: 'check'; name: CheckName };
 
 export interface FeatureEntry {

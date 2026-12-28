@@ -471,7 +471,7 @@ const group: GroupFile = {
       needs: [
         { kind: 'command', run: 'simplex-chat -p 5225' },
         { kind: 'env', anyOf: ['OMC_SIMPLEX_ALLOWED_USERS'] },
-        { kind: 'node', major: 22 },
+        { kind: 'node', major: 22, global: 'WebSocket' },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md#simplex',
@@ -530,7 +530,8 @@ const group: GroupFile = {
         { kind: 'program', anyOf: ['raft'] },
         { kind: 'env', anyOf: ['OMC_RAFT_PROFILE'] },
         { kind: 'env', anyOf: ['OMC_RAFT_ALLOWED_USERS'] },
-        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'] },
+        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'], values: { OMC_REPLY_ROUTES: '1' } },
+        { kind: 'check', name: 'reply-listening' },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md#raft',
@@ -568,6 +569,7 @@ const group: GroupFile = {
         { kind: 'env', anyOf: ['OMC_DINGTALK_CLIENT_ID'] },
         { kind: 'env', anyOf: ['OMC_DINGTALK_CLIENT_SECRET'] },
         { kind: 'env', anyOf: ['OMC_DINGTALK_ALLOWED_USERS'] },
+        { kind: 'check', name: 'reply-listening' },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md#dingtalk',
@@ -694,6 +696,7 @@ const group: GroupFile = {
         { kind: 'env', anyOf: ['OMC_TEAMS_APP_PASSWORD'] },
         { kind: 'env', anyOf: ['OMC_TEAMS_TENANT_ID'] },
         { kind: 'env', anyOf: ['OMC_TEAMS_HOME_CHANNEL'] },
+        { kind: 'check', name: 'reply-listening' },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md',
@@ -882,7 +885,7 @@ const group: GroupFile = {
       effects: [
         { kind: 'costs-money', when: 'on', text: 'Each SMS part is one Messages.json request to Twilio, which bills it.' },
         { kind: 'sends-data', when: 'on', text: 'The message text and the phone numbers are sent to the Twilio API.' },
-        { kind: 'runs-program', when: 'on', text: 'With reply listening on, starts a webhook server on OMC_SMS_WEBHOOK_HOST and OMC_SMS_WEBHOOK_PORT (127.0.0.1:8080 by default) for Twilio; replies also need OMC_SMS_WEBHOOK_URL.' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on and OMC_SMS_WEBHOOK_URL set, starts a webhook server on OMC_SMS_WEBHOOK_HOST and OMC_SMS_WEBHOOK_PORT (127.0.0.1:8080 by default) for Twilio replies; the development switch OMC_SMS_INSECURE_NO_SIGNATURE=true starts it without the URL, on a loopback host only.' },
       ],
       surface: 'session',
       needs: [
@@ -1003,7 +1006,7 @@ const group: GroupFile = {
       needs: [
         { kind: 'program', anyOf: ['tmux'] },
         { kind: 'feature', anyOf: ['reply-enabled'] },
-        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'] },
+        { kind: 'env', anyOf: ['OMC_REPLY_ROUTES'], values: { OMC_REPLY_ROUTES: '1' } },
       ],
       docs: 'docs/REFERENCE.md',
     },

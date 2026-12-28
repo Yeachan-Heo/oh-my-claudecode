@@ -1,10 +1,27 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { existsSync } from 'fs';
 import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import { teamCommand, parseTeamArgs, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
+
+const autoMergeMocks = vi.hoisted(() => ({
+  startTeamV2: vi.fn(),
+  monitorTeamV2: vi.fn(),
+  handOffAutoMergeService: vi.fn(),
+}));
+
+// Only the three runtime calls the start path makes are replaced; the rest of the module stays real.
+vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/runtime-v2.js')>();
+  return {
+    ...actual,
+    startTeamV2: autoMergeMocks.startTeamV2,
+    monitorTeamV2: autoMergeMocks.monitorTeamV2,
+    handOffAutoMergeService: autoMergeMocks.handOffAutoMergeService,
+  };
+});
 
 /** Helper: capture console.log output during a callback */
 async function captureLog(fn: () => Promise<void>): Promise<string[]> {
@@ -36,6 +53,82 @@ async function initTeamState(teamName: string, wd: string): Promise<void> {
     tmux_session: 'test-session:0',
   }));
 }
+
+/** Env the auto-merge start path reads; cleared for each test and restored after it. */
+function autoMergeEnvNames(): string[] {
+  return [
+    'OMC_TEAMS_AUTO_MERGE',
+    'OMC_TEAM_WORKER',
+    'OMX_TEAM_WORKER',
+    'OMC_RUNTIME_V2',
+    ...Object.keys(process.env).filter(name => name.startsWith('OMC_SPEND_CEILING_')),
+  ];
+}
+
+describe('omc team --auto-merge hand-off', () => {
+  const FAKE_RUNTIME = {
+    teamName: 'auto-merge-team',
+    sessionName: 'auto-merge-session',
+    instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    config: { worker_count: 1 },
+    startupFailures: [],
+  };
+  let wd: string;
+  let previousCwd: string;
+  let previousEnv: Map<string, string | undefined>;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(async () => {
+    wd = await mkdtemp(join(tmpdir(), 'omc-team-auto-merge-'));
+    execFileSync('git', ['init', '-q'], { cwd: wd, stdio: 'pipe' });
+    execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/feature/auto-merge'], { cwd: wd, stdio: 'pipe' });
+    previousCwd = process.cwd();
+    process.chdir(wd);
+    previousEnv = new Map();
+    for (const name of autoMergeEnvNames()) {
+      previousEnv.set(name, process.env[name]);
+      delete process.env[name];
+    }
+    autoMergeMocks.startTeamV2.mockResolvedValue(FAKE_RUNTIME);
+    autoMergeMocks.monitorTeamV2.mockResolvedValue(null);
+    autoMergeMocks.handOffAutoMergeService.mockResolvedValue({ ready: true });
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    for (const [name, value] of previousEnv) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    vi.clearAllMocks();
+    await rm(wd, { recursive: true, force: true }).catch(() => {});
+    process.exitCode = 0;
+  });
+
+  it('hands the auto-merge service off once, with the team name, cwd, and instance id', async () => {
+    await teamCommand(['1:claude', 'fix login bug', '--auto-merge']);
+
+    expect(autoMergeMocks.handOffAutoMergeService).toHaveBeenCalledTimes(1);
+    expect(autoMergeMocks.handOffAutoMergeService).toHaveBeenCalledWith(
+      FAKE_RUNTIME.teamName,
+      process.cwd(),
+      FAKE_RUNTIME.instanceId,
+    );
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('does not hand off the auto-merge service without --auto-merge', async () => {
+    await teamCommand(['1:claude', 'fix login bug']);
+
+    expect(autoMergeMocks.startTeamV2).toHaveBeenCalledTimes(1);
+    expect(autoMergeMocks.handOffAutoMergeService).not.toHaveBeenCalled();
+  });
+});
 
 describe('team state from a subdirectory of the repository root', () => {
   it('a name occupied at the repository root is not offered when the team is named from a subdirectory', async () => {

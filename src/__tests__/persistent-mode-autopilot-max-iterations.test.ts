@@ -317,7 +317,7 @@ describe.each(HOOKS)('autopilot.maxIterations in the Stop hook: %s', (_label, ho
   }, TIMEOUT);
 });
 
-describe('autopilot.maxIterations read from the project root in the script hook', () => {
+describe.each(HOOKS)('autopilot.maxIterations read from the project root: %s', (_label, hook) => {
   it('a hook run in a subdirectory reads .claude/omc.jsonc of the repository root', async () => {
     const world = makeWorld({ project: '{ "autopilot": { "maxIterations": 2 } }' });
     execFileSync('git', ['init', '-q'], { cwd: world.projectRoot });
@@ -325,9 +325,9 @@ describe('autopilot.maxIterations read from the project root in the script hook'
     mkdirSync(subdir, { recursive: true });
     const sid = 'cap-subdir-root';
     const file = await startAutopilot(world, sid, subdir);
-    expectResumed(stop(scriptHook, world, sid, false, subdir), 'Iteration 1 of 2');
-    expectResumed(stop(scriptHook, world, sid, false, subdir), 'Iteration 2 of 2');
-    expectReleased(stop(scriptHook, world, sid, false, subdir), 2);
+    expectResumed(stop(hook(), world, sid, false, subdir), 'Iteration 1 of 2');
+    expectResumed(stop(hook(), world, sid, false, subdir), 'Iteration 2 of 2');
+    expectReleased(stop(hook(), world, sid, false, subdir), 2);
     expect(readCount(file)).toBe(2);
   }, 120_000);
 });

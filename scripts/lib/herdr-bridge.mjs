@@ -602,14 +602,15 @@ function readTeamTasks(teamDir) {
  * A team is over when its tasks are settled: none pending, blocked or in progress, and no failed task with retries left. A team with no
  * task records yet is not over. The runtime's own phase (inferPhase in src/team/phase-controller.ts) is not stored on disk, so the rule
  * is derived here from the same task records and the same retry defaults (retryCount 0, maxRetries 3): a failed task without retry metadata
- * still has retries left.
+ * still has retries left. With OMC_TEAM_PHASE_STRICT_FAILURES=1 the rule follows the strict rules of phase-controller: only a task with
+ * status failed can have retries left, so a permanentlyFailed task never keeps the team open.
  */
-function teamIsOver(tasks) {
+function teamIsOver(tasks, strict) {
   if (tasks.length === 0) return false;
   for (const task of tasks) {
     if (task.status === 'pending' || task.status === 'blocked' || task.status === 'in_progress') return false;
     const meta = task.metadata ?? {};
-    const failed = task.status === 'failed' || (task.status === 'completed' && meta.permanentlyFailed === true);
+    const failed = task.status === 'failed' || (!strict && task.status === 'completed' && meta.permanentlyFailed === true);
     const retriesLeft = (meta.retryCount ?? 0) < (meta.maxRetries ?? 3);
     if (failed && retriesLeft) return false;
   }
@@ -622,14 +623,15 @@ function teamIsOver(tasks) {
  * still lists count, so a scale-down leaves no vote behind in its remaining status directory. A status written before its team
  * started belongs to an older run and is not read.
  */
-function readTeamWorkers(stateRoot, sessionId) {
+function readTeamWorkers(stateRoot, sessionId, env) {
   const teamsDir = join(stateRoot, 'state', 'team');
+  const strict = env.OMC_TEAM_PHASE_STRICT_FAILURES === '1';
   const workers = [];
   for (const team of subdirectories(teamsDir)) {
     const teamDir = join(teamsDir, team);
     const manifest = readJson(join(teamDir, 'manifest.json'));
     if (!manifest || !sessionId || manifest.leader?.session_id !== sessionId) continue;
-    if (teamIsOver(readTeamTasks(teamDir))) continue;
+    if (teamIsOver(readTeamTasks(teamDir), strict)) continue;
     const startedAt = Date.parse(manifest.created_at);
     const members = currentWorkerNames(teamDir, manifest);
     for (const name of subdirectories(join(teamDir, 'workers'))) {
@@ -659,7 +661,7 @@ async function withTeamRollup(eventState, stateRoot, cwd, sessionId, env) {
   // No team directory means no workers to roll up; skip the session-state resolution in that common case.
   if (!existsSync(join(stateRoot, 'state', 'team'))) return eventState;
   if (!(await modeActive(stateRoot, cwd, sessionId, 'team')) && !(await modeActive(stateRoot, cwd, sessionId, 'omc-teams'))) return eventState;
-  const workers = readTeamWorkers(stateRoot, sessionId);
+  const workers = readTeamWorkers(stateRoot, sessionId, env);
   if (workers.length === 0) return eventState;
   const rollup = rollupTeamState({ workers }).state;
   // The leader is working on its own turn even when no worker is.

@@ -311,7 +311,7 @@ const features: FeatureEntry[] = [
     id: 'provider-rescue',
     group: 'models',
     title: 'Provider rescue on repeated failures',
-    summary: 'In active mode, repeatedly failing worker checks are blocked until a paid advisor is asked.',
+    summary: 'In active mode, a repeatedly failing check is denied, asking for a paid advisor; three denials release it.',
     switch: {
       kind: 'env',
       env: 'OMC_PROVIDER_RESCUE',
@@ -564,7 +564,7 @@ const settings: SettingEntry[] = [
   opt('OMC_JEV_DIAG', JEV_FEATURE, 'Jev diagnostic rows', 'Writes one diagnostic row per Jev call for troubleshooting.', [
     writes('on', 'Writes a diagnostic row for each Jev call to diag.jsonl in the Jev log directory.'),
   ]),
-  opt('OMC_JEV_SESSION_STRICT', JEV_FEATURE, 'Strict Jev session reading', 'Strict OMC_JEV reading: off in any letter case switches Jev off; by default only exact off does.'),
+  opt('OMC_JEV_SESSION_STRICT', JEV_FEATURE, 'Strict Jev session reading', 'Strict OMC_JEV reading: off in any case switches off, last entry of a name wins, unknown suffixes ignored.'),
   opt('OMC_JEV_MASK_PROSE', JEV_FEATURE, 'Mask secrets written in prose', 'Hides passwords and secrets written in plain sentences before the state goes to Jev.', [
     removes('off', 'Off, a password or PIN written in prose reaches Jev unmasked.'),
   ]),
@@ -581,11 +581,11 @@ const settings: SettingEntry[] = [
     whenUnset: OFF,
     effects: [less('off', 'Without active, the restored checkpoint is cut to 1200 characters, so the current-work block may not fit.')],
   },
-  opt('OMC_JEV_LEARNER_HINT', JEV_FEATURE, 'Hint to save what was learned', 'Needs learner-extraction:active in OMC_JEV; then suggests saving a lesson, once per session.', [
+  opt('OMC_JEV_LEARNER_HINT', JEV_FEATURE, 'Hint to save what was learned', 'Needs learner-extraction:active in OMC_JEV; suggests saving a lesson if Jev scores it 0.8+, once per session.', [
     writes('on', 'With learner-extraction active, the hint is recorded as a marker in the session state, so it shows once per session.'),
   ]),
   opt('OMC_JEV_LOOP_RELEASE_ONLY', JEV_FEATURE, 'Release one Stop only', 'Lets a Jev "task complete" answer end only the stop it was asked about.'),
-  opt('OMC_JEV_STOP_PROGRESS', JEV_FEATURE, 'Ultragoal stop progress rule', 'Releases an ultragoal Stop after 7 blocks without progress or on a declared blocker.', [
+  opt('OMC_JEV_STOP_PROGRESS', JEV_FEATURE, 'Ultragoal stop progress rule', 'Releases an ultragoal Stop at the 7th one without progress (not in provider workers) or on a declared blocker.', [
     removes('on', 'The ultragoal Stop is released on a BLOCKED declaration, on a human-blocked classification, and after blocks without progress.'),
     blocks('on', 'With OMC_ULTRAGOAL_ASK_GUARD=1, the guard refuses questions to you from the main session during an ultragoal run unless a recorded blocker allows one.'),
   ]),
@@ -649,7 +649,7 @@ const settings: SettingEntry[] = [
     less('on', 'The marker line is removed from the prompt the agent receives.'),
     writes('on', 'Each use of a marker is logged to overrides.jsonl in the Jev log directory.'),
   ]),
-  opt('OMC_JEV_POINTER_EXPAND', JEV_FEATURE, 'Send referenced Markdown to Jev', 'Sends Jev the head of a .md file named in a short agent prompt, from folders you allow; prompt unchanged.', [
+  opt('OMC_JEV_POINTER_EXPAND', JEV_FEATURE, 'Send referenced Markdown to Jev', 'With model-routing on, sends Jev the head of a .md file named in a short agent prompt, from folders you allow.', [
     sends('on', 'The head (up to 8000 characters) of a .md file that a prompt under 600 characters names by absolute path is sent to Jev, only from folders in OMC_JEV_POINTER_EXPAND_DIRS (none by default) or the working folder with OMC_JEV_POINTER_EXPAND_CWD=1.'),
   ]),
   opt('OMC_JEV_POINTER_EXPAND_CWD', JEV_FEATURE, 'Include the working folder', 'Lets the working folder count as a folder that pointers may expand from.', [
@@ -669,7 +669,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_JEV_SESSION_MODE',
     feature: JEV_FEATURE,
     title: 'Mode of a launched Jev session',
-    summary: 'Sets how a launched session asks Jev: shadow (default), active or off; only active applies the answer.',
+    summary: 'Sets how a launched session asks Jev: shadow, active or off; unset, OMC_JEV decides, else shadow.',
     switch: {
       kind: 'env',
       env: 'OMC_JEV_SESSION_MODE',
@@ -700,8 +700,8 @@ const settings: SettingEntry[] = [
   val('OMC_JEV_ONNX_MAX_CHARS', 'jev-onnx'),
 
   // Provider advisor input (feature provider-advisor-input).
-  opt('OMC_PROVIDER_ADVISOR_JOURNAL', 'provider-advisor-input', 'Advisor journal with advice text', 'Journals advice text for 30 days; an advisor call without an event is refused.', [
-    writes('on', 'Writes the advice text of each advisor call into the advisor journal; the text is removed after 30 days.'),
+  opt('OMC_PROVIDER_ADVISOR_JOURNAL', 'provider-advisor-input', 'Advisor journal with advice text', 'Journals advice text, purged after 30 days on a later call; an advisor call without an event is refused.', [
+    writes('on', 'Writes the advice text of each advisor call into the advisor journal; text older than 30 days is removed at a later call or by purge.'),
     blocks('on', 'An advisor call without an event exits with code 2 and gives no advice.'),
   ]),
   val('OMC_PROVIDER_ADVISOR_EVENT', 'provider-advisor-input'),

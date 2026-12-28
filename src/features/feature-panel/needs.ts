@@ -11,7 +11,7 @@ import { findOnPath, findPlaywrightFirefox, profileExecutable } from '../../../s
 import { DEFAULT_PROFILE_NAME, PLAYWRIGHT_MCP_VERSION, readBrowserProfilesSync as readBrowserProfilesScript } from '../../../scripts/lib/browser-profiles.mjs';
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
 import { registeredBrowserProfile } from './adapters/browser.js';
-import { getNotificationConfig, getReplyListenerPlatformConfig } from '../../notifications/config.js';
+import { getNotificationConfig, getReplyListenerPlatformConfig, replyEnabledOf } from '../../notifications/config.js';
 import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ProfilesDocument } from '../../../scripts/provider/lib/profile.cjs';
@@ -58,6 +58,7 @@ const BROWSER_FIREFOX_TEXT = `Install Firefox for Playwright: npx @playwright/mc
 const BROWSER_CONFIG_TEXT = 'Fix the browser profiles in the config file.';
 const MEDIA_CONFIG_TEXT = 'Fix the media settings in the config file.';
 const PROFILE_CONFIG_TEXT = 'Fix the provider profiles file.';
+const REPLY_TEXT = 'Turn on reply listening: set OMC_REPLY_ENABLED=true or notifications.reply.enabled.';
 
 /** The variables a check reads as switches or paths. Their value comes from the first layer that sets them. */
 const CHECK_VARIABLES = [
@@ -68,6 +69,7 @@ const CHECK_VARIABLES = [
   'OMC_PROVIDER_PROFILES_FILE',
   'OMC_VISION_MODEL',
   'OMC_BROWSER_PROFILE',
+  'OMC_REPLY_ENABLED',
   SECRETS_HELPER_SWITCH,
   SECRETS_OP_SWITCH,
 ] as const;
@@ -80,6 +82,13 @@ function checkEnv(context: NeedContext): NodeJS.ProcessEnv {
     if (value !== undefined) env[name] = value;
   }
   return env;
+}
+
+/** Whether reply listening is on, by replyEnabledOf (the rule of getReplyConfig). Reads the reply section of the config file as it is. */
+function replyResult(context: NeedContext, env: NodeJS.ProcessEnv): CheckResult {
+  const read = context.config('omc-config', 'notifications.reply.enabled');
+  const enabled = read.ok && read.present ? read.value : undefined;
+  return { met: replyEnabledOf(env, { enabled }), text: REPLY_TEXT };
 }
 
 /** True when the secrets helper could hold a value the panel cannot see: the helper runs only with one of its switches. */
@@ -192,6 +201,8 @@ export function checkResult(name: CheckName, context: NeedContext): CheckResult 
       return mediaResult(env);
     case 'browser-found':
       return browserResult(context, env);
+    case 'reply-listening':
+      return replyResult(context, env);
   }
 }
 
@@ -225,8 +236,16 @@ function missingOf(need: Need, context: NeedContext): string[] {
       }
       return [];
     }
-    case 'env':
-      return need.anyOf.some((name) => (context.envValue(name) ?? '') !== '') ? [] : [`Set ${need.anyOf.join(' or ')}.`];
+    case 'env': {
+      const values: Record<string, string> = need.values ?? {};
+      const holds = (name: string): boolean => {
+        const value = context.envValue(name) ?? '';
+        const wanted: string | undefined = values[name];
+        return wanted === undefined ? value !== '' : value === wanted;
+      };
+      const named = need.anyOf.map((name) => (values[name] === undefined ? name : `${name}=${values[name]}`));
+      return need.anyOf.some(holds) ? [] : [`Set ${named.join(' or ')}.`];
+    }
     case 'feature':
       return need.anyOf.some((id) => context.featureOn(id)) ? [] : [`Turn on ${need.anyOf.join(' or ')} first.`];
     case 'listed':
@@ -234,6 +253,11 @@ function missingOf(need: Need, context: NeedContext): string[] {
     case 'config': {
       const read = context.config(need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
+      if (need.path === 'notifications.enabled') {
+        // getNotificationConfig reads the notifications block first; without one, the environment alone turns notifications on.
+        const block = context.config(need.file, 'notifications');
+        if (block.ok && (!block.present || !block.value)) return [];
+      }
       return read.present && !holdsNothing(read.value) ? [] : [`Set ${need.path} in the config file.`];
     }
     case 'command': {
@@ -246,7 +270,9 @@ function missingOf(need: Need, context: NeedContext): string[] {
       return need.os.includes(process.platform) ? [] : [`Works only on ${need.os.join(', ')}.`];
     case 'node': {
       const major = Number(process.versions.node.split('.')[0]);
-      return major >= need.major ? [] : [`Needs Node.js ${need.major} or newer.`];
+      if (major >= need.major) return [];
+      // A global name that exists here meets the need too: a flag can enable it on an older Node.
+      return need.global !== undefined && need.global in globalThis ? [] : [`Needs Node.js ${need.major} or newer.`];
     }
     case 'check':
       return checkSentences(need.name, context);

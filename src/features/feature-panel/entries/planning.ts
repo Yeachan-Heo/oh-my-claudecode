@@ -188,7 +188,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'In ralplan, or deep-interview in its deep-interview phase, main-thread file-tool writes outside the OMC state, plan and memory folders are refused, unless another OMC mode is live. Bash and PowerShell writes are not checked. The refusal says how to stop planning.',
+          text: 'In ralplan, or deep-interview in its deep-interview phase, main-thread file-tool writes outside the OMC state, plan and memory folders are refused, unless autopilot, ultrapilot, ralph, ultragoal, pipeline, team, omc-teams or autoresearch is live. Bash and PowerShell writes are not checked. The refusal says how to stop planning.',
         },
         {
           kind: 'writes-files',
@@ -668,7 +668,7 @@ const file: GroupFile = {
         onAlso: ['native'],
         modes: [
           { value: '1', label: 'ask for the plan, with OMC_TASK_LIST=1' },
-          { value: 'native', label: 'Host task tool; newer models also need CLAUDE_CODE_ENABLE_TODO_TOOLS=1' },
+          { value: 'native', label: 'task_list with OMC_TASK_LIST=1, else the host task tool; newer models then need CLAUDE_CODE_ENABLE_TODO_TOOLS=1' },
         ],
       },
       whenUnset: { state: 'off' },
@@ -677,6 +677,12 @@ const file: GroupFile = {
           kind: 'writes-files',
           when: 'on',
           text: 'The notice is marked once per session in the task-list log folder.',
+        },
+        {
+          kind: 'writes-files',
+          when: 'on',
+          mode: 'native',
+          text: 'The session model is also recorded in session-model.json in the session state folder.',
         },
       ],
     },

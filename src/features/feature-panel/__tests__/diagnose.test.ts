@@ -623,6 +623,66 @@ describe('diagnoseFeatureWith', () => {
     expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
   });
 
+  it('warns for OMC_COPILOT_PYTHON in settings.json when a command of the feature runs in a plain shell', async () => {
+    userSettings({ env: { OMC_COPILOT_PYTHON: '/usr/bin/python3' } });
+    const gateway = feature({ id: 'gateway-py', needs: [{ kind: 'command', run: 'node scripts/provider/provider-copilot.mjs start' }] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ registry: registryOf([gateway], [{ kind: 'value', name: 'OMC_COPILOT_PYTHON', feature: 'gateway-py' }]) }),
+      'gateway-py',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([
+      expect.objectContaining({ message: 'OMC_COPILOT_PYTHON is set in settings.json only; commands in a plain shell do not see it.' }),
+    ]);
+  });
+
+  it('does not warn for OMC_AGENT_TYPE_DENY, which only the hook reads, when a command of the feature runs in a plain shell', async () => {
+    userSettings({ env: { OMC_AGENT_TYPE_DENY: 'executor' } });
+    const delegate = feature({ id: 'delegate-hook', needs: [{ kind: 'command', run: 'omc test delegate init' }] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ registry: registryOf([delegate], [{ kind: 'value', name: 'OMC_AGENT_TYPE_DENY', feature: 'delegate-hook' }]) }),
+      'delegate-hook',
+      ctxWith(),
+    );
+    expect(problems(findings)).toEqual([]);
+    expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
+    expect(findings).toContainEqual(expect.objectContaining({ status: 'ok', message: 'OMC_AGENT_TYPE_DENY: set in settings.json.' }));
+  });
+
+  describe('a manual switch with a variable (OMC_STATE_DIR)', () => {
+    const stateDir = feature({
+      id: 'state-dir',
+      title: 'State directory',
+      switch: { kind: 'manual', env: 'OMC_STATE_DIR', howTo: 'Set OMC_STATE_DIR to a directory in the shell.' },
+      whenUnset: { state: 'off' },
+    });
+    const diagnoseWith = (env: Record<string, string>) =>
+      diagnoseFeatureWith(depsWith({ env: { PATH: process.env.PATH ?? '', ...env }, registry: registryOf([stateDir]) }), 'state-dir', ctxWith());
+
+    it('is ok when the variable is set to a directory: the switch is on', async () => {
+      const findings = await diagnoseWith({ OMC_STATE_DIR: '/var/omc-state' });
+      expect(problems(findings)).toEqual([]);
+      expect(findings).toContainEqual(expect.objectContaining({ status: 'ok', message: 'State directory is on; set in the shell.' }));
+    });
+
+    it('is unknown, not a problem, when the variable is set to an empty value the panel cannot read', async () => {
+      const findings = await diagnoseWith({ OMC_STATE_DIR: '' });
+      expect(problems(findings)).toEqual([]);
+      expect(findings).toContainEqual(
+        expect.objectContaining({
+          status: 'unknown',
+          message: 'State directory: The variable is set to a value the panel cannot read, so its state is unknown.',
+        }),
+      );
+    });
+
+    it('is unchanged when the variable is not set: the switch is off by the code default', async () => {
+      const findings = await diagnoseWith({});
+      expect(problems(findings)).toEqual([]);
+      expect(findings).toContainEqual(expect.objectContaining({ status: 'ok', message: 'State directory is off; the code default applies.' }));
+    });
+  });
+
   it('names a tool group that OMC_DISABLE_TOOLS turns off', async () => {
     const group = feature({
       id: 'group',

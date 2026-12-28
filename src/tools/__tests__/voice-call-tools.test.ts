@@ -166,6 +166,21 @@ describe('voice_call with the mock provider', () => {
     expect(textOf(await call({ action: 'get_status', callId }))).toContain('- owner: Dzień dobry.');
   });
 
+  it('refuses continue_call and speak_to_user on a realtime call, which its live session speaks', async () => {
+    const record = await runtime.manager.initiate({ to: '+48500000000', task: 'umów wizytę', policy: 'owner', mode: 'realtime' });
+    runtime.manager.setState(record.callId, 'answered');
+
+    const continued = await call({ action: 'continue_call', callId: record.callId });
+    expect(continued).toHaveProperty('isError', true);
+    expect(textOf(continued)).toContain('is realtime');
+
+    const spoken = await call({ action: 'speak_to_user', callId: record.callId, text: 'Dzień dobry.' });
+    expect(spoken).toHaveProperty('isError', true);
+    expect(textOf(spoken)).toContain('is realtime');
+
+    expect(runtime.manager.get(record.callId).transcript).toEqual([]);
+  });
+
   it('get_status of a long call keeps its end and says that the start is cut', async () => {
     const started = textOf(await call({ action: 'initiate_call', to: '+48500000000', task: 'umów wizytę', policy: 'none' }));
     const callId = /Call ([0-9a-f-]{36})/.exec(started)?.[1] as string;

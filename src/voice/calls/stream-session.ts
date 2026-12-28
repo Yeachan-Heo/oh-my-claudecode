@@ -604,8 +604,13 @@ class StreamSession implements LiveCall {
   private played(turn: Turn): void {
     if (this.closed || turn.stopped) return;
     if (turn.kind === 'greeting') this.greetingSpoken = true;
-    this.record(turn, turn.text, false);
-    this.drop(turn);
+    try {
+      this.record(turn, turn.text, false);
+      this.drop(turn);
+    } catch (error) {
+      this.fail(reason(error));
+      return;
+    }
     const farewell = turn.kind === 'answer' && turn.result?.hangup === true;
     this.advance();
     if (farewell && this.queue.length === 0 && !this.calleeSpeaking) this.endCall();

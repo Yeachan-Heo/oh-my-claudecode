@@ -1020,6 +1020,21 @@ describe('stream session', () => {
     expect(rig.writer.record.failure).toBe(`stream: ${expected}`);
   });
 
+  it('fails the call at once when the record refuses a played turn, instead of going silent', async () => {
+    const rig = await startRig({ handoverMs: 40 });
+    const twilio = await beginCall(rig);
+    rig.writer.recordTurn = () => {
+      throw new Error('record refused');
+    };
+
+    rig.events.ended('Ile?');
+    rig.agent.turns[1]?.say('Tak.');
+    rig.agent.turns[1]?.finish();
+    await waitUntil(() => (twilio.playAll(), rig.live?.failed !== undefined));
+    expect(rig.live?.failed).toBe('record refused');
+    await waitUntil(() => !twilio.open);
+  });
+
   it('leaves the record as it is when the agent fails before the stream connects', async () => {
     const rig = await startRig({ handoverMs: 40 });
     await rig.open();

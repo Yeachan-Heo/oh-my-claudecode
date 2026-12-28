@@ -58,7 +58,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes the mobile entry to the OMC registry and the Claude and Codex configs (user scope, as the panel switch does); omc mobile enable --scope project writes .mcp.json instead. disable removes it; the npx package stays in the npm cache.',
+          text: 'Writes the mobile entry to the OMC registry and the Claude and Codex configs (user scope, as the panel switch does); omc mobile enable --scope project writes .mcp.json instead. The panel switch or omc mobile disable --scope user removes it; the npx package stays in the npm cache.',
         },
         {
           kind: 'runs-program',
@@ -110,7 +110,7 @@ const file: GroupFile = {
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'Plugin only: turning it off switches the computer-guard hook off; the driver entry stays in standard mode, with no permission prompts.',
+          text: 'Turning it off leaves the driver entry in standard mode, with no permission prompts; in the plugin it also switches the computer-guard hook off.',
         },
         {
           kind: 'sends-data',
@@ -162,7 +162,7 @@ const file: GroupFile = {
       id: 'cookie-export',
       group: 'browser',
       title: 'Export browser cookies to a file',
-      summary: "Copies one site's login cookies from a browser profile to a private file.",
+      summary: "Copies one site's login cookies to a private file. In a plain shell, set OMC_COOKIE_EXPORT=1 on it.",
       // scripts/cookie-export.mjs refuses to run unless OMC_COOKIE_EXPORT === '1'.
       switch: { kind: 'env', env: 'OMC_COOKIE_EXPORT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -367,7 +367,7 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      // `omc voice serve` needs OMC_VOICE_CALL=1 and also ownerNumber in calls.json (src/cli/commands/voice-serve.ts:51). The provider secrets and calls.json (publicBaseUrl) are needed for a real provider only; the mock provider needs neither.
+      // `omc voice serve` needs OMC_VOICE_CALL=1 and also ownerNumber in calls.json for every provider (src/cli/commands/voice-serve.ts:51). Provider secrets and publicBaseUrl are needed for a real provider only; the mock provider needs neither.
       needs: [],
       docs: 'docs/TOOLS.md#voice-calls',
     },
@@ -458,7 +458,7 @@ const file: GroupFile = {
       id: 'meetings',
       group: 'browser',
       title: 'Meeting transcripts and notes',
-      summary: "Writes notes from transcript lines you add or Discord voice supplies; joining a call records nothing.",
+      summary: "meet transcript start writes notes from lines you add or Discord voice adds; joining a call records nothing.",
       // src/cli/commands/meet.ts requireEnabled reads OMC_MEETINGS === '1'.
       switch: { kind: 'env', env: 'OMC_MEETINGS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -778,7 +778,7 @@ const file: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With OMC_CHANNEL=1 and homeassistant in OMC_CHANNEL_SOURCES, entity state changes go into the model context: at most one per entity per OMC_HA_COOLDOWN_SECONDS window; attribute-only changes and OMC_HA_IGNORE_ENTITIES are skipped.',
+          text: 'With OMC_CHANNEL=1 and the homeassistant channel source (omc channel launch --sources inbox,homeassistant), entity state changes go into the model context: at most one per entity per OMC_HA_COOLDOWN_SECONDS window; attribute-only changes and OMC_HA_IGNORE_ENTITIES are skipped.',
         },
         {
           kind: 'costs-money',

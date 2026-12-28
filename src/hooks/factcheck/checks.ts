@@ -126,9 +126,18 @@ function realPathOf(absPath: string, hops = 0): string {
  * before it is compared), with `~` and `$HOME` spellings expanded and resolved against the runtime cwd, and with symlinks followed.
  */
 function pathForms(pathStr: string, baseDir: string): string[] {
-  const resolved = resolve(baseDir, expandSpellings(pathStr));
-  const written = isAbsolute(pathStr) ? resolve(pathStr) : pathStr;
-  return [written, resolved, realPathOf(resolved)];
+  const resolved = keepTrailingSep(resolve(baseDir, expandSpellings(pathStr)), pathStr);
+  const written = isAbsolute(pathStr) ? keepTrailingSep(resolve(pathStr), pathStr) : pathStr;
+  return [written, resolved, keepTrailingSep(realPathOf(resolved), pathStr)];
+}
+
+/**
+ * `resolve` drops a trailing separator. A claimed path that names a directory (ends with a separator) keeps one in every form,
+ * so `.omc/` still reads as a directory after it is resolved against the runtime cwd.
+ */
+function keepTrailingSep(resolved: string, claimed: string): string {
+  const namesDir = claimed.endsWith('/') || claimed.endsWith(sep);
+  return namesDir && !resolved.endsWith(sep) ? resolved + sep : resolved;
 }
 
 /**

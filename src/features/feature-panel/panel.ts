@@ -9,6 +9,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { bashInterceptRules } from '../../../scripts/lib/bash-intercept.mjs';
 import { ADAPTERS } from './adapters/index.js';
 import {
   configFileExists,
@@ -375,6 +376,7 @@ function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolv
   return { state, source, canToggle: true, revision };
 }
 
+const MANUAL_UNREADABLE = 'The variable is set to a value the panel cannot read, so its state is unknown.';
 const NOT_RUNNING = 'The variable is set, but the feature is not running.';
 const STILL_REGISTERED = 'The variable is not on, but the feature is still registered.';
 
@@ -415,13 +417,70 @@ function resolveCommand(sw: CommandSwitch, ctx: Ctx): Resolved {
   return { state: 'off', source: found.source, canToggle: true, revision };
 }
 
+/** What a value of a manual switch says: `on`, `off` (the code reads it as turned off), or `custom` (the code does not read it). */
+type ManualVerdict = 'on' | 'off' | 'custom';
+
+/** The largest session bound of ralph-loop.ts, in seconds. */
+const RALPH_SESSION_MAX_SECONDS = 2147483;
+/** The largest background task limit of scripts/lib/background-limit.mjs. */
+const BACKGROUND_LIMIT_MAX = 50;
+
+/**
+ * The manual switches whose value decides the state: each rule copies the test its reader makes of the value. A value the reader uses
+ * is `on`, one it reads as turned off is `off`, and one it rejects is `custom`. A variable not in this map is on for any value.
+ */
+const MANUAL_VALUES: ReadonlyMap<string, (value: string) => ManualVerdict> = new Map<string, (value: string) => ManualVerdict>([
+  // ralph-loop.ts parseSessionTimeoutMs: trimmed digits; 0 is no bound; a bound above the largest value is rejected.
+  [
+    'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS',
+    (value) => {
+      const trimmed = value.trim();
+      if (!/^\d+$/.test(trimmed) || Number(trimmed) > RALPH_SESSION_MAX_SECONDS) return 'custom';
+      return Number(trimmed) === 0 ? 'off' : 'on';
+    },
+  ],
+  // advisor.mjs advisorConfig: a finite number above 0 is the cap; a finite number at or below 0 means no cap; anything else is rejected.
+  [
+    'OMC_ADVISOR_SESSION_MAX_USD',
+    (value) => {
+      const number = Number(value);
+      if (!Number.isFinite(number)) return 'custom';
+      return number > 0 ? 'on' : 'off';
+    },
+  ],
+  // background-limit.mjs backgroundTaskLimit: a whole number from 1 to the largest limit; any other value is ignored.
+  ['OMC_MAX_BACKGROUND_TASKS', (value) => (/^[1-9]\d*$/.test(value) && Number(value) <= BACKGROUND_LIMIT_MAX ? 'on' : 'custom')],
+  // bash-intercept.mjs bashInterceptRules: a list with at least one rule name turns the intercept on; a name that is not a rule is ignored.
+  ['OMC_BASH_INTERCEPT', (value) => (bashInterceptRules({ OMC_BASH_INTERCEPT: value }).rules.size > 0 ? 'on' : 'custom')],
+  // media-letta.mjs videoProviderSwitch: trimmed; empty is unset; `letta` is on; any other value is rejected.
+  [
+    'OMC_VIDEO_PROVIDER',
+    (value) => {
+      const trimmed = value.trim();
+      if (trimmed === '') return 'off';
+      return trimmed === 'letta' ? 'on' : 'custom';
+    },
+  ],
+  // alias-resolver.ts isWarningOptedOut: exactly 1 hides the warnings.
+  ['OMC_ALIAS_WARNINGS_DISABLED', (value) => (value === '1' ? 'on' : 'custom')],
+]);
+
 function resolveManual(sw: ManualSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
   const revision = revisionOf(sw.env === undefined ? undefined : ctx.layers.user(sw.env));
   if (sw.env !== undefined) {
     const found = ctx.layers.lookup(sw.env);
     if (found !== undefined) {
-      const state: ViewState = sw.off !== undefined && found.value === sw.off ? 'off' : 'custom';
-      return { state, source: found.source, canToggle: false, howTo: sw.howTo, revision };
+      if (sw.off !== undefined && found.value === sw.off) {
+        return { state: 'off', source: found.source, canToggle: false, howTo: sw.howTo, revision };
+      }
+      // An empty or non-text value says nothing the panel can read.
+      if (typeof found.value !== 'string' || found.value === '') {
+        return { state: 'depends', source: found.source, note: MANUAL_UNREADABLE, canToggle: false, howTo: sw.howTo, revision };
+      }
+      // A variable of MANUAL_VALUES is read by its value; any other value that is set turns the switch on.
+      const verdict = MANUAL_VALUES.get(sw.env)?.(found.value) ?? 'on';
+      if (verdict === 'custom') return { state: 'custom', source: found.source, canToggle: false, howTo: sw.howTo, revision };
+      return { state: verdict, source: found.source, canToggle: false, howTo: sw.howTo, revision };
     }
   }
   return { state: whenUnset.state, source: 'default', canToggle: false, howTo: sw.howTo, revision };

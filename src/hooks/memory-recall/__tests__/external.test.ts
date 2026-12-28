@@ -126,6 +126,31 @@ describe('external memory in runRecall', () => {
     expect(service.requests).toHaveLength(requestsBefore);
   });
 
+  it('sends nothing to claude-mem at session start when the switch is in the .git root above a configured package with its own marker', async () => {
+    service = await startFakeService(() => ({ status: 200, body: JSON.stringify({ context: 'earlier work' }) }));
+    // The project root is `root` (its .git entry). The configured root is a package below it that has its own package.json,
+    // so a marker walk from the working directory stops at the package and never reaches the switch.
+    await fsp.mkdir(path.join(root, '.git'), { recursive: true });
+    const app = path.join(root, 'packages', 'app');
+    const src = path.join(app, 'src');
+    await fsp.mkdir(src, { recursive: true });
+    await fsp.writeFile(path.join(app, 'package.json'), '{}');
+    const file = path.join(home, 'external-memory.json');
+    await fsp.writeFile(file, JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: service.origin, tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+      scope: { userId: SCOPE_USER },
+      autoRecall: { repositoryRoot: app },
+    }));
+    const env = { OMC_TEST_CMEM_TOKEN: 'cmem-token', OMC_MEMORY_EXTERNAL_CONFIG: file };
+    expect(await externalSessionStartText(src, env)).toContain('earlier work');
+
+    await fsp.mkdir(path.join(root, '.claude'), { recursive: true });
+    await fsp.writeFile(path.join(root, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const requestsBefore = service.requests.length;
+    expect(await externalSessionStartText(src, env)).toBeNull();
+    expect(service.requests).toHaveLength(requestsBefore);
+  });
+
   it('reads the switch from the project root at session start, when the configured root is narrower than the project', async () => {
     service = await startFakeService(() => ({ status: 200, body: JSON.stringify({ context: 'earlier work' }) }));
     const app = path.join(root, 'packages', 'app');

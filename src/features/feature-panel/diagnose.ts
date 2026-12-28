@@ -59,6 +59,8 @@ const CONFIG_FILES: readonly ConfigFile[] = ['omc-config', 'omc-jsonc', 'global'
 const KEPT_UNDER_DISABLE_OMC = ['git-guardrails'];
 /** Release hooks that also run under DISABLE_OMC when OMC_JEV_POOL is 1. */
 const JEV_POOL_RELEASE_HOOKS = ['subagent-tracker', 'post-tool-use-failure'];
+/** Values that only a hook reads (scripts/pre-tool-enforcer.mjs), so a command in a plain shell never needs them. The registry does not name the reader of a value. */
+const HOOK_ONLY_VALUES: readonly string[] = ['OMC_AGENT_TYPE_DENY'];
 
 const SOURCE_TEXT: Record<Source, string> = {
   default: 'the code default applies',
@@ -247,7 +249,7 @@ function stateFindings(run: Run): Finding[] {
     case 'custom':
       return [problem(view.note ?? `${entry.title} holds a value the registry does not know; ${origin}.`, customStep(run))];
     case 'depends':
-      return [unknown(`${entry.title}: the state depends on other settings.`)];
+      return [unknown(view.note === undefined ? `${entry.title}: the state depends on other settings.` : `${entry.title}: ${view.note}`)];
   }
 }
 
@@ -586,7 +588,7 @@ function valueFindings(run: Run, name: string): Finding[] {
     }
     // A command that the feature's needs run in a plain shell does not see a value that only settings.json holds.
     const plainShell = run.entry.surface === 'session' && run.entry.needs.some((need) => need.kind === 'command');
-    if (found.source === 'settings' && plainShell && !loadedBySettings(run.deps.registry, name, found.value)) {
+    if (found.source === 'settings' && plainShell && !HOOK_ONLY_VALUES.includes(name) && !loadedBySettings(run.deps.registry, name, found.value)) {
       return [
         problem(
           `${name} is set in settings.json only; commands in a plain shell do not see it.`,

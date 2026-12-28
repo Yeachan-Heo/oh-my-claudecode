@@ -20,7 +20,8 @@ import { acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock
 import { getGlobalOmcConfigCandidates } from '../../../utils/paths.js';
 import { readConfigKey, removeConfigKey, setConfigKey } from '../config-store.js';
 import { applyChangesWith, loadPanelWith, type PanelDeps } from '../panel.js';
-import type { ConfigFile, FeatureAdapter, FeatureEntry, Registry, SettingEntry } from '../types.js';
+import { REGISTRY } from '../registry.js';
+import type { ConfigFile, FeatureAdapter, Registry, SettingEntry } from '../types.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
@@ -210,33 +211,17 @@ describe('panel options on config files', () => {
   const OPTION = 'voice-calls:defaultMode';
   const idle: FeatureAdapter = { read: () => ({ state: 'off' }), apply: async () => ({ ok: false, message: 'not used' }) };
 
-  /** One option of the voice calls file, with `classic` when it is off and `fast` when it is on. */
+  /** The registry's option for the default mode of the voice calls file: `classic` when it is off, `fast` when it is on. */
   function callsOption(): SettingEntry {
-    return {
-      kind: 'option',
-      name: OPTION,
-      feature: 'fast-calls',
-      title: 'Fast phone calls',
-      summary: 'Default mode of phone calls.',
-      switch: { kind: 'config', file: 'voice-calls', path: 'defaultMode', on: 'fast', off: 'classic' },
-      whenUnset: { state: 'off' },
-      effects: [],
-    };
+    const setting = REGISTRY.settings.find((candidate) => candidate.name === OPTION);
+    if (setting === undefined) throw new Error(`the registry has no option ${OPTION}`);
+    return setting;
   }
 
+  /** The panel deps for one setting, with the registry's feature that owns it. */
   function depsFor(setting: SettingEntry): PanelDeps {
-    const owner: FeatureEntry = {
-      id: 'fast-calls',
-      group: 'planning',
-      title: 'Fast phone calls',
-      summary: 'Fast phone calls.',
-      switch: { kind: 'env', env: 'OMC_TEST_FAST_CALLS', on: '1', off: '0' },
-      whenUnset: { state: 'off' },
-      effects: [],
-      surface: 'session',
-      needs: [],
-      docs: 'docs/TOOLS.md',
-    };
+    const owner = REGISTRY.features.find((feature) => feature.id === setting.feature);
+    if (owner === undefined) throw new Error(`the registry has no feature ${setting.feature}`);
     const registry: Registry = { features: [owner], settings: [setting], internal: [] };
     return {
       registry,
@@ -337,7 +322,7 @@ describe('panel options on config files', () => {
     const deps = depsFor({
       kind: 'option',
       name: 'omc-jsonc:voiceTest.enabled',
-      feature: 'fast-calls',
+      feature: 'voice-call',
       title: 'Voice test',
       summary: 'A boolean option.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'voiceTest.enabled', on: true, off: false },

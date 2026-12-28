@@ -210,7 +210,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'A send call is refused at level 1, a hard-blocked tool is refused at every level, and a write to .omc/delegate.jsonc is refused.',
+        text: 'A send call is refused at level 1, a hard-blocked tool is refused at every level, and a write to .omc/delegate.jsonc is refused. An invalid .omc/delegate.jsonc makes every tool call refused until it is fixed.',
       },
       {
         kind: 'writes-files',
@@ -233,7 +233,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'git-or-github',
         when: 'on',
-        text: 'Reads PRs with gh and labels them omc:takeover or omc:needs-human; a stuck PR also gets one comment.',
+        text: 'Reads PRs with gh and labels them omc:takeover or omc:needs-human; a stuck PR gets a comment, and fleet sweep later removes omc:takeover with a second one.',
       },
     ],
     surface: 'cli',
@@ -475,7 +475,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'git-or-github',
         when: 'on',
-        text: 'Every worker\'s edits are committed with git add -A (Claude by a hook, other CLIs by a file watcher) and merged into your current branch while the team runs; the other workers are rebased. main and master are refused.',
+        text: 'Every worker\'s edits are committed with git add -A (Claude after a Write or Edit call, other CLIs by a file watcher) and merged into your current branch while the team runs; the other workers are rebased. main and master are refused.',
       },
     ],
     surface: 'cli',
@@ -1288,7 +1288,13 @@ const settings: SettingEntry[] = [
     // notifications/platforms/teams.ts teamsSettings: unset, or any value but 0 and false, requires the mention
     switch: { kind: 'env', env: 'OMC_TEAMS_REQUIRE_MENTION', on: '1', off: '0', onAlso: ['true'], offAlso: ['false'] },
     whenUnset: { state: 'on' },
-    effects: [],
+    effects: [
+      {
+        kind: 'removes-protection',
+        when: 'off',
+        text: 'Group messages from anyone reach the bot, not only those that mention it.',
+      },
+    ],
   },
   // team container
   {

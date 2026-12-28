@@ -102,7 +102,7 @@ const group: GroupFile = {
       id: 'preserve-dirty',
       group: 'safety',
       title: 'Snapshot dirty work before git resets',
-      summary: 'Plugin only: copy uncommitted work to the git directory first; an incomplete copy stops it only with require.',
+      summary: 'Plugin only: before destructive git, copy dirty work into the git dir; require refuses if it is incomplete.',
       switch: {
         kind: 'env',
         env: 'OMC_PRESERVE_DIRTY',
@@ -152,7 +152,7 @@ const group: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'The five rules refuse nothing: a matching call is only logged, even in enforce mode, until you enable that rule with omc tool-policy enable <rule>.',
+          text: 'The five rules are only logged, even in enforce mode, until you enable one with omc tool-policy enable <rule>; a rule that you or a project file enabled keeps refusing. In tool-policy mode observe, enable alone does not start refusing.',
         },
         {
           kind: 'writes-files',
@@ -458,7 +458,7 @@ const group: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Sends from a marked session are skipped: notifications, memory publishing, remote memory, the tuner and the JEV judgment point. OMC send tools such as github_publish, telegram_send_file and remote_task are refused, and journal rows are not written. Bash, WebFetch, ssh_exec, team workers and claude -p still send.',
+          text: 'Sends from a marked session are skipped: notifications, memory publishing, remote memory, the tuner and the JEV judgment point. OMC send tools such as github_publish, telegram_send_file and remote_task are refused, and journal rows are not written. Bash, WebFetch, ssh_exec, team workers and claude -p still send. The project memory learns nothing and no crash-log rows are written for the marked session.',
         },
         {
           kind: 'removes-protection',
@@ -596,7 +596,7 @@ const group: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'A Bash command with a syntax error, or over the length limit on Windows, is refused. A Bash, Write, Edit, MultiEdit or NotebookEdit call that deletes, moves, overwrites or truncates a path under /dev is refused; redirects to /dev/null and similar stay allowed. The /dev check has no switch of its own: it runs with OMC_SHELL_CHECKS=1.',
+          text: 'A Bash command with a syntax error, or over the length limit on Windows, is refused. A Bash, Write, Edit, MultiEdit or NotebookEdit call that deletes, moves, overwrites or truncates a path under /dev is refused; redirects to /dev/null and similar stay allowed. Files under /dev/shm stay allowed. On Windows the syntax check runs only for commands over 200 characters. The /dev check has no switch of its own: it runs with OMC_SHELL_CHECKS=1.',
         },
         {
           kind: 'writes-files',
@@ -617,14 +617,14 @@ const group: GroupFile = {
       id: 'session-guard',
       group: 'safety',
       title: 'Freeze writes to one directory',
-      summary: 'Refuse Write and Edit tools outside a folder frozen with /oh-my-claudecode:guard; Bash can still write.',
+      summary: 'Refuse Write and Edit outside a folder frozen with the guard skill; Bash can still write.',
       switch: { kind: 'env', env: 'OMC_SESSION_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Write tools are refused outside the frozen directory. Careful mode asks before destructive Bash commands.',
+          text: 'Write tools are refused outside the frozen directory. Careful mode asks before destructive Bash commands. The skill is /oh-my-claudecode:guard in the plugin and /guard in a standalone install.',
         },
         {
           kind: 'removes-protection',
@@ -856,7 +856,7 @@ const group: GroupFile = {
         {
           kind: 'costs-money',
           when: 'on',
-          text: 'Each judge question is a request to the provider, which may charge.',
+          text: 'Each judged rule sends one request to the provider with all its questions, which may charge.',
         },
       ],
     },

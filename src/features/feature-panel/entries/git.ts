@@ -12,7 +12,7 @@ const file: GroupFile = {
       id: 'psm-pr-consent',
       group: 'git',
       title: 'Consent for a foreign pull request',
-      summary: 'A foreign or flagged pull request is reviewed read-only until you approve its exact commit and author.',
+      summary: 'psm.sh review reads a foreign or flagged PR read-only until you approve its exact commit and author.',
       switch: { kind: 'env', env: 'OMC_PSM_PR_CONSENT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -96,24 +96,24 @@ const file: GroupFile = {
       id: 'enable-verify-pr',
       group: 'git',
       title: 'Verify a pull request',
-      summary: 'Check a PR in a container, or in vm or host mode on this machine; only --publish posts the report.',
+      summary: 'Check a PR in a container or microVM, or in vm or host mode here; only publish posts the report.',
       switch: { kind: 'env', env: 'OMC_ENABLE_VERIFY_PR', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'With --publish, posts the report as a comment on the pull request.',
+          text: 'omc verify-pr publish (the skill runs it with --publish) posts the report as a comment on the pull request.',
         },
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With --publish, each PNG in evidence/ is uploaded to the assets repository, when one is set.',
+          text: 'On publish, each PNG in evidence/ is uploaded to the assets repository, when one is set.',
         },
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Runs the pull request code in a container (container mode, which needs Docker or Podman; the container has open network access), or on this machine (vm and host modes).',
+          text: 'Runs the pull request code in a container (container mode, which needs Docker or Podman; the container has open network access), or on this machine (vm and host modes); microvm mode runs a scenario script in a microVM that OMC starts.',
         },
         {
           kind: 'writes-files',
@@ -154,7 +154,7 @@ const file: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'gh pr create is refused while the branch adds an allow rule or a hook, adds or changes a key that runs code or widens access (env, mcpServers and others), or removes a deny or ask rule. A command with OMC_PR_AUTHORITY_ACK=1 in front of it is not checked.',
+          text: 'gh pr create is refused while the branch adds an allow rule or a hook, adds or changes a key that runs code or widens access (env, mcpServers and others), or removes a deny or ask rule. It is also refused when the git state or the JSON of a settings file cannot be read, and when a command that cannot be read names a base or head that does not resolve. A command with OMC_PR_AUTHORITY_ACK=1 in front of it is not checked.',
         },
         {
           kind: 'removes-protection',
@@ -170,7 +170,7 @@ const file: GroupFile = {
       id: 'pr-evidence-upload',
       group: 'git',
       title: 'Upload files to a pull request',
-      summary: 'Upload screenshots and other files to a pull request through a GitHub web session.',
+      summary: 'Uploads files to a PR via a GitHub web session. In a plain shell, set OMC_PR_EVIDENCE_UPLOAD=1 on it.',
       switch: { kind: 'env', env: 'OMC_PR_EVIDENCE_UPLOAD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -313,7 +313,7 @@ const file: GroupFile = {
       id: 'review-rounds',
       group: 'git',
       title: 'Review rounds and their commands',
-      summary: 'Numbers review rounds: headSha is required; a critical floor holds some findings back from GitHub.',
+      summary: 'Numbers review rounds: headSha is required; a critical floor defers some findings.',
       switch: { kind: 'env', env: 'OMC_REVIEW_ROUNDS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -325,7 +325,7 @@ const file: GroupFile = {
         {
           kind: 'removes-protection',
           when: 'on',
-          text: 'Under the critical floor (from round 6, on a flat streak, or with --severity-floor critical) MEDIUM and LOW findings, and blocking findings that are fails-closed and new-surface, are not published; a round that defers findings posts as COMMENT unless a blocking finding is published.',
+          text: 'Under the critical floor (from round 6, on a flat streak, or with --severity-floor critical) MEDIUM and LOW findings, and blocking findings that are fails-closed and new-surface, are deferred (the review skill leaves them out of the published list; omc review submit posts the saved report as it is); a round that defers findings posts as COMMENT unless a blocking finding is published.',
         },
       ],
       surface: 'both',

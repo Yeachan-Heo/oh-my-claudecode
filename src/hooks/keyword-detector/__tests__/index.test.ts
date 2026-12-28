@@ -1255,7 +1255,7 @@ This article argues that fake popularity signals damage trust in open source.`;
 
       it('should NOT detect autopilot inside a low-high quoted sentence („…”)', () => {
         const result = detectKeywordsWithType(
-          'The old ticket said „please fix autopilot” and closed without action.',
+          'The old ticket said „please use autopilot” and closed without action.',
         );
         const autopilotMatch = result.find((r) => r.type === 'autopilot');
         expect(autopilotMatch).toBeUndefined();

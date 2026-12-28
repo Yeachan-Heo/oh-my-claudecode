@@ -118,7 +118,7 @@ const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, "lib",
 const { readStdin } = await import(
   pathToFileURL(join(__dirname, "lib", "stdin.mjs")).href
 );
-const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
+const { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, "lib", "state-root.mjs")).href);
 const { advanceWorkflowOnStop, isValidWorkflowDescriptor, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, refreshWorkflowBoundaryForCommit, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, "lib", "workflow-profile-runtime.mjs")).href);
 const { acquireStateFileLockSync, atomicWriteFileSync, getStateFileLockFailureMessage, isExclusiveStateLockingAvailable, isStateFileLockingSupported, releaseStateFileLockSync, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, "lib", "atomic-write.mjs")).href);
 
@@ -370,11 +370,11 @@ function getOmcUserConfigDir() {
 }
 
 // autopilot.maxIterations from the config files, or null when no file sets a positive integer or the value is 20 or more (the
-// built-in cap of 20 then applies unchanged). The project file (<directory>/.claude/omc.jsonc) wins over the user file, and the
+// built-in cap of 20 then applies unchanged). The project file (<project root>/.claude/omc.jsonc, the project root of <directory>) wins over the user file, and the
 // first file holding a positive integer decides. A file that cannot be read or parsed sets nothing.
 function autopilotIterationCap(directory) {
   const paths = [
-    join(directory, ".claude", "omc.jsonc"),
+    join(projectRootOf(directory) ?? directory, ".claude", "omc.jsonc"),
     join(getOmcUserConfigDir(), "claude-omc", "config.jsonc"),
   ];
   for (const p of paths) {

@@ -118,7 +118,7 @@ const file: GroupFile = {
       id: 'compress-output',
       group: 'cost',
       title: 'Shorten long command output',
-      summary: 'Plugin only: cut long output of known commands; unset: go test and trusted rules. Cut lines are lost to it.',
+      summary: 'Plugin only: cut long output of known commands; unset: go test, trusted rules. The model loses cut lines.',
       switch: {
         kind: 'env',
         env: 'OMC_COMPRESS_OUTPUT',
@@ -129,7 +129,7 @@ const file: GroupFile = {
           { value: 'shadow', label: 'shadow' },
         ],
       },
-      whenUnset: { state: 'depends', note: 'Unset cuts only go test output and what your trusted rules match; 1 runs every filter.' },
+      whenUnset: { state: 'depends', note: 'Unset cuts go test output, your trusted rules\' matches and any OMC_COMPRESS_TOOLS tool; 1 runs every filter.' },
       effects: [
         {
           kind: 'less-context',

@@ -406,7 +406,7 @@ const memory: GroupFile = {
       id: 'references',
       group: 'memory',
       title: 'Reference other repositories',
-      summary: 'Let notes point at repositories that OMC fetches with git; Read, Grep and Glob in them need no prompt.',
+      summary: 'Name repositories as @aliases that OMC fetches with git; Read, Grep and Glob in them need no prompt.',
       switch: { kind: 'env', env: 'OMC_REFERENCES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -616,7 +616,7 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_RECALL_DELIVERY',
       feature: 'memory-recall',
       title: 'Pick recall notes in the background',
-      summary: 'Answer at once from approved notes: no wiki search, judge, reranker or hints. A worker adds notes later.',
+      summary: 'Answer at once from approved notes: no wiki search, judge, reranker or hints. A worker may add notes later.',
       switch: { kind: 'env', env: 'OMC_MEMORY_RECALL_DELIVERY', on: 'async', off: 'sync' },
       whenUnset: { state: 'off' },
       effects: [
@@ -681,6 +681,7 @@ const memory: GroupFile = {
     { kind: 'value', name: 'OMC_MEMORY_JUDGE_MODE', feature: 'memory-recall' },
     { kind: 'value', name: 'OMC_MEMORY_RERANK_URL', feature: 'memory-recall' },
     { kind: 'value', name: 'OMC_MEMORY_RERANK_THRESHOLD', feature: 'memory-recall' },
+    { kind: 'value', name: 'OMC_MEMORY_EXTERNAL_CONFIG', feature: 'memory-recall' },
     {
       kind: 'value',
       name: 'OMC_MEMORY_CAPTURE_EVERY_N',

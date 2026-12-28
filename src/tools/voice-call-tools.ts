@@ -83,13 +83,6 @@ function isSet(value: string | undefined): boolean {
   return (value ?? '') !== '';
 }
 
-/** A realtime call is spoken by the live session. A REST say would replace its media stream and end the call. */
-function refuseOnRealtime(record: CallRecord, action: string): void {
-  if (record.mode === 'realtime') {
-    throw new Error(`${action} is not available on a realtime call: the live session speaks, and a REST say would end the call.`);
-  }
-}
-
 /** Hangs up the call and gives its report to the owner's pane, once. A report not given stays retryable. */
 async function endCall(runtime: VoiceRuntime, callId: string, pane: string | undefined): Promise<string> {
   const record = await runtime.manager.end(callId);
@@ -147,7 +140,6 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
       if (isLiveMode(record.mode)) {
         throw new Error(`continue_call is not available on a ${record.mode} call: the live session speaks. Use speak_to_user for an owner line, or steer_call for a note.`);
       }
-      refuseOnRealtime(record, 'continue_call');
       const line = await manager.continueCall(args.callId);
       if (line === '') return `Call ${args.callId}: the agent stayed silent.`;
       await manager.speakAgentLine(args.callId, line);
@@ -155,7 +147,6 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     }
     case 'speak_to_user': {
       if (args.callId === undefined || args.text === undefined) throw new Error('speak_to_user needs callId and text.');
-      refuseOnRealtime(manager.get(args.callId), 'speak_to_user');
       await manager.speak(args.callId, args.text);
       return `Said on call ${args.callId}.`;
     }

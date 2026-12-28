@@ -387,6 +387,28 @@ describe('Factcheck Guard review findings', () => {
     expect(result.mismatches.some(m => m.check === 'C')).toBe(false);
   });
 
+  it('absolute claimed directory with a trailing separator keeps it, so a forbidden fragment is still FAIL', () => {
+    const claims = baseClaims();
+    claims.files_deleted = [join(tempDir, '.omc', '/')];
+
+    const result = runChecks(claims, 'declared', defaultPolicy(), tempDir);
+
+    expect(result.mismatches.some(
+      m => m.check === 'H' && m.detail.includes('Forbidden path fragment'),
+    )).toBe(true);
+  });
+
+  it('relative claimed directory with a trailing separator is FAIL, as its absolute form is', () => {
+    const claims = baseClaims();
+    claims.files_deleted = ['.omc/'];
+
+    const result = runChecks(claims, 'declared', defaultPolicy(), tempDir);
+
+    expect(result.mismatches.some(
+      m => m.check === 'H' && m.detail.includes('Forbidden path fragment'),
+    )).toBe(true);
+  });
+
   it('forbidden path also listed in files_deleted is still FAIL', () => {
     const claims = baseClaims();
     const forbidden = join(cacheDir(), 'touched.txt');
