@@ -141,6 +141,39 @@ describe('release build freshness check', () => {
     expect(result.stdout).toContain('release build freshness verified');
   });
 
+  it('rejects a failed build even when matching files are committed', () => {
+    const root = createFixture();
+    writeFileSync(join(root, 'build.mjs'), 'process.exit(3);\n');
+    const head = commit(root, 'break the build');
+    const result = run(root, '--commit', head);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('npm run build failed with exit 3');
+    expect(result.stdout).not.toContain('release build freshness verified');
+  });
+
+  it('rejects a committed runtime file that the build no longer produces', () => {
+    const root = createFixture();
+    const script = readFileSync(join(root, 'build.mjs'), 'utf8');
+    writeFileSync(
+      join(root, 'build.mjs'),
+      script.split('\n').filter(line => !line.includes("'dist/runtime.js'")).join('\n'),
+    );
+    const head = commit(root, 'stop building a required file');
+    const result = run(root, '--commit', head);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('is missing: dist/index.js -> ./runtime.js');
+    expect(result.stdout).not.toContain('release build freshness verified');
+  });
+
+  it('keeps hand-written files in bridge/', () => {
+    const root = createFixture();
+    writeFileSync(join(root, 'bridge', 'run-mcp-server.sh'), '#!/bin/sh\n');
+    const head = commit(root, 'add hand-written launcher');
+    const result = run(root, '--commit', head);
+    expect(result.status).toBe(0);
+    expect(readFileSync(join(root, 'bridge', 'run-mcp-server.sh'), 'utf8')).toBe('#!/bin/sh\n');
+  });
+
   it('passes again after the refreshed closure is committed', () => {
     const root = createFixture();
     writeFileSync(join(root, 'source.txt'), 'v2\n');

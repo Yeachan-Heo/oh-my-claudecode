@@ -10,7 +10,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -18,6 +18,9 @@ const SCRIPT_DIR = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const DEFAULT_SHIPPING_SURFACE = resolve(SCRIPT_DIR, '..', 'plugin-shipping-surface.mjs');
 const SHA = /^[0-9a-f]{40}$/;
 const MAX_REPORTED_FILES = 10;
+const GENERATED_ROOTS = ['dist', 'bridge'];
+// Hand-written files inside the generated roots; no build step recreates them.
+const HAND_WRITTEN_FILES = new Set(['bridge/run-mcp-server.sh']);
 
 function fail(message) {
   throw new Error(message);
@@ -100,10 +103,27 @@ function readCommittedGeneratedEntries(root, commit, roots) {
 
 function ensureCleanSourceCheckout(root) {
   const status = git(root, [
-    'status', '--porcelain=v1', '--untracked-files=all', '--', '.', ':(exclude)dist', ':(exclude)bridge',
+    'status', '--porcelain=v1', '--untracked-files=all', '--', '.',
+    ...GENERATED_ROOTS.map(generatedRoot => `:(exclude)${generatedRoot}`),
   ]).stdout;
   if (status.trim()) {
     fail('release build freshness requires a clean source checkout of the exact commit before building');
+  }
+}
+
+/**
+ * Empty the generated roots so a committed file that the build no longer
+ * produces cannot be compared with itself.
+ */
+function removeGeneratedFiles(root) {
+  for (const generatedRoot of GENERATED_ROOTS) {
+    const directory = join(root, generatedRoot);
+    if (!existsSync(directory)) continue;
+    if (!lstatSync(directory).isDirectory()) fail(`generated root is not a directory: ${generatedRoot}`);
+    for (const name of readdirSync(directory)) {
+      if (HAND_WRITTEN_FILES.has(`${generatedRoot}/${name}`)) continue;
+      rmSync(join(directory, name), { recursive: true, force: true });
+    }
   }
 }
 
@@ -139,10 +159,11 @@ export async function checkReleaseBuildFreshness(root = process.cwd(), {
     fail(`plugin shipping surface does not export collectPluginRuntimeClosure: ${surfacePath}`);
   }
 
+  removeGeneratedFiles(root);
   build(root);
 
   const surface = shipping.collectPluginRuntimeClosure(root);
-  const roots = surface.generatedRoots ?? ['dist', 'bridge'];
+  const roots = surface.generatedRoots ?? GENERATED_ROOTS;
   const requiredGenerated = surface.requiredPaths
     .map(normalizePath)
     .filter(repoPath => isGeneratedPath(repoPath, roots))
