@@ -185,6 +185,33 @@ describe('auto-merge rebase target proof', () => {
     expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, rebasedSha)).toBe(true);
   }, 30_000);
 
+  it.each(['commit subject', 'quit'])('does not merge a foreign rebase target hidden by a later %s', async (kind) => {
+    const teamName = `rebase-foreign-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, config, leaderL2 } = await setupStaleRebase(teamName);
+    const { worktreePath, branch } = fixture.workers[0];
+    if (kind === 'quit') {
+      const foreign = createForeignCommit(repoRoot, leaderL2, 'worker.txt', 'foreign conflict\n');
+      expect(() => git(worktreePath, 'rebase', foreign)).toThrow();
+      git(worktreePath, 'rebase', '--quit');
+      git(worktreePath, 'reset', '--hard');
+      git(worktreePath, 'checkout', '-B', branch);
+      git(worktreePath, 'commit', '--allow-empty', '-qm', 'work on top of the foreign commit');
+    } else {
+      const foreign = createForeignCommit(repoRoot, leaderL2, 'foreign.txt', 'foreign\n');
+      git(worktreePath, 'rebase', foreign);
+      git(worktreePath, 'commit', '--allow-empty', '-qm', 'handle (abort): returning to the menu');
+    }
+
+    const successor = await startMergeOrchestrator(config);
+    handles.push(successor);
+    await successor.registerWorker('worker-1');
+    const drained = await successor.drainAndStop();
+    handles = handles.filter((handle) => handle !== successor);
+
+    expect(drained.unmerged).toEqual([{ workerName: 'worker-1', reason: 'worker-base-unknown' }]);
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(leaderL2);
+  }, 30_000);
+
   async function setupFanOut(teamName: string): Promise<{
     repoRoot: string;
     instanceId: string;
