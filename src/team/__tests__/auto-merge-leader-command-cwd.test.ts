@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
@@ -144,6 +144,44 @@ describe('auto-merge leader command working directory', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(ancestryStatus(sha)).toBe(0);
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it.each(['sh plain-smudge.sh', 'sh < plain-smudge.sh'])('runs a filter that names an untracked root file from the leader checkout: %s', async (smudge) => {
+    const { repoRoot, leaderBranch } = config;
+    const redirected = smudge.includes('<');
+    writeFileSync(join(repoRoot, 'plain-smudge.sh'), redirected ? "printf 'worker\\n'\n" : 'cat\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=plain\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'worker\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.plain.clean', 'cat');
+    git(repoRoot, 'config', '--file', policy, 'filter.plain.smudge', smudge);
+    git(repoRoot, 'config', '--file', policy, 'filter.plain.required', 'true');
+
+    const { sha } = await mergeWorkerData('worker\nmore\n');
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker\nmore');
+  });
+
+  it('follows a symlink in .git before a parent segment of a merge message path', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const outside = join(repoRoot, '..', 'messages');
+    mkdirSync(join(outside, 'inner'), { recursive: true });
+    writeFileSync(join(outside, 'message'), 'message beside the link target\n');
+    symlinkSync(join(outside, 'inner'), join(repoRoot, '.git', 'message-link'));
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '-F .git/message-link/../message');
+    const worker = fixture.workers[0];
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'log', '-1', '--format=%s')).toBe('message beside the link target');
   });
 
   it('keeps a redirection from .git relative to the leader checkout', async () => {

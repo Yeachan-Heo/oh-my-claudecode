@@ -388,7 +388,8 @@ const OPTIONAL_PATH_PREFIX = ':(optional)';
  */
 function absoluteLeaderPrivatePath(cwd: string, value: string): string | undefined {
   if (!value || isAbsolute(value)) return undefined;
-  const resolved = resolve(cwd, value);
+  // The file the leader checkout opens: `link/..` is the parent of the link target, not of the link.
+  const resolved = cleanCheckoutPath(cwd, value).absolute;
   let gitDir: string;
   try {
     gitDir = safeRealpath(gitOutput(cwd, 'rev-parse', '--absolute-git-dir'));
@@ -512,7 +513,6 @@ function hasPathSeparator(value: string): boolean {
 function isLeaderCommandPath(value: string): boolean {
   return value.length > 0
     && !isAbsolute(value)
-    && hasPathSeparator(value)
     && !value.startsWith('-')
     && !value.startsWith('~')
     && !/[$`*?\[\]{}()<>&;|=]/.test(value);
@@ -550,7 +550,10 @@ function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: 
   };
   const check = (): void => {
     if (!started) return;
-    const leaderPath = isLeaderCommandPath(word) && absoluteLeaderTreePath(cwd, word, incomingTree) !== undefined;
+    // A bare word is a file only as an operand or a redirection (`python3 filter.py`): as the program it is looked up in PATH.
+    const namesFile = hasPathSeparator(word)
+      || ((inputRedirection || program !== undefined) && statSync(join(cwd, word), { throwIfNoEntry: false })?.isFile() === true);
+    const leaderPath = isLeaderCommandPath(word) && namesFile && absoluteLeaderTreePath(cwd, word, incomingTree) !== undefined;
     if (inputRedirection) {
       // The shell opens an input redirection, whatever the program is.
       if (leaderPath) opensPath = true;
