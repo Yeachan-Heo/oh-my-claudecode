@@ -350,30 +350,39 @@ describe('combineStopOutputs', () => {
     expect(output).toEqual({ continue: false });
   });
 
-  it('gives the first stop in priority order, and drops the system messages of the other sources', () => {
+  it('gives the first stop in priority order, with its own system message first and the others after it', () => {
     const output = combineStopOutputs([
       result('budget-guard', 'continue', { continue: true, systemMessage: 'B' }),
-      result('persistent-mode', 'stop', { continue: false, stopReason: 'P' }),
-      result('code-simplifier', 'stop', { continue: false, stopReason: 'C' }),
+      result('persistent-mode', 'stop', { continue: false, stopReason: 'P', systemMessage: 'S' }),
+      result('code-simplifier', 'stop', { continue: false, stopReason: 'C', systemMessage: 'C' }),
     ]);
 
-    expect(output).toEqual({ continue: false, stopReason: 'P' });
+    expect(output).toEqual({ continue: false, stopReason: 'P', systemMessage: 'S\nB\nC' });
   });
 
-  it('names persistent-mode as deferred, without its reason, when a budget or context stop wins', () => {
+  it('passes a stop with no other system message through with its own only', () => {
+    const output = combineStopOutputs([
+      result('budget-guard', 'continue', { continue: true }),
+      result('persistent-mode', 'stop', { continue: false, stopReason: 'P', systemMessage: 'S' }),
+    ]);
+
+    expect(output).toEqual({ continue: false, stopReason: 'P', systemMessage: 'S' });
+  });
+
+  it('names persistent-mode as deferred, without its reason, only when a budget stop wins', () => {
     expect(
       combineStopOutputs([
         result('budget-guard', 'block', { decision: 'block', reason: 'B' }),
         result('persistent-mode', 'block', { decision: 'block', reason: 'P' }),
       ]),
     ).toEqual({ decision: 'block', reason: 'B\nDeferred: persistent-mode' });
+    // Other winners, a context stop included, still pass the persistent-mode reason on in full.
     expect(
       combineStopOutputs([
         result('context-guard-stop', 'block', { decision: 'block', reason: 'X' }),
         result('persistent-mode', 'block', { decision: 'block', reason: 'P' }),
       ]),
-    ).toEqual({ decision: 'block', reason: 'X\nDeferred: persistent-mode' });
-    // Another winner still passes the persistent-mode reason on in full.
+    ).toEqual({ decision: 'block', reason: 'X\nP\nDeferred: persistent-mode' });
     expect(
       combineStopOutputs([
         result('workflow-drift-guard', 'block', { decision: 'block', reason: 'W' }),

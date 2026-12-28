@@ -7,9 +7,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { join, sep } from 'path';
 import { homedir, tmpdir } from 'os';
 import { runChecks } from '../index.js';
+import { cutProjectDirs } from '../checks.js';
 import { getClaudeConfigDir } from '../../../utils/config-dir.js';
 import type { FactcheckPolicy } from '../types.js';
 
@@ -321,6 +322,46 @@ describe('Factcheck Guard review findings', () => {
     claims.commands_executed = [`rm ${worktree}/../w2/a`];
 
     expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
+  it('project under .omc/: a .. that resolves back inside the project is not an exit, so a command naming its .omc/ still is FAIL', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+
+    claims.commands_executed = [`rm -rf ${worktree}/src/../build`];
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+
+    claims.commands_executed = [`rm -rf ${worktree}/src/../.omc/state`];
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
+  it('project under .omc/: a shell separator, bracket or quote glued to a .. that leaves the project is FAIL', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [
+      `rm -rf ${worktree}/src/../..;true`,
+      `(rm -rf ${worktree}/src/../..)`,
+      `rm -rf ${worktree}/src/../..&&ls`,
+      `rm -rf ${worktree}/src/../".."`,
+    ];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(4);
+  });
+
+  it('project under .omc/: a .. that resolves inside the project does not make a separator-terminated command forbidden', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf ${worktree}/src/../build;true`, `rm -rf ${worktree}/src/../build&&ls`];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+  });
+
+  it('a project dir that starts with // is judged by its normalized root, so a path inside it is cut and a path out of it is not', () => {
+    expect(cutProjectDirs('//serwer/udzial/build', ['//serwer/udzial'])).toBe(`${sep}/build`);
+    expect(cutProjectDirs('//serwer/udzial/../w2/a', ['//serwer/udzial'])).toBe('//serwer/udzial/../w2/a');
   });
 
   it('run from the .omc/ directory of a git project: the project is its git root, so a relative path into .omc/ is FAIL', () => {

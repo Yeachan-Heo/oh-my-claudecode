@@ -7,7 +7,7 @@
 
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getWorktreeRoot } from '../../lib/worktree-paths.js';
 import type {
@@ -299,19 +299,34 @@ function containsAtBoundary(text: string, needle: string): boolean {
 }
 
 /**
- * The command with each project directory cut out where a word starts with it and ends at a word boundary, so `<project>/.omc/x`
- * reads as `/.omc/x` and `git -C <project> status` names no .omc path. The filesystem root is never cut. A word whose `..`
- * segment climbs out of the project is not cut, so `<project>/../x` keeps the .omc/ that the project sits in.
+ * Whether the path tail that follows a project dir leaves the project once its `..` segments are resolved. A tail that does not
+ * continue as a path (no leading slash) stays with the project.
  */
-function cutProjectDirs(text: string, projectDirs: string[]): string {
+function leavesProject(projectDir: string, tail: string): boolean {
+  if (!tail.startsWith('/')) return false;
+  const root = posix.normalize(projectDir).replace(/\/+$/, '');
+  const resolved = posix.normalize(root + tail);
+  return resolved !== root && !resolved.startsWith(root + '/');
+}
+
+/**
+ * The command with each project directory cut out where a word starts with it and ends at a word boundary, so `<project>/.omc/x`
+ * reads as `/.omc/x` and `git -C <project> status` names no .omc path. The filesystem root is never cut. A word whose path leaves
+ * the project once its `..` segments are resolved is not cut, so `<project>/../x` keeps the .omc/ that the project sits in, while
+ * `<project>/src/../x` is cut as a path of the project. The tail is read both as a path word and as the shell reads it, so
+ * `<project>/src/../..;true` or `(<project>/src/../..)` is not cut either.
+ */
+export function cutProjectDirs(text: string, projectDirs: string[]): string {
   let out = text;
   for (const dir of projectDirs) {
     if (dir.length <= 1) continue;
     const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const word = new RegExp('(^|[\\s\'"=:(])' + escaped + '(?=$|[\\s\'":/;&|<>`])', 'g');
     out = out.replace(word, (match: string, before: string, offset: number, whole: string) => {
-      const rest = /^[^\s'"]*/.exec(whole.slice(offset + match.length))?.[0] ?? '';
-      return /(^|\/)\.\.(\/|$)/.test(rest) ? match : `${before}${sep}`;
+      const after = whole.slice(offset + match.length);
+      const tail = /^[^\s'"]*/.exec(after)?.[0] ?? '';
+      const shellTail = (/^[^\s;&|<>()`]*/.exec(after)?.[0] ?? '').replace(/['"\\]/g, '');
+      return leavesProject(dir, tail) || leavesProject(dir, shellTail) ? match : `${before}${sep}`;
     });
   }
   return out;

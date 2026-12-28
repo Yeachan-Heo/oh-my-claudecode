@@ -147,14 +147,14 @@ const group: GroupFile = {
       id: 'guard-set',
       group: 'safety',
       title: 'Enable the standard guard rules',
-      summary: 'Plugin only: five rules that only log: kubectl delete, Terraform destroy, cloud delete, curl-to-shell, .env.',
+      summary: 'Plugin only: 5 rules logged until enforce: kubectl delete, Terraform destroy, cloud delete, curl|sh, .env.',
       switch: { kind: 'command', adapter: 'guard-set' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'The five rules are only logged, even in enforce mode, until you enable one with omc tool-policy enable <rule>; a rule that you or a project file enabled keeps refusing. In tool-policy mode observe, enable alone does not start refusing.',
+          text: 'The five rules only log until omc tool-policy mode enforce makes them refuse; omc tool-policy enable <rule> makes one refuse in enforce mode. A rule that you or a project file enabled keeps refusing. In tool-policy mode observe, enable alone does not start refusing.',
         },
         {
           kind: 'writes-files',

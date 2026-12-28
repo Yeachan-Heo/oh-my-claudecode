@@ -746,6 +746,20 @@ describe('omc session usage', () => {
     expect(hooked.entries.filter((entry) => entry.kind === 'hook').map((entry) => entry.chars)).toEqual([4]);
   });
 
+  it('readTranscript counts a hook_additional_context whose content is text blocks or a plain string, as hook-context-dedup reads it', async () => {
+    const file = join(projectDir, `${SESSION}.jsonl`);
+    writeJsonl(file, [
+      ...usageRows(),
+      attachmentRow(SESSION, '2026-03-09T10:00:07.000Z', { type: 'hook_additional_context', content: [{ type: 'text', text: 'abcd' }] }),
+      attachmentRow(SESSION, '2026-03-09T10:00:08.000Z', { type: 'hook_additional_context', content: 'xyz' }),
+    ]);
+    const hooked = await readTranscript(file, { withHooks: true });
+    expect(hooked.entries.filter((entry) => entry.kind === 'hook').map((entry) => [entry.text, entry.chars])).toEqual([
+      ['abcd', 4],
+      ['xyz', 3],
+    ]);
+  });
+
   it('without --cost the JSON has no hookChars and the text has no hook line; a session with no hook attachment counts 0', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), [
       ...usageRows(),
