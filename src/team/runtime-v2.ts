@@ -362,6 +362,7 @@ export function buildStartupInboxTrigger(
 import {
   checkOwnerFence,
   currentProcessStartIdentity,
+  currentStrictProcessStartIdentity,
   isProcessIdentityDead,
   publishOwnerEpoch,
   readLatestOwnerEpoch,
@@ -5612,6 +5613,7 @@ async function ensureRecoveryOwner(
 
   const processStartedAt = currentProcessStartIdentity();
   if (!processStartedAt) throw new Error("process_start_identity_unavailable");
+  const serviceOwnerStartedAt = currentStrictProcessStartIdentity();
   const bootstrap = input.bootstrap;
   let owner = readLatestOwnerEpoch(cwd, teamName);
   let bootstrapPredecessor: ReturnType<typeof readLatestOwnerEpoch> = null;
@@ -5718,6 +5720,9 @@ async function ensureRecoveryOwner(
       owner = publishOwnerEpoch(cwd, teamName, bootstrap.expectedEpoch, {
         pid: bootstrap.pid,
         processStartedAt: bootstrap.processStartedAt,
+        ...(serviceOwnerStartedAt
+          ? { serviceOwnerStartedAt }
+          : {}),
         nonce: bootstrap.nonce,
       });
       if (
@@ -5730,7 +5735,9 @@ async function ensureRecoveryOwner(
       }
     }
   } else if (!owner) {
-    owner = publishOwnerEpoch(cwd, teamName, 1);
+    owner = publishOwnerEpoch(cwd, teamName, 1, {
+      ...(serviceOwnerStartedAt ? { serviceOwnerStartedAt } : {}),
+    });
   } else if (
     owner.pid !== process.pid ||
     owner.process_started_at !== processStartedAt

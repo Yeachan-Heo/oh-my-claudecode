@@ -1140,6 +1140,50 @@ describe('drainAndStop', () => {
     }
   });
 
+  it('releases the harness merge lease when drainAndStop stops on confirmed ownership loss', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      let ownership: ServiceOwnershipStatus = 'owned';
+      cfg.checkServiceOwnership = () => ownership;
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      let oursDriver: string | undefined;
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === 'merge.ours.driver' && args.length === 4,
+        (args) => {
+          oursDriver = args[3];
+          return '';
+        },
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--get',
+        () => (oursDriver === undefined ? { throw: true, message: 'git config exited 1' } : `${oursDriver}\n`),
+      );
+      on(
+        (args) => args[0] === 'config' && args[1] === '--local' && args[2] === '--unset',
+        () => {
+          oursDriver = undefined;
+          return '';
+        },
+      );
+
+      const handle = await startMergeOrchestrator({ ...cfg, pollIntervalMs: 10000 });
+      expect(oursDriver).toBe('true');
+      expect(existsSync(join(repoRoot, 'info', 'attributes'))).toBe(true);
+
+      ownership = 'lost';
+      await expect(handle.drainAndStop()).resolves.toEqual({ unmerged: [] });
+
+      expect(oursDriver).toBeUndefined();
+      const attributesPath = join(repoRoot, 'info', 'attributes');
+      const attributes = existsSync(attributesPath) ? readFileSync(attributesPath, 'utf-8') : '';
+      expect(attributes).not.toContain('AGENTS.md merge=ours');
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
   it('audits unmerged workers when the drain timeout fires', async () => {
     const repoRoot = makeRepoRoot();
     try {

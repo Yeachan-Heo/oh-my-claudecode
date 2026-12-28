@@ -1270,6 +1270,9 @@ export async function startMergeOrchestrator(
     const ownership = serviceOwnership();
     if (ownership === 'lost') {
       clearInterval(interval);
+      // A confirmed loss must not leave this handle's harness lease behind:
+      // drainAndStop may return before its own finally runs.
+      removeHarnessMergeAttributes(config.repoRoot, harnessLease);
       return;
     }
     // An inconclusive read pauses this tick; the next tick verifies ownership again.
@@ -1350,7 +1353,10 @@ export async function startMergeOrchestrator(
       stopped = true;
       clearInterval(interval);
       // A confirmed ownership loss stops cleanly; an inconclusive read must fail so callers retry.
-      if (requireKnownOwnership() === 'lost') return { unmerged: [] };
+      if (requireKnownOwnership() === 'lost') {
+        removeHarnessMergeAttributes(config.repoRoot, harnessLease);
+        return { unmerged: [] };
+      }
 
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];

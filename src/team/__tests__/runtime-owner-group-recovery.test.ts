@@ -8,11 +8,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   createRecoveryOwnerClient,
+  inspectServiceOwnerGroup,
   isServiceOwnerGroupConfirmedStopped,
   requestOwnerShutdown,
 } from '../runtime-owner-client.js';
@@ -212,6 +213,32 @@ async function spawnOrphanGroupMember(): Promise<{ leaderPid: number; memberPid:
   };
 }
 
+
+function installFakeWindowsPowerShell(
+  table: string,
+  options: { afterTermination?: string; killExit?: number } = {},
+): () => void {
+  const dir = createTempDir(join(tmpdir(), 'omc-fake-powershell-'));
+  const tablePath = join(dir, 'table.txt');
+  writeFileSync(tablePath, table, 'utf8');
+  let script = '#!/bin/sh\ncase "$*" in\n  *Add-Type*)\n';
+  if (options.afterTermination !== undefined) {
+    const afterPath = join(dir, 'after.txt');
+    writeFileSync(afterPath, options.afterTermination, 'utf8');
+    script += `    cat '${afterPath}' > '${tablePath}'\n`;
+  }
+  script += `    exit ${options.killExit ?? 0}\n    ;;\n  *Win32_Process*)\n    cat '${tablePath}'\n    ;;\n  *)\n    printf '%s\\n' '638000000000000000'\n    ;;\nesac\n`;
+  writeFileSync(join(dir, 'powershell'), script, { mode: 0o755 });
+  writeFileSync(join(dir, 'powershell.exe'), script, { mode: 0o755 });
+  const previousPath = process.env.PATH ?? '';
+  process.env.PATH = `${dir}${delimiter}${previousPath}`;
+  return () => {
+    if (previousPath === '') delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  };
+}
+
 describe('service owner group classification and recovery', () => {
   const dirs: string[] = [];
   const children: ChildProcess[] = [];
@@ -310,13 +337,167 @@ describe('service owner group classification and recovery', () => {
 
   it('classifies a positively dead owner as stopped on mocked win32 without process-group data', () => {
     const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    const realWin32 = process.platform === 'win32';
+    const restorePowerShell = realWin32
+      ? () => undefined
+      : installFakeWindowsPowerShell('1|0|1|System|\n');
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
     try {
       expect(isServiceOwnerGroupConfirmedStopped(2_147_483_647, 'win32:999999')).toBe(true);
     } finally {
+      restorePowerShell();
       if (original) Object.defineProperty(process, 'platform', original);
     }
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'keeps a mocked Windows owner tree running when the owner PID is gone but a creation-bound child remains',
+    () => {
+      const original = Object.getOwnPropertyDescriptor(process, 'platform');
+      const restorePowerShell = installFakeWindowsPowerShell([
+        '1|0|1|System|',
+        '2147483646|2147483647|2000|git.exe|git status',
+      ].join('\n') + '\n');
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        expect(inspectServiceOwnerGroup(2_147_483_647, 'win32:1000', 'win32:1000')).toEqual({
+          status: 'ours-running', pids: [2_147_483_646], leaderAlive: false,
+        });
+        expect(isServiceOwnerGroupConfirmedStopped(2_147_483_647, 'win32:1000', 'win32:1000')).toBe(false);
+      } finally {
+        restorePowerShell();
+        if (original) Object.defineProperty(process, 'platform', original);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'fails closed when a mocked Windows owner descendant cannot be read',
+    () => {
+      const original = Object.getOwnPropertyDescriptor(process, 'platform');
+      const restorePowerShell = installFakeWindowsPowerShell([
+        '1|0|1|System|',
+        '2147483646|2147483647||git.exe|git status',
+      ].join('\n') + '\n');
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        expect(inspectServiceOwnerGroup(2_147_483_647, 'win32:1000', 'win32:1000')).toEqual({
+          status: 'unknown', pids: [2_147_483_646],
+        });
+        expect(isServiceOwnerGroupConfirmedStopped(2_147_483_647, 'win32:1000', 'win32:1000')).toBe(false);
+      } finally {
+        restorePowerShell();
+        if (original) Object.defineProperty(process, 'platform', original);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'binds Windows owner descendants to the recorded creation time across a reused PID',
+    () => {
+      const original = Object.getOwnPropertyDescriptor(process, 'platform');
+      const restorePowerShell = installFakeWindowsPowerShell([
+        '1|0|1|System|',
+        '2147483647|1|5000|new-owner.exe|',
+        '2147483646|2147483647|2000|git.exe|old child',
+        '2147483645|2147483647|6000|newchild.exe|new child',
+      ].join('\n') + '\n');
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        expect(inspectServiceOwnerGroup(2_147_483_647, 'win32:1000', 'win32:1000')).toEqual({
+          status: 'ours-running', pids: [2_147_483_646], leaderAlive: false,
+        });
+      } finally {
+        restorePowerShell();
+        if (original) Object.defineProperty(process, 'platform', original);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'includes creation-bound Windows descendants while the owner is alive',
+    () => {
+      const original = Object.getOwnPropertyDescriptor(process, 'platform');
+      const restorePowerShell = installFakeWindowsPowerShell([
+        '1|0|1|System|',
+        '2147483647|1|1000|owner.exe|',
+        '2147483646|2147483647|2000|git.exe|git status',
+      ].join('\n') + '\n');
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        expect(inspectServiceOwnerGroup(2_147_483_647, 'win32:1000', 'win32:1000')).toEqual({
+          status: 'ours-running', pids: [2_147_483_646, 2_147_483_647], leaderAlive: true,
+        });
+      } finally {
+        restorePowerShell();
+        if (original) Object.defineProperty(process, 'platform', original);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'terminates and verifies a mocked Windows owner tree left by a dead owner',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-win32-owner-tree-'));
+      dirs.push(cwd);
+      const original = Object.getOwnPropertyDescriptor(process, 'platform');
+      const restorePowerShell = installFakeWindowsPowerShell(
+        ['1|0|1|System|', '2147483646|2147483647|2000|git.exe|git status'].join('\n') + '\n',
+        { afterTermination: '1|0|1|System|\n' },
+      );
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        seedServiceTeam(cwd);
+        const owner = publishOwnerEpoch(cwd, TEAM, 1, {
+          pid: 2_147_483_647,
+          processStartedAt: 'win32:1000',
+          serviceOwnerStartedAt: 'win32:1000',
+          nonce: 'win32-owner',
+        });
+        writeOwnerIntoConfig(cwd, TEAM, owner);
+        const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+        const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+        await expect(requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)())
+          .resolves.toEqual({ outcome: 'cleaned' });
+        expect(retryLocally).toHaveBeenCalledTimes(1);
+      } finally {
+        restorePowerShell();
+        if (original) Object.defineProperty(process, 'platform', original);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses local cleanup when Windows owner tree termination cannot be verified',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-win32-owner-tree-fail-'));
+      dirs.push(cwd);
+      const original = Object.getOwnPropertyDescriptor(process, 'platform');
+      const restorePowerShell = installFakeWindowsPowerShell(
+        ['1|0|1|System|', '2147483646|2147483647|2000|git.exe|git status'].join('\n') + '\n',
+        { killExit: 6 },
+      );
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        seedServiceTeam(cwd);
+        const owner = publishOwnerEpoch(cwd, TEAM, 1, {
+          pid: 2_147_483_647,
+          processStartedAt: 'win32:1000',
+          serviceOwnerStartedAt: 'win32:1000',
+          nonce: 'win32-owner-fail',
+        });
+        writeOwnerIntoConfig(cwd, TEAM, owner);
+        const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+        const retryLocally = vi.fn(async () => ({ outcome: 'cleaned' as const }));
+        await expect(requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 5_000 }, retryLocally)())
+          .rejects.toThrow('runtime_owner_fence_lost');
+        expect(retryLocally).not.toHaveBeenCalled();
+      } finally {
+        restorePowerShell();
+        if (original) Object.defineProperty(process, 'platform', original);
+      }
+    },
+  );
 
   it('unblocks persistent recovery admission when a dead owner PID was reused', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-recovery-reused-'));

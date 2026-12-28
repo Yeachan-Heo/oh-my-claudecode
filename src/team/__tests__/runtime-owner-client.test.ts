@@ -11,7 +11,7 @@ import { startServiceOwner, processOwnerShutdown, requestOwnerShutdown, createRe
 import type { RecoverDeadWorkerV2Result } from '../types.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 
-import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, publishOwnerEpoch } from '../team-owner-epoch.js';
+import { currentProcessStartIdentity, currentStrictProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, publishOwnerEpoch } from '../team-owner-epoch.js';
 import * as ownerEpoch from '../team-owner-epoch.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
 import { executeRecoverDeadWorkerV2Owner, finalizeRecoveryOwnerResult, prepareRecoveryOwnerBootstrap } from '../runtime-v2.js';
@@ -778,9 +778,14 @@ describe('recovery owner bootstrap candidates', () => {
         process.pid, processStartedAt!, null);
       await expect(prepareRecoveryOwnerBootstrap(input)).resolves.toBeUndefined();
       expect(readRecoveryOutcome(cwd, requestId)).toBeNull();
-      const bound = JSON.parse(readFileSync(configPath, 'utf8')) as { active_recovery?: { request_id: string }; runtime_owner_epoch?: { nonce: string } };
+      const bound = JSON.parse(readFileSync(configPath, 'utf8')) as {
+        active_recovery?: { request_id: string };
+        runtime_owner_epoch?: { nonce: string; service_owner_started_at?: string };
+      };
       expect(bound.runtime_owner_epoch?.nonce).toBe('successor-child');
       expect(bound.active_recovery?.request_id).toBe(requestId);
+      const expectedStrict = currentStrictProcessStartIdentity();
+      if (expectedStrict) expect(bound.runtime_owner_epoch?.service_owner_started_at).toBe(expectedStrict);
 
       await expect(executeRecoverDeadWorkerV2Owner(input)).resolves.toMatchObject({ outcome: 'failed', error: 'worker_not_found' });
       expect(readRecoveryOutcome(cwd, requestId)).toMatchObject({ kind: 'final', result: { error: 'worker_not_found' } });
