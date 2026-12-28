@@ -5,12 +5,13 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REGISTRY } from '../registry.js';
 import { applyChangesWith, loadPanelWith, type PanelDeps } from '../panel.js';
-import { missingNeeds, type NeedContext } from '../needs.js';
+import { featureChoices, missingNeeds, type NeedContext } from '../needs.js';
 import type {
   ChangeResult,
   FeatureAdapter,
   FeatureEntry,
   FeatureView,
+  Need,
   PanelModel,
   Registry,
   SettingEntry,
@@ -415,6 +416,20 @@ describe('panel state (loadPanel)', () => {
       depsWith([feature('hud-config', { kind: 'config', file: 'omc-config', path: 'tools.hudOn', on: true, off: false })]),
     );
     expect(viewOf(model, 'hud-config')).toMatchObject({ state: 'on', source: 'config-file', canToggle: true });
+  });
+
+  it('needs a Telegram bot token and a chat id for a check, not the token alone', () => {
+    const telegram = feature(
+      'telegram-feature',
+      { kind: 'manual', howTo: 'set it by hand' },
+      { needs: [{ kind: 'check', name: 'telegram-token' }] },
+    );
+    const missingWith = (env: NodeJS.ProcessEnv): string[] =>
+      viewOf(loadPanelWith(depsWith([telegram], env)), 'telegram-feature').missing;
+    expect(missingWith({ OMC_TELEGRAM_BOT_TOKEN: '123:token' })).toEqual([
+      'Add a Telegram bot token and chat id to the notification settings.',
+    ]);
+    expect(missingWith({ OMC_TELEGRAM_BOT_TOKEN: '123:token', OMC_TELEGRAM_CHAT_ID: '-1' })).toEqual([]);
   });
 
   it('shows a manual switch with its instruction and cannot toggle it', () => {
@@ -933,5 +948,33 @@ describe('missingNeeds', () => {
       context({ processEnv: { PATH: process.env.PATH ?? '' } }),
     );
     expect(sentences).toEqual(['Version 20 or newer is not checked here; omc doctor checks it.']);
+  });
+
+  it('meets an any need through one member, and joins the sentences of the others with Or', () => {
+    const needs = [
+      {
+        kind: 'any' as const,
+        of: [
+          { kind: 'env' as const, anyOf: ['OMC_ANY_A'] },
+          { kind: 'feature' as const, anyOf: ['alpha'] },
+        ],
+      },
+    ];
+    expect(missingNeeds(needs, context())).toEqual(['Set OMC_ANY_A. Or: Turn on alpha first.']);
+    expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_ANY_A' ? '1' : undefined) }))).toEqual([]);
+    expect(missingNeeds(needs, context({ featureOn: (id) => id === 'alpha' }))).toEqual([]);
+  });
+
+  it('lists the features of an any need as one choice only when every member is a feature need', () => {
+    const features: Need = {
+      kind: 'any',
+      of: [
+        { kind: 'feature', anyOf: ['alpha'] },
+        { kind: 'feature', anyOf: ['beta'] },
+      ],
+    };
+    expect(featureChoices(features)).toEqual([['alpha', 'beta']]);
+    const mixed: Need = { kind: 'any', of: [{ kind: 'feature', anyOf: ['alpha'] }, { kind: 'env', anyOf: ['X'] }] };
+    expect(featureChoices(mixed)).toEqual([]);
   });
 });

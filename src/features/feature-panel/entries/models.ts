@@ -118,10 +118,10 @@ const features: FeatureEntry[] = [
     id: 'codex-discovery',
     group: 'models',
     title: 'Codex model discovery',
-    summary: 'Asks the Codex command for its model list when the provider check runs.',
+    summary: 'Asks Codex for its model list during provider checks and omc config --validate.',
     switch: flag('OMC_CODEX_DISCOVERY'),
     whenUnset: OFF,
-    effects: [runs('on', 'The provider check starts codex app-server, reads its model list and stops it.')],
+    effects: [runs('on', 'Provider checks and omc config --validate start codex app-server, read its model list and stop it.')],
     surface: 'cli',
     needs: [{ kind: 'program', anyOf: ['codex'] }],
     docs: 'docs/REFERENCE.md#environment-variables',
@@ -157,13 +157,13 @@ const features: FeatureEntry[] = [
     id: 'infer',
     group: 'models',
     title: 'Local inference command',
-    summary: 'Turns on the omc infer command for model, image, speech and embedding calls.',
+    summary: 'Turns on the omc infer command for model, image, speech, embedding, video and music calls.',
     switch: flag('OMC_INFER'),
     whenUnset: OFF,
     effects: [
-      costs('on', 'Model, image, speech and embedding calls are billed by the provider that answers them.'),
+      costs('on', 'Model, image, speech, embedding, video and music calls are billed by the provider that answers them.'),
       sends('on', 'The prompt and any input files go to the provider CLI or service you choose.'),
-      writes('on', 'Speech written with infer tts convert is saved as an audio file in the project.'),
+      writes('on', 'Speech, images and finished video or music files are saved to disk, under .omc or the path you give.'),
       runs('on', 'Provider CLIs run as child processes, and video or music jobs run in a detached worker.'),
     ],
     surface: 'cli',
@@ -296,11 +296,11 @@ const features: FeatureEntry[] = [
     id: 'provider-advisor-input',
     group: 'models',
     title: 'Provider advisor input',
-    summary: 'Lets the provider advisor read named files and the task diff, within size caps.',
+    summary: 'Lets the provider advisor read named files, the task diff and untracked files, within size caps.',
     switch: flag('OMC_PROVIDER_ADVISOR_INPUT'),
     whenUnset: OFF,
     effects: [
-      sends('on', 'Named files and the task diff are sent to the advisor model, within the size caps.'),
+      sends('on', 'Named files, the task diff and untracked files are sent to the advisor model, within the size caps.'),
       less('on', 'The advisor reads files and the diff only up to the size caps; the rest is left out of its answer.'),
     ],
     surface: 'session',
@@ -469,7 +469,7 @@ const settings: SettingEntry[] = [
       {
         kind: 'blocks',
         when: 'on',
-        text: 'A review starts only while the session spend plus the reserved OMC_ADVISOR_MAX_USD (default 0.25) stays within this cap. A cap below that turns the advisor off.',
+        text: 'A review starts only while session spend plus the reserved OMC_ADVISOR_MAX_USD (default 0.25) fits this cap. A positive cap below the reserve turns the advisor off; 0 or an invalid value means no cap.',
       },
     ],
   },
@@ -530,7 +530,7 @@ const settings: SettingEntry[] = [
   val('OMC_JEV_FAILURE_SERIES_FINAL', JEV_FEATURE),
   val('OMC_JEV_STOP_FAILURE_MAX_B', JEV_FEATURE),
   val('OMC_JEV_STOP_FAILURE_DIR', JEV_FEATURE),
-  opt('OMC_JEV_QUIET', JEV_FEATURE, 'Silence Jev warnings', 'Hides the one-line Jev warnings that print to the terminal.'),
+  opt('OMC_JEV_QUIET', JEV_FEATURE, 'Silence Jev warnings', 'Hides activation, settings and masking warnings; circuit-open and failed-call lines still print.'),
   {
     kind: 'option',
     name: 'OMC_JEV_PLAN_MODE',
@@ -576,10 +576,10 @@ const settings: SettingEntry[] = [
     name: 'OMC_JEV_CHECKPOINT',
     feature: JEV_FEATURE,
     title: 'Larger current-work restore',
-    summary: 'Gives the restored checkpoint room for the current work after a compaction.',
+    summary: 'Save the last request, action and files at compaction and restore them; limit grows from 1200 to 2000.',
     switch: { kind: 'env', env: 'OMC_JEV_CHECKPOINT', on: 'active', off: 'off' },
     whenUnset: OFF,
-    effects: [less('off', 'Without active, the restored checkpoint is cut to 1200 characters, so the current-work block may not fit.')],
+    effects: [less('off', 'Without active, no current-work block is saved, and the restore stays at 1200 characters.'), writes('on', 'Writes the last user message, last tool call and recent file paths, masked, into the compaction checkpoint.')],
   },
   opt('OMC_JEV_LEARNER_HINT', JEV_FEATURE, 'Hint to save what was learned', 'Needs learner-extraction:active in OMC_JEV; suggests saving a lesson if Jev scores it 0.8+, once per session.', [
     writes('on', 'With learner-extraction active, the hint is recorded as a marker in the session state, so it shows once per session.'),
@@ -589,22 +589,22 @@ const settings: SettingEntry[] = [
     removes('on', 'The ultragoal Stop is released on a BLOCKED declaration, on a human-blocked classification, and after blocks without progress.'),
     blocks('on', 'With OMC_ULTRAGOAL_ASK_GUARD=1, the guard refuses questions to you from the main session during an ultragoal run unless a recorded blocker allows one.'),
   ]),
-  opt('OMC_JEV_STOP_BACKGROUND_WAIT', JEV_FEATURE, 'Stop while background work runs', 'Releases a stop while the session waits on its own background work, without spending the block count.', [
-    removes('on', 'With OMC_JEV_STOP_PROGRESS, a Stop while the session waits on background work is released and not counted as a block.'),
+  opt('OMC_JEV_STOP_BACKGROUND_WAIT', JEV_FEATURE, 'Stop while background work runs', 'With OMC_JEV_STOP_PROGRESS, releases an ultragoal Stop that waits on background work, without counting it.', [
+    removes('on', 'With OMC_JEV_STOP_PROGRESS, an ultragoal Stop while the session waits on background work is released and not counted as a block.'),
   ]),
   opt('OMC_JEV_STOP_CONTEXT_OUTPUT', JEV_FEATURE, 'Ultragoal stop text as context', 'Puts the ultragoal stop text into additional context instead of the reason field.'),
-  opt('OMC_JEV_STOP_FAILURE', JEV_FEATURE, 'Record stop failures', 'Keeps a record of the stops that fail, to find the cause later.', [
-    writes('on', 'Writes stop-failure records into the Jev state directory.'),
+  opt('OMC_JEV_STOP_FAILURE', JEV_FEATURE, 'Record API errors that end a turn', 'Records API errors that end a turn (StopFailure), with the start of details and end of the last reply.', [
+    writes('on', 'Writes error.json with the error, details and end of the last reply (300 characters each), and a row in errors.jsonl.'),
   ]),
   {
     kind: 'option',
     name: 'OMC_JEV_FAILURE_SERIES',
     feature: JEV_FEATURE,
     title: 'Repeated failure nudges',
-    summary: 'Adds a nudge when the same tool call fails again and again, and escalates at the final count.',
+    summary: 'Adds a nudge when one tool keeps failing with the same error, and escalates at the final count.',
     switch: { kind: 'env', env: 'OMC_JEV_FAILURE_SERIES', on: '1', off: '0' },
     whenUnset: { state: 'on' },
-    effects: [less('off', 'Off, the repeated-failure nudge and its final escalation are not added to the guidance Claude reads.')],
+    effects: [less('off', 'Off, the repeated-failure nudge and its final escalation are not added to the guidance Claude reads.'), removes('off', 'Off with OMC_LOOP_GUARD=stop, a failed series no longer marks its call to be refused.')],
   },
   opt('OMC_JEV_GUARD', JEV_FEATURE, 'Jev delivery guard', 'Warns when the model or effort that Jev picks may not reach an agent.', [
     runs('on', 'Only while model-routing is active, a detached check runs at most once a day and reads the last 24 hours of session transcripts.'),
@@ -618,13 +618,13 @@ const settings: SettingEntry[] = [
   ]),
   opt('OMC_JEV_MAX_EFFORT_ALWAYS', JEV_FEATURE, 'Cap explicit effort on agent calls', 'Lowers an explicit agent-call effort to OMC_JEV_MAX_EFFORT; no change while that cap is max (default).'),
   opt('OMC_JEV_DENIAL_COUNTER', JEV_FEATURE, 'Count repeated guard denials', 'Counts the repeated denials of each guard, so the same refusal escalates.', [
-    writes('on', 'Keeps denial counts in state files under the Jev log directory.'),
+    writes('on', 'Keeps denial counts in the session state folder and logs fired actions to denials.jsonl in the Jev log directory.'),
   ]),
   opt('OMC_JEV_DENIAL_RELEASE', JEV_FEATURE, 'Release a repeated /goal denial', 'With OMC_JEV_DENIAL_COUNTER on, the ultragoal /goal refusal passes from the 20th denial in the main session.', [
     removes('on', 'From the session ceiling (default 20 denials), the ultragoal /goal refusal stays released for the rest of the session.'),
   ]),
-  opt('OMC_JEV_DENIAL_TEXTS', JEV_FEATURE, 'Ending text for a refused call', 'Ends a refusal with a BLOCKED line and a way out for the agent.', [
-    less('on', 'A refused agent call ends with a BLOCKED instruction in place of the plain choose-another-type sentence.'),
+  opt('OMC_JEV_DENIAL_TEXTS', JEV_FEATURE, 'Ending text for a refused call', 'Adds a BLOCKED way out to /goal and agent-type refusals; the /goal one drops the activate step.', [
+    less('on', 'The agent-type refusal adds a BLOCKED instruction after choose another agent type; the /goal refusal ends with it instead of the activate and bypass steps.'),
   ]),
   opt('OMC_JEV_POOL', JEV_FEATURE, 'Session pool', 'Counts running agents and sessions in a shared pool; with no limit set (default 0), nothing is refused.', [
     blocks('on', 'With OMC_JEV_POOL_MAX_AGENTS set, a new agent call over that limit is refused; the session limit is enforced only by the session launcher.'),
@@ -636,13 +636,13 @@ const settings: SettingEntry[] = [
   opt('OMC_JEV_MODEL_ROUTING_ALL_AGENTS', JEV_FEATURE, 'Routing asks for calls with no model', 'Asks Jev about agent calls that name no model, so Jev can set one.', [
     sends('on', 'Agent calls that name no model are sent to Jev for a routing answer.'),
   ]),
-  opt('OMC_JEV_MODEL_ROUTING_NAMED_MODELS', JEV_FEATURE, 'Routing asks for named models', 'Asks Jev about calls that name a model other than the three default ones.', [
-    sends('on', 'Agent calls that name a model other than haiku, sonnet or opus are sent to Jev.'),
+  opt('OMC_JEV_MODEL_ROUTING_NAMED_MODELS', JEV_FEATURE, 'Routing asks for named models', 'Asks Jev about calls naming a model besides haiku, sonnet, opus; in active mode Jev\'s answer replaces it.', [
+    sends('on', 'Calls whose model, from the call or the agent definition, is not haiku, sonnet or opus are sent to Jev.'),
   ]),
   opt('OMC_JEV_MODEL_ROUTING_HINTS', JEV_FEATURE, 'Routing hints', 'Adds routing hints to the questions Jev is asked for model routing.'),
   opt('OMC_JEV_MODEL_ROUTING_DATA_NOTE', JEV_FEATURE, 'Routing data note', 'Adds a note to the effort question about the data it is judged on.'),
   opt('OMC_JEV_MODEL_ROUTING_FABLE', JEV_FEATURE, 'Allow the fable model', 'Lets Jev choose the fable model for agent calls.', [
-    costs('on', 'Jev may choose fable, which the bundled price table lists above Opus: 10 and 50 USD per million input and output tokens, against 4 and 20 for Opus 5-6.'),
+    costs('on', 'Jev may choose fable, which the bundled price table lists above Opus: 8 to 10 USD input and 40 to 50 USD output per million tokens, against 4 and 20 for Opus 5-6.'),
   ]),
   opt('OMC_JEV_MODEL_ROUTING_MARKER', JEV_FEATURE, 'Model marker in the prompt', 'Lets a first line such as "use fable" pin the model of one agent call.', [
     costs('on', 'A first line "use fable" pins the fable model, which the bundled price table lists above Opus.'),
@@ -661,8 +661,8 @@ const settings: SettingEntry[] = [
   opt('OMC_JEV_LOOP_WARNING', JEV_FEATURE, 'Warn on repeated tool calls', 'Warns when the same tool call repeats in a loop, and records each warning.', [
     writes('on', 'Writes loop warnings and their state into the tool-loop state directory.'),
   ]),
-  opt('OMC_JEV_SIMPLIFIER_APPLY', JEV_FEATURE, 'Apply the simplifier answer', 'Skips the simplify reminder when Jev says it is unlikely to help.', [
-    less('on', 'When Jev judges a change unlikely to need simplifying, the simplify reminder is skipped.'),
+  opt('OMC_JEV_SIMPLIFIER_APPLY', JEV_FEATURE, 'Apply the simplifier answer', 'With codeSimplifier.enabled and simplifier-trigger:active, skips the reminder when Jev doubts it helps.', [
+    less('on', 'With codeSimplifier.enabled and an active simplifier-trigger point, a change Jev scores below 0.5 gets no simplify reminder.'),
   ]),
   {
     kind: 'option',

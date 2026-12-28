@@ -320,11 +320,13 @@ export type HostLoadGateMode = 'off' | 'warn' | 'enforce';
 
 /**
  * The gate mode the environment selects. The gate is off unless a switch names it: OMC_HOST_LOAD_GATE=warn or enforce, or an
- * explicit threshold, which warns. OMC_HOST_LOAD_GATE_DISABLED turns it off whatever the other switches say.
+ * explicit threshold, which warns. OMC_HOST_LOAD_GATE=off or 0 turns it off whatever the thresholds say, as does
+ * OMC_HOST_LOAD_GATE_DISABLED.
  */
 export function hostLoadGateMode(): HostLoadGateMode {
   if (process.env['OMC_HOST_LOAD_GATE_DISABLED']) return 'off';
   const declared = process.env['OMC_HOST_LOAD_GATE']?.trim().toLowerCase();
+  if (declared === 'off' || declared === '0') return 'off';
   if (declared === 'warn' || declared === 'enforce') return declared;
   const explicitThreshold = parseFloatEnv('OMC_HOST_LOAD_THRESHOLD') !== null
     || parseIntEnv('OMC_FREE_MEMORY_THRESHOLD') !== null

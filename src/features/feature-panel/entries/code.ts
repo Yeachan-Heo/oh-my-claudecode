@@ -35,7 +35,7 @@ const file: GroupFile = {
       id: 'formatter',
       group: 'code',
       title: 'Format files after each edit',
-      summary: 'Run the formatter that fits a file the agent just edited, if one is installed.',
+      summary: 'Plugin only: after each edit, run the formatter that fits the file, if one is installed.',
       switch: { kind: 'env', env: 'OMC_FORMATTER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -58,7 +58,7 @@ const file: GroupFile = {
       id: 'discipline',
       group: 'code',
       title: 'Verify before saying done',
-      summary: 'Stop a claim of finished work while the last edit has no passing test, lint or typecheck run.',
+      summary: "Plugin only: adds 7 work rules at start; stops a 'done' claim after an edit with no passing check.",
       switch: { kind: 'env', env: 'OMC_DISCIPLINE', on: '1', off: '0' },
       whenUnset: {
         state: 'depends',
@@ -75,6 +75,11 @@ const file: GroupFile = {
           kind: 'writes-files',
           when: 'on',
           text: 'Counts each edit and passing check in a state file in the session folder.',
+        },
+        {
+          kind: 'costs-money',
+          when: 'on',
+          text: 'The session-start rules ask for a subagent review after each non-trivial change, which uses model tokens.',
         },
       ],
       surface: 'session',
@@ -112,7 +117,7 @@ const file: GroupFile = {
       id: 'code-pointers',
       group: 'code',
       title: 'Code index pointers in prompts',
-      summary: 'Add pointers to the code index to a task prompt, and optionally to subagent prompts.',
+      summary: 'In a git repo, adds code index pointers to prompts with an English action word (fix, add, ...).',
       switch: { kind: 'env', env: 'OMC_CODE_POINTERS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -211,7 +216,7 @@ const file: GroupFile = {
       title: 'Language server tools',
       summary: 'Pre-approves language server tools in SDK sessions only; features.lspTools and OMC_LSP_TOOLS set it.',
       switch: { kind: 'env', env: 'OMC_LSP_TOOLS', on: 'true', off: 'false' },
-      whenUnset: { state: 'on' },
+      whenUnset: { state: 'depends', note: 'On unless features.lspTools is false in omc.jsonc.' },
       effects: [
         {
           kind: 'removes-protection',
@@ -334,7 +339,7 @@ const file: GroupFile = {
       id: 'skill-strict-fuzzy',
       group: 'code',
       title: 'Strict fuzzy skill matching',
-      summary: 'Match skill triggers with stricter fragment rules, so fewer skills trigger by accident.',
+      summary: 'Stricter trigger matching for learned skills with matching: fuzzy; other skills match as before.',
       switch: { kind: 'env', env: 'OMC_SKILL_STRICT_FUZZY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -442,7 +447,7 @@ const file: GroupFile = {
       id: 'adapt',
       group: 'code',
       title: 'Adapter capability reports',
-      summary: 'Show which capabilities each tool adapter reports on this machine, through omc adapt.',
+      summary: 'omc adapt shows the herdr and openclaw adapters: a fixed capability list and their local setup.',
       switch: { kind: 'env', env: 'OMC_ADAPT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -502,7 +507,7 @@ const file: GroupFile = {
       name: 'OMC_CODE_POINTERS_AGENTS',
       feature: 'code-pointers',
       title: 'Pointers in subagent prompts',
-      summary: 'Also add the code index pointers to prompts that start a subagent.',
+      summary: 'Also adds the pointers to subagent prompts; does nothing in the auto permission mode.',
       switch: { kind: 'env', env: 'OMC_CODE_POINTERS_AGENTS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -523,14 +528,14 @@ const file: GroupFile = {
       name: 'OMC_GREP_GRAPH',
       feature: 'grep-context',
       title: 'Callers and callees in grep context',
-      summary: 'Also add the callers and callees of those functions from the CodeGraph index.',
+      summary: 'Adds callers and callees for up to 3 of those functions; needs the codegraph CLI and its index.',
       switch: { kind: 'env', env: 'OMC_GREP_GRAPH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Runs the codegraph CLI for the callers and callees of each grep hit, within a time budget.',
+          text: 'Runs the codegraph CLI for the callers and callees of at most 3 matched functions, within a time budget.',
         },
       ],
     },
@@ -539,7 +544,7 @@ const file: GroupFile = {
       name: 'OMC_REPO_MAP_START',
       feature: 'repo-map',
       title: 'Repo map at session start',
-      summary: 'Add the cached repo map of the project to the start of each session.',
+      summary: 'Plugin only: adds the cached repo map at session start; refreshing it needs @ast-grep/napi.',
       switch: { kind: 'env', env: 'OMC_REPO_MAP_START', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [

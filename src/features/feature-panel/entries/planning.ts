@@ -10,7 +10,7 @@ const file: GroupFile = {
       id: 'plan-reminder',
       group: 'planning',
       title: 'Offer the latest plan at session start',
-      summary: 'At the start of a session, show the latest plan of the project so the agent can pick up open steps.',
+      summary: 'Plugin only: at session start, show the project\'s latest plan so the agent can pick up open steps.',
       switch: { kind: 'env', env: 'OMC_PLAN_REMINDER', on: '1', off: '0' },
       whenUnset: { state: 'on' },
       effects: [
@@ -69,7 +69,7 @@ const file: GroupFile = {
       id: 'keyword-question-gate',
       group: 'planning',
       title: 'Keywords in questions start no mode',
-      summary: 'A mode keyword inside a question, such as "does ralph fix this?", no longer starts that mode.',
+      summary: 'Plugin only: a keyword in a question ("does ralph work?") starts no mode; "can you run ralph?" still does.',
       switch: { kind: 'env', env: 'OMC_KEYWORD_QUESTION_GATE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -99,7 +99,7 @@ const file: GroupFile = {
       id: 'stage-hints',
       group: 'planning',
       title: 'Suggest a skill for a plain prompt',
-      summary: 'When a prompt names no workflow, suggest the skill that fits the stage of the work, once per session.',
+      summary: 'Plugin only: for a prompt naming no workflow, suggest a skill for the work stage, each once per session.',
       switch: { kind: 'env', env: 'OMC_STAGE_HINTS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -134,8 +134,8 @@ const file: GroupFile = {
     {
       id: 'research-gate',
       group: 'planning',
-      title: 'Keep research runs open until done',
-      summary: 'Hold the end of a session while a research run it started is still open.',
+      title: 'Block stops while research is open',
+      summary: 'Block a Stop while a research run of the session is open, up to three times without progress.',
       switch: { kind: 'env', env: 'OMC_RESEARCH_GATE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -152,7 +152,7 @@ const file: GroupFile = {
       ],
       surface: 'session',
       needs: [{ kind: 'feature', anyOf: ['tools-research'] }],
-      docs: 'docs/TOOLS.md#research-notebook',
+      docs: 'docs/REFERENCE.md#environment-variables',
     },
     {
       id: 'planner-write-guard',
@@ -285,7 +285,7 @@ const file: GroupFile = {
       id: 'task-list',
       group: 'planning',
       title: 'Keep a task list per agent',
-      summary: "Keep each agent's task list and show its open tasks when a session resumes.",
+      summary: "Keep each agent's task list and show open tasks on resume (plugin only; the MCP tool works standalone).",
       switch: { kind: 'env', env: 'OMC_TASK_LIST', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -303,14 +303,14 @@ const file: GroupFile = {
       id: 'task-journal',
       group: 'planning',
       title: 'Journal of task list changes',
-      summary: 'Write one numbered record for each change of a task list, for tools that follow the changes.',
+      summary: 'Plugin only: numbered records of task list changes; one record can cover several parallel changes.',
       switch: { kind: 'env', env: 'OMC_TASK_JOURNAL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Each change writes a numbered record into the journal folder of the task-list log.',
+          text: 'A numbered record of the list is written into the journal folder of the task-list log; it can cover several calls.',
         },
       ],
       surface: 'session',
@@ -321,7 +321,7 @@ const file: GroupFile = {
       id: 'task-ado',
       group: 'planning',
       title: 'Sync tasks with Azure DevOps',
-      summary: 'Push and pull the main task list with Azure DevOps work items, from the omc tasks ado commands.',
+      summary: 'Sync the main task list with Azure DevOps (omc tasks ado); needs AZURE_DEVOPS_PAT or pat in ado.json.',
       switch: { kind: 'env', env: 'OMC_TASK_ADO', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -397,7 +397,7 @@ const file: GroupFile = {
       id: 'quiet-notes',
       group: 'sessions',
       title: 'Fewer hook hints for Claude',
-      summary: 'Leave out the hook hints after tool calls, and at level 2 the ones about agents and tasks.',
+      summary: 'Plugin only: hide routine hook hints around tool calls, and at level 2 the ones about agents and tasks.',
       switch: {
         kind: 'env',
         env: 'OMC_QUIET',
@@ -415,7 +415,7 @@ const file: GroupFile = {
           kind: 'less-context',
           when: 'on',
           mode: '1',
-          text: 'After Bash, Edit, Write, Read, Grep and Glob calls Claude gets no OMC hint, and workflow alias warnings are not shown.',
+          text: 'Routine hints around Bash, Edit, Write, Read, Grep and Glob calls and alias warnings are hidden; failure and background notes stay.',
         },
         {
           kind: 'less-context',
@@ -518,8 +518,8 @@ const file: GroupFile = {
     {
       id: 'read-gate-history',
       group: 'code',
-      title: 'Show file observations in read warnings',
-      summary: 'Quote the saved observations of a file in the read budget warning, so the agent sees its history.',
+      title: 'Show file observations on reads',
+      summary: 'Plugin only: add saved observations to full reads from 8 KB, once per file; mem_get: OMC_ENABLE_TOOLS=mem.',
       switch: { kind: 'env', env: 'OMC_READ_GATE_HISTORY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -532,7 +532,6 @@ const file: GroupFile = {
       surface: 'session',
       needs: [
         { kind: 'env', anyOf: ['OMC_OBSERVATIONS'] },
-        { kind: 'feature', anyOf: ['read-budget'] },
       ],
       docs: 'docs/HOOKS.md#observation-timeline-in-the-read-gate-read-gate-historymjs',
     },
@@ -573,7 +572,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Creating or exporting a profile writes config folders under the profiles root.',
+          text: 'omc profile create and import write config folders under the profiles root; export writes a .tgz archive to the file you name.',
         },
       ],
       surface: 'cli',
@@ -587,7 +586,7 @@ const file: GroupFile = {
       summary: 'Stop keywords from starting chosen skills, by listing them in keywordDetector.disabled of the OMC config.',
       switch: {
         kind: 'manual',
-        howTo: 'List skill names under keywordDetector.disabled in .claude/omc.jsonc or the user config.jsonc. cancel cannot be listed.',
+        howTo: 'List skill names under keywordDetector.disabled in .claude/omc.jsonc or the user config.jsonc; a project list replaces the user list. cancel cannot be listed.',
       },
       whenUnset: { state: 'on' },
       effects: [

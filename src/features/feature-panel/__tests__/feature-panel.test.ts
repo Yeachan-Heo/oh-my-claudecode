@@ -397,3 +397,41 @@ describe('a manual switch whose value the code reads', () => {
     expect(view?.state).toBe(state);
   });
 });
+
+describe('security switches that OMC_SECURITY=strict forces on', () => {
+  const ids = [
+    'security-restrict-tool-paths',
+    'security-python-sandbox',
+    'security-disable-project-skills',
+    'security-disable-auto-update',
+  ];
+  const registry = buildRegistry(sampleFiles(FEATURE_REGISTRY.filter((feature) => ids.includes(feature.id))));
+
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-strict-panel-'));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  const viewWith = (id: string, env: NodeJS.ProcessEnv): FeatureView | undefined =>
+    loadPanelWith({ registry, env, cwd: home, home, adapters: ADAPTERS }).features.find((candidate) => candidate.id === id);
+
+  it.each(ids)('%s shows on under strict and off without it', (id) => {
+    expect(viewWith(id, { OMC_SECURITY: 'strict' })).toMatchObject({
+      state: 'on',
+      note: expect.stringContaining('forces it on'),
+    });
+    expect(viewWith(id, {})).toMatchObject({ state: 'off' });
+    expect(viewWith(id, { OMC_SECURITY: 'off' })).toMatchObject({ state: 'off' });
+  });
+});

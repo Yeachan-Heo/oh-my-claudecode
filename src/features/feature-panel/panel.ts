@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { bashInterceptRules } from '../../../scripts/lib/bash-intercept.mjs';
+import { TIGHTENING_FLAGS } from '../../lib/security-config.js';
 import { ADAPTERS } from './adapters/index.js';
 import {
   configFileExists,
@@ -20,7 +21,7 @@ import {
   type ConfigValue,
 } from './config-store.js';
 import { GROUPS } from './groups.js';
-import { missingNeeds, type NeedContext } from './needs.js';
+import { featureChoices, missingNeeds, type NeedContext } from './needs.js';
 import { loadedBySettings, readsSessionLayers, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
 import { READERS, type ReaderOutcome } from './readers.js';
 import { readUserSettingsEnv, revisionOf, writeUserSettingsChanges, type EnvChange, type EnvChangeResult } from '../whats-new/index.js';
@@ -362,10 +363,26 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
   return withSecondSource(own, reader, sw.env, ctx);
 }
 
+/** The note of a security switch that OMC_SECURITY=strict forces on. */
+const STRICT_NOTE = 'OMC_SECURITY=strict forces it on; a config file cannot turn it off.';
+
+/**
+ * The OMC_SECURITY value that forces a security switch on. Under strict, security-config.ts sets every TIGHTENING_FLAGS switch on,
+ * and a file can only tighten it: the switch is on whatever its file says. Undefined when strict does not force the switch.
+ */
+function strictForcing(sw: ConfigSwitch, ctx: Ctx): Lookup | undefined {
+  if (sw.file !== 'omc-jsonc' || !sw.path.startsWith('security.')) return undefined;
+  if (!(TIGHTENING_FLAGS as readonly string[]).includes(sw.path.slice('security.'.length))) return undefined;
+  const found = ctx.layers.lookup('OMC_SECURITY');
+  return found?.value === 'strict' ? found : undefined;
+}
+
 function resolveConfig(sw: ConfigSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolved {
   const source: Source = sw.file === 'omc-config' ? 'config-file' : 'other-file';
   const read = ctx.config(sw.file, sw.path);
   const revision = revisionOf(read.ok && read.present ? read.value : undefined);
+  const forced = strictForcing(sw, ctx);
+  if (forced !== undefined) return { state: 'on', source: forced.source, note: STRICT_NOTE, canToggle: true, revision };
   if (!read.ok) return { state: 'custom', source, note: UNREADABLE_CONFIG, canToggle: false, revision };
   if (sw.env !== undefined) {
     const found = ctx.layers.lookup(sw.env);
@@ -600,7 +617,7 @@ function buildPanel(deps: PanelDeps): Built {
       summary: feature.summary,
       group: feature.group,
       missing: missingNeeds(feature.needs, needsOf(feature, featureCtx)),
-      requires: feature.needs.flatMap((need) => (need.kind === 'feature' ? [need.anyOf] : [])),
+      requires: feature.needs.flatMap((need) => featureChoices(need)),
       appliesAfter: appliesAfterOf(feature),
       settings: settings.map((setting) => settingViewOf(setting, feature, ctx)),
       searchNames: [feature.id, ...(variable === undefined ? [] : [variable]), ...settings.map((setting) => setting.name)],
@@ -970,14 +987,14 @@ async function applyWith(
   // The commands, one after another. A failed one does not stop the next.
   const dependsOnFailed = (featureId: string | undefined): boolean => {
     const entry = deps.registry.features.find((candidate) => candidate.id === featureId);
-    return (entry?.needs ?? []).some(
-      (need) =>
-        need.kind === 'feature' &&
-        need.anyOf.every((id) => {
+    return (entry?.needs ?? []).some((need) =>
+      featureChoices(need).some((ids) =>
+        ids.every((id) => {
           const index = changes.findIndex((change) => 'feature' in change.target && change.target.feature === id);
           const result = index < 0 ? undefined : results[index];
           return result !== undefined && (result.status === 'failed' || result.status === 'refused' || result.status === 'skipped');
         }),
+      ),
     );
   };
   const writtenNote = (index: number): string => {

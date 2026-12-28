@@ -16,7 +16,7 @@ const features: FeatureEntry[] = [
     effects: [],
     surface: 'session',
     needs: [],
-    docs: 'docs/REFERENCE.md',
+    docs: 'docs/HOOKS.md#sessionstart',
   },
   {
     id: 'auto-checkpoint',

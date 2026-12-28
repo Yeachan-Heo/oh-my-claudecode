@@ -21,23 +21,30 @@ const group: GroupFile = {
         { kind: 'check', name: 'telegram-token' },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
-      docs: 'docs/REFERENCE.md',
+      docs: 'skills/configure-notifications/SKILL.md',
     },
     {
       id: 'discord',
       group: 'messages',
       title: 'Discord notifications',
-      summary: 'Send notifications to a Discord channel or webhook you configure.',
+      summary: 'Send notifications to a Discord webhook, or through a bot token plus OMC_DISCORD_NOTIFIER_CHANNEL.',
       // notifications/config.ts isPlatformActivated: OMC_DISCORD === "1"
       switch: { kind: 'env', env: 'OMC_DISCORD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Discord channel or webhook you configured.' }],
       surface: 'session',
       needs: [
-        { kind: 'env', anyOf: ['OMC_DISCORD_WEBHOOK_URL', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN'] },
+        {
+          kind: 'any',
+          of: [
+            { kind: 'env', anyOf: ['OMC_DISCORD_WEBHOOK_URL', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN'] },
+            { kind: 'config', file: 'omc-config', path: 'notifications.discord.webhookUrl' },
+            { kind: 'config', file: 'omc-config', path: 'notifications.discord-bot' },
+          ],
+        },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
-      docs: 'docs/FEATURES.md',
+      docs: 'skills/configure-notifications/SKILL.md',
     },
     {
       id: 'slack',
@@ -159,17 +166,21 @@ const group: GroupFile = {
       id: 'channel-github',
       group: 'messages',
       title: 'GitHub bot channel',
-      summary: 'Let a bot account answer GitHub mentions, review requests and assignments.',
+      summary: 'Let a bot answer GitHub mentions, review requests and assignments from the logins in --allow.',
       // cli/commands/channels.ts: OMC_CHANNEL_GITHUB === "1"; ghLogin checks the signed-in account
       switch: { kind: 'env', env: 'OMC_CHANNEL_GITHUB', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'git-or-github', when: 'on', text: 'The bot account posts comments and reviews on GitHub as itself.' },
+        { kind: 'git-or-github', when: 'on', text: 'The bot account posts comments on issues and pull requests as itself; it submits no review.' },
         { kind: 'costs-money', when: 'on', text: 'Each mention or review request starts one headless Claude run.' },
         { kind: 'runs-program', when: 'on', text: 'Starts a headless claude process for each request it answers.' },
       ],
       surface: 'cli',
-      needs: [{ kind: 'program', anyOf: ['gh'] }],
+      needs: [
+        { kind: 'program', anyOf: ['gh'] },
+        { kind: 'program', anyOf: ['claude'] },
+        { kind: 'command', run: 'omc channels github --bot <login> --allow <logins>' },
+      ],
       docs: 'docs/REFERENCE.md#github-channel-omc-channels-github',
     },
     {
@@ -213,11 +224,11 @@ const group: GroupFile = {
       id: 'notify',
       group: 'messages',
       title: 'Session notifications',
-      summary: 'Send a chat notice when a session stops, asks a question or goes idle.',
+      summary: 'Send a chat notice on session end or idle; questions need events.ask-user-question.enabled at any verbosity.',
       // notifications/index.ts: OMC_NOTIFY === "0" turns every notice off
       switch: { kind: 'env', env: 'OMC_NOTIFY', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'On when notifications.enabled is true in the config file; OMC_NOTIFY=0 turns it off.' },
-      effects: [{ kind: 'sends-data', when: 'on', text: 'Session notices are posted to the chat platforms you enabled.' }],
+      effects: [{ kind: 'sends-data', when: 'on', text: 'Session notices go to the enabled chat platforms; in tmux, idle and end notices carry terminal lines unless verbosity is minimal.' }],
       surface: 'session',
       needs: [
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
@@ -281,7 +292,10 @@ const group: GroupFile = {
       // notifications/outbox.ts outboxEnabled: OMC_NOTIFY_OUTBOX === "1"
       switch: { kind: 'env', env: 'OMC_NOTIFY_OUTBOX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'writes-files', when: 'on', text: 'Failed webhook deliveries are written as files in the notification outbox.' }],
+      effects: [
+        { kind: 'writes-files', when: 'on', text: 'Failed webhook deliveries are written as files in the notification outbox.' },
+        { kind: 'runs-program', when: 'on', text: 'Starts a detached background process that sends the queued deliveries.' },
+      ],
       surface: 'session',
       needs: [{ kind: 'feature', anyOf: ['webhook', 'relay'] }],
       docs: 'docs/HOOKS.md',
@@ -583,7 +597,7 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_WECOM', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'runs-program', when: 'on', text: 'Listens on OMC_WECOM_HOST and OMC_WECOM_PORT for WeCom callbacks; 127.0.0.1 by default.' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on, listens on OMC_WECOM_HOST and OMC_WECOM_PORT for callbacks (127.0.0.1 by default).' },
         { kind: 'sends-data', when: 'on', text: 'Notifications are posted to WeCom through its API.' },
       ],
       surface: 'session',
@@ -606,7 +620,7 @@ const group: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: 'Notifications are posted to WeChat users through the iLink API.' },
-        { kind: 'writes-files', when: 'on', text: 'The sync cursor and the reply token of each sender are kept in weixin-state.json, owner-only.' },
+        { kind: 'writes-files', when: 'on', text: 'With reply listening on, keeps the sync cursor and each sender\'s reply token in weixin-state.json, owner-only.' },
       ],
       surface: 'session',
       needs: [
@@ -625,7 +639,7 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_NEXTCLOUD_TALK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'runs-program', when: 'on', text: 'Listens on OMC_NEXTCLOUD_TALK_HOST and OMC_NEXTCLOUD_TALK_PORT (port 8647) for webhooks.' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on, listens on OMC_NEXTCLOUD_TALK_HOST and OMC_NEXTCLOUD_TALK_PORT (port 8647).' },
         { kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Nextcloud Talk room you set.' },
       ],
       surface: 'session',
@@ -646,13 +660,12 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_SYNOLOGY_CHAT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'runs-program', when: 'on', text: 'Listens on OMC_SYNOLOGY_CHAT_HOST and OMC_SYNOLOGY_CHAT_PORT (port 8648) for webhooks.' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on and OMC_SYNOLOGY_CHAT_TOKEN set, listens on OMC_SYNOLOGY_CHAT_HOST and OMC_SYNOLOGY_CHAT_PORT (port 8648).' },
         { kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Synology Chat webhook you set.' },
       ],
       surface: 'session',
       needs: [
         { kind: 'env', anyOf: ['OMC_SYNOLOGY_CHAT_WEBHOOK_URL'] },
-        { kind: 'env', anyOf: ['OMC_SYNOLOGY_CHAT_TOKEN'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
       docs: 'docs/NOTIFICATIONS.md',
@@ -666,13 +679,12 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_ZALO_BOT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
-        { kind: 'runs-program', when: 'on', text: 'Listens on OMC_ZALO_BOT_HOST and OMC_ZALO_BOT_PORT (port 8649) for webhooks.' },
+        { kind: 'runs-program', when: 'on', text: 'With reply listening on and OMC_ZALO_BOT_SECRET set, listens on OMC_ZALO_BOT_HOST and OMC_ZALO_BOT_PORT (port 8649).' },
         { kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Zalo Bot chat you set, through the Zalo Bot API.' },
       ],
       surface: 'session',
       needs: [
         { kind: 'env', anyOf: ['OMC_ZALO_BOT_TOKEN'] },
-        { kind: 'env', anyOf: ['OMC_ZALO_BOT_SECRET'] },
         { kind: 'env', anyOf: ['OMC_ZALO_BOT_HOME_CHANNEL'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
@@ -705,7 +717,7 @@ const group: GroupFile = {
       id: 'clickclack',
       group: 'messages',
       title: 'ClickClack notifications',
-      summary: 'Send notifications to a ClickClack channel of your workspace.',
+      summary: 'Send notices to a ClickClack channel; reply listening also needs OMC_CLICKCLACK_WORKSPACE.',
       // notifications/platforms/registry.ts isAdapterActivated: OMC_CLICKCLACK === "1"
       switch: { kind: 'env', env: 'OMC_CLICKCLACK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -714,7 +726,6 @@ const group: GroupFile = {
       needs: [
         { kind: 'env', anyOf: ['OMC_CLICKCLACK_URL'] },
         { kind: 'env', anyOf: ['OMC_CLICKCLACK_TOKEN'] },
-        { kind: 'env', anyOf: ['OMC_CLICKCLACK_WORKSPACE'] },
         { kind: 'env', anyOf: ['OMC_CLICKCLACK_HOME_CHANNEL'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
       ],
@@ -863,7 +874,7 @@ const group: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [
         { kind: 'sends-data', when: 'on', text: 'Notifications are sent through the signal-cli daemon, which delivers them over Signal.' },
-        { kind: 'writes-files', when: 'on', text: 'Records of sent messages are kept in signal-sent.json, owner-only, to recognise their echoes.' },
+        { kind: 'writes-files', when: 'on', text: 'Records of sent messages are kept in the signal-sent.json.d folder, owner-only, to recognise their echoes.' },
       ],
       surface: 'session',
       needs: [
@@ -914,7 +925,12 @@ const group: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'Session status and open questions are served over HTTP to the browser that opens the hub.',
+          text: 'Session status, open questions, permission requests and the last reply text are served over HTTP to the hub browser.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'With OMC_HUB_SECRET and OMC_COORDINATOR_MCP_MUTATIONS=1, the browser can start, prompt and stop sessions and answer requests.',
         },
       ],
       surface: 'cli',
@@ -1066,7 +1082,7 @@ const group: GroupFile = {
         {
           kind: 'removes-protection',
           when: 'on',
-          text: 'A completion claim written as a question is not checked by the drift guard.',
+          text: 'English completion words in a question no longer count for the drift guard, the discipline gate or the fresh-test reminder.',
         },
       ],
       surface: 'session',
@@ -1077,7 +1093,7 @@ const group: GroupFile = {
       id: 'cadence-hint',
       group: 'long-running',
       title: 'Cadence hint for long tasks',
-      summary: 'Record the window of each long-task continuation and hint while a subagent still runs.',
+      summary: 'Add a [CADENCE] nudge after continuations without progress, and a wait note while a subagent runs.',
       // scripts/persistent-mode.mjs cadenceHintEnabled: OMC_CADENCE_HINT === "1"
       switch: { kind: 'env', env: 'OMC_CADENCE_HINT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -1313,10 +1329,21 @@ const group: GroupFile = {
       name: 'OMC_FEISHU_PROVIDER',
       feature: 'feishu',
       title: 'Lark provider for Feishu',
-      summary: 'Use the Lark provider for Feishu messages; its consumers need OMC_FEISHU_CONSUME as well.',
+      summary: 'Turn on omc lark and keep an inbox of routed Feishu messages; live events also need OMC_FEISHU_CONSUME.',
       switch: { kind: 'env', env: 'OMC_FEISHU_PROVIDER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'With reply listening and OMC_REPLY_ROUTES=1, each routed Feishu message is saved to an inbox in the OMC state.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'The listener adds a reaction in Lark to each routed message it injects.',
+        },
+      ],
     },
     {
       kind: 'value',
@@ -1446,7 +1473,7 @@ const group: GroupFile = {
       name: 'OMC_REPLY_CARRY_CURSORS',
       feature: 'reply-enabled',
       title: 'Carry reply cursors over restarts',
-      summary: 'Keep the reply cursors of the last listener run, so a restart does not reset them.',
+      summary: 'Keep reply cursors over a restart, so messages sent while the listener was down are injected into sessions.',
       // notifications/reply-listener.ts: carried only when OMC_REPLY_CARRY_CURSORS === "1"
       switch: { kind: 'env', env: 'OMC_REPLY_CARRY_CURSORS', on: '1', off: '0' },
       whenUnset: { state: 'off' },

@@ -221,6 +221,34 @@ describe('diagnoseFeatureWith', () => {
     ]);
   });
 
+  it('gives one problem with a step for an unmet any need, and none once one of its members holds', async () => {
+    const choice = feature({
+      id: 'choice',
+      needs: [
+        {
+          kind: 'any',
+          of: [
+            { kind: 'env', anyOf: ['OMC_TEST_ANY_A'] },
+            { kind: 'env', anyOf: ['OMC_TEST_ANY_B'] },
+          ],
+        },
+      ],
+    });
+    const unmet = await diagnoseFeatureWith(depsWith({ registry: registryOf([choice]) }), 'choice', ctxWith());
+    expect(problems(unmet)).toEqual([
+      expect.objectContaining({
+        message: 'Set OMC_TEST_ANY_A. Or: Set OMC_TEST_ANY_B.',
+        nextStep: 'Set OMC_TEST_ANY_A. Or: Set OMC_TEST_ANY_B.',
+      }),
+    ]);
+    const met = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_TEST_ANY_B: '1' }, registry: registryOf([choice]) }),
+      'choice',
+      ctxWith(),
+    );
+    expect(problems(met)).toEqual([]);
+  });
+
   it('finds a program on a Windows PATH whose key is Path, as a copy of the environment keeps it', async () => {
     const exe = join(bin, 'omc-test-win.EXE');
     writeFileSync(exe, '');

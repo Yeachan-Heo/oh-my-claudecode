@@ -20,16 +20,17 @@ import { readConfigKey } from './config-store.js';
 import { checkResult, missingNeeds, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, type PanelDeps } from './panel.js';
 import { loadedBySettings, readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
-import type {
-  CheckName,
-  ConfigFile,
-  DiagnoseFeature,
-  FeatureEntry,
-  FeatureView,
-  Finding,
-  Need,
-  PanelModel,
-  Source,
+import {
+  leafNeeds,
+  type CheckName,
+  type ConfigFile,
+  type DiagnoseFeature,
+  type FeatureEntry,
+  type FeatureView,
+  type Finding,
+  type Need,
+  type PanelModel,
+  type Source,
 } from './types.js';
 
 type DiagnoseContext = Parameters<DiagnoseFeature>[1];
@@ -522,8 +523,8 @@ async function programFindings(run: Run): Promise<Finding[]> {
   return out;
 }
 
-/** What to do for a need that is not met. Only the needs that `missingNeeds` answers reach here. */
-function stepOf(need: Need, surface: FeatureEntry['surface']): string {
+/** What to do for a need that is not met. Only the needs that `missingNeeds` answers reach here; `sentence` is the one it gave for `need`. */
+function stepOf(need: Need, surface: FeatureEntry['surface'], sentence: string): string {
   switch (need.kind) {
     case 'env':
       return surface === 'cli'
@@ -539,6 +540,9 @@ function stepOf(need: Need, surface: FeatureEntry['surface']): string {
       return `Use this feature only on ${need.os.join(' or ')}.`;
     case 'node':
       return `Install Node.js ${need.major} or newer.`;
+    case 'any':
+      // The sentence names each member, so it is the step, as the text of a check is.
+      return sentence;
     default:
       throw new Error(`internal: no step for need ${need.kind}`);
   }
@@ -567,7 +571,7 @@ function needFindings(run: Run): Finding[] {
       continue;
     }
     for (const sentence of missingNeeds([need], needContextOf(run))) {
-      out.push(problem(sentence, stepOf(need, run.entry.surface)));
+      out.push(problem(sentence, stepOf(need, run.entry.surface, sentence)));
     }
   }
   return out;
@@ -587,7 +591,7 @@ function valueFindings(run: Run, name: string): Finding[] {
       ];
     }
     // A command that the feature's needs run in a plain shell does not see a value that only settings.json holds.
-    const plainShell = run.entry.surface === 'session' && run.entry.needs.some((need) => need.kind === 'command');
+    const plainShell = run.entry.surface === 'session' && run.entry.needs.flatMap(leafNeeds).some((need) => need.kind === 'command');
     if (found.source === 'settings' && plainShell && !HOOK_ONLY_VALUES.includes(name) && !loadedBySettings(run.deps.registry, name, found.value)) {
       return [
         problem(

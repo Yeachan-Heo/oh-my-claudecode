@@ -20,6 +20,7 @@ const file: GroupFile = {
         off: 'off',
         modes: [
           { value: 'hard', label: 'deny tool calls at 100% of the run budget' },
+          { value: 'active', label: 'the Stop hook warns at 90% and blocks stops at 100% of OMC_RUN_BUDGET_TOKENS' },
           { value: 'shadow', label: 'logs only' },
         ],
       },
@@ -30,6 +31,12 @@ const file: GroupFile = {
           when: 'on',
           mode: 'hard',
           text: 'At 100% of the run budget, tool calls are denied except reads, the budget report and stopping the run.',
+        },
+        {
+          kind: 'blocks',
+          when: 'on',
+          mode: 'hard',
+          text: 'With OMC_BUDGET_ENFORCE=hard in the shell, omc ralph afk refuses to start unless OMC_AFK_INCLUDE_USER_SETTINGS=1.',
         },
         {
           kind: 'removes-protection',
@@ -44,14 +51,22 @@ const file: GroupFile = {
       ],
       surface: 'session',
       appliesNow: true,
-      needs: [{ kind: 'command', run: 'omc budget usd <amount>' }],
+      needs: [
+        {
+          kind: 'any',
+          of: [
+            { kind: 'command', run: 'omc budget usd <amount>' },
+            { kind: 'env', anyOf: ['OMC_RUN_BUDGET_USD', 'OMC_RUN_BUDGET_TOKENS'] },
+          ],
+        },
+      ],
       docs: 'docs/HOOKS.md',
     },
     {
       id: 'cost-forecast',
       group: 'cost',
       title: 'Forecast the cost of the run',
-      summary: 'Show the forecast cost of the rest of the run in the status line.',
+      summary: 'Show the forecast cost of the whole run in the status line; showCostForecast: true shows it even when off.',
       switch: { kind: 'env', env: 'OMC_COST_FORECAST', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'Off unless showCostForecast is true in the HUD elements.' },
       effects: [
@@ -306,15 +321,15 @@ const file: GroupFile = {
     {
       id: 'context-delta',
       group: 'cost',
-      title: 'Send unchanged stop text as a reminder',
-      summary: 'Send a short reminder instead of the full stop text when it was already sent this session.',
+      title: 'Shorten repeated Stop instructions',
+      summary: 'Plugin only: shorten the repeated ralph exit sentence and autopilot workflow stage prompt to a reminder.',
       switch: { kind: 'env', env: 'OMC_CONTEXT_DELTA', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'less-context',
           when: 'on',
-          text: 'After the first stop text of a session, the model reads a reminder with the path of the full text instead.',
+          text: 'When the ralph exit sentence or a workflow stage prompt repeats unchanged, the model reads a reminder with the path of the full text.',
         },
         {
           kind: 'writes-files',
@@ -483,7 +498,7 @@ const file: GroupFile = {
       id: 'context-dedup',
       group: 'cost',
       title: 'Skip context already in the history',
-      summary: 'Skip hook context that the transcript already holds, so it is not added twice.',
+      summary: 'Skip repeated keyword, skill and rule text already in the transcript; other hook context is added as before.',
       switch: { kind: 'env', env: 'OMC_CONTEXT_DEDUP', on: '1', off: '0', onAlso: ['true'] },
       whenUnset: { state: 'off' },
       effects: [
@@ -568,7 +583,7 @@ const file: GroupFile = {
       name: 'OMC_COMPRESS_STATS',
       feature: 'tools-compress',
       title: 'Context stats tool',
-      summary: 'Offer the ctx_stats tool, which reports the output compression statistics.',
+      summary: 'Offer ctx_stats, which sums ctx_compress calls only, not the automatic cuts of tool output.',
       switch: { kind: 'env', env: 'OMC_COMPRESS_STATS', on: '1', off: 'off', onAlso: ['0', 'true', 'on'] },
       whenUnset: { state: 'on' },
       effects: [],

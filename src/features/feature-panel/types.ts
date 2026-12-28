@@ -125,7 +125,14 @@ export type Need =
   | { kind: 'platform'; os: NodeJS.Platform[] }
   /** Node.js `major` or newer. `global` is a global name that also meets the need on an older Node (WebSocket behind a flag on Node 20 and 21). */
   | { kind: 'node'; major: number; global?: string }
-  | { kind: 'check'; name: CheckName };
+  | { kind: 'check'; name: CheckName }
+  /** One of the needs in `of` must hold. Its sentences are joined into one, with ' Or: ' between the members. */
+  | { kind: 'any'; of: Need[] };
+
+/** The needs that a need stands for: the need itself, or for `any`, the leaves of its members, each in turn. */
+export function leafNeeds(need: Need): Need[] {
+  return need.kind === 'any' ? need.of.flatMap(leafNeeds) : [need];
+}
 
 export interface FeatureEntry {
   id: string;

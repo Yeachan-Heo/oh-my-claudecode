@@ -162,7 +162,7 @@ const file: GroupFile = {
       id: 'cookie-export',
       group: 'browser',
       title: 'Export browser cookies to a file',
-      summary: "Copies one site's login cookies to a private file. In a plain shell, set OMC_COOKIE_EXPORT=1 on it.",
+      summary: "Copies one site's login cookies to a file; Chromium on Linux only. In a plain shell, set OMC_COOKIE_EXPORT=1.",
       // scripts/cookie-export.mjs refuses to run unless OMC_COOKIE_EXPORT === '1'.
       switch: { kind: 'env', env: 'OMC_COOKIE_EXPORT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -170,7 +170,7 @@ const file: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes live session cookies to a file in the OMC state directory, mode 0600.',
+          text: 'Writes live session cookies to ~/.local/state/omc/cookies/<domain>.json (XDG_STATE_HOME moves it), mode 0600; needs better-sqlite3.',
         },
         {
           kind: 'removes-protection',
@@ -205,7 +205,7 @@ const file: GroupFile = {
       id: 'connectors',
       group: 'browser',
       title: 'GitHub source routing and evidence',
-      summary: 'Reads public GitHub issues and pull requests and keeps evidence cards with your gh login.',
+      summary: 'Reads public GitHub issues and PRs with your gh login; source-map keeps cards from repository search.',
       // src/cli/commands/connectors.ts refuses every command unless OMC_CONNECTORS === '1'.
       switch: { kind: 'env', env: 'OMC_CONNECTORS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -213,12 +213,17 @@ const file: GroupFile = {
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'Reads GitHub issues, pull requests and replies with gh api GET, using your gh login; nothing is posted.',
+          text: 'Reads GitHub issues, pull requests, replies and repository search results with gh api GET, using your gh login; nothing is posted.',
         },
         {
           kind: 'writes-files',
           when: 'on',
           text: 'Writes evidence cards and cursors under the OMC state directory; publish-gate appends the draft body to audit.jsonl there.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'omc connectors install-check runs agent-reach doctor --json; it needs Agent-Reach on PATH.',
         },
       ],
       surface: 'cli',
@@ -248,6 +253,11 @@ const file: GroupFile = {
           kind: 'runs-program',
           when: 'on',
           text: 'Starts the MCP server from the config, or the --stdio command you give, as a child process.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'With OMC_MCP_CALL=1 in a session, Claude can call MCP tools through Bash, past the per-tool MCP permission rules; the computer server is refused.',
         },
       ],
       surface: 'cli',
@@ -282,7 +292,7 @@ const file: GroupFile = {
       id: 'ext-manager',
       group: 'browser',
       title: 'Extension manager for dormant servers',
-      summary: 'Lets Claude start MCP servers you have not enabled yet, on request, from the MCP registry.',
+      summary: 'Lets Claude start stdio servers you marked "dormant": true in the MCP registry, on request.',
       // src/mcp/ext-manager.ts starts a stdio server from the registry on ext_enable; it writes no file.
       switch: { kind: 'env', env: 'OMC_EXT_MANAGER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -492,7 +502,7 @@ const file: GroupFile = {
       id: 'image-downscale',
       group: 'browser',
       title: 'Smaller copies of large PNG files',
-      summary: 'Reads a large PNG as a smaller copy, so the image uses less of the context window.',
+      summary: 'Smaller copy of a large project PNG; none in auto mode, WSL, or with Read deny/ask rules or org policy.',
       // scripts/pre-tool-enforcer.mjs and scripts/lib/png-resize.mjs read OMC_IMAGE_DOWNSCALE === '1'.
       switch: { kind: 'env', env: 'OMC_IMAGE_DOWNSCALE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -598,7 +608,13 @@ const file: GroupFile = {
       // src/mcp/standalone-server.ts selects the SDK 2.x path when OMC_MCP_SDK is 2.
       switch: { kind: 'env', env: 'OMC_MCP_SDK', on: '2', off: '1' },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'A python_repl research run from a client with the MCP tasks extension saves its task state under mcp-tasks/ in the global OMC state directory.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/MCP-SDK2.md',
@@ -640,6 +656,11 @@ const file: GroupFile = {
           kind: 'sends-data',
           when: 'on',
           text: 'Library names and questions go to the Context7 documentation service.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'SDK sessions start the server with npx -y @upstash/context7-mcp, an unpinned npm package.',
         },
       ],
       surface: 'session',
@@ -753,7 +774,7 @@ const file: GroupFile = {
       name: 'OMC_DISCORD_VOICE_AUTOJOIN',
       feature: 'discord-voice',
       title: 'Join channels by itself',
-      summary: 'The bot joins the allowed Discord voice channels without a command.',
+      summary: 'Bot joins an allowed voice channel when a user in OMC_DISCORD_VOICE_FOLLOW enters it.',
       // src/meetings/discord-voice.ts reads OMC_DISCORD_VOICE_AUTOJOIN === '1'.
       switch: { kind: 'env', env: 'OMC_DISCORD_VOICE_AUTOJOIN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -792,7 +813,7 @@ const file: GroupFile = {
       name: 'OMC_VOICE_REWRITE',
       feature: 'voice-telegram',
       title: 'Speech text rewritten by a model',
-      summary: 'A model rewrites the text before it is spoken. Off uses the plain rules.',
+      summary: 'Telegram voice replies only: a model rewrites the text before it is spoken. Off uses the plain rules.',
       // src/voice/speech-text.ts reads OMC_VOICE_REWRITE === 'model'.
       switch: { kind: 'env', env: 'OMC_VOICE_REWRITE', on: 'model', off: 'rules' },
       whenUnset: { state: 'off' },

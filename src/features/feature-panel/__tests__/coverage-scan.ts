@@ -19,7 +19,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildRegistry } from '../registry.js';
-import { EFFECT_KINDS, type Effect, type FeatureEntry, type GroupFile, type GroupId, type Switch } from '../types.js';
+import { EFFECT_KINDS, leafNeeds, type Effect, type FeatureEntry, type GroupFile, type GroupId, type Switch } from '../types.js';
 import {
   COMMAND_IDS,
   CONFIG_COMMAND_ROWS,
@@ -537,7 +537,7 @@ export function needCycles(features: readonly FeatureEntry[]): string[][] {
   const edges = new Map<string, string[]>(
     features.map((feature): [string, string[]] => [
       feature.id,
-      feature.needs.flatMap((need) => (need.kind === 'feature' ? need.anyOf : [])),
+      feature.needs.flatMap(leafNeeds).flatMap((need) => (need.kind === 'feature' ? need.anyOf : [])),
     ]),
   );
   const cycles: string[][] = [];
@@ -593,7 +593,7 @@ export function entryProblems(
     checkEffects(feature.id, feature.effects);
     checkText(feature.id, feature.title, feature.summary);
     if (!options.docExists(feature.docs.split('#')[0])) problems.push(`${feature.id}: docs ${feature.docs} does not exist`);
-    for (const need of feature.needs) {
+    for (const need of feature.needs.flatMap(leafNeeds)) {
       if (need.kind !== 'feature' || !options.complete) continue;
       for (const target of need.anyOf) {
         if (!featureIds.has(target)) problems.push(`${feature.id}: needs feature ${target}, which no entry defines`);

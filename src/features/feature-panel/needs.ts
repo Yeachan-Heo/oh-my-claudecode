@@ -48,7 +48,7 @@ interface BrowserProfile {
 /** The profiles of the project and the user config, typed here: the script has no declaration file (see the import above). */
 const readBrowserProfilesSync: (cwd: string, env: NodeJS.ProcessEnv) => Map<string, BrowserProfile> = readBrowserProfilesScript;
 
-const TELEGRAM_TEXT = 'Add a Telegram bot token to the notification settings.';
+const TELEGRAM_TEXT = 'Add a Telegram bot token and chat id to the notification settings.';
 const VISION_TEXT = 'Set OMC_VISION_MODEL or add a vision model to the provider profile.';
 const VISION_EXTENDS_TEXT = 'Run omc doctor: a provider profile that extends a catalog provider is not read by the panel.';
 const MEDIA_TEXT = 'Add a video or music model to the media config.';
@@ -96,10 +96,11 @@ function helperMayAnswer(env: NodeJS.ProcessEnv): boolean {
   return env[SECRETS_HELPER_SWITCH] === '1' || env[SECRETS_OP_SWITCH] === '1';
 }
 
-/** The token from the process environment and the config file. With the helper on, a missing token is not checked. */
+/** The bot token and the chat id, from the process environment and the config file. With the helper on, a missing value is not checked. */
 function telegramResult(env: NodeJS.ProcessEnv): CheckResult {
   const config = getNotificationConfig(undefined, () => env);
-  if (getReplyListenerPlatformConfig(config).telegramBotToken) return { met: true, text: TELEGRAM_TEXT };
+  const { telegramBotToken, telegramChatId } = getReplyListenerPlatformConfig(config);
+  if (telegramBotToken && telegramChatId) return { met: true, text: TELEGRAM_TEXT };
   return { met: helperMayAnswer(env) ? null : false, text: TELEGRAM_TEXT };
 }
 
@@ -276,10 +277,28 @@ function missingOf(need: Need, context: NeedContext): string[] {
     }
     case 'check':
       return checkSentences(need.name, context);
+    case 'any': {
+      if (need.of.length === 0) throw new Error('internal: an any need lists no condition');
+      const missing = need.of.map((member) => missingOf(member, context));
+      if (missing.some((sentences) => sentences.length === 0)) return [];
+      return [missing.map((sentences) => sentences.join(' ')).join(' Or: ')];
+    }
   }
 }
 
 /** The sentences of every need that is not met, in the order of `needs`. */
 export function missingNeeds(needs: readonly Need[], context: NeedContext): string[] {
   return needs.flatMap((need) => missingOf(need, context));
+}
+
+/**
+ * The alternatives of a need on other features: each list holds the ids of one need, and one id on is enough. An `any` gives
+ * one list only when all of its members are `feature` needs; a mixed `any` names no alternative.
+ */
+export function featureChoices(need: Need): string[][] {
+  if (need.kind === 'feature') return [need.anyOf];
+  if (need.kind === 'any' && need.of.length > 0 && need.of.every((member) => member.kind === 'feature')) {
+    return [need.of.flatMap((member) => (member.kind === 'feature' ? member.anyOf : []))];
+  }
+  return [];
 }

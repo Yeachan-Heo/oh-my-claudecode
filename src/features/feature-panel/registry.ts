@@ -3,7 +3,7 @@
  * of one group; `buildRegistry` joins them and refuses a clash between two entries.
  */
 
-import type { FeatureEntry, GroupFile, OnOff, Registry, SettingEntry, Switch } from './types.js';
+import { leafNeeds, type FeatureEntry, type GroupFile, type OnOff, type Registry, type SettingEntry, type Switch } from './types.js';
 import browser from './entries/browser.js';
 import code from './entries/code.js';
 import config from './entries/config.js';
@@ -100,11 +100,11 @@ export function loadedBySettings(registry: Registry, name: string, value: unknow
 
 /**
  * Whether a feature reads the session layers for `name`: the shell, the project files and settings.json. A session or both feature always
- * does. A command-line feature does only for an env need that the session reads (`readBy: 'session'`).
+ * does. A command-line feature does only for an env need that the session reads (`readBy: 'session'`), also one inside an `any`.
  */
 export function readsSessionLayers(feature: FeatureEntry, name: string): boolean {
   if (feature.surface !== 'cli') return true;
-  return feature.needs.some((need) => need.kind === 'env' && need.readBy === 'session' && need.anyOf.includes(name));
+  return feature.needs.flatMap(leafNeeds).some((need) => need.kind === 'env' && need.readBy === 'session' && need.anyOf.includes(name));
 }
 
 /** Whether a feature sees the value of `name` that settings.json holds: the session layers, or a value that omc loads. */

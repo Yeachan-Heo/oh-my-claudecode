@@ -70,7 +70,7 @@ const features: FeatureEntry[] = [
     id: 'stall-warning',
     group: 'long-running',
     title: 'Warn when tool results repeat',
-    summary: 'Notes a streak of different tool calls that keep returning results already seen.',
+    summary: 'Plugin only: notes a streak of different tool calls that keep returning results already seen.',
     switch: {
       kind: 'env',
       env: 'OMC_STALL_WARNING',
@@ -177,7 +177,7 @@ const features: FeatureEntry[] = [
     id: 'change-window',
     group: 'long-running',
     title: 'Change window status at start',
-    summary: 'Show the change window status at start while it blocks or changes wait. Its git hooks do the blocking.',
+    summary: 'Plugin only: show change window status at start while it blocks or changes wait; git hooks do the blocking.',
     switch: { kind: 'env', env: 'OMC_CHANGE_WINDOW', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -225,7 +225,7 @@ const features: FeatureEntry[] = [
     id: 'keep-awake',
     group: 'long-running',
     title: 'Keep the computer awake',
-    summary: 'Stop the computer from sleeping while an OMC session is busy.',
+    summary: 'Plugin only: stop the computer from sleeping while an OMC session is busy.',
     switch: { kind: 'env', env: 'OMC_KEEP_AWAKE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -271,7 +271,7 @@ const features: FeatureEntry[] = [
     id: 'bg-task-limit',
     group: 'long-running',
     title: 'Limit background tasks',
-    summary: 'Refuse a background call once the session already runs as many background tasks as the limit allows.',
+    summary: 'Plugin only: refuse a background call once the session runs as many background tasks as the limit allows.',
     switch: { kind: 'manual', env: 'OMC_MAX_BACKGROUND_TASKS', howTo: 'Set permissions.maxBackgroundTasks to an integer from 1 to 50 in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"permissions": {"maxBackgroundTasks": 4}}, or set OMC_MAX_BACKGROUND_TASKS to the same integer. The variable wins over the files. Unset, nothing is limited.' },
     whenUnset: { state: 'depends', note: 'Off unless permissions.maxBackgroundTasks is set in a config file.' },
     effects: [
@@ -385,7 +385,7 @@ const features: FeatureEntry[] = [
     id: 'ultragoal-strict-gate',
     group: 'long-running',
     title: 'Strict ultragoal review gate',
-    summary: 'Require reviewer records at the final ultragoal checkpoint; also turns on the review-records write guard.',
+    summary: 'Plugin only: require reviewer records at the final ultragoal checkpoint; also guards the records file.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_STRICT_GATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -413,7 +413,7 @@ const features: FeatureEntry[] = [
     id: 'ultragoal-ask-guard',
     group: 'long-running',
     title: 'Ultragoal question guard',
-    summary: 'In an active ultragoal run, refuse unblocked questions with OMC_JEV_STOP_PROGRESS=1; else only log them.',
+    summary: 'Plugin only: in an ultragoal run, refuse unblocked questions with OMC_JEV_STOP_PROGRESS=1; else only log them.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_ASK_GUARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -449,7 +449,7 @@ const features: FeatureEntry[] = [
     id: 'stop-primary',
     group: 'long-running',
     title: 'One dispatcher for the Stop hooks',
-    summary: 'Run five Stop hooks through one dispatcher that joins their answers, the highest-priority block first.',
+    summary: 'Plugin only: run five Stop hooks through one dispatcher that joins their answers, highest priority first.',
     switch: { kind: 'env', env: 'OMC_STOP_PRIMARY', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -485,7 +485,7 @@ const features: FeatureEntry[] = [
     id: 'stop-gate-strict-critic',
     group: 'long-running',
     title: 'Strict critic match at Stop',
-    summary: 'Count a Codex critic run as the review only when the command is a single plain call.',
+    summary: 'Plugin only: count a Codex critic run as the review only when the command is a single plain call.',
     switch: { kind: 'env', env: 'OMC_STOP_GATE_STRICT_CRITIC_MATCH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -531,7 +531,7 @@ const features: FeatureEntry[] = [
     id: 'loop-guard',
     group: 'long-running',
     title: 'Repeated tool call guard',
-    summary: 'Warn about, or stop, an agent that repeats the same tool call again and again.',
+    summary: 'Plugin only: warn about, or stop, an agent that repeats the same tool call again and again.',
     switch: {
       kind: 'env',
       env: 'OMC_LOOP_GUARD',
@@ -756,7 +756,7 @@ const features: FeatureEntry[] = [
     id: 'rules-injector',
     group: 'code',
     title: 'Skip rules Claude Code already loaded',
-    summary: 'Do not inject a rule file again when Claude Code already loaded it natively.',
+    summary: 'Plugin only: do not inject a rule file again when Claude Code already loaded it natively.',
     switch: { kind: 'env', env: 'OMC_RULES_NATIVE_DEDUPE', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [

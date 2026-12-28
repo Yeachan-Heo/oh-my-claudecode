@@ -87,14 +87,14 @@ const memory: GroupFile = {
       id: 'memory-palace',
       group: 'memory',
       title: 'Memory palace HTML page',
-      summary: 'Let omc memory palace write your memory as one local HTML page.',
+      summary: 'Let omc memory palace write your memory, recent commits and git patches as one local HTML page.',
       switch: { kind: 'env', env: 'OMC_MEMORY_PALACE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes one HTML page with your memory in clear text, readable only by you.',
+          text: 'Writes one HTML page with your memory, the last 500 commits and the patches of the last 50, in clear text, readable only by you.',
         },
       ],
       surface: 'cli',
@@ -128,7 +128,7 @@ const memory: GroupFile = {
           anyOf: ['OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', 'OMC_MEMORY_PUBLISH_GBRAIN', 'OMC_MEMORY_PUBLISH_NOTION'],
         },
       ],
-      docs: 'docs/REFERENCE.md',
+      docs: 'docs/MEMORY-PUBLISH.md',
     },
     {
       id: 'memory-utility',
@@ -257,8 +257,8 @@ const memory: GroupFile = {
     {
       id: 'recall-search',
       group: 'memory',
-      title: 'Search tool for past notes',
-      summary: 'Register the recall tool, so the model can search past notes on request.',
+      title: 'Search tool for notes and history',
+      summary: 'Register recall_search over notes, project memory, wiki, shared memory, tool outputs and session history.',
       switch: { kind: 'env', env: 'OMC_RECALL_SEARCH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -270,7 +270,7 @@ const memory: GroupFile = {
       id: 'dream',
       group: 'memory',
       title: 'Dream proposals from recent work',
-      summary: 'Turn recent commits and blockers into improvement proposals with omc dream.',
+      summary: 'Turn recent commits and blockers into proposals with omc dream; keeping one also needs OMC_WISHLIST=1.',
       switch: { kind: 'env', env: 'OMC_DREAM', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -281,7 +281,7 @@ const memory: GroupFile = {
         },
       ],
       surface: 'cli',
-      needs: [{ kind: 'program', anyOf: ['git'] }, { kind: 'env', anyOf: ['OMC_WISHLIST'] }],
+      needs: [{ kind: 'program', anyOf: ['git'] }],
       docs: 'docs/FEATURES.md',
     },
     {
@@ -359,11 +359,17 @@ const memory: GroupFile = {
     {
       id: 'output-index',
       group: 'memory',
-      title: 'Keep the full text of tool output',
-      summary: 'Keep the full text of compressed tool output, so it can be fetched later.',
+      title: 'Search and fetch cut tool output',
+      summary: 'Index the originals of cut tool output, so output_search and output_fetch can read them later.',
       switch: { kind: 'env', env: 'OMC_OUTPUT_INDEX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'writes-files', when: 'on', text: 'Keeps the full text of each tool output the hook cuts, under the OMC state directory.' }],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Indexes the original of each cut tool output under the OMC state directory; the original is also saved without this switch.',
+        },
+      ],
       surface: 'both',
       needs: [],
       docs: 'docs/TOOLS.md',
@@ -558,11 +564,17 @@ const memory: GroupFile = {
     {
       id: 'alias-resolver',
       group: 'code',
-      title: 'Warn about old workflow aliases',
-      summary: 'Notice for a prompt that starts with an old workflow alias; no alias in the registry gives one today.',
+      title: 'Count workflow slash command uses',
+      summary: 'Count alias and workflow slash command uses; no alias in the registry shows a warning today.',
       switch: { kind: 'env', env: 'OMC_ALIAS_RESOLVER_ENABLED', on: '1', off: '0', onAlso: ['true', 'on', 'enabled'], offAlso: ['false', 'off', 'disabled'] },
       whenUnset: { state: 'off' },
-      effects: [],
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Counts each alias and canonical workflow slash command in usage files under the .omc folder of the repository.',
+        },
+      ],
       surface: 'session',
       needs: [],
       docs: 'docs/design/ISSUE-3703-WORKFLOW-REGISTRY.md',
@@ -704,7 +716,7 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_WATCH_IMPORT',
       feature: 'memory-index',
       title: 'Import watched folders into the wiki',
-      summary: 'Import the watched folders of the project into wiki pages at session start.',
+      summary: 'At session start, import the folders in OMC_MEMORY_WATCH_ROOTS into the project wiki.',
       switch: { kind: 'env', env: 'OMC_MEMORY_WATCH_IMPORT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
