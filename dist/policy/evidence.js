@@ -1,0 +1,146 @@
+/**
+ * Evidence for the policy checks: the settings files and the MCP server definitions that Claude Code reads for this
+ * repository, each with the path that names it in a finding (`ocPath`, `<source>:<dotted path>`).
+ *
+ * Sources, highest precedence first: managed settings (`managed-settings.d/*.json` in reverse name order, then
+ * `managed-settings.json`), local (`.claude/settings.local.json`), project (`.claude/settings.json`), user
+ * (`<config dir>/settings.json`). MCP servers come from `.mcp.json` (project), `~/.claude.json` (the local scope under
+ * the project's key, and the user scope at the top level) and `managed-mcp.json`. The managed locations are the
+ * platform ones documented in managed-settings.md.
+ *
+ * A file that exists but is not valid JSON makes the evidence unreadable: `collectEvidence` throws `PolicyEvidenceError`
+ * and names the file. A missing file is no source.
+ */
+import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
+import { platform } from 'os';
+import { basename, join, resolve } from 'path';
+import { getClaudeJsonPathForConfigDir } from '../installer/mcp-registry.js';
+import { getClaudeConfigDir } from '../utils/config-dir.js';
+export class PolicyEvidenceError extends Error {
+}
+/** The platform directory of the managed settings (managed-settings.md). */
+export function defaultManagedRoot() {
+    switch (platform()) {
+        case 'darwin':
+            return '/Library/Application Support/ClaudeCode';
+        case 'win32':
+            return 'C:\\Program Files\\ClaudeCode';
+        default:
+            return '/etc/claude-code';
+    }
+}
+function readJsonObject(file) {
+    if (!existsSync(file))
+        return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(readFileSync(file, 'utf8'));
+    }
+    catch {
+        throw new PolicyEvidenceError(`cannot parse ${basename(file)}: not valid JSON`);
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new PolicyEvidenceError(`cannot read ${basename(file)}: the document is not a JSON object`);
+    }
+    return parsed;
+}
+function serversOf(document) {
+    const servers = document?.mcpServers;
+    return servers !== null && typeof servers === 'object' && !Array.isArray(servers) ? servers : {};
+}
+function managedSettingsSources(root) {
+    const sources = [];
+    const dropInDir = join(root, 'managed-settings.d');
+    if (existsSync(dropInDir) && statSync(dropInDir).isDirectory()) {
+        const names = readdirSync(dropInDir).filter((name) => name.endsWith('.json')).sort((a, b) => b.localeCompare(a));
+        for (const name of names) {
+            const file = join(dropInDir, name);
+            const data = readJsonObject(file);
+            if (data)
+                sources.push({ label: 'settings.managed', file, data });
+        }
+    }
+    const base = join(root, 'managed-settings.json');
+    const data = readJsonObject(base);
+    if (data)
+        sources.push({ label: 'settings.managed', file: base, data });
+    return sources;
+}
+/** Reads every policy input for `cwd`. Throws `PolicyEvidenceError` for an unreadable file. */
+export function collectEvidence(options = {}) {
+    const cwd = resolve(options.cwd ?? process.cwd());
+    const configDir = options.claudeConfigDir ?? getClaudeConfigDir();
+    const managedRoot = options.managedRoot ?? defaultManagedRoot();
+    // Claude Code reads .claude.json from CLAUDE_CONFIG_DIR when it is set, so the file follows the config dir.
+    const claudeJsonPath = options.claudeJsonPath ?? getClaudeJsonPathForConfigDir(configDir);
+    const settings = managedSettingsSources(managedRoot);
+    const local = join(cwd, '.claude', 'settings.local.json');
+    const project = join(cwd, '.claude', 'settings.json');
+    const user = join(configDir, 'settings.json');
+    for (const [label, file] of [
+        ['settings.local', local],
+        ['settings.project', project],
+        ['settings.user', user],
+    ]) {
+        const data = readJsonObject(file);
+        if (data)
+            settings.push({ label, file, data });
+    }
+    const mcpServers = [];
+    const addServers = (label, file, servers) => {
+        for (const [name, config] of Object.entries(servers)) {
+            const entry = config !== null && typeof config === 'object' && !Array.isArray(config) ? config : {};
+            mcpServers.push({ name, label, file, config: entry, ocPath: `${label}:mcpServers.${name}` });
+        }
+    };
+    const mcpJsonPath = join(cwd, '.mcp.json');
+    addServers('mcp-json', mcpJsonPath, serversOf(readJsonObject(mcpJsonPath)));
+    const claudeJson = readJsonObject(claudeJsonPath);
+    const projects = claudeJson?.projects;
+    // Claude Code writes the project key as the path it launched in; the key may spell the same path with other separators.
+    const projectKey = (path) => {
+        const normal = path.replace(/\\/g, '/').replace(/\/+$/, '');
+        return process.platform === 'win32' ? normal.toLowerCase() : normal;
+    };
+    const wanted = projectKey(cwd);
+    const projectEntry = projects !== null && typeof projects === 'object' && !Array.isArray(projects)
+        ? Object.entries(projects).find(([key]) => projectKey(key) === wanted)?.[1]
+        : undefined;
+    if (projectEntry !== null && typeof projectEntry === 'object') {
+        addServers('claude-json.local', claudeJsonPath, serversOf(projectEntry));
+    }
+    addServers('claude-json.user', claudeJsonPath, serversOf(claudeJson));
+    const managedMcpPath = join(managedRoot, 'managed-mcp.json');
+    addServers('managed-mcp', managedMcpPath, serversOf(readJsonObject(managedMcpPath)));
+    return { settings, mcpServers };
+}
+/** The value at a dotted path inside a settings object, or undefined. */
+export function valueAt(data, path) {
+    let current = data;
+    for (const key of path) {
+        if (current === null || typeof current !== 'object' || Array.isArray(current))
+            return undefined;
+        current = current[key];
+    }
+    return current;
+}
+/** The value a setting takes under Claude Code's precedence, with the source that sets it. */
+export function effectiveSetting(evidence, path) {
+    for (const source of evidence.settings) {
+        const value = valueAt(source.data, path);
+        if (value !== undefined)
+            return { value, source };
+    }
+    return null;
+}
+/** Every source that sets a path, highest precedence first (for lists that merge across sources). */
+export function settingValues(evidence, path) {
+    return evidence.settings.flatMap((source) => {
+        const value = valueAt(source.data, path);
+        return value === undefined ? [] : [{ value, source }];
+    });
+}
+/** The `ocPath` of a dotted setting in a source: `<source label>:<dotted path>`. */
+export function ocPathOf(source, path) {
+    return `${source.label}:${path.join('.')}`;
+}

@@ -6,7 +6,7 @@
  */
 import { z } from 'zod';
 import { createHash } from 'crypto';
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync, constants as fsConstants } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync, constants as fsConstants } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { ensureOmcDir, resolveStateWorkingDirectory, isSensitiveStateLocation, probeGitTopLevel, resolveSessionStatePaths, ensureSessionStateDir, listSessionIds, validateSessionId, getOmcRoot, findGitMetadataDir, withWorktreePathRenderScope, OmcPaths, } from '../lib/worktree-paths.js';
@@ -18,13 +18,40 @@ import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { namedWorkflowRuntimeSupported, validateNamedWorkflowStateStructure } from '../hooks/autopilot/named-workflow-resume-validator.js';
 import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '../team/process-identity-lock.js';
 const MAX_MIGRATION_FILE_BYTES = 1_048_576;
+const REFUSE_SYMLINK_ANCESTORS_ENV = 'OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS';
+/**
+ * mkdir(recursive) would follow a symlinked ancestor of the root. Opt-in with OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS=1:
+ * refuses a symlink between the home directory and the root, which also refuses a ~/.omc that links to another disk.
+ */
+function refuseSymlinkedAncestorsUnderHome(rootResolved) {
+    const home = resolve(homedir());
+    const fromHome = relative(home, rootResolved);
+    if (fromHome === '' || fromHome === '..' || fromHome.startsWith(`..${sep}`) || isAbsolute(fromHome))
+        return;
+    let cursor = home;
+    for (const segment of fromHome.split(/[\\/]+/).filter(Boolean)) {
+        cursor = join(cursor, segment);
+        let stat;
+        try {
+            stat = lstatSync(cursor);
+        }
+        catch {
+            return; // first missing component: everything below it is created fresh
+        }
+        if (stat.isSymbolicLink()) {
+            throw new Error('state_migrate_non_git refuses symlinked migration roots');
+        }
+    }
+}
 function ensureMigrationDirectoryTree(root, target) {
     const rootResolved = resolve(root);
     const targetResolved = resolve(target);
     const suffix = relative(rootResolved, targetResolved);
-    if (suffix.startsWith('..') || isAbsolute(suffix)) {
+    if (suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) {
         throw new Error('state_migrate_non_git refuses a destination outside the canonical root');
     }
+    if (process.env[REFUSE_SYMLINK_ANCESTORS_ENV] === '1')
+        refuseSymlinkedAncestorsUnderHome(rootResolved);
     if (!existsSync(rootResolved))
         mkdirSync(rootResolved, { recursive: true });
     const rootStat = lstatSync(rootResolved);
@@ -65,12 +92,15 @@ const STATE_TOOL_MODES = [
     'skill-active',
     // Runtime guard mode for $ultragoal; not MODE_CONFIGS-backed (#3630).
     'ultragoal',
+    // Spec approval recorded by deep-interview's Crystallize step; kept apart from deep-interview state, whose release write replaces it.
+    'spec-approval',
 ];
 const STATE_WRITE_MODES = [
     ...EXECUTION_MODES,
     'ralplan',
     'omc-teams',
-    'skill-active'
+    'skill-active',
+    'spec-approval',
 ];
 const EXTRA_STATE_ONLY_MODES = ['ralplan', 'omc-teams', 'skill-active', 'ultragoal'];
 const CANCEL_SIGNAL_TTL_MS = 30_000;
@@ -187,12 +217,6 @@ function hasValidatedNamedWorkflowTuple(record) {
     const sessionId = getStateSessionOwner(record);
     return typeof sessionId === 'string' && validateNamedWorkflowStateStructure(record, sessionId) !== null;
 }
-/** The portable emergency path may only pause or clear an exact discovered run. */
-function isExactEmergencyNamedMutation(record, requestedRunId) {
-    return hasValidatedNamedWorkflowTuple(record) &&
-        typeof requestedRunId === 'string' &&
-        record.workflowRunId === requestedRunId;
-}
 /** A named pause request is an exact capability, not a state replay payload. */
 function isExactNamedPauseRequest(record) {
     const allowed = new Set(['active', 'workflowRunId', 'target_state_sha256']);
@@ -263,9 +287,12 @@ function getConvergedStateCandidates(mode, root, sessionId) {
     }
     return [...paths];
 }
-function isConvergedCandidateActiveForSession(statePath, sessionId) {
+function isConvergedCandidateActiveForSession(mode, root, statePath, sessionId) {
     const raw = readJsonRecord(statePath);
     if (!raw || raw.active !== true) {
+        return false;
+    }
+    if (!isStateCandidateForProject(mode, statePath, raw, root)) {
         return false;
     }
     if (!sessionId) {
@@ -374,7 +401,7 @@ function clearConvergedStateCandidates(mode, root, sessionId, discovered = disco
 }
 function hasActiveConvergedState(mode, root, sessionId) {
     return getConvergedStateCandidates(mode, root, sessionId)
-        .some((statePath) => isConvergedCandidateActiveForSession(statePath, sessionId));
+        .some((statePath) => isConvergedCandidateActiveForSession(mode, root, statePath, sessionId));
 }
 function recordTeamClearFailure(mode, candidate, result, teamCleanup) {
     if (mode !== 'team' || !teamCleanup || result === 'cleared' || !existsSync(candidate.path))
@@ -455,18 +482,26 @@ function getLegacyStateFileCandidates(mode, root) {
         candidates.push(join(homedir(), '.omc', 'state', 'autopilot-state.json'));
     return [...new Set(candidates)];
 }
+function isPathWithin(ancestor, descendant) {
+    const fromAncestor = relative(ancestor, descendant);
+    return fromAncestor === '' || (!fromAncestor.startsWith(`..${sep}`) && fromAncestor !== '..' && !isAbsolute(fromAncestor));
+}
 function isSharedHomeAutopilotCandidate(path, root) {
     const sharedHomeStateRoot = resolve(homedir(), '.omc', 'state');
     const candidatePath = resolve(path);
     const canonicalStateRoot = resolve(getOmcRoot(root), 'state');
-    const isDescendant = (ancestor, descendant) => {
-        const fromAncestor = relative(ancestor, descendant);
-        return fromAncestor === '' || (!fromAncestor.startsWith(`..${sep}`) && fromAncestor !== '..' && !isAbsolute(fromAncestor));
-    };
-    return !isDescendant(canonicalStateRoot, candidatePath) && isDescendant(sharedHomeStateRoot, candidatePath);
+    return !isPathWithin(canonicalStateRoot, candidatePath) && isPathWithin(sharedHomeStateRoot, candidatePath);
+}
+/** Converged ralph and ultrawork files under ~/.omc are shared by every git repository. */
+function isSharedHomeConvergedCandidate(path, root) {
+    const candidatePath = resolve(path);
+    return !isPathWithin(resolve(getOmcRoot(root)), candidatePath) && isPathWithin(resolve(homedir(), '.omc'), candidatePath);
 }
 function isStateCandidateForProject(mode, path, state, root) {
-    if (mode !== 'autopilot' || !isSharedHomeAutopilotCandidate(path, root))
+    const sharedHome = mode === 'autopilot'
+        ? isSharedHomeAutopilotCandidate(path, root)
+        : CONVERGED_STATE_PATH_MODES.has(mode) && isSharedHomeConvergedCandidate(path, root);
+    if (!sharedHome)
         return true;
     return typeof state.project_path === 'string' && resolve(state.project_path) === resolve(root);
 }
@@ -908,6 +943,36 @@ export const stateReadTool = {
 // ============================================================================
 // state_write - Write state for a mode
 // ============================================================================
+// A spec is a few kilobytes, and the deep-interview skill writes specs only under <project>/.omc/specs/.
+const SPEC_APPROVAL_MAX_BYTES = 1024 * 1024;
+/**
+ * The fields of a spec approval. The hash is computed here from the file as it is now: a hash the model copies from a shell
+ * is never trusted. The file must be a regular file of at most 1 MB under <project>/.omc/specs/, so a device, a FIFO, a
+ * huge file or a file elsewhere is refused before anything is read. A path that does not qualify is refused at approval time,
+ * not at every later execution skill.
+ */
+function specApprovalFields(path, root) {
+    if (typeof path !== 'string' || !isAbsolute(path)) {
+        throw new Error('spec-approval needs approved_spec_path: the absolute path of the spec file.');
+    }
+    const specsDir = join(OmcPaths.ROOT, 'specs');
+    let content;
+    try {
+        const realPath = realpathSync(path);
+        const relativeToSpecs = relative(realpathSync(join(root, specsDir)), realPath);
+        if (relativeToSpecs === '' || relativeToSpecs === '..' || relativeToSpecs.startsWith(`..${sep}`) || isAbsolute(relativeToSpecs)) {
+            throw new Error('outside the specs directory');
+        }
+        const stats = statSync(realPath);
+        if (!stats.isFile() || stats.size > SPEC_APPROVAL_MAX_BYTES)
+            throw new Error('not a regular file of at most 1 MB');
+        content = readFileSync(realPath);
+    }
+    catch {
+        throw new Error(`spec-approval: ${path} is not a spec file: it must be a regular file of at most 1 MB under ${specsDir}.`);
+    }
+    return { approved_spec_path: path, approved_spec_sha256: createHash('sha256').update(content).digest('hex') };
+}
 export const stateWriteTool = {
     name: 'state_write',
     description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. Note: swarm uses SQLite and cannot be written via this tool.',
@@ -995,6 +1060,12 @@ export const stateWriteTool = {
             if (isRetiredWorkflowMode(mode) && builtState.active === true) {
                 throw new Error('ultrawork is retired and cannot be activated via state_write; use state_clear to remove legacy state');
             }
+            // The ralplan intent stage is opt-in: without OMC_RALPLAN_INTENT=1 the phase is refused, so the default flow never enters it.
+            if (mode === 'ralplan' && builtState.current_phase === 'intent' && process.env.OMC_RALPLAN_INTENT !== '1') {
+                throw new Error('the ralplan intent phase is opt-in: set OMC_RALPLAN_INTENT=1 to use the intent stage');
+            }
+            if (mode === 'spec-approval')
+                Object.assign(builtState, specApprovalFields(builtState.approved_spec_path, root));
             const requestedRunId = typeof builtState.workflowRunId === 'string' ? builtState.workflowRunId : undefined;
             const requestedStateDigest = typeof builtState.target_state_sha256 === 'string' ? builtState.target_state_sha256 : undefined;
             const isExactNamedPause = isExactNamedPauseRequest(builtState);
@@ -1049,14 +1120,16 @@ export const stateWriteTool = {
                     else {
                         const snapshot = JSON.stringify(currentState);
                         const written = emergencyMutateStateFileIf(statePath, (current) => JSON.stringify(current) === snapshot &&
-                            isExactEmergencyNamedMutation(current, requestedRunId) &&
-                            (requestedStateDigest === undefined || createHash('sha256').update(JSON.stringify(current)).digest('hex') === requestedStateDigest), (current) => ({ ...current, active: false }));
+                            matchesNamedPauseTarget(current, sessionId, requestedRunId, requestedStateDigest), (current) => ({ ...current, active: false }));
                         if (!written)
                             throw new Error('autopilot run changed before deactivation');
                         namedPauseCommitted = true;
                     }
                 }
                 else {
+                    // A named pause needs an existing named run; it must not seed plain state with runtime markers.
+                    if (isExactNamedPause)
+                        throw new Error('named autopilot pause requires an existing named workflow run');
                     const result = writeStateFileLockedCreateIf(statePath, (current) => (!sessionId || !current || canClearStateForSession(current, sessionId)) && !hasNamedWorkflowMarker(current), (current) => {
                         writtenState = { ...(current ?? {}), ...stateWithMeta };
                         return writtenState;
@@ -1224,6 +1297,9 @@ export const stateClearTool = {
         try {
             const root = resolveStateWorkingDirectory(workingDirectory);
             const sessionId = session_id;
+            // The spec approval is a plain record, not a running mode. Clearing it writes no cancel signal: a signal is valid for 30
+            // seconds and makes the stop hook stop enforcing, which would leave a mode started right after the clear unprotected.
+            const signalsCancel = mode !== 'spec-approval';
             if (mode === 'ultrawork') {
                 try {
                     if (lstatSync(join(resolve(root), OmcPaths.ROOT)).isSymbolicLink()) {
@@ -1286,7 +1362,7 @@ export const stateClearTool = {
                 const runtimeCleanup = mode === 'team'
                     ? { cleared: 0, hadFailure: false }
                     : clearModeRuntimeArtifacts(mode, root, sessionId);
-                const sessionSignalCandidates = operationCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
+                const sessionSignalCandidates = signalsCancel ? operationCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state)) : [];
                 const signaledCandidateDirs = new Set();
                 for (const candidate of sessionSignalCandidates) {
                     const signalDir = dirname(candidate.path);
@@ -1309,7 +1385,7 @@ export const stateClearTool = {
                     }
                     catch { /* best-effort */ }
                 }
-                if (sessionSignalCandidates.length === 0 && namedPrimaries.length === 0)
+                if (signalsCancel && sessionSignalCandidates.length === 0 && namedPrimaries.length === 0)
                     writeSessionCancelSignal(root, sessionId, mode, directCandidate);
                 const sessionCleanup = clearSessionOwnedStateCandidates(mode, root, sessionId, requestedSessionCandidates, teamCleanup);
                 const legacyCleanup = clearLegacyStateCandidates(mode, root, sessionId, legacyCandidates, teamCleanup);
@@ -1362,7 +1438,8 @@ export const stateClearTool = {
                                     throw new Error('primary state mutation failed; dependent state preserved');
                             }
                             else {
-                                writeSessionCancelSignal(root, ownerSessionId, mode, ownerDirectCandidate);
+                                if (signalsCancel)
+                                    writeSessionCancelSignal(root, ownerSessionId, mode, ownerDirectCandidate);
                                 clearModeState(mode, root, ownerSessionId, ownerDirectCandidate?.state);
                             }
                             const ownerRuntimeCleanup = clearModeRuntimeArtifacts(mode, root, ownerSessionId);
@@ -1443,7 +1520,10 @@ export const stateClearTool = {
                     ...getAllRootSessionStatePaths(mode, root),
                 ])
                 : [];
-            const broadLegacyCandidates = discoverStatePaths(getLegacyStateFileCandidates(mode, root), mode)
+            const broadLegacyCandidates = discoverStatePaths([
+                ...getLegacyStateFileCandidates(mode, root),
+                ...getWorkingDirectoryLocalStateClearCandidates(mode, root),
+            ], mode)
                 .filter((candidate) => isStateCandidateForProject(mode, candidate.path, candidate.state, root));
             const broadSessionCandidates = [...new Map([
                     ...findSessionOwnedStateCandidatesForSessions(mode, listSessionIds(root), root),
@@ -1464,8 +1544,8 @@ export const stateClearTool = {
                 if (!success || existsSync(candidate.path))
                     throw new Error(`primary state mutation failed; dependent state preserved: ${candidate.path}`);
             }
-            const broadLegacySignalCandidates = broadLegacyCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
-            const broadSessionSignalCandidates = broadSessionCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state));
+            const broadLegacySignalCandidates = signalsCancel ? broadLegacyCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state)) : [];
+            const broadSessionSignalCandidates = signalsCancel ? broadSessionCandidates.filter((candidate) => !hasNamedWorkflowMarker(candidate.state)) : [];
             if (broadLegacySignalCandidates.length > 0 || broadSessionSignalCandidates.length > 0) {
                 const now = Date.now();
                 const cancelSignalPayload = {

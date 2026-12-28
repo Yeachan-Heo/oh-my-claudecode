@@ -9,7 +9,7 @@
  * All modes store state in `.omc/state/` subdirectory for consistency.
  */
 import { existsSync, readFileSync, mkdirSync, readdirSync, statSync, rmdirSync, rmSync, } from "fs";
-import { canClearStateForSession, clearStateFileLockedIf, getStateMutationLockFailureMessage, writeStateFileLocked } from "../../lib/mode-state-io.js";
+import { canClearStateForSession, clearStateFileLocked, clearStateFileLockedIf, getStateMutationLockFailureMessage, writeStateFileLocked } from "../../lib/mode-state-io.js";
 import { join, dirname } from "path";
 import { listSessionIds, resolveSessionStatePaths, getSessionStateDir, getOmcRoot, } from '../../lib/worktree-paths.js';
 import { getStateSessionOwner } from '../../lib/mode-state-io.js';
@@ -242,20 +242,20 @@ export function getActiveModes(cwd, sessionId) {
  * Check if any OMC mode is currently active
  *
  * @param cwd - Working directory
- * @returns true if any mode is active
+ * @returns true if any mode is active in the legacy path or in any session
  */
 export function isAnyModeActive(cwd) {
-    return getActiveModes(cwd).length > 0;
+    return Object.keys(MODE_CONFIGS).some((mode) => isModeActiveInAnySession(mode, cwd));
 }
 /**
  * Get the currently active exclusive mode (if any)
  *
  * @param cwd - Working directory
- * @returns The active mode or null
+ * @returns The active mode (legacy path or any session) or null
  */
 export function getActiveExclusiveMode(cwd) {
     for (const mode of EXCLUSIVE_MODES) {
-        if (isModeActive(mode, cwd)) {
+        if (isModeActiveInAnySession(mode, cwd)) {
             return mode;
         }
     }
@@ -311,7 +311,7 @@ export function getAllModeStatuses(cwd, sessionId) {
         };
     });
 }
-function clearObservedJsonFile(filePath, predicate = () => true) {
+function clearObservedJsonFile(filePath, predicate = () => true, removeUnreadable = false) {
     if (!existsSync(filePath))
         return true;
     let observed;
@@ -319,7 +319,8 @@ function clearObservedJsonFile(filePath, predicate = () => true) {
         observed = JSON.parse(readFileSync(filePath, "utf-8"));
     }
     catch {
-        return false;
+        // Force paths remove a file they cannot parse; other callers keep it.
+        return removeUnreadable ? clearStateFileLocked(filePath) : false;
     }
     if (!predicate(observed))
         return true;
@@ -465,7 +466,7 @@ export function clearAllModeStates(cwd) {
     // Clear skill-active-state.json (issue #1033)
     const skillStatePath = join(getStateDir(cwd), "skill-active-state.json");
     try {
-        if (!clearObservedJsonFile(skillStatePath))
+        if (!clearObservedJsonFile(skillStatePath, undefined, true))
             throw new Error(getStateMutationLockFailureMessage());
     }
     catch (err) {
@@ -652,7 +653,7 @@ export function forceRemoveMarker(mode, cwd) {
         return true; // No marker to remove
     }
     try {
-        if (!clearObservedJsonFile(markerPath))
+        if (!clearObservedJsonFile(markerPath, undefined, true))
             return false;
         return true;
     }

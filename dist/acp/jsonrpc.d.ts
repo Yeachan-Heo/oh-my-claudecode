@@ -11,6 +11,11 @@ export declare class AcpError extends Error {
     readonly code: string;
     constructor(code: string, message: string);
 }
+/** A handler failure that answers the request with this JSON-RPC error code (for example -32601). */
+export declare class JsonRpcError extends Error {
+    readonly code: number;
+    constructor(code: number, message: string);
+}
 /**
  * Limit for one incoming message, from OMC_ACP_MAX_MESSAGE_BYTES (default 64 MiB). 0 disables the limit.
  */
@@ -19,6 +24,8 @@ export interface JsonRpcHandlers {
     /** Answers a request from the agent; the returned value is the result, a thrown error becomes a JSON-RPC error. */
     onRequest(method: string, params: unknown, id: number | string): Promise<unknown>;
     onNotification(method: string, params: unknown): void;
+    /** Optional: runs after fail() rejected the pending requests, when the stream becomes unusable. */
+    onFatal?(error: AcpError): void;
 }
 export declare class JsonRpcPeer {
     private readonly output;

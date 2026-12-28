@@ -18,6 +18,8 @@ export * from "./promotion.js";
 export * from "./config.js";
 export * from "./matcher.js";
 export * from "./auto-invoke.js";
+export { runSkillCuratorAtSessionStart } from "./curator-scan.js";
+export { registerSkillCuratorSession } from "./curator.js";
 export { type PatternDetection, type AutoLearnerState, initAutoLearner, calculateSkillWorthiness, extractTriggers, getSuggestedSkills, patternToSkillMetadata, recordPattern as recordSkillPattern, } from "./auto-learner.js";
 /**
  * Check if feature is enabled.

@@ -67,6 +67,12 @@ export function detectProvider(remoteUrl) {
     const hostMatch = url.match(/^(?:https?:\/\/(?:[^@/?#]+@)?|ssh:\/\/[^@/?#]*@|[^@/:?#]+@)([^/:?#]+)/);
     const rawHost = hostMatch ? hostMatch[1].toLowerCase() : '';
     const host = rawHost.replace(/:\d+$/, ''); // strip port for matching
+    return providerOfHost(host);
+}
+/**
+ * The provider of a host name alone: a lowercase host with no user, port or path.
+ */
+export function providerOfHost(host) {
     // Azure DevOps (check before generic patterns)
     if (isAzureDevOpsHost(host)) {
         return 'azure-devops';

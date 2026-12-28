@@ -12,16 +12,18 @@
  */
 import { join } from "path";
 import { GraphDescriptorValidationError, canonicalJson, parseSealedGraphDescriptor, } from "../descriptor.js";
-import { GraphSchedulerError, applyHumanAnswer, applyHumanApproval, applyNodeResult, beginActivationAttempt, initializeGraphProjection, isGraphSucceeded, listReadyApprovalActivations, listReadyExecutableActivations, listReadyHumanAskActivations, listReadyJoinActivations, resolveJoin, } from "../scheduler.js";
+import { GraphSchedulerError, applyGateResult, applyHumanAnswer, applyHumanApproval, applyNodeResult, beginActivationAttempt, initializeGraphProjection, isGraphSucceeded, listReadyApprovalActivations, listReadyExecutableActivations, listReadyGateActivations, listReadyHumanAskActivations, listReadyJoinActivations, resolveJoin, } from "../scheduler.js";
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
 import { resolveRunDirHandle } from "./run-dir.js";
 import { computeJournalFingerprint, FileJournal } from "./journal.js";
+import { journalProductLookup } from "./products.js";
+import { evaluateWhen, parseWhenExpression, WHEN_SKIP_SUMMARY } from "../when.js";
 import { FileOwnershipFence } from "./fence.js";
 import { FileProjectionStore } from "./store.js";
 import { assertContainedFsSupported, readContainedFileNoFollow, withContainedOperations, } from "./safe-fs.js";
 import { EXIT_CODES, FenceError, JournalCorruptionError } from "./types.js";
 import { STREAM_TAIL_CHARS } from "./executors/command.js";
-const DEFAULT_RUNS_ROOT_SEGMENTS = [".omc", "graph-runs"];
+export const DEFAULT_RUNS_ROOT_SEGMENTS = [".omc", "graph-runs"];
 const DESCRIPTOR_FILE_NAME = "descriptor.json";
 const REQUEST_FINGERPRINT_PATTERN = /^[a-f0-9]{64}$/;
 // Output route named on the first non-empty line of a node result (OMC_GRAPH_OUTPUT_ROUTE=on).
@@ -67,7 +69,7 @@ function sealedNode(descriptor, nodeId) {
     return descriptor.nodes.find((node) => node.id === nodeId);
 }
 // Read on every call; only the exact value "on" enables output routing.
-function outputRouteEnabled() {
+export function outputRouteEnabled() {
     return String(process.env.OMC_GRAPH_OUTPUT_ROUTE ?? "").trim() === "on";
 }
 // The text a route may come from, or null when the result must not route.
@@ -135,6 +137,33 @@ function nextCohortId(projection, fanoutNodeId) {
 }
 function tokenIdFor(cohortId, index) {
     return `${cohortId}-tok${index}`;
+}
+/**
+ * How a `when` condition gates one attempt. `skip` means the executor is not
+ * called; `unavailable` marks a condition whose product facts could not be read.
+ * A node without a condition always runs.
+ */
+function whenGate(node, lookup) {
+    if (node.when === undefined) {
+        return { skip: false, unavailable: false };
+    }
+    const value = evaluateWhen(parseWhenExpression(node.when), lookup);
+    if (value === "unavailable") {
+        return {
+            skip: (node.on_unavailable ?? "run") === "skip",
+            unavailable: true,
+        };
+    }
+    return { skip: value === 0, unavailable: false };
+}
+/** The result of a skipped attempt: a succeeded transition with no evidence. */
+function skippedOutput(node) {
+    return {
+        outcome: "succeeded",
+        output_summary: WHEN_SKIP_SUMMARY,
+        evidence_refs: [],
+        ...(node.skip_route !== undefined && { route: node.skip_route }),
+    };
 }
 function nextActivationIdFor(projection, targetNodeId) {
     return `${targetNodeId}-act${activationCount(projection, targetNodeId)}`;
@@ -300,7 +329,9 @@ function buildReplayApprovalIdentities(transition) {
  * activation, expired the timeout-edge activation when one was created.
  */
 function buildReplayAnswerIdentities(transition) {
-    if (transition.outcome !== "answered" && transition.outcome !== "expired") {
+    if (transition.outcome !== "answered" &&
+        transition.outcome !== "expired" &&
+        transition.outcome !== "gated") {
         return undefined;
     }
     const edgeId = transition.selected_edge_ids[0];
@@ -366,6 +397,14 @@ function foldOneRecord(descriptor, projection, record) {
                 activation_id: transition.activation_id,
                 transition_id: transition.transition_id,
                 answer: transition.outcome === "answered" ? transition.answer : null,
+                identities: buildReplayAnswerIdentities(transition),
+            });
+            break;
+        case "gated":
+            applied = applyGateResult(descriptor, projection, {
+                activation_id: transition.activation_id,
+                transition_id: transition.transition_id,
+                outcome: transition.gate_outcome,
                 identities: buildReplayAnswerIdentities(transition),
             });
             break;
@@ -457,6 +496,7 @@ export function idleOutcome(sealed, projection, excluded) {
     const hasWork = listReadyExecutableActivations(sealed, projection).some((activation) => !excluded(activation.activation_id)) ||
         listReadyApprovalActivations(sealed, projection).length > 0 ||
         listReadyHumanAskActivations(sealed, projection).length > 0 ||
+        listReadyGateActivations(sealed, projection).length > 0 ||
         listReadyJoinActivations(sealed, projection).length > 0;
     return hasWork ? "open" : "failed";
 }
@@ -673,22 +713,28 @@ export async function runGraph(sealed, options) {
             };
             const transitionId = transitionIdFor(candidate.activation_id, attemptNo);
             const executor = findExecutor(node.id);
+            const gate = whenGate(node, journalProductLookup(runDirHandle));
             emit({
                 type: "activation_started",
                 node_id: node.id,
                 attempt_no: attemptNo,
+                ...(gate.unavailable && { when: "unavailable" }),
+                ...(gate.skip && { skipped: true }),
             });
+            const skipped = gate.skip ? skippedOutput(node) : undefined;
             const entry = {
                 activationId: candidate.activation_id,
                 nodeId: node.id,
                 attemptNo,
                 attemptId,
                 transitionId,
-                promise: Promise.resolve().then(() => executor.execute(context).then((output) => {
+                promise: Promise.resolve()
+                    .then(() => skipped ?? executor.execute(context))
+                    .then((output) => {
                     entry.settled = output;
                 }, (_error) => {
                     entry.settled = "threw";
-                })),
+                }),
             };
             inflight.push(entry);
             return true;
@@ -919,9 +965,92 @@ export async function runGraph(sealed, options) {
             }
             return false;
         };
-        /** Sleeps until an inflight execution settles or the next human-ask poll tick. */
+        /** Gates waiting on an outside event, by activation id. */
+        const pendingGates = new Map();
+        /** Commits a satisfied gate on its fixed edge, or a failed or expired one on gate_failed, then retires it. */
+        const commitGateResult = async (activationId, pending, outcome) => {
+            const outgoing = outgoingEdgesOf(sealed, pending.request.node_id);
+            const edge = outgoing.find((candidate) => outcome === "satisfied"
+                ? candidate.kind === "fixed"
+                : candidate.kind === "conditional" && candidate.route === "gate_failed");
+            const applied = applyGateResult(sealed, projection, {
+                activation_id: activationId,
+                transition_id: transitionIdFor(activationId, 0),
+                outcome,
+                identities: edge === undefined
+                    ? undefined
+                    : {
+                        next_activation_ids: {
+                            [edge.id]: nextActivationIdFor(projection, edge.to),
+                        },
+                    },
+            });
+            projection = applied.projection;
+            emit({ type: "node_result", node_id: pending.request.node_id, outcome: "gated" });
+            await persistTransition(applied.transition);
+            pendingGates.delete(activationId);
+            pending.prompter.close(pending.request);
+        };
+        /**
+         * Opens newly ready gates, then commits the first settled outcome.
+         * Never waits: other branches keep dispatching meanwhile.
+         * Returns true when a transition was committed.
+         */
+        const serviceGates = async () => {
+            const ready = listReadyGateActivations(sealed, projection);
+            const readyIds = new Set(ready.map((activation) => activation.activation_id));
+            for (const activationId of [...pendingGates.keys()]) {
+                if (!readyIds.has(activationId))
+                    pendingGates.delete(activationId);
+            }
+            for (const activation of ready) {
+                if (pendingGates.has(activation.activation_id))
+                    continue;
+                const node = sealed.nodes.find((candidate) => candidate.id === activation.node_id);
+                if (node === undefined || node.kind !== "gate") {
+                    throw new Error(`ready gate activation ${activation.activation_id} is not a gate node`);
+                }
+                const prompter = options.gatePrompter;
+                if (prompter === undefined) {
+                    throw new Error(`gate node ${node.id} requires a gatePrompter`);
+                }
+                const request = {
+                    run_id: runId,
+                    node_id: node.id,
+                    activation_id: activation.activation_id,
+                    title: node.title,
+                    gate: node.gate,
+                    timeout_ms: node.timeout_ms,
+                    escalate: node.escalate,
+                };
+                prompter.open(request, now());
+                pendingGates.set(activation.activation_id, {
+                    request,
+                    prompter,
+                    pollMs: options.gatePollIntervalMs ?? node.poll_interval_ms,
+                    nextPollAt: now(),
+                });
+            }
+            for (const [activationId, pending] of pendingGates) {
+                const at = now();
+                if (at < pending.nextPollAt)
+                    continue;
+                pending.nextPollAt = at + pending.pollMs;
+                const outcome = pending.prompter.poll(pending.request, at);
+                if (outcome !== null) {
+                    await commitGateResult(activationId, pending, outcome);
+                    return true;
+                }
+            }
+            return false;
+        };
+        /** Sleeps until an inflight execution settles or the next human-ask or gate poll tick. */
         const waitForWork = async () => {
-            const tick = pendingAsks.size > 0 ? sleepCancelable(askPollIntervalMs) : undefined;
+            const pollMs = [
+                ...(pendingAsks.size > 0 ? [askPollIntervalMs] : []),
+                ...[...pendingGates.values()].map((pending) => pending.pollMs),
+            ];
+            const tick = pollMs.length > 0 ? sleepCancelable(Math.min(...pollMs)) : undefined;
             try {
                 await Promise.race([
                     ...inflight.map((entry) => entry.promise),
@@ -972,24 +1101,34 @@ export async function runGraph(sealed, options) {
             if (await serviceHumanAsks()) {
                 continue;
             }
+            if (await serviceGates()) {
+                continue;
+            }
             // Wait for an inflight execution to settle or a human-ask poll tick,
             // then drain all settled entries (several may complete together).
-            if (inflight.length > 0 || pendingAsks.size > 0) {
+            if (inflight.length > 0 || pendingAsks.size > 0 || pendingGates.size > 0) {
+                // Nothing is committed yet and nothing has run: mark the initial snapshot so a rerun may resume it
+                // (see the empty-history check). A run that only waits on gates is marked even without suspension, so an
+                // interrupted gate wait keeps its run_id and the time already waited; a human-ask wait is marked only when
+                // the run suspends.
+                const gatesOnlyWait = pendingAsks.size === 0 && pendingGates.size > 0;
+                if (inflight.length === 0 &&
+                    nextSeq === 0 &&
+                    !markHeld &&
+                    (options.suspendWhenBlocked === true || gatesOnlyWait)) {
+                    await store.save({
+                        schema_version: 1,
+                        descriptor_hash: stored.descriptor_hash,
+                        run_id: stored.run_id,
+                        revision_id: stored.revision_id,
+                        epoch,
+                        saved_at_seq: -1,
+                        suspended_before_first_commit: true,
+                        projection,
+                    }, () => fence.assertEpoch(epoch));
+                    markHeld = true;
+                }
                 if (inflight.length === 0 && options.suspendWhenBlocked === true) {
-                    if (nextSeq === 0) {
-                        // Nothing is committed yet and nothing has run: mark the initial
-                        // snapshot so a rerun may resume it (see the empty-history check).
-                        await store.save({
-                            schema_version: 1,
-                            descriptor_hash: stored.descriptor_hash,
-                            run_id: stored.run_id,
-                            revision_id: stored.revision_id,
-                            epoch,
-                            saved_at_seq: -1,
-                            suspended_before_first_commit: true,
-                            projection,
-                        }, () => fence.assertEpoch(epoch));
-                    }
                     terminalResult = {
                         terminal: "suspended",
                         run_id: runId,
@@ -997,7 +1136,12 @@ export async function runGraph(sealed, options) {
                         epoch,
                         exit_code: EXIT_CODES.SUSPENDED,
                     };
-                    terminalSummary = "waiting for human answers";
+                    terminalSummary =
+                        pendingAsks.size > 0 && pendingGates.size > 0
+                            ? "waiting for human answers and gates"
+                            : pendingGates.size > 0
+                                ? "waiting for gates"
+                                : "waiting for human answers";
                     break;
                 }
                 await waitForWork();

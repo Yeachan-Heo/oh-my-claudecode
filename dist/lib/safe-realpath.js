@@ -8,8 +8,9 @@ import { basename, dirname, join, resolve } from "path";
  */
 export function safeRealpath(p, options = {}) {
     const strict = options.strict === true;
+    const realpath = options.native === true ? realpathSync.native : realpathSync;
     try {
-        return realpathSync(p);
+        return realpath(p);
     }
     catch (err) {
         if (strict && errorCode(err) !== "ENOENT")
@@ -24,7 +25,7 @@ export function safeRealpath(p, options = {}) {
             current = parent;
         }
         try {
-            return join(realpathSync(current), ...segments);
+            return join(realpath(current), ...segments);
         }
         catch (fallbackErr) {
             if (strict)

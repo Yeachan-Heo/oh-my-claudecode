@@ -20,6 +20,10 @@ export interface PhaseableTask {
  * 7. All tasks failed (including permanentlyFailed) AND retries exhausted → 'failed'
  * 8. All completed AND zero permanentlyFailed → 'completed'
  * 9. Fallback → 'executing'
+ *
+ * With OMC_TEAM_PHASE_STRICT_FAILURES=1, rules 6 and 7 use the strict failure
+ * rules: a permanentlyFailed task never has retries left, and rule 7 applies
+ * whenever nothing is pending or in progress and no failed task has retries left.
  */
 export declare function inferPhase(tasks: PhaseableTask[]): TeamPhase;
 /**

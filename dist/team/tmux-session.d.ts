@@ -6,6 +6,7 @@ import { type ProcessIdentityObservation } from "./team-owner-epoch.js";
 import { detectPaneTrustPromptKind, paneHasActiveTask, paneHasTrustPrompt, paneLooksReady, type PaneTrustPromptKind } from "./pane-readiness.js";
 export { detectPaneTrustPromptKind, paneHasActiveTask, paneHasTrustPrompt, paneLooksReady, type PaneTrustPromptKind, };
 import { type WorkerLaunchAttempt, type WorkerLaunchContext } from "./worker-launch-ack.js";
+import type { WorkerBinaryAttestation } from "./binary-attestation.js";
 import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 export type TmuxServerIdentityObservation = "matching" | "dead" | "unknown";
 export interface TmuxServerIdentityDependencies {
@@ -30,6 +31,12 @@ export declare function privateTmuxSocketDirectory(): string;
  * mistaken for this invocation.
  */
 export declare function buildPrivateTmuxSocketPath(): string;
+/**
+ * Escape `#` in a value that tmux format-expands itself (for example the
+ * `-c` start directory of new-window, split-window and new-session, or the
+ * `-T` title of select-pane). Literal arguments are not format-expanded and must not be escaped.
+ */
+export declare function tmuxFormatEscape(value: string): string;
 /**
  * @internal Exported for testing only.
  */
@@ -221,6 +228,8 @@ export interface WorkerPaneConfig {
     launchStateCwd?: string;
     launchContext?: WorkerLaunchContext;
     launchAttempt?: WorkerLaunchAttempt;
+    /** Current-launch binary attestation, present when OMC_WORKER_BINARY_ATTEST is on. */
+    binaryAttestation?: WorkerBinaryAttestation;
     /** Captured tmux server binding for owned pane delivery. */
     tmuxServerIdentity?: TmuxServerIdentity;
 }
@@ -261,7 +270,7 @@ export interface WorkerPaneShell {
     envFile: string | null;
 }
 export declare function workerPaneShellCommand(): WorkerPaneShell;
-export declare function buildWorkerStartCommand(config: WorkerPaneConfig): string;
+export declare function buildWorkerStartCommand(config: WorkerPaneConfig, authorityDigest?: string): string;
 /** Validate tmux is available. Throws with install instructions if not. */
 export declare function validateTmux(hasTmuxContext?: boolean): void;
 /** Sanitize name to prevent tmux command injection (alphanum + hyphen only) */
@@ -442,15 +451,6 @@ export declare function capturePaneProcessTree(identity: TmuxServerIdentity, pan
  * runs.
  */
 export declare function terminatePaneProcessTree(tree: PaneProcessTree | null, dependencies?: PaneProcessTreeDependencies): Promise<void>;
-/**
- * Opt-in (`OMC_TEAM_KILL_PANE_TREE=1`): before a tmux pane is killed, terminate
- * every descendant process of the pane's root process (see
- * `capturePaneProcessTree` and `terminatePaneProcessTree`). Callers that end
- * the pane's provider first take the capture before that step and terminate
- * after it, because a descendant that left the provider's process group is no
- * longer below the pane's root once the provider is gone.
- */
-export declare function killWorkerPaneProcessTree(identity: TmuxServerIdentity, paneId: string, dependencies?: PaneProcessTreeDependencies): Promise<void>;
 export declare function killOwnedWorkerPane(ownership: WorkerPaneOwnership): Promise<void>;
 export interface WaitForPaneReadyOptions {
     timeoutMs?: number;
@@ -578,4 +578,8 @@ export declare function observeTeamSessionTargetPresence(args: {
 export declare function killTeamSession(sessionName: string, workerPaneIds?: string[], leaderPaneId?: string, options?: {
     sessionMode?: TeamSessionMode;
     tmuxServerIdentity?: TmuxServerIdentity;
+    /** True only when this run created the dedicated window itself. */
+    windowCreatedByCaller?: boolean;
+    /** Native `#{window_id}` recorded when this run created the window. */
+    createdWindowId?: string;
 }): Promise<boolean>;

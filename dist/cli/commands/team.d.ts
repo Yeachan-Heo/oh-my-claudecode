@@ -17,11 +17,6 @@ export interface DecompositionPlan {
     }>;
 }
 /**
- * Count atomic parallelization signals in a task string.
- * Returns true when the task should NOT be decomposed (it's already atomic or tightly coupled).
- */
-export declare function hasAtomicParallelizationSignals(task: string, _size: string): boolean;
-/**
  * Resolve the effective worker count fanout limit for decomposed tasks.
  * Caps worker count to the number of discovered subtasks when decomposition produces fewer items.
  */
@@ -53,16 +48,12 @@ export interface ParsedTeamArgs {
     autoMerge: boolean;
     explicitWorkerSpec: boolean;
     noDecompose: boolean;
+    /** Print the startup preview without starting workers or writing team state. */
+    dryRun: boolean;
 }
 export declare function assertTeamSpawnAllowed(cwd: string, env?: NodeJS.ProcessEnv): Promise<void>;
 /** @internal Exported for testing */
 export declare function parseTeamArgs(tokens: string[], defaultAgentType?: string): ParsedTeamArgs;
-export declare function buildStartupTasks(parsed: ParsedTeamArgs): Array<{
-    subject: string;
-    description: string;
-    owner?: string;
-    delegation?: TeamTaskDelegationPlan;
-}>;
 export interface TeamLaunchTask {
     subject: string;
     description: string;

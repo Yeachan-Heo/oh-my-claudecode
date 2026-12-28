@@ -22,8 +22,9 @@ const LEGACY_STAGE_KEYS = {
     codeReview: "omc-review",
 };
 // Retired skill names documented in docs/MIGRATION.md and src/alias-retirement.
-const RETIRED_SKILL_REPLACEMENTS = {
+export const RETIRED_SKILL_REPLACEMENTS = {
     pipeline: "execute",
+    ultrawork: "execute",
     ultraqa: "verify",
     "merge-readiness": "omc-review",
     "deep-dive": "research",

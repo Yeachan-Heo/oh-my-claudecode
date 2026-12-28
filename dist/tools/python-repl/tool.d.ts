@@ -27,16 +27,16 @@ export declare const pythonReplSchema: z.ZodObject<{
     queueTimeout: z.ZodDefault<z.ZodNumber>;
     projectDir: z.ZodOptional<z.ZodString>;
 }, "strip", z.ZodTypeAny, {
-    action: "execute" | "interrupt" | "reset" | "get_state";
     researchSessionID: string;
+    action: "execute" | "interrupt" | "reset" | "get_state";
     executionTimeout: number;
     queueTimeout: number;
     code?: string | undefined;
     executionLabel?: string | undefined;
     projectDir?: string | undefined;
 }, {
-    action: "execute" | "interrupt" | "reset" | "get_state";
     researchSessionID: string;
+    action: "execute" | "interrupt" | "reset" | "get_state";
     code?: string | undefined;
     executionLabel?: string | undefined;
     executionTimeout?: number | undefined;

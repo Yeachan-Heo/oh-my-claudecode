@@ -1,4 +1,5 @@
 import { type WorkerLaunchAttempt } from './worker-launch-ack.js';
+import { type WorkerBinaryAttestation } from './binary-attestation.js';
 export interface RecoveryActivationGate {
     recoveryId: string;
     workerName: string;
@@ -9,6 +10,10 @@ export interface RecoveryActivationGate {
     runPath: string;
     launchAttempt?: WorkerLaunchAttempt;
     providerArgv: string[];
+    agentType?: string;
+    binaryAttestation?: WorkerBinaryAttestation;
+    /** Set when the owner had OMC_WORKER_BINARY_ATTEST on: a missing binaryAttestation then refuses the spawn. */
+    attestationRequired?: boolean;
     cwd: string;
     env?: NodeJS.ProcessEnv;
     pollIntervalMs?: number;
@@ -18,6 +23,9 @@ export type RecoveryActivationGateResult = {
     outcome: 'ran';
     exitCode: number | null;
     signal: NodeJS.Signals | null;
+} | {
+    outcome: 'binary_attestation_failed';
+    error: string;
 } | {
     outcome: 'activation_timeout' | 'run_timeout' | 'invalid_provider_argv' | 'provider_spawn_failed' | 'provider_cleanup_unverified' | 'superseded';
 };

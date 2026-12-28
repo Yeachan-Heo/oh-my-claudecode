@@ -7,6 +7,8 @@
  * - Support for 25+ programming languages
  */
 import { z } from "zod";
+export { enclosingSymbols } from "../features/enclosing-symbol/index.js";
+export { codegraphExecutable, runCodegraphCli } from "./codegraph-tools.js";
 export declare const AST_GREP_RECOVERY_GUIDANCE: string;
 export declare function getSgModule(): Promise<typeof import("@ast-grep/napi") | null>;
 /**
@@ -44,10 +46,23 @@ export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
  * Map file extensions to ast-grep language identifiers
  */
 export declare const EXT_TO_LANG: Record<string, string>;
+/** A bound on a directory walk: it stops at the deadline (ms since the epoch) or after maxEntries entries. `seen` counts across calls that share the object. */
+export interface WalkLimit {
+    deadline: number;
+    maxEntries: number;
+    seen: number;
+    /** Set when the walk stopped at the limit, so the listing is incomplete. */
+    stopped?: boolean;
+}
 /**
  * Get files matching the language in a directory
  */
-export declare function getFilesForLanguage(dirPath: string, language: string, maxFiles?: number): string[];
+export declare function getFilesForLanguage(dirPath: string, language: string, maxFiles?: number, limit?: WalkLimit): string[];
+/**
+ * Get the files matching each language in a directory, in one walk. `maxFiles` caps each language. `limit` counts every entry
+ * once, so the languages share it; when it stops the walk, `limit.stopped` is set and the listing is incomplete.
+ */
+export declare function getFilesForLanguages(dirPath: string, languages: readonly string[], maxFiles?: number, limit?: WalkLimit): Map<string, string[]>;
 /**
  * AST Grep Search Tool - Find code patterns using AST matching
  */

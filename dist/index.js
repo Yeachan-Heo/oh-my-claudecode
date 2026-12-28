@@ -16,7 +16,7 @@ import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
-import { omcToolsServer, getOmcToolNames } from './mcp/omc-tools-server.js';
+import { getOmcToolsServerForWorkingDirectory, getPreApprovableOmcToolNames } from './mcp/omc-tools-server.js';
 import { createMagicKeywordProcessor, detectMagicKeywords } from './features/magic-keywords.js';
 import { continuationSystemPromptAddition } from './features/continuation-enforcement.js';
 import { appendSkininthegamebrosGuidance } from './agents/skininthegamebros-guidance.js';
@@ -24,7 +24,7 @@ import { createBackgroundTaskManager, shouldRunInBackground as shouldRunInBackgr
 export { loadConfig, getAgentDefinitions, omcSystemPrompt };
 export { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
 export { lspTools, astTools, allCustomTools } from './tools/index.js';
-export { omcToolsServer, omcToolNames, getOmcToolNames } from './mcp/omc-tools-server.js';
+export { createOmcToolsServer, omcToolsServer, omcToolNames, getOmcToolNames } from './mcp/omc-tools-server.js';
 export { createMagicKeywordProcessor, detectMagicKeywords } from './features/magic-keywords.js';
 export { createBackgroundTaskManager, shouldRunInBackground, getBackgroundTaskGuidance, DEFAULT_MAX_BACKGROUND_TASKS, LONG_RUNNING_PATTERNS, BLOCKING_PATTERNS } from './features/background-tasks.js';
 export { 
@@ -135,11 +135,14 @@ export function createOmcSession(options) {
     for (const serverName of Object.keys(externalMcpServers)) {
         allowedTools.push(`mcp__${serverName}__*`);
     }
-    // Add OMC custom tools in MCP format (LSP, AST, python_repl)
-    const omcTools = getOmcToolNames({
+    // Add OMC custom tools in MCP format (LSP, AST, python_repl). The desktop tools are left out: desktop_act clicks and types,
+    // so a session does not pre-approve it, even with OMC_DESKTOP=1. Tools the host must confirm on every call (the external
+    // memory forget, memory_feedback) are left out for the same reason.
+    const omcTools = getPreApprovableOmcToolNames({
         includeLsp: config.features?.lspTools !== false,
         includeAst: config.features?.astTools !== false,
-        includePython: true
+        includePython: true,
+        includeDesktop: false,
     });
     allowedTools.push(...omcTools);
     // Create magic keyword processor
@@ -152,6 +155,9 @@ export function createOmcSession(options) {
     };
     // Create background task manager
     const backgroundTaskManager = createBackgroundTaskManager(state, config);
+    // Every session binds its captured working directory into its tool server, including the default directory, so a
+    // later process.chdir() cannot redirect tools such as github_view to another repository.
+    const sessionToolsServer = getOmcToolsServerForWorkingDirectory(workingDirectory);
     return {
         queryOptions: {
             options: {
@@ -160,7 +166,7 @@ export function createOmcSession(options) {
                 agents,
                 mcpServers: {
                     ...toSdkMcpFormat(externalMcpServers),
-                    't': omcToolsServer
+                    't': sessionToolsServer
                 },
                 allowedTools,
                 permissionMode: 'acceptEdits'

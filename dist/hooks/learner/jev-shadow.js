@@ -12,6 +12,9 @@
  */
 import { detectExtractableMoment } from './detector.js';
 import { noulAnswerIsYes, recordJudgment } from '../jev/index.js';
+// The user's message is sent and logged up to this many characters. The point's own excerpt default (for the assistant message) is larger,
+// and would send far more of the user's prompt than this advisory needs.
+const USER_MESSAGE_CHARS = 200;
 /**
  * Record the shadow comparison for one assistant message and return the
  * detection (twin in shadow/off mode, Jev-mapped in active mode). With no
@@ -24,7 +27,7 @@ export function recordLearnerExtractionShadow(assistantMessage, userMessage, fet
     return recordJudgment('learner-extraction', {
         state: {
             assistant_message: assistantMessage,
-            user_message: userMessage ?? null,
+            user_message: userMessage?.slice(0, USER_MESSAGE_CHARS) ?? null,
             source: 'learner-detection',
         },
         twin: () => detectExtractableMoment(assistantMessage, userMessage),

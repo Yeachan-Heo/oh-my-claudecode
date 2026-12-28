@@ -14,8 +14,8 @@ function readJson(path) {
         return null;
     }
 }
-function isTerminalCanonicalPhase(phase) {
-    return phase === 'completed' || phase === 'failed';
+function isTerminalCanonicalPhase(stage) {
+    return stage === 'complete' || stage === 'failed' || stage === 'cancelled';
 }
 function mapCanonicalPhaseToStage(phase) {
     switch (phase) {
@@ -64,6 +64,8 @@ export function readCanonicalTeamStateCandidate(directory, sessionId) {
     const entries = readdirSync(teamRoot, { withFileTypes: true })
         .filter((entry) => entry.isDirectory())
         .sort((a, b) => a.name.localeCompare(b.name));
+    // A live team wins; the first terminal team is kept only as a fallback.
+    let terminal = null;
     for (const entry of entries) {
         const teamName = safeString(entry.name);
         if (!teamName)
@@ -83,9 +85,12 @@ export function readCanonicalTeamStateCandidate(directory, sessionId) {
         const task = safeString(manifest.task) || teamName;
         const startedAt = safeString(manifest.created_at);
         const updatedAt = safeString(phaseState.updated_at);
-        return buildCandidate(teamName, ownerSessionId, stage, task, safeString(manifest.leader_cwd) || undefined, safeString(manifest.team_state_root) || undefined, startedAt || undefined, updatedAt || undefined);
+        const candidate = buildCandidate(teamName, ownerSessionId, stage, task, safeString(manifest.leader_cwd) || undefined, safeString(manifest.team_state_root) || undefined, startedAt || undefined, updatedAt || undefined);
+        if (!canonicalTeamStateIsTerminal(candidate))
+            return candidate;
+        terminal ??= candidate;
     }
-    return null;
+    return terminal;
 }
 export function canonicalTeamStateIsTerminal(candidate) {
     return !candidate ? false : isTerminalCanonicalPhase(candidate.stage);

@@ -16,7 +16,7 @@
  * directories both exist passes keyCheckedWarning before it is printed.
  */
 import { colors } from '../utils/formatting.js';
-import { parseJevConfig } from '../../hooks/jev/config.js';
+import { endpointProfileText, parseJevConfig } from '../../hooks/jev/config.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { serializeQuestions } from '../../hooks/jev/client.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
@@ -57,6 +57,9 @@ function endpointProblem(endpoint, shown) {
 }
 function keyCheck(config, env) {
     const loopback = isLoopbackJevEndpoint(config.endpoint);
+    if (config.endpointProfileReason) {
+        return { id: 'key', status: 'warn', message: `endpoint profile not used: ${endpointProfileText(config.endpointProfileReason)}; no Jev request can be sent` };
+    }
     if (config.apiKey === null) {
         if (loopback)
             return { id: 'key', status: 'ok', message: 'no key needed: the endpoint is a loopback address' };
@@ -69,6 +72,9 @@ function keyCheck(config, env) {
     }
     if (config.apiKey.trim() === '') {
         return { id: 'key', status: 'warn', message: 'TYPESAFE_API_KEY is set but blank' };
+    }
+    if (config.endpointProfile) {
+        return { id: 'key', status: 'ok', message: `the key of endpoint profile ${config.endpointProfile} is set (value not shown)` };
     }
     return { id: 'key', status: 'ok', message: 'TYPESAFE_API_KEY is set (value not shown)' };
 }

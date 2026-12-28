@@ -25,3 +25,10 @@ export declare const repoMapTool: {
         }[];
     }>;
 };
+/** The background refresh: maps the folder with the listing bounded by REFRESH_LIST_MS and maxEntries (REFRESH_MAX_ENTRIES unless a test passes less). */
+export declare function refreshRepoMap(directory: string, maxEntries?: number): Promise<{
+    content: {
+        type: "text";
+        text: string;
+    }[];
+}>;

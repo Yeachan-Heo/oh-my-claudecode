@@ -26,7 +26,7 @@ export interface PersistentModeResult {
      * Which mode triggered the block.
      * @deprecated 'todo-continuation' is no longer produced (the todo gate was unreachable from every entry point); the member is removed in the next major.
      */
-    mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'none';
+    mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'research-gate' | 'none';
     /** Additional metadata */
     metadata?: {
         todoCount?: number;
@@ -78,6 +78,10 @@ export declare function shouldSendIdleNotification(stateDir: string, sessionId?:
  * Record that the session-idle notification was sent at the current timestamp.
  */
 export declare function recordIdleNotificationSent(stateDir: string, sessionId?: string, repoState?: IdleNotificationRepoState | null): void;
+/**
+ * Record the repo state of an OpenClaw stop wake, without lastSentAt: the session-idle notification keeps its own cooldown.
+ */
+export declare function recordRepoStateSent(stateDir: string, sessionId?: string, repoState?: IdleNotificationRepoState | null): void;
 /**
  * Main persistent mode checker.
  * Resolves which mode (if any) should block, then applies the thinking-only

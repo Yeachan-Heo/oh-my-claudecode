@@ -348,6 +348,8 @@ export function mergeDisallowedTools(base, extra) {
 export function isPlainYamlToken(token) {
     if (/[\r\n\u0085\u2028\u2029]/.test(token))
         return false;
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ufffe\uffff]/.test(token))
+        return false;
     if (/^[-?:#&*!|>'"%@`[{\}\]]/.test(token))
         return false;
     if (/:(\s|$)/.test(token) || /\s#/.test(token))

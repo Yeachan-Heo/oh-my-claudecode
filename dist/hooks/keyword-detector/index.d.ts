@@ -39,8 +39,8 @@ export interface ExplicitWorkflowSlashInvocation {
  * Parse an explicit workflow slash invocation at the start of a prompt.
  *
  * Recognizes `/<skill>`, `/omc:<skill>`, and `/oh-my-claudecode:<skill>` for
- * the canonical workflow skill list. Code fences and inline backticks are
- * stripped first so quoted commands do not match. The trailing lookahead
+ * the canonical workflow skill list. The slash must open the raw prompt, so a
+ * leading code fence or inline backtick span does not move it to the start. The trailing lookahead
  * (whitespace, end-of-text, or punctuation) prevents file paths like
  * `/ralph-logs/foo.txt` from matching `/ralph`.
  *

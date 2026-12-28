@@ -25,7 +25,7 @@
  * are read (status: unreadable, gc: unknown), because nothing is read through it.
  */
 import { parseSealedGraphDescriptor } from "../descriptor.js";
-import { listReadyApprovalActivations, listReadyHumanAskActivations } from "../scheduler.js";
+import { listReadyApprovalActivations, listReadyGateActivations, listReadyHumanAskActivations, } from "../scheduler.js";
 import { parseJournalText } from "./journal.js";
 import { foldJournalRecords, idleOutcome, initialRunProjection } from "./runner.js";
 import { parseStoredEnvelope, sameSnapshotBinding } from "./store.js";
@@ -110,6 +110,7 @@ export function classifyRunFiles(runId, files, epochCeiling = Number.MAX_SAFE_IN
         records,
         approvalPending: state === "in_progress" &&
             (listReadyApprovalActivations(descriptor, projection).length > 0 ||
-                listReadyHumanAskActivations(descriptor, projection).length > 0),
+                listReadyHumanAskActivations(descriptor, projection).length > 0 ||
+                listReadyGateActivations(descriptor, projection).length > 0),
     };
 }

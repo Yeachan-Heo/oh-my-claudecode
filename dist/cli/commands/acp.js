@@ -1,16 +1,18 @@
 /**
- * `omc acp` - ACP client for external coding agents. Off unless OMC_ACP=1.
+ * `omc acp` - ACP client for external coding agents (off unless OMC_ACP=1), and `omc acp agent`,
+ * which serves OMC to an editor (off unless OMC_ACP_AGENT=1).
  *
  * Thin CLI adapter: the protocol lives in src/acp/.
  */
 import { resolve } from 'node:path';
 import { Command } from 'commander';
+import { getRuntimePackageVersion } from '../../lib/version.js';
 import { assertAcpEnabled, loadAcpConfig, resolveAgentSpec } from '../../acp/config.js';
 import { permissionContext } from '../../acp/permissions.js';
 import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
 import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
-import { listSessions, resolveSessionTarget, saveSession, socketPathFor, touch } from '../../acp/registry.js';
+import { isPidAlive, listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
 /** Exit code of a turn that was cancelled (SIGINT convention). */
 const EXIT_CANCELLED = 130;
@@ -65,7 +67,7 @@ async function spawnTurn(alias, options) {
 }
 export function acpCommand() {
     const command = new Command('acp');
-    command.description('ACP client for external coding agents (requires OMC_ACP=1)');
+    command.description('ACP client for external coding agents (OMC_ACP=1); `agent` serves OMC to an editor (OMC_ACP_AGENT=1)');
     command
         .command('run <alias>')
         .description('Run one prompt on a configured ACP agent and print the reply')
@@ -94,6 +96,20 @@ export function acpCommand() {
         console.log(JSON.stringify(resolveSessionTarget(options.cwd, target), null, 2));
     });
     command
+        .command('agent')
+        .description('Serve OMC to an editor over ACP on stdio (requires OMC_ACP_AGENT=1)')
+        .option('--status', 'Print the ACP status envelope and exit')
+        .option('--check', 'Check the SDK, the claude binary on PATH and the login, then exit')
+        .option('--json', 'Print --status or --check as JSON')
+        .option('--profile <name>', 'Model profile of the sessions: its main model, permissionMode and role')
+        .option('--graph <file>', 'Graph descriptor (JSON): each prompt runs it once and answers with the output of its last node')
+        .version(getRuntimePackageVersion(), '-V, --version', 'Print the OMC version and exit')
+        .action(async (options) => {
+        // Loaded here, not at the top: the SDK and the session factory must not load for every omc command.
+        const { runAcpAgentCommand } = await import('../../acp/agent/command.js');
+        await runAcpAgentCommand(options);
+    });
+    command
         .command('sessions')
         .description('List the runs and sessions of the project, most recent first')
         .option('--cwd <dir>', 'Project directory', process.cwd())
@@ -111,7 +127,7 @@ export function acpCommand() {
         .action(async (target, options) => {
         assertAcpEnabled();
         const record = resolveSessionTarget(options.cwd, target);
-        await sendControl(socketPathFor(options.cwd, record.id), { op: 'steer', text: options.message }, record.id);
+        await sendControl(record.controlEndpoint, { op: 'steer', text: options.message }, record.id);
         console.log(`queued for ${record.id}`);
     });
     command
@@ -121,7 +137,7 @@ export function acpCommand() {
         .action(async (target, options) => {
         assertAcpEnabled();
         const record = resolveSessionTarget(options.cwd, target);
-        await sendControl(socketPathFor(options.cwd, record.id), { op: 'cancel' }, record.id);
+        await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id);
         console.log(`cancel sent to ${record.id}`);
     });
     command
@@ -134,7 +150,18 @@ export function acpCommand() {
         // Closed first: the turn that ends after the cancel keeps the record closed.
         saveSession(touch({ ...record, status: 'closed' }));
         if (record.status === 'running' && record.mode === 'session') {
-            await sendControl(socketPathFor(options.cwd, record.id), { op: 'cancel' }, record.id).catch(() => undefined);
+            try {
+                await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id);
+            }
+            catch (error) {
+                // No endpoint (a turn started by an older omc) or no listener: if the owner still runs, the turn is still running.
+                if (record.ownerPid !== undefined && isPidAlive(record.ownerPid)) {
+                    const reason = error instanceof Error ? error.message : String(error);
+                    console.error(`${record.id} is closed, but its running turn (pid ${record.ownerPid}) did not take the cancel: ${reason}`);
+                    process.exitCode = 1;
+                    return;
+                }
+            }
         }
         console.log(`closed ${record.id}`);
     });

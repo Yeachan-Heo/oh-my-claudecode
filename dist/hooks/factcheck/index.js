@@ -81,7 +81,7 @@ export function runChecks(claims, mode, policy, runtimeCwd) {
         }
     }
     // H/C. Path checks
-    mismatches.push(...checkPaths(claims, policy));
+    mismatches.push(...checkPaths(claims, policy, runtimeCwd));
     // H. Command checks
     mismatches.push(...checkCommands(claims, policy));
     // CWD parity
