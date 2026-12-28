@@ -320,6 +320,7 @@ function commandStart(words) {
 
 // Checks one simple command: its words in order, from the command word (see commandStart).
 function checkWords(tokens, src, ctx, out, depth) {
+  ctx.checkTime();
   const words = tokens.map((token) => valueOf(token, src));
   const { index: i, split } = commandStart(words);
   if (split) {
@@ -367,6 +368,7 @@ function scanArgs(rest, ctx, out) {
     return;
   }
   for (let k = 0; k < rest.length; k += 1) {
+    ctx.checkTime();
     if (rest[k].unknown) continue;
     const name = executableName(rest[k].text);
     if (name === 'git') checkGit(rest.slice(k + 1), ctx, out, true);
@@ -417,8 +419,10 @@ function scanText(text, ctx, out, depth) {
   for (const doc of parsed.heredocs) if (!doc.quoted && doc.parts) walkParts(doc.parts, visit);
 }
 
-// The reason a command is refused under the PR flow, or null when every part of it is allowed.
-export function prFlowViolation(command, ctx) {
+// The reason a command is refused under the PR flow, or null when every part of it is allowed. checkTime is called for each command read; it throws when
+// the time to read is over.
+export function prFlowViolation(command, context, checkTime = () => {}) {
+  const ctx = { ...context, checkTime };
   // A first pass finds whether the command changes the directory or the repository anywhere in it: a push after such a change does not
   // run in the hook's directory. The second pass checks the pushes with that known.
   const found = { branchMoved: false, allowedPushes: 0, redirected: false };

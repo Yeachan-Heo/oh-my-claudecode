@@ -111,11 +111,25 @@ const MAX_SCAN_WORK = 10_000_000;
 // The cap on the characters of texts and inherited variables that the second detector serializes: a line with many nested texts and many variables
 // carries every variable into every text, and the hook runner lets a guard that runs past its time limit through.
 const MAX_INHERITED_WORK = 50_000_000;
+// The time to read one command. The hook runner lets a guard that runs past its limit through, so a guard that cannot read the command in time gives it
+// a label (TOO_SLOW_LABEL) instead. The runner's own limit (hookDeadline) comes first, less the time to copy the work tree.
+const READ_LIMIT_MS = 12_000;
+const COPY_MS = 4_000;
+const ANSWER_MS = 1_000;
+const TOO_SLOW_LABEL = 'text that takes too long to inspect';
+// When the hook must have its answer. Set by main from the deadline the runner gives (OMC_HOOK_DEADLINE_MS); a module that imports the guard has no runner.
+let hookDeadline = Infinity;
 let activeBudget = null;
+// Every budget of one reading ends at the deadline of the first.
 function freshBudget() {
-  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map() };
+  const deadline = activeBudget?.deadline ?? Math.min(Date.now() + READ_LIMIT_MS, hookDeadline - COPY_MS);
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map(), deadline };
 }
-// The budget of the reads that collect assignments ahead of the scan (handlerAssignments, writesConfigSource). One scan shares it: each level of a nested
+// Ends a reading that is past its deadline. Called for each command and each assignment read.
+function checkTime() {
+  if (activeBudget !== null && Date.now() > activeBudget.deadline) throw new RangeError(TOO_SLOW_LABEL);
+}
+// The budget of the reads that collect assignments ahead of the scan (inShellAssignments, writesConfigSource). One scan shares it: each level of a nested
 // text reads the levels below it, so a budget per level would let a long eval chain outlast the hook's time limit. Past it, those reads assume the worst.
 function collectorBudget() {
   if (activeBudget === null) return freshBudget();
@@ -484,6 +498,7 @@ export function normalizePowerShell(command, depth = 0, argumentPosition = false
     else parts.push(part);
   }
   return parts.map((part, index) => {
+    checkTime();
     const value = normalizePart(part, parts[index - 1], parts[index + 1]);
     if (part.kind !== 'code') {
       if (legacy && argumentPosition && (value === "''" || value === '""')) return '';
@@ -772,6 +787,7 @@ const isAssignment = (word) =>
   (word.length > 512 ? /^[A-Za-z_][A-Za-z0-9_]*(\[|\+?=)/ : /^[A-Za-z_][A-Za-z0-9_]*(\[[\s\S]*\])?\+?=/).test(word);
 // A NAME=value, NAME+=value or NAME[i]=value word (isAssignment) read as the name it sets and its value. The name of an append has no '+'; `append` tells it apart.
 function assignmentOf(word) {
+  checkTime();
   const eq = word.indexOf('=');
   const append = word[eq - 1] === '+';
   return { name: word.slice(0, append ? eq - 1 : eq), value: word.slice(eq + 1), append };
@@ -857,6 +873,7 @@ function skipRunnerOptions(tokens, from) {
 
 // The default {} is always a replace string: under xargs, a word with it is the input.
 function commandStart(tokens) {
+  checkTime();
   let index = skipPrefix(tokens, 0);
 
   let xargs = false;
@@ -1176,7 +1193,7 @@ function configKeys(assigned) {
 // word of export, declare, typeset, local or readonly, and every word of a command with no command word. A NAME=value word after the command word is its
 // argument: grep -rn GIT_CONFIG_KEY_0=core.hooksPath docs assigns nothing.
 function assigningWords(words) {
-  if (SHELL_ASSIGNING.has(words[0])) return words.filter(isAssignment);
+  if (SHELL_ASSIGNING.has(inShellCommandWord(words))) return words.filter(isAssignment);
   const command = commandStart(words);
   return (command === null ? words : words.slice(0, command.index)).filter(isAssignment);
 }
@@ -1205,11 +1222,11 @@ function assignedValues(commands, inherited = new Map()) {
       add(name, append ? UNDECODED + value : value);
     }
   }
-  // Whether a handler ran before the git command is not known, so its value is stored as unknown, like an append. The values it names are kept as well:
+  // Whether such a text ran before the git command is not known, so its value is stored as unknown (UNDECODED, or MAY_BE_SET for an eval text). The values it names are kept as well:
   // the delivery check reads them for the program a variable may hold (programReadings).
-  for (const { name, value } of handlerAssignments(commands)) {
-    add(name, UNDECODED);
-    add(name, value);
+  for (const { name, value, append, inEval } of inShellAssignments(commands)) {
+    add(name, inEval ? MAY_BE_SET : UNDECODED);
+    add(name, append ? UNDECODED + value : value);
   }
   if (writesConfigSource(commands)) add(CONFIG_WRITTEN, '');
   // The same assignment read twice (the words of a command, and again through the inherited assignments that hold them) is one value.
@@ -1221,34 +1238,44 @@ function assignedValues(commands, inherited = new Map()) {
   return assigned;
 }
 
-// The assignments of a trap action. A DEBUG action runs before each command after it, and a signal can arrive at any time. An EXIT action runs last,
-// but its own commands and every other handler read what it assigns, so it counts as well. A here-document body is data, unless the action sources it.
-function handlerAssignments(commands) {
+// The assignments of the trap and eval texts of the commands: both run in this shell. A DEBUG action runs before each command after it, and a signal can
+// arrive at any time. An EXIT action runs last, but its own commands and every other handler read what it assigns, so it counts as well. A here-document
+// body is data, unless the text sources it.
+function inShellAssignments(commands) {
   const previousBudget = activeBudget;
   activeBudget = collectorBudget();
   try {
-    return handlerAssignmentsAt(commands, 0, false);
+    return inShellAssignmentsAt(commands, 0, 'line');
   } finally {
     activeBudget = previousBudget;
   }
 }
 
-// In an action every NAME=value word counts, wherever it stands: a group, a function or a condition can hold the export or eval that assigns it.
-// An action can set another trap or run eval, and an eval can set a trap, so those texts are read as well, under the budget of this check. Past the budget or the
-// depth limit every NAME=value of the text counts: that may only add assignments.
-function handlerAssignmentsAt(commands, depth, handler) {
+// In a trap action every NAME=value word counts, wherever it stands: a group, a function or a condition can hold the export or eval that assigns it. In an
+// eval text the assigning words count (assigningWords), unless the eval is in a text that a child process runs (bash -c).
+// Such a text can set another trap or run another eval, so those texts are read as well, under the budget of this check. Past the budget or the depth limit
+// every NAME=value of the text counts, once as written and once as an append, since the value may be cut at a quote: that may only add assignments.
+// reading: what the commands are part of, 'line', 'action' (a trap action), 'eval' or 'child'.
+function inShellAssignmentsAt(commands, depth, reading) {
   return commands.flatMap((words) => {
-    const own = handler ? words.filter(isAssignment).map(assignmentOf) : [];
+    const assigning = { action: () => words.filter(isAssignment), eval: () => assigningWords(words) }[reading]?.() ?? [];
+    const own = assigning.map((word) => ({ ...assignmentOf(word), inEval: reading === 'eval' }));
     const command = commandStart(words);
     const text = command?.text;
     if (!text) return own;
     activeBudget.remaining -= text.length;
-    if (depth >= GIT_ALIAS_DEPTH || activeBudget.remaining < 0) return [...own, ...(text.match(/[A-Za-z_]\w*\+?=[^\s;&|'"\\]*/g) ?? []).map(assignmentOf)];
-    return [...own, ...handlerAssignmentsAt(actionCommands(text), depth + 1, handler || Boolean(command?.trap))];
+    if (depth >= GIT_ALIAS_DEPTH || activeBudget.remaining < 0) {
+      const found = (text.match(/[A-Za-z_]\w*\+?=[^\s;&|'"\\]*/g) ?? []).map(assignmentOf);
+      return [...own, ...found, ...found.map((assignment) => ({ ...assignment, append: true }))];
+    }
+    let inside = 'child';
+    if (reading === 'action' || command.trap) inside = 'action';
+    else if (reading !== 'child' && runsInShell(words)) inside = 'eval';
+    return [...own, ...inShellAssignmentsAt(actionCommands(text), depth + 1, inside)];
   });
 }
 
-// The commands of a trap action, without its here-document bodies. An action that sources a file may run a body in this shell (. /dev/stdin <<E), and one
+// The commands of a trap action or an eval text, without its here-document bodies. A text that sources a file may run a body in this shell (. /dev/stdin <<E), and one
 // with a tokenizer error has no reliable tokens, so their lines are all read as commands: that may only add assignments.
 function actionCommands(text) {
   const parsed = tokenizeBash(text);
@@ -1285,13 +1312,14 @@ function runsInShell(words) {
 
 // Whether a simple command sources a file: . or source is its command word, not an argument (echo source) or a name to look up (command -v source).
 function sourcesFile(words) {
-  const word = inShellCommandWord(words[0] === 'function' ? words.slice(2) : words);
+  const word = inShellCommandWord(words);
   return word === '.' || word === 'source';
 }
 
 // The command word that runs in this shell; undefined for command -v and command -V, which only print what a name is.
+// The words of a function definition before its body (function NAME) are skipped.
 function inShellCommandWord(words) {
-  let index = skipPrefix(words, 0);
+  let index = skipPrefix(words, words[0] === 'function' ? 2 : 0);
   while (words[index] === '{' || IN_SHELL_WRAPPERS.has(words[index])) {
     const wrapper = words[index];
     index += 1;
@@ -1322,6 +1350,7 @@ function writesConfigSourceAt(commands, depth, child) {
 function aliasValues(invocation, assigned) {
   const aliases = new Map();
   const define = (key, values) => {
+    checkTime();
     const match = /^alias\.(.+)$/i.exec(key);
     if (match === null) return;
     const name = match[1].toLowerCase();
@@ -1363,7 +1392,10 @@ function configParameterItems(text) {
 
 // A name a shell may change before git reads it: a $ or a backtick, or an undecoded word. The guard does not expand a name, so it cannot read it.
 const unreadableName = (name) => name.includes(UNDECODED) || /[$`]/.test(name);
-// A value the guard cannot read (an append, see assignedValues): it holds UNDECODED.
+// The mark of a variable that an eval text assigns (see assignedValues): the value in effect may be any of the values stored with it. Unlike another
+// value with UNDECODED, it does not stand for a name or a value of its own.
+const MAY_BE_SET = `${UNDECODED}\0`;
+// A value the guard cannot read (an append, or MAY_BE_SET, see assignedValues): it holds UNDECODED.
 const unknownValue = (value) => value.includes(UNDECODED);
 
 // Whether a setting that may define an alias cannot be read: a -c setting or a --config-env setting without '=' or with a name that unreadableName
@@ -1843,6 +1875,7 @@ const HOOKS_PATH_NAME = 'core.hookspath';
 // Whether a config name may be core.hooksPath (git reads a name without case). A name the guard reads in full is compared. A name a shell may change is
 // suspect when its readable start may still be core.hooksPath (core.$X, $X); a name whose readable start already differs (alias.$N) is not.
 function hooksPathName(name) {
+  if (name === MAY_BE_SET) return false;
   const end = name.split('').findIndex((c) => UNREADABLE_NAME_CHARS.has(c));
   if (end === -1) return name.toLowerCase() === HOOKS_PATH_NAME;
   return HOOKS_PATH_NAME.startsWith(name.slice(0, end).toLowerCase());
@@ -1858,6 +1891,7 @@ function hookConfigLabel(invocation, assigned) {
   }
   if (configKeys(assigned).some(([, keys]) => keys.some(hooksPathName))) return LABELS.hookConfig;
   for (const value of assigned.get('GIT_CONFIG_PARAMETERS') ?? []) {
+    if (value === MAY_BE_SET) continue;
     const items = configParameterItems(value);
     if (items === null) {
       if (/hookspath/i.test(value) || /[$`]/.test(value) || value.includes(UNDECODED)) return LABELS.hookConfig;
@@ -2858,7 +2892,17 @@ function refusedAliasExpansion(subcommand, words) {
 
 // The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows the shell texts a command runs itself (sh -c), not alias texts: an alias text the check does not read is marked 'alias' at every level (refusedAliasExpansion), and deliveryTargets refuses the call for that mark. A text
 // the parser cannot read gives none here; commandLabels reports it as an unknown label.
-export function parsedDeliveryStages(command, inherited = new Map(), out = []) {
+export function parsedDeliveryStages(command) {
+  const previousBudget = activeBudget;
+  activeBudget ??= freshBudget();
+  try {
+    return deliveryStages(command, new Map(), []);
+  } finally {
+    activeBudget = previousBudget;
+  }
+}
+
+function deliveryStages(command, inherited, out) {
   if (inheritedSpent()) {
     out.push('alias');
     return out;
@@ -2886,7 +2930,7 @@ export function parsedDeliveryStages(command, inherited = new Map(), out = []) {
       // One too large to read gets the mark of an unread alias, which the delivery check refuses.
       if (nestedCommand === null) continue;
       if (nestedCommand.includes(OVERSIZED)) out.push('alias');
-      else parsedDeliveryStages(nestedCommand, assigned, out);
+      else deliveryStages(nestedCommand, assigned, out);
     }
   }
   return out;
@@ -3679,7 +3723,7 @@ const EVALUATED_DEPTH = 8;
 // The targets of the destructive commands that evaluator runs start (see evaluatedTexts). Each text is read as a command, and a text that
 // runs another evaluator is read the same way, up to EVALUATED_DEPTH.
 function evaluatedTargets(command, directory, depth = 0) {
-  return evaluatedTexts(command, directory).flatMap((run) => {
+  return evaluatedTexts(command, directory, checkTime).flatMap((run) => {
     if (run.kind === 'unread' || depth >= EVALUATED_DEPTH) return [{ label: EVALUATED_UNREAD_LABEL, dir: directory, gitArgs: null, targetUncertain: true }];
     const dir = run.dir ?? directory;
     const text = run.shell === 'powershell' ? normalizePowerShell(run.text) : run.text;
@@ -3702,12 +3746,17 @@ async function commandVerdict(command, payload, guard, preserve) {
   // git branch -f, -M and -C refuse only when the branch they overwrite exists or cannot be checked: a new name loses nothing.
   const refusable = (found) => found.filter((target) => target.label !== LABELS.branchOverwrite || branchMayExist(target));
   let targets;
+  const prFlow = prFlowContext(process.env, directory);
+  let prFlowRead = prFlow === null;
+  // Every reading of the command ends at one deadline.
+  const previousBudget = activeBudget;
+  activeBudget = freshBudget();
   try {
     const shellCommand = isPowerShell ? normalizePowerShell(command) : command;
-    const prFlow = prFlowContext(process.env, directory);
     if (prFlow) {
-      const reason = prFlowViolation(shellCommand, prFlow);
+      const reason = prFlowViolation(shellCommand, prFlow, checkTime);
       if (reason) return { deny: `${prFlowMessage(reason)}\n` };
+      prFlowRead = true;
       activePrFlow = prFlow;
     }
     targets = refusable(destructiveCommandTargets(shellCommand, directory));
@@ -3720,8 +3769,12 @@ async function commandVerdict(command, payload, guard, preserve) {
     // A text that a PowerShell evaluator runs (Invoke-Expression, pwsh -Command, cmd /c, Start-Process) is read as a command of its own.
     if (isPowerShell) targets.push(...refusable(evaluatedTargets(command, directory)));
   } catch (error) {
-    if (!(error instanceof RangeError && error.message === TOO_DEEP_LABEL)) throw error;
-    targets = [{ label: TOO_DEEP_LABEL, dir: directory, gitArgs: null, targetUncertain: true }];
+    if (!(error instanceof RangeError && [TOO_DEEP_LABEL, TOO_SLOW_LABEL].includes(error.message))) throw error;
+    // The PR flow is enforced whatever the guard mode is, so a text it could not read is refused here.
+    if (!prFlowRead) return { deny: `${prFlowMessage(error.message)}\n` };
+    targets = [{ label: error.message, dir: directory, gitArgs: null, targetUncertain: true }];
+  } finally {
+    activeBudget = previousBudget;
   }
   if (targets.length === 0) return null;
   const { label } = targets[0];
@@ -3737,7 +3790,7 @@ async function commandVerdict(command, payload, guard, preserve) {
     return { deny: `${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}\n` };
   }
   // A push and a hook-bypass commit are never snapshotted: neither discards work. Every other destructive command of the line keeps its own copy.
-  const deadline = Date.now() + LINE_BUDGET_MS;
+  const deadline = Math.min(Date.now() + LINE_BUDGET_MS, hookDeadline);
   const snapshotted = targets.filter((target) => target.label !== LABELS.push && !HOOK_LABELS.has(target.label));
   const snapshots = preserve === 'off' ? [] : snapshotted.map((target) => snapshotTarget(target, directory, target.label === LABELS.clean, deadline));
   // The refusal names the target whose copy is incomplete, not the first target of the line (a push is never copied).
@@ -3758,6 +3811,8 @@ async function main() {
     process.exit(0);
   }
 
+  const runnerDeadline = Number(process.env.OMC_HOOK_DEADLINE_MS);
+  if (runnerDeadline > 0) hookDeadline = runnerDeadline - ANSWER_MS;
   const raw = await readStdin(3000);
   let payload = null;
   try {
