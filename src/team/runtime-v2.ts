@@ -318,7 +318,11 @@ import {
   withTaskClaimLock,
   writeAtomic,
 } from "./team-ops.js";
-import { createTaskRecord, validateTaskDependencies } from "./state/tasks.js";
+import {
+  createTaskRecord,
+  requiresDelegationComplianceEvidence,
+  validateTaskDependencies,
+} from "./state/tasks.js";
 
 function workerInstructionStateRoot(
   cwd: string,
@@ -10646,10 +10650,9 @@ async function processCliWorkerVerdictsUnderLock(
       if (cursorReviewer) {
         const cursorReviewerSkipEvidenceAllowed =
           terminalStatus === "completed" &&
-          targetTaskDelegation?.skip_allowed_reason_required === true &&
-          (targetTaskDelegation.mode === "auto" ||
-            targetTaskDelegation.mode === "required" ||
-            targetTaskDelegation.required_parallel_probe === true);
+          requiresDelegationComplianceEvidence({
+            delegation: targetTaskDelegation,
+          });
         const cursorSummary = stripCursorDelegationEvidenceMarkers(
           payload.summary,
         );

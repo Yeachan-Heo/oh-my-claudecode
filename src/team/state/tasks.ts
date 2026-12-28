@@ -295,7 +295,7 @@ function extractDelegationComplianceEvidence(
   return null;
 }
 
-function requiresDelegationComplianceEvidence(task: TeamTaskV2): boolean {
+export function requiresDelegationComplianceEvidence(task: Pick<TeamTaskV2, 'delegation'>): boolean {
   const plan = task.delegation;
   return !!plan && (plan.mode === 'auto' || plan.mode === 'required' || plan.required_parallel_probe === true);
 }
