@@ -980,7 +980,8 @@ function cacheGitTopLevel(key: string, root: string, cwd: string): void {
  */
 export function getGitTopLevel(cwd?: string): string | null {
   const effectiveCwd = cwd || process.cwd();
-  const key = canonicalizeExistingPath(effectiveCwd) ?? resolve(effectiveCwd);
+  const cwdReal = canonicalizeExistingPath(effectiveCwd);
+  const key = cwdReal ?? resolve(effectiveCwd);
   const cached = gitTopLevelCacheMap.get(key);
   if (cached) {
     if (isGitTopLevelCacheEntryValid(effectiveCwd, cached)) {
@@ -990,6 +991,10 @@ export function getGitTopLevel(cwd?: string): string | null {
     }
     gitTopLevelCacheMap.delete(key);
   }
+
+  // Without an enclosing `.git` entry the probe is never 'ok' (classifyGitShowToplevelStdout), even under GIT_DIR.
+  // probeGitTopLevel() must still run git: its callers tell git_missing and probe_failed from not_a_repository.
+  if (cwdReal !== null && findGitMetadataDir(cwdReal) === null) return null;
 
   const probe = probeGitTopLevel(effectiveCwd);
   if (probe.status !== 'ok') return null;
