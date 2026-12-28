@@ -7,7 +7,7 @@
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import * as esbuild from 'esbuild';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { browserLauncherPath } from '../adapters/browser.js';
@@ -74,7 +74,8 @@ interface Probe {
 
 // Calls that only inspect a path. Any other fs *Sync call during import (writes, opens) fails the test.
 const INSPECT_ONLY = new Set(['existsSync', 'statSync', 'lstatSync', 'accessSync', 'realpathSync']);
-// Calls that return file content. Only the bundle itself and the install's package.json may be read.
+// Calls that return file content. Only the bundle, the install's package.json and the files of the BUILD_EXTERNAL packages in the
+// repo's node_modules may be read: those packages are external to the bundle, so Node reads them from node_modules when it loads it.
 const CONTENT_READS = new Set(['readFileSync', 'readdirSync']);
 
 describe('feature-panel adapter paths', () => {
@@ -164,9 +165,16 @@ describe('feature-panel adapter paths', () => {
       expect(probe.afterImport.filter((event) => !INSPECT_ONLY.has(event.name) && !CONTENT_READS.has(event.name))).toEqual([]);
     });
 
-    it('reads no file except the bundle and the package.json of the install', () => {
+    it('reads no file except the bundle, the package.json of the install and the files of the external packages', () => {
       const reads = probe.afterImport.filter((event) => CONTENT_READS.has(event.name));
-      expect(reads.filter((event) => event.path !== bundle && event.path !== join(pkg, 'package.json'))).toEqual([]);
+      const externalDirs = BUILD_EXTERNAL.map((name) => join(REPO_ROOT, 'node_modules', name) + sep);
+      const unexpected = reads.filter(
+        (event) =>
+          event.path !== bundle &&
+          event.path !== join(pkg, 'package.json') &&
+          !externalDirs.some((dir) => event.path.startsWith(dir)),
+      );
+      expect(unexpected).toEqual([]);
     });
   });
 });

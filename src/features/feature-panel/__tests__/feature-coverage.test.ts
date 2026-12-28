@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Effect, FeatureEntry, GroupFile, SettingEntry, Switch } from '../types.js';
 import { ENTRY_FILES, type EntryFile } from './feature-names.js';
@@ -42,7 +43,7 @@ beforeAll(async () => {
   scan = scanNames(inputs);
   for (const file of scope) {
     if (missing.includes(file)) continue;
-    const module = (await import(`../entries/${file}.js`)) as { default: GroupFile };
+    const module = (await import(pathToFileURL(join(FEATURE_DIR, 'entries', `${file}.ts`)).href)) as { default: GroupFile };
     loaded.set(file, module.default);
   }
 }, 120_000);

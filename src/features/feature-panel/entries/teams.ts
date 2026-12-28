@@ -1239,6 +1239,22 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAMS_WEBHOOK_URL',
     feature: 'teams',
   },
+  {
+    kind: 'value',
+    name: 'OMC_TEAMS_APP_ID',
+    feature: 'teams',
+  },
+  {
+    kind: 'option',
+    name: 'OMC_TEAMS_REQUIRE_MENTION',
+    feature: 'teams',
+    title: 'Require a mention in Teams groups',
+    summary: 'Group messages reach the bot only when they mention it; 0 or false lets every group message in.',
+    // notifications/platforms/teams.ts teamsSettings: unset, or any value but 0 and false, requires the mention
+    switch: { kind: 'env', env: 'OMC_TEAMS_REQUIRE_MENTION', on: '1', off: '0', onAlso: ['true'], offAlso: ['false'] },
+    whenUnset: { state: 'on' },
+    effects: [],
+  },
   // team container
   {
     kind: 'value',

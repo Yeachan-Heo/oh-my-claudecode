@@ -2135,19 +2135,29 @@ export const stateClearTool: ToolDefinition<{
           };
           try { writeStateFileLocked(legacySignalPath, legacyPayload); } catch { /* best-effort */ }
         }
-        // Each session signal goes beside the state it stops. A session found under another root gets no directory in the start root.
+        // Session signals are written where the stop hook reads them: `<omc root>/state/sessions/<owner>/`.
+        // A state file in `<omc root>/state/sessions/<dir>/` is signaled under its owner's directory in the same root;
+        // any other location keeps its own directory. A session found under another root gets no directory in the start root.
         const signaledSessionDirs = new Set<string>();
         for (const candidate of broadSessionSignalCandidates) {
           if (!candidate.ownerSessionId) continue;
-          const signalDir = dirname(candidate.path);
-          if (signaledSessionDirs.has(signalDir)) continue;
-          signaledSessionDirs.add(signalDir);
-          const sessionSignalPayload = {
-            ...cancelSignalPayload,
-            ...(candidate.workflowRunId ? { target_workflow_run_id: candidate.workflowRunId } : {}),
-            target_state_sha256: createHash('sha256').update(candidate.snapshot).digest('hex'),
-          };
-          try { writeStateFileLocked(join(signalDir, 'cancel-signal-state.json'), sessionSignalPayload); } catch { /* best-effort */ }
+          try {
+            const stateDir = dirname(candidate.path);
+            const sessionsDir = dirname(stateDir);
+            let signalDir = stateDir;
+            if (basename(sessionsDir) === 'sessions' && basename(dirname(sessionsDir)) === 'state') {
+              validateSessionId(candidate.ownerSessionId);
+              signalDir = join(sessionsDir, candidate.ownerSessionId);
+            }
+            if (signaledSessionDirs.has(signalDir)) continue;
+            signaledSessionDirs.add(signalDir);
+            const sessionSignalPayload = {
+              ...cancelSignalPayload,
+              ...(candidate.workflowRunId ? { target_workflow_run_id: candidate.workflowRunId } : {}),
+              target_state_sha256: createHash('sha256').update(candidate.snapshot).digest('hex'),
+            };
+            writeStateFileLocked(join(signalDir, 'cancel-signal-state.json'), sessionSignalPayload);
+          } catch { /* best-effort */ }
         }
       }
       const runtimeCleanup = mode === 'team'

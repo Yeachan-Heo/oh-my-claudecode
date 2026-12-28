@@ -539,13 +539,14 @@ describe('state_clear on prompt prerequisites', () => {
 
   // The session lives only in the home directory, and the project has no state for it. Without a session, state_clear visits the session of
   // the home directory; the old code then took a lock in the project for it, which created the project's session directory. This one creates
-  // nothing there. The home state is removed first, so the visit is shown to have happened.
+  // nothing there. The home state is removed first, so the visit is shown to have happened. Its project_path names this project, which is what
+  // ties a home state to a project (isStateCandidateForProject); without it the state belongs to no project and is kept.
   it('creates no session directory in the project without the key, when state_clear runs without a session', async () => {
     const sb = sandbox();
     enter(sb);
     const homeState = join(sb.home, '.omc', 'state', 'sessions', SESSION, 'ralph-state.json');
     mkdirSync(dirname(homeState), { recursive: true });
-    writeFileSync(homeState, JSON.stringify({ active: true, session_id: SESSION }));
+    writeFileSync(homeState, JSON.stringify({ active: true, session_id: SESSION, project_path: sb.project }));
     const projectSession = join(sb.project, '.omc', 'state', 'sessions', SESSION);
     expect(existsSync(homeState)).toBe(true);
     expect(existsSync(projectSession)).toBe(false);
