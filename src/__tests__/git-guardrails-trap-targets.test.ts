@@ -148,6 +148,14 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(runGuard(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, dirtyRepo()).status).toBe(2);
   });
 
+  // The hook runner lets a guard that runs past its limit through, so the time matters as much as the refusal.
+  it('refuses a reset in time after a trap action that assigns one variable 100,000 times', () => {
+    const command = `trap '${'X=;'.repeat(100_000)}' USR1; git reset --hard`;
+    const started = Date.now();
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 30_000);
+
   it('never hides a discard label the same line gives without the trap', () => {
     const pairs = [
       ['git reset --hard>/dev/null', "trap 'git push' EXIT; git reset --hard>/dev/null"],

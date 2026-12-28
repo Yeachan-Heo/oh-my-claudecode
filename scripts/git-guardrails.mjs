@@ -1165,7 +1165,7 @@ function assignedValues(commands, inherited = new Map()) {
     }
   }
   // Whether a handler ran before the git command is not known, so its value is stored as unknown, like an append.
-  for (const name of handlerAssignedNames(commands)) assigned.set(name, [...(assigned.get(name) ?? []), UNDECODED]);
+  for (const name of new Set(handlerAssignedNames(commands))) assigned.set(name, [...(assigned.get(name) ?? []), UNDECODED]);
   if (writesConfigSource(commands)) assigned.set(CONFIG_WRITTEN, ['']);
   return assigned;
 }
