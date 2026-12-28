@@ -3,23 +3,25 @@
 /**
  * OMC Context Guard Hook (Stop)
  *
- * Suggests session refresh when context usage exceeds a warning threshold.
+ * Tells the user once per session when context usage reaches a warning threshold, so they can run /compact.
+ * It never blocks a stop for context.
  * This complements persistent-mode.mjs — it fires BEFORE modes like Ralph
  * or Ultrawork process the stop, providing an early warning.
  *
  * Configurable via OMC_CONTEXT_GUARD_THRESHOLD env var (default: 75%).
  * Set OMC_SKIP_HOOKS=context-guard-stop to disable this guard.
  *
- * When the context check continues and OMC_CONTENT_RULES=1, this hook also runs the content rules' Stop block
+ * When OMC_CONTENT_RULES=1, this hook also runs the content rules' Stop block
  * (final-text rules, scripts/lib/content-rules.mjs). The skip switch above disables that step too.
  *
  * Safety rules:
- *   - Never block context_limit stops (would cause compaction deadlock)
- *   - Never block user-requested stops (respect Ctrl+C / cancel)
- *   - Max 2 blocks per transcript (retry guard prevents infinite loops)
+ *   - Never react to context_limit stops (would cause compaction deadlock) or to user-requested stops (respect Ctrl+C / cancel)
+ *   - Never react at CRITICAL_THRESHOLD (95%) or above
+ *   - A content rule block replaces the notice; the notice then waits for a later Stop in the session
  *
  * Hook output:
- *   - { decision: "block", reason: "..." } when context too high
+ *   - { continue: true, systemMessage: "..." } once per session, on the first Stop at or above the threshold (shown to the user)
+ *   - { decision: "block", reason: "..." } only from a content rule
  *   - { continue: true, suppressOutput: true } otherwise
  */
 
@@ -48,7 +50,6 @@ function readThresholdEnv(raw) {
 }
 
 const THRESHOLD = readThresholdEnv(process.env.OMC_CONTEXT_GUARD_THRESHOLD);
-const MAX_BLOCKS = 2;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const GIT_PROBE_TIMEOUT_MS = 1000;
 const CONTINUE = { continue: true, suppressOutput: true };
@@ -125,8 +126,7 @@ function resolveTranscriptPath(transcriptPath, cwd) {
 
 
 /**
- * Retry guard: track how many times we've blocked this transcript.
- * Prevents infinite block loops by capping at MAX_BLOCKS.
+ * Notice guard: the state file records that the context notice was already shown in this session.
  */
 function getGuardFilePath(sessionId) {
   const configDir = getClaudeConfigDir();
@@ -140,72 +140,49 @@ function getGuardFilePath(sessionId) {
   return join(guardDir, `context-guard-${sessionId}.json`);
 }
 
-function getBlockCount(sessionId) {
-  if (!sessionId || !SESSION_ID_PATTERN.test(sessionId)) return 0;
+function isNoticeShown(sessionId) {
   const guardFile = getGuardFilePath(sessionId);
   try {
     if (existsSync(guardFile)) {
       const data = JSON.parse(readFileSync(guardFile, 'utf-8'));
-      return data.blockCount || 0;
+      return data.noticeShown === true;
     }
   } catch { /* ignore */ }
-  return 0;
+  return false;
 }
 
-function incrementBlockCount(sessionId) {
-  if (!sessionId || !SESSION_ID_PATTERN.test(sessionId)) return;
-  const guardFile = getGuardFilePath(sessionId);
+function markNoticeShown(sessionId) {
   try {
-    let count = 0;
-    if (existsSync(guardFile)) {
-      const data = JSON.parse(readFileSync(guardFile, 'utf-8'));
-      count = data.blockCount || 0;
-    }
-    writeFileSync(guardFile, JSON.stringify({ blockCount: count + 1 }), { mode: 0o600 });
+    writeFileSync(getGuardFilePath(sessionId), JSON.stringify({ noticeShown: true }), { mode: 0o600 });
   } catch { /* ignore */ }
 }
 
-function buildStopRecoveryAdvice(contextPercent, blockCount) {
-  const severity = contextPercent >= 90 ? 'CRITICAL' : 'HIGH';
-  return `[OMC ${severity}] Context at ${contextPercent}% (threshold: ${THRESHOLD}%). ` +
-    `Run /compact immediately before continuing. If /compact cannot complete, ` +
-    `stop spawning new agents and recover in a fresh session using existing checkpoints ` +
-    `(.omc/state, .omc/notepad.md). (Block ${blockCount}/${MAX_BLOCKS})`;
+// The wording does not promise that Claude Code compacts by itself: the user may have turned that off.
+function buildContextNotice(contextPercent) {
+  return `[OMC] Context at ${contextPercent}%. You can run /compact now; the session continues either way.`;
 }
 
-// The context check's stop decision: a block once the context is high, otherwise CONTINUE. Errors continue the stop.
-async function contextStopDecision(data) {
+// The context check: the notice to show once per session when the context reaches THRESHOLD, otherwise null. Never blocks.
+// A session id that is missing or invalid cannot be remembered, so no notice is shown for it.
+async function contextNotice(data) {
   try {
-    // CRITICAL: Never block context-limit stops (compaction deadlock)
-    if (isContextLimitStop(data)) return CONTINUE;
-
-    // Respect user abort
-    if (isUserAbort(data)) return CONTINUE;
+    // Context-limit stops and user aborts are never touched (compaction deadlock, respect Ctrl+C)
+    if (isContextLimitStop(data)) return null;
+    if (isUserAbort(data)) return null;
 
     const sessionId = data.session_id || data.sessionId || '';
     const rawTranscriptPath = data.transcript_path || data.transcriptPath || '';
     const transcriptPath = resolveTranscriptPath(rawTranscriptPath, data.cwd);
     const pct = (await resolveContextPercent(data, transcriptPath, data.cwd)) ?? 0;
 
-    if (pct >= CRITICAL_THRESHOLD) return CONTINUE;
+    if (pct >= CRITICAL_THRESHOLD || pct < THRESHOLD) return null;
+    if (!sessionId || !SESSION_ID_PATTERN.test(sessionId)) return null;
+    if (isNoticeShown(sessionId)) return null;
 
-    if (pct >= THRESHOLD) {
-      // Check retry guard
-      const blockCount = getBlockCount(sessionId);
-      if (blockCount >= MAX_BLOCKS) {
-        // Already blocked enough times — let it through
-        return CONTINUE;
-      }
-
-      incrementBlockCount(sessionId);
-
-      return { decision: 'block', reason: buildStopRecoveryAdvice(pct, blockCount + 1) };
-    }
-
-    return CONTINUE;
+    return { sessionId, text: buildContextNotice(pct) };
   } catch {
-    // On any error, allow stop (never block on hook failure)
-    return CONTINUE;
+    // On any error, show nothing and let the stop continue
+    return null;
   }
 }
 
@@ -227,12 +204,19 @@ async function main() {
         if (notice) deliverSystemMessage(notice);
       } catch { /* keep-awake never breaks the stop hook */ }
     }
-    let output = await contextStopDecision(data);
+    const pending = await contextNotice(data);
 
-    // Content rules (OMC_CONTENT_RULES=1) run only when the context check continues; the module is loaded only then.
-    if (!output.decision && process.env.OMC_CONTENT_RULES === '1') {
+    let output = CONTINUE;
+    // Content rules (OMC_CONTENT_RULES=1) run on every Stop that reaches here; the module is loaded only then.
+    if (process.env.OMC_CONTENT_RULES === '1') {
       const { stopContentBlock } = await import('./lib/content-rules.mjs');
       output = (await stopContentBlock(data)) ?? output;
+    }
+
+    // A content rule block wins over the notice, so the notice is recorded as shown only when it is actually sent.
+    if (pending && !output.decision) {
+      markNoticeShown(pending.sessionId);
+      output = { continue: true, systemMessage: pending.text };
     }
 
     console.log(JSON.stringify(output));

@@ -18,7 +18,8 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { openRegularFile } from '../../../scripts/lib/regular-file.mjs';
 import { holdsPartOfKey, withheldText } from '../../../scripts/lib/jev-key-check.mjs';
-import { endpointProfileText, NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
+import { jevProfileSelection } from '../../../scripts/lib/jev-profile.mjs';
+import { endpointProfileText, JEV_DEFAULT_ENDPOINT, NAMED_ONLY_POINTS, parseJevConfig, type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
 import {
   jevEnvironment,
   readJevLiveState,
@@ -356,6 +357,14 @@ function describeFailure(row: LogRow): string {
   return typeof row.reason === 'string' ? row.reason : 'no detail logged';
 }
 
+/**
+ * Whether a key is set in this environment: TYPESAFE_API_KEY, or the key of the endpoint profile, taken with the external LLM switch
+ * off. The switch withholds the key from a remote request, so it does not make the key unset. Only whether it is set is read.
+ */
+export function apiKeyIsSet(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(jevProfileSelection(env, false).key);
+}
+
 export function collectJevStatus(
   env: NodeJS.ProcessEnv = process.env,
   now: number = Date.now(),
@@ -373,7 +382,7 @@ export function collectJevStatus(
   const status: JevStatus = {
     state,
     reason: state === 'off' ? offReason(config, env) : null,
-    apiKey: config.apiKey === null ? 'missing' : 'set',
+    apiKey: apiKeyIsSet(env) ? 'set' : 'missing',
     endpoint: displayEndpoint(config.endpoint, config.apiKey),
     model: {
       requested: config.model,
@@ -398,9 +407,21 @@ export function collectJevStatus(
 /** The key the status and the doctor name when TYPESAFE_API_KEY is set to an empty value: the empty value stays, and it hides any key of the settings. */
 export const EMPTY_KEY_TEXT = 'TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings';
 
+/**
+ * What the endpoint refusal is about. A refused profile is named as a profile. With no profile chosen, the refused address is the
+ * default one only when it equals JEV_DEFAULT_ENDPOINT; a value of OMC_JEV_ENDPOINT is named as that variable, never as the default.
+ * The address itself is not printed here: the status and the doctor print it through displayEndpoint, with the key withheld.
+ */
+export function endpointNotUsed(config: Pick<JevConfig, 'endpoint' | 'endpointProfile' | 'endpointProfileReason'>): string {
+  if (config.endpointProfileReason !== 'external_llm_disabled' || config.endpointProfile !== null) return 'endpoint profile not used';
+  return config.endpoint === JEV_DEFAULT_ENDPOINT
+    ? 'the default endpoint is not used'
+    : 'the endpoint set by OMC_JEV_ENDPOINT is not used';
+}
+
 function offReason(config: JevConfig, env: NodeJS.ProcessEnv): string {
   if (config.masterOff) return 'OMC_JEV=off';
-  if (config.endpointProfileReason) return `endpoint profile not used, so Jev is off: ${endpointProfileText(config.endpointProfileReason)}`;
+  if (config.endpointProfileReason) return `${endpointNotUsed(config)}, so Jev is off: ${endpointProfileText(config.endpointProfileReason)}`;
   if (config.apiKey === null && !isLoopbackJevEndpoint(config.endpoint)) return env.TYPESAFE_API_KEY === '' ? EMPTY_KEY_TEXT : 'TYPESAFE_API_KEY is not set';
   return 'no point is enabled (set OMC_JEV or OMC_JEV_PROFILE)';
 }

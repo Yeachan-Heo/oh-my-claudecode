@@ -2,10 +2,16 @@ import { createServer } from 'http';
 import type { AddressInfo } from 'net';
 import { fileURLToPath } from 'url';
 import * as esbuild from 'esbuild';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { embedTexts, EMBED_BATCH_SIZE } from '../embedder.js';
 import type { SemanticConfig } from '../config.js';
 import { hashEmbed, startFakeEmbeddingServer, type FakeEmbeddingServer } from './fake-embedding-server.js';
+import { isExternalLLMDisabled } from '../../../lib/security-config.js';
+
+vi.mock('../../../lib/security-config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/security-config.js')>();
+  return { ...actual, isExternalLLMDisabled: vi.fn(() => false) };
+});
 
 const DIM = 64;
 let server: FakeEmbeddingServer;
@@ -252,6 +258,35 @@ describe('embedTexts', () => {
 
     expect(server.requests[0].headers.authorization).toBe('Bearer key-1');
     expect(server.requests[1].headers.authorization).toBeUndefined();
+  });
+});
+
+describe('disableExternalLLM', () => {
+  beforeEach(() => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+  });
+
+  it('refuses a remote endpoint before any request is sent', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no network in tests'));
+    try {
+      await expect(embedTexts(config({ baseUrl: 'http://203.0.113.7:11434' }), ['private code'], FAST)).rejects.toThrow(
+        'the embedding endpoint is not a loopback address: blocked by security policy (disableExternalLLM)',
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('still embeds through a loopback address', async () => {
+    const vectors = await embedTexts(config(), ['local text'], FAST);
+
+    expect(server.requests).toHaveLength(1);
+    expect(vectors).toEqual([hashEmbed('local text', DIM)]);
   });
 });
 

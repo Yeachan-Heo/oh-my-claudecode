@@ -846,7 +846,7 @@ Examples:
 - Pattern: "var $NAME = $VALUE" → Replacement: "const $NAME = $VALUE"
 - Pattern: "$OBJ.forEach(($ITEM) => { $$$BODY })" → Replacement: "for (const $ITEM of $OBJ) { $$$BODY }"
 
-Stops after about 20 seconds. A stopped apply (dryRun=false) reports PARTIALLY APPLIED and how many files it left unchanged.
+Stops after about 20 seconds. A stopped apply (dryRun=false) that found at least one match reports PARTIALLY APPLIED and how many files it left unchanged.
 
 IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to apply.`,
   schema: {

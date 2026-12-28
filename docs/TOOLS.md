@@ -497,6 +497,7 @@ lsp_servers()
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_LSP_TIMEOUT_MS` | `15000` | LSP timeout in positive whole milliseconds (maximum `2147483647`; invalid or out-of-range values use the default). Increase for large repos or slow servers. |
+| `OMC_LSP_TOOLS` | on (unset) | SDK sessions only. Sets `features.lspTools` for `createOmcSession()`, which pre-approves the LSP tools: `true` turns them on; `false` and any other value turn them off. Unset, `features.lspTools` in `omc.jsonc` decides, and the tools are on unless it is `false`. |
 | `OMC_LSP_DAEMON` | unset (off) | Set to `1` to share one LSP daemon per user across sessions, so each language server starts once. The daemon stops 30 minutes after the last session detaches. Sessions with different `OMC_LSP_*`, `OMC_PYTHON_LSP` or `OMC_DEVCONTAINER*` settings, or a different executable search path (`PATH`/`PATHEXT`), use separate daemons. If it cannot be reached, the local tools answer and one line is written to stderr; a call whose connection is lost after dispatch is not retried locally. `node bridge/lsp-daemon.cjs --status` reports its state. Each call carries its session's `OMC_GROUPED_OUTPUT` setting and working directory, and the daemon formats that call's output with them; open documents are refreshed from disk when the file changed, and diagnostics published for a superseded document version are ignored. `lsp_diagnostics` and `lsp_replace_symbol` get budgets covering server startup, document opening and their full diagnostics wait; `lsp_diagnostics_directory` gets its own 30-minute whole-scan timeout. |
 
 ### Troubleshooting
@@ -566,7 +567,7 @@ ast_grep_replace(
 
 > **Always run with `dryRun=true` first to review changes before applying.**
 
-The same 20-second time budget applies to the directory walk and the file scan. When it is reached, the output names the number of files searched and says that results may be incomplete. An apply (`dryRun=false`) stopped by the budget says `PARTIALLY APPLIED` in its header and how many files it left unchanged, or that their number is unknown when the listing was cut short.
+The same 20-second time budget applies to the directory walk and the file scan. When it is reached, the output names the number of files searched and says that results may be incomplete. An apply (`dryRun=false`) stopped by the budget says `PARTIALLY APPLIED` in its header when the run found at least one match. Its notes then say how many files it left unchanged, or that their number is unknown when the listing was cut short. A run that found no match says `No matches found` with the same budget note.
 
 When applying (`dryRun=false`), a file that cannot be written safely is reported as `Failed to write <file>: <reason>` and is not counted as replaced. Files are refused when they are not writable, or when they have other hard links (the write would split them). The new content is written to a new file that replaces the old one, so file watchers see a rename rather than a change, and the file keeps its mode and owner. On Windows, when the rename is refused because another process holds the file open, the content is written into the existing file instead and the file is listed as `Written in place (rename refused)`.
 
@@ -701,7 +702,11 @@ Analyze agent flow trace data for debugging and performance analysis.
 
 #### `trace_timeline`
 
-Displays hooks, keywords, skills, agents, and tools in chronological order.
+Displays keywords, skills, agents, and modes in chronological order.
+
+With `OMC_TRACE_EVENTS=1` the timeline also shows the session's tool calls (with their durations where the host reports them) and its hook runs. Set the variable before the session starts; a session started without it has no hook runs or tool calls in its trace. Hook runs are filtered: `filter: "all"` (the default) shows only the hook runs that failed (an exit code other than 0 or 2) or took at least 1000 ms; `filter: "hooks"` shows every hook run, the newest 200 unless `last` is set. When `filter: "hooks"` finds no hook events, the output says none were recorded in this session and names `OMC_TRACE_EVENTS=1`. Tool errors are a separate switch (`OMC_TOOL_ERROR_TRACE=1`, see the Hooks section above).
+
+An empty session, or no trace session at all, gets a message that names the switch: agent and skill events are recorded automatically, hook and tool events need `OMC_TRACE_EVENTS=1`. For details of the current session, use Claude Code's `/debug`.
 
 ```
 trace_timeline()
@@ -709,7 +714,9 @@ trace_timeline()
 
 #### `trace_summary`
 
-Aggregates hook statistics, keyword frequency, skill activations, mode transitions, and tool bottlenecks.
+Aggregates keyword frequency, skill activations, mode transitions, and, with `OMC_TRACE_EVENTS=1`, hook statistics and tool bottlenecks.
+
+With `OMC_TRACE_EVENTS=1` the Hooks section has a table with one row per hook: runs, average and maximum time in ms, and failed runs. The Tool Performance section needs the same variable, set before the session starts. An empty session gets the same switch note as `trace_timeline`; for the current session's details, use Claude Code's `/debug`.
 
 ```
 trace_summary()
@@ -872,7 +879,7 @@ Ranking combines BM25 with freshness (halves every 90 days), an origin weight (s
 
 Scope comes from `OMC_MEMORY_SCOPE`: `project` (default), `global` (the shared library only) or `project-tagged` (the project plus the library). The library is read-only: `$OMC_HOME/global-memory/wiki`, or `~/.omc/global-memory/wiki` when `OMC_HOME` is not set.
 
-Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0.1` or `[::1]` only), `OMC_EMBED_MODEL`, and `OMC_EMBED_KEY_ENV` (the name of the variable that holds the API key; the key is sent as a bearer token and never printed). The client calls `POST {url}/embeddings` in the OpenAI format; vector and keyword rankings are fused by reciprocal rank. A changed model or dimension pauses vector search (the result says `vector_paused: true`) until `omc memory index --force`. Each text is cut to 6000 characters before it is sent. If the endpoint fails, results come from the keyword index, with one warning per process, and the endpoint is not called again for 5 minutes. A text the endpoint refuses with HTTP 400, 413 or 422 is left out of the vectors for that model and is not sent again; the other texts are still filled. Vectors still missing on an open (after a failed or skipped fill, or after `OMC_EMBED_URL` was set on an existing index) are filled by the next query or `omc memory index`.
+Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0.1` or `[::1]` only), `OMC_EMBED_MODEL`, and `OMC_EMBED_KEY_ENV` (the name of the variable that holds the API key; the key is sent as a bearer token and never printed). The client calls `POST {url}/embeddings` in the OpenAI format; vector and keyword rankings are fused by reciprocal rank. A changed model or dimension pauses vector search (the result says `vector_paused: true`) until `omc memory index --force`. Each text is cut to 6000 characters before it is sent. If the endpoint fails, results come from the keyword index, with one warning per process, and the endpoint is not called again for 5 minutes. A text the endpoint refuses with HTTP 400, 413 or 422 is left out of the vectors for that model and is not sent again; the other texts are still filled. Vectors still missing on an open (after a failed or skipped fill, or after `OMC_EMBED_URL` was set on an existing index) are filled by the next query or `omc memory index`. Under `security.disableExternalLLM` a URL that is not `127.0.0.1` or `[::1]` is not used: memory search then works from words only, and `localhost` counts as remote.
 
 If `better-sqlite3` or FTS5 is not available, the index is skipped with one warning and `wiki_query` uses the keyword scan. `omc memory index` exits with 1 and points to `omc memory diagnose`, which says which part is missing. A file that is not a readable database is rebuilt on the next search.
 
@@ -1221,7 +1228,7 @@ Internal skill management tools used by the runtime to load and list available s
 
 Deprecated: use `list_omc_skills`. It still runs and is removed in the next major.
 
-Loads skills from the local project directory (`.omc/skills/`).
+Loads skills from the local project directory (`.omc/skills/`). With `security.disableProjectSkills` it loads none and says why.
 
 ```
 load_omc_skills_local()
@@ -2022,7 +2029,7 @@ Mermaid source (`graph LR`) of a symbol: its callers up to `depth` steps (1 to 3
 
 With `OMC_CODE_POINTERS=1`, the `UserPromptSubmit` hook (`skill-injector.mjs`) adds up to three definitions that a task prompt most likely means, as an `Index pointers for this prompt` block with `path:start-end name` lines. The request is the prompt without `<task>` and `<issue>` wrappers and without sentences about how to work; secrets are written as `[redacted]`. A prompt without an action word, a low-confidence match (a second candidate within one matched word) and a block that is not ready within 2.5 seconds give no block. The block only points; it never asks for an edit.
 
-With `OMC_CODE_POINTERS_AGENTS=1`, the `PreToolUse` hook (`pre-tool-enforcer.mjs`) for `Agent` and `Task` adds the same block to the subagent prompt through `updatedInput`. For that call the hook sets `permissionDecision` to `allow`, so the subagent prompt is not shown for approval. The block is computed inside those hooks, which are registered either way: with both switches off no extra hook process starts and nothing from the pointer module is loaded.
+With `OMC_CODE_POINTERS_AGENTS=1`, the `PreToolUse` hook (`pre-tool-enforcer.mjs`) for `Agent` and `Task` adds the same block to the subagent prompt through `updatedInput`. The block is computed inside those hooks, which are registered either way: with both switches off no extra hook process starts and nothing from the pointer module is loaded.
 
 ---
 
@@ -2193,18 +2200,18 @@ Web search through one configured provider. The `web` group is opt-in: its tool 
 
 #### `web_search`
 
-Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. The longest texts are cut first. Only when the URLs alone do not fit in 12,000 bytes are the last rows left out, and `truncated` is `true`.
+Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. The longest texts are cut first. Only when the URLs alone do not fit in 12,000 bytes are the last rows left out, and `truncated` is `true`. `security.disableExternalLLM` is checked by the Perplexity provider itself, so its refusal also holds when `OMC_WEB_SEARCH_PROVIDER` names Perplexity (see below). `security.disableRemoteMcp` is not checked by `web_search`. With only `OPENROUTER_API_KEY` set, the Perplexity provider asks OpenRouter for the model `perplexity/sonar`.
 
 Parameters: `query` (required), `count` (1 to 20, default 10).
 
 ### Providers
 
-`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned. Under `disableExternalLLM` (or `OMC_SECURITY=strict`) `perplexity` is skipped while another provider is configured. When it is the only configured provider, its call is refused and nothing is sent.
+`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned. Under `disableExternalLLM` (or `OMC_SECURITY=strict`) `perplexity` is skipped while another provider is configured. When it is the only configured provider, or when `OMC_WEB_SEARCH_PROVIDER` names it, its call is refused and nothing is sent.
 
 | Provider | Priority | Environment |
 |----------|----------|-------------|
 | `brave` | 10 | `BRAVE_API_KEY` |
-| `perplexity` | 50 | `PERPLEXITY_API_KEY`, or `OPENROUTER_API_KEY` (an answer with citations) |
+| `perplexity` | 50 | `PERPLEXITY_API_KEY` (the Search API), or `OPENROUTER_API_KEY` alone (model `perplexity/sonar`, an answer with citations) |
 | `exa` | 65 | `EXA_API_KEY` |
 | `tavily` | 70 | `TAVILY_API_KEY` |
 | `searxng` | 200 | `SEARXNG_BASE_URL` |
@@ -2223,7 +2230,7 @@ A provider key is read from the environment only. A key value never appears in a
 
 ## TTS
 
-Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. Calls are refused for the cloud providers when `disableExternalLLM` is set in the security configuration.
+Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. With `disableExternalLLM` set in the security configuration, every provider in the chain is skipped, local ones included.
 
 ### Environment Variables
 
@@ -2522,8 +2529,9 @@ With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the s
 With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the media files the prompt names, up to three, which must be existing regular files under the working directory or absolute files owned by the user. A symbolic link counts only when its target lies under the working directory or the home directory.
 
 - Audio (`mp3 wav m4a ogg opus flac aac`) is transcribed by `OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL` when set, then by the first of `parakeet-mlx` and `whisper` found on the PATH. A local recognizer runs in an empty scratch directory and writes `<file name>.txt`; that file is its transcript. A recognizer that prints no text hands the file to the next one. On Windows a `.exe` or `.com` program on the PATH is found; a `.cmd` or `.bat` wrapper is not run. The first run of `whisper` downloads its default model. The transcript is added as untrusted data, cut to `OMC_MEDIA_MAX_CHARS` (default 6000), and cached by file hash; an empty transcript is not cached. Files over `OMC_MEDIA_MAX_BYTES` (default 20 MB) are refused before they are read, and files under 1024 bytes are not transcribed.
-- Video (`mp4 mov webm mkv avi`, up to 50 MB) gets a 4x4 contact sheet of 16 frames from `ffmpeg`, written under `.omc/artifacts/media`. Its path is given in the context for the Read tool.
-- The hook stops at `OMC_MEDIA_DEADLINE_MS` (default 110000, never more than 110000) and says so in one line, because the host drops a hook's whole output at its own timeout.
+- Video (`mp4 mov webm mkv avi`, up to 50 MB) gets a 4x4 contact sheet of 16 frames from `ffmpeg`, written under `.omc/artifacts/media`. Its path is given in the context for the Read tool. With `OMC_MEDIA_VIDEO_SPEECH=1` the audio of the video is transcribed below the sheet: `ffmpeg` writes it as mono 16 kHz WAV, at most 600 s and `OMC_MEDIA_MAX_BYTES`, the recognizers run as for audio, and the transcript is cached and cut like an audio transcript. A video with no audio stream says so; a failed transcription keeps the sheet and says why.
+- Remote recognition: with `OMC_MEDIA_ASK_REMOTE=1`, a remote `OMC_VOICE_STT_URL` (not localhost, `127.0.0.1` or `::1`) gets the audio of a prompt or of a video only with `OMC_MEDIA_REMOTE=1`. Without it no request is sent, and a file that no local recognizer transcribes gets a line that names `OMC_MEDIA_REMOTE=1`. A custom `OMC_VOICE_STT_CMD` may send the data itself; these switches do not control what it does, and it takes the place of the URL.
+- The hook stops at `OMC_MEDIA_DEADLINE_MS` (default 110000, never more than 110000) and says so in one line, because the host drops a hook's whole output at its own timeout. Set it to `30000` for a shorter wait; the speech of a video shares this deadline.
 - The media text shares the hook's one context field with the learned skills and the top-of-mind block. It takes only the room they leave, and while the top-of-mind switch is on, 4000 characters stay free for that block. A transcript is cut to fit that room, with room kept for the short lines of the files after it; a file with no room left is not recognized and is named in a short line.
 - A file is named by its path or with a leading `@`, as Claude Code writes a file mention. UNC names (`\\host\share`, `//host/share`) are never read.
 
@@ -2532,13 +2540,16 @@ With `OMC_MEDIA_UNDERSTANDING=1` the prompt hook (`UserPromptSubmit`) reads the 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `OMC_MEDIA_UNDERSTANDING` | off | Set to `1` to turn the hook and `media_frame` on |
-| `OMC_VOICE_STT_CMD` | none | Recognizer argv template with `{audio_path}`; prints the text on stdout; run without a shell |
-| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint |
+| `OMC_VOICE_STT_CMD` | none | Recognizer argv template with `{audio_path}`; prints the text on stdout; run without a shell; may send the data itself |
+| `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint; a remote one is held back by `OMC_MEDIA_ASK_REMOTE` |
 | `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL` |
 | `OMC_VOICE_LANG` | `en` | Language sent to the recognizer |
 | `OMC_MEDIA_MAX_BYTES` | 20971520 | Largest audio file that is transcribed |
 | `OMC_MEDIA_MAX_CHARS` | 6000 | Transcript characters kept in the context per file |
-| `OMC_MEDIA_DEADLINE_MS` | 110000 | Time the hook may run before it stops (capped at 110000) |
+| `OMC_MEDIA_DEADLINE_MS` | 110000 | Time the hook may run before it stops (capped at 110000); `30000` for a shorter wait |
+| `OMC_MEDIA_VIDEO_SPEECH` | off | Set to `1` to transcribe the audio of a video below its contact sheet |
+| `OMC_MEDIA_ASK_REMOTE` | off | Set to `1` to hold back a remote `OMC_VOICE_STT_URL` until `OMC_MEDIA_REMOTE=1` |
+| `OMC_MEDIA_REMOTE` | off | Set to `1` to send audio to a remote `OMC_VOICE_STT_URL` while `OMC_MEDIA_ASK_REMOTE=1` |
 
 ## Session Resources
 
@@ -2584,7 +2595,62 @@ Sends `text` to a room through the notification chat of its platform. The room m
 
 ## Voice calls
 
-Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `language`; `voice`; `defaultPolicy`; `staleCallReaperSeconds`). `voice` is the Twilio Say voice, sent together with `language`. A pl-PL call defaults to `Polly.Ewa`, a Standard Polish voice (Amazon Polly). Twilio bills Standard voices; the free Basic voices (`man`, `woman`) do not speak Polish and are not for production. The Standard price is not checked in this document. Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+Opt-in group `voice`, with the switch `OMC_VOICE_CALL=1`. The tool `voice_call` places and steers a phone call for the owner. The provider and the public address of the local receiver are set in `<claude config dir>/.omc/voice/calls.json` (`provider`: `mock`, `twilio`, `telnyx` or `plivo`; `publicBaseUrl` over https, reached through a tunnel the owner runs; `accountId`; `from` in E.164; `telnyxPublicKey`; `language`; `voice`; `defaultPolicy`; `defaultMode`; `fastModel`; `fastTranscriptionProvider`; `staleCallReaperSeconds`; `ownerNumber`). `voice` is the Twilio Say voice, sent together with `language`. A pl-PL call defaults to `Polly.Ewa`, a Standard Polish voice (Amazon Polly). Twilio bills Standard voices; the free Basic voices (`man`, `woman`) do not speak Polish and are not for production. The Standard price is not checked in this document. Secrets come from the environment: `OMC_TWILIO_AUTH_TOKEN`, `OMC_TELNYX_API_KEY`, `OMC_PLIVO_AUTH_TOKEN` and, for `mode: realtime`, `OMC_VOICE_REALTIME_API_KEY`. Without `calls.json` the provider is `mock`, which places no call.
+
+#### Call modes
+
+| Mode | How it talks | Provider | What it needs | What it costs beside the call | Refused actions |
+|------|--------------|----------|---------------|-------------------------------|-----------------|
+| `classic` (default) | Twilio recognises the callee's speech; each reply is one agent turn, spoken in one piece when it is ready | `twilio`, `telnyx` or `plivo` | the provider's settings and secret, as above | the provider's charge for the call, and one `claude` run for each reply unless the policy is `none` | none |
+| `realtime` | Twilio streams the call audio to a live voice session (`realtimeModel`), which asks the agent through `agent_consult`; `consultModel` writes the answer | `twilio` only | `OMC_VOICE_REALTIME_API_KEY` in the environment or from the secrets helper, external models enabled for the project, and a policy other than `none` | the provider's charge for the call, and the model | `continue_call`, `speak_to_user` |
+| `fast` | One `claude` session per call writes each line; Twilio ConversationRelay does the speech recognition and the speech output | `twilio` only | `OMC_TWILIO_AUTH_TOKEN`, the `claude` program on the PATH unless the policy is `none`, and the Predictive and Generative AI/ML Features Addendum accepted in the Twilio console | the provider's charge for the call, Twilio Conversation Relay at 0.07 USD per minute on top of the call price (price seen on the Twilio page on 2026-12-27), and the model (`fastModel`) | `continue_call` |
+| `stream` | A Twilio media stream: Deepgram Flux finds the callee's turns and Nova-3 writes the words, and Fish Audio speaks each agent line as it is written; a turn that Nova-3 gives no words for takes Flux's text; a call lasts at most 10 minutes | `twilio` only | `OMC_FISH_API_KEY` and `OMC_DEEPGRAM_API_KEY` in the environment or from the secrets helper, `fishVoiceId` in calls.json, and external models enabled for the project | the provider's charge for the call, the Deepgram and Fish Audio charges, and the model (`fastModel`) | `continue_call` |
+
+Choosing a mode:
+
+- `defaultMode` in calls.json sets the mode of a call that names none. Values: `classic`, `realtime`, `fast`, `stream`. Default `classic`.
+- The `mode` of `initiate_call` sets the mode of that call and overrides `defaultMode`.
+- The option *Fast phone calls* (`voice-calls:defaultMode`) of the `voice-call` feature in `omc features` writes `fast` when it is on and `classic` when it is off. It cannot set `realtime`.
+- A named `fast` or `stream` on a provider other than `twilio` is refused. A `defaultMode` of `fast` or `stream` on another provider runs the call as `classic`, and the result says why.
+- A realtime call is refused before the number is dialled when the provider is not `twilio`, external models are disabled for the project, the realtime key is missing, or the policy is `none`.
+- A stream call is refused before the number is dialled when external models are disabled for the project. A named stream is also refused when the Fish key, the Deepgram key or `fishVoiceId` is missing. From the settings, a missing key or voice runs the call as `classic` and the result gives the reason.
+
+Keys added for the modes:
+
+- `defaultMode`: `classic`, `realtime`, `fast` or `stream`. Default `classic`. `defaultMode: "stream"` without `fishVoiceId` is rejected by name when the file loads.
+- `fishVoiceId`: the Fish Audio voice of a stream call. Required for `stream`; not set by default. It lives only in calls.json.
+- `fishModel`: the Fish Audio model of a stream call. Default `s3-pro`.
+- `fastModel`: the model of the `claude` session of a fast call. Default `haiku`.
+- `fastInstructionsFile`: absolute path of a text file (up to 16 KB) with your standing instructions for every fast call: who the agent is, how it talks, what it must not say. It is read when a call starts and goes to Claude with the first message. If the file is missing, empty or too large, the call runs as `classic` and the result gives the reason. Not set by default.
+- `fastTranscriptionProvider`: the transcription provider that Twilio uses on a fast call, such as `Google`. Unset: Twilio's default.
+
+#### Fast mode
+
+- One `claude` process serves the whole call. It starts before the number is dialled, and the greeting is written at once, so a model turn is used even when nobody answers (unless the policy is `none`).
+- Each turn of the callee is one turn of that process. Its reply is a JSON object whose `spoken` value is one line of at most 400 characters. The text goes to Twilio as the model writes it, in pieces that end at word ends, so the line is spoken while it is being written.
+- The callee can interrupt the agent. The record keeps what the callee heard of the cut line.
+- A silent period is 10 s with no reply in progress and the agent not speaking. Three silent periods in a row end the call: it is hung up through the provider's REST API.
+- A reply with `"hangup":true` after `spoken` ends the call once that farewell has been spoken, unless the callee or the owner speaks first; the greeting cannot end it.
+- If the fast session cannot go on, the call continues as `classic`, starting from the callee's last words that got no reply. The causes are: the `claude` process fails or exits; a reply that is not the JSON object; no first text 10 s after a turn is written; no result 10 s after the last text, unless the whole reply has already been spoken; or an error from Twilio. If Twilio does not call back about the end within 15 s, the call fails with the reason `fast: <reason>` and is hung up.
+- With the policy `none` no `claude` process starts, and `fastInstructionsFile` is not read. The agent stays silent, the callee's words are recorded, and `speak_to_user` still speaks the owner's line.
+- `continue_call` is refused on a fast call. Use `speak_to_user` for an owner line, or `steer_call` for a note.
+- If `claude` is not on the PATH and the policy is not `none`, the call is refused before it is placed. Another start error makes the call `classic` from the start, and the result gives the reason.
+- Where the data goes: the callee's speech goes to Twilio and its speech providers, and the text of the conversation goes to Claude. Twilio speaks the owner's lines. The `claude` sessions of fast and classic calls do not load CLAUDE.md files or auto memory. The consultations of a realtime call (`agent_consult`) do not load CLAUDE.md files either.
+- The report of a call that began in `fast` has a `Turns` line: the number of turns, then, when a turn sent text, the median and the 95th percentile of the time to the first text sent to Twilio. Each time runs from the start of the turn, when the callee's line reaches the call. It does not include the speech recognition or the voice of the provider, and the report says so. A call that moved to `classic` also has a `Fallback` line with the time and the reason. Reports of `classic` and `realtime` calls have neither line.
+- A change to calls.json takes effect after the MCP server is restarted: the server reads the file on its first `voice_call` action and keeps it.
+- Fast mode has been tried on one real call.
+
+#### Stream mode
+
+- A stream call runs on Twilio's media stream. The callee hears the agent's lines as Fish Audio speaks them, a line starts as soon as its first words are written, and the callee can interrupt: when the callee speaks while the agent is speaking, the agent stops at once and the callee's words are answered in the next turn. A greeting and an owner line cannot be interrupted; words said meanwhile are answered after them.
+- Settings: `fishVoiceId` (required) and `fishModel` (default `s3-pro`) in calls.json; `fastModel` and `fastInstructionsFile` also apply. Environment: `OMC_FISH_API_KEY` and `OMC_DEEPGRAM_API_KEY`. The keys are read from the environment only; they are never written to calls.json, to an error or to a report.
+- Where the data goes: the callee's voice goes to Deepgram over two connections, each billed separately: Flux finds the turns and Nova-3 writes the words. The agent's words go to Fish Audio (speech output). The text of the conversation goes to a `claude` session with `fastModel`, as in fast mode. Twilio carries the call audio.
+- When no Nova-3 result reaches the end of a turn by the time the turn is reported, or Nova-3 gives no words for it, the turn takes Flux's text. After a Nova-3 failure, every turn takes Flux's text.
+- The call lasts at most 10 minutes. Twilio stops it at 660 seconds, and the session ends it 10 minutes after the stream starts.
+- If the stream cannot start from the settings (the key or the voice is missing), the call runs as `classic` and the result gives the reason. If the stream fails during the call, Twilio returns to the call's action address and the call continues as `classic` from the callee's last words; the report has a `Fallback` line that names `stream`.
+- Stream needs a policy other than `none`: the call's `policy`, or `defaultPolicy` when the call names none. With `none` the call is refused before a number is dialled, named or from `defaultMode`.
+- `continue_call` is refused on a stream call. `speak_to_user` and `steer_call` work as on a fast call.
+- Stream needs the `twilio` provider and `OMC_TWILIO_AUTH_TOKEN`; it is not available on `telnyx` or `plivo`.
 
 #### `voice_call`
 
@@ -2595,6 +2661,35 @@ Policy: `none` lets the agent speak no line of its own; `safe-read-only` and `ow
 Mode `classic` on Twilio uses speech turns (Twilio does speech recognition and synthesis). Mode `realtime` on Twilio bridges the call to a live voice session; the session asks the agent through `agent_consult`, and `continue_call` and `speak_to_user` are refused. Telnyx and Plivo calls are outbound speech only: the opening line and the owner's lines are spoken, the callee's words are not captured.
 
 The result of every action is untrusted data.
+
+#### Owner callback
+
+Set `ownerNumber` in `calls.json` (E.164) to turn it on. It is off by default. It needs provider `twilio`, a `from`, and a `defaultPolicy` other than `none`; with it, `defaultMode: realtime` is refused.
+
+Point the Twilio number's voice webhook (Console, Voice configuration, "A call comes in", POST) at `https://<publicBaseUrl>/voice/twilio`. The address must match `publicBaseUrl` exactly, because the signature covers it.
+
+Every call to the Twilio number with no call id gets `<Reject reason="busy"/>`, from the owner's number or from any other. A call with a bad signature gets 403; the signature is checked before any other decision. Without `ownerNumber`, a call without a call id gets 404, as before.
+
+For a call from `ownerNumber` to `from`, the agent calls `ownerNumber` back from `from` 3 seconds later. The callback uses `defaultMode` and `defaultPolicy`, and the fixed task "The callee is the owner of this agent...". Only the number in `calls.json` is ever called, never a number from a request.
+
+The limits are fixed in code:
+
+- One callback at a time. The next one waits 60 seconds after the last one was placed.
+- An open call that this process placed blocks callbacks for at most 1 hour, so a lost status cannot block for good. A call left open by an earlier process blocks only inside the 60-second gap.
+- At most 5 callbacks an hour and 20 a day. They are counted from the records in `calls.jsonl`, by the owner's number and the fixed task, so a restart does not reset them. A call over a limit gets the busy reject and one log line: `[omc-voice] owner callback refused: the limit of 5 an hour or 20 a day is reached`.
+- A request that repeats a `CallSid` already taken gets the busy reject and places nothing. The `CallSid` memory belongs to the process: after a restart a replayed request is taken again, but the limits and the gap still apply.
+
+Closing the runtime cancels a callback that is still waiting. A callback that is being placed when the runtime closes is hung up once it is placed. A callback that cannot be placed is logged as `[omc-voice] owner callback not placed: ...` with the owner number replaced by `[owner number]`. A callback refused because external models are disabled (`stream` mode) writes no record and is logged as `[omc-voice] owner callback refused: stream mode needs external models, which are disabled for this project`.
+
+The transcript of a callback is written to `calls.jsonl`, mode 0600, like the transcript of any call. The callback does not write a report: no `<callId>.report.md` and no pane message. A report comes only from `end_call` with its `callId`, which any session can run later. The callee's words are untrusted data.
+
+The receiver starts on the first `voice_call` `initiate_call`, or when `omc voice serve` runs. While no receiver runs, Twilio cannot fetch the TwiML of the number. Twilio then plays its own error message to the caller, and that call may be billed; the Twilio error 11200 page does not say whether it is. Set a fallback URL on the Twilio number (Voice configuration, Fallback URL), ideally on other infrastructure: Twilio retries on it when the primary URL fails. Point it at a TwiML document that holds only `<Reject reason="busy"/>`. Not verified here: stop the receiver and call from a number that is not the owner's to see what the caller hears and what Twilio bills.
+
+`omc voice serve` runs the receiver on its own, for the time when no session has `voice_call` open. It listens on `127.0.0.1` at the `port` of `calls.json`, prints one line with the port, and stays up until SIGINT or SIGTERM. Then it closes the runtime: a waiting callback is cancelled, and one being placed is hung up. It refuses to start, with a message and exit code 1, when `OMC_VOICE_CALL` is not `1`, when `ownerNumber` is not set, or when the port is taken.
+
+While `omc voice serve` runs, the port is taken. A `voice_call` `initiate_call` from another session with the same `calls.json` then fails with the port error and places no call. The other actions do not use the port.
+
+Twilio documents that `<Reject>` as the first verb is the only way to keep Twilio from answering a call, and that a rejected call is not billed. Nothing here has been checked on a real call. Before relying on the owner callback, check in Twilio Monitor the duration and price of a call from the owner's number, of a call from another number, and of a callback.
 
 ## Disabling Tool Groups
 

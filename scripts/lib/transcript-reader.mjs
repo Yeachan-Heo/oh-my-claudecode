@@ -11,7 +11,8 @@
 // written by the assistant; or a system notice: promptSource system, or the interruption marker unless promptSource is typed),
 // 'notification' (task-notification envelopes in user-role text: origin task-notification, a bare envelope, or an envelope in
 // a system notice, wherever it sits in the text), 'text' (assistant text), 'thinking', 'tool_use',
-// 'tool_result', 'image', 'compaction'.
+// 'tool_result', 'image', 'compaction', 'hook' (the text a hook added to the context: a hook_success or hook_additional_context
+// attachment; `text` is that text and `chars` its length; only with `withHooks`, see readTranscript).
 // `target` of a tool_use entry is the first target field of its input, and `targetKey` names that field (file_path, path,
 // notebook_path, command, pattern, url or description); both are null for other entries.
 // `input` is the input object of a tool call; it is null on other kinds, and when the input of a call is not an object.
@@ -88,8 +89,34 @@ function resultText(content) {
     .join('\n');
 }
 
-// Entries of one record (one JSONL line). The serialized tool input (`inputJson`) is kept only with `withInput`.
-export function entriesOf(record, agent = null, withInput = false) {
+// Attachments the host writes for hook output that enters the context.
+const HOOK_ATTACHMENT_TYPES = new Set(['hook_additional_context', 'hook_success']);
+
+export function isHookAttachment(record) {
+  return record.type === 'attachment' && isObject(record.attachment) && HOOK_ATTACHMENT_TYPES.has(record.attachment.type);
+}
+
+// Text of one element of a hook_additional_context content: a plain string, or an object with a string `text` (a text block).
+// The same shapes hook-context-dedup.mjs reads.
+function hookElementText(element) {
+  if (typeof element === 'string') return element;
+  if (element && typeof element.text === 'string') return element.text;
+  return '';
+}
+
+// The text of a hook attachment that entered the context: the `content` string of a hook_success, the joined text of the
+// content of a hook_additional_context (a string, a list of strings, or a list of text blocks). '' when the field is missing.
+// The stdout of a hook_success is the hook's own output (often JSON for the host) and is not context text.
+function hookAttachmentText(record) {
+  const attachment = record.attachment;
+  if (attachment.type === 'hook_success') return typeof attachment.content === 'string' ? attachment.content : '';
+  const elements = Array.isArray(attachment.content) ? attachment.content : [attachment.content];
+  return elements.map(hookElementText).join('');
+}
+
+// Entries of one record (one JSONL line). The serialized tool input (`inputJson`) is kept only with `withInput`; hook attachments
+// give 'hook' entries only with `withHooks`, and without it a hook attachment gives no entry, as before they were read.
+export function entriesOf(record, agent = null, withInput = false, withHooks = false) {
   const ts = typeof record.timestamp === 'string' ? record.timestamp : null;
   const isSidechain = record.isSidechain === true;
   const host = {
@@ -99,6 +126,10 @@ export function entriesOf(record, agent = null, withInput = false) {
     sessionId: typeof record.sessionId === 'string' ? record.sessionId : null,
     cwd: typeof record.cwd === 'string' ? record.cwd : null,
   };
+  if (withHooks && isHookAttachment(record)) {
+    const text = hookAttachmentText(record);
+    return [{ ts, role: 'system', model: null, kind: 'hook', tool: null, toolUseId: null, target: null, targetKey: null, input: null, inputJson: null, command: null, text, chars: text.length, usage: null, messageId: null, isSidechain, agent, ...host }];
+  }
   if (record.type === 'system' && record.subtype === 'compact_boundary') {
     return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, targetKey: null, input: null, inputJson: null, command: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent, ...host }];
   }
@@ -158,7 +189,7 @@ function filesTouchedOf(entries) {
 // Calls `visit(entry)` for each entry of a transcript file, in order, without keeping the entries. Each entry carries `line`, the
 // number of its record. Returns the counts of records and of skipped lines. Throws the file system error when the file cannot be read
 // (ENOENT for a missing file).
-export async function forEachTranscriptEntry(file, visit, { agent = null, withInput = false } = {}) {
+export async function forEachTranscriptEntry(file, visit, { agent = null, withInput = false, withHooks = false } = {}) {
   await stat(file);
   let skipped = 0;
   let records = 0;
@@ -169,7 +200,7 @@ export async function forEachTranscriptEntry(file, visit, { agent = null, withIn
     try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
     if (!isObject(record)) { skipped += 1; continue; }
     records += 1;
-    for (const entry of entriesOf(record, agent, withInput)) visit({ ...entry, line: records });
+    for (const entry of entriesOf(record, agent, withInput, withHooks)) visit({ ...entry, line: records });
   }
   return { skipped, records };
 }
@@ -177,8 +208,8 @@ export async function forEachTranscriptEntry(file, visit, { agent = null, withIn
 // Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).
 // With `dedupeUserPrompts`, a user entry with the same timestamp and text as an earlier one is left out and counted in `duplicates`:
 // host compaction rewrites the user rows of a session, so the same prompt can appear twice. With `withInput`, tool entries also keep their
-// serialized input in `inputJson`.
-export async function readTranscript(file, { agent = null, dedupeUserPrompts = false, withInput = false } = {}) {
+// serialized input in `inputJson`. With `withHooks`, the hook text that entered the context is read as 'hook' entries.
+export async function readTranscript(file, { agent = null, dedupeUserPrompts = false, withInput = false, withHooks = false } = {}) {
   const entries = [];
   const seen = new Set();
   let duplicates = 0;
@@ -189,7 +220,7 @@ export async function readTranscript(file, { agent = null, dedupeUserPrompts = f
       seen.add(key);
     }
     entries.push(entry);
-  }, { agent, withInput });
+  }, { agent, withInput, withHooks });
   return { entries, skipped, records, duplicates, lastAssistantText: lastAssistantTextOf(entries), filesTouched: filesTouchedOf(entries) };
 }
 

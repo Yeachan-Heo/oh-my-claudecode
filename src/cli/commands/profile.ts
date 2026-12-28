@@ -30,6 +30,7 @@ import {
 } from 'fs';
 import { homedir } from 'os';
 import { delimiter, join, resolve, sep } from 'path';
+import { loadedFromSettings, takeLoadedSwitches } from '../settings-env.js';
 
 const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$/;
 const ACTIVE_FILE = '.active';
@@ -275,9 +276,23 @@ function writeAlias(name: string): void {
   console.log(chalk.gray(`Alias written: ${script}`));
 }
 
+/**
+ * The environment of `omc setup` for a profile. Switches loaded from the default folder's settings.json are removed, so
+ * they do not reach the profile. A shell value stays.
+ */
+export function profileSetupEnv(
+  profileDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  loaded: ReadonlyMap<string, string> = loadedFromSettings,
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = { ...env, CLAUDE_CONFIG_DIR: profileDir };
+  takeLoadedSwitches(childEnv, loaded);
+  return childEnv;
+}
+
 function defaultRunSetup(profileDir: string): number {
   const result = spawnSync('omc', ['setup', '--quiet'], {
-    env: { ...process.env, CLAUDE_CONFIG_DIR: profileDir },
+    env: profileSetupEnv(profileDir),
     stdio: 'inherit',
     shell: process.platform === 'win32',
   });

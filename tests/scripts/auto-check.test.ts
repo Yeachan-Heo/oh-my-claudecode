@@ -590,7 +590,6 @@ describe('auto check: documentation edits, Windows package managers, setup quest
   });
 
   it('npm and npx start through cmd.exe on Windows, and an argument cmd.exe would expand is refused', async () => {
-    // @ts-expect-error the auto check config is a standalone JavaScript module
     const { spawnSpecFor } = await import('../../scripts/lib/auto-check-config.mjs');
     const shims = tmp('ac-shims-');
     writeFileSync(join(shims, 'npm.cmd'), '');
@@ -884,7 +883,6 @@ describe('auto check: entries, worktrees, documentation files, setup answers', (
   }, 30_000);
 
   it('the Stop budget is kept between 1000 and 115000 ms; a missing or invalid value gives 115000', async () => {
-    // @ts-expect-error the auto check config is a standalone JavaScript module
     const { stopBudgetMs } = await import('../../scripts/lib/auto-check-config.mjs');
     expect(stopBudgetMs(undefined)).toBe(115_000);
     expect(stopBudgetMs('abc')).toBe(115_000);

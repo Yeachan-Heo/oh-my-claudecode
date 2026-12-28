@@ -3,7 +3,7 @@ import { chmodSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rm
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { provisionStandaloneStateLockBridge } from '../installer/index.js';
+import { provisionStandaloneStateLockBridge, STANDALONE_HOOK_LIB_FILES } from '../installer/index.js';
 import { copyHookLibDir } from './helpers/hook-lib.js';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { errorSeriesKey } from '../../scripts/lib/jev-failure-signature.mjs';
@@ -122,7 +122,7 @@ describe('post-tool-use-failure.mjs', () => {
   it.each([
     ['plugin script', SCRIPT_PATH],
     ['installer template', TEMPLATE_SCRIPT_PATH],
-  ])('does not persist tool input or error text that may contain secrets (%s)', (surface, scriptPath) => {
+  ])('does not persist tool input or error text that may contain secrets (%s)', (_surface, scriptPath) => {
     const cwd = makeRepoLocalTempDir();
     const inputSecret = 'issue-4278-input-password';
     const errorSecret = 'issue-4278-error-bearer-token';
@@ -144,26 +144,21 @@ describe('post-tool-use-failure.mjs', () => {
 
     expect(serializedState).not.toContain(inputSecret);
     expect(serializedState).not.toContain(errorSecret);
-    // The series state (plugin script) adds hashes and flags only; the secrets above stay out of it.
-    const seriesFields = surface === 'plugin script'
-      ? {
-        version: 2,
-        signature_hash: expect.any(String),
-        path_hash: null,
-        error_key: expect.any(String),
-        call_key: expect.any(String),
-        package_key: null,
-        package_ts: expect.any(Number),
-        nudge_sent: 0,
-        end_sent: 0,
-      }
-      : {};
+    // The series state adds hashes and flags only; the secrets above stay out of it.
     expect(state).toEqual({
+      version: 2,
       tool_name: 'Bash',
       error: 'Tool execution failed (details omitted for privacy).',
       timestamp: expect.any(String),
       retry_count: 1,
-      ...seriesFields,
+      signature_hash: expect.any(String),
+      path_hash: null,
+      error_key: expect.any(String),
+      call_key: expect.any(String),
+      package_key: null,
+      package_ts: expect.any(Number),
+      nudge_sent: 0,
+      end_sent: 0,
     });
     expect(JSON.stringify(result)).not.toContain(inputSecret);
     expect(JSON.stringify(result)).not.toContain(errorSecret);
@@ -176,8 +171,7 @@ describe('post-tool-use-failure.mjs', () => {
     const cwd = makeRepoLocalTempDir();
     const errorPath = join(cwd, '.omc', 'state', 'last-tool-error.json');
 
-    // The same error twice, more than the 2 s package gap apart: one series of two for the plugin
-    // script, one tool-name count of two for the installer template.
+    // The same error twice, more than the 2 s package gap apart: one series of two for both surfaces.
     for (let i = 0; i < 2; i++) {
       if (i > 0) await new Promise((resolve) => globalThis.setTimeout(resolve, 2100));
       const result = runHook(
@@ -205,7 +199,7 @@ describe('post-tool-use-failure.mjs', () => {
     expect(state.retry_count).toBe(2);
   });
 
-  it('reclaims a stale fallback lock and advances retry guidance (installer template)', () => {
+  it('reclaims a stale fallback lock and starts a new failure series (installer template)', () => {
     const scriptPath = TEMPLATE_SCRIPT_PATH;
     const cwd = makeRepoLocalTempDir();
     const sessionId = 'stale-fallback-installer-template';
@@ -237,13 +231,9 @@ describe('post-tool-use-failure.mjs', () => {
       error: string;
     };
 
-    expect(result.hookSpecificOutput?.additionalContext).toContain('Tool "Bash" has failed 5 times. Stop retrying');
-    expect(state).toEqual({
-      tool_name: 'Bash',
-      error: 'Tool execution failed (details omitted for privacy).',
-      timestamp: expect.any(String),
-      retry_count: 5,
-    });
+    // The unversioned state of the old counter has no series: this failure starts one.
+    expect(result.hookSpecificOutput?.additionalContext).toContain('Tool "Bash" failed.');
+    expect(state).toMatchObject({ version: 2, tool_name: 'Bash', retry_count: 1 });
     expect(existsSync(lockPath)).toBe(false);
   });
 
@@ -789,5 +779,181 @@ fi
 
       expect(result.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
     });
+  });
+});
+
+describe.each([
+  ['plugin script', SCRIPT_PATH],
+  ['installer template', TEMPLATE_SCRIPT_PATH],
+])('failure series contract (%s)', (_surface, scriptPath) => {
+  const seriesDirs: string[] = [];
+  // The series is on by default: an empty value is not '0'.
+  const SERIES_ENV = { OMC_JEV_FAILURE_SERIES: '' };
+  const FIVE_MINUTES_MS = 5 * 60 * 1000;
+
+  afterEach(() => {
+    while (seriesDirs.length > 0) {
+      rmSync(seriesDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  function makeSeriesCwd(): string {
+    mkdirSync(TEST_TMP_ROOT, { recursive: true });
+    const cwd = mkdtempSync(join(TEST_TMP_ROOT, 'series-'));
+    execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+    seriesDirs.push(cwd);
+    return cwd;
+  }
+
+  function bashFailure(cwd: string, sessionId: string, command: string, error: string) {
+    return { tool_name: 'Bash', tool_input: { command }, error, cwd, session_id: sessionId };
+  }
+
+  function seriesStatePath(cwd: string, sessionId: string): string {
+    return join(cwd, '.omc', 'state', 'sessions', sessionId, 'last-tool-error-state.json');
+  }
+
+  function readSeriesState(cwd: string, sessionId: string): Record<string, any> {
+    return JSON.parse(readFileSync(seriesStatePath(cwd, sessionId), 'utf8'));
+  }
+
+  // A version 2 state of one series whose last failure was `ageMs` ago. No package key: the time gap decides.
+  function seedSeries(cwd: string, sessionId: string, command: string, error: string, ageMs: number, retryCount: number) {
+    const at = Date.now() - ageMs;
+    mkdirSync(join(cwd, '.omc', 'state', 'sessions', sessionId), { recursive: true });
+    writeFileSync(seriesStatePath(cwd, sessionId), JSON.stringify({
+      version: 2,
+      tool_name: 'Bash',
+      error: 'Tool execution failed (details omitted for privacy).',
+      timestamp: new Date(at).toISOString(),
+      retry_count: retryCount,
+      error_key: errorSeriesKey('Bash', { command }, error).key,
+      package_key: null,
+      package_ts: at,
+      nudge_sent: 0,
+      end_sent: 0,
+    }));
+  }
+
+  // The package gap is 2 s: a repeat within it is the same attempt, so repeated runs wait past it.
+  const pausePastPackageGap = () => new Promise((resolve) => globalThis.setTimeout(resolve, 2100));
+
+  it('counts the same error five minutes apart as a series of 2', () => {
+    const cwd = makeSeriesCwd();
+    seedSeries(cwd, 'five-min', 'npm test', 'same failure', FIVE_MINUTES_MS, 1);
+
+    const result = runHook(bashFailure(cwd, 'five-min', 'npm test', 'same failure'), SERIES_ENV, scriptPath);
+
+    expect(readSeriesState(cwd, 'five-min')).toMatchObject({ retry_count: 2 });
+    expect(result.hookSpecificOutput?.additionalContext).toContain('Tool "Bash" failed.');
+  });
+
+  it('starts a new series after 31 minutes', () => {
+    const cwd = makeSeriesCwd();
+    seedSeries(cwd, 'thirty-one', 'npm test', 'same failure', 31 * 60 * 1000, 3);
+
+    runHook(bashFailure(cwd, 'thirty-one', 'npm test', 'same failure'), SERIES_ENV, scriptPath);
+
+    expect(readSeriesState(cwd, 'thirty-one')).toMatchObject({ retry_count: 1 });
+  });
+
+  it('keeps two different Bash errors of one command in two series', () => {
+    const cwd = makeSeriesCwd();
+    const command = 'npm test';
+    runHook(bashFailure(cwd, 'two-errors', command, 'first failure'), SERIES_ENV, scriptPath);
+    const second = runHook(bashFailure(cwd, 'two-errors', command, 'second failure'), SERIES_ENV, scriptPath);
+
+    const state = readSeriesState(cwd, 'two-errors');
+    expect(state).toMatchObject({
+      retry_count: 1,
+      error_key: errorSeriesKey('Bash', { command }, 'second failure').key,
+    });
+    expect(state.series).toEqual([
+      expect.objectContaining({ retry_count: 1, error_key: errorSeriesKey('Bash', { command }, 'first failure').key }),
+    ]);
+    expect(second.hookSpecificOutput?.additionalContext).toContain('Tool "Bash" failed.');
+  });
+
+  it('counts two alternating series each to its own threshold', async () => {
+    const cwd = makeSeriesCwd();
+    const sessionId = 'alternating';
+    const a = ['cat a.txt', 'Error: ENOENT a.txt'];
+    const b = ['cat b.txt', 'Error: EACCES b.txt'];
+    const outputs: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      if (i > 0) await pausePastPackageGap();
+      const [command, error] = i % 2 === 0 ? a : b;
+      const result = runHook(bashFailure(cwd, sessionId, command, error), SERIES_ENV, scriptPath);
+      outputs.push(result.hookSpecificOutput?.additionalContext ?? '');
+    }
+
+    expect(outputs[3]).toContain('Tool "Bash" failed.');
+    expect(outputs[4]).toContain('[OMC FAILURE SERIES] Tool "Bash"');
+    expect(outputs[5]).toContain('[OMC FAILURE SERIES] Tool "Bash"');
+    const state = readSeriesState(cwd, sessionId);
+    expect(state).toMatchObject({ retry_count: 3, error_key: errorSeriesKey('Bash', { command: b[0] }, b[1]).key });
+    expect(state.series).toEqual([
+      expect.objectContaining({ retry_count: 3, error_key: errorSeriesKey('Bash', { command: a[0] }, a[1]).key }),
+    ]);
+  }, 40_000);
+
+  it('adds the nudge at the third repeat and the final state at the fourth', async () => {
+    const cwd = makeSeriesCwd();
+    const outputs: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      if (i > 0) await pausePastPackageGap();
+      const result = runHook(bashFailure(cwd, 'hint-steps', 'npm test', 'same failure'), SERIES_ENV, scriptPath);
+      outputs.push(result.hookSpecificOutput?.additionalContext ?? '');
+    }
+
+    expect(outputs[0]).toContain('Tool "Bash" failed.');
+    expect(outputs[1]).toContain('Tool "Bash" failed.');
+    expect(outputs[2]).toContain('[OMC FAILURE SERIES] Tool "Bash"');
+    expect(outputs[3]).toContain('[OMC FAILURE SERIES: FINAL] Tool "Bash"');
+    expect(readSeriesState(cwd, 'hint-steps')).toMatchObject({ retry_count: 4, nudge_sent: 1, end_sent: 1 });
+  }, 40_000);
+
+  it('counts nothing with OMC_JEV_FAILURE_SERIES=0 and keeps the base guidance', () => {
+    const cwd = makeSeriesCwd();
+    seedSeries(cwd, 'switch-off', 'npm test', 'same failure', FIVE_MINUTES_MS, 3);
+
+    const result = runHook(
+      bashFailure(cwd, 'switch-off', 'npm test', 'same failure'),
+      { OMC_JEV_FAILURE_SERIES: '0' },
+      scriptPath,
+    );
+
+    expect(result.hookSpecificOutput?.additionalContext).toContain('Tool "Bash" failed.');
+    expect(readSeriesState(cwd, 'switch-off')).toMatchObject({ retry_count: 1 });
+    expect(readSeriesState(cwd, 'switch-off')).not.toHaveProperty('version');
+  });
+});
+
+describe('standalone hook lib list for the failure series', () => {
+  it('lists every lib module the template imports and the modules the series module needs', () => {
+    const template = readFileSync(join(REPO_ROOT, 'templates', 'hooks', 'post-tool-use-failure.mjs'), 'utf8');
+    const templateLibs = [
+      ...template.matchAll(/'lib',\s*'([^']+)'/g),
+      ...template.matchAll(/'\.\/lib\/([^']+)'/g),
+    ].map((m) => m[1]);
+    expect(templateLibs.length).toBeGreaterThan(0);
+
+    // The relative imports of the series module, followed transitively. state-lock.mjs is provisioned as a bridge.
+    const seriesClosure = new Set<string>();
+    const queue = ['failure-series-state.mjs'];
+    while (queue.length > 0) {
+      const file = queue.pop()!;
+      if (seriesClosure.has(file) || file === 'state-lock.mjs') continue;
+      seriesClosure.add(file);
+      const source = readFileSync(join(REPO_ROOT, 'scripts', 'lib', file), 'utf8');
+      for (const m of source.matchAll(/from '\.\/([^']+)'/g)) queue.push(m[1]);
+    }
+
+    const listed = new Set<string>(STANDALONE_HOOK_LIB_FILES);
+    for (const file of [...templateLibs, ...seriesClosure]) {
+      expect(listed.has(file), file).toBe(true);
+    }
+    expect(listed.has('jev-failure-series.mjs')).toBe(true);
+    expect(listed.has('jev-failure-signature.mjs')).toBe(true);
   });
 });

@@ -69,6 +69,7 @@ import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
 import { loadConfig } from '../config/loader.js';
 import { listModelProfileNames } from '../config/model-profiles.js';
 import { resolveHeadroomLaunch } from './commands/headroom.js';
+import { takeLoadedSwitches, withLoadedSwitches } from './settings-env.js';
 
 // Flag mapping
 const MADMAX_FLAG = '--madmax';
@@ -2147,6 +2148,9 @@ export function parsePluginDirArg(args: string[]): string | null {
 }
 
 export async function launchCommand(args: string[]): Promise<void> {
+  // Switches from the user's settings.json are used by this launch only; the session gets them from Claude Code.
+  const loaded = takeLoadedSwitches();
+
   // Capture --plugin-dir <path> so the HUD wrapper (and any other env-aware
   // child of Claude Code) can resolve the active plugin root via OMC_PLUGIN_ROOT.
   // Non-consuming: the flag still flows through to Claude Code untouched.
@@ -2214,15 +2218,6 @@ export async function launchCommand(args: string[]): Promise<void> {
   // Extract OMC-specific --headroom flag: the session goes through the local Headroom proxy.
   // Nothing is written to settings.json; the variables reach tmux panes via TMUX_ENV_FORWARD.
   const { headroomEnabled, remainingArgs: argsAfterHeadroom } = extractHeadroomFlag(profileFlag.remainingArgs);
-  if (headroomEnabled) {
-    const headroom = await resolveHeadroomLaunch(process.env);
-    if (!headroom.ok) {
-      console.error(`[omc] ${headroom.message}`);
-      process.exit(1);
-    }
-    Object.assign(process.env, headroom.env);
-    console.error(`[omc] ${headroom.notice}`);
-  }
 
   const cwd = process.cwd();
 
@@ -2246,6 +2241,17 @@ export async function launchCommand(args: string[]): Promise<void> {
     console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
     process.exit(1);
   }
+  // Without --profile the switches of the default settings.json apply to the gate; a --profile launch reads its own folder.
+  if (headroomEnabled) {
+    const headroom = await resolveHeadroomLaunch(profileDir === undefined ? withLoadedSwitches(loaded, process.env) : process.env);
+    if (!headroom.ok) {
+      console.error(`[omc] ${headroom.message}`);
+      process.exit(1);
+    }
+    Object.assign(process.env, headroom.env);
+    console.error(`[omc] ${headroom.notice}`);
+  }
+
   const launchConfigDir = prepareOmcLaunchConfigDir(profileDir);
   if (isDefaultClaudeConfigDirPath(launchConfigDir)) {
     delete process.env.CLAUDE_CONFIG_DIR;

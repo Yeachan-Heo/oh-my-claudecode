@@ -43,6 +43,8 @@ function getPluginDistEntrypoints(pluginRoot: string): string[] {
     // Imported by hook scripts through new URL(...), which the literal scan below does not see.
     join(pluginRoot, "dist", "features", "checkpoint", "index.js"),
     join(pluginRoot, "dist", "features", "session-archive", "hook.js"),
+    // Loaded by the wiki hook scripts through a dynamic import inside try/catch, so a load failure would go unseen.
+    join(pluginRoot, "dist", "hooks", "wiki", "storage.js"),
   ]);
   for (const hookScript of hookScripts) {
     const source = readFileSync(join(REPO_ROOT, hookScript), "utf8");

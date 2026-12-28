@@ -1,0 +1,34 @@
+/* global process */
+// The one reader of security.disableExternalLLM for the scripts. Mirrors isExternalLLMDisabled() in src/lib/security-config.ts,
+// the setting vision_describe refuses on: OMC_SECURITY=strict, or disableExternalLLM true in the user config
+// (claude-omc/config.jsonc) or in a project config (.claude/omc.jsonc). The files are read raw, so only a value the user wrote counts.
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { stripJsoncComments } from './agent-model-config.mjs';
+
+// The security section of one config file says disableExternalLLM: true. A file that cannot be read or parsed says nothing, as in
+// src/lib/security-config.ts loadSecurityFromConfigFiles.
+function hasDisabledExternalLlm(path) {
+  if (!existsSync(path)) return false;
+  try {
+    return JSON.parse(stripJsoncComments(readFileSync(path, 'utf8')))?.security?.disableExternalLLM === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when external LLM use is off for this environment. `cwd` is the directory the caller works in (the payload cwd of a hook),
+ * or undefined. The project config is read from CLAUDE_PROJECT_DIR, `cwd` and the process working directory: either file that
+ * disables external use is enough.
+ */
+export function externalLlmDisabled(cwd, env = process.env) {
+  if (env.OMC_SECURITY === 'strict') return true;
+  const configDir = process.platform === 'win32'
+    ? env.APPDATA || join(homedir(), 'AppData', 'Roaming')
+    : env.XDG_CONFIG_HOME || join(homedir(), '.config');
+  const projectDirs = [env.CLAUDE_PROJECT_DIR, cwd, process.cwd()].filter(Boolean);
+  const files = [join(configDir, 'claude-omc', 'config.jsonc'), ...projectDirs.map((dir) => join(dir, '.claude', 'omc.jsonc'))];
+  return files.some(hasDisabledExternalLlm);
+}

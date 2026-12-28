@@ -16,7 +16,7 @@ Do not report problems yet and do not modify files.
 
 ## Unit review
 
-Your scope is one unit: its `name`, its `files`, and its `focus`. Other reviewers cover the rest of the change. Read the diff hunks for your files, then the full current versions of those files and the code they call.
+Your scope is one unit: its `name`, its `files`, and its `focus`. Other reviewers cover the rest of the change. Read the hunks for your files in the saved diff. The saved diff wins over the current file: where they differ, review the diff and note the difference. Read each untracked file in your unit directly, then the code those files call.
 
 Examine every changed hunk in your scope and report every real problem. On a large unit, review the riskiest code first. Return an empty list when there is nothing to report.
 
@@ -33,3 +33,5 @@ Report each problem with its evidence. Do not report formatting or preferences t
 ## Reporting
 
 A unit's error review and its design review are reported separately, and both are kept apart from the standards and intent axes. Do not rank them against each other.
+
+The report lists every changed file in one of three groups: reviewed (it is in a unit), excluded (with the reason from the plan), or uncovered (no unit review reached it; name it, so the gap is visible).

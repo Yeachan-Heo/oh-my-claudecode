@@ -3,13 +3,15 @@
 Chat platforms are adapters under `src/notifications/platforms/`. Each one is off unless its switch is set to `1`:
 `OMC_<ID>=1`, with dashes in the id read as underscores (`google-chat` uses `OMC_GOOGLE_CHAT`).
 
-The built-in adapters are `ntfy`, `irc`, `mattermost`, `matrix`, `signal`, `simplex`, `sms`, `line`, `google-chat`,
-`raft`, `buzz`, `dingtalk`, `wecom` and `weixin`. Each section below lists the variables the code reads.
+The 27 built-in adapters (`src/notifications/platforms/builtin.ts`) are `relay`, `ntfy`, `irc`, `mattermost`, `matrix`, `signal`,
+`simplex`, `sms`, `line`, `google-chat`, `raft`, `buzz`, `dingtalk`, `wecom`, `weixin`, `nextcloud-talk`, `synology-chat`, `zalo-bot`,
+`teams`, `clickclack`, `twitch`, `nostr`, `qqbot`, `whatsapp`, `whatsapp-cloud`, `zalo-personal` and `tlon`. Each section below lists the variables the
+code reads. `whatsapp-cloud` is described in `docs/REFERENCE.md`.
 
 ## Setup
 
-1. Set the adapter's switch and its settings. The adapter is configured by these variables alone.
-2. Choose the events in `.omc-config.json`. A `notifications` block sets the events; its `enabled` must be a boolean:
+1. Set the adapter's switch and its settings. Except for `relay` (see below), the adapter is configured by these variables alone.
+2. Choose the events in `.omc-config.json` (`~/.claude/.omc-config.json`, or `$CLAUDE_CONFIG_DIR/.omc-config.json` when that variable is set). A `notifications` block sets the events; its `enabled` must be a boolean:
 
 ```json
 {
@@ -25,9 +27,11 @@ The built-in adapters are `ntfy`, `irc`, `mattermost`, `matrix`, `signal`, `simp
 Which events an active adapter receives is set by the verbosity (`OMC_NOTIFY_VERBOSITY`, or `verbosity` in the
 notifications block; default `session`). At `minimal` and `session` it receives session-start, session-end, session-idle,
 approval-request, escalation, human-ask and cron-output. `agent` adds agent-call, and `verbose` sends every event except
-compact-start. Two events are sent at any verbosity once they are switched on: `ask-user-question` with
+compact-start. Three events are sent at any verbosity once they are switched on: `ask-user-question` with
 `events.ask-user-question.enabled: true`, and `compact-start` with `OMC_NOTIFY_COMPACTION=1` or
-`events.compact-start.enabled: true`. An `events` entry with `enabled: false` turns its event off.
+`events.compact-start.enabled: true`, and `session-stop` with `events.session-stop.enabled: true`. An `events` entry with `enabled: false` turns its event off.
+
+`session-stop` is sent when the Stop hook keeps a ralph or autopilot run going, with a session id, once per run; the message names the mode and the iteration (`Iteration: n/max`). It is sent only when the event is enabled under `events` in the notification config (`{"events": {"session-stop": {"enabled": true}}}`); an enabled platform alone does not send it.
 
 ## Who can answer
 
@@ -336,6 +340,182 @@ Switch: `OMC_WEIXIN=1`.
   Set one first, because the pairing code of an unknown sender cannot reach the owner until a recipient exists.
 
 Inbound is a long-poll loop.
+
+## Relay
+
+**What it does:** sends notifications through a relay connector. The connector runs on the machine that holds the platform tokens, so this machine never sees them. Replies come back through the same connector (see Limits).
+
+**Where it works:** the plugin. The standalone install was not checked for relay. The `omc` command is needed on both machines: install it with `npm i -g oh-my-claude-sisyphus@latest`. The plugin alone does not give you `omc`.
+
+**Two machines or one?** The steps below work either way.
+
+- **Same machine** (the connector and this session run on one computer): use `http://127.0.0.1:25295` as the connector address. Plain http is accepted only for `127.0.0.1` or `[::1]`.
+- **Different machines**: the connector address must be `https://…`. Put the connector behind https first.
+
+Steps 1 to 4 run on the machine that holds the platform tokens (the connector). Steps 5 to 8 run on the machine where Claude Code runs (the agent). Steps 9 and 10 check it.
+
+### Connector machine
+
+1. Make a file `~/relay-connector.json` with one block per platform you use. Each block must have `enabled: true`, otherwise the connector does not send to that platform or read its replies:
+
+   ```json
+   {
+     "telegram": { "enabled": true, "botToken": "<bot token>", "chatId": "<chat id>" }
+   }
+   ```
+
+   Other blocks: `discord-bot` needs `enabled`, `botToken` and `channelId`. `slack-bot` needs `enabled`, `botToken` and `channelId`; for replies from Slack it also needs `appToken`, and the connector needs Node 22 or later.
+
+2. Make the file readable by you only: `chmod 600 ~/relay-connector.json`. On Linux and macOS the connector refuses to start if anyone else can read the file.
+3. Make a one-time token, put it in a variable and print it. Copy the printed value now: step 4 takes over this terminal, and step 5 needs the value.
+
+   ```bash
+   export RELAY_ENROLL_TOKEN="$(openssl rand -hex 24)"
+   echo "$RELAY_ENROLL_TOKEN"
+   ```
+
+4. Start the connector. It keeps this terminal busy, so leave it running:
+
+   ```bash
+   omc relay connector serve --config ~/relay-connector.json --enroll-token-env RELAY_ENROLL_TOKEN
+   ```
+
+   It listens on `127.0.0.1:25295`. To change that, add `--host` and `--port`. Its secret is the file `connector-secret.json` in its state directory: `~/.local/state/omc/relay-connector/` on Linux (under `$XDG_STATE_HOME` when that is set), `~/.omc/state/relay-connector/` on macOS and Windows, or `$OMC_HOME/state/relay-connector/` when `OMC_HOME` is set. The connector refuses to start without a stored secret unless the variable from step 3 is set.
+
+### Agent machine
+
+5. Run step 6 in a second terminal on this machine. Set the same token there first, with the value that step 3 printed. Do not generate a new one:
+
+   ```bash
+   export RELAY_ENROLL_TOKEN="<the same token as in step 3>"
+   ```
+
+6. Enroll this machine once. Use the connector address from the choice above:
+
+   ```bash
+   omc relay enroll --url http://127.0.0.1:25295 --token "$RELAY_ENROLL_TOKEN"
+   ```
+
+   For a different machine, use `https://…` instead. The output says `relay enroll: the secret is stored in the 0600 relay secret file` on success. A second enrollment is refused with "refused by the connector (HTTP 403)", because the connector already holds its secret. The same HTTP 403 appears on a first enrollment when the token differs from the one in the connector's terminal. To enroll again, stop the connector, delete `connector-secret.json` in its state directory, and start step 4 again.
+
+7. Add the `notifications` block to `.omc-config.json`. Its location is `~/.claude/.omc-config.json`, or `$CLAUDE_CONFIG_DIR/.omc-config.json` when that variable is set. Both `enabled` and the `url` are required. `enabled` must be `true` or `false`; a `notifications` block without it turns all notifications off, not only the relay:
+
+   ```json
+   {
+     "notifications": {
+       "enabled": true,
+       "adapters": {
+         "relay": { "url": "http://127.0.0.1:25295", "platform": "telegram" }
+       }
+     }
+   }
+   ```
+
+   `platform` is `telegram` (the default), `discord` or `slack`. It must be the platform whose block you wrote in step 1. Without it the agent sends to `telegram`, and a connector without a Telegram block answers "platform telegram is not configured on this connector". For a different machine, replace the `url` with the `https://…` address.
+
+8. Set `OMC_RELAY=1` in the environment of the Claude Code session. Without it the relay adapter is not used (`OMC_RELAY=1` is required even when everything else is set).
+
+### Check it
+
+9. Test one send from the agent machine:
+
+   ```bash
+   OMC_RELAY=1 OMC_NOTIFY_SEND=1 omc notify send --to relay "test"
+   ```
+
+   On success it prints `relay: sent` and exits with 0. On failure it prints `relay: <cause>` and exits with 1. The causes you will see:
+
+   - `relay is not enrolled: run omc relay enroll`: step 6 was not done on this machine.
+   - `adapters.relay.url is not set`: the block from step 7 is missing, is not valid JSON, or has no `url`.
+   - `No notification config: set the notifications block …` (exit 2): `enabled` in the block is not `true`/`false`.
+   - `relay send failed: TypeError: fetch failed`: the connector is not running, or the `url` is wrong.
+   - `relay send failed: HTTP 400: platform … is not configured on this connector`: the `platform` in step 7 has no block in step 1.
+   - `relay send failed: HTTP 502: HTTP 401` (or another code from the platform): the platform rejected the token or the chat id in step 1.
+   - Behind an https proxy, a stopped connector shows the proxy's status instead, for example `relay send failed: HTTP 502` with nothing after it.
+
+   Hooks that send notifications print nothing when a send fails, so use this command to find the cause. `omc relay status` shows only the queue counts and does not check the connector.
+
+10. Check the queue: `omc relay status` prints the counts (queued, corrupt, expired). Nothing is queued unless `OMC_NOTIFY_OUTBOX=1` is set; then a send that fails on the way is kept, and `omc relay flush` sends it again. An HTTP 400 refusal, a missing `url` and a missing enrollment are not queued.
+
+### Limits
+
+- A reply also needs its sender in `OMC_RELAY_ALLOWED_USERS` (the sender id on the connector's platform) or an approved pairing, a session in tmux or Herdr, and `OMC_REPLY_ENABLED` not set to `false`.
+- The connector sends to its own chat only. A `target` in the agent's config that is not the connector's configured chat is refused.
+
+## Other adapters
+
+Each of these is off unless its switch is `1`. Settings are read from the environment. Each section names the variables, what they do, and where the adapter sends and receives. The listener runs only with `OMC_REPLY_ENABLED=true` (or `notifications.reply.enabled: true`), and a reply is injected only into a session that runs in tmux or Herdr. A `notifications` block in `.omc-config.json`, when present, must also have `enabled: true` for listening: with `enabled: false` there, `OMC_REPLY_ENABLED=true` starts no listener.
+
+### Nextcloud Talk
+
+Switch: `OMC_NEXTCLOUD_TALK=1`.
+
+- Sending needs `OMC_NEXTCLOUD_TALK_BASE_URL`, `OMC_NEXTCLOUD_TALK_ROOM` and `OMC_NEXTCLOUD_TALK_SECRET`. The message goes to the Talk bot message endpoint of the base URL for that room. The request is signed with the secret: HMAC-SHA256 over a random header and the message text.
+- Listening needs `OMC_NEXTCLOUD_TALK_SECRET`. The bot webhook posts to `/nextcloud-talk-webhook` on `OMC_NEXTCLOUD_TALK_HOST`:`OMC_NEXTCLOUD_TALK_PORT` (default 127.0.0.1:8647). A request is accepted only when `X-Nextcloud-Talk-Signature` is the HMAC-SHA256 of the random header followed by the body, keyed with the secret.
+
+### Synology Chat
+
+Switch: `OMC_SYNOLOGY_CHAT=1`.
+
+- Sending needs `OMC_SYNOLOGY_CHAT_WEBHOOK_URL`, which must be https. The adapter posts a form field `payload` holding JSON with `text` to that URL. The URL is the only credential it sends.
+- Listening needs `OMC_SYNOLOGY_CHAT_TOKEN`. An outgoing webhook posts to `/synology-chat-webhook` on `OMC_SYNOLOGY_CHAT_HOST`:`OMC_SYNOLOGY_CHAT_PORT` (default 127.0.0.1:8648). A request is accepted only when its form field `token` equals the token.
+
+### Zalo Bot
+
+Switch: `OMC_ZALO_BOT=1`.
+
+- Sending needs `OMC_ZALO_BOT_TOKEN` and `OMC_ZALO_BOT_HOME_CHANNEL` (the chat id). The text goes to `sendMessage` of the Zalo Bot API at `https://bot-api.zaloplatforms.com`. The token is part of the request path and is never logged.
+- Listening needs `OMC_ZALO_BOT_SECRET`. The webhook is `/zalo-bot-webhook` on `OMC_ZALO_BOT_HOST`:`OMC_ZALO_BOT_PORT` (default 127.0.0.1:8649). A request is accepted only when its `X-Bot-Api-Secret-Token` header equals the secret. Text messages (`message.text.received`) are read.
+
+### Teams
+
+Switch: `OMC_TEAMS=1`.
+
+- Login: `OMC_TEAMS_APP_ID`, `OMC_TEAMS_APP_PASSWORD` and `OMC_TEAMS_TENANT_ID`. The adapter requests a Bot Framework token from `login.microsoftonline.com` for the tenant (client credentials, scope `https://api.botframework.com/.default`).
+- Sending needs those three and `OMC_TEAMS_HOME_CHANNEL` (a conversation id). The text is posted as an activity to the conversation's service URL. The service URL comes from a stored conversation reference, which exists only after a message from that conversation has reached the listener; until then a send fails with "a message from the conversation is needed first". An approval request is sent as an Adaptive Card.
+- Listening needs the three login variables. Bot Framework posts activities to `/api/messages` on `OMC_TEAMS_HOST`:`OMC_TEAMS_PORT` (default 127.0.0.1:8650). An activity is accepted only with a token for `OMC_TEAMS_APP_ID` whose service URL claim matches the activity. `GET /health` answers `ok`.
+- `OMC_TEAMS_REQUIRE_MENTION` (default 1; `0` or `false` turns it off): in a group a message counts only when it mentions the bot.
+
+### ClickClack
+
+Switch: `OMC_CLICKCLACK=1`.
+
+- Sending needs `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_TOKEN` and `OMC_CLICKCLACK_HOME_CHANNEL`. The text is posted as Markdown to `<URL>/api/channels/<channel>/messages`, with the token as a Bearer token.
+- Listening needs `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_TOKEN` and `OMC_CLICKCLACK_WORKSPACE`. It opens `/api/realtime/ws` for the workspace with the token in the `Authorization` header (`wss` for an https URL). `message.created` and `thread.reply_created` events are read. The bot's own messages are dropped when `OMC_CLICKCLACK_BOT_USER_ID` (optional) names it.
+
+### Twitch
+
+Switch: `OMC_TWITCH=1`.
+
+- Sending and listening both need `OMC_TWITCH_TOKEN` (the OAuth token, with or without the `oauth:` prefix), `OMC_TWITCH_NICK` (the bot's login) and `OMC_TWITCH_CHANNEL` (with or without `#`).
+- Sending opens a short IRC-over-TLS session to `OMC_TWITCH_HOST` (default `irc.chat.twitch.tv`) on `OMC_TWITCH_PORT` (default 6697). It logs in, joins the channel, waits for its own JOIN, posts the text as PRIVMSG lines, and quits. The session is bounded by 10 seconds.
+- Listening keeps the connection open and reads the channel's PRIVMSG lines. The sender id is the login in lower case.
+
+### QQ Bot
+
+Switch: `OMC_QQBOT=1`.
+
+- Login: `OMC_QQBOT_APP_ID` and `OMC_QQBOT_CLIENT_SECRET`. An access token is requested from `OMC_QQBOT_TOKEN_URL` (default `https://bots.qq.com/app/getAppAccessToken`).
+- Sending also needs `OMC_QQBOT_HOME_CHANNEL`, either `c2c:<openid>` or `group:<openid>`. The text goes to `OMC_QQBOT_API_BASE` (default `https://api.sgroup.qq.com`) at `/v2/users/<openid>/messages` or `/v2/groups/<openid>/messages`.
+- Listening needs the app id and client secret. It reads the gateway URL from `<API_BASE>/gateway/bot`, identifies with the token and the C2C and group @-message intents, and hands messages to the sender gate.
+
+### Nostr
+
+Switch: `OMC_NOSTR=1`.
+
+- `OMC_NOSTR_PRIVATE_KEY`: the bot's 32-byte secret key in hex. It signs events and decrypts messages. Needed to send and to listen.
+- `OMC_NOSTR_RELAYS`: comma-separated `ws://` or `wss://` URLs. Needed to send and to listen.
+- `OMC_NOSTR_HOME_CHANNEL`: the recipient's x-only public key in hex. Needed to send.
+- Sending publishes an encrypted direct message (NIP-04, kind 4) to every relay. The send succeeds when one relay answers OK.
+- Listening subscribes to kind-4 events tagged with the bot's public key on each relay. An event is handled only when its id and signature check out, its sender key is allowed, and it decrypts.
+
+### Tlon
+
+Switch: `OMC_TLON=1`.
+
+- `OMC_TLON_URL` (the ship's base URL; `https` or `http`. OMC does not check that an `http` address is on the local network), `OMC_TLON_SHIP` (the bot's own ship, for example `~zod`) and `OMC_TLON_CODE` (the ship's `+code`, used to log in). Listening needs these three.
+- Sending also needs `OMC_TLON_TARGET`, the ship whose direct messages carry the notifications. Each send logs in, pokes one direct message, waits for the ship's confirmation on the event stream, and deletes its channel. The exchange is bounded by 10 seconds.
+- Listening reads direct messages from the chat firehose (app chat, path `/v3`). Group chat is not read.
 
 ## Limits
 

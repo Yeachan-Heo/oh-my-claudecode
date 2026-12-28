@@ -28,7 +28,7 @@ import type {
 } from "./types.js";
 import { DEFAULT_CONFIG } from "./types.js";
 
-import { loadConfig } from "../../config/loader.js";
+import { loadPlanOutputConfig } from "./plan-config.js";
 import { resolvePlanOutputAbsolutePath } from "../../config/plan-output.js";
 import {
   readRalphState,
@@ -513,7 +513,7 @@ export function getPlanPath(directory: string): string {
   return resolvePlanOutputAbsolutePath(
     directory,
     "autopilot-impl",
-    loadConfig(),
+    loadPlanOutputConfig(directory),
   );
 }
 

@@ -15,7 +15,7 @@ export interface SessionStatePathOptions {
 }
 
 /** The absolute path of the .omc root of a worktree directory, respecting OMC_STATE_DIR. */
-export function resolveOmcStateRoot(directory: string): Promise<string>;
+export function resolveOmcStateRoot(directory: string, inlineOnly?: boolean): Promise<string>;
 
 /** The project identifier of a working tree: the name of its centralized OMC state directory. */
 export function projectIdentifierOf(directory: string, env?: Record<string, string | undefined>): Promise<string>;

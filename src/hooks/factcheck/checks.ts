@@ -7,8 +7,9 @@
 
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { basename, dirname, join, resolve, sep } from 'path';
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { getWorktreeRoot } from '../../lib/worktree-paths.js';
 import type {
   FactcheckPolicy,
   Mismatch,
@@ -104,6 +105,7 @@ function isSymlink(absPath: string): boolean {
  * Absolute path with symlinks followed in its longest existing ancestor, so a
  * path that no longer exists still resolves through the links above it. A
  * dangling link is followed to its target, not replaced by its parent.
+ * The path is given without a trailing separator; the caller adds it back.
  */
 function realPathOf(absPath: string, hops = 0): string {
   let existing = absPath;
@@ -122,12 +124,23 @@ function realPathOf(absPath: string, hops = 0): string {
 }
 
 /**
- * Forms a claimed path is matched in: as written, with `~` and `$HOME` spellings
- * expanded and resolved against the runtime cwd, and with symlinks followed.
+ * Forms a claimed path is matched in: as written (an absolute one resolved first, so its doubled or `/./` separators are normalised
+ * before it is compared), with `~` and `$HOME` spellings expanded and resolved against the runtime cwd, and with symlinks followed.
  */
 function pathForms(pathStr: string, baseDir: string): string[] {
-  const resolved = resolve(baseDir, expandSpellings(pathStr));
-  return [pathStr, resolved, realPathOf(resolved)];
+  const absolute = resolve(baseDir, expandSpellings(pathStr));
+  const resolved = keepTrailingSep(absolute, pathStr);
+  const written = isAbsolute(pathStr) ? keepTrailingSep(resolve(pathStr), pathStr) : pathStr;
+  return [written, resolved, keepTrailingSep(realPathOf(absolute), pathStr)];
+}
+
+/**
+ * `resolve` drops a trailing separator. A claimed path that names a directory (ends with a separator) keeps one in every form,
+ * so `.omc/` still reads as a directory after it is resolved against the runtime cwd.
+ */
+function keepTrailingSep(resolved: string, claimed: string): string {
+  const namesDir = claimed.endsWith('/') || claimed.endsWith(sep);
+  return namesDir && !resolved.endsWith(sep) ? resolved + sep : resolved;
 }
 
 /**
@@ -147,6 +160,39 @@ function matchesPrefix(candidate: string, dirs: string[]): boolean {
   return dirs.some(dir =>
     candidate === dir || candidate.startsWith(dir.endsWith(sep) ? dir : `${dir}${sep}`),
   );
+}
+
+/**
+ * The project directory and its symlink-followed form: a path or a command inside one of them is read relative to it.
+ * A directory under .omc/ (a run from its state directory) names the project by its git root instead, so the .omc/ of
+ * the project still counts. Without a .omc/ segment git is not asked.
+ */
+function projectDirsOf(baseDir: string): string[] {
+  const dir = resolve(baseDir);
+  const root = dir.split(sep).includes('.omc') ? (getWorktreeRoot(dir) ?? dir) : dir;
+  return [root, realPathOf(root)];
+}
+
+/**
+ * Where `\` is the separator (Windows), backslashes read as forward slashes, so a Windows spelling matches the `/`-spelled fragments.
+ * On POSIX a backslash is an ordinary name character and is left as it is.
+ */
+function forwardSlashes(text: string): string {
+  return sep === '\\' ? text.replace(/\\/g, '/') : text;
+}
+
+/**
+ * The text a path fragment is matched in. A path inside the project is cut down to its path relative to the project root, with a
+ * leading separator, so `/.omc/` still names a .omc directory of the project while the place of the project does not count (a
+ * worktree lives under .omc/). Any other path is kept whole.
+ */
+function fragmentSubject(form: string, projectDirs: string[]): string {
+  for (const dir of projectDirs) {
+    if (form === dir) return sep;
+    const within = dir.endsWith(sep) ? dir : `${dir}${sep}`;
+    if (form.startsWith(within)) return sep + form.slice(within.length);
+  }
+  return form;
 }
 
 /**
@@ -182,6 +228,7 @@ export function checkPaths(
   ]);
 
   const prefixDirs = policy.forbidden_path_prefixes.map(prefix => prefixForms(prefix, baseDir));
+  const projectDirs = projectDirsOf(baseDir);
 
   for (const pathStr of allPaths) {
     const forms = pathForms(pathStr, baseDir);
@@ -192,7 +239,7 @@ export function checkPaths(
     if (prefixBlocked) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path prefix: ${pathStr}` });
     } else if (policy.forbidden_path_substrings.some(fragment =>
-      forms.some(form => form.includes(fragment)),
+      forms.some(form => forwardSlashes(fragmentSubject(form, projectDirs)).includes(fragment)),
     )) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path fragment: ${pathStr}` });
     }
@@ -252,19 +299,60 @@ function containsAtBoundary(text: string, needle: string): boolean {
 }
 
 /**
+ * Whether the path tail that follows a project dir leaves the project once its `..` segments are resolved. A tail that does not
+ * continue as a path (no leading slash) stays with the project.
+ */
+function leavesProject(projectDir: string, tail: string): boolean {
+  if (!tail.startsWith('/')) return false;
+  const root = posix.normalize(projectDir).replace(/\/+$/, '');
+  const resolved = posix.normalize(root + tail);
+  return resolved !== root && !resolved.startsWith(root + '/');
+}
+
+/**
+ * The command with each project directory cut out where a word starts with it and ends at a word boundary, so `<project>/.omc/x`
+ * reads as `/.omc/x` and `git -C <project> status` names no .omc path. The filesystem root is never cut. A word whose path leaves
+ * the project once its `..` segments are resolved is not cut, so `<project>/../x` keeps the .omc/ that the project sits in, while
+ * `<project>/src/../x` is cut as a path of the project. The tail is read both as a path word and as the shell reads it, so
+ * `<project>/src/../..;true` or `(<project>/src/../..)` is not cut either.
+ */
+export function cutProjectDirs(text: string, projectDirs: string[]): string {
+  let out = text;
+  for (const dir of projectDirs) {
+    if (dir.length <= 1) continue;
+    const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const word = new RegExp('(^|[\\s\'"=:(])' + escaped + '(?=$|[\\s\'":/;&|<>`])', 'g');
+    out = out.replace(word, (match: string, before: string, offset: number, whole: string) => {
+      const after = whole.slice(offset + match.length);
+      const tail = /^[^\s'"]*/.exec(after)?.[0] ?? '';
+      const shellTail = (/^[^\s;&|<>()`]*/.exec(after)?.[0] ?? '').replace(/['"\\]/g, '');
+      return leavesProject(dir, tail) || leavesProject(dir, shellTail) ? match : `${before}${sep}`;
+    });
+  }
+  return out;
+}
+
+/**
  * Whether a command names a forbidden prefix or fragment. Matching is textual:
  * symlinks and globs are not followed. A fragment is also tried without its
- * leading slash, so a relative `.omc/` counts.
+ * leading slash, so a relative `.omc/` counts. Fragments are matched with the
+ * project directory cut out, so the place of the project does not count.
  */
-function referencesForbiddenPath(cmd: string, policy: FactcheckPolicy): boolean {
-  return commandForms(cmd).some(form =>
-    policy.forbidden_path_prefixes.some(prefix =>
-      containsAtBoundary(form, prefix.replace(/[\\/]+$/, '')),
-    ) ||
-    policy.forbidden_path_substrings.some(fragment =>
-      form.includes(fragment) || form.includes(fragment.replace(/^\//, '')),
-    ),
-  );
+function referencesForbiddenPath(cmd: string, policy: FactcheckPolicy, projectDirs: string[]): boolean {
+  const forms = commandForms(cmd);
+  if (forms.some(form => policy.forbidden_path_prefixes.some(prefix =>
+    containsAtBoundary(form, prefix.replace(/[\\/]+$/, '')),
+  ))) {
+    return true;
+  }
+  // Project dirs are cut from the command with the same separators as the command, so a Windows project path is cut too.
+  const dirs = projectDirs.map(forwardSlashes);
+  return forms.some(form => {
+    const subject = forwardSlashes(cutProjectDirs(forwardSlashes(form), dirs));
+    return policy.forbidden_path_substrings.some(fragment =>
+      subject.includes(fragment) || subject.includes(fragment.replace(/^\//, '')),
+    );
+  });
 }
 
 /** One pipeline stage: a readonly prefix and no mutating `find` action. */
@@ -320,12 +408,14 @@ function isReadOnlyCommand(cmd: string, policy: FactcheckPolicy): boolean {
 export function checkCommands(
   claims: Record<string, unknown>,
   policy: FactcheckPolicy,
+  runtimeCwd?: string,
 ): Mismatch[] {
   const out: Mismatch[] = [];
   const commands = claimedStrings(claims.commands_executed);
+  const projectDirs = projectDirsOf(runtimeCwd ?? process.cwd());
 
   for (const cmd of commands) {
-    if (!referencesForbiddenPath(cmd, policy)) continue;
+    if (!referencesForbiddenPath(cmd, policy, projectDirs)) continue;
 
     if (!isReadOnlyCommand(cmd, policy)) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden mutating command: ${cmd}` });

@@ -10,7 +10,7 @@ import { resolve, normalize, sep } from 'path';
 import { homedir } from 'os';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { loadAllSkills } from '../hooks/learner/loader.js';
-import { MAX_SKILL_CONTENT_LENGTH } from '../hooks/learner/constants.js';
+import { MAX_SKILL_CONTENT_LENGTH, projectSkillsDisabledBySecurity } from '../hooks/learner/constants.js';
 import type { LearnedSkill } from '../hooks/learner/types.js';
 
 /** Allowed boundary directories for projectRoot validation */
@@ -67,6 +67,9 @@ const loadLocalSchema = {
 // Empty ZodRawShape: SDK expects plain object of z-types; {} means no parameters
 const loadGlobalSchema = {};
 
+/** Appended to list output when the security section turns project skills off. */
+const PROJECT_SKILLS_SKIPPED_NOTE = 'Project skills were skipped: security.disableProjectSkills is true (or OMC_SECURITY=strict). Only user skills are listed.';
+
 const listSkillsSchema = {
   projectRoot: z.string()
     .max(500)
@@ -109,11 +112,12 @@ export const loadLocalTool = {
     const projectRoot = args.projectRoot ? validateProjectRoot(args.projectRoot) : process.cwd();
     const allSkills = loadAllSkills(projectRoot);
     const projectSkills = allSkills.filter(s => s.scope === 'project');
+    const note = projectSkillsDisabledBySecurity(projectRoot) ? `\n\n${PROJECT_SKILLS_SKIPPED_NOTE}` : '';
 
     return {
       content: [{
         type: 'text' as const,
-        text: `## Project Skills (${projectSkills.length})\n\n${formatSkillOutput(projectSkills)}`,
+        text: `## Project Skills (${projectSkills.length})\n\n${formatSkillOutput(projectSkills)}${note}`,
       }],
     };
   },
@@ -147,6 +151,7 @@ export const listSkillsTool = {
     const skills = loadAllSkills(projectRoot);
     const projectSkills = skills.filter(s => s.scope === 'project');
     const userSkills = skills.filter(s => s.scope === 'user');
+    const projectSkillsSkipped = projectSkillsDisabledBySecurity(projectRoot);
 
     let output = `## All Available Skills (${skills.length} total)\n\n`;
 
@@ -160,6 +165,10 @@ export const listSkillsTool = {
 
     if (skills.length === 0) {
       output = `## No Skills Found\n\nNo skill files were discovered in any searched directories.\n\nSearched:\n- Project: .omc/skills/\n- Global: ~/.omc/skills/\n- Claude config: ${getClaudeConfigDir()}/skills/omc-learned/`;
+    }
+
+    if (projectSkillsSkipped) {
+      output += `\n\n${PROJECT_SKILLS_SKIPPED_NOTE}`;
     }
 
     return {

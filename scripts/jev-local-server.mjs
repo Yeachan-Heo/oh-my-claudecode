@@ -13,10 +13,13 @@
  *
  * Environment: OMC_JEV_LOCAL_BACKEND (base URL of the engine, required), OMC_JEV_LOCAL_MODEL
  * (default gemma3:1b). Run: node scripts/jev-local-server.mjs --port <N>
+ * With security.disableExternalLLM set the engine must be a loopback address; the server does not start otherwise.
  */
 
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
+import { externalLlmDisabled } from "./lib/external-llm.mjs";
+import { isLocalEndpoint } from "./lib/endpoint-profiles.mjs";
 
 export const JEV_LOCAL_PATH = "/v1/systemone";
 export const JEV_LOCAL_DEFAULT_MODEL = "gemma3:1b";
@@ -236,6 +239,8 @@ async function askEngine({ base, model, fetchFn, timeoutMs, messages }) {
         top_logprobs: TOP_LOGPROBS,
       }),
       signal: controller.signal,
+      // A redirect would send the question to another host: refuse it.
+      redirect: "error",
     });
     if (!response.ok) throw new HttpError(502, `engine answered HTTP ${response.status}`);
     return await response.json();
@@ -373,6 +378,9 @@ function runAsMain() {
     const port = portFromArgs(process.argv);
     const backend = process.env.OMC_JEV_LOCAL_BACKEND;
     if (!backend) throw new Error("OMC_JEV_LOCAL_BACKEND is not set: give the base URL of an OpenAI-compatible engine");
+    if (!isLocalEndpoint(backend) && externalLlmDisabled(process.cwd(), process.env)) {
+      throw new Error("OMC_JEV_LOCAL_BACKEND is a remote address and security.disableExternalLLM is set: the engine must be on this machine (127.0.0.1, localhost or [::1])");
+    }
     const model = process.env.OMC_JEV_LOCAL_MODEL || JEV_LOCAL_DEFAULT_MODEL;
     const server = createJevLocalServer({ backend, model });
     server.listen(port, LOOPBACK_HOST, () => {

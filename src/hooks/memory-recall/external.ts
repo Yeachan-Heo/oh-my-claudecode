@@ -5,10 +5,12 @@
  * The claude-mem provider answers with a context text instead of records; it is used for the prompt and for session start.
  */
 
-import { isInsideRepository, loadClaudeMemConfig, loadProviderConfig } from '../../lib/memory-provider/config.js';
+import { isInsideRepository, loadClaudeMemConfig, loadProviderConfig, projectRootOf } from '../../lib/memory-provider/config.js';
 import { claudeMemContext, claudeMemEnvelope } from '../../lib/memory-provider/claude-mem.js';
 import { createMemoryProvider, EXTERNAL_NOTICE, externalEnvelope } from '../../lib/memory-provider/provider.js';
-import { getSecurityConfig } from '../../lib/security-config.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { resolveAnchoredProjectMemoryRoot } from '../project-memory/root.js';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 
 const SEARCH_LIMIT = 5;
 
@@ -21,22 +23,31 @@ export async function externalRecallText(
 ): Promise<string | null> {
   const claudeMem = loadClaudeMemConfig(env, root);
   if (claudeMem !== null) {
-    if (!isInsideRepository(claudeMem.repositoryRoot, root) || getSecurityConfig(root).disableExternalLLM) return null;
+    if (!isInsideRepository(claudeMem.repositoryRoot, root) || isExternalLLMDisabled(root)) return null;
     const context = await claudeMemContext(claudeMem, env, { scope: 'agent', query });
     return context === null ? null : claudeMemEnvelope(mask(context));
   }
   const config = loadProviderConfig(env, root);
   if (config === null || config.autoRecall === null) return null;
   if (!isInsideRepository(config.autoRecall.repositoryRoot, root)) return null;
+  // The query is the prompt: under disableExternalLLM only a loopback provider is searched. A refused search is a failed one.
+  if (isExternalLLMDisabled(root) && !isLoopbackJevEndpoint(config.baseUrl)) return null;
   const result = await createMemoryProvider(config, env).search(query, SEARCH_LIMIT, config.autoRecall.timeoutMs);
   if (!result.ok) return null;
   return externalEnvelope(EXTERNAL_NOTICE, result.value.map(memory => ({ id: mask(memory.id), content: mask(memory.content) })));
 }
 
-/** The claude-mem context of a session start, as the envelope text; null when the service is off, out of scope, or empty. */
+/**
+ * The claude-mem context of a session start, as the envelope text; null when the service is off, out of scope, or empty.
+ * The switch counts from the working directory, from the project root and from the configured repository root and the
+ * project root of that repository root.
+ */
 export async function externalSessionStartText(cwd: string, env: NodeJS.ProcessEnv): Promise<string | null> {
   const config = loadClaudeMemConfig(env, cwd);
-  if (config === null || !isInsideRepository(config.repositoryRoot, cwd) || getSecurityConfig(cwd).disableExternalLLM) return null;
+  if (config === null || !isInsideRepository(config.repositoryRoot, cwd)) return null;
+  // The switch is read from the project root, as the prompt path reads it, as well as from the directory and the configured root.
+  // A configured root below the project does not hide the switch of the project root: projectRootOf walks up to its .git entry.
+  if (isExternalLLMDisabled(cwd) || isExternalLLMDisabled(resolveAnchoredProjectMemoryRoot(cwd)) || isExternalLLMDisabled(config.repositoryRoot) || isExternalLLMDisabled(projectRootOf(config.repositoryRoot))) return null;
   const context = await claudeMemContext(config, env, { scope: 'session-start' });
   return context === null ? null : claudeMemEnvelope(context);
 }

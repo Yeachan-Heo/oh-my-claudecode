@@ -2,7 +2,7 @@
  * Tests for Wiki Storage
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
@@ -26,6 +26,25 @@ import {
 } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import type { WikiPage } from '../types.js';
+
+// The yaml package is loaded with createRequire. The flag makes that load fail as it does in a plugin copy without node_modules.
+const yamlMissing = vi.hoisted(() => ({ value: false }));
+vi.mock('module', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('module')>();
+  return {
+    ...actual,
+    createRequire: (filename: string | URL) => {
+      const load = actual.createRequire(filename);
+      const guarded = (id: string) => {
+        if (yamlMissing.value && id === 'yaml') {
+          throw Object.assign(new Error(`Cannot find module '${id}'`), { code: 'MODULE_NOT_FOUND' });
+        }
+        return load(id);
+      };
+      return guarded as unknown as ReturnType<typeof actual.createRequire>;
+    },
+  };
+});
 
 function makePage(overrides: Partial<WikiPage> = {}): WikiPage {
   return {
@@ -156,6 +175,205 @@ schemaVersion: 1
 
     it('should return null for invalid frontmatter', () => {
       expect(parseFrontmatter('no frontmatter here')).toBeNull();
+    });
+
+    it('reads lists written as "- item" lines under their key, indented or not', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+tags:
+  - t1
+  - t2
+sources:
+  - a.md
+  - b.md
+supersedes:
+- old.md
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+      expect(parsed!.frontmatter.tags).toEqual(['t1', 't2']);
+      expect(parsed!.frontmatter.sources).toEqual(['a.md', 'b.md']);
+      expect(parsed!.frontmatter.supersedes).toEqual(['old.md']);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
+      expect(parsed!.content).toBe('body');
+    });
+
+    it('reads a list whose key line holds only a comment as the list under that key', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+tags: # my tags
+  - t1
+  - t2
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+      expect(parsed!.frontmatter.tags).toEqual(['t1', 't2']);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
+    });
+
+    it('reads 007, 1.10 and true in a block list as the text written', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+sources:
+  - 007
+  - 1.10
+  - true
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+      expect(parsed!.frontmatter.sources).toEqual(['007', '1.10', 'true']);
+      const again = parseFrontmatter(serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content }));
+      expect(again!.frontmatter.sources).toEqual(['007', '1.10', 'true']);
+    });
+
+    it('keeps a non-item line under a block list through a read and a write', () => {
+      const raw = `---
+title: T
+supersedes:
+  - old.md
+date created: 2025-01-01
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`;
+      const parsed = parseFrontmatter(raw);
+
+      expect(parsed!.frontmatter.supersedes).toBeUndefined();
+      expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - old.md', 'date created: 2025-01-01']);
+      const written = serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+      expect(written.match(/^supersedes:$/gm)).toHaveLength(1);
+      expect(written.match(/^  - old\.md$/gm)).toHaveLength(1);
+      expect(written.match(/^date created: 2025-01-01$/gm)).toHaveLength(1);
+    });
+
+    it('keeps a comment line under a block list through a read and a write', () => {
+      const raw = `---
+title: T
+supersedes:
+  - old.md
+  # uwaga
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`;
+      const parsed = parseFrontmatter(raw);
+
+      expect(parsed!.frontmatter.supersedes).toBeUndefined();
+      expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - old.md', '  # uwaga']);
+      const written = serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+      expect(written.match(/^  # uwaga$/gm)).toHaveLength(1);
+      expect(written.match(/^  - old\.md$/gm)).toHaveLength(1);
+    });
+
+    it('reads a page as before when the yaml package cannot be loaded', () => {
+      yamlMissing.value = true;
+      try {
+        const parsed = parseFrontmatter(`---
+title: T
+tags:
+  - t1
+sources:
+  - a.md
+supersedes:
+  - old.md
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+        expect(parsed).not.toBeNull();
+        expect(parsed!.frontmatter.title).toBe('T');
+        expect(parsed!.frontmatter.tags).toEqual([]);
+        expect(parsed!.frontmatter.sources).toEqual([]);
+        expect(parsed!.frontmatter.supersedes).toBeUndefined();
+        expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - old.md']);
+        expect(parsed!.content).toBe('body');
+      } finally {
+        yamlMissing.value = false;
+      }
+    });
+
+    it('writes each item of a block list once', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+sources:
+  - a.md
+supersedes:
+  - old.md
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+      const written = serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+
+      expect(written.match(/a\.md/g)).toHaveLength(1);
+      expect(written.match(/old\.md/g)).toHaveLength(1);
+      const again = parseFrontmatter(written);
+      expect(again!.frontmatter.sources).toEqual(['a.md']);
+      expect(again!.frontmatter.supersedes).toEqual(['old.md']);
+      expect(again!.frontmatter.extra).toBeUndefined();
+    });
+
+    it('reads a page whose list under sources is invalid YAML as before', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+tags: [t]
+sources:
+  - a: [
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+      expect(parsed).not.toBeNull();
+      expect(parsed!.frontmatter.title).toBe('T');
+      expect(parsed!.frontmatter.tags).toEqual(['t']);
+      expect(parsed!.frontmatter.sources).toEqual([]);
+      expect(parsed!.content).toBe('body');
+      expect(parseFrontmatter(serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content }))).not.toBeNull();
+    });
+
+    it('keeps the lines of a supersedes list that is invalid YAML as raw extra lines', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+supersedes:
+  - a: [
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+      expect(parsed!.frontmatter.supersedes).toBeUndefined();
+      expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - a: [']);
+    });
+
+    it('writes a page with inline lists and unknown keys back unchanged', () => {
+      const raw = `---
+title: "Plain"
+tags: ["a", "b"]
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-02T00:00:00.000Z
+sources: ["s1"]
+links: []
+category: reference
+confidence: medium
+schemaVersion: 1
+custom_key: keep me
+custom_list:
+  - x
+---
+Body`;
+      const parsed = parseFrontmatter(raw);
+      const written = serializePage({ filename: 'plain.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+
+      expect(written).toBe(raw);
+      expect(parseFrontmatter(written)!.frontmatter).toEqual(parsed!.frontmatter);
     });
 
     it('reads recall and conflicted written as True or yes, and does not read no as true', () => {

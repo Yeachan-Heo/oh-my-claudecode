@@ -160,6 +160,30 @@ psm_disable_worktree_hooks() {
     return 1
 }
 
+# Prints the key of the first smudge or process filter of the clone whose command has a relative path, and returns 0; returns 1
+# when none has. worktree add runs those filters on the PR tree (it skips only the hooks), so a relative command is a file of the PR.
+# A word of the command counts as relative when it has a '/' and does not start with '/' or '~'.
+# Usage: psm_relative_filter <local_repo>
+psm_relative_filter() {
+    local local_repo="$1"
+    local entry key value word
+    local -a words=()
+    while IFS= read -r -d '' entry; do
+        [[ "$entry" == *$'\n'* ]] || continue
+        key="${entry%%$'\n'*}"
+        value="${entry#*$'\n'}"
+        read -r -a words <<< "$value"
+        for word in "${words[@]}"; do
+            word="${word//[\"\']/}"
+            if [[ "$word" == */* && "$word" != /* && "$word" != '~'* ]]; then
+                printf '%s\n' "$key"
+                return 0
+            fi
+        done
+    done < <(git -C "$local_repo" config -z --get-regexp '^filter\..+\.(smudge|process)$' 2>/dev/null)
+    return 1
+}
+
 # Create a worktree for PR review
 # Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch> [assessed_sha] [skip_deps 0|1]
 # skip_deps 1 leaves the source node_modules out of the worktree (PR code must not reach host dependencies).
@@ -192,6 +216,12 @@ psm_create_pr_worktree() {
         return 1
     }
 
+    # worktree add runs the clone's smudge and process filters on the PR tree. A relative command would be a file of that tree.
+    if psm_relative_filter "$local_repo" >/dev/null; then
+        echo "error|A git filter uses a relative path and would run code from the PR; review refused."
+        return 1
+    fi
+
     # Fetch the PR branch
     git fetch origin "pull/${pr_number}/head:psm-pr-${pr_number}-review" >/dev/null 2>&1 || {
         echo "error|Failed to fetch PR #${pr_number}"
@@ -218,6 +248,14 @@ psm_create_pr_worktree() {
         psm_discard_new_worktree "$local_repo" "$worktree_path" >/dev/null 2>&1 || true
         git -C "$local_repo" branch -D "psm-pr-${pr_number}-review" >/dev/null 2>&1 || true
         echo "error|review refused: could not turn off the PR-tree hooks in the review worktree"
+        return 1
+    fi
+
+    # info/exclude hides only untracked files. A tracked .psm/ would be overwritten by the review context and stay dirty.
+    if [[ -n "$(git -C "$worktree_path" ls-files -- .psm)" ]]; then
+        psm_discard_new_worktree "$local_repo" "$worktree_path" >/dev/null 2>&1 || true
+        git -C "$local_repo" branch -D "psm-pr-${pr_number}-review" >/dev/null 2>&1 || true
+        echo "error|This PR tracks files under .psm/; review refused."
         return 1
     fi
 
@@ -438,6 +476,31 @@ psm_remove_worktree() {
     fi
 
     echo "removed|$worktree_path"
+    return 0
+}
+
+# Removes the review worktree of one PR and its local review branch, so the next fetch takes the PR head as it is now. A
+# worktree that psm_remove_worktree keeps (dirty, locked or unreadable) stops the reset before the branch is touched.
+# Usage: psm_reset_review_worktree <local_repo> <worktree_path> <pr_number>
+psm_reset_review_worktree() {
+    local local_repo="$1"
+    local worktree_path="$2"
+    local pr_number="$3"
+    local branch="psm-pr-${pr_number}-review"
+
+    if [[ ! "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error|Invalid PR number for the review reset: ${pr_number}" >&2
+        return 1
+    fi
+    if [[ -d "$worktree_path" ]]; then
+        psm_remove_worktree "$local_repo" "$worktree_path" || return 1
+    fi
+    if git -C "$local_repo" show-ref --verify --quiet "refs/heads/${branch}"; then
+        git -C "$local_repo" branch -D "$branch" >/dev/null 2>&1 || {
+            echo "error|could not delete branch ${branch}" >&2
+            return 1
+        }
+    fi
     return 0
 }
 

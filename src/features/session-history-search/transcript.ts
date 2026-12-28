@@ -125,13 +125,18 @@ export interface LoadedTranscript {
   skipped: number;
 }
 
-export async function loadTranscript(ref: SessionTranscriptRef, subagents: boolean): Promise<LoadedTranscript> {
-  const main = await readTranscript(ref.file);
+// `withHooks` reads the hook text that entered the context as 'hook' entries; only `usage --cost` asks for it.
+export async function loadTranscript(
+  ref: SessionTranscriptRef,
+  subagents: boolean,
+  { withHooks = false }: { withHooks?: boolean } = {},
+): Promise<LoadedTranscript> {
+  const main = await readTranscript(ref.file, { withHooks });
   const entries = [...main.entries];
   let skipped = main.skipped;
   if (subagents) {
     for (const sub of subagentFiles(ref)) {
-      const part = await readTranscript(sub.file, { agent: sub.agent });
+      const part = await readTranscript(sub.file, { agent: sub.agent, withHooks });
       entries.push(...part.entries);
       skipped += part.skipped;
     }

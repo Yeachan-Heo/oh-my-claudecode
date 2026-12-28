@@ -379,7 +379,7 @@ describe.each(HOOKS)("Finalize gate of the %s", (_label, hookOf) => {
     const out = claimStop(sid, { OMC_FINALIZE: "1" }, { stop_hook_active: true });
 
     expect(out.decision).toBeUndefined();
-    expect(String(out.systemMessage)).toContain("released");
+    expect(String(out.systemMessage)).toContain("does not block it again");
   });
 });
 

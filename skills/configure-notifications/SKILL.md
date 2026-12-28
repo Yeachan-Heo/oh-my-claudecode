@@ -1083,4 +1083,27 @@ Enable it for a session with `omc --webhook` (sets `OMC_WEBHOOK=1`), and configu
 - `method` is `POST` (default) or `PUT`.
 - `headers` is optional.
 
+### Body template
+
+By default the body is the standard OMC JSON. To send another JSON shape, set `bodyTemplate` next to `url`. `bodyTemplate` is a JSON object, not text. Only string values are filled in; keys, numbers and `true`/`false` are written exactly as they are.
+
+```json
+{
+  "notifications": {
+    "enabled": true,
+    "webhook": {
+      "enabled": true,
+      "url": "https://example.com/hooks/omc",
+      "bodyTemplate": { "chat_id": 42, "text": "{{projectName}}: {{message}}" }
+    }
+  }
+}
+```
+
+- `{{name}}` is replaced with the variable's value. An unknown name or an unset value becomes empty text.
+- Variables: `event`, `message`, `projectName`, `projectPath`, `sessionId`, `timestamp`, `duration`, `reason`, `question`, `questionOptions`, `contextSummary`, `lastAssistantMessage`, `agentsSpawned`, `agentsCompleted`, `activeMode`. The full list is `KNOWN_VARIABLES` in `src/notifications/template-engine.ts`.
+- `{{duration}}` without a time gives `unknown`, so `{{#if duration}}` is always true.
+- `{{#if name}}...{{/if}}` keeps its content only when the variable is not empty. It works inside one string, does not nest and has no `else`.
+- With `OMC_NOTIFY_OUTBOX=1`, the body from a template gets no `created_at` or `sent_at` field.
+
 For OpenClaw, the gateway is configured separately in `${CLAUDE_CONFIG_DIR:-~/.claude}/omc_config.openclaw.json`; see [OpenClaw Integration](../../README.md#openclaw-integration) in README.md for the file format.

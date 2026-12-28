@@ -11,6 +11,7 @@
  * - setup: Sync all OMC components (hooks, agents, skills)
  */
 
+import './settings-env.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 import { Command, CommanderError, Option } from 'commander';
@@ -30,11 +31,11 @@ import {
   formatUpdateNotification,
   getInstalledVersion,
   reconcileUpdateRuntime,
+  silentAutoUpdate,
   CONFIG_FILE,
   type OMCConfig,
 } from '../features/auto-update.js';
 import {
-  getPackageDir,
   install as installOmc,
   isInstalled,
   hasEnabledOmcPlugin,
@@ -42,6 +43,7 @@ import {
   getInstallInfo
 } from '../installer/index.js';
 import { ensureContainedFsAddon } from '../installer/contained-fs-addon.js';
+import { getPackageDir } from '../utils/package-dir.js';
 import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
 import {
   waitCommand,
@@ -58,6 +60,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
+import { doctorProcessesCommand } from './commands/doctor-processes.js';
 import { doctorProvidersCommand } from './commands/doctor-providers.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorPolicyCommand } from './commands/doctor-policy.js';
@@ -98,6 +101,7 @@ import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { verifyPrCommand } from './commands/verify-pr.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { tddGuardInitCommand } from './commands/tdd-guard.js';
+import { factcheckClaimsCommand, factcheckReadinessCommand } from './commands/factcheck.js';
 import { locksCommand } from './commands/file-claims.js';
 import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from './commands/public-check.js';
 import { secretsAuditCommand, secretsCheckCommand } from './commands/secrets.js';
@@ -239,6 +243,7 @@ import { rtkCheckCommand } from './commands/rtk-check.js';
 import { fleetCommand } from './commands/fleet.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
+import { boardCommand } from './commands/board.js';
 import { teamReportCommand } from './commands/team-report.js';
 import { gateCommand } from './commands/gate.js';
 import { modelCostCommand } from './commands/model-cost.js';
@@ -263,6 +268,7 @@ import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
 import { toolsCommand } from './commands/tools-serve.js';
+import { voiceCommand } from './commands/voice-serve.js';
 import { profileCommand } from './commands/profile.js';
 import { channelCommand } from './commands/channel.js';
 import { commitmentsCommand } from './commands/commitments.js';
@@ -277,9 +283,11 @@ import { removedCommand } from './removed-command.js';
 import { isTelemetryEnabled } from '../../scripts/lib/update-telemetry.mjs';
 import { migrateCommand } from './commands/migrate.js';
 import { notifyCommand } from './commands/notify.js';
+import { setupWhatsApp } from '../notifications/whatsapp-consent.js';
 import { ledgerQueryCommand, ledgerStatusCommand, ledgerVerifyCommand } from './commands/ledger.js';
 import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
 import { relayCommand } from './commands/relay.js';
+import { addConfigSchema } from './config-schema.js';
 
 hardenWindowsExeSearch();
 
@@ -355,8 +363,8 @@ async function defaultAction() {
     return;
   }
 
-  // `refine` and `gate` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
-  if (args[0] === 'refine' || args[0] === 'gate') {
+  // `refine`, `gate` and `board` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
+  if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board') {
     console.error(`error: unknown command '${args[0]}'`);
     process.exit(1);
   }
@@ -537,11 +545,15 @@ program
   .description('Show current configuration')
   .option('-v, --validate', 'Validate configuration')
   .option('-p, --paths', 'Show configuration file paths')
+  .option('--add-schema', 'Add the $schema key that points editors at the config schema')
+  .option('--project', 'With --add-schema: write the project config (.claude/omc.jsonc) instead of the user config')
   .addHelpText('after', `
 Examples:
   $ omc config                   Show current configuration
   $ omc config --validate        Validate configuration files
   $ omc config --paths           Show config file locations
+  $ omc config --add-schema      Add $schema to the user config for editor completion
+  $ omc config --add-schema --project  Add $schema to the project config
 
   }`)
   .action(async (options) => {
@@ -554,6 +566,22 @@ Examples:
       console.log(chalk.blue('\nFile status:'));
       console.log(`  User:    ${existsSync(paths.user) ? chalk.green('exists') : chalk.gray('not found')}`);
       console.log(`  Project: ${existsSync(paths.project) ? chalk.green('exists') : chalk.gray('not found')}`);
+      return;
+    }
+
+    if (options.addSchema) {
+      try {
+        const result = addConfigSchema({ project: Boolean(options.project), cwd: process.cwd() });
+        console.log(result.changed ? `Added $schema to ${result.file}` : `$schema is already set in ${result.file}`);
+      } catch (error) {
+        console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+        process.exitCode = 1;
+      }
+      return;
+    }
+    if (options.project) {
+      console.error(chalk.red('--project needs --add-schema'));
+      process.exitCode = 1;
       return;
     }
 
@@ -1066,7 +1094,7 @@ Examples:
     console.log(chalk.blue('\nEnabled Features:'));
     const features = session.config.features;
     if (features) {
-      console.log(`  Parallel Execution:      ${features.parallelExecution ? chalk.green('enabled') : chalk.gray('disabled')}`);
+      console.log(`  Parallel Execution:      ${features.parallelExecution ? chalk.green('enabled') : chalk.gray('disabled')} (informational only)`);
       console.log(`  LSP Tools:               ${features.lspTools ? chalk.green('enabled') : chalk.gray('disabled')}`);
       console.log(`  AST Tools:               ${features.astTools ? chalk.green('enabled') : chalk.gray('disabled')}`);
       console.log(`  Continuation Enforcement:${features.continuationEnforcement ? chalk.green('enabled') : chalk.gray('disabled')}`);
@@ -1126,6 +1154,7 @@ program
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--standalone', 'Force npm update even in plugin context')
   .option('--clean', 'Purge old plugin cache versions immediately (bypass 24h grace period)')
+  .addOption(new Option('--background', 'Silent update run by the SessionStart hook; prints nothing').hideHelp())
   .addHelpText('after', `
 Examples:
   $ omc update                   Check and install updates
@@ -1133,6 +1162,12 @@ Examples:
   $ omc update --force           Force reinstall
   $ omc update --standalone      Force npm update in plugin context`)
   .action(async (options) => {
+    if (options.background) {
+      // Started detached by the standalone SessionStart hook: prints nothing, and silentAutoUpdate() writes its own log.
+      // It repeats the opt-in and security checks and takes the update lock.
+      await silentAutoUpdate().catch(() => null);
+      return;
+    }
     if (!options.quiet) {
       console.log(chalk.blue('Oh-My-ClaudeCode Update\n'));
     }
@@ -1736,6 +1771,7 @@ sessionCmd
   .option('--since <duration|date>', 'Only include rows since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope: current (default) or all')
   .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--cost', 'Add the cost at list prices (OMC_PRICING_FILE, else the bundled table); not a bill')
   .option('--json', 'Output usage as JSON')
   .action(async (options) => {
     const code = await sessionUsageCommand({
@@ -1743,6 +1779,7 @@ sessionCmd
       since: options.since,
       project: options.project,
       subagents: options.subagents,
+      cost: options.cost,
       json: options.json,
       workingDirectory: process.cwd(),
     });
@@ -2789,6 +2826,41 @@ Examples:
   });
 
 /**
+ * Factcheck command: checks the claims file of a run and reads the readiness of the sentinel log
+ */
+const factcheckCmd = program
+  .command('factcheck')
+  .description('Check the claims file of a run (--claims), or read the readiness of the sentinel log (readiness)')
+  .option('--claims <path>', 'Claims JSON file to check (exit 1 on FAIL)')
+  .addHelpText('after', `
+Examples:
+  $ omc factcheck --claims .omc/state/factcheck/claims.json
+  $ omc factcheck readiness`)
+  .action((options: { claims?: string }) => {
+    if (!options.claims) {
+      console.error('omc factcheck: pass --claims <path>, or use the readiness subcommand');
+      process.exitCode = 1;
+      return;
+    }
+    process.exitCode = factcheckClaimsCommand(options.claims);
+  });
+
+factcheckCmd
+  .command('readiness')
+  .description('Exit 1 unless the sentinel log passes its readiness thresholds (exit 0 when the guard is off)')
+  .addHelpText('after', `
+Examples:
+  $ omc factcheck readiness`)
+  .action(() => {
+    if (factcheckCmd.opts().claims) {
+      console.error('omc factcheck: --claims does not go with readiness');
+      process.exitCode = 1;
+      return;
+    }
+    process.exitCode = factcheckReadinessCommand();
+  });
+
+/**
  * Hook integrity command: verify or store the SHA-256 baseline of the plugin hook scripts
  */
 const hookIntegrityCmd = program
@@ -2935,6 +3007,7 @@ Examples:
   $ omc doctor jev                              Check the Jev key, endpoint and model
   $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor mcp                              List this project's MCP servers and their status
+  $ omc doctor processes                        List the child processes OMC recorded and their state
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
   .hook('preAction', (thisCommand) => {
@@ -2972,6 +3045,22 @@ Examples:
   $ omc doctor team-routing --json              Output results as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorTeamRoutingCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('processes')
+  .description('List the child processes OMC recorded, or stop one orphan record by pid')
+  .option('--json', 'Output as JSON')
+  .option('--stop <pid>', 'Stop one orphan record by pid; refused unless its start identity still matches')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor processes                        List recorded processes and their state
+  $ omc doctor processes --stop 4242            Stop the orphan record with pid 4242
+  $ omc doctor processes --json                 Output the list as JSON`)
+  .action(async (_options, command) => {
+    const opts = command.optsWithGlobals();
+    const exitCode = await doctorProcessesCommand({ json: opts.json ?? false, stop: opts.stop as string | undefined });
     process.exit(exitCode);
   });
 
@@ -3506,14 +3595,15 @@ if (process.env.OMC_REFINE === '1') refineCommand(program);
  * - Shows clear summary of what was installed/updated
  */
 program
-  .command('setup')
-  .description('Run OMC setup to sync all components (hooks, agents, skills)')
+  .command('setup [platform]')
+  .description('Run OMC setup to sync all components (hooks, agents, skills), or set up one platform (whatsapp)')
   .option('-f, --force', 'Force reinstall even if already up to date')
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--no-plugin', 'Install bundled skills from the current package instead of relying on plugin-provided skills')
   .option('--plugin-dir-mode', 'Treat OMC as launched via --plugin-dir at runtime (skip agent/skill copy; HUD + hooks + CLAUDE.md still installed)')
   .option('--skip-hooks', 'Skip hook installation')
   .option('--force-hooks', 'Force reinstall hooks even if unchanged')
+  .option('--accept-ban-risk', 'With whatsapp: accept that WhatsApp can restrict the account (Baileys is unofficial)')
   .addHelpText('after', `
 Examples:
   $ omc setup                     Sync all OMC components
@@ -3522,8 +3612,21 @@ Examples:
   $ omc setup --plugin-dir-mode   Skip agent/skill copy (used with claude --plugin-dir)
   $ omc setup --quiet             Silent setup for scripts
   $ omc setup --skip-hooks        Install without hooks
-  $ omc setup --force-hooks       Force reinstall hooks`)
-  .action(async (options) => {
+  $ omc setup --force-hooks       Force reinstall hooks
+  $ omc setup whatsapp --accept-ban-risk   Accept the WhatsApp (Baileys) ban risk`)
+  .action(async (platform: string | undefined, options) => {
+    if (platform !== undefined) {
+      const outcome = platform === 'whatsapp'
+        ? setupWhatsApp({ acceptBanRisk: !!options.acceptBanRisk })
+        : { code: 2, message: `Unknown setup target: ${platform}` };
+      if (outcome.code === 0) {
+        console.log(chalk.green(outcome.message));
+        return;
+      }
+      console.error(chalk.yellow(outcome.message));
+      process.exit(outcome.code);
+    }
+
     if (!options.quiet) {
       console.log(chalk.blue('Oh-My-ClaudeCode Setup\n'));
     }
@@ -4351,10 +4454,12 @@ program.addCommand(rtkCheckCommand());
 program.addCommand(fleetCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
+if (process.env.OMC_BOARD === '1') program.addCommand(boardCommand());
 if (process.env.OMC_TEAM_REPORT === '1') program.addCommand(teamReportCommand());
 if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
 if (trackerSwitchOn(process.env)) program.addCommand(trackerCommand());
 program.addCommand(toolsCommand());
+program.addCommand(voiceCommand());
 program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(buildPolicyCommand());

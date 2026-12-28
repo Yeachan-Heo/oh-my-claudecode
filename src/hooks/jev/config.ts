@@ -71,7 +71,9 @@ import { join } from 'node:path';
 
 import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { externalLlmDisabled } from '../../../scripts/lib/external-llm.mjs';
 import { jevProfileSelection } from '../../../scripts/lib/jev-profile.mjs';
 
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
@@ -198,7 +200,7 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
       }
     }
   }
-  const selected = jevProfileSelection(env);
+  const selected = jevProfileSelection(env, isExternalLLMDisabled() || externalLlmDisabled(process.cwd(), env));
   return {
     apiKey: selected.key || null,
     masterOff,
@@ -234,7 +236,7 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (mes
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
     pointExcerptChars,
-    model: jevProfileSelection(env).model,
+    model: jevProfileSelection(env, isExternalLLMDisabled() || externalLlmDisabled(process.cwd(), env)).model,
     logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),
@@ -311,6 +313,8 @@ export function endpointProfileText(reason: string): string {
       return 'the endpoint profiles file or the profile is invalid';
     case 'key_pool_ambiguous':
       return 'the profile has no keySlots and two or more OMC_ENDPOINT_KEY_n are set';
+    case 'external_llm_disabled':
+      return 'external LLM use is disabled (security.disableExternalLLM or OMC_SECURITY=strict) and the endpoint is not a literal loopback address';
     default:
       return `the profile cannot be used (${reason})`;
   }
