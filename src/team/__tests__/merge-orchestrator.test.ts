@@ -1485,7 +1485,7 @@ describe('worker registration', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker('alice');
       let reads = 0;
-      cfg.checkServiceOwnership = () => (reads++ === 0 ? 'owned' : 'unknown');
+      cfg.checkServiceOwnership = () => (reads++ === 1 ? 'unknown' : 'owned');
       await expect(handle.drainAndStop()).rejects.toThrow('auto_merge_service_ownership_unknown');
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
@@ -1505,7 +1505,7 @@ describe('worker registration', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker('alice');
       let reads = 0;
-      cfg.checkServiceOwnership = () => (reads++ < 2 ? 'owned' : 'unknown');
+      cfg.checkServiceOwnership = () => (reads++ === 2 ? 'unknown' : 'owned');
       await expect(handle.drainAndStop()).rejects.toThrow('auto_merge_service_ownership_unknown');
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
@@ -1518,15 +1518,22 @@ describe('worker registration', () => {
       const cfg = defaultConfig(repoRoot);
       cfg.checkServiceOwnership = () => 'owned';
       defaultHappyPath(repoRoot, cfg.leaderBranch);
+      // Alice has a new commit the leader does not contain, so the drain would merge it if the gate passed.
+      const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
       on(
-        (args) => args[0] === 'rev-parse' && args[1].startsWith('refs/heads/omc-team'),
-        () => `${leaderHeadSha}\n`,
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => 'a-1\n',
+      );
+      on(
+        (args) => args[0] === 'merge-tree',
+        () => '',
       );
       const handle = await startMergeOrchestrator(cfg);
-      await handle.registerWorker('alice');
+      await handle.registerWorker('alice', leaderHeadSha);
       let reads = 0;
-      cfg.checkServiceOwnership = () => (reads++ < 2 ? 'owned' : 'unknown');
+      cfg.checkServiceOwnership = () => (reads++ === 2 ? 'unknown' : 'owned');
       await expect(handle.drainAndStop()).rejects.toThrow('auto_merge_service_ownership_unknown');
+      expect(mocks.calls.some((c) => c.cmd === 'git' && (c.args[0] === 'merge' || c.args[0] === 'update-ref'))).toBe(false);
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }

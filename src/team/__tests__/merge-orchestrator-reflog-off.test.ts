@@ -99,8 +99,7 @@ describe('auto-merge fan-out rebase without reflogs', () => {
     fixture = await createGitFixture({ workerCount: 2, teamName });
     const repoRoot = realpathSync(fixture.repoRoot);
     appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
-    git(repoRoot, 'config', 'core.logAllRefUpdates', 'false');
-    git(repoRoot, 'reflog', 'expire', '--expire=now', '--all');
+    disableHeadReflogs(repoRoot);
     const base = fixture.getBranchSha(fixture.leaderBranch);
     const handle = await startMergeOrchestrator({
       teamName,
