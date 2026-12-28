@@ -1164,8 +1164,29 @@ function assignedValues(commands, inherited = new Map()) {
       if (!values.includes(known)) assigned.set(name, [...values, known]);
     }
   }
+  // Whether a handler ran before the git command is not known, so its value is stored as unknown, like an append.
+  for (const name of handlerAssignedNames(commands)) assigned.set(name, [...(assigned.get(name) ?? []), UNDECODED]);
   if (writesConfigSource(commands)) assigned.set(CONFIG_WRITTEN, ['']);
   return assigned;
+}
+
+// The variables that a trap action assigns before the shell exits: a DEBUG action runs before each command after it, and a signal can arrive at any time.
+// An action for EXIT alone runs after the last command and changes nothing that a command of the text reads.
+function handlerAssignedNames(commands) {
+  const previousBudget = activeBudget;
+  activeBudget = freshBudget();
+  try {
+    return commands.flatMap((words) => {
+      const command = commandStart(words);
+      if (!command?.trap) return [];
+      const args = words.slice(command.index + 1);
+      const signals = args.slice(trapActionIndex(args) + 1);
+      if (signals.every((signal) => /^(?:(?:SIG)?EXIT|0)$/i.test(signal))) return [];
+      return shellCommands(command.text).flatMap(assigningWords).map((word) => assignmentOf(word).name);
+    });
+  } finally {
+    activeBudget = previousBudget;
+  }
 }
 
 // Whether a text's commands write a config source, or run a shell text that does, at any depth (sh -c, bash -c, eval, trap, env -S). The git commands after
