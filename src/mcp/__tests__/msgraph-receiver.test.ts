@@ -125,6 +125,15 @@ describe('msgraph receiver response codes', () => {
     expect(await call(port, 'POST', '/msgraph', batch('s-1', resource))).toMatchObject({ status });
   });
 
+  it.each([
+    ['users/*', 202],
+    ['users/USER-2/onlineMeetings(*', 400],
+  ])('checks a recording with a quoted user id against the accepted entry %s', async (accepted, status) => {
+    const { port } = await start({ acceptedResources: [accepted] });
+    const resource = "users('USER-1')/onlineMeetings('MEET-1')/recordings('REC-1')";
+    expect(await call(port, 'POST', '/msgraph', batch('q-1', resource))).toMatchObject({ status });
+  });
+
   it('takes a notification without an id, once per event', async () => {
     const { port, onNotification } = await start({ acceptedResources: ['chats*'] });
     const post = (item: Record<string, unknown>) =>
@@ -139,6 +148,21 @@ describe('msgraph receiver response codes', () => {
     await post({ changeType: 'updated' });
     expect(onNotification).toHaveBeenCalledTimes(5);
     expect(new Set(onNotification.mock.calls.map(([item]) => item.id)).size).toBe(5);
+  });
+
+  it('gives one event for a transcript that two subscriptions deliver, and one for each missed reminder without an id', async () => {
+    const { port, onNotification } = await start({ acceptedResources: [RESOURCE] });
+    const resource = "users/USER-1/onlineMeetings('MEET-1')/transcripts('TR-1')";
+    const post = (items: Record<string, unknown>[]) => call(port, 'POST', '/msgraph', JSON.stringify({ value: items }));
+    const transcript = (subscriptionId: string) => ({ subscriptionId, changeType: 'created', resource, clientState: CLIENT_STATE });
+    expect(await post([transcript('sub-1')])).toMatchObject({ status: 202 });
+    expect(await post([transcript('sub-2')])).toMatchObject({ status: 202 });
+    expect(onNotification).toHaveBeenCalledTimes(1);
+
+    const missed = { subscriptionId: 'sub-1', lifecycleEvent: 'missed', clientState: CLIENT_STATE };
+    expect(await post([missed])).toMatchObject({ status: 202 });
+    expect(await post([missed])).toMatchObject({ status: 202 });
+    expect(onNotification).toHaveBeenCalledTimes(3);
   });
 
   it('answers 404 on another path and 413 for a body over the limit', async () => {

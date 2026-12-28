@@ -144,7 +144,7 @@ export function createVoiceRuntime(options: VoiceRuntimeOptions): VoiceRuntime {
       if (receiver === undefined) {
         receiver = startIngress({
           port: config.port,
-          routes: webhookRoutes(config, env, manager, provider, ownerCallback),
+          routes: webhookRoutes(config, env, manager, ownerCallback),
           upgrade:
             relay === undefined || stream === undefined
               ? undefined
@@ -318,7 +318,6 @@ function webhookRoutes(
   config: CallsConfig,
   env: NodeJS.ProcessEnv,
   manager: CallManager,
-  provider: CallProvider,
   ownerCallback: OwnerCallback | undefined,
 ): IngressRoute[] {
   const publicBaseUrl = config.publicBaseUrl ?? '';
@@ -360,7 +359,7 @@ function webhookRoutes(
           auth: 'signature',
           body: 'raw',
           handle: (body, request) =>
-            handleTelnyxWebhook({ manager, provider, publicKey, language: config.language }, request, body as string),
+            handleTelnyxWebhook({ manager, publicKey, language: config.language }, request, body as string),
         },
       ];
     }

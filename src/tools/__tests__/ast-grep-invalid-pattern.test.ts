@@ -265,4 +265,22 @@ describe('ast tool pattern validation', () => {
     expect(text).toContain('Patterns must be valid AST nodes for the language');
     expect(readFileSync(file, 'utf-8')).toBe('run();\n');
   });
+
+  it('rejects the incomplete javascript patterns "if ($C)" and "case $X:" in search and replace', async () => {
+    const directory = createProject({ 'sample.js': 'run();\n' });
+
+    for (const pattern of ['if ($C)', 'case $X:']) {
+      const search = await astGrepSearchTool.handler({ pattern, language: 'javascript', path: directory });
+      expect(search.content[0]?.text ?? '').toContain('Patterns must be valid AST nodes for the language');
+
+      const replace = await astGrepReplaceTool.handler({
+        pattern,
+        replacement: 'handled()',
+        language: 'javascript',
+        path: directory,
+        dryRun: true,
+      });
+      expect(replace.content[0]?.text ?? '').toContain('Patterns must be valid AST nodes for the language');
+    }
+  });
 });

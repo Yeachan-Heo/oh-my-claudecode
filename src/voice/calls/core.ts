@@ -261,12 +261,23 @@ export class CallManager implements LiveCallWriter {
       if (latest.state === 'answered' || latest.state === 'completed') return latest;
       const failure = `initiate: ${reason(error)}`;
       this.write({ ...latest, state: 'failed', failure });
-      throw new Error(failure);
+      // The call id lets the agent end the call with end_call if the provider placed it after all.
+      throw new Error(`${failure} (call ${record.callId})`);
     }
     const latest = this.get(record.callId);
     // An id that a webhook has already bound names the call itself; the reply can carry only the id of the request.
     const bound = this.write({ ...latest, providerCallId: latest.providerCallId ?? placed.providerCallId });
     return TERMINAL.includes(bound.state) && !bound.hungUp ? this.hangUpLate(bound) : bound;
+  }
+
+  /**
+   * Hangs up the leg that a webhook names for a call which ended before its id was bound, such as a call whose placing reply was
+   * lost. The id is kept first, so a failed hangup can be retried by `end`.
+   */
+  async hangUpEndedLeg(callId: string, providerCallId: string): Promise<CallRecord> {
+    const record = this.get(callId);
+    if (record.hungUp) return record;
+    return this.hangUpLate(this.write({ ...record, providerCallId: record.providerCallId ?? providerCallId }));
   }
 
   /** Hangs up a call that was ended before the provider's id was known. A failed hangup leaves it failed, so `end` can retry. */
@@ -276,7 +287,10 @@ export class CallManager implements LiveCallWriter {
       await this.options.provider.hangup({ callId, providerCallId: providerCallId! });
     } catch (error) {
       const latest = this.get(callId);
-      return latest.hungUp ? latest : this.write({ ...latest, state: 'failed', failure: latest.failure ?? `hangup: ${reason(error)}` });
+      if (latest.hungUp) return latest;
+      // The process log names the call, never the number: the record in calls.jsonl keeps the number for end_call to retry.
+      console.error(`[omc-voice] call ${callId}: hangup failed (${reason(error)}); end_call can retry it`);
+      return this.write({ ...latest, state: 'failed', failure: latest.failure ?? `hangup: ${reason(error)}` });
     }
     return this.write({ ...this.get(callId), hungUp: true });
   }

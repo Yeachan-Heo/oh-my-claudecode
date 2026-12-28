@@ -171,6 +171,31 @@ describe('Graph client', () => {
     expect(await client.transcriptContent('user-1', 'MEET-1', 'TR-404')).toBeNull();
   });
 
+  it('retries a transcript without $format when Graph refuses speaker attribution', async () => {
+    const refusal = { error: { code: 'Forbidden', innerError: { code: 'SpeakerAttributionNotAllowed' } } };
+    const { fetch, seen } = fakeFetch((call) =>
+      call.url.includes('$format=text/vtt') ? json(refusal, 403) : new Response('plain transcript', { status: 200 }),
+    );
+    const client = createGraphClient({ credentials: CREDS, fetch, now: () => NOW });
+    expect(await client.transcriptContent('user-1', 'MEET-1', 'TR-1')).toBe('plain transcript');
+    const contents = seen.filter((s) => s.url.includes('/transcripts/TR-1/content'));
+    expect(contents.map((s) => s.url)).toEqual([
+      'https://graph.microsoft.com/v1.0/users/user-1/onlineMeetings/MEET-1/transcripts/TR-1/content?$format=text/vtt',
+      'https://graph.microsoft.com/v1.0/users/user-1/onlineMeetings/MEET-1/transcripts/TR-1/content',
+    ]);
+    expect(contents[1]?.headers.Accept).toBe('application/vnd.microsoft.graph.transcript+text');
+  });
+
+  it('does not retry a 403 whose inner error is another code', async () => {
+    const refusal = { error: { code: 'Forbidden', innerError: { code: 'AccessDenied' } } };
+    const { fetch, seen } = fakeFetch(() => json(refusal, 403));
+    const client = createGraphClient({ credentials: CREDS, fetch, now: () => NOW });
+    const failure = await client.transcriptContent('user-1', 'MEET-1', 'TR-1').catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(GraphError);
+    expect((failure as GraphError).status).toBe(403);
+    expect(seen.filter((s) => s.url.includes('/transcripts/TR-1/content'))).toHaveLength(1);
+  });
+
   it('turns a Graph refusal into a GraphError that carries the error code and no secret', async () => {
     const { fetch } = fakeFetch(() => json({ error: { code: 'Forbidden', message: 'Insufficient privileges' } }, 403));
     const client = createGraphClient({ credentials: CREDS, fetch, now: () => NOW });

@@ -4,6 +4,7 @@
  * completions with the model perplexity/sonar, which returns an answer and url_citation annotations (the citations).
  */
 
+import { isExternalLLMDisabled } from '../../../lib/security-config.js';
 import { answerRow, resultRow } from '../row.js';
 import { maskSecrets } from '../secrets.js';
 import { WebSearchError, type ProviderContext, type WebRow, type WebSearchRequest } from '../types.js';
@@ -14,6 +15,10 @@ const OPENROUTER_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
 const OPENROUTER_MODEL = 'perplexity/sonar';
 
 export async function searchPerplexity(req: WebSearchRequest, ctx: ProviderContext): Promise<WebRow[]> {
+  // Both forms send the query to a remote service.
+  if (isExternalLLMDisabled()) {
+    throw new WebSearchError('perplexity', 'search is refused: disableExternalLLM is set in the security configuration');
+  }
   const direct = ctx.env.PERPLEXITY_API_KEY?.trim();
   if (direct) return searchPerplexityApi(req, ctx, direct);
   return searchViaOpenRouter(req, ctx, ctx.env.OPENROUTER_API_KEY?.trim() ?? '');

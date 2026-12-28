@@ -98,7 +98,6 @@ export class TelnyxProvider implements CallProvider {
 
 export interface TelnyxWebhookDeps {
   manager: CallManager;
-  provider: CallProvider;
   publicKey: string;
   language: string;
   now?: () => number;
@@ -106,8 +105,8 @@ export interface TelnyxWebhookDeps {
 
 /**
  * The Call Control webhook. `call.answered` starts the opening turn and answers Telnyx at once; the finished line is spoken
- * over the call control API when the turn ends. `call.hangup` marks the call completed. Other events are accepted and
- * ignored. A wrong or stale signature is refused with 403, before the body is read.
+ * over the call control API when the turn ends. An answer for a call that already ended hangs up its leg. `call.hangup` marks
+ * the call completed. Other events are accepted and ignored. A wrong or stale signature is refused with 403, before the body is read.
  */
 export async function handleTelnyxWebhook(
   deps: TelnyxWebhookDeps,
@@ -138,6 +137,10 @@ export async function handleTelnyxWebhook(
     deps.manager.setState(callId, 'answered', { providerCallId: event.callControlId });
     // The answer is acknowledged at once; the line follows over the call control API when the turn ends.
     void deps.manager.startTurn(callId, null).then(() => speakTurn(deps, callId));
+  } else if (event.eventType === 'call.answered' && (record.state === 'completed' || record.state === 'failed') && !record.hungUp) {
+    // The reply that placed the call was lost, so the call ended before its id was bound. Telnyx keeps the leg connected, and
+    // billed, until it is hung up.
+    void deps.manager.hangUpEndedLeg(callId, event.callControlId).catch(() => undefined);
   } else if (event.eventType === 'call.hangup') {
     deps.manager.setState(callId, 'completed', { hungUp: true });
   }

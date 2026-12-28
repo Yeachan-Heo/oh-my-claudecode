@@ -44,7 +44,7 @@ Shadow mode only: dry-run handlers execute and produce records, but no output is
 
 Decision equivalence for side-effecting handlers is **deferred by design**: shadow mode never re-executes them (that would double-apply state mutations), so records carry decision-shape digests (sha256 of `{continue, hasMessage, decisionKind}` — never content).
 
-Observation is in-process only: a bounded ring buffer (most recent 500 records) retains records for inspection by tests/doctor without persisting to the filesystem. `summarizeShadowLog` provides doctor/trace-style counts; `clearShadowLog` empties the buffer.
+Records are kept in a bounded in-process ring buffer (most recent 500 records) for inspection by tests/doctor. With `OMC_HOOK_SHADOW` on, each record is also appended as one JSON line to `state/hook-shadow.jsonl` under the OMC state root of the project that ran the hook. The file keeps the newest 500 lines and at most 256 KiB. A write failure is ignored. An observation error is recorded as an `unmapped` record with its `errorClass`, in the buffer and the file alike. `summarizeShadowLog` provides doctor/trace-style counts; `clearShadowLog` empties the buffer.
 
 Shadow observation is fully fail-open: any internal error produces an `unmapped` record (or is swallowed at the call site) and never changes the legacy output. A bridge-level test proves `processHook` output is identical with the flag on and off.
 
