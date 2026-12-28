@@ -1953,7 +1953,15 @@ export async function scaleDownOwned(
   const leaderCwd = resolve(cwd);
   const force = options.force === true;
   const drainTimeoutMs = options.drainTimeoutMs ?? 30_000;
+  // Children spawned during the effects phase (Git, hooks) inherit this token so shutdown
+  // can prove them stopped even after this scaling process is killed.
+  const previousDescendantMarker = process.env[SCALE_UP_DESCENDANT_ENV_KEY];
+  const restoreDescendantMarker = (): void => {
+    if (previousDescendantMarker === undefined) delete process.env[SCALE_UP_DESCENDANT_ENV_KEY];
+    else process.env[SCALE_UP_DESCENDANT_ENV_KEY] = previousDescendantMarker;
+  };
 
+  try {
   return await withScalingLock(
     sanitized,
     leaderCwd,
@@ -2036,6 +2044,7 @@ export async function scaleDownOwned(
         };
       }
       let operationId = randomUUID();
+      process.env[SCALE_UP_DESCENDANT_ENV_KEY] = operationId;
       let selectedNames = targetWorkers.map((worker) => worker.name);
       const workerIdentity = (
         worker: WorkerInfo,
@@ -2214,6 +2223,7 @@ export async function scaleDownOwned(
                 pid: process.pid,
                 instance_id: originalInstanceId,
                 process_started_at: processStartedAt,
+                descendant_marker: operationId,
                 workers: (selected as WorkerInfo[]).map(workerIdentity),
                 state_revision: nextRevision,
                 created_at: now,
@@ -2256,6 +2266,7 @@ export async function scaleDownOwned(
         return { ok: false, error: "team_mutation_busy" };
       }
       operationId = activeFence.operation_id as typeof operationId;
+      process.env[SCALE_UP_DESCENDANT_ENV_KEY] = activeFence.descendant_marker ?? operationId;
       selectedNames = activeFence.workers.map((w) => w.name);
       targetWorkers = selectedNames
         .map((name) => config.workers.find((worker) => worker.name === name)!)
@@ -2964,6 +2975,9 @@ export async function scaleDownOwned(
       };
     },
   );
+  } finally {
+    restoreDescendantMarker();
+  }
 }
 
 /**

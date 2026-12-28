@@ -11893,10 +11893,12 @@ async function runShutdownTeamV2(
           throw new Error(
             `shutdown_blocked:active_recovery:${current.config.active_recovery.recovery_id}`,
           );
-        if (deadOwnerFences.block.active_scale_down && current.config.active_scale_down)
+        if (deadOwnerFences.block.active_scale_down && current.config.active_scale_down) {
+          const detail = deadOwnerFences.detail?.active_scale_down;
           throw new Error(
-            `shutdown_blocked:active_scale_down:${current.config.active_scale_down.operation_id}`,
+            `shutdown_blocked:active_scale_down:${current.config.active_scale_down.operation_id}${detail ? `:${detail}` : ''}`,
           );
+        }
         if (deadOwnerFences.block.active_scale_up && current.config.active_scale_up) {
           const detail = deadOwnerFences.detail?.active_scale_up;
           throw new Error(

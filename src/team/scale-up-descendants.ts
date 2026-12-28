@@ -30,8 +30,11 @@ export function uniquePids(pids: number[]): number[] {
   return Array.from(new Set(pids)).sort((a, b) => a - b);
 }
 
-/** Environment entry a scale-up operation puts on its process and that Git/hook descendants inherit. */
+/** Environment entry a scale-up or scale-down operation puts on its process and that Git/hook descendants inherit. */
 export const SCALE_UP_DESCENDANT_ENV_KEY = 'OMC_TEAM_SCALE_UP_OPERATION';
+
+/** Which scaling fence the inspected descendants belong to. */
+export type ScaleOperationKind = 'scale_up' | 'scale_down';
 
 export type ScaleUpDescendantState =
   | { status: 'stopped' }
@@ -49,7 +52,7 @@ function linuxProcOwnedByCurrentUser(pid: number): boolean | null {
 }
 
 /**
- * Inspect surviving descendants of a scale-up operation by the token it inherited in
+ * Inspect surviving descendants of a scaling operation by the token it inherited in
  * its environment. A killed scaling process leaves its Git and hook children
  * reparented, so PID identity alone cannot prove the operation finished. Linux is
  * the only platform where /proc exposes another process's environment block; other
@@ -59,13 +62,14 @@ export function inspectScaleUpDescendants(
   marker: string,
   operationStartedAt?: string,
   operationPid?: number,
+  kind: ScaleOperationKind = 'scale_up',
 ): ScaleUpDescendantState {
   if (process.platform !== 'linux') {
-    return { status: 'unknown', reason: `scale_up_descendants_unverifiable:${process.platform}` };
+    return { status: 'unknown', reason: `${kind}_descendants_unverifiable:${process.platform}` };
   }
   if (startIdentityProvesReboot(operationStartedAt ?? '')) return { status: 'stopped' };
   if (!marker || /[\u0000-\u001f\u007f]/.test(marker)) {
-    return { status: 'unknown', reason: 'scale_up_descendant_marker_invalid' };
+    return { status: 'unknown', reason: `${kind}_descendant_marker_invalid` };
   }
   const startedTicksMatch = /^linux:(?:[^:]+:)?([1-9]\d*)$/.exec(operationStartedAt ?? '');
   const minTicks = startedTicksMatch ? Number(startedTicksMatch[1]) : undefined;

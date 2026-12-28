@@ -1526,6 +1526,7 @@ describe('scaleUp duplicate worker guard', () => {
     expect(config.active_scale_down).toMatchObject({
       phase: 'failed',
       instance_id: TEAM_INSTANCE_ID,
+      descendant_marker: expect.any(String),
       workers: [expect.objectContaining({
         name: 'worker-2',
         provider: 'claude',

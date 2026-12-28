@@ -166,7 +166,7 @@ const REBASE_PHASE_NAMES = new Set([
 // the action, so any `(<phase>):` text that follows is an ordinary commit or operation subject.
 const STANDARD_REFLOG_ACTION_PREFIX = /^(?:commit|merge|checkout|reset|clone|pull|push|branch|tag|stash|am|apply|cherry-pick|revert|fast-forward|bisect|notes|fetch|gc|filter-branch)(?: \([^()]*\))?(?: .*)?$/;
 
-type RebaseReflogPhase = 'start' | 'abort' | 'reset' | 'other' | 'ambiguous' | 'none';
+type RebaseReflogPhase = 'start' | 'abort' | 'reset' | 'finish' | 'other' | 'ambiguous' | 'none';
 
 function parseRebaseReflogPhase(message: string): RebaseReflogPhase {
   const colon = message.indexOf(':');
@@ -180,6 +180,7 @@ function parseRebaseReflogPhase(message: string): RebaseReflogPhase {
     if (phase === 'start') return text.startsWith(' checkout ') ? 'start' : 'ambiguous';
     // The text differs between Git versions ("returning to <ref>", older "updating HEAD").
     if (phase === 'abort') return 'abort';
+    if (phase === 'finish') return 'finish';
     if (REBASE_PHASE_NAMES.has(phase)) return 'other';
     // Standard actions such as `commit (amend): ...` end in a parenthetical before the colon.
     return STANDARD_REFLOG_ACTION_PREFIX.test(prefix) ? 'none' : 'ambiguous';
@@ -190,6 +191,14 @@ function parseRebaseReflogPhase(message: string): RebaseReflogPhase {
     return 'ambiguous';
   }
   return 'none';
+}
+
+/** Branch ref Git finished a rebase on, or undefined when the finish text names no branch. */
+function parseRebaseFinishReturn(message: string): string | undefined {
+  const colon = message.indexOf(':');
+  if (colon < 0) return undefined;
+  const match = /^ returning to (refs\/heads\/[^\s]+)$/.exec(message.slice(colon + 1));
+  return match?.[1];
 }
 
 function isHeadReflogAbsent(worktreePath: string): boolean {
@@ -868,20 +877,31 @@ export async function startMergeOrchestrator(
   /**
    * The rebase targets Git checked out in the worker worktree after `originalSha` was its tip,
    * without the attempts Git aborted. An attempt that neither finished nor aborted still counts:
-   * `git rebase --quit` can leave its target in the worker's history. Undefined unless the
-   * HEAD reflog reaches back to originalSha, has no ambiguous entry after it, every recorded target is an ancestor of the current leader, and a missing start entry leaves
-   * originalSha in the worker tip (a rewrite without a matched start entry stays unknown).
+   * `git rebase --quit` can leave its target in the worker's history. A finished rebase that
+   * returned to another branch does not count unless its result was brought into the worker
+   * branch. Undefined unless the HEAD reflog reaches back to originalSha, has no ambiguous
+   * entry after it, every recorded target is an ancestor of the current leader, and a missing
+   * start entry leaves originalSha in the worker tip (a rewrite without a matched start entry
+   * stays unknown).
    */
   function provenRebaseTargets(
     entries: HeadReflogEntry[],
     originalSha: string,
     workerSha: string,
     leaderSha: string,
+    workerBranch: string,
   ): { targets: string[]; allInLeader: boolean } | undefined {
     if (entries.length === 0) return undefined;
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
     if (boundary < 0) return undefined;
-    const attempts: Array<{ startedFrom: string; target: string; aborted: boolean; headsSinceReset?: string[] }> = [];
+    const attempts: Array<{
+      startedFrom: string;
+      target: string;
+      aborted: boolean;
+      headsSinceReset?: string[];
+      finishReturn?: string;
+      finishResult?: string;
+    }> = [];
     for (const entry of entries.slice(boundary)) {
       const latest = attempts[attempts.length - 1];
       const phase = parseRebaseReflogPhase(entry.message);
@@ -895,21 +915,39 @@ export async function startMergeOrchestrator(
         for (const attempt of attempts) {
           if (attempt.startedFrom === entry.newSha) attempt.headsSinceReset = [];
         }
+      } else if (phase === 'finish' && latest) {
+        latest.finishReturn = parseRebaseFinishReturn(entry.message);
+        latest.finishResult = entry.newSha;
       }
     }
     try {
-      // Everything an attempt rewrote descends from its target. A reset to the attempt's start
-      // discarded it only if HEAD never contained that target again: a later rebase could have
-      // copied its commits under new names.
-      const targets = attempts
-        .filter(({ aborted, headsSinceReset, target }) => !aborted
-          && (!headsSinceReset || [...headsSinceReset, workerSha].some((head) => isAncestor(target, head))))
-        .map((attempt) => attempt.target);
-      if (targets.length === 0 && !isAncestor(originalSha, workerSha)) return undefined;
+      const workerRef = `refs/heads/${workerBranch}`;
+      const targets: string[] = [];
       let allInLeader = true;
-      for (const target of targets) {
+      let workerHasOtherBranchResult = false;
+      for (let index = 0; index < attempts.length; index += 1) {
+        const attempt = attempts[index]!;
+        if (attempt.aborted) continue;
+        // Everything an attempt rewrote descends from its target. A reset to the attempt's start
+        // discarded it only if HEAD never contained that target again: a later rebase could have
+        // copied its commits under new names.
+        const { headsSinceReset, target } = attempt;
+        if (headsSinceReset && ![...headsSinceReset, workerSha].some((head) => isAncestor(target, head))) continue;
+        const otherBranch = attempt.finishReturn !== undefined && attempt.finishReturn !== workerRef;
+        let foldedOtherBranch = false;
+        if (otherBranch && attempt.finishResult) {
+          const result = attempt.finishResult;
+          const folded = isAncestor(result, workerSha)
+            || attempts.slice(index + 1).some((later) => isAncestor(result, later.startedFrom));
+          if (folded && !isAncestor(result, leaderSha)) foldedOtherBranch = true;
+        }
+        if (otherBranch && !foldedOtherBranch) continue;
+        targets.push(target);
         if (!isAncestor(target, leaderSha)) allInLeader = false;
+        if (foldedOtherBranch) workerHasOtherBranchResult = true;
       }
+      if (targets.length === 0 && !isAncestor(originalSha, workerSha)) return undefined;
+      if (workerHasOtherBranchResult) allInLeader = false;
       return { targets, allInLeader };
     } catch {
       return undefined;
@@ -933,6 +971,7 @@ export async function startMergeOrchestrator(
     workerSha: string,
     leaderSha: string,
     worktreePath: string,
+    workerBranch: string,
   ): { base?: string; landedOnto?: string } {
     const entries = readHeadReflog(worktreePath);
     if (!entries || entries.length === 0) {
@@ -964,7 +1003,7 @@ export async function startMergeOrchestrator(
       }
       return { base: evidence.baseSha };
     }
-    const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha);
+    const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch);
     if (!proof) return {};
     // The last real rebase target still in the worker's history is the base the rewrite landed on.
     let landed: string | undefined;
@@ -1033,6 +1072,7 @@ export async function startMergeOrchestrator(
         workerSha,
         leaderSha,
         wtPath,
+        entry.workerBranch,
       );
       if (resolved.base) {
         entry.baseSha = resolved.base;
@@ -1275,6 +1315,7 @@ export async function startMergeOrchestrator(
           rebased.workerSha,
           rebased.leaderSha,
           wtPath,
+          other.workerBranch,
         );
         if (resolved.base) {
           other.baseSha = resolved.base;
@@ -1647,6 +1688,7 @@ export async function startMergeOrchestrator(
         workerSha,
         leaderSha,
         entry.workerWorktreePath,
+        entry.workerBranch,
       );
       if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
       if (resolved.base) entry.baseSha = resolved.base;
