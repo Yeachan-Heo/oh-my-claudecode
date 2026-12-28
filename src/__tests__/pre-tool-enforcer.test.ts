@@ -2918,7 +2918,7 @@ describe('pre-tool-enforcer routing.modelAliases for Task and Agent calls', () =
     }
   });
 
-  it('does not follow a directory symlink in .claude/agents', () => {
+  it('ends the search at a directory symlink loop in .claude/agents', () => {
     const agentsDir = join(tempDir, '.claude', 'agents');
     mkdirSync(agentsDir, { recursive: true });
     symlinkSync(agentsDir, join(agentsDir, 'loop'), 'dir');

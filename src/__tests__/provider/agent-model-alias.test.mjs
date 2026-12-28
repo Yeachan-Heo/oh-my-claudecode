@@ -240,7 +240,10 @@ describe('own agent definitions in linked subdirectories of .claude/agents', () 
     writeFileSync(join(pluginRoot, 'agents', 'executor.md'), '---\nname: executor\nmodel: opus\n---\n\nTest agent body.\n');
   });
   afterAll(() => tmp.cleanup());
-  beforeEach(() => rmSync(join(tmp.dir, '.claude'), { recursive: true, force: true }));
+  beforeEach(() => {
+    rmSync(join(tmp.dir, '.claude'), { recursive: true, force: true });
+    rmSync(join(tmp.home, '.claude', 'agents'), { recursive: true, force: true });
+  });
 
   // The model the hook writes for an executor call (null when the call keeps its own definition's model).
   const modelOf = () => {
@@ -285,5 +288,50 @@ describe('own agent definitions in linked subdirectories of .claude/agents', () 
     mkdirSync(agentsDir(), { recursive: true });
     symlinkSync(agentsDir(), join(agentsDir(), 'self'), linkType);
     expect(modelOf()).toBe('fable');
+  });
+
+  it('a link to an ancestor of the agents directory is not entered: a definition only reachable through it does not count', () => {
+    mkdirSync(join(tmp.dir, 'ancestor-defs'), { recursive: true });
+    writeFileSync(join(tmp.dir, 'ancestor-defs', 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
+    mkdirSync(agentsDir(), { recursive: true });
+    symlinkSync(tmp.dir, join(agentsDir(), 'up'), linkType);
+    try {
+      expect(modelOf()).toBe('fable');
+    } finally {
+      rmSync(join(tmp.dir, 'ancestor-defs'), { recursive: true, force: true });
+    }
+  });
+
+  it('a link to the home directory is not entered: a definition only reachable through it does not count', () => {
+    mkdirSync(join(tmp.home, 'home-defs'), { recursive: true });
+    writeFileSync(join(tmp.home, 'home-defs', 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
+    mkdirSync(agentsDir(), { recursive: true });
+    symlinkSync(tmp.home, join(agentsDir(), 'home'), linkType);
+    try {
+      expect(modelOf()).toBe('fable');
+    } finally {
+      rmSync(join(tmp.home, 'home-defs'), { recursive: true, force: true });
+    }
+  });
+
+  // The project agents directory holds AGENT_DEFINITION_ENTRY_LIMIT (2000, scripts/pre-tool-enforcer.mjs) entries that are not .md files,
+  // so the walk reads them all and then has no budget left for the user agents directory, whose one file declares executor under another name.
+  it('a search that reads more directory entries than the limit ends and declares nothing', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    for (let i = 0; i < 2000; i++) writeFileSync(join(agentsDir(), `filler-${i}.txt`), '');
+    const userAgents = join(tmp.home, '.claude', 'agents');
+    mkdirSync(userAgents, { recursive: true });
+    writeFileSync(join(userAgents, 'other.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
+    expect(modelOf()).toBe('fable');
+  });
+
+  // The same full project agents directory, and executor.md directly in the user agents directory: that file is found without the walk.
+  it('a file named <name>.md directly in an agents directory is found after the entry limit is reached', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    for (let i = 0; i < 2000; i++) writeFileSync(join(agentsDir(), `filler-${i}.txt`), '');
+    const userAgents = join(tmp.home, '.claude', 'agents');
+    mkdirSync(userAgents, { recursive: true });
+    writeFileSync(join(userAgents, 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
+    expect(modelOf()).toBeNull();
   });
 });

@@ -7,7 +7,7 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, parse, sep } from 'path';
 import { homedir } from 'os';
@@ -1048,7 +1048,11 @@ function resolveGroupAliasModel(subagentType, directory) {
 // <name>.md, or a file whose frontmatter `name:` is that name, in that directory or any subdirectory of it.
 function hasOwnAgentDefinition(subagentType, directory) {
   if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return false;
-  return agentDirsOwnDefinitionScope(directory).some((agentsDir) => agentDeclaresName(agentsDir, subagentType));
+  const dirs = agentDirsOwnDefinitionScope(directory);
+  // A file <name>.md directly in an agents directory is found first, without the walk, so it never depends on the entry budget.
+  if (dirs.some((agentsDir) => existsSync(join(agentsDir, `${subagentType}.md`)))) return true;
+  const walk = { seen: new Set(), entriesLeft: AGENT_DEFINITION_ENTRY_LIMIT, home: realHomeDirectory(), top: null };
+  return dirs.some((agentsDir) => agentDeclaresName(agentsDir, subagentType, walk));
 }
 
 // The agents directories that count for a bare name: <dir>/.claude/agents in the working directory and in each ancestor up to the
@@ -1074,36 +1078,87 @@ function gitRootOfDirectory(start) {
   }
 }
 
+// Upper bound on the directory entries one agent-definition search reads: one Agent or Task call, across all its agents directories.
+// Once it is reached the search ends and declares nothing.
+const AGENT_DEFINITION_ENTRY_LIMIT = 2000;
+
 // Whether agentsDir, or a subdirectory of it, declares <name>: a file <name>.md, or an .md file whose frontmatter `name:` is <name>.
-// A subdirectory counts when it is a directory, or a symlink or junction that leads to one. seen holds the realpath of each directory
-// searched, so a link back to a directory already searched (a loop, or a second link to the same place) is not searched again.
+// A subdirectory counts when it is a directory, or a symlink or junction that leads to one; enterableDirectory says which links are
+// not entered. walk is shared by the agents directories of one call: seen holds the realpath of each directory searched, so a link back
+// to one already searched is not searched again; entriesLeft is the entry budget; top is the realpath of agentsDir.
 // A directory or file that cannot be read declares nothing.
-function agentDeclaresName(agentsDir, name, seen = new Set()) {
+function agentDeclaresName(agentsDir, name, walk) {
   let real;
   try {
     real = realpathSync(agentsDir);
   } catch {
     return false;
   }
-  if (seen.has(real)) return false;
-  seen.add(real);
-  let entries;
+  walk.top = real;
+  return searchAgentsDir(agentsDir, real, name, walk);
+}
+
+function searchAgentsDir(agentsDir, real, name, walk) {
+  if (walk.seen.has(real)) return false;
+  walk.seen.add(real);
+  let dir;
   try {
-    entries = readdirSync(agentsDir, { withFileTypes: true });
+    dir = opendirSync(agentsDir);
   } catch {
     return false;
   }
-  return entries.some((entry) => {
-    const path = join(agentsDir, entry.name);
-    if (isDirectoryEntry(path, entry)) return agentDeclaresName(path, name, seen);
-    if (!entry.name.endsWith('.md')) return false;
-    if (entry.name === `${name}.md`) return existsSync(path);
-    try {
-      return frontmatterNameOf(stripLeadingUtf8Bom(readFileSync(path, 'utf-8'))) === name;
-    } catch {
-      return false;
+  try {
+    for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+      walk.entriesLeft -= 1;
+      if (walk.entriesLeft < 0) return false;
+      const path = join(agentsDir, entry.name);
+      if (isDirectoryEntry(path, entry)) {
+        const target = enterableDirectory(path, entry, walk);
+        if (target !== null && searchAgentsDir(path, target, name, walk)) return true;
+      } else if (entry.name.endsWith('.md')) {
+        if (entry.name === `${name}.md` ? existsSync(path) : frontmatterDeclares(path, name)) return true;
+      }
     }
-  });
+    return false;
+  } catch {
+    return false;
+  } finally {
+    dir.closeSync();
+  }
+}
+
+// Whether an .md file has the frontmatter `name:` <name>; a file that cannot be read does not.
+function frontmatterDeclares(path, name) {
+  try {
+    return frontmatterNameOf(stripLeadingUtf8Bom(readFileSync(path, 'utf-8'))) === name;
+  } catch {
+    return false;
+  }
+}
+
+// The real path of a directory entry the search enters, or null when it is not entered. A plain directory is always entered. A link or
+// junction is not when its real path is the filesystem root, the home directory or a directory above either (isBroadDirectory), or an
+// ancestor of the agents directory searched (walk.top): searching from there reads the whole tree.
+function enterableDirectory(path, entry, walk) {
+  let target;
+  try {
+    target = realpathSync(path);
+  } catch {
+    return null;
+  }
+  if (!entry.isDirectory() && (isBroadDirectory(target, walk.home) || isPathInDirectory(walk.top, target))) return null;
+  return target;
+}
+
+// The real home directory, or null when it is unknown.
+function realHomeDirectory() {
+  const home = homedir();
+  if (!home) return null;
+  try {
+    return realpathSync(home);
+  } catch {
+    return resolve(home);
+  }
 }
 
 // A directory entry, or a symlink or junction (or other entry that is not a plain file) whose target is a directory: statSync follows the link.
