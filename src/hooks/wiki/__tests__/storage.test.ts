@@ -158,6 +158,42 @@ schemaVersion: 1
       expect(parseFrontmatter('no frontmatter here')).toBeNull();
     });
 
+    it('reads recall and conflicted written as True or yes, and does not read no as true', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+recall: True
+conflicted: yes
+---
+body`);
+
+      expect(parsed!.frontmatter.recall).toBe(true);
+      expect(parsed!.frontmatter.conflicted).toBe(true);
+      expect(parseFrontmatter(`---
+title: T
+recall: no
+---
+body`)!.frontmatter.recall).toBeUndefined();
+    });
+
+    it('reads a page with a key after tags and a relation whose evidence holds " #", and keeps tags and the relation through a write', () => {
+      const parsed = parseFrontmatter(`---
+title: "Issue page"
+tags: [a]
+date created: 2025-01-01
+relations: [{"rel":"fixes","to":"billing.md","source":"s1","evidence":"Alice fixed issue #12 in Billing."}]
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+# Content here`);
+
+      expect(parsed).not.toBeNull();
+      expect(parsed!.frontmatter.tags).toEqual(['a']);
+      expect(parsed!.frontmatter.relations).toEqual([{ rel: 'fixes', to: 'billing.md', source: 's1', evidence: 'Alice fixed issue #12 in Billing.' }]);
+      const again = parseFrontmatter(serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content }));
+      expect(again!.frontmatter.tags).toEqual(['a']);
+      expect(again!.frontmatter.relations).toEqual(parsed!.frontmatter.relations);
+    });
+
     it('should return null for missing --- delimiters', () => {
       expect(parseFrontmatter('---\ntitle: test')).toBeNull();
     });

@@ -71,6 +71,8 @@ describe('effect guard, the .omc and its journal without effect state', () => {
     ['rmdir .omc/state/effects'],
     ['mv .omc /tmp/moved'],
     ['mv .omc/state/effects /tmp/moved'],
+    ['mv -t /tmp/moved .omc'],
+    ['mv --target-directory=/tmp/moved .omc'],
     ['ls .omc > /tmp/listing'],
   ])('allows %s, a removal, a move out or a read of the journal, with no effect state', (command) => {
     const { root, omc } = setup();
@@ -81,5 +83,60 @@ describe('effect guard, the .omc and its journal without effect state', () => {
     const { root, omc } = setup();
     writeRules(omc);
     expect(evaluateEffectGuard('Bash', { command: 'rm -rf .omc' }, omc, root)?.reason).toContain('remove an effect journal record');
+  });
+});
+
+describe('effect guard with effect state, wrapped commands and directories that hold the journal', () => {
+  function setup(): { root: string; omc: string } {
+    const root = join(dir, 'repo');
+    const omc = join(root, '.omc');
+    writeRules(omc);
+    return { root, omc };
+  }
+
+  it.each([['rm -rf .'], ['rm -rf ..'], ['find . -delete'], ['mv . /tmp/moved']])(
+    'refuses %s, a removal or move of a directory that holds the journal',
+    (command) => {
+      const { root, omc } = setup();
+      expect(evaluateEffectGuard('Bash', { command }, omc, root)?.reason, command).toContain('holds the effect journal');
+    },
+  );
+
+  it.each([['mv x ..'], ['rm -rf dist'], ['cp -r . /tmp/copy']])(
+    'allows %s, which removes or moves nothing that holds the journal',
+    (command) => {
+      const { root, omc } = setup();
+      expect(evaluateEffectGuard('Bash', { command }, omc, root), command).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ['git clean -fdx'],
+    ['command git clean -fdx'],
+    ['env git clean -fdx'],
+    ['sudo git clean -fdx'],
+    ['cd . && git clean -fdx'],
+    ['bash -c "git clean -fdx"'],
+  ])('refuses %s, a whole-tree cleanup behind a wrapper, a cd or a shell script', (command) => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('Bash', { command }, omc, root)?.reason, command).toContain('cleans the whole working tree');
+  });
+
+  it.each([['bash -c "cd inner && rm -rf .omc"'], ['bash -lc "cd inner && rm -rf .omc"'], ['sh -ec "cd inner && rm -rf .omc"']])(
+    'reads the script of a combined shell option: %s removes the .omc that holds state in the directory it changes into',
+    (command) => {
+      const root = join(dir, 'repo');
+      writeRules(join(root, 'inner', '.omc'));
+      expect(evaluateEffectGuard('Bash', { command }, join(root, '.omc'), root)?.reason, command).toContain('remove an effect journal record');
+    },
+  );
+
+  it('allows the removal of an .omc with no effect state, though the project has state', () => {
+    const { root, omc } = setup();
+    const other = join(dir, 'other', '.omc');
+    mkdirSync(other, { recursive: true });
+    for (const command of [`rm -rf ${other}`, 'rm -rf ../other/.omc']) {
+      expect(evaluateEffectGuard('Bash', { command }, omc, root), command).toBeUndefined();
+    }
   });
 });

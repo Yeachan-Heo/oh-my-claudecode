@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,8 @@ const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'keyword-detector-template-'));
 const TEMPLATE_PATH = join(TEMPLATE_ROOT, 'hooks', 'keyword-detector.mjs');
 copyHookLibDir(join(TEMPLATE_ROOT, 'hooks', 'lib'));
 cpSync(join(root, 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), { recursive: true });
+// The standalone install places bundled skills at <config>/skills, two levels above hooks/lib.
+cpSync(join(root, 'skills'), join(TEMPLATE_ROOT, 'skills'), { recursive: true });
 provisionStandaloneStateLockBridge(root, join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
 afterAll(() => rmSync(TEMPLATE_ROOT, { recursive: true, force: true }));
 
@@ -687,7 +689,7 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
 
   it.each([
     '/ask muse',
-    '/oh-my-claudecode:ask muse',
+    '/oh-my-claudecode:ask muse', '/ask copilot', '/oh-my-claudecode:ask copilot',
     '/ask antigravity',
     '/ask agy',
     '/ask cursor',
@@ -1766,6 +1768,25 @@ describe('keyword-detector.mjs #4551 regression tests', () => {
         rmSync(cwd, { recursive: true, force: true });
       }
     });
+
+    it('keeps a /ralph that leads only after inline code is removed awaiting confirmation', () => {
+      // Keyword detection reads the prompt without the inline code and finds ralph;
+      // the confirmation is read from the raw prompt, which does not start with the command.
+      const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralph-inline-code-'));
+      const sessionId = 'session-ralph-inline-code-confirmation';
+      try {
+        execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+
+        runKeywordDetector('`reference.txt` /ralph fix this in src/app.ts', cwd, sessionId);
+
+        const state = readRalphState(cwd, sessionId);
+        expect(state).not.toBeNull();
+        expect(state!.awaiting_confirmation).toBe(true);
+        expect(state!.invocation_source).toBeUndefined();
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    });
   });
 });
 
@@ -1911,7 +1932,10 @@ const PROSE_AFTER_DECLARATION_WORD = [
   'of', 'for', 'us', 'that', 'these', 'those', 'your', 'my', 'our', 'in', 'on', 'with', 'at', 'by', 'from', 'is', 'are', 'and', 'or', 'you', 'we', 'about',
 ];
 
-describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
+describe.each([
+  ['script', SCRIPT_PATH],
+  ['template', TEMPLATE_PATH],
+])('%s keyword-detector: ralph RALPLAN gate (issue #997)', (_label, detectorPath) => {
   function ralphStatePresent(cwd: string, sessionId: string): boolean {
     return existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'));
   }
@@ -1924,7 +1948,7 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
         mkdirSync(join(cwd, '.claude'));
         writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ keywordDetector: { disabled } }));
       }
-      const context = runKeywordDetector(prompt, cwd, sessionId).hookSpecificOutput?.additionalContext ?? '';
+      const context = runKeywordDetector(prompt, cwd, sessionId, {}, detectorPath).hookSpecificOutput?.additionalContext ?? '';
       return {
         context,
         ralphState: ralphStatePresent(cwd, sessionId),
@@ -1974,6 +1998,14 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(ralphState).toBe(true);
   });
 
+  it('keeps ralph for an anchored ralph prompt', () => {
+    const { context, ralphState } = detectInFreshRepo('ralph fix src/app.ts', 'session-ralph-gate-anchored');
+
+    expect(context).not.toContain('RALPLAN GATE');
+    expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(true);
+  });
+
   it('drops ultragoal from the redirect and arms no ultragoal state', () => {
     const { context, ralphState, ultragoalState } = detectInFreshRepo('ralph: run ultragoal to fix this', 'session-ralph-gate-ultragoal');
 
@@ -1981,6 +2013,19 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
     expect(ralphState).toBe(false);
     expect(ultragoalState).toBe(false);
+  });
+
+  it('does not start ultragoal for a maintenance request that only names it', () => {
+    const { context, ultragoalState } = detectInFreshRepo('rename the ultragoal settings label in src/ui.ts', 'session-ultragoal-mention');
+
+    expect(context).not.toContain('[MAGIC KEYWORD: ULTRAGOAL]');
+    expect(ultragoalState).toBe(false);
+  });
+
+  it('starts ultragoal for an explicit invocation', () => {
+    const { context } = detectInFreshRepo('use ultragoal to finish this', 'session-ultragoal-explicit');
+
+    expect(context).toContain('[MAGIC KEYWORD: ULTRAGOAL]');
   });
 
   it('keeps ralph for a backtick-quoted path, as for the same prompt without backticks', () => {
@@ -2002,7 +2047,7 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
       execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
       mkdirSync(join(cwd, '.omc'));
       writeFileSync(join(cwd, '.omc', 'config.json'), JSON.stringify({ skills: { disabled: ['ralplan'] } }));
-      const context = runKeywordDetector('ralph fix this', cwd, 'session-gate-skill-off').hookSpecificOutput?.additionalContext ?? '';
+      const context = runKeywordDetector('ralph fix this', cwd, 'session-gate-skill-off', {}, detectorPath).hookSpecificOutput?.additionalContext ?? '';
       expect(context).not.toContain('MAGIC KEYWORD');
       expect(context).not.toContain('Redirecting');
       expect(context).toContain('[RALPLAN GATE] Planning is disabled.');
@@ -2443,4 +2488,100 @@ describe('Magic Keywords table in docs/REFERENCE.md', () => {
       expect(output.hookSpecificOutput?.additionalContext ?? '').toContain(marker);
     },
   );
+});
+
+describe('keyword-detector quota horizon (OMC_QUOTA_HORIZON=1)', () => {
+  const fixtures: string[] = [];
+  afterAll(() => {
+    for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function quotaFixture(): string {
+    const cwd = mkdtempSync(join(tmpdir(), 'quota-horizon-hook-'));
+    fixtures.push(cwd);
+    mkdirSync(join(cwd, '.omc', 'ultragoal'), { recursive: true });
+    writeFileSync(join(cwd, '.omc', 'ultragoal', 'goals.json'), JSON.stringify({
+      version: 1,
+      goals: [
+        { id: 'g1', title: 'Parse the header', status: 'complete' },
+        { id: 'g2', title: 'Write the importer', status: 'in_progress' },
+        { id: 'g3', title: 'Document the importer', status: 'pending' },
+      ],
+    }));
+    return cwd;
+  }
+
+  function writeHudCache(cwd: string, sessionId: string, fiveHour: number, resetsInMinutes: number): string {
+    const dir = join(cwd, '.omc', 'state', 'sessions', sessionId);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'hud-stdin-cache.json');
+    const resetsAtSeconds = Math.floor((Date.now() + resetsInMinutes * 60_000) / 1000);
+    writeFileSync(file, JSON.stringify({
+      session_id: sessionId,
+      rate_limits: { five_hour: { used_percentage: fiveHour, resets_at: resetsAtSeconds }, seven_day: { used_percentage: 30 } },
+    }));
+    return file;
+  }
+
+  const contextOf = (output: ReturnType<typeof runKeywordDetector>) => output.hookSpecificOutput?.additionalContext ?? '';
+  const SWITCH = { OMC_QUOTA_HORIZON: '1' };
+
+  it('adds one bounded packet with the core goal, the 5h figure and the reset time', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 78, 42);
+    const context = contextOf(runKeywordDetector('hello there', cwd, 's1', SWITCH));
+    expect(context).toContain('[QUOTA HORIZON]');
+    expect(context).toContain('5h 78%');
+    expect(context).toContain('resets in 42 min');
+    expect(context).toContain('Core goal: g2 Write the importer');
+    expect(Buffer.byteLength(context.trim(), 'utf8')).toBeLessThanOrEqual(700);
+  });
+
+  it('sends nothing for the same state on the next prompt', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 78, 42);
+    expect(contextOf(runKeywordDetector('hello there', cwd, 's1', SWITCH))).toContain('[QUOTA HORIZON]');
+    expect(contextOf(runKeywordDetector('hello again', cwd, 's1', SWITCH))).toBe('');
+  });
+
+  it('sends a critical packet when the 5h figure moves from 78% to 95%', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 78, 42);
+    runKeywordDetector('hello there', cwd, 's1', SWITCH);
+    writeHudCache(cwd, 's1', 95, 42);
+    const context = contextOf(runKeywordDetector('hello again', cwd, 's1', SWITCH));
+    expect(context).toContain('critical');
+    expect(context).toContain('5h 95%');
+  });
+
+  it('falls back to the usage cache when the session has no HUD cache', () => {
+    const cwd = quotaFixture();
+    const configDir = mkdtempSync(join(tmpdir(), 'quota-horizon-claude-'));
+    fixtures.push(configDir);
+    const pluginDir = join(configDir, 'plugins', 'oh-my-claudecode');
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(join(pluginDir, '.usage-cache-anthropic.json'), JSON.stringify({
+      timestamp: Date.now(),
+      data: { fiveHourPercent: 78, fiveHourResetsAt: new Date(Date.now() + 42 * 60_000).toISOString() },
+    }));
+    const context = contextOf(runKeywordDetector('hello there', cwd, 's1', { ...SWITCH, CLAUDE_CONFIG_DIR: configDir }));
+    expect(context).toContain('[QUOTA HORIZON]');
+    expect(context).toContain('5h 78%');
+  });
+
+  it('sends nothing when both sources are older than 15 minutes', () => {
+    const cwd = quotaFixture();
+    const file = writeHudCache(cwd, 's1', 78, 42);
+    const old = new Date(Date.now() - 16 * 60_000);
+    utimesSync(file, old, old);
+    const output = runKeywordDetector('hello there', cwd, 's1', SWITCH);
+    expect(contextOf(output)).toBe('');
+    expect(output.suppressOutput).toBe(true);
+  });
+
+  it('sends nothing without the switch', () => {
+    const cwd = quotaFixture();
+    writeHudCache(cwd, 's1', 95, 42);
+    expect(contextOf(runKeywordDetector('hello there', cwd, 's1', {}))).toBe('');
+  });
 });

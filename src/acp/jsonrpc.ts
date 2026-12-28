@@ -15,9 +15,22 @@ export class AcpError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    /** The agent's JSON-RPC error code, for ACP_RPC_ERROR. */
+    readonly rpcCode?: number,
   ) {
     super(message);
     this.name = 'AcpError';
+  }
+}
+
+/** A handler failure that answers the request with this JSON-RPC error code (for example -32601). */
+export class JsonRpcError extends Error {
+  constructor(
+    readonly code: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'JsonRpcError';
   }
 }
 
@@ -38,6 +51,8 @@ export interface JsonRpcHandlers {
   /** Answers a request from the agent; the returned value is the result, a thrown error becomes a JSON-RPC error. */
   onRequest(method: string, params: unknown, id: number | string): Promise<unknown>;
   onNotification(method: string, params: unknown): void;
+  /** Optional: runs after fail() rejected the pending requests, when the stream becomes unusable. */
+  onFatal?(error: AcpError): void;
 }
 
 interface Pending {
@@ -97,6 +112,7 @@ export class JsonRpcPeer {
     this.chunkBytes = 0;
     for (const entry of this.pending.values()) entry.reject(error);
     this.pending.clear();
+    this.handlers.onFatal?.(error);
   }
 
   private write(message: unknown): void {
@@ -148,7 +164,12 @@ export class JsonRpcPeer {
     if (typeof method === 'string' && (typeof id === 'number' || typeof id === 'string')) {
       Promise.resolve().then(() => this.handlers.onRequest(method, params, id)).then(
         (result) => this.respond(id, result),
-        (error: unknown) => this.respondError(id, -32603, error instanceof Error ? error.message : String(error)),
+        (error: unknown) =>
+          this.respondError(
+            id,
+            error instanceof JsonRpcError ? error.code : -32603,
+            error instanceof Error ? error.message : String(error),
+          ),
       );
       return;
     }
@@ -162,7 +183,7 @@ export class JsonRpcPeer {
       this.pending.delete(id);
       const error = message.error as { code?: number; message?: string } | undefined;
       if (error) {
-        entry.reject(new AcpError('ACP_RPC_ERROR', `${entry.method} failed: ${error.message ?? `code ${error.code}`}`));
+        entry.reject(new AcpError('ACP_RPC_ERROR', `${entry.method} failed: ${error.message ?? `code ${error.code}`}`, error.code));
       } else {
         entry.resolve(message.result);
       }

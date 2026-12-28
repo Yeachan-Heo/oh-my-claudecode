@@ -232,6 +232,19 @@ describe('inventory-graph drift enforcement (#3702)', () => {
     }
   });
 
+  it('meetings probes load untracked dist/meetings through new URL, so the graph gets no edge to a missing node', () => {
+    // dist/meetings is not tracked in git. Once built, a literal '../dist/...' import resolves to a file that is
+    // missing from the graph nodes and breaks the edge check above. A new URL argument is not a string literal,
+    // so the generator records no edge for it.
+    for (const probe of ['scripts/probe-meetings-live.mjs', 'scripts/probe-discord-voice-live.mjs']) {
+      const source = readFileSync(join(REPO_ROOT, probe), 'utf8');
+      expect(source, `literal dist import in ${probe}`).not.toMatch(/import\('\.\.\/dist\//);
+      expect(source, `new URL dist import in ${probe}`).toMatch(
+        /import\(new URL\('\.\.\/dist\/meetings\/[\w-]+\.js', import\.meta\.url\)\.href\)/,
+      );
+    }
+  });
+
   it('reports public/internal/generated counts separately (no conflation)', () => {
     const m = manifest!;
     expect(m.counts).toBeTruthy();

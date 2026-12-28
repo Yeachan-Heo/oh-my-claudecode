@@ -9,7 +9,7 @@
  * Options:
  *   --save-baseline      Save results as a new baseline
  *   --compare            Compare current results against the latest baseline
- *   --agent <name>       Run only one agent benchmark (critic|code-reviewer|debugger|executor)
+ *   --agent <name>       Run only one agent benchmark (critic|code-reviewer|debugger)
  *   --fixture <id>       Run a single fixture only (within the selected agent)
  *   --model <model>      Claude model to use (default: claude-opus-4-6)
  *   --dry-run            Validate pipeline without API calls
@@ -105,11 +105,6 @@ const ALL_BENCHMARKS: AgentBenchmark[] = [
     name: 'debugger',
     dir: join(BENCHMARKS_DIR, 'debugger'),
     script: join(BENCHMARKS_DIR, 'debugger', 'run-benchmark.ts'),
-  },
-  {
-    name: 'executor',
-    dir: join(BENCHMARKS_DIR, 'executor'),
-    script: join(BENCHMARKS_DIR, 'executor', 'run-benchmark.ts'),
   },
 ];
 

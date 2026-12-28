@@ -1,4 +1,5 @@
 import type { CliAgentType } from './model-contract.js';
+import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
 
 export type PaneTrustPromptKind =
   | 'directory'
@@ -81,7 +82,7 @@ const SHARED_PATTERNS = {
   startupActivity: null,
 } as const satisfies ProviderPanePatterns;
 
-export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>> = {
+export const PANE_PATTERNS: Readonly<Record<BuiltinAgentType, ProviderPanePatterns>> = {
   claude: {
     ...SHARED_PATTERNS,
     trustKinds: ['claude_directory', ...SHARED_PATTERNS.trustKinds],
@@ -104,6 +105,9 @@ export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>>
   // `grok -p` 2.0.13 at xhigh drew a blank pane for its whole ~20s run.
   grok: { ...SHARED_PATTERNS, startupActivity: 'live_process' },
   antigravity: SHARED_PATTERNS,
+  opencode: SHARED_PATTERNS,
+  blackbox: SHARED_PATTERNS,
+  openhands: SHARED_PATTERNS,
 };
 
 // A caller that does not know the provider accepts every provider's trust dialog.
@@ -118,12 +122,12 @@ const UNKNOWN_PROVIDER_PATTERNS: ProviderPanePatterns = {
   ],
 };
 
-// A provider name outside the table, such as one cast from stored team state,
-// gets the shared patterns, which is how the checks read it before the table:
-// only the shared trust dialogs, busy markers and prompt.
+// A provider name outside the table, such as a registered custom provider or one
+// cast from stored team state, gets the shared patterns: only the shared trust
+// dialogs, busy markers and prompt.
 function patternsFor(provider: CliAgentType | undefined): ProviderPanePatterns {
   if (provider === undefined) return UNKNOWN_PROVIDER_PATTERNS;
-  return Object.hasOwn(PANE_PATTERNS, provider) ? PANE_PATTERNS[provider] : SHARED_PATTERNS;
+  return isBuiltinAgentType(provider) ? PANE_PATTERNS[provider] : SHARED_PATTERNS;
 }
 
 function paneLines(captured: string): string[] {
@@ -138,13 +142,6 @@ function anyLineMatches(
   patterns: readonly RegExp[],
 ): boolean {
   return lines.some((line) => patterns.some((pattern) => pattern.test(line)));
-}
-
-export function paneLineLooksLikeIdlePrompt(
-  line: string,
-  provider?: CliAgentType,
-): boolean {
-  return patternsFor(provider).idlePromptLine.test(line);
 }
 
 function codexTrustQuestionIsActive(lines: readonly string[]): boolean {
@@ -556,4 +553,55 @@ export function paneLooksReady(
   if (signals.trust) return true;
   if (signals.bootstrapping) return false;
   return signals.idlePrompt;
+}
+
+// A numbered choice with its focus marker: "❯ 1. Yes" in Claude Code, "› 1. Trust" in Codex. A framed one counts too.
+const FOCUSED_CHOICE_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[❯›]\s*\d+\.\s/u;
+// The footer of a choice dialog.
+const CHOICE_FOOTER_LINE = /Esc to cancel/iu;
+// The footer of an ask-user-question dialog.
+const ASK_USER_QUESTION_FOOTER_LINE = /^Enter to select\b.*\bEsc to cancel\s*$/u;
+
+// An ask-user-question dialog: a numbered choice above its footer, and no input line drawn below the footer.
+function askUserQuestionDialogIsOpen(lines: readonly string[]): boolean {
+  const footer = lines.findLastIndex((line) => ASK_USER_QUESTION_FOOTER_LINE.test(line));
+  if (footer < 0) return false;
+  if (!lines.slice(0, footer).some((line) => FOCUSED_CHOICE_LINE.test(line))) return false;
+  return !lines.slice(footer + 1).some((line) => LEGACY_IDLE_PROMPT_LINE.test(line));
+}
+
+// The question of a Claude trust dialog with no input line below it: the dialog is still being drawn.
+function claudeTrustQuestionWithoutPrompt(lines: readonly string[], promptLine: RegExp): boolean {
+  const question = lines.findLastIndex((_, index) => claudeTrustQuestionStartsAt(lines, index));
+  return question >= 0 && !lines.slice(question).some((line) => promptLine.test(line));
+}
+
+/**
+ * Whether a chat reply may be typed into this pane, once the agent is known to still run there (see
+ * providerRunningInPane). The screen refuses only what the reply would answer: a trust prompt, a startup status
+ * line, or a choice dialog. A choice dialog has its focused option on the last prompt or right below it, or "Esc to
+ * cancel" below the last prompt. An ask-user-question dialog is accepted only when the reply answers it.
+ */
+export function paneAcceptsReply(
+  captured: string,
+  askUserQuestion: boolean,
+  provider?: CliAgentType,
+): boolean {
+  const signals = observePane(captured, provider);
+  if (signals.trust || signals.startupStatus) return false;
+  // A Claude startup dialog still being drawn: a partial frame shows its choices or only its question.
+  if (detectClaudeStartupDialog(captured) !== null) return false;
+  const lines = paneLines(captured);
+  if (claudeTrustQuestionWithoutPrompt(lines, patternsFor(provider).idlePromptLine)) return false;
+  if (askUserQuestion && askUserQuestionDialogIsOpen(lines)) return true;
+  return !choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine);
+}
+
+function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp): boolean {
+  const prompt = lines.findLastIndex((line) => promptLine.test(line));
+  if (prompt < 0) return false;
+  return (
+    lines.slice(prompt).some((line) => FOCUSED_CHOICE_LINE.test(line)) ||
+    lines.slice(prompt + 1).some((line) => CHOICE_FOOTER_LINE.test(line))
+  );
 }

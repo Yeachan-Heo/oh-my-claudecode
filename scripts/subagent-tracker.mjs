@@ -20,10 +20,16 @@ function shouldSkipSubagentTracker(action) {
   return skipHooks.includes(hookName) || skipHooks.includes('subagent-tracker');
 }
 
-// Opt-in agent pool (OMC_JEV_POOL=1): the pool module is imported only when the variable is set,
-// so with it unset this hook does no extra work. The pool is independent of the tracker skip
-// switches and fails open.
-const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1';
+// Opt-in agent pool (OMC_JEV_POOL=1, or a spend ceiling, whose reservations the stop releases): the pool module and the spend
+// policy are imported only when one of them is set, so with both unset this hook does no extra work. The pool is independent of
+// the tracker skip switches and fails open.
+async function agentPoolEnabled() {
+  if (String(process.env.OMC_JEV_POOL ?? '').trim() === '1') return true;
+  // spendPolicy is null unless a ceiling variable is non-empty, so without one the module is not loaded.
+  if (!String(process.env.OMC_SPEND_CEILING_TOKENS ?? '').trim() && !String(process.env.OMC_SPEND_CEILING_USD ?? '').trim()) return false;
+  const { spendPolicy } = await import('./lib/spend-admission.mjs');
+  return spendPolicy(process.env) !== null;
+}
 
 // Time cap of the agent pool step (ms). SubagentStart and PostToolUseFailure have the shortest
 // manifest timeout of the hooks that run this step, 3 s. run.cjs stops a hook 1.5 s before its
@@ -47,7 +53,7 @@ function recordAgentRole(data) {
 }
 
 async function runAgentPool(data) {
-  if (!agentPoolEnabled()) return;
+  if (!(await agentPoolEnabled())) return;
   let timer;
   try {
     const step = import('./lib/jev-pool.mjs').then(({ handlePoolHookEvent }) => handlePoolHookEvent(data));
@@ -163,11 +169,27 @@ async function saveAgentResult(omcRoot, data, result) {
   } catch { /* fail-open: the stop was answered already */ }
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs): a stopped agent drops its own
+// running record, by its agent_id. A SubagentStop that carries background_tasks also settles the records against the host's list. Called only for a
+// stop that is not blocked. The state file exists only when the limit was set, so nothing is read without it. Fail-open.
+async function settleBackgroundRecords(data) {
+  try {
+    const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+    const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
+    const lib = await import('./lib/background-limit.mjs');
+    if (lib.backgroundTaskLimit(cwd, process.env) === null) return;
+    const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+    const omcRoot = await resolveOmcStateRoot(cwd);
+    lib.releaseAgentRecord({ omcRoot, sessionId, agentId: data.agent_id });
+    if (Array.isArray(data.background_tasks)) lib.reconcileWithHost(omcRoot, sessionId, data.background_tasks);
+  } catch { /* fail-open */ }
+}
+
 async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
   if (shouldSkipSubagentTracker(action)) {
-    if (agentPoolEnabled() || (action === 'start' && agentRolesEnabled())) {
+    if ((await agentPoolEnabled()) || (action === 'start' && agentRolesEnabled())) {
       try {
         const data = JSON.parse(await readStdin());
         if (action === 'start') recordAgentRole(data);
@@ -229,7 +251,10 @@ async function main() {
         result = contentBlock ?? await handleSubagentStop(data, { yieldPending, ownedTasks: await ownedTasksOf(data) });
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
-        if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') await runAgentPool(data);
+        if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') {
+          await runAgentPool(data);
+          await settleBackgroundRecords(data);
+        }
       }
     } else {
       console.error(`[subagent-tracker] Unknown action: ${action}`);
@@ -238,6 +263,16 @@ async function main() {
     }
 
     if (verdictBlock) result = { ...result, ...verdictBlock };
+    // A stop that is not blocked ends the agent: its open questions answer to its parent from now on (OMC_WISHLIST=1, lib/wishlist.mjs).
+    if (action === 'stop' && result?.decision !== 'block' && data.agent_id && process.env.OMC_WISHLIST === '1') {
+      try {
+        const { markAskAgentEnded } = await import('./lib/wishlist.mjs');
+        const { resolveOmcStateRoot, sharedProjectDir } = await import('./lib/state-root.mjs');
+        markAskAgentEnded(await resolveOmcStateRoot(sharedProjectDir(data.cwd || process.cwd())), data.agent_id);
+      } catch {
+        // Best-effort: without the marker the answer waits for the agent's own next hook.
+      }
+    }
     // OMC_AGENT_RESULT=1: the full report is written after the answer is printed, so a slow write cannot hold the answer back. The path goes in
     // the systemMessage, which is why it is worked out here, before the print.
     const resultTarget = action === 'stop' && result?.decision !== 'block' ? await agentResultTarget(data) : undefined;

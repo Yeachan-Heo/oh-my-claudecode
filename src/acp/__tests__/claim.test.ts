@@ -17,15 +17,20 @@ describe('session turn claim (every platform)', () => {
   let cwd = '';
   let dir = '';
   let claim = '';
+  const stateDir = process.env.OMC_STATE_DIR;
 
   beforeEach(() => {
     cwd = mkdtempSync(join(tmpdir(), 'omc-acp-claim-'));
+    // Its own state root: a directory outside git shares the one of the home with the other ACP test files.
+    process.env.OMC_STATE_DIR = join(cwd, 'state-root');
     mkdirSync(getOmcRoot(cwd), { recursive: true });
     dir = join(getOmcRoot(cwd), 'state', 'acp');
     claim = join(dir, `${ID}.claim`);
   });
 
   afterEach(() => {
+    if (stateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = stateDir;
     rmSync(cwd, { recursive: true, force: true });
   });
 

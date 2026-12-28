@@ -10,7 +10,8 @@
 
 const { spawn, spawnSync } = require('child_process');
 const { PassThrough, Writable } = require('stream');
-const { existsSync, readFileSync, realpathSync, writeSync } = require('fs');
+const { existsSync, lstatSync, readFileSync, realpathSync, writeSync } = require('fs');
+const { createHash } = require('crypto');
 const path = require('path');
 const { join, basename, dirname } = path;
 const { pathToFileURL } = require('url');
@@ -65,6 +66,7 @@ function resolveTarget(targetPath) {
     if (existsSync(targetPath)) {
       return {
         targetPath: path.resolve(realpathSync(targetPath)),
+        entryPath: path.resolve(targetPath),
         trustedPluginRoot: configuredRoot,
       };
     }
@@ -98,6 +100,7 @@ function resolveTarget(targetPath) {
       const trustedPluginRoot = canonicalPluginRoot(selectedRoot);
       return {
         targetPath: path.resolve(realpathSync(candidate)),
+        entryPath: path.resolve(candidate),
         trustedPluginRoot,
       };
 
@@ -141,7 +144,9 @@ const PROTOCOL_SOURCE_IDLE_MS = 80;
 // post-tool-use-failure.mjs.
 const TRUSTED_WORKER_HOOKS = new Map([
   ['keyword-detector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 8000 }],
-  ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000 }],
+  // The media step of skill-injector (OMC_MEDIA_UNDERSTANDING=1) can run for its whole media deadline, so the cap is lifted
+  // to the manifest budget while that switch is on.
+  ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000, timeoutCapLiftedBy: 'OMC_MEDIA_UNDERSTANDING' }],
   ['git-guardrails.mjs', { event: 'PreToolUse' }],
   ['pre-tool-enforcer.mjs', { event: 'PreToolUse' }],
   ['post-tool-verifier.mjs', { event: 'PostToolUse' }],
@@ -157,7 +162,9 @@ const TRUSTED_WORKER_HOOKS = new Map([
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
   const calculatedTimeoutMs = resolveInnerTimeoutMs(manifestHook);
-  const capMs = TRUSTED_WORKER_HOOKS.get(basename(targetPath))?.timeoutCapMs;
+  const trusted = TRUSTED_WORKER_HOOKS.get(basename(targetPath));
+  const lifted = trusted?.timeoutCapLiftedBy !== undefined && process.env[trusted.timeoutCapLiftedBy] === '1';
+  const capMs = lifted ? undefined : trusted?.timeoutCapMs;
   return capMs ? Math.min(calculatedTimeoutMs, capMs) : calculatedTimeoutMs;
 }
 
@@ -810,6 +817,8 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       env: {
         ...process.env,
         OMC_SESSION_OWNER_PID: process.env.OMC_SESSION_OWNER_PID || String(process.ppid),
+        // Internal, not a user setting: the process that started this runner, for the SessionStart host reader (session-recover.mjs).
+        OMC_HOOK_RUNNER_PARENT_PID: String(process.ppid),
       },
       windowsHide: true,
       detached: true,
@@ -1009,6 +1018,63 @@ function accountsNoticePreCheck(targetPath, env = process.env) {
   return String(env.OMC_ACCOUNTS_STATE_DIR ?? '').trim() === '' ? 0 : null;
 }
 
+// The delivery check does nothing while OMC_DELIVERY_CHECK_COMMAND is unset (the hook reads it first): it exits here, before its own node process starts.
+function deliveryCheckPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'delivery-check-hook.mjs') return null;
+  return env.OMC_DELIVERY_CHECK_COMMAND ? null : 0;
+}
+
+// hooks/hooks.json registers vision-bridge.mjs for every Read. Without OMC_VISION_BRIDGE=1 the runner ends here, so no child starts.
+function visionBridgePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'vision-bridge.mjs') return null;
+  return env.OMC_VISION_BRIDGE === '1' ? null : 0;
+}
+
+// code-simplifier.mjs does nothing unless the global config sets codeSimplifier.enabled. With the switch off its main only answers
+// { continue: true } (its stdin read and state-root probe write nothing), so run.cjs writes that same line and starts no child.
+// The paths match readGlobalOmcConfig in scripts/lib/global-omc-config.mjs; that module is ESM and cannot be required here (sync decision).
+const CONTINUE_LINE = `${JSON.stringify({ continue: true })}\n`;
+function getGlobalOmcConfigCandidates(env = process.env) {
+  const { homedir } = require('os');
+  const explicitRoot = String(env.OMC_HOME ?? '').trim();
+  const home = process.platform === 'win32' ? env.USERPROFILE || env.HOME || homedir() : env.HOME || homedir();
+  const legacy = join(home, '.omc', 'config.json');
+  if (explicitRoot) return [join(explicitRoot, 'config.json')];
+  if (process.platform === 'win32' || process.platform === 'darwin') return [legacy];
+  return [...new Set([join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'omc', 'config.json'), legacy])];
+}
+
+function readGlobalOmcConfigSync(env = process.env) {
+  const configPath = getGlobalOmcConfigCandidates(env).find((candidate) => existsSync(candidate));
+  if (configPath === undefined) return null;
+  try {
+    return JSON.parse(readFileSync(configPath, 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
+function codeSimplifierPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'code-simplifier.mjs') return null;
+  return readGlobalOmcConfigSync(env)?.codeSimplifier?.enabled === true ? null : 0;
+}
+
+// budget-guard.mjs keeps the usage ledger and enforces OMC_RUN_BUDGET_TOKENS. Returns 0 to exit without starting it, or null to run it:
+// - OMC_STOP_PRIMARY=1: it runs; it answers continue first (yieldToDispatcher) and the dispatcher starts it again as a child.
+// - OMC_BUDGET_ENFORCE=off: it exits at once (its own first check, before it reads stdin).
+// - persistent-mode or stop-continuation in OMC_SKIP_HOOKS: persistent-mode does not run, so budget-guard keeps the ledger.
+// - a finite positive OMC_RUN_BUDGET_TOKENS: it enforces the limit.
+// Otherwise it exits here, and persistent-mode.mjs keeps the ledger instead (see the scan there).
+function budgetGuardPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'budget-guard.mjs') return null;
+  if (env.OMC_STOP_PRIMARY === '1') return null;
+  if (env.OMC_BUDGET_ENFORCE === 'off') return 0;
+  const skipHooks = String(env.OMC_SKIP_HOOKS ?? '').split(',').map((hook) => hook.trim());
+  if (skipHooks.includes('persistent-mode') || skipHooks.includes('stop-continuation')) return null;
+  const budget = Number(env.OMC_RUN_BUDGET_TOKENS);
+  return Number.isFinite(budget) && budget > 0 ? null : 0;
+}
+
 function disableOmcPreCheck(targetPath, env = process.env) {
   if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
   const name = basename(targetPath);
@@ -1018,10 +1084,57 @@ function disableOmcPreCheck(targetPath, env = process.env) {
 }
 
 // post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
+// The Stop hook pr-watch-wake.mjs is registered for every Stop, and it reads OMC_PR_WATCH only after its own process starts.
+// With the switch off (anything but exactly 1) no child process is started for it.
+function prWatchWakePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'pr-watch-wake.mjs') return null;
+  return env.OMC_PR_WATCH === '1' ? null : 0;
+}
+
 // The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
 function grepContextPreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'post-tool-grep-context.mjs') return null;
   return String(env.OMC_GREP_CONTEXT ?? '').trim() === '1' ? null : 0;
+}
+
+// channel-stream-hook.mjs does nothing unless OMC_CHANNEL_STREAM is set (the same test the script makes). Returns 0 to exit
+// without starting it, or null to run it. It is registered for StopFailure, so with the switch off only
+// run.cjs itself starts, not the script.
+function channelStreamPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'channel-stream-hook.mjs') return null;
+  return env.OMC_CHANNEL_STREAM ? null : 0;
+}
+
+// stop-failure-record.mjs does nothing unless OMC_JEV_STOP_FAILURE is 1 (the same test the script makes). Returns 0 to exit
+// without starting it, or null to run it. It is registered for StopFailure, so with the switch off only run.cjs itself starts.
+function stopFailureRecordPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'stop-failure-record.mjs') return null;
+  return String(env.OMC_JEV_STOP_FAILURE ?? '').trim() === '1' ? null : 0;
+}
+
+// The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
+// node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1,
+// memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
+function memoryHookPreCheck(targetPath, env = process.env) {
+  const name = basename(targetPath);
+  if (name === 'memory-recall.mjs') {
+    const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
+    return value === 'on' || value === 'shadow' ? null : 0;
+  }
+  if (name === 'memory-capture.mjs') return env.OMC_MEMORY_CAPTURE === '1' ? null : 0;
+  if (name === 'memory-utility-posttool.mjs') return env.OMC_MEMORY_UTILITY === '1' ? null : 0;
+  return null;
+}
+
+// observation-capture.mjs and memory-bridge-pretool.mjs are off unless OMC_OBSERVATIONS=1; observation-capture.mjs also runs for
+// the remote spool (OMC_MEMORY_REMOTE_INGEST=1). They are registered for every tool call, so with the switches off run.cjs exits
+// here and starts no child for them. Returns 0 to exit, or null to run the hook.
+const OBSERVATION_HOOKS = new Set(['observation-capture.mjs', 'memory-bridge-pretool.mjs']);
+function observationsPreCheck(targetPath, env = process.env) {
+  const name = basename(targetPath);
+  if (!OBSERVATION_HOOKS.has(name)) return null;
+  if (name === 'observation-capture.mjs' && String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() === '1') return null;
+  return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
 }
 
 async function runWorker(targetPath, manifestHook, timeoutMs) {
@@ -1041,6 +1154,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
     payloadBytes += chunk.length;
   };
   const payloadSession = () => sessionIdOf(Buffer.concat(payloadHead).toString('utf8'));
+  hookTimingSession = payloadSession;
   sink.install();
 
   const cleanupInput = () => {
@@ -1107,6 +1221,7 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
         if (process.stdin.readableEnded) worker.stdin.end();
         else {
           if (process.env.OMC_CRASH_LOG === '1') process.stdin.on('data', tapPayload);
+          else if (hookTimingSession && process.env.OMC_TRACE_EVENTS === '1') process.stdin.on('data', tapPayload);
           process.stdin.pipe(worker.stdin);
         }
         worker.stdout.on('data', chunk => { if (!discardOutput) stdout.push(chunk); });
@@ -1126,6 +1241,8 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
   }
 }
 
+let hookTimingSession;
+
 // Hook timing (opt-in): with OMC_HOOK_TIMING=1 (only the value 1) every hook run appends one row {ts, hook, ms} to hook-timing.jsonl
 // in the Jev log directory (OMC_JEV_LOG_DIR, default ~/.omc/state/jev). The write is synchronous in the 'exit' handler, so it covers
 // every way out that runs 'exit' handlers (worker, session end, generic child, timeout, process.exit, and on the generic path
@@ -1135,9 +1252,10 @@ async function runWorker(targetPath, manifestHook, timeoutMs) {
 // A failed write is swallowed: nothing is printed and the exit code is never changed. Rotation follows OMC_JEV_LOG_MAX_MB like the
 // other Jev logs (a canonical positive integer of MiB, otherwise off): a larger file is renamed to
 // hook-timing-YYYYMMDD-HHmmss-<pid>.jsonl (UTC) before the append, and only the newest two renamed files are kept. Not called at all
-// when the switch is off.
+// when the switch is off. With OMC_TRACE_EVENTS=1 the row also gets session (the payload session of a worker hook, when known), owner
+// (process.ppid, the Claude Code process) and code (the exit code), so the rows can be joined with the Jev trace.
 function startHookTiming(targetPath, args) {
-  process.once('exit', () => {
+  process.once('exit', code => {
     try {
       const ms = Math.round(process.uptime() * 1000);
       const hook = Array.from([basename(targetPath), ...args].join(' ').replace(/[\u0000-\u001f\u007f]/g, ' ')).slice(0, 200).join(''); // 200 code points, never a lone surrogate
@@ -1159,13 +1277,136 @@ function startHookTiming(targetPath, args) {
           }
         } catch { /* no file yet, a lost rename race or a failed delete: append anyway */ }
       }
-      fs.appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), hook, ms }) + '\n', 'utf8');
+      const row = { ts: new Date().toISOString(), hook, ms };
+      if (process.env.OMC_TRACE_EVENTS === '1') {
+        const session = hookTimingSession?.();
+        if (session) row.session = session;
+        row.owner = process.ppid;
+        row.code = code;
+      }
+      fs.appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
     } catch { /* fail-open: a timing row never changes the hook outcome */ }
   });
 }
 
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the target is compared with its baseline by scripts/lib/hook-integrity.mjs in a
+// child process, since that module is ESM. `entryPath` is the hook path as invoked, with only its symbolic links in the directory
+// resolved: a symbolic link to the script itself stays in the path, so the gate sees it as Tampered and does not follow it.
+// Returns null when the hook runs. A tampered hook gives one of two outcomes: under warn a
+// stderr line and the hook still runs; under enforce a PreToolUse hook is refused with a permission decision, and any other hook is
+// skipped with a systemMessage. A failed check runs the hook (fail-open).
+// The gate imports the checker (scripts/lib/hook-integrity.mjs) and every relative module it imports before it checks anything, so run.cjs
+// compares that import closure with the baseline first. A symbolic link, a non-regular file or a changed file gives its plugin-relative path
+// (Tampered); a missing baseline entry gives no verdict (NoBaseline). The source of each module is read, never run.
+const CHECKER_REL = 'scripts/lib/hook-integrity.mjs';
+// A relative module specifier in a static import, a re-export or a dynamic import.
+const RELATIVE_SPECIFIER_RE = /\b(?:from|import)\s*\(?\s*['"](\.\.?\/[^'"\n]+)['"]/g;
+
+// The version of the plugin manifest, '' when it is missing or unreadable (the checker reads it the same way).
+function manifestVersion(pluginRoot) {
+  try {
+    const manifest = JSON.parse(readFileSync(join(pluginRoot, '.claude-plugin', 'plugin.json'), 'utf8'));
+    return typeof manifest?.version === 'string' ? manifest.version : '';
+  } catch {
+    return '';
+  }
+}
+
+function closureTampered(pluginRoot) {
+  // The record is read here, in this process, at the path integrityStateDir and baselinePath give in scripts/lib/hook-integrity.mjs (the
+  // store writes the same file): no state-root resolver, no child process.
+  let record;
+  try {
+    const stateDir = process.env.OMC_STATE_DIR || join(require('os').homedir(), '.omc');
+    const key = createHash('sha256').update(realpathSync(pluginRoot)).digest('hex').slice(0, 16);
+    record = JSON.parse(readFileSync(join(stateDir, 'hook-integrity', `${key}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+  try {
+    const version = manifestVersion(pluginRoot);
+    if (version && record?.version !== version) return null;
+    const expected = record?.files ?? {};
+    if (typeof expected[CHECKER_REL] !== 'string') return null;
+    const queue = [CHECKER_REL];
+    const seen = new Set(queue);
+    while (queue.length) {
+      const rel = queue.shift();
+      if (rel.startsWith('../')) return rel;
+      const abs = join(pluginRoot, ...rel.split('/'));
+      let file;
+      try { file = lstatSync(abs); } catch {
+        // A module the record names and that is gone is a violation. One it does not name fails its import, and the gate gives no verdict.
+        if (typeof expected[rel] === 'string') return rel;
+        continue;
+      }
+      if (!file.isFile()) return rel;
+      const bytes = readFileSync(abs);
+      if (typeof expected[rel] === 'string' && createHash('sha256').update(bytes).digest('hex') !== expected[rel]) return rel;
+      for (const match of bytes.toString('utf8').matchAll(RELATIVE_SPECIFIER_RE)) {
+        const next = path.relative(pluginRoot, join(dirname(abs), match[1])).split(path.sep).join('/');
+        if (!seen.has(next)) {
+          seen.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// A hook script named in a shell command; the same rule as COMMAND_SCRIPT_RE in scripts/lib/hook-integrity.mjs.
+const COMMAND_SCRIPT_RE = /"?\$\{CLAUDE_PLUGIN_ROOT\}"?\/(scripts\/[^\s"']+\.(?:mjs|cjs|js))(?=["'\s]|$)/g;
+
+// The event of the hook in hooks.json that runs entryPath, or null (the listing hook-integrity.mjs reads).
+function hookEventOf(pluginRoot, entryPath) {
+  const rel = path.relative(pluginRoot, entryPath).split(path.sep).join('/');
+  let hooks;
+  try { hooks = JSON.parse(readFileSync(join(pluginRoot, 'hooks', 'hooks.json'), 'utf8')); } catch { return null; }
+  for (const [event, groups] of Object.entries(hooks?.hooks ?? {})) {
+    for (const group of Array.isArray(groups) ? groups : []) {
+      for (const hook of Array.isArray(group?.hooks) ? group.hooks : []) {
+        for (const arg of Array.isArray(hook?.args) ? hook.args : []) {
+          if (String(arg).endsWith(`/${rel}`)) return event;
+        }
+        for (const match of String(hook?.command ?? '').matchAll(COMMAND_SCRIPT_RE)) {
+          if (match[1] === rel) return event;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function gateVerdict(pluginRoot, entryPath) {
+  const gate = spawnSync(process.execPath, [join(__dirname, 'lib', 'hook-integrity.mjs'), '--gate', pluginRoot, entryPath], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
+  });
+  if (gate.status !== 0) return null;
+  try { return JSON.parse(gate.stdout); } catch { return null; }
+}
+
+function hookIntegrityOutcome(entryPath) {
+  const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
+  if (mode !== 'warn' && mode !== 'enforce') return null;
+  const pluginRoot = dirname(dirname(entryPath));
+  const tampered = closureTampered(pluginRoot);
+  const verdict = tampered
+    ? { state: 'Tampered', tampered, event: hookEventOf(pluginRoot, entryPath) }
+    : gateVerdict(pluginRoot, entryPath);
+  if (verdict?.state !== 'Tampered') return null;
+  const name = basename(entryPath);
+  if (mode === 'warn') return { stderr: `[run.cjs] hook ${name} differs from its baseline (hook-integrity): ${verdict.tampered}\n` };
+  if (verdict.event === 'PreToolUse') {
+    return { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `hook-integrity: ${name} differs from its baseline (${verdict.tampered}); run omc hook-integrity verify` } })}\n` };
+  }
+  return { stdout: `${JSON.stringify({ continue: true, systemMessage: `hook-integrity: ${name} skipped (${verdict.tampered} differs from its baseline)` })}\n` };
+}
+
 if (require.main === module) {
-  const hookTiming = process.env.OMC_HOOK_TIMING === '1';
+  const hookTiming = process.env.OMC_HOOK_TIMING === '1' || process.env.OMC_TRACE_EVENTS === '1';
   ensureProcessDestGuards();
   const target = process.argv[2];
   if (target === '--generic-child-supervisor') {
@@ -1174,7 +1415,10 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
+    process.exitCode = 0;
+  } else if (codeSimplifierPreCheck(target) === 0) {
+    process.stdout.write(CONTINUE_LINE);
     process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
@@ -1182,6 +1426,13 @@ if (require.main === module) {
       process.exitCode = 0;
     } else {
       const extraArgs = process.argv.slice(3);
+      const integrity = hookIntegrityOutcome(resolution.entryPath);
+      if (integrity?.stdout) {
+        process.stdout.write(integrity.stdout);
+        process.exitCode = 0;
+        return;
+      }
+      if (integrity?.stderr) process.stderr.write(integrity.stderr);
       const workerManifestHook = resolveWorkerTarget(resolution, extraArgs);
       if (workerManifestHook) {
         // Pre-check for git-guardrails: exit immediately if guard is disabled
@@ -1243,7 +1494,16 @@ module.exports = {
   resolveGenericChildStdio,
   disableOmcPreCheck,
   grepContextPreCheck,
+  channelStreamPreCheck,
+  stopFailureRecordPreCheck,
   accountsNoticePreCheck,
+  deliveryCheckPreCheck,
+  visionBridgePreCheck,
+  memoryHookPreCheck,
+  observationsPreCheck,
+  prWatchWakePreCheck,
+  budgetGuardPreCheck,
+  codeSimplifierPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

@@ -228,12 +228,20 @@ describe('grep context hook', () => {
       ['true || cd src; rg -n needle .', null],
       ['if true; then cd src; fi; rg -n needle .', null],
       ['{ cd src; }; rg -n needle .', null],
-      ['builtin cd src && rg -n needle .', null],
+      ['builtin cd src && rg -n needle .', 'nestedFn'],
+      ['builtin -- cd src && rg -n needle .', null],
+      ['command -p cd src && rg -n needle .', null],
+      ['time -p cd src; rg -n needle .', null],
+      ['eval cd src && rg -n needle .', null],
+      ['eval "cd src" && rg -n needle .', null],
       ['pushd src && popd; rg -n needle .', null],
       ['pushd src; popd; rg -n needle .', null],
       ['cd src && cd ..; rg -n needle .', null],
       ['cd -; rg -n needle .', null],
       ['cd; rg -n needle .', null],
+      ['echo cd; rg -n needle .', 'rootFn'],
+      ['echo pushd src && rg -n needle .', 'rootFn'],
+      ['FOO=1 cd src; rg -n needle .', null],
     ];
     it.each(cases)('reads the search directory of %j', (command, expected) => {
       const cwd = nested();

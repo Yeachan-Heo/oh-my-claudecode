@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { deepMerge, mergeProjectMemory } from '../lib/project-memory-merge.js';
-import type { ProjectMemory } from '../hooks/project-memory/types.js';
+import { directiveId } from '../hooks/project-memory/directive-lifecycle.js';
+import type { ProjectMemory, UserDirective } from '../hooks/project-memory/types.js';
 
 // ---------------------------------------------------------------------------
 // Helper: minimal valid ProjectMemory
@@ -133,6 +134,68 @@ describe('deepMerge', () => {
 // ===========================================================================
 
 describe('mergeProjectMemory', () => {
+  it('keeps the waiting tuner proposal of the other copy when the winner has none', () => {
+    const existing = baseMemory({
+      userDirectives: [{
+        id: 'dir-tabs', timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal', checkedAt: 150,
+        provisional: { id: 'prv-11111111', text: 'Use spaces', evidence: 'we use spaces now', proposedAt: 150 },
+      }],
+    });
+
+    const merged = mergeProjectMemory(existing, {
+      userDirectives: [{ id: 'dir-tabs', timestamp: 200, directive: 'Use tabs', context: 'later', source: 'explicit', priority: 'normal' }],
+    });
+
+    expect(merged.userDirectives[0].provisional?.text).toBe('Use spaces');
+    expect(merged.userDirectives[0].checkedAt).toBe(150);
+  });
+
+  it('drops a proposal from either copy when the rejected list names its text', () => {
+    const existing = baseMemory({
+      userDirectives: [{ id: 'dir-tabs', timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal', rejected: ['Use spaces'] }],
+    });
+
+    const merged = mergeProjectMemory(existing, {
+      userDirectives: [{
+        id: 'dir-tabs', timestamp: 200, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal',
+        provisional: { id: 'prv-22222222', text: 'Use spaces', evidence: 'we use spaces now', proposedAt: 180 },
+      }],
+    });
+
+    expect(merged.userDirectives[0].provisional).toBeUndefined();
+    expect(merged.userDirectives[0].rejected).toEqual(['Use spaces']);
+  });
+
+  it('keeps a confirmed text over a stale copy without a waiting proposal, in both merge orders', () => {
+    const confirmed: UserDirective = {
+      id: 'dir-tabs', timestamp: 100, directive: 'Use spaces', context: '', source: 'explicit', priority: 'normal', confirmedAt: 150, checkedAt: 150,
+    };
+    const stale: UserDirective = { id: 'dir-tabs', timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' };
+
+    const staleIncoming = mergeProjectMemory(baseMemory({ userDirectives: [stale] }), { userDirectives: [confirmed] });
+    const confirmedIncoming = mergeProjectMemory(baseMemory({ userDirectives: [confirmed] }), { userDirectives: [stale] });
+
+    for (const merged of [staleIncoming, confirmedIncoming]) {
+      expect(merged.userDirectives).toHaveLength(1);
+      expect(merged.userDirectives[0]).toMatchObject({ id: 'dir-tabs', directive: 'Use spaces', confirmedAt: 150, checkedAt: 150 });
+    }
+  });
+
+  it('keeps a confirmed text over a stale copy written before ids, in both merge orders', () => {
+    const original: UserDirective = { timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' };
+    const confirmed: UserDirective = {
+      id: directiveId(original), timestamp: 100, directive: 'Use spaces', context: '', source: 'explicit', priority: 'normal', confirmedAt: 150,
+    };
+
+    const staleIncoming = mergeProjectMemory(baseMemory({ userDirectives: [original] }), { userDirectives: [confirmed] });
+    const confirmedIncoming = mergeProjectMemory(baseMemory({ userDirectives: [confirmed] }), { userDirectives: [original] });
+
+    for (const merged of [staleIncoming, confirmedIncoming]) {
+      expect(merged.userDirectives).toHaveLength(1);
+      expect(merged.userDirectives[0]).toMatchObject({ id: directiveId(original), directive: 'Use spaces', confirmedAt: 150 });
+    }
+  });
+
   // -------------------------------------------------------------------------
   // Scalar / metadata fields
   // -------------------------------------------------------------------------
@@ -207,6 +270,29 @@ describe('mergeProjectMemory', () => {
   // customNotes merge
   // -------------------------------------------------------------------------
 
+  it('merges an id-less copy into the entry with the same text and id, in both merge orders, with different timestamps', () => {
+    const withId: UserDirective = { id: 'dir-tabs', timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' };
+    const withoutId: UserDirective = { timestamp: 200, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' };
+
+    const storedFirst = mergeProjectMemory(baseMemory({ userDirectives: [withId] }), { userDirectives: [withoutId] });
+    const copyFirst = mergeProjectMemory(baseMemory({ userDirectives: [withoutId] }), { userDirectives: [withId] });
+
+    for (const merged of [storedFirst, copyFirst]) {
+      expect(merged.userDirectives).toHaveLength(1);
+      expect(merged.userDirectives[0]).toMatchObject({ id: 'dir-tabs', directive: 'Use tabs', timestamp: 200 });
+    }
+  });
+
+  it('a directive without timestamp still lets the incoming copy with the same text win on a tie', () => {
+    const stored = { directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal' } as UserDirective;
+    const incoming = { directive: 'Use tabs', context: '', source: 'explicit', priority: 'high' } as UserDirective;
+
+    const merged = mergeProjectMemory(baseMemory({ userDirectives: [stored] }), { userDirectives: [incoming] });
+
+    expect(merged.userDirectives).toHaveLength(1);
+    expect(merged.userDirectives[0].priority).toBe('high');
+  });
+
   it('should merge customNotes by category+content identity', () => {
     const existing = baseMemory({
       customNotes: [
@@ -274,6 +360,50 @@ describe('mergeProjectMemory', () => {
     expect(strictMode!.context).toBe('updated');
     expect(merged.userDirectives.find(d => d.directive === 'prefer async/await')).toBeTruthy();
     expect(merged.userDirectives.find(d => d.directive === 'use bun')).toBeTruthy();
+  });
+
+  it('keeps the tuner fields of a directive when a newer copy without them wins the merge', () => {
+    const existing = baseMemory({
+      userDirectives: [
+        { timestamp: 100, directive: 'Use tabs', context: '', source: 'explicit', priority: 'normal', checkedAt: 150, rejected: ['Use spaces'] },
+      ],
+    });
+
+    const merged = mergeProjectMemory(existing, {
+      userDirectives: [
+        { timestamp: 200, directive: 'Use tabs', context: 'updated', source: 'explicit', priority: 'normal' },
+      ],
+    } as Partial<ProjectMemory>);
+
+    const [directive] = merged.userDirectives;
+    expect(directive.checkedAt).toBe(150);
+    expect(directive.rejected).toEqual(['Use spaces']);
+  });
+
+  it('merges directives with ids by id, so a stale copy written after a confirm does not restore the old text', () => {
+    const onDisk = baseMemory({
+      userDirectives: [
+        { id: 'dir-tabs', timestamp: 100, directive: 'Use spaces', context: '', source: 'explicit', priority: 'normal' },
+      ],
+    });
+
+    const merged = mergeProjectMemory(onDisk, {
+      userDirectives: [
+        {
+          id: 'dir-tabs',
+          timestamp: 100,
+          directive: 'Use tabs',
+          context: '',
+          source: 'explicit',
+          priority: 'normal',
+          provisional: { id: 'prv-00000002', text: 'Use spaces', evidence: 'we use spaces now', proposedAt: 150 },
+        },
+      ],
+    } as Partial<ProjectMemory>);
+
+    expect(merged.userDirectives).toHaveLength(1);
+    expect(merged.userDirectives[0]).toMatchObject({ id: 'dir-tabs', directive: 'Use spaces' });
+    expect(merged.userDirectives[0].provisional).toBeUndefined();
   });
 
   // -------------------------------------------------------------------------

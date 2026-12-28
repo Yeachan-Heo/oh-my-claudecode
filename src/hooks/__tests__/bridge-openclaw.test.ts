@@ -183,6 +183,26 @@ describe("bridge-level regression tests", () => {
     expect(msg).not.toContain("[PROMPT TRANSLATION]");
   });
 
+  it("keyword-detector sends no wake for the off-record command prompt, and wakes for other prompts", async () => {
+    const jevLogs = mkdtempSync(join(tmpdir(), "omc-bridge-off-record-cmd-"));
+    vi.stubEnv("OMC_OPENCLAW", "1");
+    vi.stubEnv("OMC_OFF_RECORD", "1");
+    vi.stubEnv("OMC_JEV_LOG_DIR", jevLogs);
+    // The spy replaces the wake, so only the call-site gate in processKeywordDetector decides whether it is called.
+    const wakeSpy = vi.spyOn(_openclaw, "wake").mockImplementation(() => undefined);
+    try {
+      await processHook("keyword-detector", { sessionId: "sid-cmd", prompt: "omc: off-record", directory: "/tmp/test" });
+      expect(wakeSpy).not.toHaveBeenCalledWith("keyword-detector", expect.anything());
+
+      await processHook("keyword-detector", { sessionId: "sid-cmd", prompt: "fix the bug in auth.ts", directory: "/tmp/test" });
+      expect(wakeSpy).toHaveBeenCalledWith("keyword-detector", expect.objectContaining({ sessionId: "sid-cmd" }));
+    } finally {
+      wakeSpy.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(jevLogs, { recursive: true, force: true });
+    }
+  });
+
   it("pre-tool-use emits only the dedicated ask-user-question OpenClaw signal", async () => {
     process.env.OMC_OPENCLAW = "1";
     process.env.OMC_NOTIFY = "0"; // suppress real notifications

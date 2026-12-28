@@ -4,12 +4,15 @@ import * as readline from 'readline';
 import { runSessionEndDeferredAction } from './callbacks.js';
 import { getOMCConfig } from '../../features/auto-update.js';
 import { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
+import { secretsEnvironment } from '../../notifications/secrets-helper.js';
 import type { NotificationPlatform } from '../../notifications/types.js';
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
+import { sweepStaleCheckpoints, sweepStaleSessionState } from './stale-state.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
+import { presenceProfileForState, presenceProfilesConfigured, type PresenceReading } from '../../lib/presence.js';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
 import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareSessionEndManifest, readSessionEndJob } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
@@ -24,8 +27,8 @@ import {
   sweepAgentResults,
 } from './agent-result-retention.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
-import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
+import { pruneReportMetricFiles, removeSessionReportMetrics } from '../../../scripts/lib/report-metric.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
 import { recordSkillCuratorSessionEnd } from '../learner/curator.js';
 import { sweepTempCleanup } from '../../../scripts/lib/temp-tracker.mjs';
@@ -102,7 +105,7 @@ export function resolveSessionEndCleanupBudgetMs(env: NodeJS.ProcessEnv = proces
 }
 
 
-function hasExplicitNotificationConfig(profileName?: string): boolean {
+export function hasExplicitNotificationConfig(profileName?: string): boolean {
   const config = getOMCConfig();
 
   if (profileName) {
@@ -116,7 +119,7 @@ function hasExplicitNotificationConfig(profileName?: string): boolean {
     return true;
   }
 
-  return buildConfigFromEnv() !== null;
+  return buildConfigFromEnv(secretsEnvironment()) !== null;
 }
 
 function getLegacyPlatformsCoveredByNotifications(
@@ -325,27 +328,8 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
     }
   }
 
-  // Clean stale checkpoints (older than 24 hours)
-  const checkpointsDir = path.join(omcDir, 'checkpoints');
-  if (fs.existsSync(checkpointsDir)) {
-    const now = Date.now();
-    const oneDayAgo = now - 24 * 60 * 60 * 1000;
-
-    try {
-      const files = fs.readdirSync(checkpointsDir);
-      for (const file of files) {
-        const filePath = path.join(checkpointsDir, file);
-        const stats = fs.statSync(filePath);
-
-        if (stats.mtimeMs < oneDayAgo) {
-          fs.unlinkSync(filePath);
-          filesRemoved++;
-        }
-      }
-    } catch (_error) {
-      // Ignore cleanup errors
-    }
-  }
+  // Clean checkpoints older than 24 hours whose session is gone (see stale-state.ts)
+  filesRemoved += sweepStaleCheckpoints(path.join(omcDir, 'state'));
 
   // Remove .tmp files in .omc/. Only files older than the in-flight grace
   // window are deleted: atomic writers publish via write-then-rename within
@@ -385,6 +369,12 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
   };
 
   removeTmpFiles(omcDir);
+
+  // State files of sessions that show no life sign (session-end/stale-state.ts). Pruning moved here from the setup hook.
+  filesRemoved += sweepStaleSessionState(
+    path.join(omcDir, 'state'),
+    new Set([...SESSION_END_MODE_STATE_FILES.map((entry) => entry.file), 'ultrawork-state.json']),
+  );
 
   // Remove transient state files that accumulate across sessions
   const stateDir = path.join(omcDir, 'state');
@@ -666,6 +656,22 @@ export function cleanupModeStates(directory: string, sessionId?: string): { file
   }
 
   return { filesRemoved, modesCleaned };
+}
+
+/**
+ * Removes the mission state file of this session (state/sessions/<id>/mission-state.json). It belongs to the ending
+ * session alone, so the attention queue stops listing its missions. The shared file is cleaned by cleanupMissionState.
+ */
+export function cleanupSessionMissionState(directory: string, sessionId: string): boolean {
+  try {
+    const sessionPath = resolveSessionStatePaths('mission-state', sessionId, directory).sessionScoped;
+    if (!fs.existsSync(sessionPath)) return false;
+    fs.rmSync(sessionPath, { force: true });
+    return true;
+  } catch {
+    // Best-effort, as the other cleanups of the session end.
+    return false;
+  }
 }
 
 /**
@@ -1082,6 +1088,18 @@ function deferredSessionEndSnapshot(directory: string, sessionId: string): { met
   };
 }
 
+/** The presence reading the worker recorded for this job; undefined when no switch needed one. */
+function sessionEndPresence(directory: string, sessionId: string): PresenceReading | undefined {
+  return readSessionEndJob(directory, sessionId)?.presence;
+}
+
+/** Notification profile of a session-end action: OMC_NOTIFY_PROFILE, else the presence choice that notify() makes. */
+function sessionEndProfileName(presence: PresenceReading | undefined): string | undefined {
+  const explicit = process.env.OMC_NOTIFY_PROFILE;
+  if (explicit || !presenceProfilesConfigured() || !presence) return explicit;
+  return presenceProfileForState(presence.state);
+}
+
 /**
  * An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off). The worker and the
  * action runner start with an allowlisted environment that has neither OMC_OFF_RECORD nor OMC_JEV_LOG_DIR, so the state
@@ -1094,7 +1112,7 @@ function endsOffRecord(directory: string, sessionId: string): boolean {
 export async function runSessionEndCallbacks(directory: string, sessionId: string, idempotencyKey?: string, strict = false): Promise<void> {
   if (endsOffRecord(directory, sessionId)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
-  const profileName = process.env.OMC_NOTIFY_PROFILE;
+  const profileName = sessionEndProfileName(sessionEndPresence(directory, sessionId));
   const config = getNotificationConfig(profileName);
   const platforms = config && hasExplicitNotificationConfig(profileName) ? getEnabledPlatforms(config, 'session-end') : [];
   const outcome = await runSessionEndDeferredAction({ name: 'legacy-callback', class: 'best-effort', idempotencyKey, payload: { skipPlatforms: platforms.length > 0 ? getLegacyPlatformsCoveredByNotifications(platforms) : [], idempotencyKey }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'legacy-callback', class: 'best-effort', idempotencyKey, payload: { idempotencyKey }, budgetMs: 2_000 } });
@@ -1103,11 +1121,12 @@ export async function runSessionEndCallbacks(directory: string, sessionId: strin
 
 export async function runSessionEndNotifications(directory: string, sessionId: string, strict = false): Promise<void> {
   if (endsOffRecord(directory, sessionId)) return;
-  const profileName = process.env.OMC_NOTIFY_PROFILE;
+  const presence = sessionEndPresence(directory, sessionId);
+  const profileName = sessionEndProfileName(presence);
   const config = getNotificationConfig(profileName);
   if (!config || !hasExplicitNotificationConfig(profileName)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
-  const outcome = await runSessionEndDeferredAction({ name: 'notification', class: 'best-effort', payload: { profileName }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'notification', class: 'best-effort', payload: { profileName }, budgetMs: 2_000 } });
+  const outcome = await runSessionEndDeferredAction({ name: 'notification', class: 'best-effort', payload: { profileName, presence }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'notification', class: 'best-effort', payload: { profileName, presence }, budgetMs: 2_000 } });
   if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped') throw new Error(`notification-${outcome.status}`);
 }
 
@@ -1136,6 +1155,8 @@ export async function runForegroundSessionEndCleanup(directory: string, sessionI
   const removed = cleanupTransientState(directory, sessionId);
   cleanupModeStates(directory, sessionId);
   cleanupMissionState(directory, sessionId);
+  // Only with OMC_ATTENTION=1: without it an ended session would drop out of omc mission-board at once.
+  if (process.env.OMC_ATTENTION === '1') cleanupSessionMissionState(directory, sessionId);
   cleanupSessionStartedMarker(directory, sessionId);
   // The main thread's file edit claims of this session end with it (OMC_FILE_LOCKS=1). Best-effort: the lease ends them otherwise.
   try {
@@ -1143,6 +1164,7 @@ export async function runForegroundSessionEndCleanup(directory: string, sessionI
   } catch { /* the lease ends the claim */ }
   const outcome: Record<string, unknown> = { removedTransientFiles: removed, completedAt: new Date().toISOString() };
   // Only mode clean adds the key: with the switch off the outcome keeps the shape it had before temp tracking.
+  // The literal name keeps this read in the OMC_* inventory, which scans src/ for literal reads.
   if (process.env.OMC_TEMP_CLEANUP === 'clean') outcome.tempCleanup = cleanupTrackedTempFiles(directory, sessionId);
   if (persistResult) {
     const completed = completeForegroundCleanup(directory, sessionId, outcome);
@@ -1205,9 +1227,6 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     return { continue: true };
   });
 }
-
-/** Wiki producer has no foreground lock or write; it only seals a durable capture/no-op intent. */
-export { publishWikiSessionEndBootstrap as processWikiSessionEnd } from './wiki-foreground-bootstrap.js';
 
 export async function handleSessionEnd(input: SessionEndInput): Promise<HookOutput> {
   return processSessionEnd(input);

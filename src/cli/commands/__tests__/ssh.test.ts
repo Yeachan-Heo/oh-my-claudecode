@@ -326,6 +326,58 @@ describe('omc ssh add, list, remove', () => {
   });
 });
 
+describe.skipIf(!posix)('omc ssh add --root', () => {
+  it('with --trust-host, confirms the key first and resolves the root with that key trusted', async () => {
+    installFake('ssh-keyscan', 'printf "example.com ssh-ed25519 AAAAFAKE\\n"');
+    installFake('ssh-keygen', `cat > "${join(root, 'keygen-input')}"\necho "256 SHA256:fakefingerprint example.com (ED25519)"`);
+    installFake(
+      'ssh',
+      'for arg in "$@"; do case "$arg" in UserKnownHostsFile=*) kh="${arg#UserKnownHostsFile=}"; kh="${kh#\\"}"; kh="${kh%\\"}";; esac; done\n' +
+        "if [ -n \"$kh\" ] && grep -q AAAAFAKE \"$kh\"; then printf '/srv/app\\n'; exit 0; fi\n" +
+        "echo 'Host key verification failed.' >&2\nexit 255",
+    );
+    const confirm = vi.fn(async () => true);
+    await run(['add', 'prod', 'example.com', '--root', '/home/u/app', '--trust-host'], confirm);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com', root: '/srv/app' }]);
+    expect(readFileSync(knownHostsPath(), 'utf8')).toBe('example.com ssh-ed25519 AAAAFAKE\n');
+  });
+
+  it('stores the canonical root that the remote shell reports', async () => {
+    installFake('ssh', "printf '/srv/app\\n'");
+    await run(['add', 'prod', 'example.com', '--root', '/home/u/app']);
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com', root: '/srv/app' }]);
+  });
+
+  it('refuses a root that is not an absolute path, before ssh runs', async () => {
+    installFake('ssh', `echo ran > "${join(root, 'ssh-ran')}"`);
+    await run(['add', 'prod', 'example.com', '--root', 'app']);
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(userRegistryPath())).toBe(false);
+    expect(existsSync(join(root, 'ssh-ran'))).toBe(false);
+  });
+
+  it('refuses the host when the remote directory cannot be entered', async () => {
+    installFake('ssh', 'exit 1');
+    await run(['add', 'prod', 'example.com', '--root', '/home/u/app']);
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('reports an untrusted host key as a connect failure, not as a bad root, when ssh exits 255', async () => {
+    installFake('ssh', "echo 'Host key verification failed.' >&2\nexit 255");
+    await run(['add', 'prod', 'example.com', '--root', '/home/u/app']);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('verify its host key');
+    expect(errors.join('\n')).toContain('Host key verification failed.');
+    expect(errors.join('\n')).not.toContain('is not a directory');
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+});
+
 describe.skipIf(!posix)('omc ssh add --trust-host', () => {
   beforeEach(() => {
     installFake(

@@ -93,6 +93,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
         const account = Object.keys(KEYS).find((id) => auth === `Bearer ${KEYS[id]}`) ?? 'unknown';
         const record = {
           account,
+          url: req.url,
           session: req.headers['x-claude-code-session-id'] ?? null,
           agent: req.headers['x-claude-code-agent-id'] ?? null,
           headers: req.headers,
@@ -102,6 +103,19 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
         const step = fake.answer(record);
         if (step === 'hold') {
           fake.held.push(res);
+          return;
+        }
+        if (step.broken) {
+          // A 200 whose stream breaks after its first bytes.
+          res.writeHead(step.status, { 'content-type': 'application/json' });
+          res.write(step.body);
+          setTimeout(() => res.destroy(), 20);
+          return;
+        }
+        if (step.open) {
+          // Headers and the first bytes of an answer; the body stays open until the test or the client ends it.
+          res.writeHead(step.status, { 'content-type': 'application/json' });
+          res.write(step.body);
           return;
         }
         res.writeHead(step.status, { 'content-type': 'application/json', ...(step.headers ?? {}) });
@@ -355,6 +369,97 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(existsSync(state) ? Object.keys(JSON.parse(readFileSync(state, 'utf8')).sessions) : []).toEqual([]);
   });
 
+  it('(FB) the pool request carries the profile extraBody, extraHeaders and affinity header; a request that moves to the fallback profile carries only the fallback profile values', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'fallback-values');
+    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT('7200') : OK);
+    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: c.stateDir, models: models('acme-large', 'acme-small'),
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: c.keyFile('alpha') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' },
+          extraHeaders: { 'x-team': 'main' }, extraBody: { top_k: 20 }, sessionAffinityHeader: 'x-main-affinity',
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(c.dir, 'state-backup'), models: models('beta-large', 'beta-small'),
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: c.keyFile('gamma') } }],
+          accountPool: { enabled: true },
+          extraHeaders: { 'x-team': 'backup' }, extraBody: { min_p: 0.1 }, sessionAffinityHeader: 'x-backup-affinity',
+        },
+      },
+    };
+    writeFileSync(join(c.dir, 'providers.jsonc'), `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c)).status).toBe(200);
+
+    const pool = fake.seen.find((r) => r.account === 'alpha');
+    expect(pool.headers['x-team']).toBe('main');
+    expect(pool.headers['x-main-affinity']).toBeDefined();
+    expect(JSON.parse(pool.body).top_k).toBe(20);
+
+    const fallback = fake.seen.find((r) => r.account === 'gamma');
+    expect(fallback, 'the fallback account got the request').toBeDefined();
+    expect(fallback.headers['x-team']).toBe('backup');
+    expect(fallback.headers['x-backup-affinity']).toBeDefined();
+    expect(fallback.headers['x-main-affinity']).toBeUndefined();
+    const sent = JSON.parse(fallback.body);
+    expect(sent.model).toBe('beta-large');
+    expect(sent.min_p).toBe(0.1);
+    expect(sent).not.toHaveProperty('top_k');
+  });
+
+  it('(FB-wire) a request that moves to a fallback profile whose models translate goes to its chat-completions route with that profile values only', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'fallback-wire');
+    const chatAnswer = JSON.stringify({ id: 'c1', choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 1 } });
+    fake.answer = (r) => {
+      if (r.account === 'alpha') return RATE_LIMIT('7200');
+      return r.url === '/chat/completions' ? { status: 200, body: chatAnswer } : OK;
+    };
+    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
+    const translated = (id, small) => ({
+      opus: { id, wireApi: 'chat-completions' }, sonnet: { id, wireApi: 'chat-completions' }, haiku: { id: small, wireApi: 'chat-completions' }, default: 'sonnet',
+    });
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: c.stateDir, models: models('acme-large', 'acme-small'),
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: c.keyFile('alpha') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' },
+          extraHeaders: { 'x-team': 'main' }, extraBody: { top_k: 20 }, sessionAffinityHeader: 'x-main-affinity',
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(c.dir, 'state-backup'), models: translated('beta-large', 'beta-small'),
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: c.keyFile('gamma') } }],
+          accountPool: { enabled: true },
+          extraHeaders: { 'x-team': 'backup' }, extraBody: { min_p: 0.1 }, sessionAffinityHeader: 'x-backup-affinity',
+        },
+      },
+    };
+    writeFileSync(join(c.dir, 'providers.jsonc'), `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    const body = JSON.stringify({ model: 'acme-large', max_tokens: 50, messages: [{ role: 'user', content: 'hi' }] });
+    const reply = await call(c, { body });
+    expect(reply.status).toBe(200);
+    expect(JSON.parse(reply.text).type).toBe('message');
+
+    const fallback = fake.seen.find((r) => r.account === 'gamma');
+    expect(fallback, 'the fallback account got the request').toBeDefined();
+    expect(fallback.url).toBe('/chat/completions');
+    expect(fallback.headers['x-team']).toBe('backup');
+    expect(fallback.headers['x-backup-affinity']).toBeDefined();
+    expect(fallback.headers['x-main-affinity']).toBeUndefined();
+    const sent = JSON.parse(fallback.body);
+    expect(sent.model).toBe('beta-large');
+    expect(Array.isArray(sent.messages)).toBe(true);
+    expect(sent.min_p).toBe(0.1);
+    expect(sent).not.toHaveProperty('top_k');
+  });
+
   it('(10) 5xx: the same account is retried twice, then one attempt on the next account without a bench, then its answer reaches the client', async () => {
     const fake = await makeFake();
     const c = newCase(fake, 'infra');
@@ -372,6 +477,18 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect((await call(both)).status).toBe(502);
     expect(fake.count('alpha')).toBe(3);
     expect(fake.count('beta')).toBe(1);
+  });
+
+  it('(27) an account whose key Node cannot put on a header is answered once: no retry on it, and the next account serves the request', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'invalid-key');
+    writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c)).status).toBe(200);
+    expect(fake.count('alpha')).toBe(0);
+    expect(fake.count('beta')).toBe(1);
+    const log = readFileSync(join(c.proxyDir, 'proxy.log'), 'utf8');
+    expect(log.split('\n').filter((line) => line.includes('held status=502 account=alpha'))).toHaveLength(1);
   });
 
   it('(11) 403: the first answers reach the client unchanged; the third one in a row benches the account for 10 minutes with reason forbidden', async () => {
@@ -527,6 +644,33 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(benchRows(c, 'fallback_profile')).toHaveLength(1);
   });
 
+  it('(22) every account refused by the bridge with 401: the image turn goes to the fallback profile, which describes it; no image reaches the main upstream', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-image', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.acme.router = { visionModel: true };
+    doc.profiles.acme.extraModels = { v: { id: 'acme-vision', vision: true, agent: false } };
+    doc.profiles.backup.extraModels = { v: { id: 'beta-vision', vision: true, agent: false } };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const message = JSON.stringify({ type: 'message', role: 'assistant', model: 'beta-vision', content: [{ type: 'text', text: 'a red square' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } });
+    fake.answer = (record) => (record.body.includes('"model":"acme-vision"') ? { status: 401, body: BAD_REQUEST } : RATE_LIMIT('251000'));
+    backup.answer = () => ({ status: 200, body: message });
+    expect((await start(c)).code).toBe(0);
+
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'FAKE-IMAGE-1' } };
+    const answer = await call(c, { body: JSON.stringify({ model: 'acme-large', max_tokens: 16, messages: [{ role: 'user', content: [image, { type: 'text', text: 'what is this?' }] }] }) });
+    expect(answer.status).toBe(200);
+    const bridged = fake.seen.filter((r) => r.body.includes('"model":"acme-vision"'));
+    expect(new Set(bridged.map((r) => r.account))).toEqual(new Set(['alpha', 'beta']));
+    expect(fake.seen.every((r) => r.body.includes('"model":"acme-vision"'))).toBe(true);
+    expect(backup.seen.find((r) => r.body.includes('"model":"beta-vision"'))).toBeDefined();
+    const main = backup.seen.find((r) => r.body.includes('"model":"beta-large"'));
+    expect(main.body).toContain('[image 1: a red square]');
+    expect(main.body).not.toContain('FAKE-IMAGE-1');
+  });
+
   it('(19) a 400 from the fallback profile reaches the client unchanged', async () => {
     const fake = await makeFake();
     const backup = await makeFake();
@@ -650,6 +794,36 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(rows).toEqual([expect.objectContaining({ status: 200, agentId: 'agent-rec' })]);
   });
 
+  it('(27) a translated model through the pool: the request goes out in chat-completions form and the chat-completions answer reaches the client as an Anthropic message', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'translated');
+    const file = join(c.dir, 'providers.jsonc');
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.acme.models = {
+      opus: { id: 'acme-opus', wireApi: 'chat-completions' },
+      sonnet: { id: 'acme-large', wireApi: 'chat-completions' },
+      haiku: { id: 'acme-small', wireApi: 'chat-completions' },
+      default: 'sonnet',
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    fake.answer = () => ({
+      status: 200,
+      body: JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'acme-large', choices: [{ index: 0, message: { role: 'assistant', content: 'hi there' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } }),
+    });
+    expect((await start(c)).code).toBe(0);
+    const response = await call(c, { body: '{"model":"acme-large","messages":[{"role":"user","content":"hi"}]}' });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.text).content).toEqual([{ type: 'text', text: 'hi there' }]);
+    expect(fake.seen[0].account).toBe('alpha');
+    const sent = JSON.parse(fake.seen[0].body);
+    expect(sent.model).toBe('acme-large');
+    expect(fake.seen[0].url).toMatch(/\/chat\/completions$/);
+    expect(Array.isArray(sent.messages)).toBe(true);
+    expect(sent.messages.every((message) => typeof message.role === 'string' && typeof message.content === 'string')).toBe(true);
+    expect(sent).not.toHaveProperty('system');
+    expect(JSON.parse(response.text).usage).toMatchObject({ input_tokens: 3, output_tokens: 2 });
+  });
+
   // Reviewer finding: a fallback profile that breaks after start must not replace the running gateway; the restart keeps its pid.
   it('(27) a fallback profile that breaks after start keeps the running gateway: a restart keeps the pid, exits 0 and warns', async () => {
     const fake = await makeFake();
@@ -671,6 +845,28 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect((await call(c)).status).toBe(200);
   });
 
+  // The fallback profile is broken, so only the profile's own values are compared: a changed extraBody of the profile replaces the gateway.
+  it('(29) with a broken fallback profile, a changed extraBody of the profile replaces the running gateway: a new pid and exit 0', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'fallback-broken-values', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    const file = join(c.dir, 'providers.jsonc');
+    const pid = () => readFileSync(join(c.proxyDir, 'proxy.pid'), 'utf8').trim();
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.backup.models.sonnet.wireApi = 'bogus';
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    const running = pid();
+    doc.profiles.acme.extraBody = { top_k: 20 };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const restarted = await start(c);
+    expect(restarted.code, restarted.err).toBe(0);
+    expect(restarted.out).not.toContain('already running');
+    expect(restarted.err).toContain('the fallback profile backup is not used');
+    expect(pid()).not.toBe(running);
+    expect((await call(c)).status).toBe(200);
+  });
+
   // Reviewer finding: removing accountPool.fallbackProfile from the profile keeps the running gateway as well.
   it('(28) removing accountPool.fallbackProfile keeps the running gateway: a restart keeps the pid, exits 0 and warns', async () => {
     const fake = await makeFake();
@@ -688,5 +884,348 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(restarted.out).toContain('already running');
     expect(restarted.err).toContain('other fallback');
     expect(pid()).toBe(running);
+  });
+
+  // Outage of the main provider (accountPool.fallbackOnOutage). Both accounts answer 529, so a request ends with its final infra
+  // answer; three such requests in a row open the outage breaker, and an open breaker sends the requests to the fallback profile.
+  const OVERLOADED = { status: 529, body: '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}' };
+  const OUTAGE_POOL = { fallbackProfile: 'backup', fallbackOnOutage: true };
+  const logOf = (c) => readFileSync(join(c.proxyDir, 'proxy.log'), 'utf8');
+  const toBackupModel = (body) => body.replace('"acme-large"', '"beta-large"');
+  // Three failed requests in a row: the first two get 529, the third one the fallback answer.
+  async function openBreaker(c) {
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+  }
+
+  it('(OUT-1) three 529 answers in a row: clients 1 and 2 get 529, client 3 gets the fallback answer, and the open breaker sends the next requests to the fallback profile', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-open', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+
+    const first = await call(c, { body: FALLBACK_BODY });
+    expect(first.status).toBe(529);
+    expect(first.text).toBe(OVERLOADED.body);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect(backup.seen).toHaveLength(0);
+    const third = await call(c, { body: FALLBACK_BODY });
+    expect(third.status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+    expect(backup.seen[0].account).toBe('gamma');
+    expect(backup.seen[0].body).toBe(toBackupModel(FALLBACK_BODY));
+    // The session keeps the account that got the last try: request 1 starts on alpha (alpha x3, beta x1), request 2 on beta (beta x3,
+    // alpha x1), request 3 on alpha (alpha x3, beta x1). 3 + 1 + 3 = 7 on alpha, 1 + 3 + 1 = 5 on beta.
+    expect(fake.count('alpha')).toBe(7);
+    expect(fake.count('beta')).toBe(5);
+
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(backup.seen).toHaveLength(2);
+    expect(fake.seen).toHaveLength(12);
+    expect(logOf(c)).toContain('outage: 3 requests failed in a row; requests go to the fallback profile backup for 60 s');
+  });
+
+  it('(OUT-2) without fallbackOnOutage the fallback takes no request of a provider outage: every client gets 529', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-off', ['alpha', 'beta'], { fallbackProfile: 'backup' }), backup);
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    for (let i = 0; i < 4; i += 1) expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect(backup.seen).toHaveLength(0);
+    // Four requests alternate the starting account: 3 + 1 + 3 + 1 = 8 on alpha, 1 + 3 + 1 + 3 = 8 on beta.
+    expect(fake.count('alpha')).toBe(8);
+    expect(fake.count('beta')).toBe(8);
+    expect(logOf(c)).not.toContain('outage:');
+  });
+
+  it('(OUT-3) turning fallbackOnOutage off while the breaker is open sends the next request to the main provider', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-switch', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    await openBreaker(c);
+    const file = join(c.dir, 'providers.jsonc');
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.acme.accountPool.fallbackOnOutage = false;
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+
+    const before = fake.seen.length;
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect(fake.seen.length - before).toBe(4);
+    expect(backup.seen).toHaveLength(1);
+  });
+
+  // The probe goes to the main provider once 60 s are over. The probe below is first aborted by its client, which frees it at once;
+  // the next one is held by the main provider while another request goes to the fallback profile.
+  it('(OUT-4) after 60 s one probe goes to the main provider: an aborted probe is released at once, and while a probe is out the others go to the fallback profile', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-probe', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    await openBreaker(c);
+    await sleep(61_000);
+
+    fake.answer = () => 'hold';
+    const heldBefore = fake.held.length;
+    const gone = http.request({
+      host: '127.0.0.1', port: proxyPort(c), method: 'POST', path: '/v1/messages',
+      headers: { authorization: 'Bearer client-placeholder', 'x-claude-code-session-id': 'sess-1', 'content-type': 'application/json' },
+    });
+    gone.on('error', () => {});
+    gone.end(FALLBACK_BODY);
+    expect(await waitFor(() => fake.held.length === heldBefore + 1)).toBeTruthy();
+    gone.destroy();
+    expect(await waitFor(() => logOf(c).includes('status=- attempts='))).toBeTruthy();
+
+    const heldNow = fake.held.length;
+    const probe = call(c, { body: FALLBACK_BODY });
+    expect(await waitFor(() => fake.held.length === heldNow + 1)).toBeTruthy();
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(backup.seen).toHaveLength(2);
+
+    const [probeRes] = fake.held.splice(-1);
+    probeRes.writeHead(200, { 'content-type': 'application/json' });
+    probeRes.end(OK.body);
+    expect((await probe).status).toBe(200);
+    expect(logOf(c)).toContain('outage: the main provider answers again; requests go to the main provider');
+
+    fake.answer = () => OK;
+    // The probe ran on beta, so the session stays on beta: the next request starts there.
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(fake.seen.at(-1).account).toBe('beta');
+    expect(backup.seen).toHaveLength(2);
+  }, 120_000);
+
+  it('(OUT-5) the fallback profile answering 529 too: the client gets its one 529, and nothing goes back to the main provider', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-both', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OVERLOADED;
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    const third = await call(c, { body: FALLBACK_BODY });
+    expect(third.status).toBe(529);
+    expect(third.text).toBe(OVERLOADED.body);
+    // The fallback account is retried on its own only; no request goes back to the main provider.
+    expect(backup.count('gamma')).toBe(3);
+    expect(fake.seen).toHaveLength(12);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect(backup.count('gamma')).toBe(6);
+    expect(fake.seen).toHaveLength(12);
+  });
+
+  it('(OUT-6) while the breaker is open, a history with a thinking block stays on the main provider, and the log names the refusal', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-thinking', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    await openBreaker(c);
+
+    const thinking = '{"model":"acme-large","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"FAKE-SIGNATURE"}]},{"role":"user","content":"hi"}]}';
+    const answer = await call(c, { body: thinking });
+    expect(answer.status).toBe(529);
+    expect(backup.seen).toHaveLength(1);
+    expect(fake.seen.at(-1).body).toContain('"type":"thinking"');
+    expect(logOf(c)).toContain('fallback refused because the history has a thinking block');
+  });
+
+  it('(OUT-7) a strictly pinned session stays on its account while the breaker is open: no request reaches the fallback profile', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-strict', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    await openBreaker(c);
+    accounts.pin(loadProfile(c.env).profile, c.env, { session: 'strict-out', account: 'alpha', strict: true });
+
+    const answer = await call(c, { session: 'strict-out', body: FALLBACK_BODY });
+    expect(answer.status).toBe(529);
+    expect(backup.seen).toHaveLength(1);
+    expect(fake.seen.filter((r) => r.session === 'strict-out').map((r) => r.account)).toEqual(['alpha', 'alpha', 'alpha']);
+  });
+
+  it('(OUT-8) a 501 from count_tokens never counts toward the breaker', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-count-tokens', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = (r) => (r.url.endsWith('/count_tokens') ? { status: 501, body: '{"type":"error"}' } : OVERLOADED);
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    for (let i = 0; i < 5; i += 1) {
+      expect((await call(c, { path: '/v1/messages/count_tokens', body: FALLBACK_BODY })).status).toBe(501);
+    }
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect(backup.seen).toHaveLength(0);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+  });
+
+  it('(OUT-9) an account whose key Node cannot put on a header is no verdict: three such requests in a row leave the breaker closed', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-invalid', ['alpha'], OUTAGE_POOL), backup);
+    writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
+    fake.answer = () => OK;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    for (let i = 0; i < 3; i += 1) expect((await call(c, { body: FALLBACK_BODY })).status).toBe(502);
+    expect(fake.seen).toHaveLength(0);
+    expect(backup.seen).toHaveLength(0);
+    expect(logOf(c)).not.toContain('outage:');
+  });
+
+  it('(OUT-10) a 200 stream that breaks after its first bytes is not sent again: no second account and no fallback request', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-broken', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = () => ({ status: 200, body: '{"type":"message"', broken: true });
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    await new Promise((done) => {
+      const guard = setTimeout(done, 5000);
+      const req = http.request({
+        host: '127.0.0.1', port: proxyPort(c), method: 'POST', path: '/v1/messages',
+        headers: { authorization: 'Bearer client-placeholder', 'x-claude-code-session-id': 'sess-1', 'content-type': 'application/json' },
+      }, (res) => {
+        res.on('data', () => {});
+        res.on('error', () => {});
+        res.on('close', () => { clearTimeout(guard); done(); });
+      });
+      req.on('error', () => {});
+      req.end(FALLBACK_BODY);
+    });
+    await sleep(300);
+    expect(fake.seen).toHaveLength(1);
+    expect(fake.seen[0].account).toBe('alpha');
+    expect(backup.seen).toHaveLength(0);
+  });
+
+  // The breaker tests below mark their bodies: a body with the word FAIL, HOLD or SUCCESS gets the answer the test sets for it.
+  const withText = (text) => FALLBACK_BODY.replace('"hi"', `"${text}"`);
+  // A request whose answer headers the client has read; the body is still open. The caller destroys req when done.
+  function openStream(c, body) {
+    return new Promise((done) => {
+      const req = http.request({
+        host: '127.0.0.1', port: proxyPort(c), method: 'POST', path: '/v1/messages',
+        headers: { authorization: 'Bearer client-placeholder', 'x-claude-code-session-id': 'sess-1', 'content-type': 'application/json' },
+      }, (res) => done({ req, res }));
+      req.on('error', () => {});
+      req.end(body);
+    });
+  }
+
+  it('(OUT-11) a 200 stream held after its headers records ok at once: while that stream is still open, the next request gets the main answer and the fallback gets nothing', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-held', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = (r) => (r.body.includes('HOLD') ? { status: 200, body: '{"type":"message"', open: true } : OVERLOADED);
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+
+    const held = await openStream(c, withText('HOLD'));
+    try {
+      expect(held.res.statusCode).toBe(200);
+      // Two failures before the held answer; had its ok come only at the end of the stream, this third failure would open the breaker.
+      const after = await call(c, { body: FALLBACK_BODY });
+      expect(after.status).toBe(529);
+      expect(backup.seen).toHaveLength(0);
+    } finally {
+      held.req.destroy();
+    }
+  });
+
+  it('(OUT-12) an ok between infra failures starts the count again at once: two failures after it do not open the breaker, the next one does', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-reset', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = (r) => (r.body.includes('SUCCESS') ? OK : OVERLOADED);
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { body: withText('FAIL') })).status).toBe(529);
+    expect((await call(c, { body: withText('FAIL') })).status).toBe(529);
+    expect((await call(c, { body: withText('SUCCESS') })).status).toBe(200);
+    expect((await call(c, { body: withText('FAIL') })).status).toBe(529);
+    expect((await call(c, { body: withText('FAIL') })).status).toBe(529);
+    expect(backup.seen).toHaveLength(0);
+    expect((await call(c, { body: withText('FAIL') })).status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+  });
+
+  // Alpha's key is refused by Node (it never reaches the provider); beta answers 529. The refusal of alpha is no verdict of its own,
+  // but beta's 529 on the same request is an infra failure, whatever the last answer of the request is.
+  // Trace: request 1 starts on alpha (refused), then beta (529): client 529. Request 2 starts on beta (3 x 529), then alpha (refused):
+  // client 502, the refusal's own answer. Request 3 starts on alpha (refused), then beta (529): the breaker opens, and the fallback answers 200.
+  it('(OUT-13) an account whose key Node refuses does not hide the 529 of the other account: three such requests open the breaker', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-invalid-529', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(502);
+    expect(backup.seen).toHaveLength(0);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(backup.seen).toHaveLength(1);
+    expect(fake.count('alpha')).toBe(0);
+    expect(fake.count('beta')).toBe(5);
+    expect(logOf(c)).toContain('outage: 3 requests failed in a row');
+  });
+
+  // Alpha's key is refused by Node; beta answers 200. The refusal is no failure of the provider, and the 200 is a verdict: the breaker stays closed.
+  it('(OUT-15) an account whose key Node refuses, and a second account that answers 200: no infra failure, the breaker stays closed', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-invalid-ok', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    writeFileSync(join(c.dir, 'key-alpha'), `${KEYS.alpha}ĉ\n`, { mode: 0o600 });
+    fake.answer = () => OK;
+    backup.answer = () => OK;
+    expect((await start(c)).code).toBe(0);
+    for (let i = 0; i < 4; i += 1) expect((await call(c, { body: FALLBACK_BODY })).status).toBe(200);
+    expect(fake.count('alpha')).toBe(0);
+    expect(fake.count('beta')).toBe(4);
+    expect(backup.seen).toHaveLength(0);
+    expect(logOf(c)).not.toContain('outage:');
+  });
+
+  it('(OUT-14) an open breaker with an exhausted fallback pool: the request stays on the main provider, and the client gets the main answer', async () => {
+    const fake = await makeFake();
+    const backup = await makeFake();
+    const c = withBackup(newCase(fake, 'outage-fb-exhausted', ['alpha', 'beta'], OUTAGE_POOL), backup);
+    fake.answer = () => OVERLOADED;
+    backup.answer = () => OK;
+    accounts.markFailure(loadProfile(c.env, { name: 'backup', file: join(c.dir, 'providers.jsonc') }).profile, c.env, { account: 'gamma', reason: 'quota', resetAt: Date.now() + HOUR });
+    expect((await start(c)).code).toBe(0);
+
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    const third = await call(c, { body: FALLBACK_BODY });
+    expect(third.status).toBe(529);
+    expect(third.text).toBe(OVERLOADED.body);
+    expect((await call(c, { body: FALLBACK_BODY })).status).toBe(529);
+    expect(backup.seen).toHaveLength(0);
+    // Four requests alternate the starting account (3 + 1 each): 8 on alpha, 8 on beta.
+    expect(fake.count('alpha')).toBe(8);
+    expect(fake.count('beta')).toBe(8);
+    expect(logOf(c)).toContain('outage: 3 requests failed in a row');
+    expect(benchRows(c, 'fallback_profile')).toHaveLength(0);
   });
 });

@@ -1,6 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { statSync } from "node:fs";
-// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { readProjectFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
 import { analyzePaneContent, capturePaneContent, isPaneAlive } from "../../features/rate-limit-wait/tmux-detector.js";
 import { getOmcRoot, resolveSessionStateAnchor } from "../../lib/worktree-paths.js";

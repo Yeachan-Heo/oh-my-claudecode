@@ -20,8 +20,41 @@ const DECLARATION_EXTENSION = '.d.ts';
 const RESOLVABLE_EXTENSIONS = ['.js', '.cjs', '.mjs', '.json', '.d.ts'];
 const OPTIONAL_BRIDGE_PAYLOADS = Object.freeze([
   'bridge/channel-mcp.cjs',
+  'bridge/session-coordinator-mcp.cjs',
   'bridge/gyoshu_bridge.py',
   'bridge/run-mcp-server.sh',
+]);
+// Runtime modules that hook scripts load through join(...) with literal segments after `dist`. The package takes every
+// built file of dist, so a listed module is included when it exists. A listed module that is missing is skipped; a
+// missing module that is not listed fails verify. A literal '../dist/...' import is a local dependency and is not affected
+// by this list.
+export const OPTIONAL_GENERATED_PAYLOADS = new Set([
+  'dist/config/retired-keys.js',
+  'dist/features/enclosing-symbol/index.js',
+  'dist/features/pr-watch/daemon.js',
+  'dist/features/pr-watch/store.js',
+  'dist/features/semantic-index/background.js',
+  'dist/features/semantic-index/build-lock.js',
+  'dist/features/session-archive/hook.js',
+  'dist/features/tuner/schedule.js',
+  'dist/features/tuner/state.js',
+  'dist/hooks/beads-context/core.js',
+  'dist/hooks/memory-capture/capture.js',
+  'dist/hooks/memory-recall-bridge.cjs',
+  'dist/hooks/memory-recall/selector.js',
+  'dist/hooks/memory-utility-bridge.cjs',
+  'dist/hooks/wiki/wiki-evidence.js',
+  'dist/lib/code-index/pointers.js',
+  'dist/lib/memory-guard/blacklist.js',
+  'dist/lib/memory-guard/config.js',
+  'dist/lib/memory-guard/verdict.js',
+  'dist/lib/presence.js',
+  'dist/notifications/outbox.js',
+  'dist/openclaw/hook-wake.js',
+  'dist/policy/session-drift.js',
+  'dist/tools/oc-path/oc-path.js',
+  'dist/tools/wiki-root.js',
+  'dist/voice/stt.js',
 ]);
 
 function fail(message) {
@@ -82,7 +115,7 @@ function readJson(root, repoPath, label = repoPath) {
 }
 
 function git(root, args, { allowFailure = false } = {}) {
-  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   if (result.error) fail(`git ${args.join(' ')} could not start: ${result.error.message}`);
   if (result.status !== 0 && !allowFailure) {
     const detail = result.stderr.trim() || result.stdout.trim() || `exit ${result.status}`;
@@ -206,6 +239,33 @@ function pluginRootPaths(value, label) {
   return paths;
 }
 
+// Scripts that skills, commands and agents run as ${CLAUDE_PLUGIN_ROOT}/scripts/<file>. Hooks and the manifest do not name
+// them, so the closure would skip them and the imports they make. A reference to a missing file fails verify.
+const SKILL_SCRIPT_REFERENCE = /PLUGIN_ROOT[^\s"'`/]*"?\/scripts\/((?:[\w.-]+\/)*[\w.-]+\.(?:mjs|cjs|js|sh|py))(?!\.?[\w<*{$\/-])/g;
+const SKILL_SCRIPT_DIRECTORIES = Object.freeze(['skills', 'commands', 'agents']);
+
+function markdownFiles(root, dir) {
+  if (!existsSync(join(root, dir))) return [];
+  return readdirSync(join(root, dir), { withFileTypes: true }).flatMap(entry => {
+    const repoPath = `${dir}/${entry.name}`;
+    if (entry.isSymbolicLink()) fail(`skill directory must not contain a symbolic link: ${repoPath}`);
+    if (entry.isDirectory()) return markdownFiles(root, repoPath);
+    return entry.isFile() && entry.name.endsWith('.md') ? [repoPath] : [];
+  });
+}
+
+export function collectSkillScriptPaths(root) {
+  const paths = new Set();
+  for (const dir of SKILL_SCRIPT_DIRECTORIES) {
+    for (const repoPath of markdownFiles(root, dir)) {
+      for (const match of readFileSync(join(root, repoPath), 'utf8').matchAll(SKILL_SCRIPT_REFERENCE)) {
+        paths.add(normalizeRepoPath(`scripts/${match[1]}`, `${repoPath} script reference`));
+      }
+    }
+  }
+  return paths;
+}
+
 function collectManifestEntrypoints(root) {
   const paths = new Set(['.claude-plugin/plugin.json']);
   const pluginJson = readJson(root, '.claude-plugin/plugin.json');
@@ -240,28 +300,40 @@ function collectManifestEntrypoints(root) {
     }
   }
 
-  if (existsSync(join(root, 'scripts', 'setup-claude-md.sh'))) paths.add('scripts/setup-claude-md.sh');
+  for (const repoPath of collectSkillScriptPaths(root)) paths.add(repoPath);
   if (existsSync(join(root, 'scripts', 'lib', 'config-dir.sh'))) paths.add('scripts/lib/config-dir.sh');
   if (existsSync(join(root, 'scripts', 'research_runner.py'))) paths.add('scripts/research_runner.py');
   for (const path of OPTIONAL_BRIDGE_PAYLOADS) if (existsSync(join(root, path))) paths.add(path);
   return { paths, pluginJson };
 }
 
+// esbuild writes a call of an imported function as `(0, module.fn)(...)` in the bundle; the callee is then `module.fn`.
+function calleeOf(node) {
+  const expression = node.expression;
+  const bundlerIndirection = ts.isParenthesizedExpression(expression)
+    && ts.isBinaryExpression(expression.expression)
+    && expression.expression.operatorToken.kind === ts.SyntaxKind.CommaToken
+    && ts.isNumericLiteral(expression.expression.left) && expression.expression.left.text === '0';
+  return bundlerIndirection ? expression.expression.right : expression;
+}
+
+function calledName(node) {
+  const expression = calleeOf(node);
+  if (ts.isIdentifier(expression)) return expression.text;
+  if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
+  return '';
+}
+
 function pathJoinName(node) {
   if (!ts.isCallExpression(node)) return null;
-  const expression = node.expression;
-  const name = ts.isIdentifier(expression)
-    ? expression.text
-    : ts.isPropertyAccessExpression(expression)
-      ? expression.name.text
-      : '';
+  const name = calledName(node);
   return name === 'join' || name === 'resolve' ? name : null;
 }
 
 function unwrapPathWrapper(node) {
   if (ts.isPropertyAccessExpression(node) && node.name.text === 'href') return unwrapPathWrapper(node.expression);
-  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)
-    && (node.expression.text === 'pathToFileURL' || node.expression.text === 'fileURLToPath')
+  if (ts.isCallExpression(node)
+    && (calledName(node) === 'pathToFileURL' || calledName(node) === 'fileURLToPath')
     && node.arguments.length === 1) return unwrapPathWrapper(node.arguments[0]);
   return node;
 }
@@ -336,6 +408,8 @@ function generatedJoinPath(node, bindings) {
   }
   const rootIndex = parts.findIndex(part => part === 'dist' || part === 'bridge');
   if (rootIndex < 0) return null;
+  // The dist folder of an installed package is not a generated file of this repository.
+  if (parts.slice(0, rootIndex).includes('node_modules')) return null;
   if (parts.slice(rootIndex).some(part => part === null)) return null;
   const generatedPath = parts.slice(rootIndex).join('/');
   if (!extname(generatedPath)) return null;
@@ -452,6 +526,7 @@ function collectRuntimeClosure(root, initialPaths, standaloneBundles) {
     if (isModulePath(repoPath) || isDeclarationPath(repoPath)) {
       const references = moduleReferences(source, repoPath);
       for (const generatedPath of references.generated) {
+        if (OPTIONAL_GENERATED_PAYLOADS.has(generatedPath) && !existsSync(join(root, generatedPath))) continue;
         if (!requiredPaths.has(generatedPath)) queue.push(generatedPath);
       }
       if (!standaloneBundles.has(repoPath)) {

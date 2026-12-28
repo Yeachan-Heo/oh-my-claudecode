@@ -21,6 +21,16 @@ vi.mock("child_process", async (importOriginal) => {
     ...actual,
     execSync: instrumentation.execSync,
     execFileSync: instrumentation.execFileSync,
+    // update-reconcile runs through spawnSync; it goes through the execFileSync fake so each scenario keeps its outcome.
+    spawnSync: (command: string, args?: readonly string[], options?: object) => {
+      try {
+        instrumentation.execFileSync(command, args, options);
+        return { status: 0, signal: null, output: [], pid: 0, stdout: "", stderr: "" };
+      } catch (error) {
+        const e = error as NodeJS.ErrnoException & { status?: number | null; signal?: string | null; stderr?: unknown };
+        return { status: e.status ?? null, signal: e.signal ?? null, output: [], pid: 0, stdout: "", stderr: typeof e.stderr === "string" ? e.stderr : "", error: e };
+      }
+    },
   };
 });
 
@@ -66,6 +76,8 @@ describe("auto-update hardening", () => {
     tempRoot = mkdtempSync(join(tmpdir(), "omc-auto-update-hardening-"));
     configDir = join(tempRoot, ".claude");
     process.env.CLAUDE_CONFIG_DIR = configDir;
+    // The update lock lives in the OMC home: give this test its own, so no other test file shares it.
+    process.env.OMC_HOME = join(tempRoot, "omc-home");
     delete process.env.OMC_UPDATE_RECONCILE;
     delete process.env.CLAUDE_PLUGIN_ROOT;
     delete process.env.OMC_PLUGIN_ROOT;
@@ -144,7 +156,7 @@ describe("auto-update hardening", () => {
     });
   });
 
-  describe("silent update state, log and team flag follow CLAUDE_CONFIG_DIR set after import", () => {
+  describe("silent update state and log follow CLAUDE_CONFIG_DIR set after import", () => {
     function useOtherConfigDir(): string {
       const otherDir = join(tempRoot, "profile-b");
       process.env.CLAUDE_CONFIG_DIR = otherDir;
@@ -206,20 +218,6 @@ describe("auto-update hardening", () => {
       expect(state).toMatchObject({ consecutiveFailures: 0, pendingRestart: false });
       expect(existsSync(join(configDir, ".omc-silent-update.json"))).toBe(false);
     });
-
-    it("reads the team flag from settings.json in the directory active at call time", async () => {
-      delete process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS;
-      const autoUpdate = await loadAutoUpdate();
-      const otherDir = useOtherConfigDir();
-      writeFile(
-        join(otherDir, "settings.json"),
-        JSON.stringify({ env: { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" } }),
-      );
-
-      expect(autoUpdate.isTeamEnabled()).toBe(true);
-      process.env.CLAUDE_CONFIG_DIR = configDir;
-      expect(autoUpdate.isTeamEnabled()).toBe(false);
-    });
   });
 
   describe("shouldCheckForUpdates timestamps", () => {
@@ -253,7 +251,7 @@ describe("auto-update hardening", () => {
           version: 2,
           plugins: {
             "oh-my-claudecode@omc": [
-              { installPath: `${join(pluginCacheRoot, "5.21.0")}//`, version: "5.21.0" },
+              { installPath: `${join(pluginCacheRoot, "5.21.0")}//`, version: "5.21.0", gitCommitSha: "1".repeat(40) },
               {
                 installPath: join(configDir, "plugins", "cache", "custom-mkt", "oh-my-claudecode", "5.21.0"),
                 version: "5.21.0",
@@ -271,6 +269,7 @@ describe("auto-update hardening", () => {
       ) as { plugins: Record<string, Array<{ installPath: string; version: string }>> };
       for (const entry of registry.plugins["oh-my-claudecode@omc"]) {
         expect(entry.version).toBe(sourceVersion);
+        expect(entry).not.toHaveProperty("gitCommitSha");
         expect(entry.installPath.replace(/[\\/]+$/, "")).toBe(activeRoot);
       }
     });

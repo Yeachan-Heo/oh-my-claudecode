@@ -1,12 +1,12 @@
 /**
  * Off-record sessions: a session the user switched with the prompt `omc: off-record` sends nothing out
- * (notifications, Jev requests, the Jev compaction module). `omc: on-record` switches it back. `omc: no-recall` and
+ * (notifications, Jev requests). `omc: on-record` switches it back. `omc: no-recall` and
  * `omc: help` are read by parseRecordSwitch; the hooks act on them only with the switch on.
  *
  * The switch is the environment variable OMC_OFF_RECORD=1, default off: without it nothing here changes
  * behaviour. The state is one empty marker file per session, <Jev log directory>/off-record/<session id>. The Jev
- * log directory is OMC_JEV_LOG_DIR, else ~/.omc/state/jev: the same directory the compaction module uses as its
- * state directory. The marker depends only on the session id, so every reader finds it whatever the working
+ * log directory is OMC_JEV_LOG_DIR, else ~/.omc/state/jev: the Jev state directory. The marker depends only on the
+ * session id, so every reader finds it whatever the working
  * directory of the hook is. A session without a marker, or without a session id, is on record. A marker that cannot
  * be read is off-record: any error other than "no such file", and "no such file" under a path that has a file as an
  * ancestor (Windows reports that as ENOENT). Switching a session off also leaves an empty trace at
@@ -14,7 +14,7 @@
  * autonomous memory skips every session with a trace (or, from before the trace existed, with a marker), so no part of
  * it is read.
  */
-import { rmSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ensureDirSync } from "./atomic-write.mjs";
 
@@ -66,7 +66,7 @@ export function offRecordNearMiss(prompt) {
   return prompt.split(/\r?\n/, 1)[0].trim().toLowerCase().startsWith(OFF_RECORD_PREFIX);
 }
 
-// The session id as a file name, the same rule the compaction module applies (safeName).
+// The session id as a file name (safeName).
 function markerName(sessionId) {
   return String(sessionId ?? "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
 }
@@ -95,7 +95,8 @@ function offRecordTracePath(sessionId, env) {
 // existing ancestor decides then.
 function markerStandsSync(path) {
   try {
-    statSync(path);
+    // lstat: a dangling link in place of the marker is a marker.
+    lstatSync(path);
     return true;
   } catch (error) {
     if (error?.code !== "ENOENT") return true;
@@ -108,6 +109,12 @@ function markerStandsSync(path) {
     }
     if (dirname(dir) === dir) return false;
   }
+}
+
+/** Whether the session's marker stands, whatever the switch says: the reply daemon reads the marker only. */
+export function offRecordMarkerExists(sessionId, env = process.env) {
+  const path = offRecordMarkerPath(sessionId, env);
+  return path !== undefined && markerStandsSync(path);
 }
 
 /**

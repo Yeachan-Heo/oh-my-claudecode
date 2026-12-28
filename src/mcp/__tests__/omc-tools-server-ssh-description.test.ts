@@ -139,4 +139,34 @@ describe('omcToolsServer ssh_exec description', () => {
       await server.instance.close();
     }
   }, 30_000);
+
+  it('binds the ssh file tools to the working directory given to createOmcSession', async () => {
+    process.env.OMC_ENABLE_TOOLS = 'ssh-files';
+    const repoA = join(root, 'files-a');
+    const repoB = join(root, 'files-b');
+    for (const [repo, name] of [[repoA, 'only-a'], [repoB, 'only-b']]) {
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      writeFileSync(join(repo, '.omc', 'ssh-hosts.json'), JSON.stringify([{ name, host: `${name}.example.com` }]));
+    }
+    process.chdir(repoA);
+
+    const { createOmcSession } = await import('../../index.js');
+    const session = createOmcSession({ workingDirectory: repoB, skipConfigLoad: true, skipContextInjection: true });
+    const server = (session.queryOptions.options.mcpServers as unknown as Record<
+      string,
+      { instance: typeof import('../../mcp/omc-tools-server.js').omcToolsServer.instance }
+    >).t;
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    await Promise.all([server.instance.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      // A host without a root is refused before ssh starts, so the refusal shows which registry was read.
+      const result = await client.callTool({ name: 'ssh_read', arguments: { host: 'only-b', path: 'x' } });
+      expect(JSON.stringify(result.content)).toContain('has no root');
+    } finally {
+      await client.close();
+      await server.instance.close();
+    }
+  }, 30_000);
 });

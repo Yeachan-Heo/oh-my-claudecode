@@ -37,7 +37,9 @@ function repositoryNamespace(root) {
 }
 
 const REPO_ROOT = repositoryRoot();
-const PROGRESS_DIR = join(await resolveOmcStateRoot(REPO_ROOT), 'learn-codebase', repositoryNamespace(REPO_ROOT));
+// The whole state root is left out of the walk: a workspace keeps its state in <workspace>/.omc, and its files are not sources.
+const STATE_ROOT = resolve(await resolveOmcStateRoot(REPO_ROOT));
+const PROGRESS_DIR = join(STATE_ROOT, 'learn-codebase', repositoryNamespace(REPO_ROOT));
 const PROGRESS_FILE = join(PROGRESS_DIR, 'progress.json');
 const USAGE = 'usage: list-sources.mjs --manifest | --next [N] | --done <path>';
 
@@ -100,7 +102,7 @@ function walkFiles(dir = '', out = []) {
   for (const entry of readdirSync(fullDir, { withFileTypes: true })) {
     if (entry.name === '.git') continue;
     const rel = dir ? `${dir}/${entry.name}` : entry.name;
-    if (resolve(REPO_ROOT, rel) === PROGRESS_DIR) continue;
+    if (resolve(REPO_ROOT, rel) === STATE_ROOT) continue;
     if (entry.isDirectory()) walkFiles(rel, out);
     else out.push(rel);
   }

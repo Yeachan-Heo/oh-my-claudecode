@@ -50,6 +50,7 @@ const config = {
 describe("injectReplyIntoHerdrPane", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    herdrMocks.isHerdrWorkerAlive.mockResolvedValue(true);
   });
 
   it("delivers the sanitized reply through the semantic agent surface", async () => {
@@ -67,6 +68,17 @@ describe("injectReplyIntoHerdrPane", () => {
       "[reply:discord] hello world",
     );
     expect(registryMocks.removeMessagesByPane).not.toHaveBeenCalled();
+  });
+
+  it("refuses a Herdr pane whose agent has exited, or cannot be queried", async () => {
+    herdrMocks.captureHerdrWorkerPane.mockResolvedValue("Claude Code session output");
+    herdrMocks.isHerdrWorkerAlive.mockResolvedValueOnce(false);
+    herdrMocks.isHerdrWorkerAlive.mockRejectedValueOnce(new Error("herdr down"));
+
+    await expect(injectReplyIntoHerdrPane("w9:p2", "hello", "discord", config)).resolves.toBe(false);
+    await expect(injectReplyIntoHerdrPane("w9:p2", "hello", "discord", config)).resolves.toBe(false);
+
+    expect(herdrMocks.herdrSendPrompt).not.toHaveBeenCalled();
   });
 
   it("submits the typed reply for ask-user-question mappings too", async () => {

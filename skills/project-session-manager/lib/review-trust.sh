@@ -227,10 +227,15 @@ psm_review_decide() {
 
 # Guard of the SKILL.md review steps 4, 7 and 8. With OMC_PSM_REVIEW_SANDBOX set to anything but off (an unknown value counts
 # as set), the review runs only through psm.sh review, so a step refuses with exit 4 before it creates or starts anything.
-# Empty or off passes (exit 0) and the step runs as before.
+# Empty or off passes (exit 0) and the step runs as before. OMC_PSM_PR_CONSENT=1 refuses every step, whatever the sandbox switch says.
 # Usage: psm_review_skill_guard <step number>
 psm_review_skill_guard() {
     local mode="${OMC_PSM_REVIEW_SANDBOX:-}"
+    # Plain test, not psm_consent_enabled: SKILL.md sources this file alone, without review-consent.sh.
+    if [[ "${OMC_PSM_PR_CONSENT:-}" == 1 ]]; then
+        echo "error|OMC_PSM_PR_CONSENT=1: SKILL.md review step $1 is refused; run the review as step 2 of SKILL.md says: bash \"<skill directory>/psm.sh\" review \"<ref>\" <no_claude> <no_tmux>"
+        return 4
+    fi
     if [[ -z "$mode" || "$mode" == off ]]; then
         return 0
     fi
@@ -272,6 +277,44 @@ psm_review_claude_args() {
         args+=" --permission-mode dontAsk --allowedTools \"Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(omc verify-pr exec:*)\""
     fi
     printf '%s' "$args"
+}
+
+# Read-only review of a pull request whose consent is not recorded: Claude gets the Read, Grep and Glob tools only, so it has
+# no shell and no network tool, no MCP server (--strict-mcp-config) and no OMC hooks (DISABLE_OMC). Only user settings load
+# (--setting-sources user), so the PR's project settings do not. The settings file lives outside the worktree; a symlink at its
+# path is refused.
+# Usage: psm_review_readonly_args <alias> <pr_number>
+# Prints the argument string; returns 1 with nothing on stdout when the settings file cannot be written.
+psm_review_readonly_args() {
+    local alias="$1"
+    local pr_number="$2"
+    local dir settings tmp
+
+    if [[ ! "$alias" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || ! "$pr_number" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error|Invalid alias or PR number for a read-only review" >&2
+        return 1
+    fi
+    dir="${HOME}/.psm/review-sandbox"
+    settings="${dir}/${alias}-pr-${pr_number}-readonly.json"
+    if [[ -L "$settings" ]]; then
+        echo "error|Read-only settings file is a symlink, refusing to write: ${settings}" >&2
+        return 1
+    fi
+    mkdir -p "$dir" || return 1
+    # The file is replaced by a rename, so a link that appears after the check is replaced, never written through.
+    tmp=$(mktemp "${dir}/.${alias}-pr-${pr_number}-readonly.XXXXXX") || return 1
+    if ! printf '%s\n' '{"env":{"DISABLE_OMC":"1","OMC_TRUST_PROJECT_SKILLS":"0"}}' > "$tmp" || ! mv -f -- "$tmp" "$settings"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    printf '%s' "--settings $(printf '%q' "$settings") --setting-sources user --strict-mcp-config --permission-mode dontAsk --tools Read,Grep,Glob"
+}
+
+# Prompt of a read-only review: the template rendered by psm_render_template, then the limits of the session.
+# Usage: psm_render_readonly_review <template_file> [KEY=VALUE ...]
+psm_render_readonly_review() {
+    psm_render_template "$@" || return $?
+    printf '\n\nThis session has no shell. The full diff of this pull request is in .psm/pr.diff; read it with Read or Grep.\n'
 }
 
 # executionBoundary record of a review session.

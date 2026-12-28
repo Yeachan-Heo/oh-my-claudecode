@@ -7,12 +7,6 @@
 
 import { z } from 'zod';
 import {
-  resolveWorkingDirectoryOrLinkedWorktree,
-  ForeignWorkingDirectoryError,
-  getCanonicalWorkingDirectoryRoots,
-  type WorkingDirectoryResolution,
-} from '../lib/worktree-paths.js';
-import {
   readPage,
   listPages,
   readAllPages,
@@ -24,6 +18,11 @@ import {
   resolveStoredLinks,
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
+import { guardLine, judgeMemoryWrite, settleWikiWrite } from '../lib/memory-guard/guard.js';
+import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
+import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
+import { memoryRootOf } from '../hooks/project-memory/root.js';
+import { wikiIdOf } from '../lib/memory-guard/items.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
   findMemoryDoc,
@@ -33,12 +32,13 @@ import {
   type MemoryMatchMode,
 } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
-import { isActivePage, renderIndex } from '../hooks/wiki/storage.js';
+import { isActivePage, pageFileExists, renderIndex } from '../hooks/wiki/storage.js';
+import { pageStaleLines, staleSourceChecker, type SourceCheck } from '../hooks/wiki/wiki-evidence.js';
 import {
   runWikiLifecycle,
   type WikiLifecycleInput,
 } from '../hooks/wiki/lifecycle.js';
-import { historyEnabled } from '../hooks/wiki/history.js';
+import { historyEnabled, unsafePageFilename } from '../hooks/wiki/history.js';
 import {
   formatPageHistory,
   isTimeText,
@@ -52,36 +52,13 @@ import {
 import type { WikiCategory, WikiIngestResult, WikiPage, WikiRelationInput } from '../hooks/wiki/types.js';
 import { basename } from 'node:path';
 import { ToolDefinition } from './types.js';
+import { resolveWikiRoot } from './wiki-root.js';
+import { wikiClaimTools, wikiLintReportTool } from './wiki-claims-tools.js';
 
 const WIKI_CATEGORIES: [string, ...string[]] = [
   'architecture', 'decision', 'pattern', 'debugging',
   'environment', 'session-log', 'reference', 'convention',
 ];
-
-/**
- * Resolve the wiki root for a tool call, rejecting foreign-repository
- * workingDirectory values visibly (#3858). The rejection reaches the MCP
- * caller as isError. Canonical provided/trusted roots stay internal; the
- * error message uses the caller-supplied label and a basename-only trusted
- * root so host paths the caller did not supply are not disclosed.
- */
-export function resolveWikiRoot(
-  workingDirectory: string | undefined,
-): { ok: true; root: string } | { ok: false; error: ForeignWorkingDirectoryError } {
-  const resolution: WorkingDirectoryResolution = resolveWorkingDirectoryOrLinkedWorktree(workingDirectory);
-  if (resolution.status === 'foreign_repository') {
-    const roots = getCanonicalWorkingDirectoryRoots(resolution);
-    return {
-      ok: false,
-      error: new ForeignWorkingDirectoryError(
-        roots.providedRoot,
-        roots.trustedRoot,
-        resolution.callerLabel,
-      ),
-    };
-  }
-  return { ok: true, root: resolution.root };
-}
 
 /** One result row, the same shape for the keyword search and the memory index. */
 interface QueryRow {
@@ -93,6 +70,34 @@ interface QueryRow {
   score: number;
   /** Detail lines under the file line: the snippet, or the preview and citation of the memory index. */
   lines: string[];
+}
+
+/** A wiki title holds a credential when the storage masking changes it. A title is a name, so it is refused, not masked. */
+function titleHoldsCredential(title: string): boolean {
+  return maskForStorage(title) !== title;
+}
+
+/** `**Check:**` lines for a page's file sources that changed or are gone; `check` is the checker of the calling tool. */
+function checkLines(page: WikiPage, check: SourceCheck): string[] {
+  return pageStaleLines(page, check).map(line => `**Check:** ${line}`);
+}
+
+/** Check lines of an index hit on a page file. Only a project page (`wiki:<slug>`) has file sources. */
+function checkPageFile(root: string, filename: string, check: SourceCheck): string[] {
+  const page = readPage(root, filename);
+  return page ? checkLines(page, check) : [];
+}
+
+/** Lines for the file sources of an ingest: stored without a hash, taken off the page, or kept while their file is not found. */
+function sourceLines(result: WikiIngestResult): string {
+  const lines: string[] = [];
+  if (result.unhashed.length > 0) {
+    lines.push(`- File sources not checked (missing, outside the project or not a regular file): ${result.unhashed.join(', ')}`);
+  }
+  if (result.removed.length > 0) lines.push(`- Removed sources: ${result.removed.join(', ')}`);
+  const notFound = result.missing.filter(path => !result.unhashed.includes(path));
+  if (notFound.length > 0) lines.push(`- Kept, file not found: ${notFound.join(', ')}`);
+  return lines.map(line => `\n${line}`).join('');
 }
 
 /** Searched-root suffix for empty/no-match results: basename + corpus size (#3858). */
@@ -138,12 +143,30 @@ function indexedSuffix(searched: number): string {
 // wiki_ingest
 // ============================================================================
 
+/**
+ * Settle the guard decision of a page that is already stored. A failure is reported in the reply, and the page stays written.
+ */
+async function settleAfterWrite(
+  root: string,
+  memoryRoot: string,
+  filename: string,
+  decision: Awaited<ReturnType<typeof judgeMemoryWrite>>,
+): Promise<string> {
+  try {
+    await settleWikiWrite(root, memoryRoot, filename, decision);
+    return '';
+  } catch (error) {
+    return `\nMemory guard: could not settle, ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
 export const wikiIngestTool: ToolDefinition<{
   title: z.ZodString;
   content: z.ZodString;
   tags: z.ZodArray<z.ZodString>;
   category: z.ZodEnum<typeof WIKI_CATEGORIES>;
   sources: z.ZodOptional<z.ZodArray<z.ZodString>>;
+  removeSources: z.ZodOptional<z.ZodArray<z.ZodString>>;
   confidence: z.ZodOptional<z.ZodEnum<['high', 'medium', 'low']>>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
@@ -154,12 +177,32 @@ export const wikiIngestTool: ToolDefinition<{
     content: z.string().max(50_000).describe('Markdown content to ingest (max 50KB)'),
     tags: z.array(z.string().max(50)).max(20).describe('Searchable tags (max 20 tags, 50 chars each)'),
     category: z.enum(WIKI_CATEGORIES).describe('Page category'),
-    sources: z.array(z.string().max(100)).max(10).optional().describe('Source identifiers (e.g., session IDs)'),
+    sources: z.array(z.string().max(100)).max(10).optional().describe('Source identifiers (e.g., session IDs). `file:<path from the project root>`, e.g. file:src/a.ts, is checked: a read reports when that file changes or is gone'),
+    removeSources: z.array(z.string().max(100)).max(10).optional().describe('Sources to take off this page, as stored (e.g. file:src/gone.ts). Nothing else is removed by an ingest.'),
     confidence: z.enum(['high', 'medium', 'low']).optional().describe('Confidence level (default: medium)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: WikiIngestToolArgs) => {
     try {
+      if (titleHoldsCredential(args.title)) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'Error ingesting into wiki: the title holds a credential, so the page was not written.',
+          }],
+          isError: true,
+        };
+      }
+      // The tags, sources and aliases go into the page as they are, so each is read by the same rule as the title.
+      if ([...args.tags, ...(args.sources ?? []), ...(args.aliases ?? [])].some(titleHoldsCredential)) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'Error ingesting into wiki: a tag, a source or an alias holds a credential, so the page was not written.',
+          }],
+          isError: true,
+        };
+      }
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
         return {
@@ -172,21 +215,35 @@ export const wikiIngestTool: ToolDefinition<{
       }
       const root = resolved.root;
 
+      // Counted once per call, and only while the guard is on: memoryRootOf logs a warning for a linked worktree.
+      const memoryRoot = memoryGuardEnabled() ? memoryRootOf(args.workingDirectory) : null;
+      // The page this ingest updates is not compared with the text that is written into it.
+      const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
+        kind: 'wiki',
+        title: args.title,
+        text: maskForStorage(args.content),
+        tags: args.tags,
+        category: args.category,
+        aliases: args.aliases,
+        sources: args.sources,
+      }, undefined, wikiIdOf(resolvePageFilename(root, args.title)));
       const result = ingestKnowledge(root, {
         title: args.title,
-        content: args.content,
+        content: maskForStorage(args.content),
         tags: args.tags,
         category: args.category as WikiCategory,
         sources: args.sources,
+        removeSources: args.removeSources,
         confidence: args.confidence as 'high' | 'medium' | 'low' | undefined,
         relations: args.relations,
         aliases: args.aliases,
       });
+      const settleNote = memoryRoot === null ? '' : await settleAfterWrite(root, memoryRoot, result.created[0] ?? result.updated[0], decision);
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${sourceLines(result)}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -211,6 +268,7 @@ type WikiIngestToolArgs = {
   confidence?: 'high' | 'medium' | 'low';
   relations?: WikiRelationInput[];
   aliases?: string[];
+  removeSources?: string[];
   workingDirectory?: string;
 };
 
@@ -332,6 +390,7 @@ export const wikiQueryTool: ToolDefinition<{
         })
         : null;
       const indexed = search?.matches ?? null;
+      const check = staleSourceChecker(root);
       const matches: QueryRow[] = indexed
         ? indexed.map(m => ({
           filename: basename(m.doc.path),
@@ -345,6 +404,7 @@ export const wikiQueryTool: ToolDefinition<{
             `**Preview:** ${m.preview.text}`,
             `**Truncated:** ${m.preview.truncated} | **Full length:** ${m.preview.fullLength}`,
             `**Citation:** ${JSON.stringify(m.citation)}`,
+            ...(m.doc.id.startsWith('wiki:') ? checkPageFile(root, basename(m.doc.path), check) : []),
           ],
         }))
         : queryWiki(root, args.query, {
@@ -361,7 +421,7 @@ export const wikiQueryTool: ToolDefinition<{
           confidence: m.page.frontmatter.confidence,
           tags: m.page.frontmatter.tags,
           score: m.score,
-          lines: [`**Snippet:** ${m.snippet}`],
+          lines: [`**Snippet:** ${m.snippet}`, ...checkLines(m.page, check)],
         }));
 
       const pausedNote = search?.vectorPaused ? 'vector_paused: true\n\n' : '';
@@ -507,6 +567,15 @@ export const wikiAddTool: ToolDefinition<{
   },
   handler: async (args: WikiAddArgs) => {
     try {
+      if (titleHoldsCredential(args.title)) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: 'Error adding wiki page: the title holds a credential, so the page was not written.',
+          }],
+          isError: true,
+        };
+      }
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
         return {
@@ -521,7 +590,7 @@ export const wikiAddTool: ToolDefinition<{
       const slug = resolvePageFilename(root, args.title);
 
       // Guard: reject if page already exists — use wiki_ingest to merge
-      if (readPage(root, slug)) {
+      if (pageFileExists(root, slug)) {
         return {
           content: [{
             type: 'text' as const,
@@ -531,19 +600,29 @@ export const wikiAddTool: ToolDefinition<{
         };
       }
 
+      const memoryRoot = memoryGuardEnabled() ? memoryRootOf(args.workingDirectory) : null;
+      const decision = memoryRoot === null ? null : await judgeMemoryWrite(root, memoryRoot, {
+        kind: 'wiki',
+        title: args.title,
+        text: maskForStorage(args.content),
+        tags: args.tags || [],
+        category: args.category || 'reference',
+        aliases: args.aliases,
+      });
       // Delegate to ingest for consistent page creation
       const result = ingestKnowledge(root, {
         title: args.title,
-        content: args.content,
+        content: maskForStorage(args.content),
         tags: args.tags || [],
         category: (args.category || 'reference') as WikiCategory,
         aliases: args.aliases,
       });
+      const settleNote = memoryRoot === null ? '' : await settleAfterWrite(root, memoryRoot, result.created[0], decision);
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki page created: ${result.created[0]}\nPath: .omc/wiki/${result.created[0]}`,
+          text: `Wiki page created: ${result.created[0]}\nPath: .omc/wiki/${result.created[0]}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -770,7 +849,7 @@ export const wikiReadTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: formatPageText(root, page),
+          text: [formatPageText(root, page), ...checkLines(page, staleSourceChecker(root))].join('\n'),
         }],
       };
     } catch (error) {
@@ -918,7 +997,7 @@ export const wikiLookupTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: formatPageText(root, found[0]),
+          text: [formatPageText(root, found[0]), ...checkLines(found[0], staleSourceChecker(root))].join('\n'),
         }],
       };
     } catch (error) {
@@ -1034,10 +1113,12 @@ export const wikiHistoryTool: ToolDefinition<{
           isError: true,
         };
       }
-      const filename = resolvePageReference(resolved.root, args.page, true);
-      if (/[\\/]|\.\./.test(filename)) {
+      // A name with a path part is refused before it is resolved: resolution turns a title into a safe name, so
+      // "../../../x" would read x.md.
+      if (unsafePageFilename(args.page)) {
         return { content: [{ type: 'text' as const, text: `Wiki page not found: ${args.page}` }], isError: true };
       }
+      const filename = resolvePageReference(resolved.root, args.page, true);
       const versions = listPageVersions(resolved.root, filename);
       if (versions.length === 0) {
         return {
@@ -1186,7 +1267,7 @@ export const wikiTools = [
  * With the memory index (OMC_MEMORY_INDEX=1) wiki_query takes a match mode, wiki_add and wiki_ingest take
  * aliases, and wiki_lookup is added.
  */
-export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = false, history = false) {
+export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = false, history = false, claims = false) {
   const base = graphMode
     ? [wikiIngestGraphTool, ...wikiTools.filter(tool => tool !== wikiIngestTool)]
     : wikiTools;
@@ -1203,8 +1284,7 @@ export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = 
       wikiLookupTool,
     ]
     : base;
-  if (!history) return surface;
-  return [
+  const tools = !history ? surface : [
     ...surface.map(tool => {
       if (tool.name === 'wiki_read') {
         return {
@@ -1231,4 +1311,7 @@ export function wikiToolsFor(graphMode: boolean, memoryIndex = false, vectors = 
     wikiHistoryTool,
     wikiLifecycleTool,
   ];
+  return claims
+    ? [...tools.map(tool => (tool.name === 'wiki_lint' ? wikiLintReportTool : tool)), ...wikiClaimTools]
+    : tools;
 }

@@ -1,6 +1,7 @@
 import { spawnSync } from 'child_process';
-import { realpathSync } from 'fs';
-import { isAbsolute, normalize, sep, win32 as win32Path } from 'path';
+import { existsSync, realpathSync, statSync } from 'fs';
+import { homedir } from 'os';
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
@@ -9,14 +10,73 @@ import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
+import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
+import { extractOpenhandsAnswer } from '../../scripts/lib/provider-args.mjs';
+import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
+import { parseCodexJsonlOutput } from './cli-output-parsers.js';
+import {
+  buildContainerRemoveArgv,
+  buildContainerRunArgv,
+  containerNameFor,
+  containerRuntimeOfBinary,
+  containerRuntimeOfDescriptor,
+  readContainerTeamConfig,
+  resolveExecutionBackend,
+  type ContainerRuntime,
+} from './container-launch.js';
+import { teamStateRoot } from './state-paths.js';
+import { recordContainerLaunch } from './container-launch-record.js';
+import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
+import type { CliHome } from '../shared/types.js';
+import { isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
 
-export type CliAgentType = 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+export type CliAgentType = BuiltinAgentType | CustomProviderName;
+
+/** Flags that widen a worker's permissions. A profile launch drops them from the caller's extra flags. */
+const PERMISSION_WIDENING_FLAGS: ReadonlySet<string> = new Set([
+  '--dangerously-skip-permissions',
+  '--dangerously-bypass-approvals-and-sandbox',
+  '--allow-dangerously-skip-permissions',
+  '--yolo',
+  '--full-auto',
+]);
+
+/** Options that set the permission mode, sandbox or approval policy. A profile owns them, so its launch drops them with their value. */
+const PERMISSION_VALUE_FLAGS: ReadonlySet<string> = new Set(['--permission-mode', '-s', '--sandbox', '-a', '--ask-for-approval']);
+
+const PERMISSION_VALUE_FLAG_INLINE = /^--(?:permission-mode|sandbox|ask-for-approval)=/;
+
+/** Claude options that take a list of values, so the next positional argument would be read as one more value. */
+const CLAUDE_VARIADIC_OPTIONS: ReadonlySet<string> = new Set([
+  '--allowedTools',
+  '--allowed-tools',
+  '--add-dir',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--mcp-config',
+  '--betas',
+  '--file',
+]);
+
+function withoutWideningFlags(extraFlags: string[]): string[] {
+  const kept: string[] = [];
+  for (let i = 0; i < extraFlags.length; i++) {
+    const flag = extraFlags[i]!;
+    if (PERMISSION_WIDENING_FLAGS.has(flag) || PERMISSION_VALUE_FLAG_INLINE.test(flag)) continue;
+    if (PERMISSION_VALUE_FLAGS.has(flag)) {
+      i++;
+      continue;
+    }
+    kept.push(flag);
+  }
+  return kept;
+}
 
 export interface CliAgentContract {
   agentType: CliAgentType;
   binary: string;
   installInstructions: string;
-  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[]): string[];
+  buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[], permission?: WorkerPermission, sandbox?: WorkerSandboxMode): string[];
   parseOutput(rawOutput: string): string;
   /** Whether this agent supports a prompt/headless mode that bypasses TUI input */
   supportsPromptMode?: boolean;
@@ -30,7 +90,20 @@ export interface WorkerLaunchConfig {
   model?: string;
   reasoningEffort?: string;
   cwd: string;
+  /**
+   * The leader's project directory. A container launch needs it: it names the container and locates
+   * the team state root that the container mounts. Outside a container launch it is unused.
+   */
+  leaderCwd?: string;
   extraFlags?: string[];
+  /** The worker's assignment role (an agent name) for its permission profile. */
+  role?: string;
+  /** Team state root; a guarded worker may write its state there. */
+  stateRoot?: string;
+  /** CLI account of the worker; its CLI home holds the Codex policy a probe reads and the MCP servers a read role switches off. */
+  cliHome?: CliHome;
+  /** The OMC_SANDBOX_MODE value the user set for this launch: read-only or workspace-write. */
+  sandboxMode?: string;
   /**
    * Optional pre-validated absolute CLI binary path.
    * Used by runtime preflight validation to ensure spawns are pinned.
@@ -226,27 +299,14 @@ export const _testInternals = {
   isTrustedPrefix,
 };
 
-/**
- * Detect parent launch env for Claude Code API-key auth.
- *
- * Claude Code's `--dangerously-skip-permissions` only bypasses permission
- * prompts. When an API key is present, `--bare` is needed to avoid the
- * interactive OAuth/session login path for team worker panes.
- */
-export function shouldUseClaudeBareMode(env: NodeJS.ProcessEnv = process.env): boolean {
-  return typeof env.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY.trim().length > 0;
-}
-
-const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
+const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   claude: {
     agentType: 'claude',
     binary: 'claude',
     installInstructions: 'Install Claude CLI: https://claude.ai/download',
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--dangerously-skip-permissions'];
-      if (shouldUseClaudeBareMode() && !extraFlags.includes('--bare')) {
-        args.push('--bare');
-      }
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission): string[] {
+      const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
+      const args = profile ? [...profile.flags] : ['--dangerously-skip-permissions'];
       if (model) {
         // Provider-specific model IDs (Bedrock, Vertex) must be passed as-is.
         // Normalizing them to aliases like "sonnet" causes Claude Code to expand
@@ -258,7 +318,7 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
       if (reasoningEffort) {
         args.push('--effort', reasoningEffort);
       }
-      return [...args, ...extraFlags];
+      return [...args, ...(profile ? withoutWideningFlags(extraFlags) : extraFlags)];
     },
     parseOutput(rawOutput: string): string {
       return rawOutput.trim();
@@ -272,32 +332,21 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
     // or positional prompt mode here; runtime dispatch writes inbox.md and nudges
     // the live Codex TUI with `codex` as the worker process.
     supportsPromptMode: false,
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
-      const args = ['--dangerously-bypass-approvals-and-sandbox'];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = [], permission?: WorkerPermission, sandbox?: WorkerSandboxMode): string[] {
+      const profile = permission && permission.mode !== 'bypass' ? permission : undefined;
+      // OMC_SANDBOX_MODE (workspace-write here) is enforced by Codex's own sandbox with approvals never asked, so an unattended pane
+      // cannot stall on a prompt. The guarded profile already sets that sandbox and keeps its read-role restrictions.
+      const args = sandbox && profile?.mode !== 'profile'
+        ? ['--sandbox', sandbox, '--ask-for-approval', 'never']
+        : profile ? [...profile.flags] : ['--dangerously-bypass-approvals-and-sandbox'];
       if (model) args.push('--model', model);
       if (reasoningEffort) {
         args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
       }
-      return [...args, ...extraFlags];
+      return [...args, ...(profile ? withoutWideningFlags(extraFlags) : extraFlags)];
     },
-    parseOutput(rawOutput: string): string {
-      // Codex outputs JSONL — extract the last assistant message
-      const lines = rawOutput.trim().split('\n').filter(Boolean);
-      for (let i = lines.length - 1; i >= 0; i--) {
-        try {
-          const parsed = JSON.parse(lines[i]);
-          if (parsed.type === 'message' && parsed.role === 'assistant') {
-            return parsed.content ?? rawOutput;
-          }
-          if (parsed.type === 'result' || parsed.output) {
-            return parsed.output ?? parsed.result ?? rawOutput;
-          }
-        } catch {
-          // not JSON, skip
-        }
-      }
-      return rawOutput.trim();
-    },
+    // Codex outputs JSONL — extract the last assistant message
+    parseOutput: parseCodexJsonlOutput,
   },
   gemini: {
     agentType: 'gemini',
@@ -381,10 +430,57 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
       return rawOutput.trim();
     },
   },
+  // Hermes docs (MIT) describe opencode as a TUI with its own model config; the TUI stays up, so it is a persistent pane.
+  opencode: {
+    agentType: 'opencode',
+    binary: 'opencode',
+    installInstructions: 'Install the opencode CLI, configure its model, and set its permission rules in its own config (the launch passes no permission flag); then verify with `opencode --version`.',
+    supportsPromptMode: false,
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      return [...(model ? ['--model', model] : []), ...extraFlags];
+    },
+    parseOutput(rawOutput: string): string {
+      return rawOutput.trim();
+    },
+  },
+  // blackbox is interactive; --yolo approves its actions, as it does for the other providers.
+  blackbox: {
+    agentType: 'blackbox',
+    binary: 'blackbox',
+    installInstructions: 'Install the Blackbox CLI with `npm install -g @blackbox_ai/blackbox-cli`, run `blackbox configure`, then verify with `blackbox --version`.',
+    supportsPromptMode: false,
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      refuseModelOption('blackbox', model);
+      return ['--yolo', ...extraFlags];
+    },
+    parseOutput(rawOutput: string): string {
+      return rawOutput.trim();
+    },
+  },
+  // openhands runs one task per `-t` call; its JSON stream ends with a FinishAction whose message is the answer.
+  openhands: {
+    agentType: 'openhands',
+    binary: 'openhands',
+    installInstructions: 'Install OpenHands with `uv tool install openhands --python 3.12`, configure it with `openhands` (it writes agent_settings.json under ~/.openhands, or under OPENHANDS_PERSISTENCE_DIR when set), then verify with `openhands --version`.',
+    supportsPromptMode: true,
+    promptModeFlag: '-t',
+    buildLaunchArgs(model?: string, _reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      refuseModelOption('openhands', model);
+      return ['--headless', '--json', '--exit-without-confirmation', ...extraFlags];
+    },
+    parseOutput(rawOutput: string): string {
+      return extractOpenhandsAnswer(rawOutput) ?? rawOutput.trim();
+    },
+  },
 };
 
+/** Contract of a built-in provider or of a registered custom provider; undefined for any other name. */
+function contractFor(agentType: CliAgentType): CliAgentContract | undefined {
+  return isBuiltinAgentType(agentType) ? CONTRACTS[agentType] : getCustomProviderContract(agentType);
+}
+
 export function getContract(agentType: CliAgentType): CliAgentContract {
-  const contract = CONTRACTS[agentType];
+  const contract = contractFor(agentType);
   if (!contract) {
     throw new Error(`Unknown agent type: ${agentType}. Supported: ${Object.keys(CONTRACTS).join(', ')}`);
   }
@@ -399,7 +495,11 @@ export function getContract(agentType: CliAgentType): CliAgentContract {
 
 /** Return the provider's executable name without applying runtime policy gates. */
 export function getCliBinaryName(agentType: CliAgentType): string {
-  return CONTRACTS[agentType].binary;
+  const contract = contractFor(agentType);
+  if (!contract) {
+    throw new Error(`Unknown agent type: ${agentType}`);
+  }
+  return contract.binary;
 }
 
 function validateBinaryRef(binary: string): void {
@@ -473,20 +573,160 @@ export function validateCliAvailable(agentType: CliAgentType): void {
       `CLI agent '${agentType}' not found. ${contract.installInstructions}`
     );
   }
+  if (agentType === 'openhands') assertOpenhandsSettings();
+}
+
+/**
+ * OPENHANDS_PERSISTENCE_DIR resolved against the leader's cwd. The preflight and the worker both take this path: the worker may
+ * start elsewhere, and its launch environment carries no other copy of a relative value.
+ */
+function openhandsPersistenceDir(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env.OPENHANDS_PERSISTENCE_DIR?.trim();
+  return value ? resolve(value) : undefined;
+}
+
+/** The settings file OpenHands CLI reads its model and key from: the persistence directory when set, else ~/.openhands. */
+function openhandsSettingsPath(): string {
+  return join(openhandsPersistenceDir(process.env) ?? join(homedir(), '.openhands'), 'agent_settings.json');
+}
+
+/**
+ * Workers receive no LLM_* variables (the launch allow-list does not carry them), so openhands must find its
+ * model in its own settings file. Without the file it waits for input.
+ */
+function assertOpenhandsSettings(): void {
+  const settings = openhandsSettingsPath();
+  if (!existsSync(settings)) {
+    throw new Error(
+      `CLI agent 'openhands' needs ${settings} (its model and key); workers do not receive LLM_MODEL. ` +
+      `Create the file with openhands, then start the team again.`,
+    );
+  }
+}
+
+/** blackbox and openhands take no model option from OMC; a configured model is refused, never dropped. */
+function refuseModelOption(agentType: 'blackbox' | 'openhands', model: string | undefined): void {
+  if (!model) return;
+  throw new Error(
+    `CLI agent '${agentType}' takes no model option from OMC; its CLI picks the model from its own configuration. Remove the model.`,
+  );
 }
 
 export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
   const contract = getContract(agentType);
+  // Scale-up and the fresh-launch preflight reach openhands here, not through validateCliAvailable.
+  // The settings check runs first: it needs no PATH probe, and a binary in a temp dir is refused by the trust check below.
+  if (agentType === 'openhands') assertOpenhandsSettings();
   return resolveCliBinaryPath(contract.binary);
 }
 
+/**
+ * The sandbox a worker runs under when OMC_SANDBOX_MODE asks for one. Only workspace-write is launchable:
+ * read-only is refused because a team worker must write its verdict and task state.
+ */
+export type WorkerSandboxMode = 'workspace-write';
+
+const WORKER_SANDBOX_MODES: readonly string[] = ['read-only', 'workspace-write'];
+
+// Only Codex's CLI can enforce a sandbox. Gemini has no sandbox flag and Claude is not sandboxed here, so every
+// other provider refuses to start when OMC_SANDBOX_MODE is set.
+const SANDBOX_ENFORCING_PROVIDERS: ReadonlySet<string> = new Set(['codex']);
+
+/**
+ * Resolves the sandbox a worker runs under from OMC_SANDBOX_MODE alone. The role does not change it: a reviewer
+ * keeps the launch arguments it always had. Without OMC_SANDBOX_MODE, no restriction is requested.
+ */
+export function resolveWorkerSandboxMode(config: Pick<WorkerLaunchConfig, 'sandboxMode'>): WorkerSandboxMode | undefined {
+  const requested = config.sandboxMode?.trim() || undefined;
+  if (requested === undefined) return undefined;
+  if (!WORKER_SANDBOX_MODES.includes(requested)) {
+    throw new Error(`OMC_SANDBOX_MODE '${requested}' is not supported; use read-only or workspace-write.`);
+  }
+  if (requested === 'read-only') {
+    throw new Error('OMC_SANDBOX_MODE=read-only would stop this worker writing its verdict and task state; use workspace-write.');
+  }
+  return 'workspace-write';
+}
+
+/**
+ * Refuses a Codex worker that would run in a worktree under a sandbox while a flow needs the worker's own git writes:
+ * the PR flow (the worker pushes and opens its pull request) and the stacked base (the worker commits when it finishes).
+ * The sandbox denies those writes, so the work would stay uncommitted. Auto-merge alone is fine: the leader commits the
+ * worker's leftovers.
+ */
+export function assertSandboxAllowsWorktreeFlow(input: {
+  agentType: CliAgentType;
+  sandboxMode: string | undefined;
+  hasWorktree: boolean;
+  prFlow: boolean;
+  stackBase: boolean;
+}): void {
+  if (input.agentType !== 'codex' || !input.sandboxMode?.trim() || !input.hasWorktree) return;
+  const flows: string[] = [];
+  if (input.prFlow) flows.push('OMC_TEAM_PR_FLOW=1');
+  if (input.stackBase) flows.push('OMC_TEAM_STACK_BASE=1');
+  if (flows.length === 0) return;
+  throw new Error(
+    `OMC_SANDBOX_MODE=${input.sandboxMode.trim()} cannot run a worktree worker under ${flows.join(' and ')}: ` +
+      'the sandbox denies the worker the git writes that flow needs (commit, push, pull request), so its work would stay uncommitted. ' +
+      `Unset OMC_SANDBOX_MODE, or unset ${flows.join(' and ')}; auto-merge alone is allowed.`,
+  );
+}
+
+/** Whether `path` is `dir` or lies under it, compared by real path so a symlinked root such as macOS /var matches. */
+function isInsideDir(path: string, dir: string): boolean {
+  const target = realpathOfNearestAncestor(path);
+  const base = realpathOfNearestAncestor(dir);
+  return target === base || target.startsWith(base + sep);
+}
+
+/** `path` with its longest existing ancestor resolved to a real path and the missing remainder appended. */
+function realpathOfNearestAncestor(path: string): string {
+  const absolute = resolve(path);
+  let existing = absolute;
+  const missing: string[] = [];
+  while (!existsSync(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) return absolute;
+    missing.unshift(basename(existing));
+    existing = parent;
+  }
+  return join(realpathSync(existing), ...missing);
+}
+
+/**
+ * The team state root, granted with --add-dir when it lies outside the workspace-write cwd. No git directory is
+ * granted: a write under the common git dir (objects, refs, hooks, config) would let the worker run code under the
+ * leader's git, so the worker cannot commit and the leader takes its changes.
+ */
+function sandboxWritableDirFlags(config: WorkerLaunchConfig): string[] {
+  const stateRoot = teamStateRoot(config.leaderCwd ?? config.cwd, config.teamName);
+  return isInsideDir(stateRoot, config.cwd) ? [] : ['--add-dir', stateRoot];
+}
+
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
-  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, config.extraFlags);
+  const sandbox = resolveWorkerSandboxMode(config);
+  if (sandbox && !SANDBOX_ENFORCING_PROVIDERS.has(agentType)) {
+    throw new Error(`${agentType} cannot enforce OMC_SANDBOX_MODE=${sandbox}; refusing to start this worker.`);
+  }
+  const extraFlags = sandbox === undefined ? config.extraFlags : [...sandboxWritableDirFlags(config), ...(config.extraFlags ?? [])];
+  const permission = resolveWorkerPermission({
+    agentType,
+    role: config.role,
+    workerName: config.workerName,
+    cwd: config.cwd,
+    stateRoot: config.stateRoot,
+    outputFile: config.output_file,
+    cliHome: config.cliHome,
+  });
+  return getContract(agentType).buildLaunchArgs(config.model, config.reasoningEffort, extraFlags, permission, sandbox);
 }
 
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
   validateTeamName(config.teamName);
   const contract = getContract(agentType);
+  // A custom provider's binary is trusted only through the same PATH check as the
+  // launch preflight: a binary that resolves into the untrusted-location list is refused.
   const binary = config.resolvedBinaryPath
     ? (() => {
         validateBinaryRef(config.resolvedBinaryPath);
@@ -495,9 +735,20 @@ export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchCon
         }
         return config.resolvedBinaryPath;
       })()
-    : resolveBinaryPath(contract.binary);
+    : isBuiltinAgentType(agentType)
+      ? resolveBinaryPath(contract.binary)
+      : resolveCliBinaryPath(contract.binary);
   const args = buildLaunchArgs(agentType, config);
   return [binary, ...args];
+}
+
+/**
+ * The host file a worker pane runs and attests: the container runtime when workers run in containers (the pane executes
+ * it and the provider runs inside the image), otherwise the provider binary.
+ */
+export function hostLaunchBinary(providerBinary: string, env: NodeJS.ProcessEnv = process.env): string {
+  const backend = resolveExecutionBackend(env);
+  return backend === 'host' ? providerBinary : resolveContainerRuntimeBinary(backend);
 }
 
 export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDescriptor {
@@ -512,11 +763,25 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))) {
     throw new Error('Invalid worker launch descriptor');
   }
+  const provider = descriptor.provider as CliAgentType;
+  getContract(provider);
+  // A custom provider's launch is bound to the entry it was built from: resuming after the
+  // entry changed would launch a different command than the one the team recorded.
+  let providerConfigSha256: string | undefined;
+  if (!isBuiltinAgentType(provider)) {
+    if (descriptor.provider_config_sha256 !== customProviderFingerprint(provider)) {
+      throw new Error(
+        `provider_config_changed: team.customProviders.${provider} changed since this worker launched`,
+      );
+    }
+    providerConfigSha256 = descriptor.provider_config_sha256;
+  }
   if (isWorkerDescriptorTrustCheckEnabled() && isUntrustedBinaryLocation(descriptor.binary)) {
     throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
-  getContract(descriptor.provider as CliAgentType);
-  const args = descriptor.provider === 'cursor'
+  // The cursor flags belong to a host launch's argv. A container's argv carries them after the image, where the
+  // provider runs, so they are kept in place there.
+  const args = descriptor.provider === 'cursor' && containerRuntimeOfBinary(descriptor.binary) === undefined
     ? [
         '--force',
         '--trust',
@@ -525,26 +790,204 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     : [...descriptor.args];
   return {
     schema_version: 1,
-    provider: descriptor.provider as CliAgentType,
+    provider,
     model: descriptor.model,
     binary: descriptor.binary,
     args,
+    ...(providerConfigSha256 !== undefined ? { provider_config_sha256: providerConfigSha256 } : {}),
     ...(descriptor.binary_attestation ? { binary_attestation: descriptor.binary_attestation } : {}),
   };
 }
 
+/** Host binary of a container runtime; a container launch pins this path. */
+export function resolveContainerRuntimeBinary(runtime: ContainerRuntime): string {
+  try {
+    return resolveCliBinaryPath(runtime);
+  } catch (error) {
+    throw new Error(
+      `team_container_unavailable: ${runtime} is not available: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+/** The image must already be present: a missing image fails the launch instead of pulling one. */
+function assertContainerImageAvailable(runtimePath: string, image: string): void {
+  const result = spawnSync(runtimePath, ['image', 'inspect', image], {
+    stdio: 'ignore',
+    timeout: 30_000,
+  });
+  if (result.error || result.status !== 0) {
+    throw new Error(`team_container_unavailable: image ${image} is not available locally`);
+  }
+}
+
+/** The path git reports for `flag` (`--git-dir` or `--git-common-dir`) from `cwd`, resolved, or undefined outside a repository. */
+function resolveGitRevPath(cwd: string, flag: '--git-dir' | '--git-common-dir'): string | undefined {
+  const result = spawnSync('git', ['rev-parse', flag], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  if (result.status !== 0) return undefined;
+  const reported = result.stdout.trim();
+  return reported ? resolve(cwd, reported) : undefined;
+}
+
+/** The git top level of `cwd`, or `cwd` itself outside a repository. Mounting the top level keeps `git` working from a subdirectory. */
+function resolveGitToplevel(cwd: string): string {
+  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  const toplevel = result.status === 0 ? result.stdout.trim() : '';
+  return toplevel ? resolve(cwd, toplevel) : cwd;
+}
+
+/**
+ * Workspace markers of `dirs` that lie outside `workspace`. getOmcRoot resolves the team state directory by walking up
+ * to the nearest marker; a marker above the mounted top level is invisible in the container, so the walk would pick
+ * another directory there. Mounting the same marker read-only at its own path keeps the resolution identical.
+ */
+function outsideWorkspaceMarkers(workspace: string, dirs: readonly string[]): string[] {
+  const markers = new Set<string>();
+  for (const dir of dirs) {
+    const anchor = findWorkspaceRoot(dir);
+    if (!anchor) continue;
+    const marker = resolve(anchor, WORKSPACE_MARKER);
+    if (!marker.startsWith(`${workspace}${sep}`)) markers.add(marker);
+  }
+  return [...markers];
+}
+
+/**
+ * The launch args followed by the appended ones. Claude's variadic options take lists, so a positional prompt after
+ * them would be read as one more rule, directory or path. `--` ends the lists. This guard is defensive: no current
+ * caller appends a prompt for claude, and launches without a variadic option keep their argv.
+ */
+function appendToLaunchArgs(agentType: CliAgentType, args: readonly string[], appendedArgs: readonly string[]): string[] {
+  const listEnd = agentType === 'claude' && appendedArgs.length > 0
+    && args.some(arg => CLAUDE_VARIADIC_OPTIONS.has(arg)) ? ['--'] : [];
+  return [...args, ...listEnd, ...appendedArgs];
+}
+
+/**
+ * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
+ * provider runs inside the image under its contract name, so this descriptor pins no host provider path.
+ * The team start and scale-up validate the host provider binary and attest the runtime this descriptor pins (see
+ * hostLaunchBinary) before they call this, so the provider must also be installed on the host.
+ */
+function buildContainerWorkerLaunchDescriptor(
+  runtime: ContainerRuntime,
+  agentType: CliAgentType,
+  config: WorkerLaunchConfig,
+  appendedArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+): WorkerLaunchDescriptor {
+  validateTeamName(config.teamName);
+  const contract = getContract(agentType);
+  if (!/^[A-Za-z0-9._-]+$/.test(contract.binary)) {
+    throw new Error(`Invalid CLI binary name: ${contract.binary}`);
+  }
+  const containerConfig = readContainerTeamConfig(env);
+  const leaderCwd = config.leaderCwd;
+  if (!leaderCwd) {
+    throw new Error('team_container_unavailable: container workers need the leader directory');
+  }
+  const name = containerNameFor(config.teamName, config.workerName, leaderCwd);
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (uid === undefined || gid === undefined) {
+    throw new Error('team_container_unavailable: container workers need POSIX user and group ids');
+  }
+  const binary = resolveContainerRuntimeBinary(runtime);
+  assertContainerImageAvailable(binary, containerConfig.image);
+  const gitCommonDir = resolveGitRevPath(config.cwd, '--git-common-dir');
+  const workspace = resolveGitToplevel(config.cwd);
+  const gitPointer = resolve(workspace, '.git');
+  const gitPointerIsFile = statSync(gitPointer, { throwIfNoEntry: false })?.isFile() === true;
+  const args = buildContainerRunArgv({
+    name,
+    runtime,
+    image: containerConfig.image,
+    workspace,
+    workdir: config.cwd,
+    stateRoot: teamStateRoot(leaderCwd, config.teamName),
+    markers: outsideWorkspaceMarkers(workspace, [config.cwd, leaderCwd]),
+    ...(gitCommonDir ? { gitCommonDir } : {}),
+    ...(gitPointerIsFile ? { gitPointer } : {}),
+    envNames: containerConfig.envNames,
+    mounts: containerConfig.mounts,
+    maskGit: containerConfig.maskGit,
+    ...(containerConfig.network ? { network: containerConfig.network } : {}),
+    uid,
+    gid,
+    tty: !isPromptModeAgent(agentType),
+    providerArgv: [contract.binary, ...appendToLaunchArgs(agentType, buildLaunchArgs(agentType, config), appendedArgs)],
+  });
+  const descriptor = validateWorkerLaunchDescriptor({
+    schema_version: 1,
+    provider: agentType,
+    model: config.model ?? null,
+    binary,
+    args,
+    ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
+  });
+  recordContainerLaunch(leaderCwd, config.teamName, config.workerName, descriptor);
+  return descriptor;
+}
+
+/**
+ * Removes a worker's container by its deterministic name. Stopping the pane only stops the runtime
+ * client, so every teardown path calls this. A container that is already gone counts as removed.
+ * The descriptor is read from the team state root, which a worker container can write: it only
+ * says whether docker or podman ran the worker, and the host resolves that program itself.
+ */
+export function removeWorkerContainer(
+  descriptor: WorkerLaunchDescriptor,
+  teamName: string,
+  workerName: string,
+  leaderCwd: string,
+): void {
+  const name = containerNameFor(teamName, workerName, leaderCwd);
+  const runtime = containerRuntimeOfDescriptor(descriptor, name);
+  if (!runtime) return;
+  const result = spawnSync(resolveContainerRuntimeBinary(runtime), buildContainerRemoveArgv(name), {
+    encoding: 'utf8',
+    timeout: 30_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.status === 0) return;
+  if (!result.error && /no such container|no container with name or id/i.test(result.stderr)) return;
+  throw new Error(`team_container_remove_failed: ${name}`);
+}
+
+/**
+ * Launch descriptor for a worker. With OMC_TEAM_EXECUTION_BACKEND set to docker or podman the
+ * descriptor runs the provider in a container; otherwise it pins the host provider binary.
+ */
 export function buildValidatedWorkerLaunchDescriptor(
   agentType: CliAgentType,
   config: WorkerLaunchConfig,
   appendedArgs: readonly string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
 ): WorkerLaunchDescriptor {
+  const backend = resolveExecutionBackend(env);
+  if (backend !== 'host') {
+    return buildContainerWorkerLaunchDescriptor(backend, agentType, config, appendedArgs, env);
+  }
   const [binary, ...args] = buildWorkerArgv(agentType, config);
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
     provider: agentType,
     model: config.model ?? null,
     binary,
-    args: [...args, ...appendedArgs],
+    args: appendToLaunchArgs(agentType, args, appendedArgs),
+    ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
   });
 }
 
@@ -581,12 +1024,26 @@ const WORKER_MODEL_ENV_ALLOWLIST = [
   'HERDR_BIN_PATH',
 ] as const;
 
-// The account session of the lead (the seven keys that provider-accounts-launch adds to its settings file, ANTHROPIC_BASE_URL is
-// in the shared list): a Claude worker of the account pool joins the same gateway session. The client token is a gateway token, not an account key.
 const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+  'OMC_PROXY_TRANSPARENT',
+  'OMC_WORKER_LEAN_START',
+] as const;
+
+// The loopback proxy of `omc --headroom` is not an account session: a Claude worker keeps its marker and port
+// so its model gate accepts that proxy address, whether or not the account pool marker is set.
+const TRANSPARENT_PROXY_ENV_ALLOWLIST = [
+  'OMC_PROXY_TRANSPARENT',
+  'OMC_ALLOW_LOOPBACK_PROXY_PORT',
+] as const;
+
+// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
+// a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
+// variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
+// not an account key.
+const ACCOUNT_SESSION_ENV_ALLOWLIST = [
   'ANTHROPIC_CUSTOM_HEADERS',
   'OMC_ACCOUNT_POOL',
   'OMC_ALLOW_LOOPBACK_PROXY_PORT',
@@ -601,12 +1058,19 @@ export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string |
   return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
 }
 
+// Whether the launch guards a read-role worker (OMC_TEAM_READ_GUARD). Start and scale-up decide it once and store it on the worker record
+// (read_guard), next to the flags built from the same environment. A resume passes the stored value, not the environment.
+export function readGuardDecision(agentType: CliAgentType, role: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  return !!role && isReadRoleGuarded(agentType, role, env);
+}
+
 export function getWorkerEnv(
   teamName: string,
   workerName: string,
   agentType: CliAgentType,
   env: NodeJS.ProcessEnv = process.env,
   role?: string,
+  readGuard: boolean = readGuardDecision(agentType, role, env),
 ): Record<string, string> {
   validateTeamName(teamName);
   const workerEnv: Record<string, string> = {
@@ -616,6 +1080,10 @@ export function getWorkerEnv(
   };
   if (role) {
     workerEnv.OMC_TEAM_ROLE = role;
+  }
+  // The PreToolUse hook judges a read-role worker only when the launch guarded it (OMC_TEAM_READ_GUARD). The caller passes the decision.
+  if (role && readGuard) {
+    workerEnv.OMC_TEAM_READ_GUARD = '1';
   }
   // The PR flow is a team-wide policy: the worker's git guard reads it (scripts/lib/pr-flow-guard.mjs).
   if (env.OMC_TEAM_PR_FLOW === '1') {
@@ -636,6 +1104,23 @@ export function getWorkerEnv(
         workerEnv[key] = value;
       }
     }
+    if (env.OMC_PROXY_TRANSPARENT === '1') {
+      for (const key of TRANSPARENT_PROXY_ENV_ALLOWLIST) {
+        const value = env[key];
+        if (typeof value === 'string' && value.length > 0) {
+          workerEnv[key] = value;
+        }
+      }
+    }
+    // The account session list is iterated on its own, as a literal list: the env inventory scanner reads literal lists only.
+    if (env.OMC_ACCOUNT_POOL === 'anthropic') {
+      for (const key of ACCOUNT_SESSION_ENV_ALLOWLIST) {
+        const value = env[key];
+        if (typeof value === 'string' && value.length > 0) {
+          workerEnv[key] = value;
+        }
+      }
+    }
     // A lead started by the provider launcher has its config directory in OMC_CLAUDE_CONFIG_DIR: CLAUDE_CONFIG_DIR is scrubbed from its
     // subprocesses. The worker takes it from there, as src/utils/config-dir.ts does, but only when it is not the default ~/.claude: with the
     // variable set to the default, the worker would read <dir>/.claude.json instead of ~/.claude.json (see mcp-registry.ts).
@@ -643,6 +1128,11 @@ export function getWorkerEnv(
     if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
       workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
     }
+  }
+
+  if (agentType === 'openhands') {
+    const persistenceDir = openhandsPersistenceDir(env);
+    if (persistenceDir) workerEnv.OPENHANDS_PERSISTENCE_DIR = persistenceDir;
   }
 
   return workerEnv;
@@ -726,12 +1216,17 @@ export function resolveDefaultWorkerModel(
   defaults?: ExternalModelsDefaults,
 ): string | undefined {
   if (agentType === 'claude') return resolveClaudeWorkerModel(env);
-  const providerConfigKeys: Record<Exclude<CliAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
+  // A custom provider has no configured default model; its model comes from the role routing.
+  if (!isBuiltinAgentType(agentType)) return undefined;
+  // blackbox and openhands take no model option from OMC, so they have no default model key.
+  if (agentType === 'blackbox' || agentType === 'openhands') return undefined;
+  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude' | 'blackbox' | 'openhands'>, keyof ExternalModelsDefaults> = {
     codex: 'codexModel',
     gemini: 'geminiModel',
     antigravity: 'antigravityModel',
     grok: 'grokModel',
     cursor: 'cursorModel',
+    opencode: 'opencodeModel',
   };
   const configuredValue = defaults?.[providerConfigKeys[agentType]];
   const configured = typeof configuredValue === 'string' ? configuredValue.trim() : undefined;
@@ -753,7 +1248,7 @@ export function resolveDefaultWorkerModel(
 export function normalizeExternalModelsDefaults(defaults?: ExternalModelsDefaults): ExternalModelsDefaults | undefined {
   if (!defaults || typeof defaults !== 'object') return undefined;
   const normalized: ExternalModelsDefaults = {};
-  for (const key of ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel'] as const) {
+  for (const key of ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel'] as const) {
     const value = defaults[key];
     if (typeof value === 'string' && value.trim()) normalized[key] = value.trim();
   }
@@ -772,6 +1267,7 @@ export function resolveExternalModelsDefaults(
   for (const [provider, key] of [
     ['CODEX', 'codexModel'], ['GEMINI', 'geminiModel'], ['GROK', 'grokModel'],
     ['CURSOR', 'cursorModel'], ['ANTIGRAVITY', 'antigravityModel'],
+    ['OPENCODE', 'opencodeModel'],
   ] as const) {
     if (normalized[key]) continue;
     const value = [env[`OMC_EXTERNAL_MODELS_DEFAULT_${provider}_MODEL`], env[`OMC_${provider}_DEFAULT_MODEL`]]

@@ -324,10 +324,34 @@ function reclaimDeadOwner(path, observed, identity) {
   // A replacement owner must survive. Restore the moved artifact only when no
   // newer publication has already claimed the final pathname.
   try {
-    linkSync(quarantinePath, path);
+    publishOwnerFile(quarantinePath, path, readFileSync(quarantinePath, 'utf8'));
     try { unlinkSync(quarantinePath); } catch {}
   } catch {}
   return 'changed';
+}
+
+// Some file systems (DrvFs, exFAT, some network shares) refuse hard links. There the owner
+// file is published by an exclusive open of the final path. EEXIST from that open is the same
+// "held" answer linkSync gives, so callers keep their existing contention handling.
+const NO_HARDLINK_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL']);
+
+export function publishOwnerFile(tempPath, path, content) {
+  try {
+    linkSync(tempPath, path);
+    return;
+  } catch (error) {
+    if (!NO_HARDLINK_CODES.has(error?.code)) throw error;
+  }
+  const fd = openSync(path, 'wx', 0o600);
+  try {
+    writeAllSync(fd, content, 'lock owner publication');
+    fsyncSync(fd);
+    closeSync(fd);
+  } catch (error) {
+    try { closeSync(fd); } catch {}
+    try { unlinkSync(path); } catch {}
+    throw error;
+  }
 }
 
 function publishOwner(path, owner) {
@@ -340,7 +364,7 @@ function publishOwner(path, owner) {
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
-    linkSync(tempPath, path);
+    publishOwnerFile(tempPath, path, JSON.stringify(owner));
     try {
       unlinkSync(tempPath);
     } catch (error) {
@@ -514,7 +538,7 @@ function acquireFileLock(lockPath, attempts, processProbeDeadline, operationDead
       fsyncSync(fd);
       closeSync(fd);
       fd = undefined;
-      linkSync(tempPath, lockPath);
+      publishOwnerFile(tempPath, lockPath, JSON.stringify(owner));
       try { unlinkSync(tempPath); } catch (error) {
         if (error?.code !== 'EPERM' && error?.code !== 'EBUSY') throw error;
       }

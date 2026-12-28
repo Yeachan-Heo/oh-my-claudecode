@@ -18,6 +18,7 @@ import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, mkdirSync 
 import { join, resolve, sep } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { enqueuePublish } from '../../features/memory-publish/queue.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescapeYamlString, unquoteYamlScalar } from '../../utils/frontmatter.js';
 import {
@@ -65,7 +66,8 @@ function isSchemaFile(wikiDir: string, filename: string): boolean {
   return isSameFile(join(wikiDir, SCHEMA_FILE), join(wikiDir, filename));
 }
 
-function isSameFile(first: string, second: string): boolean {
+/** Whether two paths name the same file: the same device and inode. False when either cannot be read. */
+export function isSameFile(first: string, second: string): boolean {
   try {
     const a = statSync(first);
     const b = statSync(second);
@@ -138,6 +140,11 @@ export function withWikiLock<T>(root: string, fn: () => T, options?: WikiLockOpt
 // Frontmatter Parsing
 // ============================================================================
 
+/** A YAML boolean as people write it by hand: true, True, yes or on. */
+function isYamlTrue(value: string | undefined): boolean {
+  return value !== undefined && /^(true|yes|on)$/i.test(value);
+}
+
 /**
  * Parse YAML frontmatter from markdown content.
  * Expects content starting with `---\n...\n---\n`.
@@ -158,6 +165,7 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     const aliases = parseYamlArray(fm.aliases);
     const mergedFrom = parseYamlArray(fm.merged_from);
     const supersedes = parseYamlArray(fm.supersedes);
+    const conflictWith = parseYamlArray(fm.conflict_with);
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -194,6 +202,10 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(fm.valid_until ? { valid_until: fm.valid_until } : {}),
       ...(fm.lifecycle_at ? { lifecycle_at: fm.lifecycle_at } : {}),
       ...(fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {}),
+      ...(isYamlTrue(fm.conflicted) ? { conflicted: true } : {}),
+      ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
+      ...(isYamlTrue(fm.recall) ? { recall: true } : {}),
+      ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -207,6 +219,7 @@ const KNOWN_FRONTMATTER_KEYS = new Set([
   'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
   'aliases', 'relations', 'merged_from',
   'revision', 'lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason',
+  'conflicted', 'conflict_with', 'recall', 'recall_summary',
 ]);
 
 const LIFECYCLE_VALUES: readonly WikiLifecycle[] = ['active', 'superseded', 'withdrawn'];
@@ -335,6 +348,10 @@ export function serializePage(page: WikiPage): string {
     ...(fm.valid_until ? [`valid_until: "${escapeYamlString(fm.valid_until)}"`] : []),
     ...(fm.lifecycle_at ? [`lifecycle_at: "${escapeYamlString(fm.lifecycle_at)}"`] : []),
     ...(fm.lifecycle_reason ? [`lifecycle_reason: "${escapeYamlString(fm.lifecycle_reason)}"`] : []),
+    ...(fm.conflicted ? ['conflicted: true'] : []),
+    ...(fm.conflict_with?.length ? [`conflict_with: [${fm.conflict_with.map(c => `"${escapeYamlString(c)}"`).join(', ')}]`] : []),
+    ...(fm.recall ? ['recall: true'] : []),
+    ...(fm.recall_summary ? [`recall_summary: "${escapeYamlString(fm.recall_summary)}"`] : []),
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
@@ -400,6 +417,14 @@ export function readPage(root: string, filename: string): WikiPage | null {
   }
 }
 
+/** True when a page file exists, even if its frontmatter does not parse (readPage returns null for that). */
+export function pageFileExists(root: string, filename: string): boolean {
+  const wikiDir = getWikiDir(root);
+  if (isSchemaFile(wikiDir, filename)) return false;
+  const filePath = safeWikiPath(wikiDir, filename);
+  return filePath !== null && existsSync(filePath);
+}
+
 /** List all wiki page filenames (excluding index.md and log.md). */
 export function listPages(root: string): string[] {
   const wikiDir = getWikiDir(root);
@@ -408,6 +433,18 @@ export function listPages(root: string): string[] {
   return readdirSync(wikiDir)
     .filter(f => isPageFilename(f) && !isSchemaFile(wikiDir, f))
     .sort();
+}
+
+/** Read a page from its file, for a page outside the project wiki (the global library). Null when it cannot be read. */
+export function readPageFile(filePath: string, filename: string): WikiPage | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = parseFrontmatter(readFileSync(filePath, 'utf-8'));
+    if (!parsed) return null;
+    return { filename, frontmatter: parsed.frontmatter, content: parsed.content };
+  } catch {
+    return null;
+  }
 }
 
 /** Read all wiki pages. */
@@ -455,6 +492,16 @@ export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMet
   if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
   if (historyEnabled()) recordRevisionUnsafe(wikiDir, page, filePath, meta);
   atomicWriteFileSync(filePath, serializePage(page));
+  enqueuePublish(root, [{
+    project: root,
+    key: page.filename,
+    kind: 'wiki',
+    title: page.frontmatter.title,
+    body: page.content,
+    tags: page.frontmatter.tags,
+    sources: page.frontmatter.sources,
+    created: page.frontmatter.created,
+  }]);
 }
 
 /** Keep the bytes of the version being replaced and set the revision of the new one. */
@@ -515,7 +562,11 @@ export function updateIndexUnsafe(root: string): void {
 /** True for a page that is served by default: not superseded and not withdrawn. */
 export function isActivePage(page: WikiPage): boolean {
   // Without the history switch a page is always served; lifecycle values only count with it on.
-  if (!historyEnabled()) return true;
+  return !historyEnabled() || hasActiveLifecycle(page);
+}
+
+/** False for a superseded or withdrawn page, whatever the history switch says. */
+export function hasActiveLifecycle(page: WikiPage): boolean {
   return page.frontmatter.lifecycle === undefined || page.frontmatter.lifecycle === 'active';
 }
 

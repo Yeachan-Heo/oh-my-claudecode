@@ -12,7 +12,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'fs';
 import { join, dirname, resolve } from 'path';
-import { execSync, execFileSync } from 'child_process';
+import { execSync, execFileSync, spawnSync, type SpawnSyncOptions } from 'child_process';
 import { TaskTool } from '../hooks/beads-context/types.js';
 import { compareVersions as compareSemver } from '../utils/semver-compare.js';
 import {
@@ -25,11 +25,14 @@ import {
   syncInstalledPluginPayload,
 } from '../installer/index.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
-import { purgeStalePluginCacheVersions } from '../utils/paths.js';
+import { getGlobalOmcStatePath, purgeStalePluginCacheVersions } from '../utils/paths.js';
 import type { NotificationConfig } from '../notifications/types.js';
 import { isAutoUpdateDisabled } from '../lib/security-config.js';
+import { acquireFileLock, releaseFileLock, type FileLockHandle } from '../lib/file-lock.js';
 import { quoteForCmd } from '../cli/tmux-utils.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
+// Static import: after an npm install this process still runs the old code, so the telemetry module must already be loaded.
+import { emitUpdateTelemetry, flushUpdateTelemetry } from '../../scripts/lib/update-telemetry.mjs';
 
 /** GitHub repository information */
 export const REPO_OWNER = 'Yeachan-Heo';
@@ -49,7 +52,8 @@ interface GlobalClaudeCodeInstall {
 
 const UPDATE_RECONCILE_TIMEOUT_MS = 600000;
 const NPM_INSTALL_TIMEOUT_MS = 600000;
-// The unattended path runs inside the SessionStart hook process, which stays alive until the synchronous child exits.
+// The unattended path runs in the detached `omc update --background` process, which holds the update lock while it runs. These bounds
+// keep a stuck npm or reconcile from holding that lock for long.
 const UNATTENDED_UPDATE_RECONCILE_TIMEOUT_MS = 60000;
 const UNATTENDED_NPM_INSTALL_TIMEOUT_MS = 120000;
 
@@ -432,6 +436,8 @@ function syncInstalledPluginRegistryVersion(
         }
         const pluginEntry = entry as Record<string, unknown>;
         const existingInstallPath = typeof pluginEntry.installPath === 'string' ? pluginEntry.installPath : undefined;
+        // The recorded commit belongs to the old version; a new version has none until its next install.
+        if (pluginEntry.version !== newVersion) delete pluginEntry.gitCommitSha;
         pluginEntry.version = newVersion;
         pluginEntry.installPath = deriveUpdatedPluginInstallPath(existingInstallPath, fallbackInstallPath, newVersion);
         updated = true;
@@ -671,9 +677,8 @@ export interface OMCConfig {
   /** Absolute path to the Node.js binary detected at setup time.
    *  Used by find-node.sh so hooks work for nvm/fnm users where node is not on PATH. */
   nodeBinary?: string;
-  /** Whether session start shows a one-time request to star the repository (default: false).
-   *  The SessionStart hook reads this key from the file itself. */
-  starReminder?: boolean;
+  /** Anonymous update telemetry (off by default). OMC_TELEMETRY_URL overrides endpoint. */
+  telemetry?: { enabled?: boolean; endpoint?: string };
 }
 
 /**
@@ -705,6 +710,7 @@ export function getOMCConfig(): OMCConfig {
       claudeMdEnabled: config.claudeMdEnabled,
       autoUpgradePrompt: config.autoUpgradePrompt,
       nodeBinary: config.nodeBinary,
+      telemetry: config.telemetry,
     };
   } catch {
     // If config file is invalid, default to disabled for security
@@ -726,28 +732,6 @@ export function isSilentAutoUpdateEnabled(): boolean {
  */
 export function isAutoUpgradePromptEnabled(): boolean {
   return getOMCConfig().autoUpgradePrompt !== false;
-}
-
-/**
- * Check if team feature is enabled
- * Returns false by default - requires explicit opt-in
- * Checks ~/.claude/settings.json first, then env var fallback
- */
-export function isTeamEnabled(): boolean {
-  try {
-    const settingsPath = join(getClaudeConfigDir(), 'settings.json');
-    if (existsSync(settingsPath)) {
-      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-      const val = settings.env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS;
-      if (val === '1' || val === 'true') {
-        return true;
-      }
-    }
-  } catch {
-    // Fall through to env check
-  }
-  const envVal = process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS;
-  return envVal === '1' || envVal === 'true';
 }
 
 /**
@@ -978,11 +962,32 @@ export function compareVersions(a: string, b: string): number {
   return compareSemver(a, b);
 }
 
+export interface CheckForUpdatesOptions {
+  /** Do not wait for telemetry sends; set by the silent paths that run inside the SessionStart hook. */
+  background?: boolean;
+}
+
 /**
  * Check for available updates
  */
-export async function checkForUpdates(): Promise<UpdateCheckResult> {
+export async function checkForUpdates(options?: CheckForUpdatesOptions): Promise<UpdateCheckResult> {
   const installed = getInstalledVersion();
+  const installMethod = installed?.installMethod;
+  emitUpdateTelemetry({ event: 'update_check_started', installMethod });
+  try {
+    const result = await fetchUpdateCheck(installed);
+    emitUpdateTelemetry({
+      event: 'update_check_completed',
+      installMethod,
+      result: result.updateAvailable ? 'available' : 'up_to_date',
+    });
+    return result;
+  } finally {
+    if (!options?.background) await flushUpdateTelemetry();
+  }
+}
+
+async function fetchUpdateCheck(installed: VersionMetadata | null): Promise<UpdateCheckResult> {
   const release = await fetchLatestRelease();
 
   const currentVersion = installed?.version ?? null;
@@ -1133,17 +1138,102 @@ function resolveOmcBinaryPath(): string {
   }), 'omc');
 }
 
-/**
- * Download and execute the install script to perform an update
- */
-export async function performUpdate(options?: {
+export interface PerformUpdateOptions {
   skipConfirmation?: boolean;
   verbose?: boolean;
   standalone?: boolean;
   clean?: boolean;
   unattended?: boolean;
-}): Promise<UpdateResult> {
+  /** Do not wait for telemetry sends; set by the silent path that runs inside the SessionStart hook. */
+  background?: boolean;
+  /** Silent-path log file that receives the update-reconcile warnings (used with `unattended`). */
+  logFile?: string;
+}
+
+/**
+ * Download and execute the install script to perform an update
+ *
+ * Holds the shared update lock for the whole install and reconcile, so a silent auto-update and a manual `omc update` never run
+ * at once. A busy lock installs nothing and says so. `omc update --check` does not reach this function.
+ */
+export async function performUpdate(options?: PerformUpdateOptions): Promise<UpdateResult> {
+  const outcome = await takeUpdateInstallLock();
+  if (outcome.state === 'busy') {
+    return {
+      success: false,
+      previousVersion: getInstalledVersion()?.version ?? null,
+      newVersion: 'unknown',
+      message: busyLockMessage(),
+    };
+  }
+  if (outcome.state === 'unavailable') {
+    // The lock file cannot be created, so this is not a second update: install as before the lock existed, with one warning.
+    console.warn(`[omc] Update lock unavailable (${outcome.reason}); installing without it.`);
+    return performUpdateLocked(options);
+  }
+  try {
+    return await performUpdateLocked(options);
+  } finally {
+    releaseFileLock(outcome.handle);
+  }
+}
+
+type UpdateLockOutcome =
+  | { state: 'held'; handle: FileLockHandle }
+  | { state: 'busy' }
+  | { state: 'unavailable'; reason: string };
+
+// One attempt, no wait. A lock file that cannot be created (EACCES, EROFS, ENOSPC, a state path that is not a directory) is
+// 'unavailable', not busy: the caller says why instead of claiming another update runs.
+async function takeUpdateInstallLock(): Promise<UpdateLockOutcome> {
+  const lockPath = updateInstallLockPath();
+  try {
+    const handle = await acquireFileLock(lockPath);
+    return handle ? { state: 'held', handle } : { state: 'busy' };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    const cause = code ?? (error instanceof Error ? error.message : String(error));
+    return { state: 'unavailable', reason: `${lockPath}: ${cause}` };
+  }
+}
+
+// The lock sits in the global OMC state root, not in CLAUDE_CONFIG_DIR, so every config dir of this user shares one lock.
+function updateInstallLockPath(): string {
+  return getGlobalOmcStatePath('update-install.lock');
+}
+
+// The lock path is named so the user can see what holds it. A lock left by an interrupted update is reaped only after 30 s.
+function busyLockMessage(): string {
+  return `Another OMC update is already running in the background (silent auto-update or another \`omc update\`). Nothing was installed. Lock: ${updateInstallLockPath()}. If an earlier update was interrupted, wait 30 seconds and run \`omc update\` again.`;
+}
+
+// Caller holds the update lock.
+async function performUpdateLocked(options?: PerformUpdateOptions): Promise<UpdateResult> {
   const installed = getInstalledVersion();
+  const installMethod = installed?.installMethod;
+  const blockedBySession = !options?.standalone && shouldBlockStandaloneUpdateInCurrentSession();
+  emitUpdateTelemetry({ event: 'update_install_started', installMethod });
+  try {
+    const result = await runPerformUpdate(options, installed);
+    if (result.success) {
+      emitUpdateTelemetry({ event: 'update_install_completed', installMethod, result: 'installed' });
+    } else {
+      emitUpdateTelemetry({
+        event: 'update_install_failed',
+        installMethod,
+        result: blockedBySession ? 'blocked_plugin_session' : 'failed',
+      });
+    }
+    return result;
+  } finally {
+    if (!options?.background) await flushUpdateTelemetry();
+  }
+}
+
+async function runPerformUpdate(
+  options: PerformUpdateOptions | undefined,
+  installed: VersionMetadata | null,
+): Promise<UpdateResult> {
   const previousVersion = installed?.version ?? null;
 
   try {
@@ -1208,9 +1298,12 @@ export async function performUpdate(options?: {
         const reconcileTimeoutMs = options?.unattended
           ? UNATTENDED_UPDATE_RECONCILE_TIMEOUT_MS
           : UPDATE_RECONCILE_TIMEOUT_MS;
+        // Unattended runs have no console: their hand-edit warnings go to the silent update log.
+        const reconcileSink = options?.unattended
+          ? (text: string) => silentLog(text, options.logFile)
+          : (text: string) => console.warn(text);
         const reconcileExecOptions = {
           encoding: 'utf-8' as const,
-          stdio: options?.verbose ? 'inherit' as const : 'pipe' as const,
           timeout: reconcileTimeoutMs,
           env: {
             ...process.env,
@@ -1226,19 +1319,17 @@ export async function performUpdate(options?: {
             // cmd /s strips the first and the last quote of the whole line, so the
             // line is wrapped in one more pair of quotes (same form as spawn-next.ts).
             const commandLine = `"${[omcPath, ...reconcileArgs].map(quoteForCmd).join(' ')}"`;
-            // @types/node omits windowsVerbatimArguments from ExecFileSyncOptions;
-            // execFileSync forwards it to spawnSync at runtime.
             const windowsReconcileOptions = {
               ...reconcileExecOptions,
               windowsHide: true,
               windowsVerbatimArguments: true,
             };
-            execFileSync(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions);
+            runReconcileChild(comspec, ['/d', '/s', '/c', commandLine], windowsReconcileOptions, options?.verbose ?? false, reconcileSink);
           } else {
-            execFileSync(omcPath, reconcileArgs, {
+            runReconcileChild(omcPath, reconcileArgs, {
               ...reconcileExecOptions,
               ...(process.platform === 'win32' ? { windowsHide: true, shell: true } : {}),
-            });
+            }, options?.verbose ?? false, reconcileSink);
           }
         } catch (reconcileError) {
           const timedOut = (reconcileError as NodeJS.ErrnoException)?.code === 'ETIMEDOUT';
@@ -1378,7 +1469,7 @@ export function backgroundUpdateCheck(callback?: (result: UpdateCheckResult) => 
   }
 
   // Run the check asynchronously without blocking
-  checkForUpdates()
+  checkForUpdates({ background: true })
     .then(result => {
       if (callback) {
         callback(result);
@@ -1487,6 +1578,22 @@ function saveSilentUpdateState(state: SilentUpdateState): void {
 }
 
 /**
+ * Runs the update-reconcile child. Non-verbose runs capture its stderr and hand it to `sink`,
+ * so hand-edit warnings printed by the child reach the user or the silent update log.
+ */
+export function runReconcileChild(command: string, args: readonly string[], options: SpawnSyncOptions, verbose: boolean, sink: (text: string) => void): void {
+  const result = spawnSync(command, args, {
+    ...options,
+    encoding: 'utf-8',
+    stdio: verbose ? 'inherit' : ['ignore', 'pipe', 'pipe'] as Array<'ignore' | 'pipe'>,
+  });
+  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
+  if (stderr.trim() !== '') sink(stderr.trimEnd());
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Command failed: ${command} ${args.join(' ')}\n${stderr}`.trimEnd());
+}
+
+/**
  * Log message to silent update log file (if configured)
  */
 function silentLog(message: string, logFile?: string): void {
@@ -1522,15 +1629,12 @@ function silentLog(message: string, logFile?: string): void {
  * @param config - Silent update configuration
  * @returns Promise resolving to update result or null if skipped
  *
- * @deprecated Use `omc update` for manual updates; removal in the next major.
+ * Callers:
+ * - `omc update --background` (src/cli/index.ts), which the standalone SessionStart hook starts detached when silentAutoUpdate is true.
+ * - initSilentAutoUpdate, which the session-start path of src/hooks/bridge.ts calls. scripts/session-start.mjs (the plugin hook) does not.
  */
 export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise<UpdateResult | null> {
-  const {
-    checkIntervalHours = 24,
-    autoApply = true,
-    logFile = join(getClaudeConfigDir(), '.omc-update.log'),
-    maxRetries = 3
-  } = config;
+  const { logFile = join(getClaudeConfigDir(), '.omc-update.log') } = config;
 
   // SECURITY: Check if silent auto-update is enabled in configuration
   // Default is disabled - users must explicitly opt-in during installation
@@ -1538,6 +1642,33 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
     silentLog('Silent auto-update is disabled (run installer to enable, or use /update)', logFile);
     return null;
   }
+
+  // One update at a time, across sessions and config dirs, runs the 24 h check, the backoff and the install. A run that does not get
+  // the lock ends here, with no install and no state write. The lock helper reaps it only when its holder is dead; a live holder, npm included, keeps it.
+  const outcome = await takeUpdateInstallLock();
+  if (outcome.state === 'unavailable') {
+    silentLog(`Silent auto-update did not run: the update lock is unavailable (${outcome.reason})`, logFile);
+    return null;
+  }
+  if (outcome.state === 'busy') {
+    silentLog(`Silent auto-update is already running in another session (lock: ${updateInstallLockPath()}; after an interrupted update, wait 30 seconds)`, logFile);
+    return null;
+  }
+  try {
+    return await runSilentAutoUpdate(config);
+  } finally {
+    releaseFileLock(outcome.handle);
+  }
+}
+
+// Runs under the silent update lock, so the rate limit is checked again here, after any session that held the lock before us.
+async function runSilentAutoUpdate(config: SilentUpdateConfig): Promise<UpdateResult | null> {
+  const {
+    checkIntervalHours = 24,
+    autoApply = true,
+    logFile = join(getClaudeConfigDir(), '.omc-update.log'),
+    maxRetries = 3
+  } = config;
 
   const state = getSilentUpdateState();
 
@@ -1564,7 +1695,7 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
 
   try {
     // Check for updates
-    const checkResult = await checkForUpdates();
+    const checkResult = await checkForUpdates({ background: true });
 
     if (!checkResult.updateAvailable) {
       silentLog(`No update available (current: ${checkResult.currentVersion})`, logFile);
@@ -1582,10 +1713,12 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
     }
 
     // Perform the update silently
-    const result = await performUpdate({
+    const result = await performUpdateLocked({
       skipConfirmation: true,
       verbose: false,
-      unattended: true
+      unattended: true,
+      background: true,
+      logFile,
     });
 
     if (result.success) {
@@ -1657,7 +1790,7 @@ export function getPendingUpdateVersion(): string | null {
  *
  * @param config - Silent update configuration
  *
- * @deprecated Use `omc update` for manual updates; removal in the next major.
+ * Caller: src/hooks/bridge.ts, on the session-start path of the bridge. The plugin hook (scripts/session-start.mjs) does not call it.
  */
 export function initSilentAutoUpdate(config: SilentUpdateConfig = {}): void {
   // Run update check in background without blocking

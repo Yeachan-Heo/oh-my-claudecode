@@ -1220,7 +1220,7 @@ describe('doctor-conflicts: config known fields (issue #1499)', () => {
     expect(runConflictCheck().hasConflicts).toBe(false);
   });
 
-  it('does not flag starReminder when it is false, the value setup and config-star-reminder write for off', () => {
+  it('does not flag starReminder when it is false', () => {
     writeFileSync(join(TEST_CLAUDE_DIR, '.omc-config.json'), JSON.stringify({ starReminder: false }, null, 2));
 
     expect(checkConfigIssues().unknownFields).toEqual([]);

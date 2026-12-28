@@ -99,3 +99,18 @@ export interface WorkContextNote {
  * caller emits the note before persisting it. A low-confidence result leaves the record unchanged.
  */
 export function workContextNoteFor(paths: WorkContextSeenPaths | null, result: WorkContextResult): WorkContextNote;
+
+/** A stage hint: the skill that fits the stage of a plain prompt, and its one-line note of at most 160 bytes. */
+export interface StageSuggestion {
+  skill: string;
+  note: string;
+}
+
+/** The skill that fits the stage of a plain prompt in the given work context, or null when no rule matches. */
+export function suggestStageSkill(input: { prompt?: string; context: WorkContext }): StageSuggestion | null;
+
+/**
+ * The stage hint with its trailing blank line, or '' when none is due. Each skill is hinted once per state file, so once
+ * per session when statePath is the session's stage-hints state file. A read or write error gives ''.
+ */
+export function stageHintNoteFor(statePath: string, input: { prompt?: string; context: WorkContext }): string;

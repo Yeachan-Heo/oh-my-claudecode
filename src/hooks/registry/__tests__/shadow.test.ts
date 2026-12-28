@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import {
   appendShadowRecord,
   clearShadowLog,
@@ -16,11 +17,12 @@ import {
   SHADOW_LOG_MAX_RECORDS,
   type ShadowComparisonRecord,
 } from '../index.js';
-import { findPluginHooksJson } from '../shadow.js';
+import { findPluginHooksJson, shadowLogPath } from '../shadow.js';
 import { processHook } from '../../bridge.js';
 
-const ENV_KEYS = ['OMC_HOOK_SHADOW', 'DISABLE_OMC'] as const;
+const ENV_KEYS = ['OMC_HOOK_SHADOW', 'DISABLE_OMC', 'OMC_STATE_DIR'] as const;
 let savedEnv: Record<string, string | undefined> = {};
+let stateDir = '';
 
 beforeEach(() => {
   savedEnv = {};
@@ -28,6 +30,8 @@ beforeEach(() => {
     savedEnv[key] = process.env[key];
     delete process.env[key];
   }
+  stateDir = mkdtempSync(join(tmpdir(), 'omc-shadow-state-'));
+  process.env.OMC_STATE_DIR = stateDir;
   resetShadowRegistryCache();
   clearShadowLog();
 });
@@ -37,6 +41,7 @@ afterEach(() => {
     if (savedEnv[key] === undefined) delete process.env[key];
     else process.env[key] = savedEnv[key];
   }
+  rmSync(stateDir, { recursive: true, force: true });
   resetShadowRegistryCache();
   clearShadowLog();
 });
@@ -158,6 +163,102 @@ describe('shadow telemetry — bounded, in-process (#3707)', () => {
   });
 });
 
+describe('shadow log — file record while enabled', () => {
+  it('appends one JSON line per observation only while OMC_HOOK_SHADOW is on', async () => {
+    const file = shadowLogPath();
+    expect(await runShadowObservation('keyword-detector', { continue: true }, 3)).toBeNull();
+    expect(existsSync(file)).toBe(false);
+
+    process.env.OMC_HOOK_SHADOW = '1';
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    const lines = readFileSync(file, 'utf-8').trim().split('\n');
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0])).toMatchObject({ hookType: 'keyword-detector', event: 'UserPromptSubmit' });
+  });
+
+  it('keeps user text out of the file', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    await runShadowObservation('keyword-detector', { continue: true, message: 'secret user text C' }, 3);
+    expect(readFileSync(shadowLogPath(), 'utf-8')).not.toContain('secret user text C');
+  });
+
+  it('does not fail the observation when the log cannot be written', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    // The state directory is a regular file, so the log directory cannot be created.
+    const logDir = dirname(shadowLogPath());
+    mkdirSync(dirname(logDir), { recursive: true });
+    writeFileSync(logDir, 'not a directory');
+
+    const result = await runShadowObservation('keyword-detector', { continue: true }, 3);
+    expect(result).not.toBeNull();
+    expect(result?.verdict).toBe('deferred');
+    expect(result?.errorClass).toBeUndefined();
+    expect(readShadowLog()).toHaveLength(1);
+  });
+
+  it('keeps the newest 500 records of the log file', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const file = shadowLogPath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, Array.from({ length: 600 }, (_, seq) => JSON.stringify({ seq })).join('\n') + '\n');
+
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    const lines = readFileSync(file, 'utf-8').trim().split('\n');
+    expect(lines).toHaveLength(500);
+    // 601 lines before the bound: the first 101 (seq 0..100) are dropped.
+    expect(JSON.parse(lines[0])).toEqual({ seq: 101 });
+    expect(JSON.parse(lines[lines.length - 1])).toMatchObject({ hookType: 'keyword-detector' });
+  });
+
+  it('keeps the log file within 256 KiB', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const file = shadowLogPath();
+    mkdirSync(dirname(file), { recursive: true });
+    const padding = 'x'.repeat(1000);
+    writeFileSync(file, Array.from({ length: 400 }, (_, seq) => JSON.stringify({ seq, padding })).join('\n') + '\n');
+
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    expect(statSync(file).size).toBeLessThanOrEqual(256 * 1024);
+    expect(JSON.parse(readFileSync(file, 'utf-8').trim().split('\n').pop() ?? '')).toMatchObject({
+      hookType: 'keyword-detector',
+    });
+  });
+
+  it('records an observation error in the buffer and the log file', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    // The first read of `message` fails inside the observation; the error path reads it again and gets a value.
+    let reads = 0;
+    const legacy = {
+      continue: true,
+      get message(): string {
+        reads += 1;
+        if (reads === 1) throw new Error('probe failed');
+        return 'ok';
+      },
+    };
+
+    const result = await runShadowObservation('keyword-detector', legacy, 3);
+    expect(result).toMatchObject({ verdict: 'unmapped', errorClass: 'Error' });
+    expect(readShadowLog()).toHaveLength(1);
+    const logged = JSON.parse(readFileSync(shadowLogPath(), 'utf-8').trim());
+    expect(logged).toMatchObject({ verdict: 'unmapped', errorClass: 'Error' });
+  });
+
+  it('writes the log under the project given by the caller, not the working directory', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const project = mkdtempSync(join(tmpdir(), 'omc-shadow-project-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'pipe' });
+      await runShadowObservation('keyword-detector', { continue: true }, 3, project);
+      expect(shadowLogPath(project)).not.toBe(shadowLogPath());
+      expect(existsSync(shadowLogPath(project))).toBe(true);
+      expect(existsSync(shadowLogPath())).toBe(false);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('shadow mode — no behavior change through the bridge (#3707)', () => {
   it('processHook output is identical with shadow on and off', async () => {
     const input = { directory: '/tmp/omc-shadow-test' } as never;
@@ -181,13 +282,6 @@ describe('shadow mode — no behavior change through the bridge (#3707)', () => 
 });
 
 describe('shadow observation — dispatch input, hook-type mapping, plugin root (#106)', () => {
-  it('selects a matcher-scoped hook by a synthesized input instead of flagging it divergent', async () => {
-    process.env.OMC_HOOK_SHADOW = '1';
-    const result = await runShadowObservation('setup-init', { continue: true }, 3);
-    expect(result?.registryEntryIds).toEqual(['SessionStart:init:setup-init.mjs']);
-    expect(result?.verdict).toBe('deferred');
-  });
-
   it('maps bridge hook types whose entrypoint is not named after the hook type', async () => {
     process.env.OMC_HOOK_SHADOW = '1';
     const registry = getShadowRegistry();
@@ -199,9 +293,13 @@ describe('shadow observation — dispatch input, hook-type mapping, plugin root 
 
     const permissionRequest = compareShadowExecution('permission-request', registry, { continue: true }, 1, 1);
     expect(permissionRequest.event).toBe('PermissionRequest');
-    expect(permissionRequest.registryEntryIds).toEqual(['PermissionRequest:Bash:permission-handler.mjs']);
+    expect(permissionRequest.registryEntryIds).toEqual([
+      'PermissionRequest:Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|WebFetch:permission-handler.mjs',
+    ]);
     const permissionObserved = await runShadowObservation('permission-request', { continue: true }, 3);
-    expect(permissionObserved?.registryEntryIds).toEqual(['PermissionRequest:Bash:permission-handler.mjs']);
+    expect(permissionObserved?.registryEntryIds).toEqual([
+      'PermissionRequest:Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|WebFetch:permission-handler.mjs',
+    ]);
     expect(permissionObserved?.verdict).toBe('deferred');
 
     const postToolUse = compareShadowExecution('post-tool-use', registry, { continue: true }, 1, 1);

@@ -4,7 +4,6 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, w
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { publishCacheOccupancy } from '../../scripts/lib/cache-occupancy.mjs';
 
 const SCRIPT_PATH = join(__dirname, '..', '..', 'scripts', 'session-start.mjs');
@@ -1521,7 +1520,7 @@ ${'- oversized startup guidance\n'.repeat(700)}
     expect(output.systemMessage).toContain('[OMC UPDATE AVAILABLE]');
     expect(output.systemMessage).toContain('v4.15.4');
     expect(output.systemMessage).not.toContain('4.15.5');
-    expect(output.systemMessage).toContain('/plugin marketplace update omc && /omc-setup');
+    expect(output.systemMessage).toContain('run /plugin marketplace update omc, then /omc-setup');
     expect(output.systemMessage).not.toContain('/update');
   });
 

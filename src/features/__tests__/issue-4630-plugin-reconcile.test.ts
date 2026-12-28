@@ -29,6 +29,16 @@ vi.mock("child_process", async (importOriginal) => {
     ...actual,
     execSync: instrumentation.execSync,
     execFileSync: instrumentation.execFileSync,
+    // update-reconcile runs through spawnSync; it goes through the execFileSync fake so each scenario keeps its outcome.
+    spawnSync: (command: string, args?: readonly string[], options?: object) => {
+      try {
+        instrumentation.execFileSync(command, args, options);
+        return { status: 0, signal: null, output: [], pid: 0, stdout: "", stderr: "" };
+      } catch (error) {
+        const e = error as NodeJS.ErrnoException & { status?: number | null; signal?: string | null; stderr?: unknown };
+        return { status: e.status ?? null, signal: e.signal ?? null, output: [], pid: 0, stdout: "", stderr: typeof e.stderr === "string" ? e.stderr : "", error: e };
+      }
+    },
   };
 });
 
@@ -108,6 +118,8 @@ describe("issue #4630 plugin payload reconciliation", () => {
       sourceVersion,
     );
     process.env.CLAUDE_CONFIG_DIR = configDir;
+    // The update lock lives in the OMC home: give this test its own, so no other test file shares it.
+    process.env.OMC_HOME = join(tempRoot, "omc-home");
     delete process.env.OMC_UPDATE_RECONCILE;
     delete process.env.CLAUDE_PLUGIN_ROOT;
     delete process.env.OMC_PLUGIN_ROOT;

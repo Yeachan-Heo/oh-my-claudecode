@@ -16,6 +16,7 @@ import {
   resolveAutopilotPlanPath,
   resolveOpenQuestionsPlanPath,
 } from "../../config/plan-output.js";
+import { loadPlanOutputConfig } from "./plan-config.js";
 import {
   readAutopilotState,
   writeAutopilotState,
@@ -525,11 +526,12 @@ function generateContinuationPrompt(
   state.iteration += 1;
   writeAutopilotState(directory, state, sessionId);
 
+  const planConfig = loadPlanOutputConfig(state.project_path || directory);
   const phasePrompt = getPhasePrompt(state.phase, {
     idea: state.originalIdea || state.prompt || "",
     specPath: state.expansion?.spec_path || `.omc/autopilot/spec.md`,
-    planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
-    openQuestionsPath: resolveOpenQuestionsPlanPath(),
+    planPath: state.planning?.plan_path || resolveAutopilotPlanPath(planConfig),
+    openQuestionsPath: resolveOpenQuestionsPlanPath(planConfig),
   });
 
   const continuationPrompt = `<autopilot-continuation>
@@ -658,13 +660,14 @@ function checkPipelineAutopilot(
       : null;
     const hudLine = updatedTracking ? formatPipelineHUD(updatedTracking) : "";
 
+    const planConfig = loadPlanOutputConfig(state.project_path || directory);
     const context = {
       idea: state.originalIdea || state.prompt || "",
       directory: state.project_path || directory,
       sessionId,
       specPath: state.expansion?.spec_path || ".omc/autopilot/spec.md",
-      planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
-      openQuestionsPath: resolveOpenQuestionsPlanPath(),
+      planPath: state.planning?.plan_path || resolveAutopilotPlanPath(planConfig),
+      openQuestionsPath: resolveOpenQuestionsPlanPath(planConfig),
       config: tracking.pipelineConfig ?? DEFAULT_PIPELINE_CONFIG,
     };
 
@@ -712,13 +715,14 @@ ${stagePrompt}
   const updatedTracking = readPipelineTracking(current);
   const hudLine = updatedTracking ? formatPipelineHUD(updatedTracking) : "";
 
+  const planConfig = loadPlanOutputConfig(state.project_path || directory);
   const context = {
     idea: state.originalIdea || state.prompt || "",
     directory: state.project_path || directory,
     sessionId,
     specPath: state.expansion?.spec_path || ".omc/autopilot/spec.md",
-    planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
-    openQuestionsPath: resolveOpenQuestionsPlanPath(),
+    planPath: state.planning?.plan_path || resolveAutopilotPlanPath(planConfig),
+    openQuestionsPath: resolveOpenQuestionsPlanPath(planConfig),
     config: tracking.pipelineConfig ?? DEFAULT_PIPELINE_CONFIG,
   };
 

@@ -82,6 +82,24 @@ describe('untrusted-data envelope on the file text hook points', () => {
     }
   });
 
+  it('escapes a removed character in a rule file name with only the envelope on', () => {
+    const { root, home } = tempProject('envelope-rule-name-');
+    try {
+      mkdirSync(join(root, '.claude', 'rules'), { recursive: true });
+      writeFileSync(join(root, '.claude', 'rules', 'style\u200b.md'), '---\nalwaysApply: true\n---\nUse this rule.');
+      writeFileSync(join(root, 'a.js'), '');
+      const input = { cwd: root, session_id: 'envelope-rule-name', tool_name: 'Read', tool_input: { file_path: join(root, 'a.js') } };
+      const text = runHook('post-tool-rules-injector.mjs', input, home, SWITCH_ON).hookSpecificOutput.additionalContext as string;
+      expect(text.startsWith(FRAME)).toBe(true);
+      expect(text).toContain('Use this rule.');
+      // The cleaning switch is off, so the name is written escaped (the path is an identifier), not cleaned into another name.
+      expect(text).not.toContain('\u200b');
+      expect(text).toMatch(/style\\u200b\.md"/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   describe('project skill descriptors', () => {
     beforeAll(() => {
       // The hook loads dist/hooks/skill-bridge.cjs, which is not in the repository: build it from the current source.
@@ -110,6 +128,9 @@ describe('untrusted-data envelope on the file text hook points', () => {
         const end = context.indexOf(END, start) + END.length;
         expect(end - start).toBeLessThanOrEqual(1000);
         expect(context.slice(start, end)).toContain('Long Skill');
+        // The descriptor's own metadata tag stays whole: the frame does not clean the descriptor a second time.
+        expect(context.slice(start, end)).toContain('<skill-metadata>');
+        expect(context.slice(start, end).split('</skill-metadata>').length - 1).toBe(1);
         expect(context.slice(end)).toContain('### User Skill (user)');
         expect(context.slice(end)).not.toContain(FRAME);
       } finally {

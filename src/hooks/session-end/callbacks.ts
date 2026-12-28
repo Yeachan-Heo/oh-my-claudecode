@@ -8,6 +8,7 @@
 import { writeFileSync, mkdirSync } from 'fs';
 import { dirname, normalize } from 'path';
 import { homedir } from 'os';
+import { presenceGateSkips, type PresenceReading } from '../../lib/presence.js';
 import type { SessionMetrics } from './index.js';
 import {
   getOMCConfig,
@@ -16,6 +17,7 @@ import {
   type StopCallbackDiscordConfig,
   type StopCallbackSlackConfig,
 } from '../../features/auto-update.js';
+import { normalizeDiscordTagList, normalizeTelegramTagList, prefixMessageWithTags } from '../../notifications/dispatcher.js';
 
 /**
  * Format session summary for notifications
@@ -74,26 +76,9 @@ export interface SessionEndActionOutcome {
   detail?: string;
 }
 
-function normalizeDiscordTagList(tagList?: string[]): string[] {
-  return (tagList ?? []).map((tag) => tag.trim()).filter(Boolean).map((tag) => {
-    if (tag === '@here' || tag === '@everyone') return tag;
-    const roleMatch = tag.match(/^role:(\d+)$/);
-    if (roleMatch) return `<@&${roleMatch[1]}>`;
-    return /^\d+$/.test(tag) ? `<@${tag}>` : tag;
-  });
-}
-
-function normalizeTelegramTagList(tagList?: string[]): string[] {
-  return (tagList ?? []).map((tag) => tag.trim()).filter(Boolean).map((tag) => tag.startsWith('@') ? tag : `@${tag}`);
-}
-
 /** Slack tags use Slack's mention syntax (`<!here>`, `<@MEMBER_ID>`, `<!subteam^GROUP_ID>`) and are sent as given. */
 function normalizeSlackTagList(tagList?: string[]): string[] {
   return (tagList ?? []).map((tag) => tag.trim()).filter(Boolean);
-}
-
-function prefixMessageWithTags(message: string, tags: string[]): string {
-  return tags.length === 0 ? message : `${tags.join(' ')}\n${message}`;
 }
 
 /** Interpolate path placeholders. */
@@ -214,8 +199,11 @@ export async function runSessionEndDeferredAction(action: SessionEndDeferredActi
         // A notification attempt is terminal in the manifest because remote
         // acceptance can precede an unavailable response.
         case 'notification': {
+          // A reading the gate skips is a decision, not a failed delivery.
+          const reading = action.payload.presence as PresenceReading | undefined;
+          if (reading && presenceGateSkips('session-end', reading.state)) return 'skipped' as const;
           const { notify } = await import('../../notifications/index.js');
-          const result = await notify('session-end', { sessionId: context.sessionId, projectPath: context.directory, durationMs: context.metrics.duration_ms, agentsSpawned: context.metrics.agents_spawned, agentsCompleted: context.metrics.agents_completed, modesUsed: context.metrics.modes_used, reason: context.metrics.reason, timestamp: context.metrics.ended_at, profileName: typeof action.payload.profileName === 'string' ? action.payload.profileName : undefined });
+          const result = await notify('session-end', { sessionId: context.sessionId, projectPath: context.directory, durationMs: context.metrics.duration_ms, agentsSpawned: context.metrics.agents_spawned, agentsCompleted: context.metrics.agents_completed, modesUsed: context.metrics.modes_used, reason: context.metrics.reason, timestamp: context.metrics.ended_at, profileName: typeof action.payload.profileName === 'string' ? action.payload.profileName : undefined, presence: action.payload.presence as PresenceReading | undefined });
           if (!result?.anySuccess) throw new Error('notification-not-accepted');
           return 'completed' as const;
         }

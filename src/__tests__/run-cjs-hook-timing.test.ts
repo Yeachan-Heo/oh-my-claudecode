@@ -107,10 +107,10 @@ describe('run.cjs hook timing (OMC_HOOK_TIMING)', () => {
     ...env,
   });
 
-  function runHook(plugin: string, script: string, args: string[] = [], env: Record<string, string> = {}): Run {
+  function runHook(plugin: string, script: string, args: string[] = [], env: Record<string, string> = {}, input = ''): Run {
     const r = spawnSync(process.execPath, [join(plugin, 'scripts', 'run.cjs'), join(plugin, 'scripts', script), ...args], {
       encoding: 'utf8',
-      input: '',
+      input,
       timeout: 20000,
       env: hookEnv(plugin, env),
     });
@@ -202,6 +202,39 @@ describe('run.cjs hook timing (OMC_HOOK_TIMING)', () => {
     expect(written.map((r) => r.hook)).toEqual(['fail-hook.mjs', 'slow-hook.mjs']);
     expect(Number.isInteger(written[1].ms)).toBe(true);
     expect(written[1].ms as number).toBeGreaterThanOrEqual(0);
+  });
+
+  it('switch on with a payload: the row keeps exactly ts, hook and ms', () => {
+    runHook(patched, 'git-guardrails.mjs', [], { OMC_HOOK_TIMING: '1' }, '{"session_id":"s1"}');
+    const written = rows();
+    expect(written).toHaveLength(1);
+    expect(Object.keys(written[0])).toEqual(['ts', 'hook', 'ms']);
+  });
+
+  it('OMC_TRACE_EVENTS=1 on a worker hook: session from the payload, exit code and owner; the outcome is the same', () => {
+    const input = '{"session_id":"s1"}';
+    const base = runHook(control, 'git-guardrails.mjs', [], {}, input);
+    sameOutcome(runHook(patched, 'git-guardrails.mjs', [], { OMC_TRACE_EVENTS: '1' }, input), base, 'trace on, worker');
+    expect(base.stdout).toBe('{"continue":true}');
+    const written = rows();
+    expect(written).toHaveLength(1);
+    expect(Object.keys(written[0])).toEqual(['ts', 'hook', 'ms', 'session', 'owner', 'code']);
+    expect(written[0].hook).toBe('git-guardrails.mjs');
+    expect(written[0].session).toBe('s1');
+    expect(written[0].code).toBe(0);
+    expect(written[0].owner).toBe(process.pid); // spawnSync makes run.cjs a child of this process
+  });
+
+  it('OMC_TRACE_EVENTS=1 on a hook outside the worker: code 3 and no session, even with a payload', () => {
+    const input = '{"session_id":"s1"}';
+    const failBase = runHook(control, 'fail-hook.mjs', [], {}, input);
+    expect(failBase.status).toBe(3);
+    sameOutcome(runHook(patched, 'fail-hook.mjs', [], { OMC_TRACE_EVENTS: '1' }, input), failBase, 'trace on, failing hook');
+    const written = rows();
+    expect(written).toHaveLength(1);
+    expect(written[0].code).toBe(3);
+    expect(written[0]).not.toHaveProperty('session');
+    expect(written[0].owner).toBe(process.pid);
   });
 
   it('no hook started, no row: no target, an unknown target, a guard that exits before the hook', () => {

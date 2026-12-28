@@ -1,0 +1,249 @@
+/**
+ * Turns the `needs` of a feature into ready sentences. A need that is met gives no sentence. Nothing here starts a program:
+ * a program is looked for on PATH, a browser is looked for by its files, and its version is left to `omc doctor`.
+ *
+ * Config values are never quoted: a sentence names the key, not what the file holds. A check reads no secret value and
+ * writes nothing: a file it reads is read as it is, with no pin or cache written on the way.
+ */
+
+import { findOnPath, findPlaywrightFirefox, profileExecutable } from '../../../scripts/lib/browser-detect.mjs';
+// @ts-expect-error browser-profiles.mjs is a standalone JavaScript module without a declaration file
+import { DEFAULT_PROFILE_NAME, PLAYWRIGHT_MCP_VERSION, readBrowserProfilesSync as readBrowserProfilesScript } from '../../../scripts/lib/browser-profiles.mjs';
+import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
+import { getNotificationConfig, getReplyListenerPlatformConfig } from '../../notifications/config.js';
+import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
+import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
+import type { ProfilesDocument } from '../../../scripts/provider/lib/profile.cjs';
+import type { ConfigRead } from './config-store.js';
+import type { CheckName, ConfigFile, Need } from './types.js';
+
+export interface NeedContext {
+  /** The value a variable has in the first layer that sets it; undefined when no layer does. */
+  envValue(name: string): string | undefined;
+  /** The process environment, used for PATH when a program is looked for. */
+  processEnv: NodeJS.ProcessEnv;
+  /** The project directory: its project browser profiles are read. Defaults to the process directory. */
+  cwd?: string;
+  /** Whether another feature is on. */
+  featureOn(id: string): boolean;
+  /** Reads one config key. */
+  config(file: ConfigFile, path: string): ConfigRead;
+}
+
+/** The result of one check: `met` is true, false, or null when the panel cannot check it without starting a program or reading a secret. */
+export interface CheckResult {
+  met: boolean | null;
+  /** What is missing, as an action: the sentence a missing check gives. */
+  text: string;
+}
+
+/** The fields of a browser profile that a check reads (the shape normalizeProfile in browser-profiles.mjs gives). */
+interface BrowserProfile {
+  mode: 'managed' | 'attach';
+  browser: 'chrome' | 'firefox';
+  executablePath?: string;
+}
+
+/** The profiles of the project and the user config, typed here: the script has no declaration file (see the import above). */
+const readBrowserProfilesSync: (cwd: string, env: NodeJS.ProcessEnv) => Map<string, BrowserProfile> = readBrowserProfilesScript;
+
+const TELEGRAM_TEXT = 'Add a Telegram bot token to the notification settings.';
+const VISION_TEXT = 'Set OMC_VISION_MODEL or add a vision model to the provider profile.';
+const VISION_EXTENDS_TEXT = 'Run omc doctor: a provider profile that extends a catalog provider is not read by the panel.';
+const MEDIA_TEXT = 'Add a video or music model to the media config.';
+const BROWSER_CHROME_TEXT = 'Install Chrome, Chromium or Brave, or set CHROME_PATH to a browser executable.';
+const BROWSER_EXECUTABLE_TEXT = 'Set the executablePath of the browser profile to a browser executable.';
+const BROWSER_FIREFOX_TEXT = `Install Firefox for Playwright: npx @playwright/mcp@${PLAYWRIGHT_MCP_VERSION} install-browser firefox.`;
+const BROWSER_CONFIG_TEXT = 'Fix the browser profiles in the config file.';
+const MEDIA_CONFIG_TEXT = 'Fix the media settings in the config file.';
+const PROFILE_CONFIG_TEXT = 'Fix the provider profiles file.';
+
+/** The variables a check reads as switches or paths. Their value comes from the first layer that sets them. */
+const CHECK_VARIABLES = [
+  'CHROME_PATH',
+  'PLAYWRIGHT_BROWSERS_PATH',
+  'FAL_KEY',
+  'OMC_PROVIDER_PROFILE',
+  'OMC_PROVIDER_PROFILES_FILE',
+  'OMC_VISION_MODEL',
+  SECRETS_HELPER_SWITCH,
+  SECRETS_OP_SWITCH,
+] as const;
+
+/** The environment a check reads: the process environment, with the first layer's value for each variable a check reads. */
+function checkEnv(context: NeedContext): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...context.processEnv };
+  for (const name of CHECK_VARIABLES) {
+    const value = context.envValue(name);
+    if (value !== undefined) env[name] = value;
+  }
+  return env;
+}
+
+/** True when the secrets helper could hold a value the panel cannot see: the helper runs only with one of its switches. */
+function helperMayAnswer(env: NodeJS.ProcessEnv): boolean {
+  return env[SECRETS_HELPER_SWITCH] === '1' || env[SECRETS_OP_SWITCH] === '1';
+}
+
+/** The token from the process environment and the config file. With the helper on, a missing token is not checked. */
+function telegramResult(env: NodeJS.ProcessEnv): CheckResult {
+  const config = getNotificationConfig(undefined, () => env);
+  if (getReplyListenerPlatformConfig(config).telegramBotToken) return { met: true, text: TELEGRAM_TEXT };
+  return { met: helperMayAnswer(env) ? null : false, text: TELEGRAM_TEXT };
+}
+
+/**
+ * The profile the provider files use, by the rule of chooseProfileName in profile.cjs (not exported): OMC_PROVIDER_PROFILE,
+ * then defaultProfile, then the only profile. Null when no profile is chosen.
+ */
+function chosenProfileName(doc: ProfilesDocument, env: NodeJS.ProcessEnv): string | null {
+  const names = Object.keys(doc.profiles);
+  const text = (value: unknown) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+  const chosen = text(env.OMC_PROVIDER_PROFILE) ?? text(doc.defaultProfile) ?? (names.length === 1 ? names[0] : null);
+  return chosen !== null && names.includes(chosen) ? chosen : null;
+}
+
+/**
+ * Whether a vision model is set up, by the rule of vision.cjs (visionRef): OMC_VISION_MODEL must name a vision model of the
+ * profile; without it, any vision model of the profile does. The file is read as it is, so nothing is pinned or written.
+ * A profile that extends a catalog provider is not read: the catalog is needed for the rest of it, and it is not loaded here.
+ */
+function visionResult(env: NodeJS.ProcessEnv): CheckResult {
+  let doc: ProfilesDocument | null;
+  try {
+    doc = readDocument(profilesFilePath(env));
+  } catch {
+    return { met: null, text: PROFILE_CONFIG_TEXT };
+  }
+  if (doc === null) return { met: false, text: VISION_TEXT };
+  const chosen = chosenProfileName(doc, env);
+  const input = chosen === null ? undefined : doc.profiles[chosen];
+  if (input === null || typeof input !== 'object') return { met: null, text: PROFILE_CONFIG_TEXT };
+  if ((input as { extends?: unknown }).extends !== undefined) return { met: null, text: VISION_EXTENDS_TEXT };
+  const extra = (input as { extraModels?: unknown }).extraModels;
+  const entries = extra !== null && typeof extra === 'object' ? Object.entries(extra as Record<string, unknown>) : [];
+  const visionModels = entries
+    .filter(([, entry]) => entry !== null && typeof entry === 'object' && (entry as { vision?: unknown }).vision === true)
+    .map(([name]) => name);
+  const named = (env.OMC_VISION_MODEL ?? '').trim();
+  const met = named !== '' ? visionModels.includes(named) : visionModels.length > 0;
+  return { met, text: VISION_TEXT };
+}
+
+/** Whether a video or music provider can run: its adapter says it is available (its model and, for fal, its key). */
+function mediaResult(env: NodeJS.ProcessEnv): CheckResult {
+  let config: ReturnType<typeof readMediaConfig>;
+  try {
+    config = readMediaConfig();
+  } catch {
+    return { met: null, text: MEDIA_CONFIG_TEXT };
+  }
+  const met = (['video', 'music'] as const).some((kind) =>
+    PROVIDER_NAMES.some((name) => ADAPTERS[name].available(kind, config, env)),
+  );
+  return { met, text: MEDIA_TEXT };
+}
+
+/**
+ * Whether the browser of the default profile can start, found by its files only. An attach profile needs no program. A
+ * Firefox profile needs Playwright's Firefox folder. A Chrome-family profile needs the browser profileExecutable finds, which
+ * reads CHROME_PATH first, or the executablePath of the profile.
+ */
+function browserResult(context: NeedContext, env: NodeJS.ProcessEnv): CheckResult {
+  let profile: BrowserProfile | undefined;
+  try {
+    profile = readBrowserProfilesSync(context.cwd ?? process.cwd(), env).get(DEFAULT_PROFILE_NAME);
+  } catch {
+    return { met: null, text: BROWSER_CONFIG_TEXT };
+  }
+  if (profile === undefined) return { met: null, text: BROWSER_CONFIG_TEXT };
+  if (profile.mode === 'attach') return { met: true, text: BROWSER_CHROME_TEXT };
+  if (profile.browser === 'firefox') {
+    return { met: findPlaywrightFirefox({ env }) !== null, text: BROWSER_FIREFOX_TEXT };
+  }
+  try {
+    profileExecutable(profile, env);
+    return { met: true, text: BROWSER_CHROME_TEXT };
+  } catch {
+    const text = profile.executablePath !== undefined ? BROWSER_EXECUTABLE_TEXT : BROWSER_CHROME_TEXT;
+    return { met: false, text };
+  }
+}
+
+/** Whether a check holds, and what is missing. */
+export function checkResult(name: CheckName, context: NeedContext): CheckResult {
+  const env = checkEnv(context);
+  switch (name) {
+    case 'telegram-token':
+      return telegramResult(env);
+    case 'vision-model':
+      return visionResult(env);
+    case 'media-provider':
+      return mediaResult(env);
+    case 'browser-found':
+      return browserResult(context, env);
+  }
+}
+
+function checkSentences(name: CheckName, context: NeedContext): string[] {
+  const { met, text } = checkResult(name, context);
+  if (met === true) return [];
+  if (met === false) return [text];
+  return [`Not checked by the panel: ${text}`];
+}
+
+/** True for a config value that holds nothing: false, null, an empty text, an empty list or an empty object. */
+function holdsNothing(value: unknown): boolean {
+  if (value === false || value === null || value === '') return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === 'object') return Object.keys(value as object).length === 0;
+  return false;
+}
+
+function listed(text: string | undefined, item: string, unsetItems: readonly string[] | undefined): boolean {
+  if (text === undefined) return (unsetItems ?? []).includes(item);
+  return text.split(',').map((part) => part.trim()).includes(item);
+}
+
+function missingOf(need: Need, context: NeedContext): string[] {
+  switch (need.kind) {
+    case 'program': {
+      const found = need.anyOf.some((name) => findOnPath(name, context.processEnv) !== null);
+      if (!found) return [`${need.anyOf.join(' or ')} is not on PATH.`];
+      if (need.minVersion !== undefined) {
+        return [`Version ${need.minVersion} or newer is not checked here; omc doctor checks it.`];
+      }
+      return [];
+    }
+    case 'env':
+      return need.anyOf.some((name) => (context.envValue(name) ?? '') !== '') ? [] : [`Set ${need.anyOf.join(' or ')}.`];
+    case 'feature':
+      return need.anyOf.some((id) => context.featureOn(id)) ? [] : [`Turn on ${need.anyOf.join(' or ')} first.`];
+    case 'listed':
+      return listed(context.envValue(need.env), need.item, need.unsetItems) ? [] : [`Add ${need.item} to ${need.env}.`];
+    case 'config': {
+      const read = context.config(need.file, need.path);
+      if (!read.ok) return [`The config key ${need.path} cannot be read.`];
+      return read.present && !holdsNothing(read.value) ? [] : [`Set ${need.path} in the config file.`];
+    }
+    case 'command': {
+      // The panel cannot see whether a started program runs, so a command is always reported.
+      const sentences = [`Run \`${need.run}\`; the panel cannot see whether it is running.`];
+      if (need.check !== undefined) sentences.push(...checkSentences(need.check, context));
+      return sentences;
+    }
+    case 'platform':
+      return need.os.includes(process.platform) ? [] : [`Works only on ${need.os.join(', ')}.`];
+    case 'node': {
+      const major = Number(process.versions.node.split('.')[0]);
+      return major >= need.major ? [] : [`Needs Node.js ${need.major} or newer.`];
+    }
+    case 'check':
+      return checkSentences(need.name, context);
+  }
+}
+
+/** The sentences of every need that is not met, in the order of `needs`. */
+export function missingNeeds(needs: readonly Need[], context: NeedContext): string[] {
+  return needs.flatMap((need) => missingOf(need, context));
+}

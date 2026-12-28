@@ -1,24 +1,42 @@
 /**
- * Scripted cron jobs without a model (`omc cron`).
+ * Scripted cron jobs (`omc cron`).
  *
  *   omc cron add --name <name> --cron <expr> --script .omc/cron-scripts/<file>
+ *       [--prompt-file .omc/cron-scripts/<file.md> --until <iso> --max-usd <n> --max-total-usd <n>
+ *        [--tools Read,Grep,Glob] [--max-turns 5]]
  *   omc cron list [--json]
  *   omc cron remove <name>
  *   omc cron run <name>          (what the crontab entry calls)
  *
  * A job runs a bash or python script from .omc/cron-scripts on a host schedule.
- * No model takes part. The script's stdout goes to the notification channel.
- * Silencing rules are ported from hermes-agent (MIT), file
+ * The script's stdout goes to the notification channel. Silencing rules are ported from hermes-agent (MIT), file
  * apps/docs/content/en/guides/cron-script-only.md: an empty output is quiet,
  * and a final {"wakeAgent": false} line is quiet.
+ *
+ * A job with --prompt-file also wakes a read-only model with that prompt and the script's output (cron-wake.ts). No model
+ * takes part in a job without it.
  */
 
 import { Command } from 'commander';
 import { spawnSync } from 'child_process';
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
 import { extname, join, relative, resolve, sep } from 'path';
 import { getProjectOmcDir } from '../../lib/worktree-paths.js';
+import {
+  appendWakeRow,
+  callWake,
+  checkWake,
+  overBudget,
+  resolveWakeClaude,
+  takeWakeLock,
+  WAKE_DEFAULT_MAX_TURNS,
+  WAKE_TOOLS,
+  wakeInput,
+  wakeSpentUsd,
+  type CronWake,
+  type WakeLedgerRow,
+} from './cron-wake.js';
 import {
   buildSchedulePlan,
   defaultIntakeRunner,
@@ -37,6 +55,8 @@ export interface CronJob {
   deliver: CronDelivery;
   platforms: CronPlatform[];
   timeoutSec: number;
+  /** Present when the job wakes a model (see cron-wake.ts). */
+  wake?: CronWake;
 }
 
 export interface CronResult {
@@ -60,6 +80,13 @@ export interface AddCronOptions {
   deliver?: CronDelivery;
   platforms?: string[];
   timeoutSec?: number;
+  /** With promptFile the job wakes a model; the other wake fields are then required (until, maxUsd, maxTotalUsd) or defaulted. */
+  promptFile?: string;
+  until?: string;
+  maxUsd?: number;
+  maxTotalUsd?: number;
+  tools?: string[];
+  maxTurns?: number;
 }
 
 const JOB_NAME = /^[a-z][a-z0-9-]{0,39}$/;
@@ -80,13 +107,26 @@ const PLATFORM_SWITCHES: Record<CronPlatform, string> = {
   slack: 'OMC_SLACK',
   webhook: 'OMC_WEBHOOK',
 };
+/** Job platform -> the notification platform ids it covers. A bot is the same chat as its webhook and shares its OMC_<ID> switch (escalation.ts:205-206). */
+const PLATFORM_TARGETS: Record<CronPlatform, readonly string[]> = {
+  telegram: ['telegram'],
+  discord: ['discord', 'discord-bot'],
+  slack: ['slack', 'slack-bot'],
+  webhook: ['webhook'],
+};
+
+/** Wake flag -> the option that carries it, for the messages. */
+const WAKE_FLAGS = { until: '--until', maxUsd: '--max-usd', maxTotalUsd: '--max-total-usd', tools: '--tools', maxTurns: '--max-turns' } as const;
+const PROMPT_EXTENSIONS = ['.md', '.txt'];
 
 type ScriptCheck = { ok: true; relPath: string; interpreter: string } | { ok: false; reason: string };
-type ScriptOutcome = { kind: 'silent' } | { kind: 'output'; text: string };
+type FileCheck = { ok: true; relPath: string } | { ok: false; reason: string };
+/** silent: nothing to send. output: text the job sends (or wakes the model with). alert: a failure, sent as it is and never wakes the model. */
+type ScriptOutcome = { kind: 'silent' } | { kind: 'output'; text: string } | { kind: 'alert'; text: string };
 
 const refuse = (message: string): CronResult => ({ exitCode: 1, message });
 
-function defaultCronEnv(): CronEnv {
+export function defaultCronEnv(): CronEnv {
   return {
     runner: defaultIntakeRunner,
     platform: process.platform,
@@ -172,29 +212,43 @@ function quoteArg(value: string, platform: NodeJS.Platform): string {
 }
 
 /**
- * The script must be a regular file, not a link, with a supported extension,
- * and its real path must be inside the real .omc/cron-scripts directory.
+ * A file of .omc/cron-scripts (`label` names it in the messages): a regular file, not a link, and its real path must be
+ * inside the real .omc/cron-scripts directory.
  */
-function checkScript(cwd: string, script: string): ScriptCheck {
-  const interpreter = INTERPRETERS[extname(script)];
-  if (!interpreter) return { ok: false, reason: `unsupported script extension "${extname(script)}": use .sh or .py` };
+function checkInScripts(cwd: string, file: string, label: string): FileCheck {
   if (!existsSync(scriptsDir(cwd))) return { ok: false, reason: 'missing .omc/cron-scripts directory' };
 
-  const abs = resolve(cwd, script);
+  const abs = resolve(cwd, file);
   let entry;
   try {
     entry = lstatSync(abs);
   } catch {
-    return { ok: false, reason: `script not found: ${script}` };
+    return { ok: false, reason: `${label} not found: ${file}` };
   }
-  if (entry.isSymbolicLink()) return { ok: false, reason: `script is a symbolic link: ${script}` };
-  if (!entry.isFile()) return { ok: false, reason: `script is not a regular file: ${script}` };
+  if (entry.isSymbolicLink()) return { ok: false, reason: `${label} is a symbolic link: ${file}` };
+  if (!entry.isFile()) return { ok: false, reason: `${label} is not a regular file: ${file}` };
 
   const realDir = realpathSync(scriptsDir(cwd));
   if (!realpathSync(abs).startsWith(realDir + sep)) {
-    return { ok: false, reason: `script must live in .omc/cron-scripts: ${script}` };
+    return { ok: false, reason: `${label} must live in .omc/cron-scripts: ${file}` };
   }
-  return { ok: true, relPath: relative(cwd, abs).split(sep).join('/'), interpreter };
+  return { ok: true, relPath: relative(cwd, abs).split(sep).join('/') };
+}
+
+/** The script must have a supported extension and pass checkInScripts. */
+function checkScript(cwd: string, script: string): ScriptCheck {
+  const interpreter = INTERPRETERS[extname(script)];
+  if (!interpreter) return { ok: false, reason: `unsupported script extension "${extname(script)}": use .sh or .py` };
+  const file = checkInScripts(cwd, script, 'script');
+  return file.ok ? { ok: true, relPath: file.relPath, interpreter } : file;
+}
+
+/** The prompt of a wake job: a .md or .txt file that passes checkInScripts. */
+function checkPromptFile(cwd: string, promptFile: string): FileCheck {
+  if (!PROMPT_EXTENSIONS.includes(extname(promptFile))) {
+    return { ok: false, reason: `unsupported prompt file extension "${extname(promptFile)}": use .md or .txt` };
+  }
+  return checkInScripts(cwd, promptFile, 'prompt file');
 }
 
 /** Rewrite the user's crontab through the runner. Refuses when the table cannot be read. */
@@ -242,7 +296,7 @@ function executeScript(cwd: string, job: CronJob, script: { relPath: string; int
   });
   const stderrTail = (child.stderr ?? '').trim().slice(-MAX_STDERR_CHARS);
   const alert = (headline: string): ScriptOutcome => ({
-    kind: 'output',
+    kind: 'alert',
     text: stderrTail ? `${headline}\n${stderrTail}` : headline,
   });
 
@@ -268,8 +322,11 @@ function executeScript(cwd: string, job: CronJob, script: { relPath: string; int
   return { kind: 'output', text: truncateUtf8(stdout, MAX_OUTPUT_BYTES) };
 }
 
-/** Send through notify with exactly the job's platforms switched on. */
-async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<boolean> {
+/**
+ * Send through notify with exactly the job's platforms switched on; no other platform, adapter included, gets the output.
+ * Returns the job's platforms that did not confirm delivery; an empty list means every one of them did.
+ */
+async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<CronPlatform[]> {
   const saved = new Map<string, string | undefined>();
   for (const [platform, switchName] of Object.entries(PLATFORM_SWITCHES)) {
     saved.set(switchName, process.env[switchName]);
@@ -286,8 +343,13 @@ async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<b
       cronOutput: text,
       tmuxPaneId: '',
       tmuxSession: '',
+      platforms: job.platforms.flatMap((platform) => PLATFORM_TARGETS[platform]),
     });
-    return result?.anySuccess === true;
+    // A platform is delivered when every variant it dispatched confirmed; a variant that was not dispatched is not counted.
+    return job.platforms.filter((platform) => {
+      const sent = result?.results.filter((r) => PLATFORM_TARGETS[platform].includes(r.platform)) ?? [];
+      return sent.length === 0 || sent.some((r) => !r.success);
+    });
   } finally {
     for (const [switchName, value] of saved) {
       if (value === undefined) delete process.env[switchName];
@@ -332,6 +394,8 @@ export function addCronJob(options: AddCronOptions, overrides: Partial<CronEnv> 
 
   const script = checkScript(cwd, options.script);
   if (!script.ok) return refuse(`job ${name} not registered: ${script.reason}`);
+  const wake = planWake(cwd, options);
+  if (!wake.ok) return refuse(`job ${name} not registered: ${wake.reason}`);
   if (!env.cliPath) return refuse('cannot determine the omc CLI path for the scheduler entry');
 
   for (const [label, value] of [
@@ -364,8 +428,42 @@ export function addCronJob(options: AddCronOptions, overrides: Partial<CronEnv> 
   if (error) return refuse(`job ${name} not registered: ${error}`);
 
   const job: CronJob = { name, cron: expr, script: script.relPath, deliver, platforms: platforms as CronPlatform[], timeoutSec };
+  if (wake.wake) job.wake = wake.wake;
   writeJobs(cwd, [...jobs, job]);
   return { exitCode: 0, message: `job ${name} registered (${plan.platform === 'cron' ? plan.crontabLine : `scheduled task ${taskName(name, cwd)}`})` };
+}
+
+/**
+ * The wake object of a job added with --prompt-file. Without --prompt-file no wake flag may be given, so a job without a model
+ * is written exactly as before.
+ */
+function planWake(cwd: string, options: AddCronOptions): { ok: true; wake?: CronWake } | { ok: false; reason: string } {
+  const given = (Object.keys(WAKE_FLAGS) as Array<keyof typeof WAKE_FLAGS>).filter((key) => options[key] !== undefined);
+  if (options.promptFile === undefined) {
+    return given.length === 0
+      ? { ok: true }
+      : { ok: false, reason: `${given.map((key) => WAKE_FLAGS[key]).join(', ')} need --prompt-file` };
+  }
+  for (const key of ['until', 'maxUsd', 'maxTotalUsd'] as const) {
+    if (options[key] === undefined) return { ok: false, reason: `${WAKE_FLAGS[key]} is required with --prompt-file` };
+  }
+  const promptFile = checkPromptFile(cwd, options.promptFile);
+  if (!promptFile.ok) return promptFile;
+  const claude = resolveWakeClaude();
+  if (!claude) return { ok: false, reason: 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)' };
+  const until = Date.parse(options.until ?? '');
+  if (!Number.isFinite(until)) return { ok: false, reason: `--until is not a date: ${options.until}` };
+  const checked = checkWake({
+    id: randomBytes(8).toString('hex'),
+    promptFile: promptFile.relPath,
+    until: new Date(until).toISOString(),
+    maxUsd: options.maxUsd,
+    maxTotalUsd: options.maxTotalUsd,
+    tools: options.tools ?? [...WAKE_TOOLS],
+    maxTurns: options.maxTurns ?? WAKE_DEFAULT_MAX_TURNS,
+    claude,
+  });
+  return checked.ok ? { ok: true, wake: checked.wake } : { ok: false, reason: checked.reason };
 }
 
 function createScheduledTask(env: CronEnv, cwd: string, args: string[]): string | undefined {
@@ -416,20 +514,103 @@ export async function runCronJob(options: { cwd: string; name: string }): Promis
   const cwd = resolve(options.cwd);
   const job = readJobs(cwd).find((entry) => entry.name === options.name);
   if (!job) return refuse(`no such cron job: ${options.name}`);
+  if (job.wake !== undefined) {
+    const wake = checkWake(job.wake);
+    if (!wake.ok) return refuse(`job ${job.name} not run: ${wake.reason}`);
+    return runWakeJob(cwd, job, wake.wake);
+  }
   const script = checkScript(cwd, job.script);
   if (!script.ok) return refuse(`job ${job.name} not run: ${script.reason}`);
 
   const outcome = executeScript(cwd, job, script);
   if (outcome.kind === 'silent') return { exitCode: 0, message: '' };
+  return deliverOutcome(job, cwd, outcome.text);
+}
 
+/**
+ * Sends a job's text: to the local file, or to the notification platforms of the job. Notify is delivered only when every platform
+ * of the job confirmed it. The run is not retried, so the platforms that did confirm are not sent again.
+ */
+async function deliverOutcome(job: CronJob, cwd: string, text: string): Promise<CronResult> {
   if (job.deliver === 'local') {
-    saveLastOutput(cwd, job.name, outcome.text);
+    saveLastOutput(cwd, job.name, text);
     return { exitCode: 0, message: '' };
   }
-  if (await deliverNotify(job, cwd, outcome.text)) return { exitCode: 0, message: '' };
+  const undelivered = await deliverNotify(job, cwd, text);
+  if (undelivered.length === 0) return { exitCode: 0, message: '' };
 
-  const file = saveLastOutput(cwd, job.name, outcome.text);
-  return refuse(`cron ${job.name}: no notification platform delivered; output saved to ${file}`);
+  const file = saveLastOutput(cwd, job.name, text);
+  return refuse(`cron ${job.name}: not delivered to ${undelivered.join(', ')}; output saved to ${file}`);
+}
+
+/**
+ * A run of a job with a wake object. Past `until` nothing runs, not even the script. One run at a time per job: a run that finds
+ * the lock held does nothing. The script output wakes the model unless it is empty or the total budget is spent; a failed call
+ * or a failed script is sent as an alert, and the model is not woken for an alert.
+ */
+async function runWakeJob(cwd: string, job: CronJob, wake: CronWake): Promise<CronResult> {
+  if (Date.parse(wake.until) <= Date.now()) return { exitCode: 0, message: '' };
+  const ledger = join(cronDir(cwd), `${job.name}.runs.jsonl`);
+  const release = takeWakeLock(ledger);
+  if (!release) return { exitCode: 0, message: '' };
+  try {
+    const spent = wakeSpentUsd(ledger, wake.id);
+    if (!spent.ok) return refuse(`job ${job.name} not run: ${spent.reason}`);
+    const script = checkScript(cwd, job.script);
+    if (!script.ok) return refuse(`job ${job.name} not run: ${script.reason}`);
+    const promptFile = checkPromptFile(cwd, wake.promptFile);
+    if (!promptFile.ok) return refuse(`job ${job.name} not run: ${promptFile.reason}`);
+    let prompt: string;
+    try {
+      prompt = readFileSync(resolve(cwd, promptFile.relPath), 'utf8');
+    } catch (error) {
+      return refuse(`job ${job.name} not run: cannot read the prompt file: ${(error as Error).message}`);
+    }
+
+    const outcome = executeScript(cwd, job, script);
+    if (outcome.kind === 'silent') return { exitCode: 0, message: '' };
+    if (outcome.kind === 'alert') return deliverOutcome(job, cwd, outcome.text);
+    if (overBudget(spent.spent, wake.maxUsd, wake.maxTotalUsd)) {
+      return deliverOutcome(job, cwd, `cron ${job.name}: model not woken, the total budget of $${wake.maxTotalUsd} would be exceeded (spent $${spent.spent.toFixed(4)}); the script output was not sent`);
+    }
+    return await wakeModelOnce(cwd, job, wake, ledger, prompt, outcome.text);
+  } finally {
+    release();
+  }
+}
+
+/**
+ * One model call, booked in the cost ledger: `started` (reserving maxUsd) before the call, `done` with the reported cost after it.
+ * A failed call is sent as an alert.
+ */
+async function wakeModelOnce(cwd: string, job: CronJob, wake: CronWake, ledger: string, prompt: string, output: string): Promise<CronResult> {
+  const run = randomBytes(8).toString('hex');
+  try {
+    const started: WakeLedgerRow = { event: 'started', job: wake.id, run, maxUsd: wake.maxUsd, at: new Date().toISOString() };
+    appendWakeRow(ledger, started);
+  } catch (error) {
+    return refuse(`job ${job.name} not run: cannot write the cost ledger ${ledger}: ${(error as Error).message}`);
+  }
+
+  const reply = await callWake(wake, wakeInput(prompt, output), cwd);
+  const done: WakeLedgerRow = {
+    event: 'done',
+    job: wake.id,
+    run,
+    ...(reply.totalCostUsd === undefined ? {} : { total_cost_usd: reply.totalCostUsd }),
+    at: new Date().toISOString(),
+  };
+  let ledgerError: string | undefined;
+  try {
+    appendWakeRow(ledger, done);
+  } catch (error) {
+    ledgerError = (error as Error).message;
+  }
+
+  const delivered = await deliverOutcome(job, cwd, reply.ok ? reply.text : `cron ${job.name} failed (${reply.reason})`);
+  if (ledgerError === undefined) return delivered;
+  const note = `cron ${job.name}: cost ledger not updated (${ledgerError}); this run stays counted at $${wake.maxUsd}`;
+  return refuse(delivered.exitCode === 0 ? note : `${delivered.message}\n${note}`);
 }
 
 function report(result: CronResult): void {
@@ -440,9 +621,14 @@ function report(result: CronResult): void {
   process.exitCode = result.exitCode;
 }
 
+/** A numeric option as typed; NaN for text that is not a number, which `add` refuses. */
+function optionalNumber(value: string | undefined): number | undefined {
+  return value === undefined ? undefined : Number(value);
+}
+
 export function cronCommand(): Command {
   const cmd = new Command('cron');
-  cmd.description('Scheduled scripts without a model: run a bash or python script from .omc/cron-scripts on a host schedule and send its output to the notification channel');
+  cmd.description('Scheduled scripts: run a bash or python script from .omc/cron-scripts on a host schedule and send its output to the notification channel, optionally waking a read-only model with it');
 
   cmd
     .command('add')
@@ -453,8 +639,28 @@ export function cronCommand(): Command {
     .option('--deliver <mode>', 'where the output goes: notify or local', 'notify')
     .option('--platform <list>', 'comma-separated platforms for deliver notify: telegram, discord, slack, webhook')
     .option('--timeout <seconds>', 'time limit for one run', String(DEFAULT_TIMEOUT_SEC))
+    .option('--prompt-file <path>', 'wake a read-only model with this prompt (.md or .txt inside .omc/cron-scripts) when the script prints output')
+    .option('--until <iso>', 'with --prompt-file: the job runs nothing from this time on (ISO 8601, e.g. 2027-01-31T00:00:00+01:00)')
+    .option('--max-usd <n>', 'with --prompt-file: budget of one model call, in USD')
+    .option('--max-total-usd <n>', 'with --prompt-file: budget of all model calls of the job, in USD')
+    .option('--tools <list>', `with --prompt-file: comma-separated subset of ${WAKE_TOOLS.join(', ')} (default all)`)
+    .option('--max-turns <n>', `with --prompt-file: turns of one model call (default ${WAKE_DEFAULT_MAX_TURNS})`)
     .option('--cwd <dir>', 'project directory (defaults to the working directory)')
-    .action((options: { name: string; cron: string; script: string; deliver: string; platform?: string; timeout: string; cwd?: string }) => {
+    .action((options: {
+      name: string;
+      cron: string;
+      script: string;
+      deliver: string;
+      platform?: string;
+      timeout: string;
+      promptFile?: string;
+      until?: string;
+      maxUsd?: string;
+      maxTotalUsd?: string;
+      tools?: string;
+      maxTurns?: string;
+      cwd?: string;
+    }) => {
       report(addCronJob({
         cwd: resolve(options.cwd ?? process.cwd()),
         name: options.name,
@@ -463,6 +669,12 @@ export function cronCommand(): Command {
         deliver: options.deliver as CronDelivery,
         platforms: options.platform ? options.platform.split(',').map((p) => p.trim()).filter(Boolean) : [],
         timeoutSec: Number(options.timeout),
+        promptFile: options.promptFile,
+        until: options.until,
+        maxUsd: optionalNumber(options.maxUsd),
+        maxTotalUsd: optionalNumber(options.maxTotalUsd),
+        tools: options.tools?.split(',').map((tool) => tool.trim()),
+        maxTurns: optionalNumber(options.maxTurns),
       }));
     });
 

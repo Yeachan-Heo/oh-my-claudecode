@@ -81,6 +81,8 @@ The validator refuses: a condition over 4000 characters; a missing label (Outcom
 
 Fix every error and run the validator again. Keep `<TODO: …>` markers when the missing fact is real. Report warnings to the user; they do not block the hand-off.
 
+If `omc` is not found, the validator was not run: say so, and hand off under "Needs clarification" with no `/goal` line.
+
 ## Step 6 — hand off
 
 If the validator passes with no unresolved `<TODO: …>`, print, and nothing else:

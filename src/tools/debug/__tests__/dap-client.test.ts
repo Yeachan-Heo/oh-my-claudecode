@@ -340,12 +340,10 @@ describe('DAP client over stdio', () => {
     await expect(client.request('initialize', {})).rejects.toThrow(/exited \(code 3\).*missing module/);
   });
 
-  it('reports a stdio adapter that could not start', async () => {
-    const client = await spawnDapClient({ name: 'unstartable', command: work, args: [], cwd: work, connectMode: 'stdio' });
-    clients.push(client);
-
-    await expect(client.request('initialize', {})).rejects.toThrow(/could not start/);
-    expect(client.isClosed).toBe(true);
+  it('rejects a stdio adapter that could not start, with the spawn reason', async () => {
+    await expect(
+      spawnDapClient({ name: 'unstartable', command: work, args: [], cwd: work, connectMode: 'stdio' }),
+    ).rejects.toThrow(/is not running: it did not start \(spawn .+ E[A-Z]+\)/);
   });
 
   it('closes a connection when the adapter exits but a descendant keeps stdout open', async () => {
@@ -951,4 +949,36 @@ describe.skipIf(process.platform === 'win32')('DAP client over a socket', () => 
     expect(() => process.kill(pid, 0)).toThrow();
     expect(socketDirs().filter((name) => !before.includes(name))).toEqual([]);
   });
+});
+
+describe('DAP client when the adapter cannot start', () => {
+  it.each(['stdio', 'tcp', 'socket'] as const)(
+    'rejects a %s adapter whose working directory does not exist, with the spawn reason',
+    async (connectMode) => {
+      await expect(
+        spawnDapClient({
+          name: 'missing-cwd',
+          command: process.execPath,
+          args: [fakePath],
+          cwd: join(work, 'no-such-directory'),
+          connectMode,
+        }),
+      ).rejects.toThrow(/is not running: it did not start \(spawn .+ ENOENT\)/);
+    },
+  );
+
+  it.each(['stdio', 'tcp', 'socket'] as const)(
+    'rejects a %s adapter whose program does not exist, with the spawn reason',
+    async (connectMode) => {
+      await expect(
+        spawnDapClient({
+          name: 'missing-program',
+          command: join(work, 'no-such-program'),
+          args: [fakePath],
+          cwd: work,
+          connectMode,
+        }),
+      ).rejects.toThrow(/is not running: it did not start \(spawn .+ ENOENT\)/);
+    },
+  );
 });

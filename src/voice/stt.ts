@@ -9,8 +9,9 @@
  */
 
 import { spawn } from "child_process";
-import { readFileSync } from "fs";
-import { basename } from "path";
+import { accessSync, closeSync, constants as fsConstants, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "fs";
+import { tmpdir } from "os";
+import { basename, delimiter, extname, join } from "path";
 import { killProcessTreeSync } from "../platform/process-utils.js";
 import { validateServiceUrl } from "../utils/ssrf-guard.js";
 import { engineEnv, splitArgv } from "./tts.js";
@@ -24,11 +25,13 @@ export interface TranscribeOptions {
 export interface Transcript {
   /** Empty when nothing was said or the recognizer produced a silence phrase. */
   text: string;
+  /** Set when the transcript file was over the output limit: `text` holds only its first part. */
+  truncated?: true;
 }
 
 export const TRANSCRIBE_TIMEOUT_MS = 60_000;
 
-/** Largest recognizer output, in bytes, that is kept; a recognizer that prints more is stopped. */
+/** Largest recognizer output, in bytes, that is kept: stdout is stopped beyond it, and a transcript file is cut to it. */
 const STT_OUTPUT_MAX_BYTES = 64 * 1024;
 /** Largest endpoint response, in bytes, that is read. */
 const STT_RESPONSE_MAX_BYTES = 256 * 1024;
@@ -76,12 +79,182 @@ export async function transcribe(audioPath: string, options: TranscribeOptions =
   throw new Error("no speech recognizer: set OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL");
 }
 
-function runCommand(cmd: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string> {
+/**
+ * Local recognizers, tried in this order when OMC_VOICE_STT_CMD and OMC_VOICE_STT_URL are both unset. Each one runs in
+ * an empty scratch directory with argv (no shell), writes `<file stem>.txt` into that directory, and its transcript is
+ * read from there. A recognizer is used only when it is on the PATH. The first run of whisper downloads its default model.
+ */
+const LOCAL_RECOGNIZERS: ReadonlyArray<{ name: string; argv: (audioPath: string, outDir: string) => string[] }> = [
+  {
+    name: "parakeet-mlx",
+    argv: (audioPath, outDir) => [audioPath, "--output-format", "txt", "--output-dir", outDir],
+  },
+  {
+    name: "whisper",
+    argv: (audioPath, outDir) => [audioPath, "--output_format", "txt", "--output_dir", outDir],
+  },
+];
+
+/** The PATH of `env`, whatever the case of its key (Windows keys are often `Path`). */
+function pathValue(env: NodeJS.ProcessEnv): string {
+  const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH");
+  return key === undefined ? "" : (env[key] ?? "");
+}
+
+/**
+ * The file names an executable `name` may have. On Windows the PATHEXT extensions that spawn can run directly (.com and
+ * .exe) are tried; a .cmd or .bat wrapper is not, since it needs a shell.
+ */
+function executableNames(name: string, env: NodeJS.ProcessEnv): string[] {
+  if (process.platform !== "win32") return [name];
+  const extensions = (env.PATHEXT ?? ".COM;.EXE").split(";").map((ext) => ext.toLowerCase());
+  return [name, ...[".com", ".exe"].filter((ext) => extensions.includes(ext)).map((ext) => `${name}${ext}`)];
+}
+
+/** The first executable file called `name` on the PATH of `env`, or undefined. */
+function findExecutable(name: string, env: NodeJS.ProcessEnv): string | undefined {
+  for (const dir of pathValue(env).split(delimiter)) {
+    if (!dir) continue;
+    for (const fileName of executableNames(name, env)) {
+      const candidate = join(dir, fileName);
+      try {
+        if (statSync(candidate).isFile()) {
+          accessSync(candidate, fsConstants.X_OK);
+          return candidate;
+        }
+      } catch {
+        // Not this file: try the next one.
+      }
+    }
+  }
+  return undefined;
+}
+
+export interface QueueOptions extends TranscribeOptions {
+  /** Files over this many bytes are refused before any recognizer runs. */
+  maxBytes?: number;
+  /** Epoch milliseconds: no recognizer starts after it, and a running one is stopped at it. */
+  deadlineAt?: number;
+  /** The clock of the deadline, in epoch milliseconds. Tests inject one; the default is Date.now. */
+  now?: () => number;
+}
+
+/**
+ * Transcribe one file with the first recognizer that produces text: the configured one (OMC_VOICE_STT_CMD or
+ * OMC_VOICE_STT_URL) first, then the local recognizers found on the PATH. A recognizer that fails or prints no text
+ * hands the file to the next one; the deadline ends the queue. Returns empty text only when every recognizer returned
+ * empty; otherwise throws with every failure.
+ */
+export async function transcribeQueued(audioPath: string, options: QueueOptions = {}): Promise<Transcript> {
+  const env = options.env ?? process.env;
+  const maxBytes = options.maxBytes ?? Number.POSITIVE_INFINITY;
+  const now = options.now ?? Date.now;
+  const deadlineAt = options.deadlineAt ?? now() + TRANSCRIBE_TIMEOUT_MS;
+  if (statSync(audioPath).size > maxBytes) throw new Error("file is larger than OMC_MEDIA_MAX_BYTES");
+
+  const lang = options.lang ?? (env.OMC_VOICE_LANG?.trim() || "en");
+  const attempts: Array<(timeoutMs: number) => Promise<Transcript>> = [];
+  if (sttCommand(env) || sttUrl(env)) {
+    attempts.push((timeoutMs) => transcribe(audioPath, { ...options, env, lang, timeoutMs }));
+  }
+  for (const recognizer of LOCAL_RECOGNIZERS) {
+    const bin = findExecutable(recognizer.name, env);
+    if (bin) attempts.push((timeoutMs) => runLocal(bin, recognizer, audioPath, env, timeoutMs));
+  }
+  if (attempts.length === 0) {
+    throw new Error("no speech recognizer: set OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL, or install parakeet-mlx or whisper");
+  }
+
+  // An empty transcript is a failed attempt: the next recognizer gets the file. Empty text is returned only when every
+  // attempt came back empty.
+  const failures: string[] = [];
+  let empty = 0;
+  for (const attempt of attempts) {
+    const remaining = deadlineAt - now();
+    if (remaining <= 0) {
+      failures.push("deadline reached");
+      break;
+    }
+    try {
+      const transcript = await attempt(remaining);
+      if (transcript.text !== "") return transcript;
+      empty += 1;
+      failures.push("a speech recognizer returned no text");
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (empty === attempts.length) return { text: "" };
+  throw new Error(failures.join("; "));
+}
+
+/** The first STT_OUTPUT_MAX_BYTES bytes of a transcript file, cut back to a whole UTF-8 character. The rest is not read. */
+function readTranscript(file: string, size: number): Transcript {
+  const length = Math.min(size, STT_OUTPUT_MAX_BYTES);
+  const buffer = Buffer.alloc(length);
+  const fd = openSync(file, "r");
+  try {
+    let filled = 0;
+    while (filled < length) {
+      const read = readSync(fd, buffer, filled, length - filled, filled);
+      if (read === 0) break;
+      filled += read;
+    }
+    const text = dropSilence(wholeUtf8(buffer.subarray(0, filled)).toString("utf8"));
+    return size > STT_OUTPUT_MAX_BYTES ? { text, truncated: true } : { text };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The bytes without an incomplete character at the end, so a cut never leaves a broken UTF-8 sequence. */
+function wholeUtf8(bytes: Buffer): Buffer {
+  for (let i = bytes.length - 1; i >= Math.max(0, bytes.length - 4); i -= 1) {
+    if ((bytes[i] & 0xc0) === 0x80) continue; // a continuation byte: the lead byte is before it
+    const width = bytes[i] >= 0xf0 ? 4 : bytes[i] >= 0xe0 ? 3 : bytes[i] >= 0xc0 ? 2 : 1;
+    return bytes.length - i >= width ? bytes : bytes.subarray(0, i);
+  }
+  return bytes;
+}
+
+/** One local recognizer on one file: it runs in an empty scratch directory, and its transcript is the file it writes there. */
+async function runLocal(
+  bin: string,
+  recognizer: (typeof LOCAL_RECOGNIZERS)[number],
+  audioPath: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<Transcript> {
+  const outDir = mkdtempSync(join(tmpdir(), "omc-stt-"));
+  try {
+    await runCommand(bin, recognizer.argv(audioPath, outDir), engineEnv(env), timeoutMs, outDir);
+    const transcript = join(outDir, `${basename(audioPath, extname(audioPath))}.txt`);
+    let size: number;
+    try {
+      size = statSync(transcript).size;
+    } catch {
+      throw new Error(`speech recognizer ${recognizer.name} wrote no transcript`);
+    }
+    return readTranscript(transcript, size);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
+/** With `outputDir` the recognizer writes its transcript there: it runs in that directory, and its stdout is not read. */
+function runCommand(
+  cmd: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  outputDir?: string,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     // On POSIX the recognizer leads its own process group, so a stop signals every process it started.
     const child = spawn(cmd, args, {
       env,
-      stdio: ["ignore", "pipe", "ignore"],
+      cwd: outputDir,
+      stdio: ["ignore", outputDir === undefined ? "pipe" : "ignore", "ignore"],
       windowsHide: true,
       detached: process.platform !== "win32",
     });
@@ -90,7 +263,7 @@ function runCommand(cmd: string, args: string[], env: NodeJS.ProcessEnv, timeout
     let settled = false;
     const stop = () => {
       if (child.pid !== undefined) killProcessTreeSync(child.pid, "SIGKILL");
-      child.stdout.destroy();
+      child.stdout?.destroy();
     };
     const finish = (error: Error | null, value?: string) => {
       if (settled) return;
@@ -103,7 +276,7 @@ function runCommand(cmd: string, args: string[], env: NodeJS.ProcessEnv, timeout
       stop();
       finish(new Error(`speech recognizer ${cmd} passed the time limit of ${timeoutMs} ms`));
     }, timeoutMs);
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdout?.on("data", (chunk: Buffer) => {
       size += chunk.length;
       if (size > STT_OUTPUT_MAX_BYTES) {
         stop();

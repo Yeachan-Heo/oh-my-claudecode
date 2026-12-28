@@ -87,13 +87,16 @@ vi.mock('../tmux-session.js', async importOriginal => ({
   workerPaneBelongsToProviderTarget: mocks.workerPaneBelongsToProviderTarget,
 }));
 
-vi.mock('../model-contract.js', () => ({
+vi.mock('../model-contract.js', async (importOriginal) => ({
+  assertSandboxAllowsWorktreeFlow: vi.fn(),
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   getContract: modelContractMocks.getContract,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
+  hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
   isPromptModeAgent: modelContractMocks.isPromptModeAgent,
   getPromptModeArgs: modelContractMocks.getPromptModeArgs,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
@@ -113,16 +116,18 @@ vi.mock('../mcp-comm.js', () => ({
 
 /**
  * Removes a test home. Team state under it holds read-only guard directories, so each team state root goes through
- * removeTeamStateTree, the same removal the team shutdown uses, which makes them writable first.
+ * removeTeamStateTree, the same removal the team shutdown uses, which makes them writable first. startTeamV2 appends its start
+ * event without waiting for it, so a file can appear during the removal: it is retried, as in removeWithPushGuards.
  */
 async function removeHome(home: string): Promise<void> {
+  const removeTree = (path: string) => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   const teamsRoot = join(home, '.omc', 'state', 'team');
   if (existsSync(teamsRoot)) {
     for (const team of readdirSync(teamsRoot)) {
-      await removeTeamStateTree(join(teamsRoot, team));
+      await removeTeamStateTree(join(teamsRoot, team), removeTree);
     }
   }
-  await rm(home, { recursive: true, force: true });
+  await removeTree(home);
 }
 
 describe('runtime-v2 Gemini preflight routing', () => {

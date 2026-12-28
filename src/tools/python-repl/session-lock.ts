@@ -377,9 +377,10 @@ export class SessionLock {
    * Blocks until lock is acquired or timeout is reached.
    *
    * @param timeout - Maximum time to wait in milliseconds
+   * @param signal - Ends the wait early; the lock is then not held and the call throws LockError
    * @throws LockTimeoutError if lock cannot be acquired within timeout
    */
-  async acquire(timeout: number = DEFAULT_ACQUIRE_TIMEOUT_MS): Promise<void> {
+  async acquire(timeout: number = DEFAULT_ACQUIRE_TIMEOUT_MS, signal?: AbortSignal): Promise<void> {
     if (this.held) {
       throw new LockError('Lock already held by this instance');
     }
@@ -388,6 +389,7 @@ export class SessionLock {
     let lastHolder: LockInfo | undefined;
 
     while (Date.now() - startTime < timeout) {
+      if (signal?.aborted) throw new LockError('Lock wait cancelled');
       const result = await this.tryAcquire();
 
       if (result.acquired) {

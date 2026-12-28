@@ -17,7 +17,7 @@ import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
-import { getOmcToolsServerForWorkingDirectory, getOmcToolNames } from './mcp/omc-tools-server.js';
+import { getOmcToolsServerForWorkingDirectory, getPreApprovableOmcToolNames } from './mcp/omc-tools-server.js';
 import { createMagicKeywordProcessor, detectMagicKeywords } from './features/magic-keywords.js';
 import { continuationSystemPromptAddition } from './features/continuation-enforcement.js';
 import { appendSkininthegamebrosGuidance } from './agents/skininthegamebros-guidance.js';
@@ -27,12 +27,13 @@ import {
   type BackgroundTaskManager,
   type TaskExecutionDecision
 } from './features/background-tasks.js';
+import { getSecurityConfig } from './lib/security-config.js';
 import type { PluginConfig, SessionState } from './shared/types.js';
 
 export { loadConfig, getAgentDefinitions, omcSystemPrompt };
 export { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
 export { lspTools, astTools, allCustomTools } from './tools/index.js';
-export { omcToolsServer, omcToolNames, getOmcToolNames } from './mcp/omc-tools-server.js';
+export { createOmcToolsServer, omcToolsServer, omcToolNames, getOmcToolNames } from './mcp/omc-tools-server.js';
 export { createMagicKeywordProcessor, detectMagicKeywords } from './features/magic-keywords.js';
 export {
   createBackgroundTaskManager,
@@ -340,11 +341,13 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   // Get agent definitions
   const agents = getAgentDefinitions({ config });
 
-  // Build MCP servers configuration
+  // Build MCP servers configuration. disableRemoteMcp takes Exa and Context7 out, and with them their allowedTools entries.
+  // The switch is read for this session's directory, so a project's own config can set it too.
+  const remoteMcpDisabled = getSecurityConfig(workingDirectory).disableRemoteMcp;
   const externalMcpServers = getDefaultMcpServers({
     exaApiKey: config.mcpServers?.exa?.apiKey,
-    enableExa: config.mcpServers?.exa?.enabled,
-    enableContext7: config.mcpServers?.context7?.enabled
+    enableExa: remoteMcpDisabled ? false : config.mcpServers?.exa?.enabled,
+    enableContext7: remoteMcpDisabled ? false : config.mcpServers?.context7?.enabled
   });
 
   // Build allowed tools list
@@ -370,8 +373,9 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   }
 
   // Add OMC custom tools in MCP format (LSP, AST, python_repl). The desktop tools are left out: desktop_act clicks and types,
-  // so a session does not pre-approve it, even with OMC_DESKTOP=1.
-  const omcTools = getOmcToolNames({
+  // so a session does not pre-approve it, even with OMC_DESKTOP=1. Tools the host must confirm on every call (the external
+  // memory forget, memory_feedback) are left out for the same reason.
+  const omcTools = getPreApprovableOmcToolNames({
     includeLsp: config.features?.lspTools !== false,
     includeAst: config.features?.astTools !== false,
     includePython: true,

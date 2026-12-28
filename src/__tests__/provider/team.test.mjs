@@ -144,6 +144,15 @@ describe.skipIf(process.platform === 'win32')('provider team wrapper', () => {
     expect(names.filter((n) => n === 'OMC_PROVIDER_PROFILE').length).toBe(1);
   });
 
+  it('forwards OMC_KIRO to the panes only when the leader has it, so a Kiro profile loads there', () => {
+    const f = fixture();
+    const on = f.run({ OMC_KIRO: '1' });
+    expect(on.status, on.stderr).toBe(0);
+    expect(variable(on, 'OMC_TEAM_WORKER_ENV_PASSTHROUGH').split('=')[1].split(',')).toContain('OMC_KIRO');
+    const off = f.run({ OMC_KIRO: '' });
+    expect(variable(off, 'OMC_TEAM_WORKER_ENV_PASSTHROUGH').split('=')[1].split(',')).not.toContain('OMC_KIRO');
+  });
+
   it('an env key source (apiKey.env) is forwarded to the worker panes by name, so the provider role can read the key; a file key source adds no name', () => {
     const f = fixture({ apiKey: { env: 'ACME_API_KEY' } });
     const r = f.run({ ACME_API_KEY: 'not-printed-key-0123456789', OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'OMC_OTHER' });

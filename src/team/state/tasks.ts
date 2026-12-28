@@ -35,6 +35,9 @@ const logEventAppendFailure = createSwallowedErrorLogger(
 const logCompletionMarkerFailure = createSwallowedErrorLogger(
   'team.state.tasks transitionTaskStatus completion marker failed',
 );
+const logTrackRecordFailure = createSwallowedErrorLogger(
+  'team.state.tasks transitionTaskStatus track record failed',
+);
 
 /** Lease window granted by claim, renewal, and recovery adoption. */
 export const TASK_CLAIM_LEASE_MS = 15 * 60 * 1000;
@@ -194,6 +197,8 @@ interface ClaimTaskDeps extends TaskReadDeps {
   isClaimFenced?: () => Promise<boolean>;
   /** Re-checked under the claim lock on the locked task read; false refuses the claim. */
   claimGate?: (task: TeamTaskV2) => Promise<boolean>;
+  /** Lease window for claim and renewal; defaults to taskLeaseMs(). */
+  leaseMs?: number;
 }
 
 export async function claimTask(
@@ -253,7 +258,7 @@ export async function claimTask(
       claim: {
         owner: workerName,
         token: claimToken,
-        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
+        leased_until: new Date(Date.now() + (deps.leaseMs ?? taskLeaseMs())).toISOString(),
         ...(deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}),
       },
       version: v.version + 1,
@@ -284,17 +289,15 @@ function extractDelegationComplianceEvidence(
     }
   }
 
-  if (plan.skip_allowed_reason_required === true) {
-    const skipMatch = result.match(/^\s*Subagent skip reason:\s*(.+)$/im);
-    if (skipMatch?.[1]?.trim()) {
-      return { status: 'skipped', source: 'terminal_result', detail: skipMatch[1].trim(), recorded_at: new Date().toISOString() };
-    }
+  const skipMatch = result.match(/^\s*Subagent skip reason:\s*(.+)$/im);
+  if (skipMatch?.[1]?.trim()) {
+    return { status: 'skipped', source: 'terminal_result', detail: skipMatch[1].trim(), recorded_at: new Date().toISOString() };
   }
 
   return null;
 }
 
-function requiresDelegationComplianceEvidence(task: TeamTaskV2): boolean {
+export function requiresDelegationComplianceEvidence(task: Pick<TeamTaskV2, 'delegation'>): boolean {
   const plan = task.delegation;
   return !!plan && (plan.mode === 'auto' || plan.mode === 'required' || plan.required_parallel_probe === true);
 }
@@ -329,6 +332,8 @@ interface TransitionDeps extends ClaimTaskDeps {
     cwd: string,
   ) => Promise<unknown>;
   markTaskCompleted: (teamName: string, taskId: string, cwd: string) => Promise<void>;
+  /** Records a terminal outcome for the task owner; failures are logged, never block the transition. */
+  recordOutcome: (outcome: { owner: string; outcome: 'completed' | 'failed'; durationMs: number }) => Promise<void>;
   /** Metadata a completion records: the owner's worktree HEAD, which a stacked dependent starts from. */
   completionMetadata?: (ownerName: string) => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
 }
@@ -382,6 +387,17 @@ export async function transitionTaskStatus(
         ? extractEscalationLane(terminalData?.error)
         : undefined;
 
+    const metadata = { ...(v.metadata ?? {}), ...terminalData?.metadata };
+    if (to === 'completed' && deps.completionMetadata) {
+      // This completion's worktree record is authoritative: a reclaimed task must
+      // not keep a stale completion commit or refusal from an earlier completion.
+      delete metadata.worktree_completion_commit;
+      delete metadata.worktree_completion_refusal;
+    }
+    if (completion) Object.assign(metadata, completion);
+    const writesMetadata = terminalData?.metadata !== undefined || completion !== undefined
+      || (to === 'completed' && deps.completionMetadata && v.metadata !== undefined);
+
     const updated: TeamTaskV2 = {
       ...v,
       status: to,
@@ -393,9 +409,7 @@ export async function transitionTaskStatus(
       claim: undefined,
       last_claim_launch_attempt_id: v.claim.launch_attempt_id,
       version: v.version + 1,
-      ...(terminalData?.metadata || completion
-        ? { metadata: { ...(v.metadata ?? {}), ...terminalData?.metadata, ...completion } }
-        : {}),
+      ...(writesMetadata ? { metadata } : {}),
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
 
@@ -419,11 +433,25 @@ export async function transitionTaskStatus(
       logEventAppendFailure(error);
     }
 
-    return { ok: true as const, task: updated, eventAppended };
+    return { ok: true as const, task: updated, eventAppended, owner: v.owner };
   });
 
   if (!lock.ok) return { ok: false, error: 'claim_conflict' };
   if (!lock.value.ok) return lock.value;
+
+  // Outside the claim lock: the optional track record never extends the task transition.
+  if (to === 'completed' || to === 'failed') {
+    const durationMs = Date.now() - Date.parse(lock.value.task.created_at);
+    try {
+      await deps.recordOutcome({
+        owner: lock.value.owner,
+        outcome: to,
+        durationMs: Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0,
+      });
+    } catch (error) {
+      logTrackRecordFailure(error);
+    }
+  }
 
   if (to === 'completed' && lock.value.eventAppended) {
     try {
@@ -515,7 +543,7 @@ export async function renewTaskClaim(
       ...v,
       claim: {
         ...v.claim,
-        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
+        leased_until: new Date(Date.now() + (deps.leaseMs ?? taskLeaseMs())).toISOString(),
       },
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));

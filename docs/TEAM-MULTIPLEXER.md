@@ -1,20 +1,68 @@
-# Team Multiplexer Backend (tmux / Herdr)
+# Team Multiplexer Backend (tmux / Herdr / herdr-core)
 
 Team multiplexer selection is the opt-in path for running `omc team` workers on
-[Herdr](https://herdr.dev) — the agent-aware terminal multiplexer — instead of
-tmux. It targets `runtime-v2` team sessions and follows the same provider
+[Herdr](https://herdr.dev) — the agent-aware terminal multiplexer — or the
+headless `herdr-core` backend instead of tmux. It targets `runtime-v2` team sessions and follows the same provider
 model as cmux: one persisted session marker, per-operation provider branches,
 no schema fork.
 
 ## Availability
 
 - **Opt-in / config-gated.** Unset means tmux; there is no behavior change
-  unless `herdr` is selected.
+  unless `herdr` or `herdr-core` is selected.
 - Setting: `team.ops.multiplexer` in the OMC plugin config
   (`~/.config/claude-omc/config.jsonc`), or env `OMC_TEAM_MULTIPLEXER`.
-  Allowed values: `tmux`, `herdr`.
+  Allowed values: `tmux`, `herdr`, `herdr-core`.
 - Herdr binary required for the herdr backend (v0.9.x verified); the headless
   server is auto-started on demand.
+- The `herdr-core` backend requires Bash and the `hc` CLI on `PATH`; it is distinct
+  from the `herdr` CLI used by the Herdr backend.
+
+## Selecting herdr-core
+
+Set the backend in the plugin config:
+
+```json
+{
+  "team": {
+    "ops": {
+      "multiplexer": "herdr-core"
+    }
+  }
+}
+```
+
+Or select it for the current shell before running `omc team`:
+
+```sh
+export OMC_TEAM_MULTIPLEXER=herdr-core
+```
+
+`OMC_TEAM_MULTIPLEXER` overrides the plugin config selection; an explicit
+backend passed by an internal caller takes precedence over the environment.
+With neither set, the default remains `tmux`.
+
+### Headless visibility
+
+`herdr-core` workers run headlessly: starting a team does not open a terminal
+window or automatically attach a user interface. Workers are started with
+`hc run --no-parent`, so they keep running after the leader's program exits.
+Inspect the running inventory with the core CLI:
+
+```sh
+hc ls
+```
+
+Each launch gets a unique `omc.team` label. Workers also carry `omc.worker`.
+Actions are bound to the core identity observed before the labelled inventory
+check (`<core-id>/<terminal>`), so a core restart or switch cannot redirect a
+command to another team's local terminal address.
+OMC does not set the app-specific `herdr.space` or `herdr.tab` labels.
+Use the identifiers returned by `hc ls` when inspecting workers. A missing
+visible window does not by itself mean a worker failed to start; use the CLI
+inventory and `omc team` status to check the team. The Herdr workspace/tab
+mapping and TUI-specific behavior below describe the `herdr` backend, not
+headless `herdr-core` visibility.
 
 ## Mapping
 
@@ -85,13 +133,18 @@ unchanged.
   one step replaces the tmux literal+Enter pair and the ask-user-question
   Down/Enter walk). The reply listener starts on herdr-only machines when
   herdr is elected; default tmux detection is unchanged.
-- **Rate-limit wait daemon** (`src/features/rate-limit-wait`): when herdr is
-  elected, the daemon also scans live Herdr agent panes (`agent list` +
-  `pane read`) with the same content classifiers, revalidates them against
-  the live-agent inventory before resuming, and confirms the preselected
-  "continue" option through `agent send-keys enter`. Tmux scanning is
-  unchanged and remains pane-grammar-gated (`%N` only); herdr panes never
-  reach tmux helpers.
+- **Stop from chat** (`OMC_REPLY_STOP=1`, default off): a reply that is exactly
+  `/stop` (trimmed, case-insensitive) sends Escape to the session pane instead
+  of typing text, so it interrupts the current response or tool call. Discord
+  and Telegram confirm it with `Interrupt sent to the session.`
+- **Rate-limit wait daemon** (`src/features/rate-limit-wait`): when herdr or
+  herdr-core is elected, the daemon also scans live Herdr agent panes
+  (`agent list` + `pane read`) or labelled core worker terminals (`hc ls` +
+  `hc read`) with the same content classifiers, revalidates them against
+  the live inventory before resuming, and confirms the preselected
+  "continue" option through `agent send-keys enter` or `hc keys enter`.
+  Tmux scanning is unchanged and remains pane-grammar-gated (`%N` only);
+  herdr and core panes never reach tmux helpers.
 - **`omc` launch** (`src/cli/launch.ts`): with the herdr backend selected,
   `omc` launches Claude as a tab in a fresh Herdr workspace labelled with the
   tmux session identity (`omc-<dir>-<branch>-<ts>`), reusing the same env

@@ -123,7 +123,7 @@ export function publishAnswerFiles(
   const artifactsPath = join(realpathSync(runDir.path), ARTIFACTS_DIR);
   const published: Record<string, GraphHumanAnswerValue> = { ...answer };
   const sources = publish.flatMap((field) => {
-    const value = answer[field];
+    const value = Object.hasOwn(answer, field) ? answer[field] : undefined;
     if (value === undefined) return [];
     if (typeof value !== "object") {
       throw new HumanAnswerInvalidError(`field ${field} is not a file`);
@@ -202,7 +202,7 @@ export function removePublishedFiles(
   publish: readonly string[],
 ): void {
   const names = publish.flatMap((field) => {
-    const value = answer[field];
+    const value = Object.hasOwn(answer, field) ? answer[field] : undefined;
     return typeof value === "object" ? [basename(value.path)] : [];
   });
   if (names.length === 0) return;

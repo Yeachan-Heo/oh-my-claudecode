@@ -149,6 +149,26 @@ function matchesPrefix(candidate: string, dirs: string[]): boolean {
   );
 }
 
+/** The project directory and its symlink-followed form: a path or a command inside one of them is read relative to it. */
+function projectDirsOf(baseDir: string): string[] {
+  const dir = resolve(baseDir);
+  return [dir, realPathOf(dir)];
+}
+
+/**
+ * The text a path fragment is matched in. A path inside the project is cut down to its path relative to the project root, with a
+ * leading separator, so `/.omc/` still names a .omc directory of the project while the place of the project does not count (a
+ * worktree lives under .omc/). Any other path is kept whole.
+ */
+function fragmentSubject(form: string, projectDirs: string[]): string {
+  for (const dir of projectDirs) {
+    if (form === dir) return sep;
+    const within = dir.endsWith(sep) ? dir : `${dir}${sep}`;
+    if (form.startsWith(within)) return sep + form.slice(within.length);
+  }
+  return form;
+}
+
 /**
  * Claimed list as strings: null or missing is empty, a single value is a list of
  * one, and a malformed entry is reported, never thrown on.
@@ -182,6 +202,7 @@ export function checkPaths(
   ]);
 
   const prefixDirs = policy.forbidden_path_prefixes.map(prefix => prefixForms(prefix, baseDir));
+  const projectDirs = projectDirsOf(baseDir);
 
   for (const pathStr of allPaths) {
     const forms = pathForms(pathStr, baseDir);
@@ -192,7 +213,7 @@ export function checkPaths(
     if (prefixBlocked) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path prefix: ${pathStr}` });
     } else if (policy.forbidden_path_substrings.some(fragment =>
-      forms.some(form => form.includes(fragment)),
+      forms.some(form => fragmentSubject(form, projectDirs).includes(fragment)),
     )) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path fragment: ${pathStr}` });
     }
@@ -252,19 +273,39 @@ function containsAtBoundary(text: string, needle: string): boolean {
 }
 
 /**
+ * The command with each project directory cut out where a word starts with it and ends at a word boundary, so `<project>/.omc/x`
+ * reads as `/.omc/x` and `git -C <project> status` names no .omc path. The filesystem root is never cut.
+ */
+function cutProjectDirs(text: string, projectDirs: string[]): string {
+  let out = text;
+  for (const dir of projectDirs) {
+    if (dir.length <= 1) continue;
+    const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const word = new RegExp('(^|[\\s\'"=:(])' + escaped + '(?=$|[\\s\'"):/])', 'g');
+    out = out.replace(word, (_, before: string) => `${before}${sep}`);
+  }
+  return out;
+}
+
+/**
  * Whether a command names a forbidden prefix or fragment. Matching is textual:
  * symlinks and globs are not followed. A fragment is also tried without its
- * leading slash, so a relative `.omc/` counts.
+ * leading slash, so a relative `.omc/` counts. Fragments are matched with the
+ * project directory cut out, so the place of the project does not count.
  */
-function referencesForbiddenPath(cmd: string, policy: FactcheckPolicy): boolean {
-  return commandForms(cmd).some(form =>
-    policy.forbidden_path_prefixes.some(prefix =>
-      containsAtBoundary(form, prefix.replace(/[\\/]+$/, '')),
-    ) ||
-    policy.forbidden_path_substrings.some(fragment =>
-      form.includes(fragment) || form.includes(fragment.replace(/^\//, '')),
-    ),
-  );
+function referencesForbiddenPath(cmd: string, policy: FactcheckPolicy, projectDirs: string[]): boolean {
+  const forms = commandForms(cmd);
+  if (forms.some(form => policy.forbidden_path_prefixes.some(prefix =>
+    containsAtBoundary(form, prefix.replace(/[\\/]+$/, '')),
+  ))) {
+    return true;
+  }
+  return forms.some(form => {
+    const subject = cutProjectDirs(form, projectDirs);
+    return policy.forbidden_path_substrings.some(fragment =>
+      subject.includes(fragment) || subject.includes(fragment.replace(/^\//, '')),
+    );
+  });
 }
 
 /** One pipeline stage: a readonly prefix and no mutating `find` action. */
@@ -320,12 +361,14 @@ function isReadOnlyCommand(cmd: string, policy: FactcheckPolicy): boolean {
 export function checkCommands(
   claims: Record<string, unknown>,
   policy: FactcheckPolicy,
+  runtimeCwd?: string,
 ): Mismatch[] {
   const out: Mismatch[] = [];
   const commands = claimedStrings(claims.commands_executed);
+  const projectDirs = projectDirsOf(runtimeCwd ?? process.cwd());
 
   for (const cmd of commands) {
-    if (!referencesForbiddenPath(cmd, policy)) continue;
+    if (!referencesForbiddenPath(cmd, policy, projectDirs)) continue;
 
     if (!isReadOnlyCommand(cmd, policy)) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden mutating command: ${cmd}` });

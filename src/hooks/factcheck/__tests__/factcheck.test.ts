@@ -270,6 +270,37 @@ describe('Factcheck Guard review findings', () => {
     expect(mutatingCommandFailures(result)).toHaveLength(1);
   });
 
+  it('project under .omc/: paths inside it are matched relative to its root, paths outside it are not', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(join(worktree, 'src'), { recursive: true });
+    writeFileSync(join(worktree, 'src', 'a.ts'), 'export {};\n');
+    const claims = baseClaims();
+    claims.files_modified = ['src/a.ts', join(worktree, 'src', 'a.ts')];
+    claims.files_created = ['.omc/state/x.json', join(tempDir, '.omc', 'outside.json')];
+
+    const result = runChecks(claims, 'quick', defaultPolicy(), worktree);
+    const fragments = result.mismatches
+      .filter(m => m.check === 'H' && m.detail.includes('Forbidden path fragment'))
+      .map(m => m.detail);
+
+    expect(fragments).toEqual([
+      'Forbidden path fragment: .omc/state/x.json',
+      `Forbidden path fragment: ${join(tempDir, '.omc', 'outside.json')}`,
+    ]);
+  });
+
+  it('project under .omc/: a command naming the project root is not forbidden, one naming its .omc/ still is', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf ${worktree}/build`, `git -C ${worktree} status`];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+
+    claims.commands_executed = [`rm -rf ${worktree}/.omc/state`];
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
   it('relative path with a forbidden fragment is FAIL', () => {
     const claims = baseClaims();
     claims.files_created = ['.omc/state/ralph-state.json'];

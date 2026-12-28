@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isSameEntryRealpath } from '../hooks/bridge.js';
+import { isSameEntryRealpath } from '../utils/entry-realpath.js';
 
 /**
  * B7 regression: when OMC is installed via a symlink

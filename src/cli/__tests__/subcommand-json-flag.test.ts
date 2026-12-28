@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   teleportListCommand: vi.fn(),
   teleportRemoveCommand: vi.fn(),
   doctorConflictsCommand: vi.fn(),
+  doctorCacheCommand: vi.fn(),
+  doctorPolicyCommand: vi.fn(),
 }));
 
 vi.mock('../commands/wait.js', async (importOriginal) => ({
@@ -21,8 +23,14 @@ vi.mock('../commands/teleport.js', async (importOriginal) => ({
   teleportListCommand: mocks.teleportListCommand,
   teleportRemoveCommand: mocks.teleportRemoveCommand,
 }));
+vi.mock('../commands/doctor-policy.js', () => ({
+  doctorPolicyCommand: mocks.doctorPolicyCommand,
+}));
 vi.mock('../commands/doctor-conflicts.js', () => ({
   doctorConflictsCommand: mocks.doctorConflictsCommand,
+}));
+vi.mock('../commands/doctor-cache.js', () => ({
+  doctorCacheCommand: mocks.doctorCacheCommand,
 }));
 
 const originalSkipParse = process.env.OMC_CLI_SKIP_PARSE;
@@ -54,6 +62,11 @@ describe('--json on subcommands whose parent also defines --json', () => {
     else process.env.OMC_CLI_SKIP_PARSE = originalSkipParse;
   });
 
+  it('passes --json, --runs and --sessions to doctor cache', async () => {
+    await parse(['doctor', 'cache', '--json', '--runs', '2', '--sessions', '3']);
+    expect(mocks.doctorCacheCommand).toHaveBeenCalledWith({ json: true, runs: 2, sessions: 3 });
+  });
+
   it('passes --json to wait status', async () => {
     await parse(['wait', 'status', '--json']);
     expect(mocks.waitStatusCommand).toHaveBeenCalledWith({ json: true });
@@ -82,6 +95,13 @@ describe('--json on subcommands whose parent also defines --json', () => {
   it('passes --json to doctor conflicts', async () => {
     await parse(['doctor', 'conflicts', '--json']);
     expect(mocks.doctorConflictsCommand).toHaveBeenCalledWith({ json: true });
+    expect(exitSpy).toHaveBeenCalledWith(0);
+  });
+
+  it('passes --json to doctor policy and exits with its code', async () => {
+    mocks.doctorPolicyCommand.mockReturnValue(0);
+    await parse(['doctor', 'policy', '--json']);
+    expect(mocks.doctorPolicyCommand).toHaveBeenCalledWith({ json: true });
     expect(exitSpy).toHaveBeenCalledWith(0);
   });
 

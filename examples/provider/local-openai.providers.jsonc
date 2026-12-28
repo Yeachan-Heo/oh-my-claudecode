@@ -1,0 +1,25 @@
+// Preset for a local OpenAI-compatible server, for scripts/provider: Ollama on its default address. Copy to
+// ~/.config/claude-omc/providers.jsonc (or point OMC_PROVIDER_PROFILES_FILE at it). Other servers (llama.cpp, LM Studio,
+// vLLM) work the same way with their own base URL and model id. Only the values shown here are preset values; every
+// other field takes the neutral default (docs/PROVIDER-WORKERS.md).
+{
+  "defaultProfile": "local",
+  "profiles": {
+    "local": {
+      // A keyless endpoint on loopback: no credential is sent, and plain http is allowed for this address only.
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "apiKey": { "none": true },
+      // The Anthropic request is translated to the OpenAI chat format for every tier (docs/PROVIDER-WORKERS.md).
+      "models": {
+        "opus": { "id": "qwen3:8b", "wireApi": "chat-completions" },
+        "sonnet": { "id": "qwen3:8b", "wireApi": "chat-completions" },
+        "haiku": { "id": "qwen3:8b", "wireApi": "chat-completions" },
+        "default": "sonnet"
+      },
+      // The context window the server must hold: the session compacts before it. Start Ollama with OLLAMA_CONTEXT_LENGTH=32768 (llama.cpp: -c 32768).
+      // A server with a smaller context cuts the prompt without an error, and the model then loses its instructions and tool definitions.
+      "contextWindow": 32768,
+      "roles": ["executor"]
+    }
+  }
+}

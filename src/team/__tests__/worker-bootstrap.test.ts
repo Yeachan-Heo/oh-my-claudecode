@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import type { CustomProviderName } from '../providers.js';
 import {
   generateLeaderMailboxTriggerMessage,
   generateMailboxTriggerMessage,
@@ -336,6 +337,11 @@ describe('worker-bootstrap', () => {
       expect(geminiOverlay).toContain('Agent-Type Guidance (gemini)');
       expect(geminiOverlay).toContain('milestone');
     });
+    it('names a custom provider in its own guidance header, not the claude one', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'acme-llm' as CustomProviderName });
+      expect(overlay).toContain('### Agent-Type Guidance (acme-llm)');
+      expect(overlay).not.toContain('Agent-Type Guidance (claude)');
+    });
     it('keeps a cursor executor in session after the task transition', () => {
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'cursor' });
       expect(overlay).toContain(renderWorkerExitContract('cursor', false));
@@ -387,7 +393,8 @@ describe('worker-bootstrap', () => {
       expect(overlay).toContain('Delegation compliance evidence');
       expect(overlay).toContain('\\"result\\":');
       expect(overlay).toContain('worker protocol forbids nested subagents');
-      expect(overlay).toContain('Subagent spawn evidence:');
+      expect(overlay).not.toContain('Subagent spawn evidence:');
+      expect(overlay).not.toContain('explicitly grants an exception');
       expect(overlay).toContain('Subagent skip reason:');
       expect(overlay).toContain('missing_delegation_compliance_evidence');
       expect(overlay).not.toContain('Read your task file at');

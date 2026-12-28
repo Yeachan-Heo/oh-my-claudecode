@@ -18,6 +18,7 @@ import {
 import type { DevContainerContext } from './devcontainer.js';
 import type { LspServerConfig } from './servers.js';
 import { getServerForFile, commandExistsAsync } from './servers.js';
+import { registerOwned, unregisterOwned } from '../../../scripts/lib/owned-processes.mjs';
 
 /** Decimal magnitude whose integrality can be decided from the text. */
 const DECIMAL_INTEGER_TEXT = /^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
@@ -371,6 +372,8 @@ export class LspClient {
         windowsHide: true
       });
       const child = this.process;
+      // A dev container's child is the docker CLI, so it is not recorded. No pid (failed spawn): nothing is recorded.
+      const registration = this.devContainerContext ? null : registerOwned({ pid: child.pid ?? 0, kind: 'lsp', group: false });
 
       child.stdout?.on('data', (data: Buffer) => {
         if (this.process !== child || this.connectionGeneration !== connectionGeneration) return;
@@ -397,12 +400,14 @@ export class LspClient {
       }
 
       child.on('error', (error) => {
+        unregisterOwned(registration);
         if (this.process !== child || this.connectionGeneration !== connectionGeneration) return;
         this.handleTransportFailure(error);
         reject(new Error(`Failed to start LSP server: ${error.message}`));
       });
 
       child.on('exit', (code) => {
+        unregisterOwned(registration);
         if (this.process !== child || this.connectionGeneration !== connectionGeneration) return;
         this.process = null;
         this.handleTransportFailure(new Error(`LSP server exited (code ${code})`));
@@ -1647,6 +1652,8 @@ export class LspClientManager {
   private inFlightCount = new Map<string, number>();
   private idleDeadlines = new Map<string, ReturnType<typeof setTimeout>>();
   private idleTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly exitOnSignal: boolean;
+  private cleanupHandlersRegistered = false;
 
   /**
    * @param options.exitOnSignal Off by default. When on, a signal that no other listener is left to handle
@@ -1654,7 +1661,17 @@ export class LspClientManager {
    */
   constructor(options: { exitOnSignal?: boolean } = {}) {
     this.startIdleCheck();
-    this.registerCleanupHandlers(options.exitOnSignal === true);
+    this.exitOnSignal = options.exitOnSignal === true;
+  }
+
+  /**
+   * Registers the cleanup handlers once, when the first LSP server starts. Importing this module or
+   * constructing a manager leaves the process signals alone, so a CLI that never starts a server keeps its own handling.
+   */
+  private ensureCleanupHandlers(): void {
+    if (this.cleanupHandlersRegistered) return;
+    this.cleanupHandlersRegistered = true;
+    this.registerCleanupHandlers(this.exitOnSignal);
   }
 
   /**
@@ -1795,6 +1812,7 @@ export class LspClientManager {
 
     let pending = this.pendingClients.get(key);
     if (!pending) {
+      this.ensureCleanupHandlers();
       const client = new LspClient(workspaceRoot, serverConfig, devContainerContext);
       const generation = this.clientGeneration;
       const promise = client.connect().then(() => {

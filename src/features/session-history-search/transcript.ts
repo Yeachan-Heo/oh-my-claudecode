@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'pat
 import { readTranscript, type TranscriptEntry } from '../../../scripts/lib/transcript-reader.mjs';
 import { resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { buildAllProjectTargets, buildCurrentProjectTargets } from './index.js';
+import { uniqueSortedTargets } from '../session-targets.js';
 
 // Shared by the omc session transcript commands: finds a session transcript, loads it with its subagent transcripts,
 // groups the entries into records (one JSONL line each) and leaves out rows that repeat after a compaction.
@@ -83,19 +84,20 @@ function realPathOrSelf(path: string): string {
 
 // Transcript files of the scope, one per session. The scope is the current project (default) or all projects.
 export function listSessionTranscripts(scope: TranscriptScope): SessionTranscriptRef[] {
-  const targets = scope.project === undefined || scope.project === 'current'
+  const targets = uniqueSortedTargets(scope.project === undefined || scope.project === 'current'
     ? currentProjectTargets(scope.workingDirectory)
     : scope.project === 'all'
       ? buildAllProjectTargets()
-      : unknownScope(scope.project);
+      : unknownScope(scope.project));
   return targets
     .filter((target) => target.sourceType === 'project-transcript' && isSessionTranscript(target.filePath))
     .map((target) => ({ sessionId: basename(target.filePath, '.jsonl'), file: target.filePath }));
 }
 
 // A session is one <session id>.jsonl directly in the project directory. The subagent transcripts of a session
-// (<session id>/subagents/agent-*.jsonl, read by loadTranscript with their session) are not sessions of their own.
-function isSessionTranscript(file: string): boolean {
+// (<session id>/subagents/agent-*.jsonl) are read by loadTranscript with their session and are not sessions of their own.
+// A top-level agent-*.jsonl is not listed and not read: loadTranscript reads only the subagents directory of a session.
+export function isSessionTranscript(file: string): boolean {
   return file.endsWith('.jsonl') && basename(dirname(file)) !== 'subagents' && !basename(file).startsWith('agent-');
 }
 
@@ -109,7 +111,7 @@ export function lookupSession(sessionId: string, scope: TranscriptScope): Lookup
 }
 
 // Subagent transcripts sit next to the session file: <dir>/<session id>/subagents/agent-*.jsonl.
-function subagentFiles(ref: SessionTranscriptRef): Array<{ file: string; agent: string }> {
+export function subagentFiles(ref: SessionTranscriptRef): Array<{ file: string; agent: string }> {
   const dir = join(dirname(ref.file), ref.sessionId, 'subagents');
   if (!existsSync(dir)) return [];
   return readdirSync(dir)

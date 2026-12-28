@@ -280,6 +280,30 @@ describe("sendDiscord", () => {
     expect(body.content.startsWith(mention)).toBe(true);
   });
 
+  it("sends legacy tags on a session-end message: content and allowed_mentions", async () => {
+    const config: DiscordNotificationConfig = {
+      enabled: true,
+      webhookUrl: "https://discord.com/api/webhooks/123/abc",
+      tagList: ["@here", "role:1", "2"],
+    };
+    await sendDiscord(config, { ...basePayload, event: "session-end", message: "done" });
+    const body = JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string);
+    expect(body.content).toBe("@here <@&1> <@2>\ndone");
+    expect(body.allowed_mentions).toEqual({ parse: ["everyone"], users: ["2"], roles: ["1"] });
+  });
+
+  it("sends a session-idle message without the legacy tags", async () => {
+    const config: DiscordNotificationConfig = {
+      enabled: true,
+      webhookUrl: "https://discord.com/api/webhooks/123/abc",
+      tagList: ["@here", "role:1", "2"],
+    };
+    await sendDiscord(config, { ...basePayload, event: "session-idle", message: "done" });
+    const body = JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string);
+    expect(body.content).toBe("done");
+    expect(body.allowed_mentions).toEqual({ parse: [] });
+  });
+
   it("includes username when configured", async () => {
     const config: DiscordNotificationConfig = {
       enabled: true,
@@ -454,6 +478,13 @@ describe("sendDiscordBot", () => {
   });
 });
 
+// The task label that the dispatcher puts in front of a message: the test sets it, the store is not read.
+const taskLabel = vi.hoisted(() => ({ value: "" }));
+vi.mock("../chat-tasks.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../chat-tasks.js")>()),
+  taskSourceLabel: () => taskLabel.value,
+}));
+
 describe("sendTelegram", () => {
   beforeEach(() => {
     vi.stubEnv("HTTPS_PROXY", "");
@@ -468,6 +499,7 @@ describe("sendTelegram", () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllEnvs();
+    taskLabel.value = "";
   });
 
   it("returns not configured when disabled", async () => {
@@ -517,6 +549,24 @@ describe("sendTelegram", () => {
       success: true,
       messageId: "12345",
     });
+  });
+
+  it.each<["Markdown" | "HTML", string]>([
+    ["Markdown", "\\[fix\\_auth] Test notification message"],
+    ["HTML", "[fix_auth] Test notification message"],
+  ])("escapes a task label with an underscore for parse mode %s", async (parseMode, expected) => {
+    vi.stubEnv("OMC_CHAT_SESSIONS", "1");
+    taskLabel.value = "[fix_auth] ";
+    const { request } = await import("https");
+    const config: TelegramNotificationConfig = {
+      enabled: true,
+      botToken: "123456:ABCdef",
+      chatId: "999",
+      parseMode,
+    };
+    await sendTelegram(config, basePayload);
+    const req = vi.mocked(request).mock.results.at(-1)!.value as unknown as { write: { mock: { calls: string[][] } } };
+    expect(JSON.parse(req.write.mock.calls[0][0]).text).toBe(expected);
   });
 
   it("uses httpsRequest with family:4 for IPv4", async () => {

@@ -2,6 +2,8 @@
  * Shared types for Oh-My-ClaudeCode
  */
 
+import type { BuiltinAgentType, CustomProviderName } from "../team/providers.js";
+
 export type ModelType = "sonnet" | "opus" | "haiku" | "fable" | "inherit";
 
 export interface AgentConfig {
@@ -18,13 +20,7 @@ export interface AgentConfig {
 
 export type AutopilotExecutionBackend = "team" | "solo";
 export type AutopilotPlanningMode = "ralplan" | "direct" | false;
-export type AutopilotTeamAgentType =
-  | "claude"
-  | "codex"
-  | "gemini"
-  | "grok"
-  | "cursor"
-  | "antigravity";
+export type AutopilotTeamAgentType = TeamRoleProvider;
 
 /** Built-in stages admitted by version 1 named autopilot workflows. */
 export type AutopilotWorkflowStage = "ralplan" | "execution" | "ralph" | "qa";
@@ -36,7 +32,10 @@ export interface AutopilotWorkflowProfileV1 {
 }
 
 export interface AutopilotConfigBlock {
-  /** Maximum total iterations across all phases. */
+  /**
+   * Resumptions the Stop hook allows for an autopilot run (scripts/persistent-mode.mjs). No default: unset means no user cap and
+   * the built-in Stop cap of 20 applies. A positive integer below 20 sets the cap; 20 or more keeps the built-in cap.
+   */
   maxIterations?: number;
   /** Maximum QA test-fix cycles. */
   maxQaCycles?: number;
@@ -68,6 +67,9 @@ export interface AutopilotConfigBlock {
 }
 
 export interface PluginConfig {
+  /** JSON schema URL for editors; OMC does not read it. */
+  $schema?: string;
+
   // Agent model overrides
   agents?: {
     omc?: { model?: string };
@@ -136,20 +138,19 @@ export interface PluginConfig {
 
   // Intelligent model routing configuration
   routing?: {
-    /** Enable intelligent model routing */
+    /** Retired: not read (src/config/retired-keys.ts). */
     enabled?: boolean;
-    /** Default tier when no rules match */
+    /** Retired: not read (src/config/retired-keys.ts). */
     defaultTier?: "LOW" | "MEDIUM" | "HIGH";
     /**
-     * Force all agents to inherit the parent model instead of using OMC model routing.
-     * When true, the `model` parameter is stripped from all Task/Agent calls so agents use
-     * the user's Claude Code model setting. Overrides all per-agent model recommendations.
-     * Env: OMC_ROUTING_FORCE_INHERIT=true
+     * omc serve and ACP: agents use the session model where CLAUDE_MODEL, ANTHROPIC_MODEL or a tier model variable is set.
+     * The plugin hook reads it only from OMC_ROUTING_FORCE_INHERIT or .omc-config.json.
+     * See docs/GETTING-STARTED.md, Model routing configuration.
      */
     forceInherit?: boolean;
-    /** Enable automatic escalation on failure */
+    /** Retired: not read (src/config/retired-keys.ts). */
     escalationEnabled?: boolean;
-    /** Maximum escalation attempts */
+    /** Retired: not read (src/config/retired-keys.ts). */
     maxEscalations?: number;
     /** Model mapping per tier */
     tierModels?: {
@@ -157,7 +158,7 @@ export interface PluginConfig {
       MEDIUM?: string;
       HIGH?: string;
     };
-    /** Agent-specific tier overrides */
+    /** Retired: not read (src/config/retired-keys.ts). */
     agentOverrides?: Record<
       string,
       {
@@ -180,9 +181,9 @@ export interface PluginConfig {
      * Env: OMC_MODEL_ALIAS_HAIKU, OMC_MODEL_ALIAS_SONNET, OMC_MODEL_ALIAS_OPUS, OMC_MODEL_ALIAS_FABLE
      */
     modelAliases?: Partial<Record<"haiku" | "sonnet" | "opus" | "fable", ModelType>>;
-    /** Keywords that force escalation to higher tier */
+    /** Retired: not read (src/config/retired-keys.ts). */
     escalationKeywords?: string[];
-    /** Keywords that suggest lower tier */
+    /** Retired: not read (src/config/retired-keys.ts). */
     simplificationKeywords?: string[];
   };
 
@@ -194,6 +195,10 @@ export interface PluginConfig {
 
   // /team role routing configuration (scoped to /team only; distinct from delegationRouting)
   team?: TeamConfigBlock;
+
+  // Named model profiles; activeModelProfile picks one (OMC_MODEL_PROFILE overrides it)
+  modelProfiles?: Record<string, ModelProfileConfig>;
+  activeModelProfile?: string;
 
   // /autopilot pipeline and team execution configuration
   autopilot?: AutopilotConfigBlock;
@@ -367,6 +372,7 @@ export interface ExternalModelsDefaults {
   grokModel?: string;
   antigravityModel?: string;
   cursorModel?: string;
+  opencodeModel?: string;
 }
 
 /**
@@ -488,7 +494,7 @@ export const CANONICAL_TEAM_ROLES = [
 export type CanonicalTeamRole = typeof CANONICAL_TEAM_ROLES[number];
 
 /** Provider for /team role routing. */
-export type TeamRoleProvider = 'claude' | 'codex' | 'gemini' | 'grok' | 'cursor' | 'antigravity';
+export type TeamRoleProvider = BuiltinAgentType | CustomProviderName;
 
 /** Tier name accepted in role-assignment `model` field. */
 export type TeamRoleTier = 'HIGH' | 'MEDIUM' | 'LOW';
@@ -534,11 +540,12 @@ export interface TeamRoleAssignmentSpec {
 /** Orchestrator is pinned to claude; only `model` is user-configurable. */
 export type OrchestratorSpec = Pick<TeamRoleAssignmentSpec, 'model'>;
 
-/** Cost mode reserved for future downgrade behavior (no implementation yet). */
+/** `normal` keeps the team skill's model tiers; `downgrade` applies the skill's downgrade rule (see skills/team/SKILL.md). */
 export type TeamCostMode = 'normal' | 'downgrade';
 
 /** Ops-level knobs for `/team`. */
 export interface TeamOpsConfig {
+  /** Worker ceiling for `omc team`: an integer from 1 to 20. Any other value keeps 20 and warns. */
   maxAgents?: number;
   defaultAgentType?: TeamRoleProvider;
   monitorIntervalMs?: number;
@@ -549,12 +556,13 @@ export interface TeamOpsConfig {
   /**
    * Multiplexer backend for team worker panes. Default (and unset) is tmux.
    * 'herdr' runs workers as tabs/agents inside a Herdr workspace instead.
+   * 'herdr-core' runs workers through the headless hc CLI.
    */
-  multiplexer?: 'tmux' | 'herdr';
+  multiplexer?: 'tmux' | 'herdr' | 'herdr-core';
 }
 
 /** Environment variable that points a CLI provider at its home directory, per provider. Only these providers accept a role `account`. */
-export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<TeamRoleProvider, string>> = {
+export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<BuiltinAgentType, string>> = {
   codex: 'CODEX_HOME',
 };
 
@@ -568,14 +576,53 @@ export interface TeamCliAccount {
   key: { dir: string };
 }
 
+/** One user-defined CLI provider in `team.customProviders`, keyed by provider name. */
+export interface TeamCustomProviderConfig {
+  /** Bare executable name resolved on PATH. */
+  binary: string;
+  installInstructions?: string;
+  /** Arguments placed before the model, effort and prompt flags. */
+  launchArgs?: string[];
+  modelFlag?: string;
+  effortFlag?: string;
+  promptModeFlag?: string;
+  supportsPromptMode?: boolean;
+}
+
 /** `team` config block in PluginConfig. */
 export interface TeamConfigBlock {
   ops?: TeamOpsConfig;
   accounts?: TeamCliAccount[];
+  customProviders?: Record<string, TeamCustomProviderConfig>;
+  /** Billing of each provider's CLI: `included` (covered by a plan) or `paid` (per use). Without an entry the cost is unknown. */
+  providerBilling?: Partial<Record<TeamRoleProvider, 'included' | 'paid'>>;
+  /** Minimum CLI version per provider (x.y.z). `omc doctor providers` reports a CLI below its floor. Empty by default. */
+  providerMinVersions?: Partial<Record<TeamRoleProvider, string>>;
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };
+  /** Extra Bash rules (`Bash(npm test:*)`) that a guarded Claude worker may run, added to its allowed tools. */
+  workerAllow?: string[];
 }
+
+/**
+ * Named model profile (`modelProfiles.<name>`). Its agent, tier and team
+ * routing values are layered over the base config when the profile is active.
+ */
+export interface ModelProfileConfig {
+  /** Main-loop model. Read by `omc launch --model-profile` and `omc acp agent --profile`. */
+  main?: string;
+  /** Permission mode of an ACP agent session started with `omc acp agent --profile`. Unset keeps the default. */
+  permissionMode?: ProfilePermissionMode;
+  /** OMC agent (a key of the agent definitions, for example `executor`) whose prompt the ACP session adds to its system prompt. */
+  role?: string;
+  routing?: { tierModels?: NonNullable<PluginConfig['routing']>['tierModels'] };
+  agents?: PluginConfig['agents'];
+  team?: { roleRouting?: TeamConfigBlock['roleRouting'] };
+}
+
+/** Permission modes a profile can set. bypassPermissions is not offered to a profile. */
+export type ProfilePermissionMode = 'default' | 'acceptEdits' | 'plan' | 'dontAsk';
 
 /** CLI home of a role's worker: the variable and the directory of the account that the role uses. */
 export interface CliHome {

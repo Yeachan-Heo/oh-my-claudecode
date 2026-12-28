@@ -23,11 +23,13 @@ import { readPage, resolvePageFilename, serializePage, writePage } from '../stor
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import { collectMemoryDocs, memoryIndexPath, memoryVectorState, searchMemoryWiki } from '../memory-index.js';
 import { readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
 const ENV_KEYS = [
   'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_STATE_DIR',
   'OMC_MEMORY_MMR', 'OMC_MEMORY_WEIGHT_STATED', 'OMC_MEMORY_WEIGHT_UNKNOWN',
   'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV', 'OMC_MEMORY_SCOPE', 'OMC_HOME', 'OMC_WIKI_HISTORY',
+  'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CODE_SESSION_ID',
 ] as const;
 
 /** 1-based first and last line of the entry holding the marker: from the `    {` above it to the `    }` or `    },` below it. */
@@ -906,6 +908,31 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     expect(titles(result.content[0].text)).toEqual(['Release plan']);
     expect(requests).toBe(0);
     expect(warn.mock.calls.map(call => String(call[0])).some(line => line.includes('https'))).toBe(true);
+  });
+
+  it('sends nothing to the endpoint in an off-record session, and answers from keyword search alone', async () => {
+    const session = 'session-off-record-memory';
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = join(root, 'jev-logs');
+    process.env.CLAUDE_CODE_SESSION_ID = session;
+    setOffRecord({ sessionId: session, offRecord: true });
+
+    await addPages();
+    const keyword = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    const vector = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(attempts).toBe(0);
+    expect(titles(keyword.content[0].text)).toEqual(['Release plan']);
+    expect(vector.content[0].text).toContain('No wiki pages match "canary".');
+    expect(vector.content[0].text).not.toContain('vector_paused');
+    expect(memoryVectorState(root).state).toBe('off');
+
+    // Control: once the session is on record again, the same endpoint is called and the vector finds the page.
+    setOffRecord({ sessionId: session, offRecord: false });
+    const onRecord = await wikiQueryIndexTool.handler({ query: 'canary', workingDirectory: root });
+
+    expect(attempts).toBeGreaterThan(0);
+    expect(titles(onRecord.content[0].text)[0]).toBe('Release plan');
   });
 });
 

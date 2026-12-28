@@ -9,14 +9,15 @@
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { homedir, userInfo } = require('node:os');
-const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
+const { basename, delimiter, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { executorEnv, providerEnv } = require('./env.cjs');
 const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
 
 const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
-// Monitor runs its `command` the way Bash does, so the guard judges it by the same command rules (provider-bash-guard.cjs COMMAND_TOOLS).
-const GUARD_MATCHER = 'Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob';
+// Monitor and PowerShell run their `command` the way Bash does, so the guard judges them by the same command rules (provider-bash-guard.cjs COMMAND_TOOLS).
+// mcp__ tools are matched as well; the guard checks their text arguments for credential files and protected paths (mcpArgumentReason in provider-bash-guard.cjs).
+const GUARD_MATCHER = 'Bash|Monitor|PowerShell|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|mcp__.*';
 const EXECUTOR_TOOLS = WORKER_TOOLS.join(',');
 const SHIM_NAME_RE = /^[A-Za-z0-9._-]+$/;
 
@@ -28,6 +29,7 @@ const COMMAND_NAMES = Object.freeze([
   'provider-slot-hold',
   'provider-local-service',
   'provider-accounts-launch',
+  'provider-local-service',
   'provider-quota',
   'provider-quota-guard',
   'provider-proxy',
@@ -162,7 +164,7 @@ function addProvider(settings, opts) {
     ...providerEnv(profile, baseUrl),
     OMC_PROVIDER: profile.name,
     OMC_PROVIDER_SETTINGS_FILE: file,
-    PATH: `${shims}:${env.PATH || '/usr/local/bin:/usr/bin:/bin'}`, // without a PATH in the environment: the standard POSIX search path
+    PATH: [shims, env.PATH || '/usr/local/bin:/usr/bin:/bin'].join(delimiter), // without a PATH in the environment: the standard POSIX search path
     ...(key ? { ANTHROPIC_AUTH_TOKEN: key } : {}),
     OMC_PROVIDER_GUARD: guardEnv(profile),
     OMC_PROVIDER_STATE_DIR: stateDirOf(profile, env),
@@ -294,6 +296,11 @@ function removeAccountsSession(settings) {
 // The real `claude` binary: OMC_PROVIDER_CLAUDE_BIN (override, also used by tests), then
 // profile.claudeBinary, then the first `claude` on PATH outside the shim directories. Returns
 // null when there is none, or when it resolves to `selfPath` (the wrapper must never start itself).
+// Windows PATH entries: split by node:path delimiter (';' on Windows), surrounding double quotes removed; relative and empty entries are skipped (as findWindowsCommand in scripts/lib does).
+function windowsPathDirs(env) {
+  return String(env.PATH || '').split(delimiter).map((d) => d.trim().replace(/^"(.*)"$/, '$1')).filter((d) => d !== '' && isAbsolute(d));
+}
+
 function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
   const set = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
   let self = null;
@@ -305,14 +312,49 @@ function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
     } catch { return false; }
   };
   // A generated shim is never the real binary, wherever its directory is on PATH.
-  const isShim = (file) => { try { return readFileSync(file, 'utf8').slice(0, 200).includes('Generated provider shim'); } catch { return false; } };
+  // Only the first 200 bytes are read: a native claude.exe can be far larger than the shim text it is checked for.
+  const isShim = (file) => {
+    let fd;
+    try {
+      fd = openSync(file, 'r');
+      const head = Buffer.alloc(200);
+      const n = readSync(fd, head, 0, 200, 0);
+      return head.subarray(0, n).toString('utf8').includes('Generated provider shim');
+    } catch { return false; } finally { if (fd !== undefined) closeSync(fd); }
+  };
   const explicit = set(env.OMC_PROVIDER_CLAUDE_BIN) ?? set(profile.claudeBinary);
   if (explicit) return existsSync(explicit) && usable(explicit) ? explicit : null;
-  for (const dir of String(env.PATH || '').split(':').filter(Boolean)) {
-    const candidate = join(dir, 'claude');
-    if (existsSync(candidate) && usable(candidate) && !isShim(candidate)) return candidate;
+  // Windows: PATH is ';'-separated (node's delimiter), and the program carries .exe or .cmd; the extensionless file npm writes beside a shim is a script.
+  const names = process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude'];
+  // Every directory is searched for the .exe before any .cmd: a .cmd in an earlier directory does not hide a .exe in a later one.
+  const dirs = process.platform === 'win32' ? windowsPathDirs(env) : String(env.PATH || '').split(delimiter).filter(Boolean);
+  for (const name of names) {
+    for (const dir of dirs) {
+      const candidate = join(dir, name);
+      if (existsSync(candidate) && usable(candidate) && !isShim(candidate)) return candidate;
+    }
   }
   return null;
+}
+
+// Copies of the provider launcher in its state directory: <profile>-<pid>.json, or the staging name of one. A copy older than `days` days goes
+// unless its launcher is still alive (EPERM counts as alive). Other names are left alone.
+const STATE_COPY_NAME = /^[A-Za-z0-9._-]+-(\d+)\.json(?:\.\d+\.tmp)?$/;
+function launcherAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
+}
+function sweepStateCopies(dir, days = 2) {
+  const limit = Date.now() - days * 86400_000;
+  let names;
+  try { names = readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    const match = STATE_COPY_NAME.exec(name);
+    if (!match || launcherAlive(Number(match[1]))) continue;
+    const file = join(dir, name);
+    try {
+      if (statSync(file).mtimeMs < limit) unlinkSync(file);
+    } catch { /* raced with another start */ }
+  }
 }
 
 // Removes stale copies (older than `days` days). Only names that match COPY_PATTERN are removed.
@@ -406,6 +448,95 @@ function projectSettingSources(dir) {
   const sources = PROJECT_SETTING_FILES.map((name) => ({ file: join(dir, '.claude', name), dirs: [dir] }));
   const main = mainCheckoutDir(dir);
   if (main && main !== dir) sources.splice(1, 0, { file: join(main, '.claude', 'settings.local.json'), dirs: [main, dir] });
+  return sources;
+}
+
+// The directory of the work tree `start` belongs to: the directory itself or the nearest one above it with a .git entry (a
+// directory in a main checkout, a file in a linked work tree). Null outside any work tree.
+function workTreeRootOf(start) {
+  for (let dir = start; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+// The output of `git rev-parse <flag>` in `root`, trimmed; '' when git fails or prints nothing; null when git is not on PATH.
+function gitRevParse(root, flag) {
+  const r = spawnSync('git', ['rev-parse', flag], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (r.error && r.error.code === 'ENOENT') return null;
+  return r.status === 0 ? String(r.stdout).trim() : '';
+}
+
+// The main checkout of the linked work tree `root` when git is not on PATH, read from the files that git would report: the
+// .git file names the linked git directory (gitdir:), and that directory's commondir names the shared directory, the .git of
+// the main checkout. Same result as mainCheckoutOf with git. A missing commondir (the git directory of a submodule) throws:
+// without git the superproject cannot be checked, so the settings are not decided.
+function mainCheckoutFromFiles(root) {
+  const pointer = /^gitdir:[ \t]*(.+?)\s*$/m.exec(readFileSync(join(root, '.git'), 'utf8'));
+  if (!pointer) throw new Error(`work tree ${root} has a .git file with no gitdir line; its main checkout cannot be named`);
+  const gitDir = resolve(root, pointer[1]);
+  let commondir;
+  try {
+    commondir = readFileSync(join(gitDir, 'commondir'), 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`work tree ${root} keeps its git directory in ${gitDir} with no commondir; git is not on PATH, so its superproject cannot be checked`);
+    throw error;
+  }
+  const shared = resolve(gitDir, commondir.trim());
+  if (basename(shared) !== '.git') throw new Error(`linked work tree ${root} does not name its main checkout: its shared git directory ${shared} does not end in .git (a linked work tree of a submodule is refused)`);
+  return dirname(shared);
+}
+
+// The main checkout of the work tree `root` with a .git file, from git's shared directory: a linked work tree's shared
+// directory is the .git of its main checkout. A submodule checkout is a main checkout of its own (its git directory is the
+// shared one, under the .git/modules of its superproject), so it has no main checkout to read and gives null. A linked work
+// tree of a submodule names no main checkout this way and throws, as does any other layout git cannot name. Unlike
+// mainCheckoutDir, a failure is an error and not null: the caller must not decide on settings it could not see.
+function mainCheckoutOf(root) {
+  const common = gitRevParse(root, '--git-common-dir');
+  if (common === null) return mainCheckoutFromFiles(root);
+  const gitDir = gitRevParse(root, '--git-dir');
+  if (!common || !gitDir) throw new Error(`work tree ${root} cannot be read by git (git rev-parse failed); make git able to read the work tree`);
+  const shared = resolve(root, common);
+  if (resolve(root, gitDir) === shared) {
+    if (gitRevParse(root, '--show-superproject-working-tree')) return null;
+    throw new Error(`work tree ${root} keeps its git directory in ${shared} and has no superproject; its main checkout cannot be named`);
+  }
+  if (basename(shared) !== '.git') throw new Error(`linked work tree ${root} does not name its main checkout: its shared git directory ${shared} does not end in .git (a linked work tree of a submodule is refused)`);
+  return dirname(shared);
+}
+
+// The project settings files the Read gate of read-budget-preflight.mjs judges, for a session whose directories are `dirs`
+// (the working directory and CLAUDE_PROJECT_DIR). Each directory counts its own files and those of the directories above it,
+// up to the root of its work tree; outside a work tree only the directory itself counts. A linked work tree also brings the
+// local file of its main checkout, whose relative rules count from the checkout and from the work tree. A file is listed once,
+// under the directory it belongs to (the same file reached through two directories is one source). A directory counts by its
+// real path (physicalPath), so a symbolic link into a work tree counts from the work tree it lies in. A submodule checkout adds
+// no main checkout file. Unlike projectSettingSources, which the provider worker uses unchanged, a linked work tree whose main
+// checkout cannot be named throws, and so does a linked work tree of a submodule.
+function readGateSettingSources(dirs) {
+  const sources = [];
+  const seen = new Set();
+  const add = (file, anchors) => {
+    let key = resolve(file);
+    try { key = realpathSync(file); } catch { /* a file that does not exist keeps its resolved path */ }
+    if (seen.has(key)) return;
+    seen.add(key);
+    sources.push({ file, dirs: anchors });
+  };
+  for (const start of dirs.map((dir) => physicalPath(dir))) {
+    const root = workTreeRootOf(start);
+    const chain = [start];
+    for (let dir = start; root && dir !== root;) {
+      dir = dirname(dir);
+      chain.push(dir);
+    }
+    for (const dir of chain) for (const name of PROJECT_SETTING_FILES) add(join(dir, '.claude', name), [dir]);
+    if (root && statSync(join(root, '.git')).isFile()) {
+      const main = mainCheckoutOf(root);
+      if (main) add(join(main, '.claude', 'settings.local.json'), [main, root]);
+    }
+  }
   return sources;
 }
 
@@ -804,20 +935,6 @@ function unignoredInWorkTree(files, cwd, { platform = process.platform, runGit }
   return null;
 }
 
-// Turns the compaction point of the OMC_JEV judgment points off for print-mode sessions, where
-// compaction cannot run: every compaction entry becomes compaction:off, and one is appended when
-// missing. Empty and "off" values are returned unchanged. With OMC_JEV_SESSION_STRICT=1 (strict) "OFF" in any case is the master switch and is returned unchanged too.
-function jevWithoutCompaction(value, strict = false) {
-  const text = String(value ?? '');
-  const master = strict ? text.trim().toLowerCase() : text.trim();
-  if (!text.trim() || master === 'off') return text;
-  const points = text.split(',').map((p) => p.trim()).filter(Boolean);
-  if (points.some((p) => p.split(':')[0] === 'compaction')) {
-    return points.map((p) => (p.split(':')[0] === 'compaction' ? 'compaction:off' : p)).join(',');
-  }
-  return [...points, 'compaction:off'].join(',');
-}
-
 // Regular expression source that matches `text` literally.
 const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
@@ -885,8 +1002,36 @@ function guardEnv(profile, extra = [], dirs = [], { accountSession = false } = {
   });
 }
 
+// The program and arguments that spawn starts for a claude or omc command, without a shell (so nothing is quoted). On Windows a bare name is
+// looked up on the PATH of `env` (.exe first, then .cmd, as resolveClaudeBinary does). An npm .cmd shim names its package script in its text
+// ("%~dp0\..\pkg\bin\x.js"): node starts that script with the arguments. An .exe and every program off Windows start as they are. A .cmd shim that names an existing .exe other than node.exe starts that .exe with the arguments. A .cmd that
+// names neither a script nor such an .exe would need cmd.exe, so it is refused, and so is a shim that cannot be read; both errors name the file.
+const SHIM_SCRIPT = /"%(?:~dp0|dp0%)\\([^"]+)"/gi;
+const JAVASCRIPT_SCRIPT = /\.(?:c|m)?js$/i;
+const NATIVE_PROGRAM = /\.exe$/i;
+const NODE_EXE = /(^|[\\/])node\.exe$/i;
+function starterCommand(program, args, { platform = process.platform, env = process.env } = {}) {
+  if (platform !== 'win32') return { file: program, args };
+  let file = program;
+  if (!/[\\/]/.test(program)) {
+    // Every PATH directory is tried for .exe before any .cmd, as resolveClaudeBinary does: a .cmd in an earlier directory does not hide a .exe in a later one.
+    const dirs = windowsPathDirs(env);
+    file = ['.exe', '.cmd'].flatMap((ext) => dirs.map((dir) => join(dir, program + ext))).find((candidate) => existsSync(candidate)) || program;
+  }
+  if (!/\.cmd$/i.test(file)) return { file, args };
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch (e) { throw new Error(`cannot read the command shim ${file}: ${e.code || e.message}`); }
+  for (const match of text.matchAll(SHIM_SCRIPT)) {
+    const target = resolve(dirname(file), ...match[1].split('\\'));
+    if (JAVASCRIPT_SCRIPT.test(target) && existsSync(target)) return { file: process.execPath, args: [target, ...args] };
+    if (NATIVE_PROGRAM.test(target) && !NODE_EXE.test(target) && existsSync(target)) return { file: target, args }; // the native bin of a package, not the node.exe that the shim itself names
+  }
+  throw new Error(`${file} names no JavaScript script or executable; it cannot start without cmd.exe`);
+}
+
 module.exports = {
   DEFAULT_HELPER,
+  starterCommand,
   COMMAND_NAMES,
   COPY_PATTERN,
   EXECUTOR_TOOLS,
@@ -905,14 +1050,17 @@ module.exports = {
   removeAccountsSession,
   ACCOUNT_ENV_KEYS,
   sweepCopies,
+  sweepStateCopies,
   shimDir,
+  shimBody,
   installShims,
   resolveClaudeBinary,
+  windowsPathDirs,
   workerArgs,
-  jevWithoutCompaction,
   guardEnv,
   mainCheckoutDir,
   projectSettingSources,
+  readGateSettingSources,
   projectRestrictions,
   settingsReadRules,
   managedSettingsFile,

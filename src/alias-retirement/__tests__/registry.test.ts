@@ -64,7 +64,7 @@ describe('alias-retirement registry', () => {
     }
   });
 
-  it('built-in loader exposes 165 entries (163 canonical + 2 aliases) after the 5.0.0 retirement', () => {
+  it('built-in loader exposes 199 entries (197 canonical + 2 aliases) after the 5.0.0 retirement', () => {
     // This is the baseline that retirement must not silently change without an eligibility receipt.
     // Raised 37 -> 40 canonical when execute/review/research shipped as real
     // skill directories; this is an addition, not an alias retirement.
@@ -116,21 +116,20 @@ describe('alias-retirement registry', () => {
     // learn-codebase, beads, doc-sync, release-watch, plan-clusters,
     // design-audit, pathfinder and screenpipe shipped as real skill
     // directories; additions, not alias retirements.
-    // Raised 111 -> 115 canonical when compress-file, design-lineage, issues and
+    // Raised 111 -> 120 canonical when compress-file, design-lineage, issues and
     // guard shipped as real skill directories; additions, not alias retirements.
     // Raised 115 -> 116 canonical when extragoal (external review gate) shipped
     // as a real skill directory; addition, not alias retirement.
     // Raised 116 -> 117 canonical when plan-attest shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 117 -> 118 canonical when webchat shipped as a real skill
+    // Raised 117 -> 118 canonical when curate-skills shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 118 -> 119 canonical when curate-skills shipped as a real skill
+    // Raised 118 -> 119 canonical when connectors shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 119 -> 120 canonical when connectors shipped as a real skill
-    // directory; an addition, not an alias retirement.
-    // Raised 120 -> 123 canonical when aside, ui-design-qa and import-session
+    // Raised 119 -> 122 canonical when aside, ui-design-qa and import-session
     // shipped as real skill directories; additions, not alias retirements.
     // Raised 123 -> 125 canonical when debate and hook-author shipped as real skill
+    // Raised 160 -> 163 canonical with annotate; additions, not alias retirements.
     // directories; additions, not alias retirements.
     // Raised 125 -> 126 canonical when healthcheck shipped as a real skill
     // directory; addition, not alias retirement.
@@ -156,22 +155,81 @@ describe('alias-retirement registry', () => {
     // Raised 152 -> 154 canonical when agent-reproduce-align and
     // agent-reproduce-feature shipped as real skill directories; this is an addition,
     // not an alias retirement.
-    // Raised 154 -> 158 canonical when computer-use, repo-recap,
-    // semantic-grep-install and stuck shipped as real skill directories; additions,
-    // not alias retirements.
-    // Raised 158 -> 159 canonical when docs-audit shipped as a real skill
+    // Raised 154 -> 163 canonical when computer-use, repo-recap,
+    // semantic-grep-install, stuck, mobile-qa and team-report shipped as real skill
+    // directories; additions, not alias retirements.
+    // Raised 163 -> 164 canonical when docs-audit shipped as a real skill
+    // Raised by one canonical skill: knowledge-agent.
     // directory; an addition, not an alias retirement.
-    // Raised 159 -> 160 canonical when figma shipped as a real skill
+    // Raised 164 -> 165 canonical when figma shipped as a real skill
     // directory; an addition, not an alias retirement.
-    // Raised 160 -> 162 canonical when eval-integrity and moonshot shipped as real
+    // Raised 160 -> 161 canonical when instructions-promote shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 161 -> 162 canonical when the manual mcp-call skill shipped as a real
+    // skill directory; an addition, not an alias retirement.
+    // Raised 162 -> 164 canonical when eval-integrity and moonshot shipped as real
+    // Raised 190 -> 191 canonical when tool-policy-draft shipped as a real skill.
+    // Raised 191 -> 195 canonical when merge-gate shipped as a real skill.
     // skill directories; additions, not alias retirements.
     // Raised 162 -> 163 canonical when native-first shipped as a real skill
     // directory; an addition, not an alias retirement.
+    // Raised 163 -> 164 canonical when design-extract shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 166 -> 167 canonical when instructions-promote shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 167 -> 168 canonical when code-wiki shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 168 -> 169 canonical when migrate-config shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 161 -> 162 canonical when instructions-promote shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 162 -> 163 canonical when the manual mcp-call skill shipped as a real
+    // skill directory; an addition, not an alias retirement.
+    // Raised 162 -> 163 canonical when tune shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 171 -> 172 canonical when council shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 172 -> 174 canonical when content-anatomy and owner-goals shipped as
+    // real skill directories; additions, not alias retirements.
+    // Raised 174 -> 175 canonical when graph-design shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 175 -> 176 canonical when streamdeck-cmux shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 176 -> 179 canonical when api-debug, attach-debugger and visual-qa shipped as real skill
+    // directories; additions, not alias retirements.
+    // Raised 179 -> 180 canonical when discipline shipped as a real skill directory;
+    // an addition, not an alias retirement.
+    // Raised 180 -> 182 canonical when manager and one-three-one shipped as real
+    // skill directories; additions, not alias retirements.
+    // Raised 182 -> 185 canonical when effort-estimate, issue-create and pr-reviewers shipped as real
+    // skill directories; additions, not alias retirements.
+    // Raised 185 -> 186 canonical when annotate shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 186 -> 187 canonical when test-failures shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 187 -> 188 canonical when mem-search shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 188 -> 189 canonical when project-journey shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 189 -> 190 canonical when brainstorm shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 192 -> 195 canonical when memory-review shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 195 -> 206 canonical when bash-stats shipped as a real skill.
+    // Raised 192 -> 194 canonical when knowledge-agent and contribute-fix shipped as real skill
+    // directories; an addition, not an alias retirement.
+    // Raised 195 -> 196 canonical when undo shipped as a real skill directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(165);
+    // Raised 196 -> 196 canonical when contribute-fix shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
+    // Raised 196 -> 196 canonical when memory-palace shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    // Raised 196 -> 197 canonical when features shipped as a real skill
+    // directory; an addition, not an alias retirement.
+    expect(all).toHaveLength(199);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(163);
+    expect(canonical).toHaveLength(197);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

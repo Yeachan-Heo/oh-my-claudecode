@@ -40,6 +40,9 @@ function getPluginDistEntrypoints(pluginRoot: string): string[] {
   const distEntrypoints = new Set([
     join(pluginRoot, "dist", "hud", "index.js"),
     join(pluginRoot, "dist", "team", "runtime-v2.js"),
+    // Imported by hook scripts through new URL(...), which the literal scan below does not see.
+    join(pluginRoot, "dist", "features", "checkpoint", "index.js"),
+    join(pluginRoot, "dist", "features", "session-archive", "hook.js"),
   ]);
   for (const hookScript of hookScripts) {
     const source = readFileSync(join(REPO_ROOT, hookScript), "utf8");

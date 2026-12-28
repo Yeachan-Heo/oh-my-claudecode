@@ -12,6 +12,9 @@ Your previous attempt did not output the completion promise. Continue working on
 <Purpose>
 Ralph is a PRD-driven persistence loop that keeps working on a task until ALL user stories in prd.json have passes: true and are reviewer-verified. It combines session persistence, automatic retry on failure, structured story tracking, and mandatory verification before completion.
 </Purpose>
+<Run_Cost_Limit>
+Before the first unit of work, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Always ask, even when a limit is already set: an earlier run's amount does not carry over. Skip the question only when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` once the run's state file is active (the command needs an active run), and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
+</Run_Cost_Limit>
 <Precondition_Feedback_Gate>
 NON-NEGOTIABLE, runs before any story work and at every verification gate:
 
@@ -123,6 +126,7 @@ Rules:
 - Read `docs/shared/agent-tiers.md` before first delegation to select correct agent tiers
 - Deliver the full implementation: no scope reduction, no partial completion, no deleting tests to make them pass
 - If a Claude Code `/goal` is mentioned, treat it as a native session-loop handoff/evidence source only and use the deterministic conflict policies `refuse`, `adopt_existing`, and `artifact_only` rather than non-deterministic warning handling. Ralph remains the OMC loop authority for this run; do not claim `/goal` independently ran tests or read files, and do not treat evaluator success as a substitute for Ralph reviewer verification.
+- When `OMC_RALPH_LOOP=1`, use `omc ralph loop "<task>"` for long work that needs a fresh context per attempt.
   </Execution_Policy>
 
 <Escalation_And_Stop_Conditions>
@@ -131,6 +135,7 @@ Rules:
 - Continue working when the hook system sends "The boulder never stops" -- this means the iteration continues
 - If the selected reviewer rejects verification, fix the issues and re-verify (do not stop)
 - If the same issue recurs across 3+ iterations, report it as a potential fundamental problem
+- **Hard budget (`OMC_BUDGET_ENFORCE=hard`)**: the budget-gate hook denies tools at 100%. `omc ralph afk` refuses to start with it unless `OMC_AFK_INCLUDE_USER_SETTINGS=1` is set, because a headless session loads hooks only from that opt-in.
 - **Budget stop (opt-in, ATTENDED RUNS ONLY)**: when `OMC_RUN_BUDGET_TOKENS` is set, compare session token spend against it at each iteration boundary — the `trace_summary` MCP tool reports token usage. At 90% of budget, finish the current story and stop starting new ones. At 100%, stop with a budget report: state preserved (progress.txt and state files), resumable with a later ralph invocation. Budget exhaustion is a stop condition, not a failure. **Headless caveat (verified live, spec #45):** a session launched with `--setting-sources project,local` (i.e. `omc ralph afk`) does not register the OMC MCP server at all — `trace_summary` does not exist there, so this budget stop CANNOT fire in a headless run. In headless, cost control is task sizing and the afk launcher's own boundaries; do not claim budget enforcement you cannot perform.
 - **Do NOT stop after Step 7 approval.** The boulder continues through 7 → 7.5 → 7.6 → 8 in the same turn as a single chain. Step 7 is a checkpoint inside the loop, not a reporting moment. Treating an architect/critic APPROVED verdict as "time to summarise and wait for user acknowledgment" is a polite-stop anti-pattern — the only reporting moments in Ralph are Step 8 (terminal closeout and successful cancel) or Step 9 (rejection).
 </Escalation_And_Stop_Conditions>
@@ -209,7 +214,36 @@ Rules:
 - Exit 0 confirms the post-deslop regression state matches the baseline (baseline-only failures are recorded warnings, not a reason to loop here forever). Exit 1 means NEW failures — roll back the cleaner changes or fix the regression, then re-verify until it exits 0.
 - Only proceed to completion after the verify call exits 0 (or `--no-deslop` was explicitly specified).
 
-8. **On approval, terminal closeout and cleanup**: After Step 7.6 passes (with Step 7.5 completed, or skipped via `--no-deslop`), run the closeout below and any applicable Step 10 incident work item before PR creation or `/oh-my-claudecode:cancel` state cleanup. When the user or mode invocation explicitly authorizes publishing and draft-PR creation, draft the body with `/oh-my-claudecode:pr` and create the draft PR. Do not push or open a PR based on completion alone. Mark an authorized draft ready only after the user accepts the completion report. Before any other terminal `/cancel` or state cleanup, including user-requested cancellation, run the same closeout first.
+7.7 **Factcheck gate** (only when the raw config sets `guards.factcheck.enabled` to `true`; otherwise skip this step and write nothing):
+
+- Read the key from the raw files, not merged defaults: project `.claude/omc.jsonc` first, then user `$XDG_CONFIG_HOME/claude-omc/config.jsonc` (default `~/.config/claude-omc/config.jsonc`). A value in the project file wins; any other value counts as unset.
+- Write `.omc/state/factcheck/claims.json` from facts of this run, shaped as in the example below. List only project files you changed; never list OMC state (`.omc/`) or `omc ...` commands, which the guard flags as forbidden. All four gate keys are required: `selftest_ran` (the self-test ran), `goldens_ran` (the golden checks ran), `sentinel_stop_smoke_ran` (the sentinel stop smoke check ran), `shadow_leak_check_ran` (the shadow-leak check ran). A gate is `true` only when its command is listed in `commands_executed` and ran in this run with fresh output; otherwise it stays `false`.
+- Run `omc factcheck --claims .omc/state/factcheck/claims.json` from the project root (the resolved command from Precondition step 0). Exit 0 is PASS or WARN; exit 1 is FAIL. On FAIL, correct only facts that are wrong (a path that does not exist, a command not actually run); never rewrite the file just to reach PASS. If a FAIL remains because of facts you cannot change (for example strict mode with a gate that must stay `false`), report the FAIL as a blocker in the Step 8 closeout and end the run as blocked; do not claim the run passed. Never set such a gate to `true`.
+- Under `omc ralph afk` only `omc ralph verify` is granted. If this command is refused or cannot run, report a blocker in the Step 8 closeout; never record it as passed.
+
+Example claims file:
+```json
+{
+  "schema_version": "1.0",
+  "run_id": "ralph-session-001",
+  "ts": "2026-12-27T10:00:00+01:00",
+  "cwd": "/abs/path/to/project",
+  "mode": "ralph",
+  "files_modified": ["src/hooks/factcheck/index.ts"],
+  "files_created": [],
+  "files_deleted": [],
+  "artifacts_expected": [],
+  "gates": {
+    "selftest_ran": true,
+    "goldens_ran": false,
+    "sentinel_stop_smoke_ran": false,
+    "shadow_leak_check_ran": false
+  },
+  "commands_executed": ["npm test"]
+}
+```
+
+8. **On approval, terminal closeout and cleanup**: After Step 7.6 passes (with Step 7.5 completed, or skipped via `--no-deslop`) and Step 7.7 is done, its blocker is reported, or it does not apply, run the closeout below and any applicable Step 10 incident work item before PR creation or `/oh-my-claudecode:cancel` state cleanup. When the user or mode invocation explicitly authorizes publishing and draft-PR creation, draft the body with `/oh-my-claudecode:pr` and create the draft PR. Do not push or open a PR based on completion alone. Mark an authorized draft ready only after the user accepts the completion report. Before any other terminal `/cancel` or state cleanup, including user-requested cancellation, run the same closeout first.
 
    The deslop record was written in Step 7.5; `omc ralph closeout --check` confirms it still matches the criteria revision.
 
@@ -340,6 +374,7 @@ Why good: The falsified criterion stops governing, the measurement is preserved 
 - [ ] Selected reviewer verification passed against specific acceptance criteria
 - [ ] ai-slop-cleaner pass completed on changed files (or `--no-deslop` specified)
 - [ ] Post-deslop regression tests pass, or only failures already present in the feedback baseline (same treatment as the test/build lines)
+- [ ] Factcheck verdict PASS or WARN, or Step 7.7 does not apply (or its blocker is reported)
 - [ ] `omc ralph closeout --deslop completed|skipped` recorded, and `omc ralph verify` exits 0 against it
 - [ ] `/oh-my-claudecode:cancel` run for clean state cleanup
 </Final_Checklist>

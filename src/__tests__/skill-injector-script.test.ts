@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as esbuild from 'esbuild';
@@ -162,7 +162,7 @@ Write concise release notes.`);
     mkdirSync(join(pluginRoot, 'dist', 'hooks'), { recursive: true });
     writeFileSync(join(scriptsDir, 'skill-injector.mjs'), readFileSync(SCRIPT_PATH));
     provisionStandaloneStateLockBridge(PACKAGE_ROOT, join(libDir, 'state-lock.mjs'));
-    for (const file of ['stdin.mjs', 'context-text-loader.mjs', 'off-record-gate.mjs', 'atomic-write.mjs']) {
+    for (const file of ['stdin.mjs', 'context-text-loader.mjs', 'hook-context-dedup.mjs', 'code-pointers.mjs', 'windows-search.mjs', 'off-record-gate.mjs', 'atomic-write.mjs']) {
       writeFileSync(join(libDir, file), readFileSync(join(PACKAGE_ROOT, 'scripts', 'lib', file)));
     }
     const longTrigger = `budget-trigger-${'x'.repeat(850)}`;
@@ -220,7 +220,7 @@ Write concise release notes.`);
     mkdirSync(join(pluginRoot, 'dist', 'hooks'), { recursive: true });
     writeFileSync(join(pluginRoot, 'dist', 'hooks', 'skill-bridge.cjs'), readFileSync(join(PACKAGE_ROOT, 'dist', 'hooks', 'skill-bridge.cjs')));
     provisionStandaloneStateLockBridge(PACKAGE_ROOT, join(libDir, 'state-lock.mjs'));
-    for (const file of ['config-dir.mjs', 'stdin.mjs', 'atomic-write.mjs', 'utf8-bom.mjs', 'context-text-loader.mjs', 'off-record-gate.mjs', 'windows-search.mjs', 'windows-search.cjs', 'hook-timeout.cjs']) {
+    for (const file of ['config-dir.mjs', 'stdin.mjs', 'atomic-write.mjs', 'utf8-bom.mjs', 'context-text-loader.mjs', 'hook-context-dedup.mjs', 'windows-search.mjs', 'windows-search.cjs', 'hook-timeout.cjs', 'off-record-gate.mjs', 'code-pointers.mjs']) {
       writeFileSync(join(libDir, file), readFileSync(join(process.cwd(), 'scripts', 'lib', file)));
     }
     writeFileSync(join(scriptsDir, 'run.cjs'), readFileSync(join(process.cwd(), 'scripts', 'run.cjs')));
@@ -332,5 +332,45 @@ Module._load = function(request, parent, isMain) {
 
     expect(context).not.toContain('Project Skill');
     expect(context).toContain('User Skill');
+  });
+});
+
+describe('skill-injector.mjs message-ref module load failure', () => {
+  function runWithoutMessageRef(prompt: string) {
+    const pluginRoot = makeTempDir('skill-injector-message-ref-missing-');
+    cpSync(join(PACKAGE_ROOT, 'scripts'), join(pluginRoot, 'scripts'), { recursive: true });
+    rmSync(join(pluginRoot, 'scripts', 'lib', 'message-ref.mjs'));
+    const projectDir = makeTempDir('skill-injector-message-ref-project-');
+    const configDir = makeTempDir('skill-injector-message-ref-config-');
+    const raw = execFileSync(NODE, [join(pluginRoot, 'scripts', 'skill-injector.mjs')], {
+      cwd: projectDir,
+      encoding: 'utf-8',
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: projectDir, session_id: 'message-ref-missing', prompt }),
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DISABLE_OMC: '',
+        OMC_SKIP_HOOKS: '',
+        OMC_MESSAGE_REF: '1',
+        OMC_TOP_OF_MIND_TEXT: 'Fallback context stays',
+        OMC_TOP_OF_MIND_FILE: '',
+        OMC_TOP_OF_MIND_DIRECTIVES: '',
+        HOME: configDir,
+        USERPROFILE: configDir,
+        CLAUDE_CONFIG_DIR: configDir,
+      },
+      timeout: 15000,
+    });
+    return JSON.parse(raw.trim());
+  }
+
+  it('blocks #? with the fallback reason when the message-ref import rejects', () => {
+    expect(runWithoutMessageRef('#?')).toEqual({ decision: 'block', reason: 'The reply list is not available.' });
+  });
+
+  it('keeps another context source on an ordinary prompt when the message-ref import rejects', () => {
+    const output = runWithoutMessageRef('ordinary prompt');
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.additionalContext).toContain('<top-of-mind>\nFallback context stays');
   });
 });

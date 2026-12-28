@@ -138,13 +138,6 @@ describe('scoreRubric', () => {
     expect(result.verdict).toBe('pass');
   });
 
-  it('gives fail, not unverified, when a null criterion sits beside a failing one', () => {
-    const result = scoreRubric(profileRubric('plan'), [4, 4, null, 4, 2]);
-    expect(result.verdict).toBe('fail');
-    expect(result.failingCriteria).toEqual([PLAN_NAMES[4]]);
-    expect(result.unverifiedCriteria).toEqual([PLAN_NAMES[2]]);
-  });
-
   it('passes when every criterion is 4', () => {
     const result = scoreRubric(profileRubric('plan'), [4, 4, 4, 4, 4]);
     expect(result.aggregate).toBe(100);
@@ -157,6 +150,13 @@ describe('scoreRubric', () => {
     expect(result.aggregate).toBe(80);
     expect(result.unverifiedCriteria).toEqual([PLAN_NAMES[2]]);
     expect(result.failingCriteria).toEqual([]);
+  });
+
+  it('gives fail, not unverified, when a null criterion sits beside a failing one', () => {
+    const result = scoreRubric(profileRubric('plan'), [4, 4, null, 4, 2]);
+    expect(result.verdict).toBe('fail');
+    expect(result.failingCriteria).toEqual([PLAN_NAMES[4]]);
+    expect(result.unverifiedCriteria).toEqual([PLAN_NAMES[2]]);
   });
 
   it('rejects scores of the wrong length or outside 0-4', () => {

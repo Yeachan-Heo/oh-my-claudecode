@@ -23,7 +23,9 @@
 //
 // start [--cwd DIR] [--brief FILE] [--max-tool-calls N] [--] TEXT: quota gate (refusal: exit 4), a check of a free
 // session slot without taking it (none: exit 3), the task file, then a detached `_start` process; prints the id at
-// once. `_start` takes the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock (starts in one directory do
+// once. Once `_start` holds the start lock and the cwd is a git repository, the task file records start_sha (HEAD at
+// that moment) as the journal's fallback diff base after a worker branch merge (the worktree metadata baseCommit wins
+// when present). `_start` takes the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock (starts in one directory do
 // not run in parallel), records omc_started_at, runs provider-team with `1:claude:executor --no-decompose TEXT`,
 // confirms the real team name from the team state directory (a state that appears after the name poll is looked up
 // again after provider-team ends: the record and the self-removal of a cancelled task use its actual name). The
@@ -143,7 +145,9 @@ const taskPath = (id) => join(tasksDir(), `${id}.json`);
 
 // All calls of omc go through one function; the binary comes from the environment (tests).
 function callOmc(e, args, options = {}) {
-  return spawnSync(e.OMC_PROVIDER_TASK_OMC_BIN || 'omc', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, ...options });
+  let invocation;
+  try { invocation = settingsLib.starterCommand(e.OMC_PROVIDER_TASK_OMC_BIN || 'omc', args); } catch (error) { return { error, status: null, signal: null, stdout: '', stderr: '' }; }
+  return spawnSync(invocation.file, invocation.args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, ...options });
 }
 // The command that starts a team: the fake of the tests, otherwise provider-team next to this script.
 const teamCommand = (e) => (e.OMC_PROVIDER_TASK_TEAM_BIN ? [e.OMC_PROVIDER_TASK_TEAM_BIN] : [process.execPath, join(__dirname, 'provider-team.cjs')]);
@@ -498,7 +502,8 @@ async function doctor() {
   } catch (e) { fail(EXIT.CONFIG, `cannot prepare the provider settings (${e.message}); the smoke test is aborted`); }
   // The environment of the child is built from the allow-list of the executor; the key goes in explicitly: a process with the provider key does not get the rest of the environment of the lead.
   const childEnv = executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: endpoint.viaProxy ? endpoint.clientToken : read.key }, profile });
-  const args = ['-p', 'Reply with just: ok', '--output-format', 'json', '--model', alias, '--effort', effort, '--settings', file, '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
+  // The smoke test loads the user settings source only, as the worker does: the hooks and settings of this directory do not run with the provider token.
+  const args = ['-p', 'Reply with just: ok', '--output-format', 'json', '--model', alias, '--effort', effort, '--setting-sources', 'user', '--settings', file, '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
   // The managed local model service of the profile must answer before claude starts, as in provider-launch and the provider worker: the lease
   // is given back once claude has ended, or before the doctor fails on the service.
   let leased = false;
@@ -511,7 +516,10 @@ async function doctor() {
     leased = true;
   }
   const begin = Date.now();
-  const w = spawnSync(real, args, { encoding: 'utf8', env: childEnv, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
+  // An npm .cmd claude on Windows runs its package script through node (settings.cjs starterCommand).
+  let invocation;
+  try { invocation = settingsLib.starterCommand(real, args); } catch (error) { if (leased) localService.release(profile, env); fail(EXIT.NO_BINARY, error.message); }
+  const w = spawnSync(invocation.file, invocation.args, { encoding: 'utf8', env: childEnv, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
   if (leased) localService.release(profile, env);
   const took = ((Date.now() - begin) / 1000).toFixed(1);
   const output = `${w.stdout || ''}\n${w.stderr || ''}`;
@@ -725,11 +733,20 @@ async function startInternal(id) {
   // (start_failed) takes the started team away. Any other saved verdict is a report about a team that runs, and a verdict
   // that waits for the leader (blocked, worker_dead) is exactly the state the leader may still want to recover.
   const cancelsStartedTeam = (d) => Boolean(d && (d.killed || d.rejected || (d.verdict && d.verdict.status === 'start_failed')));
+  // HEAD of the task cwd now that the start lock is held, so a task queued behind another start does not record a stale
+  // base (the worker branch is created from the then-current HEAD). The journal diffs the branch against it when the
+  // branch is already merged into HEAD. Null outside a git repository.
+  let startSha = null;
+  try {
+    const r = spawnSync(env.OMC_PROVIDER_TASK_GIT_BIN || 'git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd, encoding: 'utf8', env });
+    const out = r.status === 0 ? String(r.stdout || '').trim() : '';
+    if (/^[0-9a-f]{40,}$/.test(out)) startSha = out;
+  } catch { /* no git: the journal falls back to the merge-base */ }
   let cancelled = false;
   try {
     completeTask(id, env, (d) => {
       if (isCancelled(d)) { cancelled = true; return { ...d, start_error: 'cancelled before the team was started' }; }
-      return { ...d, omc_started_at: new Date().toISOString() };
+      return { ...d, omc_started_at: new Date().toISOString(), ...(startSha ? { start_sha: startSha } : {}) };
     });
   } catch (e3) {
     console.error(`_start: writing omc_started_at failed (${e3.message}); the grace period is evaluated from start_pid`);

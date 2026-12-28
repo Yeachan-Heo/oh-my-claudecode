@@ -42,7 +42,8 @@ function extractBashBlocks(filePath: string): { startLine: number; content: stri
 
 /**
  * Find lines in bash blocks that use $HOME/.claude without the
- * ${CLAUDE_CONFIG_DIR:-$HOME/.claude} pattern.
+ * ${CLAUDE_CONFIG_DIR:-$HOME/.claude} pattern. A line that reads CLAUDE_CONFIG_DIR into a variable first and
+ * falls back to $HOME/.claude when it is blank (the omc-doctor copy of config-dir.sh) respects it too.
  */
 function findHardcodedHomeClaude(filePath: string): { line: number; text: string }[] {
   const blocks = extractBashBlocks(filePath);
@@ -53,7 +54,7 @@ function findHardcodedHomeClaude(filePath: string): { line: number; text: string
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       // Match $HOME/.claude that is NOT inside ${CLAUDE_CONFIG_DIR:-$HOME/.claude}
-      if (/\$HOME\/\.claude/.test(line) && !/\$\{CLAUDE_CONFIG_DIR:-\$HOME\/\.claude\}/.test(line)) {
+      if (/\$HOME\/\.claude/.test(line) && !/\$\{CLAUDE_CONFIG_DIR:-\$HOME\/\.claude\}|\bC="\$\{CLAUDE_CONFIG_DIR:-\}".*'?'\) C=\$HOME\/\.claude;;/.test(line)) {
         violations.push({
           line: block.startLine + i,
           text: line.trim(),
