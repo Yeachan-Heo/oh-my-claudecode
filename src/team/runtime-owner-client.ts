@@ -1121,7 +1121,7 @@ function windowsOwnerTreeTerminationScript(
   waitMs: number,
 ): string {
   const targetLines = targets
-    .map(target => `  @(${target.pid}, '${target.startTicks}'),`)
+    .map((target, index) => `  @(${target.pid}, '${target.startTicks}')${index + 1 < targets.length ? ',' : ''}`)
     .join('\n');
   return [
     'Add-Type -TypeDefinition @"',
@@ -1563,6 +1563,40 @@ export function decideDeadOwnerActiveFences(
   return { release, block };
 }
 
+/**
+ * A detached owner is launched either as the initial service owner (mode in
+ * argv) or as a recovery successor (only the runtime path in argv, mode in
+ * OMC_RECOVERY_OWNER_INPUT). Bind either launch form to this instance.
+ */
+function ownedServiceOwnerLaunchMatches(pid: number, instanceId: string): boolean {
+  let argv: string[];
+  try {
+    argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+  } catch {
+    return false;
+  }
+  if (argv[argv.length - 1] === '') argv.pop();
+  if (argv.length === 4 && argv[2] === '--service-owner' && argv[3] === instanceId) return true;
+  if (argv.length !== 2) return false;
+  let environ: string;
+  try {
+    environ = readFileSync(`/proc/${pid}/environ`, 'utf8');
+  } catch {
+    return false;
+  }
+  for (const entry of environ.split('\0')) {
+    if (!entry.startsWith('OMC_RECOVERY_OWNER_INPUT=')) continue;
+    try {
+      const input = JSON.parse(entry.slice('OMC_RECOVERY_OWNER_INPUT='.length)) as { instanceId?: unknown };
+      return typeof input.instanceId === 'string'
+        && normalizeRecoveryInstanceId(input.instanceId) === instanceId;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 /** Caller must hold the team instance lifecycle lock. */
 export async function retireServiceOwnerGroupUnderLock(
   binding: TeamInstanceBinding, owner: TeamRuntimeOwnerEpoch, allowDrain: boolean,
@@ -1610,14 +1644,8 @@ export async function retireServiceOwnerGroupUnderLock(
   if (allowDrain && config.lifecycle_state === 'shutting_down') return false;
   if (group.leaderAlive) {
     requireOwnerProcessIdentity(fence.record, owner.pid, owner.process_started_at);
-    if (process.platform === 'linux') {
-      let argv: string[];
-      try {
-        argv = readFileSync(`/proc/${owner.pid}/cmdline`, 'utf8').split('\0');
-      } catch {
-        throw new Error('runtime_owner_fence_lost');
-      }
-      if (argv[2] !== '--service-owner' || argv[3] !== binding.instance_id) throw new Error('runtime_owner_fence_lost');
+    if (process.platform === 'linux' && !ownedServiceOwnerLaunchMatches(owner.pid, binding.instance_id)) {
+      throw new Error('runtime_owner_fence_lost');
     }
   }
   const result = await terminateServiceOwnerProcessGroup(
@@ -1716,10 +1744,21 @@ export async function processOwnerShutdown(
   } catch (error) {
     reply = { id, deadline, error: error instanceof Error ? error.message : String(error) };
   }
-  try {
-    if (readShutdownMessage(cwd, path)?.id === id) atomicWriteJson(path, reply);
-  } catch (error) {
-    process.stderr.write(`[runtime-owner] shutdown reply failed: ${error}\n`);
+  let replyPublished = false;
+  for (;;) {
+    try {
+      if (readShutdownMessage(cwd, path)?.id === id) atomicWriteJson(path, reply);
+      replyPublished = true;
+      break;
+    } catch (error) {
+      process.stderr.write(`[runtime-owner] shutdown reply failed: ${error}\n`);
+      if (Date.now() >= deadline) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+  if (!replyPublished) {
+    process.stderr.write('[runtime-owner] shutdown reply could not be persisted before deadline\n');
+    return false;
   }
   return reply.result?.outcome === 'cleaned';
 }

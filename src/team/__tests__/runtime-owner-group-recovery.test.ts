@@ -16,6 +16,7 @@ import {
   inspectServiceOwnerGroup,
   isServiceOwnerGroupConfirmedStopped,
   requestOwnerShutdown,
+  retireServiceOwnerGroupUnderLock,
 } from '../runtime-owner-client.js';
 import { canonicalRecoveryPayloadHash, reserveRecoveryRequest } from '../recovery-request-store.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
@@ -214,6 +215,24 @@ async function spawnOrphanGroupMember(): Promise<{ leaderPid: number; memberPid:
 }
 
 
+
+async function spawnRecoverySuccessor(cwd: string, instanceId: string): Promise<ChildProcess> {
+  const scriptPath = join(cwd, 'recovery-successor.cjs');
+  writeFileSync(scriptPath, 'setInterval(() => {}, 1000);\n', 'utf8');
+  const child = spawn(process.execPath, [scriptPath], {
+    detached: true,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      OMC_RECOVERY_OWNER_INPUT: JSON.stringify({
+        teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'successor-request', instanceId,
+      }),
+    },
+  });
+  if (!child.pid) throw new Error('recovery successor did not start');
+  return child;
+}
+
 function installFakeWindowsPowerShell(
   table: string,
   options: { afterTermination?: string; killExit?: number } = {},
@@ -221,7 +240,7 @@ function installFakeWindowsPowerShell(
   const dir = createTempDir(join(tmpdir(), 'omc-fake-powershell-'));
   const tablePath = join(dir, 'table.txt');
   writeFileSync(tablePath, table, 'utf8');
-  let script = '#!/bin/sh\ncase "$*" in\n  *Add-Type*)\n';
+  let script = '#!/bin/sh\ncase "$*" in\n  *Add-Type*)\n    case "$*" in *",)"*) exit 99 ;; esac\n';
   if (options.afterTermination !== undefined) {
     const afterPath = join(dir, 'after.txt');
     writeFileSync(afterPath, options.afterTermination, 'utf8');
@@ -275,6 +294,30 @@ describe('service owner group classification and recovery', () => {
         .resolves.toEqual({ outcome: 'cleaned' });
       expect(retryLocally).toHaveBeenCalledTimes(1);
       expect(() => process.kill(child.pid!, 0)).not.toThrow();
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'retires a Linux recovery successor launched through OMC_RECOVERY_OWNER_INPUT',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'omc-recovery-successor-'));
+      dirs.push(cwd);
+      seedServiceTeam(cwd);
+      const child = await spawnRecoverySuccessor(cwd, INSTANCE_ID);
+      children.push(child);
+      const liveStart = currentProcessStartIdentity(child.pid!);
+      const liveStrict = currentStrictProcessStartIdentity(child.pid!);
+      if (!liveStart || !liveStrict) throw new Error('fixture live identity unavailable');
+      const owner = publishOwnerEpoch(cwd, TEAM, 1, {
+        pid: child.pid!,
+        processStartedAt: liveStart,
+        serviceOwnerStartedAt: liveStrict,
+        nonce: 'recovery-successor-owner',
+      });
+      writeOwnerIntoConfig(cwd, TEAM, owner);
+      const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+      await expect(retireServiceOwnerGroupUnderLock(binding, owner, false)).resolves.toBe(true);
+      expect(isProcessIdentityDead(owner)).toBe(true);
     },
   );
 

@@ -1,15 +1,15 @@
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync as createTempDir, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { canonicalRecoveryPayloadHash, readRecoveryOutcome, readRecoveryRequestReservation, reserveRecoveryRequest, writeRecoveryFinal } from '../recovery-request-store.js';
 import { startServiceOwner, processOwnerShutdown, requestOwnerShutdown, createRecoveryOwnerClient, isExpectedRecoveryOwnerSuccessor, recoveryOwnerBootstrapTestHooks, requestRuntimeOwnerRecovery, setRuntimeOwnerDispatch, withRecoveryAdmissionLock, type RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
 import type { RecoverDeadWorkerV2Result } from '../types.js';
-import { absPath, TeamPaths } from '../state-paths.js';
+import { absPath, canonicalTeamStatePath, TeamPaths } from '../state-paths.js';
 
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, publishOwnerEpoch } from '../team-owner-epoch.js';
 import * as ownerEpoch from '../team-owner-epoch.js';
@@ -1272,6 +1272,38 @@ it('allows retry after an abandoned reply while protecting a pending shutdown', 
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'retries shutdown reply publication after a transient mailbox failure',
+  async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-shutdown-reply-retry-'));
+    try {
+      const teamName = 'recovery-team';
+      const binding = createTeamInstanceBinding({ teamName, cwd, instanceId: INSTANCE_ID });
+      const owner = publishOwnerEpoch(cwd, teamName, 1);
+      const shutdown = vi.fn().mockResolvedValue({ outcome: 'cleaned' });
+      const wait = requestOwnerShutdown(binding, owner, {});
+      const key = createHash('sha256')
+        .update(JSON.stringify([binding.instance_id, owner.epoch, owner.nonce]))
+        .digest('hex');
+      const mailboxPath = canonicalTeamStatePath(
+        cwd, join(TeamPaths.teamInstanceAuthorityRoot(binding.workspace_hash, teamName), `shutdown-${key}.json`),
+      );
+      const mailboxDir = dirname(mailboxPath);
+      chmodSync(mailboxDir, 0o500);
+      const restore = setTimeout(() => chmodSync(mailboxDir, 0o700), 20);
+      try {
+        await expect(processOwnerShutdown(teamName, cwd, INSTANCE_ID, shutdown, owner)).resolves.toBe(true);
+        await expect(wait()).resolves.toEqual({ outcome: 'cleaned' });
+      } finally {
+        clearTimeout(restore);
+        chmodSync(mailboxDir, 0o700);
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  },
+);
 
 it('relays gate failures and preserved work to the shutdown caller without retiring the owner', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'omc-shutdown-'));
