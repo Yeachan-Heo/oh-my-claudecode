@@ -1145,6 +1145,22 @@ describe('stream session', () => {
     await waitUntil(() => !twilio.open);
   });
 
+  it('close does not report unheard for a begun reply given back on resume, after the greeting was heard', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+
+    rig.events.likelyEnded('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście');
+    // The callee speaks on: the probe is given back, and the ears give the whole line again. No reply was cut.
+    rig.events.resumed();
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+
+    const rest = rig.live?.close();
+    expect(rest).toEqual({ lines: [], unanswered: null, opening: false });
+    expect(rest).not.toHaveProperty('unheard');
+    await waitUntil(() => !twilio.open);
+  });
+
   it('close leaves unheard out when no reply was cut', async () => {
     const rig = await startRig();
     await beginCall(rig);

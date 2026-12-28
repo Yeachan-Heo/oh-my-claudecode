@@ -131,6 +131,8 @@ class StreamSession implements LiveCall {
    * is started without new words, so the question is answered once.
    */
   private unheard = false;
+  /** The last cut reply was heard in no word. Cleared by a reply that plays in full and by a cut that the callee heard words of. */
+  private cutUnheard = false;
   private calleeSpeaking = false;
   private silentPeriods = 0;
   private greetingSpoken = false;
@@ -220,11 +222,8 @@ class StreamSession implements LiveCall {
     const lines: SpokenLine[] = [];
     // The flag is set now, or a turn that took it leaves unfinished: the callee has not heard the last reply.
     let unheard = this.unheard;
-    // A cut that the callee heard nothing of, still held by the session or left with a turn that never sounded.
-    let missed = this.cutHeard === '';
     for (const turn of this.queue.splice(0)) {
       if (turn.unheardBefore && (turn !== head || headHeard === '')) unheard = true;
-      if (turn.previousHeard === '') missed = true;
       if (turn === head && turn.kind !== 'owner' && turn.sounding && turn.audioSent) {
         lines.push(...spokenLines(turn, headHeard));
       } else if (turn.kind === 'owner') {
@@ -235,7 +234,7 @@ class StreamSession implements LiveCall {
       lines.push(...turn.after);
       stopTurn(turn);
     }
-    if (missed && headHeard === '') unheard = true;
+    if (this.cutUnheard && headHeard === '') unheard = true;
     const unanswered = this.owed;
     this.owed = null;
     this.clearTimers();
@@ -456,6 +455,7 @@ class StreamSession implements LiveCall {
     this.record(turn, heard, true);
     this.drop(turn);
     this.cutHeard = heard;
+    this.cutUnheard = heard === '';
   }
 
   /**
@@ -615,6 +615,7 @@ class StreamSession implements LiveCall {
   private played(turn: Turn): void {
     if (this.closed || turn.stopped) return;
     if (turn.kind === 'greeting') this.greetingSpoken = true;
+    if (turn.kind === 'answer') this.cutUnheard = false;
     try {
       this.record(turn, turn.text, false);
       this.drop(turn);
