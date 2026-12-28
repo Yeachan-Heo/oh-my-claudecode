@@ -175,6 +175,7 @@ psm_relative_filter() {
         key="${entry%%$'\n'*}"
         value="${entry#*$'\n'}"
         read -r -a words <<< "$value"
+        (( ${#words[@]} )) || continue
         for i in "${!words[@]}"; do
             words[i]="${words[i]//[\"\']/}"
         done

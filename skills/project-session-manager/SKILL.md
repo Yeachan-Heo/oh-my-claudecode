@@ -339,8 +339,11 @@ Parse `{{ARGUMENTS}}` to determine:
    <!-- psm-review-tmux -->
    ```bash
    PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/config.sh"
    source "$PSM_SKILL_DIR/lib/review-trust.sh"
    psm_review_skill_guard 7 || exit 4
+   psm_init > /dev/null || exit 1
+   worktree_path="$(psm_get_worktree_root)/$project_alias/pr-$pr_number"
    tmux new-session -d -s "psm_${project_alias}_pr-$pr_number" -c "$worktree_path"
    ```
 
@@ -348,16 +351,18 @@ Parse `{{ARGUMENTS}}` to determine:
    <!-- psm-review-send -->
    ```bash
    PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/config.sh"
    source "$PSM_SKILL_DIR/lib/tmux.sh"
    source "$PSM_SKILL_DIR/lib/review-trust.sh"
    psm_review_skill_guard 8 || exit 4
+   psm_init > /dev/null || exit 1
 
    psm_send_review_prompt() {
      if [[ ! "$pr_number" =~ ^[0-9]+$ ]]; then
        echo "error|invalid PR number: $pr_number"
        return 1
      fi
-     local worktree_path="$HOME/.psm/worktrees/$project_alias/pr-$pr_number"
+     local worktree_path="$(psm_get_worktree_root)/$project_alias/pr-$pr_number"
      if [[ ! -f "$worktree_path/.psm-session.json" ]]; then
        echo "error|missing $worktree_path/.psm-session.json"
        return 1
@@ -376,11 +381,13 @@ Parse `{{ARGUMENTS}}` to determine:
    Session ready!
 
      ID: omc:pr-123
-     Worktree: ~/.psm/worktrees/omc/pr-123
+     Worktree: <worktree root>/omc/pr-123
      Tmux: psm_omc_pr-123
 
    To attach: tmux attach -t psm_omc_pr-123   (or: psm attach omc:pr-123)
    ```
+
+   `<worktree root>` is the configured one: `psm_get_worktree_root` prints it (`defaults.worktree_root` in `~/.psm/projects.json`, `~/.psm/worktrees` when unset). Print the path it gives, the same one steps 4, 7 and 8 use.
 
 ### Subcommand: `fix <ref>`
 

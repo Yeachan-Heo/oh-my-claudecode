@@ -201,7 +201,6 @@ run_block() {
         echo "repo=\"example/demo\""
         echo "pr_number=1"
         echo "local_path=\"${case_dir}/local\""
-        echo "worktree_path=\"${case_dir}/home/.psm/worktrees/demo/pr-1\""
         echo "source \"${SCRIPT_DIR}/../lib/config.sh\""
         echo "psm_init >/dev/null"
         extract_skill_block "$marker"
@@ -216,6 +215,12 @@ make_worktree_with_metadata() {
     # Step 7 has started the tmux session before step 8 runs, so the session exists for step 8.
     touch "$1/tmux.session"
     echo '{}' > "$1/home/.psm/worktrees/demo/pr-1/.psm-session.json"
+}
+
+# The registry of project demo with defaults.worktree_root set to <case>/custom-root, so the steps must read it.
+write_custom_root_projects() {
+    mkdir -p "$1/home/.psm"
+    jq -n --arg local "$1/local" --arg root "$1/custom-root" '{aliases: {demo: {repo: "example/demo", local: $local, default_base: "main"}}, defaults: {worktree_root: $root}}' > "$1/home/.psm/projects.json"
 }
 
 # The `psm.sh review` registry for project demo, pointing at the fixture clone of <case>.
@@ -337,6 +342,42 @@ for mode in unset "" off; do
     assert_equals "switch ${label}: step 8 exits 0" "0" "$BLOCK_RC"
     assert_contains "switch ${label}: step 8 sends the prompt" "Review PR #1." "$(cat "${case_dir}/tmux.log" 2>/dev/null || true)"
 done
+
+echo ""
+echo "=== SKILL.md steps 4, 7 and 8 use the configured worktree_root ==="
+
+case_dir="$(new_case "custom-root-step4")"
+setup_case "$case_dir" false
+write_custom_root_projects "$case_dir"
+run_block psm-review-context "$case_dir" unset
+assert_equals "custom root, step 4: the block succeeds" "0" "$BLOCK_RC"
+assert_equals "custom root, step 4: the metadata is under the configured root" "yes" "$(exists "${case_dir}/custom-root/demo/pr-1/.psm-session.json")"
+
+case_dir="$(new_case "custom-root-step7")"
+setup_case "$case_dir" false
+write_custom_root_projects "$case_dir"
+run_block psm-review-tmux "$case_dir" unset
+assert_equals "custom root, step 7: the block succeeds" "0" "$BLOCK_RC"
+assert_contains "custom root, step 7: the tmux session starts in the configured worktree" "-c ${case_dir}/custom-root/demo/pr-1" "$(cat "${case_dir}/tmux.log" 2>/dev/null || true)"
+
+case_dir="$(new_case "custom-root-step8")"
+setup_case "$case_dir" false
+write_custom_root_projects "$case_dir"
+mkdir -p "${case_dir}/custom-root/demo/pr-1"
+echo '{}' > "${case_dir}/custom-root/demo/pr-1/.psm-session.json"
+touch "${case_dir}/tmux.session"
+run_block psm-review-send "$case_dir" unset
+assert_equals "custom root, step 8: the block succeeds" "0" "$BLOCK_RC"
+assert_contains "custom root, step 8: the prompt is sent to the session" "Review PR #1." "$(cat "${case_dir}/tmux.log" 2>/dev/null || true)"
+
+case_dir="$(new_case "custom-root-step8-default-only")"
+setup_case "$case_dir" false
+write_custom_root_projects "$case_dir"
+make_worktree_with_metadata "$case_dir"
+run_block psm-review-send "$case_dir" unset
+assert_equals "custom root, step 8: metadata under the default root is not used" "1" "$BLOCK_RC"
+assert_contains "custom root, step 8: the block names the configured path" "missing ${case_dir}/custom-root/demo/pr-1/.psm-session.json" "$BLOCK_OUT"
+assert_equals "custom root, step 8: no prompt is sent" "no" "$(exists "${case_dir}/tmux.log")"
 
 echo ""
 echo "=== psm.sh review refuses before any worktree with the switch set ==="
@@ -541,6 +582,20 @@ rc=0
     psm_relative_filter "${case_dir}/local"
 ) > "${case_dir}/out" 2>&1 || rc=$?
 assert_equals "plain filter 'git-lfs smudge -- %f': no relative filter is found" "1" "$rc"
+
+case_dir="$(new_case "empty-filter")"
+make_pr_repo "$case_dir"
+git -C "${case_dir}/local" config filter.rel.smudge ""
+out="$(
+    exec 2>&1
+    set -u
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    rc=0
+    psm_relative_filter "${case_dir}/local" || rc=$?
+    echo "rc=${rc}"
+)"
+assert_equals "empty filter value under set -u: psm_relative_filter returns 1 and does not stop the shell" "rc=1" "$out"
 
 echo ""
 echo "=== psm.sh review: #1 from the clone reads example/demo; no_claude decides whether claude is sent ==="
