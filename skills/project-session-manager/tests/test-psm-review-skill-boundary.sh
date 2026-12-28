@@ -556,7 +556,10 @@ echo "=== an interpreter that runs a relative script is refused; an ordinary fil
 # The filters with an inline program or an option operand can load a file of the PR tree as well.
 for command in "sh smudge.sh" "python3 filter.py" "python3 -c 'import json'" "python3 -m filter" "sh -c 'sh smudge.sh'" \
     "perl -I lib -MFoo /opt/filter.pl" "node -r preload /opt/filter.js" "node --env-file env /opt/filter.js" \
-    "env sh smudge.sh" "VAR=1 sh smudge.sh" "env VAR=1 python3.12 filter.py" "python3.12 filter.py"; do
+    "env sh smudge.sh" "VAR=1 sh smudge.sh" "env VAR=1 python3.12 filter.py" "python3.12 filter.py" \
+    "env -i sh smudge.sh" "env -u FOO sh smudge.sh" "env -uFOO python3 filter.py" "env --unset FOO sh smudge.sh" \
+    "env --chdir /opt sh smudge.sh" "env --chdir=/opt sh smudge.sh" "env -- sh smudge.sh" "env -i VAR=1 sh smudge.sh" \
+    "env -S sh smudge.sh" "env --split-string sh smudge.sh"; do
     case_dir="$(new_case "interpreter-${command// /-}")"
     make_pr_repo "$case_dir"
     git -C "${case_dir}/local" config filter.rel.smudge "$command"
@@ -589,20 +592,22 @@ assert_equals "multi-line filter: the worktree function fails" "1" "$rc"
 assert_contains "multi-line filter: the refusal names the key" "error|A git filter (filter.rel.smudge) uses a relative path" "$out"
 assert_equals "multi-line filter: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
 
-case_dir="$(new_case "env-absolute-interpreter")"
-make_pr_repo "$case_dir"
-# env and VAR= words in front of an interpreter that runs an absolute script are not a relative path.
-git -C "${case_dir}/local" config filter.rel.smudge "env VAR=1 sh /bin/cat"
-rc=0
-out="$(
-    export HOME="${case_dir}/home"
-    source "${SCRIPT_DIR}/../lib/config.sh"
-    source "${SCRIPT_DIR}/../lib/worktree.sh"
-    psm_init >/dev/null
-    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
-)" || rc=$?
-assert_equals "env absolute interpreter: the worktree function succeeds" "0" "$rc"
-assert_contains "env absolute interpreter: the result is a created record" "created|" "$out"
+for command in "env VAR=1 sh /bin/cat" "env -i sh /bin/cat" "env -u FOO -- VAR=1 sh /bin/cat" "env -iu FOO sh /bin/cat"; do
+    case_dir="$(new_case "env-absolute-interpreter-${command// /-}")"
+    make_pr_repo "$case_dir"
+    # env options, operands and VAR= words in front of an interpreter that runs an absolute script are not a relative path.
+    git -C "${case_dir}/local" config filter.rel.smudge "$command"
+    rc=0
+    out="$(
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/config.sh"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_init >/dev/null
+        psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+    )" || rc=$?
+    assert_equals "env absolute interpreter '${command}': the worktree function succeeds" "0" "$rc"
+    assert_contains "env absolute interpreter '${command}': the result is a created record" "created|" "$out"
+done
 
 case_dir="$(new_case "plain-filter")"
 make_pr_repo "$case_dir"

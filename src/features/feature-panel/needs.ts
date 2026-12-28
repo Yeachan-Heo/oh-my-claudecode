@@ -253,15 +253,23 @@ function whenHolds(when: NeedWhen, context: NeedContext): boolean {
   return when.not === true ? !holds : holds;
 }
 
-/** Whether a need applies: a need without a condition always does, one with a condition only while the condition holds. */
-function conditionHolds(need: Need, context: NeedContext): boolean {
-  if (need.kind !== 'env' && need.kind !== 'any') return true;
-  return need.when === undefined || whenHolds(need.when, context);
+/** Whether a need's own condition holds: a need without `when` is active. */
+function needActive(need: Need, context: NeedContext): boolean {
+  if ((need.kind === 'env' || need.kind === 'any') && need.when !== undefined) return whenHolds(need.when, context);
+  return true;
+}
+
+/** The leaves of the needs whose conditions hold, with an `any`'s condition applied to its members. */
+export function activeLeafNeeds(needs: readonly Need[], context: NeedContext): Need[] {
+  return needs.flatMap((need) => {
+    if (!needActive(need, context)) return [];
+    return need.kind === 'any' ? activeLeafNeeds(need.of, context) : [need];
+  });
 }
 
 function missingOf(need: Need, context: NeedContext): string[] {
   // A need with a condition is not checked while the condition does not hold.
-  if (!conditionHolds(need, context)) return [];
+  if (!needActive(need, context)) return [];
   switch (need.kind) {
     case 'program': {
       const found = need.anyOf.some((name) => findOnPath(name, context.processEnv) !== null);
@@ -322,16 +330,6 @@ function missingOf(need: Need, context: NeedContext): string[] {
 /** The sentences of every need that is not met, in the order of `needs`. */
 export function missingNeeds(needs: readonly Need[], context: NeedContext): string[] {
   return needs.flatMap((need) => missingOf(need, context));
-}
-
-/**
- * The leaf needs that apply under the context: an `any` gives its members, and a need whose condition does not hold is left out with
- * everything under it, as missingNeeds leaves it out.
- */
-export function appliedLeaves(needs: readonly Need[], context: NeedContext): Need[] {
-  return needs
-    .filter((need) => conditionHolds(need, context))
-    .flatMap((need) => (need.kind === 'any' ? appliedLeaves(need.of, context) : [need]));
 }
 
 /**
