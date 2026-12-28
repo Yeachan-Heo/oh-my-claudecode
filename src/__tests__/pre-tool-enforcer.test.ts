@@ -27,9 +27,14 @@ function runPreToolEnforcer(input: Record<string, unknown>): Record<string, unkn
   return runPreToolEnforcerWithEnv(input);
 }
 
+// A key set to undefined is left out of the child's environment, so the hook sees the variable as unset.
+function dropUnset(env: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined));
+}
+
 function runPreToolEnforcerWithEnv(
   input: Record<string, unknown>,
-  env: Record<string, string> = {},
+  env: Record<string, string | undefined> = {},
 ): Record<string, unknown> {
   const cwd = typeof input.cwd === 'string' ? input.cwd : process.cwd();
   const homeDir = join(cwd, '.test-home');
@@ -38,7 +43,7 @@ function runPreToolEnforcerWithEnv(
     input: JSON.stringify(input),
     encoding: 'utf-8',
     timeout: 5000,
-    env: {
+    env: dropUnset({
       ...process.env,
       HOME: homeDir,
       USERPROFILE: homeDir,
@@ -84,7 +89,7 @@ function runPreToolEnforcerWithEnv(
       CLAUDE_CODE_BEDROCK_FABLE_MODEL: '',
       ANTHROPIC_DEFAULT_FABLE_MODEL: '',
       ...env,
-    },
+    }),
   });
 
   return JSON.parse(stdout.trim()) as Record<string, unknown>;
@@ -2664,7 +2669,13 @@ describe('pre-tool-enforcer routing.modelAliases for Task and Agent calls', () =
     writeFileSync(join(dir, 'omc.jsonc'), jsonc);
   }
 
-  function run(input: Record<string, unknown>, env: Record<string, string> = {}): Record<string, unknown> {
+  function writeProjectAgent(fileName: string, content: string): void {
+    const dir = join(tempDir, '.claude', 'agents');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, fileName), content);
+  }
+
+  function run(input: Record<string, unknown>, env: Record<string, string | undefined> = {}): Record<string, unknown> {
     return runPreToolEnforcerWithEnv(
       { cwd: tempDir, ...input },
       { XDG_CONFIG_HOME: xdgConfigHome, OMC_ROUTING_FORCE_INHERIT: 'false', ...env },
@@ -2731,6 +2742,105 @@ describe('pre-tool-enforcer routing.modelAliases for Task and Agent calls', () =
       { OMC_MODEL_ALIAS_SONNET: 'inherit', CLAUDE_MODEL: 'claude-opus-4-6' },
     );
     expect(updatedModel(output)).toBeUndefined();
+  });
+
+  // With routing.forceInherit unset, a session model that is not Claude's (CLAUDE_MODEL or ANTHROPIC_MODEL) keeps the call on its definition.
+  it('keeps the definition model for a non-Claude session model when forceInherit is not set', () => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-gateway-model',
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', ANTHROPIC_MODEL: 'gpt-5-mini' },
+    );
+    expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).not.toBe('deny');
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('applies the alias for a Claude session model when forceInherit is not set', () => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-claude-model',
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', CLAUDE_MODEL: 'claude-sonnet-5' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // The session model that counts is the first non-blank of CLAUDE_MODEL and ANTHROPIC_MODEL: a Claude one there settles it.
+  it('applies the alias when CLAUDE_MODEL is a Claude model, even with a non-Claude ANTHROPIC_MODEL', () => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-first-model',
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', CLAUDE_MODEL: 'claude-sonnet-5', ANTHROPIC_MODEL: 'gpt-5-mini' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // On Bedrock and Vertex the session is on the provider, so a model name that is not Claude's does not switch the automatic forceInherit.
+  it.each([
+    ['Bedrock', { CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_BEDROCK_OPUS_MODEL: 'global.anthropic.claude-opus-4-6-v1:0' }],
+    ['Vertex', { CLAUDE_CODE_USE_VERTEX: '1', ANTHROPIC_DEFAULT_OPUS_MODEL: 'vertex_ai/claude-opus-4-6' }],
+  ])('applies the alias on %s with a session model that is not Claude\'s', (_label, provider) => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-cloud-flag',
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', ANTHROPIC_MODEL: 'gpt-5-mini', ...provider },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // A provider-specific session model ID names the provider itself, so it is not a model that is not Claude's either.
+  it('applies the alias to a Bedrock session model ID without the Bedrock flag', () => {
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-cloud-id',
+      },
+      { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', ANTHROPIC_MODEL: 'global.anthropic.claude-sonnet-4-6-v1:0' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // A project agent whose frontmatter name is the subagent type is that agent, so the group alias does not apply to it.
+  it.each([
+    ['a plain name', 'name: executor'],
+    ['a single-quoted name', "name: 'executor'"],
+    ['a double-quoted name with a trailing comment', 'name: "executor" # own agent'],
+  ])('keeps a project agent declared by frontmatter name (%s) off the group alias', (_label, nameLine) => {
+    writeProjectAgent('reviewer.md', `---\n${nameLine}\nmodel: haiku\n---\nBody\n`);
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-frontmatter-name',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('applies the group alias when the project agent file declares another name', () => {
+    writeProjectAgent('reviewer.md', '---\nname: reviewer\nmodel: haiku\n---\nBody\n');
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-other-name',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBe('opus');
   });
 
   it('changes nothing when no alias is set', () => {

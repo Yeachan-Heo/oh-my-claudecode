@@ -25,6 +25,7 @@ import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { parseFrontmatter } from './lib/project-registers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from './lib/read-budget-preflight.mjs';
@@ -178,6 +179,12 @@ function isNonClaudeProviderEnv(forNamedGate = false) {
 function isCustomBaseUrlEnv() {
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
   return Boolean(baseUrl) && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl);
+}
+// The session model (normalizedSessionModelId: CLAUDE_MODEL, then ANTHROPIC_MODEL) names a model that is not Claude's, e.g. a gateway
+// model ID. A Bedrock or Vertex session (flag or provider-specific model ID) keeps the group alias: it is not counted here.
+function isNonClaudeSessionModelEnv() {
+  const model = normalizedSessionModelId();
+  return model !== '' && isNonClaudeModelName(model) && !isCloudProviderEnv(true);
 }
 // The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
 // http://127.0.0.1:<that port> (the same rule as isAccountPoolGateway in scripts/provider/lib/env.cjs).
@@ -1043,23 +1050,49 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
 function resolveGroupAliasModel(subagentType, directory) {
   const group = normalizeToCcAlias(readAgentDefinitionModel(subagentType));
   if (!group) return null;
-  // A bare name with its own definition in the project or the user agents directory is that agent, not the plugin's group.
-  if (hasOwnAgentDefinition(subagentType, directory)) return null;
-  // routing.forceInherit in omc.jsonc, or the automatic forceInherit of a custom ANTHROPIC_BASE_URL, keeps the call on the
-  // model of its definition. OMC_ROUTING_FORCE_INHERIT overrides both.
-  if (process.env.OMC_ROUTING_FORCE_INHERIT !== 'false' && omcJsoncForceInherit(directory)) return null;
-  if (process.env.OMC_ROUTING_FORCE_INHERIT === undefined && isCustomBaseUrlEnv()) return null;
+  // The alias is looked up first; the checks that read files or directories run only for a call that has one.
   const model = resolveConfiguredModelAlias(group, directory);
   if (!model || model === 'inherit' || !isTierAlias(model)) return null;
+  // routing.forceInherit in omc.jsonc, or the automatic forceInherit of a custom ANTHROPIC_BASE_URL or a non-Claude session model,
+  // keeps the call on the model of its definition. OMC_ROUTING_FORCE_INHERIT overrides both.
+  if (process.env.OMC_ROUTING_FORCE_INHERIT !== 'false' && omcJsoncForceInherit(directory)) return null;
+  if (process.env.OMC_ROUTING_FORCE_INHERIT === undefined && (isCustomBaseUrlEnv() || isNonClaudeSessionModelEnv())) return null;
+  // A bare name with its own definition in the project or the user agents directory is that agent, not the plugin's group.
+  if (hasOwnAgentDefinition(subagentType, directory)) return null;
   if ((isBedrockProviderEnv() || isVertexProviderEnv()) && !resolveTierAliasToSafeModel(model, true)) return null;
   return model;
 }
 
-// A bare agent name (no oh-my-claudecode: prefix) with a definition in the project or the user agents directory.
+// A bare agent name (no oh-my-claudecode: prefix) with a definition in the project or the user agents directory: a file named
+// <name>.md, or a file whose frontmatter `name:` is that name.
 function hasOwnAgentDefinition(subagentType, directory) {
   if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return false;
   return [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]
-    .some((agentsDir) => existsSync(join(agentsDir, `${subagentType}.md`)));
+    .some((agentsDir) => existsSync(join(agentsDir, `${subagentType}.md`)) || agentFileNamed(agentsDir, subagentType));
+}
+
+// Whether an .md file in agentsDir declares `name: <name>` in its frontmatter. A directory or file that cannot be read declares nothing.
+function agentFileNamed(agentsDir, name) {
+  let entries;
+  try {
+    entries = readdirSync(agentsDir);
+  } catch {
+    return false;
+  }
+  return entries.some((entry) => {
+    if (!entry.endsWith('.md')) return false;
+    try {
+      return frontmatterNameOf(stripLeadingUtf8Bom(readFileSync(join(agentsDir, entry), 'utf-8'))) === name;
+    } catch {
+      return false;
+    }
+  });
+}
+
+// The value of the frontmatter `name:`, without a trailing comment and without one pair of quotes (single or double); '' when absent.
+function frontmatterNameOf(text) {
+  const value = String(parseFrontmatter(text).name ?? '').replace(/\s+#.*$/, '').trim();
+  return value.replace(/^(['"])(.*)\1$/, '$2');
 }
 
 // routing.forceInherit as omc.jsonc sets it: the project file first, then the user file (config.jsonc), and the first file
