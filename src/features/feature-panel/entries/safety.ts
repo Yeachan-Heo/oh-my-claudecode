@@ -102,15 +102,15 @@ const group: GroupFile = {
     {
       id: 'preserve-dirty',
       group: 'safety',
-      title: 'Snapshot dirty work before git resets',
-      summary: 'Plugin only: before destructive git, copy dirty work into the git dir; require refuses if it is incomplete.',
+      title: 'Save dirty work before programs run',
+      summary: 'Plugin only: save dirty work in the git dir before each program; require refuses a git reset it cannot copy.',
       switch: {
         kind: 'env',
         env: 'OMC_PRESERVE_DIRTY',
         on: '1',
         off: '0',
         modes: [
-          { value: '1', label: 'copy dirty work before destructive git commands' },
+          { value: '1', label: 'save dirty work before each program the agent runs' },
           { value: 'require', label: 'Refuse the command when its snapshot is incomplete' },
         ],
       },
@@ -119,7 +119,7 @@ const group: GroupFile = {
         {
           kind: 'git-or-github',
           when: 'on',
-          text: 'Each snapshot is stored as git refs under refs/omc/preserve. A copy over 100 MB is incomplete, and a worktree removal skips build folders such as node_modules.',
+          text: 'Each snapshot is stored as git refs under refs/omc/checkpoints or refs/omc/preserve. A copy over 100 MB is incomplete, and a worktree removal skips build folders such as node_modules.',
         },
         {
           kind: 'writes-files',

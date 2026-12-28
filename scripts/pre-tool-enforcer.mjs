@@ -5215,10 +5215,12 @@ async function main() {
     const { autoCheckpointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
     if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1') {
       try {
-        const { onPreTool } = await import('./lib/auto-checkpoint.mjs');
+        const { onPreTool, saveWork } = await import('./lib/auto-checkpoint.mjs');
         const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
-        const notice = await onPreTool({ sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: (data.tool_input || data.toolInput || {}).command, cwd: directory, stateDir });
-        if (notice) checkpointNotice = notice;
+        const call = { sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: (data.tool_input || data.toolInput || {}).command, cwd: directory, stateDir };
+        checkpointNotice = await saveWork(call) ?? '';
+        const notice = await onPreTool(call);
+        if (notice) checkpointNotice ||= notice;
       } catch { /* fail-open */ }
     }
 

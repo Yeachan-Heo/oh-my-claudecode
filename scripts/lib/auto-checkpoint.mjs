@@ -9,6 +9,11 @@
 //   saved       the user's dirty tracked files were saved apart in this turn
 //   notified    the commit failure notice was already shown in this session
 //   snapshotNotified, filterNotified  the timeout and the filter notices were already shown in this session
+//
+// The work points of OMC_PRESERVE_DIRTY (saveWork) do not use that state: a team worker, or a call in another worktree than the
+// prompt's, has no turn. Their own file, work-point.json next to it, holds:
+//   pausedUntil     a snapshot failed, and none is tried before this time
+//   filterNotified  the filter notice was already shown
 
 import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -18,8 +23,11 @@ import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './
 import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
 import { autoCheckpointsOn } from './auto-checkpoint-switch.mjs';
 import { bashOnlyReads } from './effect-guard.mjs';
+import { preserveModeFromEnv } from './preserve-worktree.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl']);
+// The tools that run a program. The text of the call does not tell which files the program changes or removes.
+const PROGRAM_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell', 'python_repl', 'sandbox_run', 'sandbox_batch']);
 // The OMC tool server names its tools mcp__plugin_oh-my-claudecode_t__<name> in the plugin and mcp__t__<name> in an SDK session.
 const OMC_MCP_PREFIXES = [TOOLPRUNE_MCP_PREFIX, 'mcp__t__'];
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -28,6 +36,9 @@ const SNAPSHOT_TIMEOUT_MS = 8000;
 const SNAPSHOT_TIMED_OUT = /timed out|time limit reached/;
 export const AUTO_CHECKPOINT_TIMEOUT_NOTICE = `OMC auto checkpoint skipped: the snapshot of this turn took longer than ${SNAPSHOT_TIMEOUT_MS / 1000} s, so this turn has no checkpoint and undo cannot restore its files from one.`;
 export const AUTO_CHECKPOINT_FILTER_NOTICE = 'OMC auto checkpoint skipped: this repository configures a git clean or process filter (filter.<name>.clean or .process). A snapshot would run that program before you approve anything, so automatic checkpoints stay off here while it is configured. Undo cannot restore the files of this turn.';
+// A failed snapshot can take SNAPSHOT_TIMEOUT_MS, so the calls after it do not each try again.
+const WORK_POINT_PAUSE_MS = 5 * 60 * 1000;
+export const WORK_POINT_FAILED_NOTICE = `OMC could not save your uncommitted work before this program ran, and does not try again for ${WORK_POINT_PAUSE_MS / 60_000} minutes. Work a program destroys until then cannot be restored from a checkpoint. Reason:`;
 // Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
 // A lock older than LOCK_STALE_MS was left by a killed process.
 const LOCK_WAIT_MS = 20_000;
@@ -97,6 +108,10 @@ async function withStateLock(path, fn) {
       }
     }
   }
+}
+
+function loadCheckpoints() {
+  return import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'features', 'checkpoint', 'index.js')).href);
 }
 
 /** Checkpoint label part for the agent: the agent id when the call comes from a subagent, otherwise "main". */
@@ -182,7 +197,7 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
 
     // Every agent's first write of a turn is recorded. An unchanged tree writes no point: the turn's alias names the session's
     // newest point, so --turn still finds the state the turn started from.
-    const checkpoint = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'features', 'checkpoint', 'index.js')).href);
+    const checkpoint = await loadCheckpoints();
     // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
     // is configured, and the user hears about it once per session.
     if (checkpoint.snapshotFilters(cwd, { shadowFallback: true }).length > 0) {
@@ -205,6 +220,38 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
       return AUTO_CHECKPOINT_TIMEOUT_NOTICE;
     }
     return undefined;
+  });
+}
+
+/**
+ * PreToolUse with OMC_PRESERVE_DIRTY: before a tool runs a program, record the work tree, whatever the call says it does. A failed
+ * snapshot never blocks the tool. Returns the notice for the user, if any.
+ */
+export async function saveWork({ sessionId, toolName, agentId, command, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS }) {
+  if (preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' || !SESSION_ID.test(sessionId) || typeof toolName !== 'string') return undefined;
+  const tool = bareToolName(toolName);
+  if (!PROGRAM_TOOLS.has(tool) || !autoCheckpointsOn(cwd)) return undefined;
+  // A Monitor call without a command runs no program.
+  if (tool === 'Monitor' && typeof command !== 'string') return undefined;
+  if ((tool === 'Bash' || tool === 'Monitor') && bashOnlyReads(command)) return undefined;
+  const path = join(stateDir, 'sessions', sessionId, 'work-point.json');
+  return withStateLock(path, async () => {
+    const state = readState(path) ?? {};
+    if (state.pausedUntil > Date.now()) return undefined;
+    const checkpoint = await loadCheckpoints();
+    try {
+      if (checkpoint.snapshotFilters(cwd, { shadowFallback: true }).length > 0) {
+        if (state.filterNotified === true) return undefined;
+        writeState(path, { ...state, filterNotified: true });
+        return AUTO_CHECKPOINT_FILTER_NOTICE;
+      }
+      // The label names the tool and not its command: a command can hold a secret, and `git push --mirror` sends the labels out.
+      checkpoint.recordWorkPoint(cwd, `work ${sessionId}/${agentLabel(agentId)}: before ${tool}`, { shadowFallback: true, timeoutMs });
+      return undefined;
+    } catch (error) {
+      writeState(path, { ...state, pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
+      return `${WORK_POINT_FAILED_NOTICE} ${String(error?.message ?? error).split('\n')[0].slice(0, 300)}`;
+    }
   });
 }
 
