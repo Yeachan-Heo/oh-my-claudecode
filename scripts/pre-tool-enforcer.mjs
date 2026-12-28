@@ -4091,6 +4091,24 @@ function evaluateTeamReadWorker(toolName, data, stateDir) {
   }
 }
 
+// Team worker delegation deny (OMC_TEAM_WORKER, set by the team launch): a worker completes its task in its own session and does not
+// spawn sub-agents, under either delegation tool name (worker-bootstrap.ts: "Do NOT spawn sub-agents"). The installed template
+// (templates/hooks/pre-tool-use.mjs) and the bridge apply the same rule. This is not the read-role profile above, which only applies
+// under OMC_TEAM_READ_GUARD=1 and only to the shell and edit tools. Returns a deny output, or null when the call is not judged.
+function evaluateTeamWorkerDelegation(toolName) {
+  if (toolName !== 'Task' && toolName !== 'Agent') return null;
+  const worker = String(process.env.OMC_TEAM_WORKER ?? '').trim();
+  if (!worker) return null;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `Worker ${worker} cannot spawn/delegate Task/Agent calls in worker mode.`,
+    },
+  };
+}
+
 // The checks of the Bash tool for one bash command of a sandbox run that this hook makes: { deny } with the reason, or { notes } for the
 // context of the call. The git guardrails are not among them: the git-guardrails hook judges the sandbox tools too (hooks.json matcher).
 async function bashCommandChecks(command, data, cwd, stateDir) {
@@ -4564,6 +4582,15 @@ async function main() {
     if (tddHardeningDeny) {
       tddHardeningDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddHardeningDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(tddHardeningDeny, data);
+      return;
+    }
+
+    // Team worker delegation deny: a team worker (OMC_TEAM_WORKER) does not spawn sub-agents through Task or Agent. The same rule as the
+    // installed template's worker guard, placed before the guards below so the worker gets this reason and not a later one.
+    const teamWorkerDelegationDeny = evaluateTeamWorkerDelegation(toolName);
+    if (teamWorkerDelegationDeny) {
+      teamWorkerDelegationDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('team-worker-delegation', teamWorkerDelegationDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(teamWorkerDelegationDeny, data);
       return;
     }
 

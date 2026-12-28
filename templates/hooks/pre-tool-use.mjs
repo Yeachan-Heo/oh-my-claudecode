@@ -1895,13 +1895,14 @@ async function main() {
   }
 
   if (worker) {
-    if (toolName === 'Task' || toolName === 'task') {
+    // Claude Code names its delegation tool Agent (formerly Task); both names must be refused here.
+    if (toolName === 'Task' || toolName === 'task' || toolName === 'Agent' || toolName === 'agent') {
       emitPreToolUseOutput({
         continue: true,
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
-          permissionDecisionReason: `Worker ${worker} cannot spawn/delegate Task calls in worker mode.`,
+          permissionDecisionReason: `Worker ${worker} cannot spawn/delegate Task/Agent calls in worker mode.`,
         },
       }, data);
       return;

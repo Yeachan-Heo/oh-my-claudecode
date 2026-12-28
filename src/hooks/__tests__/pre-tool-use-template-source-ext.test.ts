@@ -264,6 +264,24 @@ describe('pre-tool-use template Monitor commands', () => {
   });
 });
 
+describe('pre-tool-use template team-worker delegation', () => {
+  const worker = { OMC_TEAM_WORKER: 'demo-team/worker-1' };
+  const call = { subagent_type: 'general-purpose', description: 'Nested spawn', prompt: 'Do the subtask on your own' };
+
+  // Claude Code reports a subagent call as Agent; Task is the older name. Both must hit the worker deny.
+  it.each(['Task', 'task', 'Agent', 'agent'])('denies a team worker %s call', (toolName) => {
+    const output = runPreToolUseHookRaw(toolName, call, process.cwd(), worker);
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+    expect(output.hookSpecificOutput?.permissionDecisionReason).toContain('cannot spawn/delegate');
+  });
+
+  it('does not refuse the same Agent call outside a team worker', () => {
+    const output = runPreToolUseHookRaw('Agent', call, process.cwd(), { OMC_TEAM_WORKER: '', OMX_TEAM_WORKER: '' });
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+});
+
 describe('pre-tool-use template retired skill names', () => {
   it.each(RETIRED_SKILL_NAMES)('writes no skill state when the retired %s is invoked', (skill) => {
     const { root, project, env } = makeSkillFixture();

@@ -1069,6 +1069,43 @@ describe('pre-tool-use packaged artifacts', () => {
     }
   });
 
+  it('denies team-worker Task and Agent delegation in both runtimes', () => {
+    const templatePath = join(packageRoot, 'templates', 'hooks', 'pre-tool-use.mjs');
+    const runtimePath = join(packageRoot, 'scripts', 'pre-tool-enforcer.mjs');
+    const tempDir = mkdtempSync(join(tmpdir(), 'pre-tool-template-worker-'));
+    const fakeHome = mkdtempSync(join(tmpdir(), 'pre-tool-template-worker-home-'));
+    const env = {
+      CLAUDE_PLUGIN_ROOT: packageRoot,
+      CLAUDE_CONFIG_DIR: join(fakeHome, '.claude'),
+      HOME: fakeHome,
+      USER_TYPE: '',
+    };
+    const call = {
+      cwd: tempDir,
+      directory: tempDir,
+      tool_input: { subagent_type: 'general-purpose', description: 'Nested spawn', prompt: 'Do the subtask' },
+    };
+
+    try {
+      for (const scriptPath of [templatePath, runtimePath]) {
+        const label = basename(scriptPath);
+        for (const toolName of ['Task', 'Agent']) {
+          const denied = runPreToolPayload(scriptPath, { ...call, tool_name: toolName }, { ...env, OMC_TEAM_WORKER: 'worker-1' });
+          const deniedHook = denied.hookSpecificOutput as Record<string, unknown>;
+          expect(deniedHook.permissionDecision, `${label} ${toolName}`).toBe('deny');
+          expect(deniedHook.permissionDecisionReason, `${label} ${toolName}`).toContain('cannot spawn/delegate');
+        }
+
+        // Control: outside a team worker (neither worker variable set) no runtime refuses the call.
+        const allowed = runPreToolPayload(scriptPath, { ...call, tool_name: 'Agent' }, { ...env, OMC_TEAM_WORKER: '', OMX_TEAM_WORKER: '' });
+        expect((allowed.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision, label).toBeUndefined();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
   it('guards BOM-prefixed primary skill names and aliases in both runtimes', () => {
     const templatePath = join(packageRoot, 'templates', 'hooks', 'pre-tool-use.mjs');
     const runtimePath = join(packageRoot, 'scripts', 'pre-tool-enforcer.mjs');
