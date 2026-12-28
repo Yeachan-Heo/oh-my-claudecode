@@ -408,7 +408,9 @@ export class CallManager implements LiveCallWriter {
     const current = this.turns.get(callId);
     if (current !== undefined) return current.done;
     const turn: Turn = { done: Promise.resolve() };
-    turn.done = withTurnLimit(this.draft(callId, heard, heard === null, previousHeard), this.turnLimitMs).then(
+    // A turn that says again a reply the callee missed is not an opening, even when it has no callee line.
+    const opening = heard === null && previousHeard === undefined;
+    turn.done = withTurnLimit(this.draft(callId, heard, opening, previousHeard), this.turnLimitMs).then(
       (spoken) => {
         turn.outcome = { spoken };
       },

@@ -1784,8 +1784,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const leadingPrefix = hasDirectInvocationPrefix(text, position);
   if (leadingPrefix && /[$/!:]/.test(text.slice(0, position))) return true;
   const { start: lineStart, end: lineEnd } = getLineBounds(text, position);
-  // $, !, slash and force: directly before the alias on its line are explicit invocation syntax, also on a later line.
-  if (/^[ \t]*(?:[$/!]|force:[ \t]*)$/i.test(text.slice(lineStart, position))) return true;
+  // $, ! and slash directly before the alias on its line, and force: opening the line, are explicit invocation syntax, also on a later line.
+  if (/^(?:[ \t]*[$/!]|force:[ \t]*)$/i.test(text.slice(lineStart, position))) return true;
   const headStart = Math.max(lineStart, position - 80);
   const tail = text.slice(headStart, position);
   const afterKeyword = text.slice(position + keywordLength, position + keywordLength + 60);
@@ -1911,10 +1911,12 @@ function hasActionableAutopilotKeyword(text, pattern) {
     if (match.index === undefined) continue;
     if (++scanned > AUTOPILOT_MAX_MATCHES) break;
     if (!hasExplicitAutopilotInvocationContext(searchText, match.index, match[0].length, match[0])) continue;
-    // A namespaced or $ / ! / slash / force:-prefixed command is unambiguous, whatever surrounds it.
+    // A namespaced or $ / ! / slash-prefixed command is unambiguous, whatever surrounds it.
     const linePrefix = searchText.slice(getLineBounds(searchText, match.index).start, match.index);
-    if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^[ \t]*(?:[$/!]|force:[ \t]*)$/i.test(linePrefix)) return true;
+    if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^[ \t]*[$/!]$/.test(linePrefix)) return true;
     if (insideWrappedQuote(searchText, match.index)) continue;
+    // A force: opening the line is an invocation too, but not inside a wrapped quote (checked above).
+    if (/^force:[ \t]*$/i.test(linePrefix)) return true;
     // A command that opens its line with a command verb is judged on its own line, so a help question on an
     // earlier line does not veto it; every other mention is judged on a bounded window around it.
     const { start: lineStart, end: lineEnd } = getLineBounds(searchText, match.index);

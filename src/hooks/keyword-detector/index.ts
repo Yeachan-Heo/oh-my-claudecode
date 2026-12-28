@@ -963,8 +963,8 @@ function hasExplicitAutopilotInvocationContext(
   const leadingPrefix = hasDirectInvocationPrefix(text, position);
   if (leadingPrefix && /[$/!:]/.test(text.slice(0, position))) return true;
   const { start: lineStart, end: lineEnd } = getLineBounds(text, position);
-  // $, ! and slash directly before the alias on its line is explicit invocation syntax, also on a later line.
-  if (/^[ \t]*[$/!]$/.test(text.slice(lineStart, position))) return true;
+  // $, ! and slash directly before the alias on its line, and force: opening the line, are explicit invocation syntax, also on a later line.
+  if (/^(?:[ \t]*[$/!]|force:[ \t]*)$/i.test(text.slice(lineStart, position))) return true;
   const headStart = Math.max(lineStart, position - 80);
   const tail = text.slice(headStart, position);
   const afterKeyword = text.slice(position + keywordLength, position + keywordLength + 60);
@@ -1084,9 +1084,9 @@ function findActionableAutopilotAliasMatch(
 
     const keyword = match[0];
     if (!hasExplicitAutopilotInvocationContext(text, match.index, keyword.length, keyword)) continue;
-    // A namespaced or $ / ! / slash-prefixed command is unambiguous, whatever surrounds it.
+    // A namespaced or $ / ! / slash / force:-prefixed command is unambiguous, whatever surrounds it.
     const linePrefix = text.slice(getLineBounds(text, match.index).start, match.index);
-    if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^[ \t]*[$/!]$/.test(linePrefix)) {
+    if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^(?:[ \t]*[$/!]|force:[ \t]*)$/i.test(linePrefix)) {
       return { keyword, position: match.index };
     }
     // A command that opens its line with a command verb is judged on its own line, so a help question on an
