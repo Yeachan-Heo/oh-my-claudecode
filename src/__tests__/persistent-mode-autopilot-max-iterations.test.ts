@@ -382,6 +382,19 @@ describe.each(HOOKS)('autopilot paused_at in the Stop hook: %s', (_label, hook) 
     expect(out.reason).not.toContain('Autopilot not complete');
     expect(readCount(file)).toBe(0);
   }, TIMEOUT);
+
+  it('a pause leaves an active team run of the same session to block', async () => {
+    const world = makeWorld({});
+    const sid = 'pause-then-team';
+    const file = await startAutopilot(world, sid);
+    setAutopilotField(file, { paused_at: new Date().toISOString() });
+    await startMode(world, sid, 'team-state.json', { current_phase: 'team-exec' });
+    const out = stop(hook(), world, sid);
+    expect(out.decision).toBe('block');
+    expect(out.reason).toContain('[TEAM - Phase: team-exec]');
+    expect(out.reason).not.toContain('Autopilot not complete');
+    expect(readCount(file)).toBe(0);
+  }, TIMEOUT);
 });
 
 describe.each(HOOKS)('autopilot.maxIterations read from the project root: %s', (_label, hook) => {

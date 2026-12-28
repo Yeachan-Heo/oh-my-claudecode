@@ -106,6 +106,22 @@ describe('voice_call refusals', () => {
     }
   });
 
+  it('says a realtime call that has ended is ended, not that it wants steer_call', async () => {
+    const { runtime, manager } = fakeRuntime({ mode: 'realtime', state: 'completed' });
+    const handler = voiceCallHandler(() => runtime);
+    for (const args of [
+      { action: 'speak_to_user', callId: 'c1', text: 'Dzień dobry.' },
+      { action: 'continue_call', callId: 'c1' },
+    ]) {
+      const result = await handler(args);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('call c1 is completed');
+      expect(result.content[0].text).not.toContain('steer_call');
+    }
+    expect(manager.speak).not.toHaveBeenCalled();
+    expect(manager.continueCall).not.toHaveBeenCalled();
+  });
+
   it('refuses realtime mode with policy none before the call is placed', async () => {
     process.env.OMC_VOICE_REALTIME_API_KEY = REALTIME_KEY;
     const { runtime, manager } = fakeRuntime({});

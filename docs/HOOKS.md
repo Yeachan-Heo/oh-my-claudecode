@@ -228,7 +228,7 @@ Fires when a new session begins.
 
 The `maintenance` matcher only runs in special cases. For normal session starts, `session-start.mjs` and `beads-prime.mjs` (matcher `*`) execute, and `session-archive.mjs` too, as a process that does nothing unless its switch is on.
 
-Lean team worker start (`OMC_WORKER_LEAN_START=1`, with `OMC_TEAM_WORKER` set): `session-start.mjs` skips the wiki index, auto memory, the observation index, the version drift and update checks, the HUD check and its reminder marker, the ralph restore, the pending-task count, wishes and the what's-new notice. The model routing override, project memory, notepad, discipline mode, guards and state writes stay. When the wiki index is skipped, its rescan child is released at once. Without the variable the start is unchanged.
+Lean team worker start (`OMC_WORKER_LEAN_START=1`, with `OMC_TEAM_WORKER` set): `session-start.mjs` skips the wiki index, auto memory, the observation index, the version drift and update checks, the HUD check and its reminder marker, the ralph restore, the pending-task count, the startup codebase map, wishes and the what's-new notice. The model routing override, project memory, notepad, discipline mode, guards and state writes stay. When the wiki index is skipped, its rescan child is released at once. Without the variable the start is unchanged.
 
 Native-first line (`OMC_NATIVE_FIRST=1`): a top-level session (not a subagent, team worker or headless run) gets one line that asks for `/init`, `/code-review` or `/security-review` for a plain request when available, and for OMC when the user names OMC, another model or a stricter review. It is one more start message, so the context budget can cut it. Both switches are read by the plugin's `session-start.mjs` only; the standalone hook template does not have them.
 
@@ -248,6 +248,7 @@ Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667
 The exact canonical shipped script runs in the trusted Worker path; untrusted paths, event mismatches, and extra arguments retain the isolated child-process fallback.
 
 **Agent model choice.** An `Agent` or `Task` call with no `model` and no `agents.<name>.model` gets the model alias of its model group (`routing.modelAliases`, `OMC_MODEL_ALIAS_*`); the group is the tier of the agent definition's `model:`. The call keeps the model of its definition and nothing is set when: the bare agent name has its own definition in the project `.claude/agents` or the user agents directory (an `oh-my-claudecode:` name still takes the alias); `routing.forceInherit` is `true` in `.claude/omc.jsonc` or in the user `config.jsonc` (the project file first, and the first file that sets the key wins); or `ANTHROPIC_BASE_URL` is a custom proxy and `OMC_ROUTING_FORCE_INHERIT` is not set. These cases add no refusal. The other forceInherit rules of this hook read `.omc-config.json` in the Claude config directory and `.omc/config.json` in the working directory: `true` in either file, or `OMC_ROUTING_FORCE_INHERIT=true` in the environment, turns them on, even when the other file has no `routing` key, so a project `.omc/config.json` with `forceInherit: true` now refuses an `Agent` call whose model cannot be resolved for the provider. A `forceInherit` in `omc.jsonc` turns on no refusal. `OMC_ROUTING_FORCE_INHERIT=false` in the environment wins over `routing.forceInherit` in all of these files.
+
 With `OMC_SHELL_CHECKS=1` it also checks Bash, Monitor (when it carries a command) and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
 With `OMC_ROOT_SEARCH_GUARD=1` it refuses `Grep`, `Glob`, `Bash` and `Monitor` searches that read the filesystem root, the home directory or a directory above it (`scripts/lib/root-search.mjs`; the rule for broad directories is in `scripts/lib/broad-directory.mjs`). A refused Bash or Monitor command can run once with the prefix `OMC_ALLOW_ROOT_SEARCH=1`. Limits: a search that `find -exec`, `xargs` or `env -S` runs, a script run by file name, and a search after a `cd` to a directory the guard cannot name are not read.
 
@@ -2310,6 +2311,7 @@ The settings are read from the folder of the session, then the project root, the
 - A ralph continuation prompt saves no new requirements.
 - The requirements are cleared by a prompt that contains `cancelomc` or `stopomc`, a prompt that starts with `/cancel` or `/oh-my-claudecode:cancel`, a Skill call of `cancel`, or any `state_clear` call.
 - Another session's requirements are not affected.
+- `OMC_SKIP_HOOKS=post-tool-use` also stops the write of read progress for required files.
 
 Two variables change how headings and paths are read. Each does nothing unless it is set to `1`, and each is read only when the requirements are saved, so it needs `promptPrerequisites.enabled: true`:
 

@@ -322,7 +322,7 @@ export function cutProjectDirs(text: string, projectDirs: string[]): string {
   for (const dir of projectDirs) {
     if (dir.length <= 1) continue;
     const escaped = dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\//g, '/+');
-    const word = new RegExp('(^|[\\s\'"=:(])' + escaped + '(?=$|[\\s\'":/;&|<>`])', 'g');
+    const word = new RegExp('(^|[\\s\'"=:(])' + escaped + '(?=$|[\\s\'":/;&|<>`)])', 'g');
     out = out.replace(word, (match: string, before: string, offset: number, whole: string) => {
       const after = whole.slice(offset + match.length);
       const tail = /^[^\s'"]*/.exec(after)?.[0] ?? '';

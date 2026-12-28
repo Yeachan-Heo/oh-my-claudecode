@@ -989,7 +989,11 @@ export function keepersOf(deps: PanelDeps, target: Change['target'], wanted: 'on
   const alreadyOn = ownVariable !== undefined && secondOn(subject.reader, ownVariable, ctx) !== undefined;
   const own = ownKeepers(deps.registry, subject.sw, wanted, ctx.layers, alreadyOn);
   const second = wanted === 'off' && isAlsoOnReader(subject.reader) ? secondKeepers(deps.registry, subject.reader, ownVariable, ctx) : [];
-  return [...own, ...second];
+  const keepers = [...own, ...second];
+  // Two files of one layer (settings.local.json and settings.json of the project) can hold the same value: one row per name and source.
+  return keepers.filter(
+    (keeper, index) => keepers.findIndex((other) => other.name === keeper.name && other.source === keeper.source) === index,
+  );
 }
 
 /**

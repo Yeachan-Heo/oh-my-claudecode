@@ -982,6 +982,43 @@ describe('diagnoseFeatureWith', () => {
     expect(JSON.stringify(findings)).not.toContain('SECRET-BROKEN-9c1');
   });
 
+  it('says a project settings file that is JSON but not an object holds no settings, and does not call it broken', async () => {
+    for (const text of ['[]', 'null']) {
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      writeFileSync(join(project, '.claude', 'settings.json'), text);
+      const findings = await diagnoseFeatureWith(
+        depsWith({ registry: registryOf([feature({ id: 'not-object' })]) }),
+        'not-object',
+        ctxWith(),
+      );
+      expect(findings).toContainEqual(
+        expect.objectContaining({
+          status: 'problem',
+          message: '.claude/settings.json does not contain a settings object, so it sets no values.',
+        }),
+      );
+      expect(JSON.stringify(findings)).not.toContain('valid JSON');
+    }
+  });
+
+  it('reports a settings file that is not valid JSON for a command-line feature that a session need reads', async () => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'settings.json'), '{"env": SECRET-BROKEN-4d2a');
+    const session = feature({
+      id: 'cli-session-broken',
+      surface: 'cli',
+      needs: [{ kind: 'env', anyOf: ['OMC_TEST_SESSION_KEY'], readBy: 'session' }],
+    });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([session]) }), 'cli-session-broken', ctxWith());
+    expect(findings).toHaveLength(1);
+    expect(findings[0].nextStep).toContain('valid JSON');
+    expect(JSON.stringify(findings)).not.toContain('SECRET-BROKEN-4d2a');
+
+    const plain = feature({ id: 'cli-plain-broken', surface: 'cli' });
+    const plainFindings = await diagnoseFeatureWith(depsWith({ registry: registryOf([plain]) }), 'cli-plain-broken', ctxWith());
+    expect(JSON.stringify(plainFindings)).not.toContain('valid JSON');
+  });
+
   it('never puts a planted secret value in a finding', async () => {
     const userSecret = 'secret-value-user-7f3a';
     const projectSecret = 'secret-value-project-5b2e';
@@ -1075,6 +1112,18 @@ describe('diagnoseFeatureWith', () => {
       const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '', DISABLE_OMC: '1' } }), id, ctxWith());
       expect(findings.some((finding) => finding.message.includes('DISABLE_OMC')), id).toBe(false);
     }
+  });
+
+  it('does not report git-guardrails as switched off by OMC_SKIP_HOOKS, which its script does not read', async () => {
+    const guarded = feature({ id: 'guarded', hooks: ['git-guardrails', 'code-pointers'] });
+    const findings = await diagnoseFeatureWith(
+      depsWith({ env: { PATH: '', OMC_SKIP_HOOKS: 'git-guardrails,code-pointers' }, registry: registryOf([guarded]) }),
+      'guarded',
+      ctxWith(),
+    );
+    const off = findings.find((finding) => finding.message.includes('OMC_SKIP_HOOKS in'));
+    expect(off?.message).toContain('the hooks code-pointers do not run');
+    expect(off?.message).not.toContain('git-guardrails');
   });
 
   it('tells a session that holds an old settings value to start a new session, when CLAUDECODE is set', async () => {

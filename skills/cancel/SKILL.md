@@ -208,7 +208,7 @@ dependent failure and retry it in the same session.
    captured team name and active worker labels. Never select a Team from an
    aggregate read.
 2. On graceful paths, signal each named teammate through the active surface,
-   wait up to 15 seconds per member, then reconcile for 5 more seconds. Record
+   wait up to `team.ops.shutdownTimeoutMs` (default 15000 ms) per member, then reconcile for 5 more seconds. Record
    acknowledgements and timeouts. Forced paths skip both waits.
 3. After graceful confirmation/timeouts (or immediately when forced), clear
    `state_clear(mode="team", session_id="<session_id>")`. If the protected

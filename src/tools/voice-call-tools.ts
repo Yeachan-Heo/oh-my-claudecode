@@ -10,7 +10,7 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { secretsEnvironment } from '../notifications/secrets-helper.js';
 import { CALL_MODES, CALL_POLICIES, isLiveMode, readCallsConfig, type CallMode, type CallsConfig } from '../voice/calls/config.js';
-import { formatCallReport, type CallRecord } from '../voice/calls/core.js';
+import { formatCallReport, type CallRecord, type CallState } from '../voice/calls/core.js';
 import { createVoiceRuntime, realtimeKeyConfigured, type VoiceRuntime } from '../voice/calls/runtime.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
@@ -83,6 +83,14 @@ function isSet(value: string | undefined): boolean {
   return (value ?? '') !== '';
 }
 
+/** The states of a call that has ended. The manager refuses a line on them in every mode. */
+const ENDED_STATES: readonly CallState[] = ['completed', 'failed'];
+
+/** Refuses a line on a call that has ended, before the mode is looked at: the same words the manager gives in every mode. */
+function checkNotEnded(callId: string, record: CallRecord): void {
+  if (ENDED_STATES.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
+}
+
 /** Hangs up the call and gives its report to the owner's pane, once. A report not given stays retryable. */
 async function endCall(runtime: VoiceRuntime, callId: string, pane: string | undefined): Promise<string> {
   const record = await runtime.manager.end(callId);
@@ -137,6 +145,7 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     case 'continue_call': {
       if (args.callId === undefined) throw new Error('continue_call needs callId.');
       const record = manager.get(args.callId);
+      checkNotEnded(args.callId, record);
       if (record.mode === 'realtime') {
         throw new Error(`continue_call is not available on a realtime call: call ${args.callId} is realtime, so its live session does the talking. Use steer_call for a note.`);
       }
@@ -151,7 +160,9 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     case 'speak_to_user': {
       if (args.callId === undefined || args.text === undefined) throw new Error('speak_to_user needs callId and text.');
       // The manager refuses it too; refused here so the message names the action and points to steer_call.
-      if (manager.get(args.callId).mode === 'realtime') {
+      const record = manager.get(args.callId);
+      checkNotEnded(args.callId, record);
+      if (record.mode === 'realtime') {
         throw new Error(`speak_to_user is not available on a realtime call: call ${args.callId} is realtime, so its live session does the talking. Use steer_call for a note.`);
       }
       await manager.speak(args.callId, args.text);

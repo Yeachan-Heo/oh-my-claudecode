@@ -525,7 +525,7 @@ setInterval(() => {}, 1000);
   it('a session whose child keeps stdout open ends once the session has exited', async () => {
     const pidFile = join(dir, 'grandchild.pid');
     writeFakeClaude(String.raw`
-require('node:child_process').spawn('sh', ['-c', 'echo $$ > grandchild.pid; exec sleep 600'], { stdio: ['ignore', 'inherit', 'ignore'] }).unref();
+require('node:child_process').spawn('sh', ['-c', 'echo $$ > grandchild.pid; exec sleep 600'], { detached: true, stdio: ['ignore', 'inherit', 'ignore'] }).unref();
 const pidWritten = setInterval(() => {
   if (fs.existsSync('grandchild.pid') && fs.readFileSync('grandchild.pid', 'utf8').trim() !== '') clearInterval(pidWritten);
 }, 10);

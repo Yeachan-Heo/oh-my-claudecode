@@ -42,7 +42,7 @@ const file: GroupFile = {
           kind: 'blocks',
           when: 'on',
           mode: 'active',
-          text: 'Only the Stop is held, at 100% of OMC_RUN_BUDGET_TOKENS: no tool call is denied, and omc budget usd and OMC_RUN_BUDGET_USD are not enforced.',
+          text: 'Only the Stop is held. Active counts only OMC_RUN_BUDGET_TOKENS, at 100% of it: no tool call is denied, and omc budget usd and OMC_RUN_BUDGET_USD are not enforced.',
         },
         {
           kind: 'removes-protection',
