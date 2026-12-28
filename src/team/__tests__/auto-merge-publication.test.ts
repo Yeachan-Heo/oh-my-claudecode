@@ -403,11 +403,12 @@ describe('auto-merge publication', () => {
     expect(readFileSync(path, 'utf8')).toBe(mode === 'existing'
       ? original
       : mode === 'late with edit' ? 'local\n' : 'worker\n');
+    // Newer Git also runs this hook for `write-tree`, which would create the lock again.
+    rmSync(join(repoRoot, 'fixture-hooks', 'post-index-change'), { force: true });
     rmSync(lock);
     if (mode === 'late with edit') return;
     expect(git(repoRoot, 'write-tree')).toBe(git(repoRoot, 'rev-parse',
       mode === 'late' ? `${sha}^{tree}` : 'HEAD^{tree}'));
-    rmSync(join(repoRoot, 'fixture-hooks', 'post-index-change'), { force: true });
     expect(await drain(handle)).toEqual({ unmerged: [] });
     expect(ancestryStatus(sha)).toBe(0);
   });

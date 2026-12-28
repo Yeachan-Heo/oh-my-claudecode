@@ -617,8 +617,7 @@ function gitConfigBoolean(value: string | undefined): boolean {
   const normalized = value.toLowerCase();
   if (normalized === 'true' || normalized === 'yes' || normalized === 'on') return true;
   if (normalized === 'false' || normalized === 'no' || normalized === 'off') return false;
-  // Git parses an integer with a unit suffix; a suffix alone is zero.
-  if (/^[kKmMgG]$/.test(value)) return false;
+  // Git also accepts an integer with an optional unit suffix.
   const match = /^[\t\n\v\f\r ]*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)$/.exec(value);
   // Unparsable values make Git reject the setting; keep verification enabled.
   if (!match) return true;

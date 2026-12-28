@@ -353,9 +353,9 @@ describe('auto-merge publication signature verification', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
-  it('fails closed on an invalid merge.verifySignatures value', async () => {
+  it.each(['not-a-boolean', 'k', '08'])('fails closed on an invalid merge.verifySignatures value: %s', async (value) => {
     const { repoRoot, leaderBranch } = config;
-    git(repoRoot, 'config', 'merge.verifySignatures', 'not-a-boolean');
+    git(repoRoot, 'config', 'merge.verifySignatures', value);
     const base = fixture.getBranchSha(leaderBranch);
     const handle = await start();
     await handle.registerWorker('worker-1');
