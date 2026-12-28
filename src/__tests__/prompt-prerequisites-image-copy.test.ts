@@ -5,7 +5,7 @@ import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { afterAll, describe, expect, it } from 'vitest';
-import { encodePng } from '../../scripts/lib/png-resize.mjs';
+import { downscaledSourceStateName, encodePng } from '../../scripts/lib/png-resize.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const STATE_FILE = 'prompt-prerequisites-state.json';
@@ -179,6 +179,20 @@ describe('OMC_IMAGE_DOWNSCALE copies and prompt prerequisites', () => {
     postTool(sb, 'Read', { file_path: secondCopy }, DOWNSCALE, 'toolu_b');
     expect(completedNames(stateOf(sb) as string)).toEqual(['first.png', 'second.png']);
     expect(records()).toEqual([]);
+  });
+
+  it.skipIf(copyOff)('leaves the Read on the original when its source cannot be recorded', () => {
+    const sb = sandbox();
+    writeFileSync(join(sb.project, 'src', 'first.png'), picture(180));
+    submit(sb, 'ralph fix src/first.png, ok?\n\n## CONTEXT\nRead `src/first.png` and `src/notes.md` before editing.\n');
+    // A directory at the record path makes the write fail.
+    mkdirSync(join(dirname(stateOf(sb) as string), `${downscaledSourceStateName('toolu_1')}-state.json`));
+
+    const output = preTool(sb, 'Read', { file_path: 'src/first.png' }, DOWNSCALE);
+    expect(output.hookSpecificOutput?.updatedInput).toBeUndefined();
+    expect(JSON.stringify(output)).not.toContain('OMC IMAGE DOWNSCALE');
+    postTool(sb, 'Read', { file_path: 'src/first.png' }, DOWNSCALE);
+    expect(completedNames(stateOf(sb) as string)).toEqual(['first.png']);
   });
 
   it.skipIf(copyOff)('keeps no source record in a session without prerequisites', () => {
