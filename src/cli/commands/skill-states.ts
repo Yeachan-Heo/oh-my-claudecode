@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { getRuntimePackageRoot } from '../../installer/index.js';
+import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { skillScanCommand } from './skill-scan.js';
 import {
   bundledSkillTable,

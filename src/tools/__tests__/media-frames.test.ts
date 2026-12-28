@@ -1,9 +1,11 @@
+import { execFileSync } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { extractAudio, extractFrame, speechEnv, writeContactSheet } from '../media-frames.js';
+import { setGitShowToplevelProbeForTests } from '../../lib/worktree-paths.js';
 import { mediaReadTool } from '../media-tools.js';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { CLI_END } from '../tool-output.js';
@@ -133,11 +135,11 @@ function fakeFfmpeg(dir: string, banner: string): string {
   const bin = join(dir, 'bin');
   mkdirSync(bin, { recursive: true });
   const log = join(dir, 'argv.log');
-  writeFileSync(join(dir, 'banner.txt'), `${banner}\n`);
+  // printf is a shell builtin: the PATH of a test holds only the fake bin, so no external program such as cat can be run.
   writeFileSync(
     join(bin, 'ffmpeg'),
     '#!/bin/sh\n' +
-      `if [ "$1" = "-hide_banner" ] && [ "$2" = "-i" ]; then cat "${join(dir, 'banner.txt')}" 1>&2; exit 1; fi\n` +
+      `if [ "$1" = "-hide_banner" ] && [ "$2" = "-i" ]; then printf '%s\\n' '${banner}' 1>&2; exit 1; fi\n` +
       `echo "$*" >> "${log}"\n` +
       'last=""\nfor a in "$@"; do last="$a"; done\necho data > "$last"\nexit 0\n',
   );
@@ -182,9 +184,14 @@ describe('media_read', () => {
     dir = mkdtempSync(join(tmpdir(), 'omc-read-'));
     saved = Object.fromEntries(['PATH', ...SPEECH_ENV].map((name) => [name, process.env[name]]));
     for (const name of SPEECH_ENV) delete process.env[name];
+    // The tool finds the project root with git. startFfmpeg puts only the fake ffmpeg on the PATH, so git is answered here with the
+    // real top level of the repository, read before the PATH changes.
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+    setGitShowToplevelProbeForTests(() => `${top}\n`);
   });
 
   afterEach(() => {
+    setGitShowToplevelProbeForTests(undefined);
     for (const [name, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;

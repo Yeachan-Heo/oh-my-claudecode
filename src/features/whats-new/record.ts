@@ -12,7 +12,7 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileS
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
-import { getRuntimePackageRoot } from '../../installer/index.js';
+import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { atomicWriteFileSync, ensureDirSync, userFileWriteTarget } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';

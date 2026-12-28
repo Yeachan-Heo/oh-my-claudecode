@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { getRuntimePackageRoot } from '../../../installer/index.js';
+import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
 
 const execFileAsync = promisify(execFile);
 const RUN_TIMEOUT_MS = 120_000;

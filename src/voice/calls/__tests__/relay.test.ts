@@ -490,6 +490,9 @@ describe('fast call relay', () => {
     expect(inputs.map((input) => input.opening)).toEqual([true, true, false]);
     expect(inputs[2]?.previousHeard).toBe('');
     expect(tokens(phone.messages)).toEqual(['Dobrze.', '']);
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'on' });
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
+    await waitUntil(() => lineTurns(current.writer).flat().filter((line) => line.who === 'callee').length === 2);
     const callee = lineTurns(current.writer).flat().filter((line) => line.who === 'callee');
     expect(callee.map((line) => line.text)).toEqual(['Ile?', 'Ile kosztuje?']);
   });
@@ -546,6 +549,9 @@ describe('fast call relay', () => {
     const inputs = current.agents[0].inputs.slice(1);
     expect(inputs[1]).toMatchObject({ heard: 'Ile kosztuje?', ownerLines: [] });
     expect(inputs[1]?.previousHeard).toBeUndefined();
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'on' });
+    send(phone.client, { type: 'info', name: 'agentSpeaking', value: 'off' });
+    await waitUntil(() => lineTurns(current.writer).flat().filter((line) => line.who === 'callee').length === 2);
     const callee = lineTurns(current.writer).flat().filter((line) => line.who === 'callee');
     expect(callee.map((line) => line.text)).toEqual(['Ile?', 'Ile kosztuje?']);
   });

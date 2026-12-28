@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { getRuntimePackageRoot } from '../../../installer/index.js';
+import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
 import type { FeatureAdapter, ViewState } from '../types.js';
 
 const execFileAsync = promisify(execFile);

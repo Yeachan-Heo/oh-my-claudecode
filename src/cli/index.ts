@@ -36,7 +36,6 @@ import {
   type OMCConfig,
 } from '../features/auto-update.js';
 import {
-  getPackageDir,
   install as installOmc,
   isInstalled,
   hasEnabledOmcPlugin,
@@ -44,6 +43,7 @@ import {
   getInstallInfo
 } from '../installer/index.js';
 import { ensureContainedFsAddon } from '../installer/contained-fs-addon.js';
+import { getPackageDir } from '../utils/package-dir.js';
 import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
 import {
   waitCommand,
@@ -363,8 +363,8 @@ async function defaultAction() {
     return;
   }
 
-  // `refine` and `gate` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
-  if (args[0] === 'refine' || args[0] === 'gate') {
+  // `refine`, `gate` and `board` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
+  if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board') {
     console.error(`error: unknown command '${args[0]}'`);
     process.exit(1);
   }

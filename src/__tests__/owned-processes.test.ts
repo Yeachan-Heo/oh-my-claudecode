@@ -115,9 +115,9 @@ describe('owned process registry', () => {
 
     const result = listOwned();
     expect(result.processes).toEqual([]);
+    // The notes follow the sorted file names, and the names are random: each skipped record is named once, in either order.
     expect(result.notes).toHaveLength(2);
-    expect(result.notes[0]).toContain(broken);
-    expect(result.notes[1]).toContain(wrongVersion);
+    expect(result.notes).toEqual(expect.arrayContaining([expect.stringContaining(broken), expect.stringContaining(wrongVersion)]));
   });
 
   it('lists records with the switch off, and writes nothing with the switch off', () => {

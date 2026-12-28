@@ -2135,12 +2135,19 @@ export const stateClearTool: ToolDefinition<{
           };
           try { writeStateFileLocked(legacySignalPath, legacyPayload); } catch { /* best-effort */ }
         }
-        const signaledOwners = new Set<string>();
+        // Each session signal goes beside the state it stops. A session found under another root gets no directory in the start root.
+        const signaledSessionDirs = new Set<string>();
         for (const candidate of broadSessionSignalCandidates) {
-          const owner = candidate.ownerSessionId;
-          if (!owner || signaledOwners.has(owner)) continue;
-          signaledOwners.add(owner);
-          try { writeSessionCancelSignal(root, owner, mode, candidate); } catch { /* best-effort */ }
+          if (!candidate.ownerSessionId) continue;
+          const signalDir = dirname(candidate.path);
+          if (signaledSessionDirs.has(signalDir)) continue;
+          signaledSessionDirs.add(signalDir);
+          const sessionSignalPayload = {
+            ...cancelSignalPayload,
+            ...(candidate.workflowRunId ? { target_workflow_run_id: candidate.workflowRunId } : {}),
+            target_state_sha256: createHash('sha256').update(candidate.snapshot).digest('hex'),
+          };
+          try { writeStateFileLocked(join(signalDir, 'cancel-signal-state.json'), sessionSignalPayload); } catch { /* best-effort */ }
         }
       }
       const runtimeCleanup = mode === 'team'

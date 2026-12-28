@@ -126,7 +126,9 @@ describe('stop-failure-record.mjs through scripts/run.cjs', () => {
     const dir = freshDir('dir');
     const result = runHook({ OMC_JEV_STOP_FAILURE: '1', OMC_JEV_STOP_FAILURE_DIR: dir }, { session_id: 'a/b c' });
     expect(result.status).toBe(0);
-    expect(readdirSync(dir).sort()).toEqual(['a_b_c.error.json', 'errors.jsonl']);
+    // The lock store of the errors.jsonl lock (scripts/lib/state-lock.mjs) sits beside the lock when no state directory is above it;
+    // only that store is left out of the list, the error files are compared exactly.
+    expect(readdirSync(dir).filter((name) => !name.startsWith('.state-mutation-locks.db')).sort()).toEqual(['a_b_c.error.json', 'errors.jsonl']);
   });
 
   it('OMC_JEV_STOP_FAILURE_MAX_B moves a larger errors.jsonl to errors.jsonl.1 before the new row', () => {

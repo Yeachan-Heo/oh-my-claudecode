@@ -112,7 +112,7 @@ describe.each(['plugin', 'template'])('autoresearch continuous loop (%s)', (entr
     }));
   }
 
-  /** A file edit recorded by the discipline counter, as the PostToolUse hook records it. */
+  /** A code edit recorded by the discipline counter, as the PostToolUse hook records it. Docs (.md) are not counted as code. */
   function recordEdit(): void {
     const hook = spawnSync(process.execPath, [join(root, 'scripts', 'run.cjs'), join('scripts', 'post-tool-verifier.mjs')], {
       cwd: root,
@@ -122,7 +122,7 @@ describe.each(['plugin', 'template'])('autoresearch continuous loop (%s)', (entr
         cwd: repo,
         hook_event_name: 'PostToolUse',
         tool_name: 'Edit',
-        tool_input: { file_path: 'README.md', old_string: 'hello', new_string: 'bye' },
+        tool_input: { file_path: 'src/index.ts', old_string: 'hello', new_string: 'bye' },
         tool_response: { success: true },
       }),
       env: { PATH: process.env.PATH ?? '', HOME: repo, OMC_JEV_LOG_DIR: repo, OMC_JEV_QUIET: '1', OMC_DISCIPLINE: '1' },

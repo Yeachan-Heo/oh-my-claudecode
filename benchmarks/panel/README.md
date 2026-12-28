@@ -67,6 +67,7 @@ provider.
 
 Solo cost is `total_cost_usd` from claude's JSON result. Panel cost is the sum of `cost_usd` in `usage.jsonl`.
 When a provider's usage line has no cost, the panel cost reads `no data` and the reason names that provider.
+The report's cost counts failed runs too: a failed run still spent its calls, so its reason shows in the table.
 The council runner does not write `cost_usd` today, so panel cost reads `no data` until it does.
 
 ## Known limits

@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripLeadingUtf8Bom } from '../../../../scripts/lib/utf8-bom.mjs';
 import { isOmcStatusLine } from '../../../../scripts/lib/hud-statusline.mjs';
-import { getRuntimePackageRoot } from '../../../installer/index.js';
+import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
 import { withFileLockSync, lockPathFor } from '../../../lib/file-lock.js';
 import { userFileWriteTarget } from '../../../lib/atomic-write.js';
 import { getClaudeConfigDir } from '../../../utils/config-dir.js';

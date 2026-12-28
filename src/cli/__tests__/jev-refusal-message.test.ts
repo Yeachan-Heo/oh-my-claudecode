@@ -9,9 +9,11 @@ import { collectJevStatus, renderJevStatus } from '../commands/jev-status.js';
 const KEY = 'tsk-refusal-SECRET-KEY-2b7e';
 const NOW = Date.UTC(2026, 11, 7, 10, 0, 0);
 const OWN_ENDPOINT = 'https://jev.firma.example/v1/systemone';
-const DEFAULT_REFUSAL = 'the default endpoint is not used, so Jev is off: external LLM use is disabled';
-const OWN_REFUSAL = 'the endpoint set by OMC_JEV_ENDPOINT is not used, so Jev is off: external LLM use is disabled';
-const PROFILE_REFUSAL = 'endpoint profile not used, so Jev is off: external LLM use is disabled';
+// The reason of a refused remote address, as endpointProfileText gives it (src/hooks/jev/config.ts): a literal loopback address is never refused.
+const SWITCH_REFUSAL = 'external LLM use is disabled (security.disableExternalLLM or OMC_SECURITY=strict) and the endpoint is not a literal loopback address';
+const DEFAULT_REFUSAL = `the default endpoint is not used, so Jev is off: ${SWITCH_REFUSAL}`;
+const OWN_REFUSAL = `the endpoint set by OMC_JEV_ENDPOINT is not used, so Jev is off: ${SWITCH_REFUSAL}`;
+const PROFILE_REFUSAL = `endpoint profile not used, so Jev is off: ${SWITCH_REFUSAL}`;
 
 let dir: string;
 
@@ -117,7 +119,8 @@ describe('the refusal of the endpoint with the switch on', () => {
   it('without the switch the default endpoint is not refused', () => {
     vi.stubEnv('OMC_SECURITY', '');
     clearSecurityConfigCache();
-    const status = collectJevStatus(envFor(), NOW);
+    // With no key the default endpoint is off for the missing key, not for the switch: the key is set here.
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY }), NOW);
     expect(status.state).not.toBe('off');
     expect(status.reason).toBeNull();
   });

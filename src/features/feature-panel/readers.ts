@@ -67,8 +67,9 @@ export const READERS: Partial<Record<ReaderName, Reader>> = {
   },
   // The tool group is on through OMC_HOMEASSISTANT=1, or through OMC_ENABLE_TOOLS (which the switch itself reads). A list in
   // OMC_CHANNEL_SOURCES does not switch it on. The value must be exactly '1', as in opt-in-tools.ts groupOn.
+  // An explicit value is an answer of its layer, also when it is off: OMC_HOMEASSISTANT=0 in settings.json says so, not a rule of the code.
   HOMEASSISTANT_TOOLS: ({ lookup }) => {
     const found = lookup('OMC_HOMEASSISTANT');
-    return fileOutcome(found !== undefined && found.value === '1', found?.source ?? 'default');
+    return { on: found !== undefined && found.value === '1', source: found?.source ?? 'default' };
   },
 };

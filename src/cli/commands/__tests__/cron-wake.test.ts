@@ -567,7 +567,7 @@ describe('cron wake: helpers', () => {
 
   it('the budget is compared in micro-dollars, so floating-point sums do not refuse a call that fits', () => {
     expect(wake.overBudget(0.7, 0.3, 1)).toBe(false);
-    expect(wake.overBudget(0.7, 0.3000001, 1)).toBe(true);
+    expect(wake.overBudget(0.7, 0.300001, 1)).toBe(true);
   });
 
   it('checkWake refuses a tool outside the read-only set whatever the rest of the object says', () => {

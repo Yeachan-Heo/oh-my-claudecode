@@ -238,7 +238,7 @@ describe('budget-guard hook', () => {
     const session = { session_id: 'budget-test' };
     expect((await runHook(payload(guarded, session), {})).code).toBe(0);
     expect((await runHook(payload(persisted, session), {}, persistentModeScript)).code).toBe(0);
-    const ledger = (fx: Fixture) => readFileSync(join(fx.dir, '.omc', 'state', 'usage', 'budget-test.jsonl'), 'utf8');
+    const ledger = (fx: Fixture) => readFileSync(join(fx.dir, '.omc', 'usage', 'budget-test.jsonl'), 'utf8');
     expect(ledger(persisted)).not.toBe('');
     expect(ledger(persisted)).toBe(ledger(guarded));
   }, 30_000);
@@ -272,7 +272,7 @@ describe('usage ledger through scripts/run.cjs', () => {
 
   // Ledger files of the fixture, whatever their session key (a payload without session_id is keyed by its transcript).
   function ledgerFiles(fx: Fixture): string[] {
-    const dir = join(fx.dir, '.omc', 'state', 'usage');
+    const dir = join(fx.dir, '.omc', 'usage');
     if (!existsSync(dir)) return [];
     return readdirSync(dir).filter((name) => name.endsWith('.jsonl')).map((name) => join(dir, name));
   }

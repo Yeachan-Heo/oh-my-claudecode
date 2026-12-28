@@ -205,6 +205,7 @@ describe('openMouth', () => {
   it('replaces an idle socket that the server closed, without an error', async () => {
     const fish = fakeFish();
     const mouth = await openMouth(fish.open, options);
+    await tick();
     fish.sockets[0].closeFromServer();
 
     const utterance = mouth.speak(() => {});

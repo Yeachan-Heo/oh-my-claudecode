@@ -21,7 +21,7 @@ const SKIPPED = {
 const KEPT = {
   routing: '[MODEL ROUTING OVERRIDE',
   projectMemory: '[PROJECT MEMORY]',
-  testCommand: '`pytest`',
+  testCommand: 'test=pytest',
   notepad: 'Lean notepad line: keep this.',
 };
 const NATIVE_LINE = 'For a plain request, use /init, /code-review or /security-review';

@@ -30,7 +30,7 @@ interface WorkerAnswer {
 }
 
 const inputShape = {
-  task: z.string().min(1).describe('Name of a built-in task (summary, log-digest) or of a task in offload.tasks'),
+  task: z.string().min(1).describe('Built-in task (summary, log-digest) or an offload.tasks name'),
   text: z.string().optional().describe('Question, or specification for generate'),
   files: z.array(z.string()).optional().describe('Files relative to the project root'),
   target: z.string().optional().describe('File to write (generate), relative to the project root'),
@@ -121,7 +121,7 @@ async function offloadTask(args: unknown) {
 export const offloadTools: ToolDef[] = [
   {
     name: 'offload_task',
-    description: 'Runs a named offload task on a cheaper model. The worker reads the files, so their text stays out of the context; the answer and its cost come back. Built-in tasks: "summary" answers a question about the files; "log-digest" condenses a log, keeping names, numbers, paths and error lines as written. Tasks of offload.tasks in the profile add more, and replace a built-in one of the same name.',
+    description: 'Runs an offload task on a cheaper model: the worker reads the files, so their text stays out of context. Returns the answer and its cost. Built-in: "summary" answers a question about the files; "log-digest" condenses a log, keeping names, numbers, paths and error lines. offload.tasks adds tasks or replaces a built-in one.',
     schema: inputShape,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     handler: offloadTask,

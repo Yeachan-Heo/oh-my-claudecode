@@ -307,21 +307,33 @@ function collectManifestEntrypoints(root) {
   return { paths, pluginJson };
 }
 
+// esbuild writes a call of an imported function as `(0, module.fn)(...)` in the bundle; the callee is then `module.fn`.
+function calleeOf(node) {
+  const expression = node.expression;
+  const bundlerIndirection = ts.isParenthesizedExpression(expression)
+    && ts.isBinaryExpression(expression.expression)
+    && expression.expression.operatorToken.kind === ts.SyntaxKind.CommaToken
+    && ts.isNumericLiteral(expression.expression.left) && expression.expression.left.text === '0';
+  return bundlerIndirection ? expression.expression.right : expression;
+}
+
+function calledName(node) {
+  const expression = calleeOf(node);
+  if (ts.isIdentifier(expression)) return expression.text;
+  if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
+  return '';
+}
+
 function pathJoinName(node) {
   if (!ts.isCallExpression(node)) return null;
-  const expression = node.expression;
-  const name = ts.isIdentifier(expression)
-    ? expression.text
-    : ts.isPropertyAccessExpression(expression)
-      ? expression.name.text
-      : '';
+  const name = calledName(node);
   return name === 'join' || name === 'resolve' ? name : null;
 }
 
 function unwrapPathWrapper(node) {
   if (ts.isPropertyAccessExpression(node) && node.name.text === 'href') return unwrapPathWrapper(node.expression);
-  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)
-    && (node.expression.text === 'pathToFileURL' || node.expression.text === 'fileURLToPath')
+  if (ts.isCallExpression(node)
+    && (calledName(node) === 'pathToFileURL' || calledName(node) === 'fileURLToPath')
     && node.arguments.length === 1) return unwrapPathWrapper(node.arguments[0]);
   return node;
 }

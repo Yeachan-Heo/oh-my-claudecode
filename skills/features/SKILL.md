@@ -2,6 +2,7 @@
 name: features
 description: Explain which OMC features exist and are on, and diagnose a feature that does not work. Shows effects before any change, and turns a feature on or off only after an explicit answer.
 argument-hint: "[feature id, area, or question]"
+disable-model-invocation: true
 ---
 
 # Features
@@ -28,7 +29,7 @@ Areas and their ids: `memory`, `messages`, `browser`, `teams`, `planning`, `long
 2. **Why does a feature not work?** Run `omc features show <id> --json` and `omc features doctor <id> --json`. Report each finding (`ok`, `problem` or `unknown`), its message and its next step. `unknown` means the check did not answer in time; say so and do not guess.
 3. **Turn a feature on.** Run `omc features show <id> --json`. Tell the user the effects with `when` `on`, the missing parts and the `appliesAfter`. A `mode` on an effect means it applies only in that mode.
    - No `modes` in the output: use AskUserQuestion: **No (default)** - Nothing changes. **Yes** - Turn it on. Run `omc features enable <id>` only after Yes, and show its output.
-   - `modes` in the output: show the effects of each mode first. Then use AskUserQuestion with one option per entry of `modes`, labeled with its `label`, plus **No (default)** - Nothing changes. Run `omc features enable <id> --mode <value>` only after the user picks that mode, and show its output. Never run `enable` without `--mode` for such a feature.
+   - `modes` in the output: show the effects of each mode from the `omc features show <id> --json` output first. Then use AskUserQuestion with one option per entry of `modes`, labeled with its `label`, plus **No (default)** - Nothing changes. Run `omc features enable <id> --mode <value>` only after the user picks that mode, and show its output. Never run `enable` without `--mode` for such a feature.
 4. **Turn a feature off.** Run `omc features show <id> --json`. Tell the user the effects with `when` `off`, the missing parts and the `appliesAfter`. Then use AskUserQuestion: **No (default)** - Nothing changes. **Yes** - Turn it off. Run `omc features disable <id>` only after Yes, and show its output.
 
 Show a non-zero exit output verbatim in steps 3 and 4.

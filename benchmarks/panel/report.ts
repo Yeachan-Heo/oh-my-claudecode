@@ -86,9 +86,9 @@ function spreadOf(runs: CompletedRun[]): number | null {
   return Math.max(...scores) - Math.min(...scores);
 }
 
-// A total is known only when every completed run has its cost; otherwise it reads as no data, with the reasons.
+// A total is known only when every run has its cost; otherwise it reads as no data, with the reasons. Failed runs count too: they spent money.
 function sumCost(costs: Cost[]): Cost {
-  if (costs.length === 0) return { usd: null, reason: 'no completed runs' };
+  if (costs.length === 0) return { usd: null, reason: 'no runs' };
   const missing = costs.filter((cost): cost is { usd: null; reason: string } => cost.usd === null);
   if (missing.length > 0) {
     const reasons = Array.from(new Set(missing.map((cost) => cost.reason))).sort();
@@ -125,7 +125,7 @@ function summarizeMode(mode: PanelMode, runs: ScoredRun[]): ModeSummary {
     falseAlarms: completed.reduce((sum, run) => sum + run.score.falseAlarms, 0),
     meanCompositeScore: mean(completed.map((run) => run.score.compositeScore)),
     meanMs: mean(completed.map((run) => run.meta.ms)),
-    cost: sumCost(completed.map((run) => run.meta.cost)),
+    cost: sumCost(runs.map((run) => run.meta.cost)),
     spread: mean(spreads),
   };
 }

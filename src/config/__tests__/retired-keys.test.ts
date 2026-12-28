@@ -90,7 +90,7 @@ describe("retiredKeyNotice", () => {
 
   it("says there is no single routing switch and points to GETTING-STARTED for forceInherit", () => {
     const notice = retiredKeyNotice({ env: { OMC_ROUTING_ENABLED: "false" } });
-    expect(notice).toContain("OMC_ROUTING_ENABLED: use agents.<name>.model (not in standalone installs)");
+    expect(notice).toContain("OMC_ROUTING_ENABLED: use agents.<name>.model for one agent (not in standalone installs)");
     expect(notice).toContain("No single switch turns routing off");
     expect(notice).toContain("docs/GETTING-STARTED.md, Model routing configuration");
   });

@@ -12,7 +12,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { findOnPath } from '../../../scripts/lib/browser-detect.mjs';
 import { commandInvocation } from '../../../scripts/lib/windows-shim.mjs';
-import { getRuntimePackageRoot } from '../../installer/index.js';
+import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { readConfigKey } from './config-store.js';
 import { checkResult, missingNeeds, type NeedContext } from './needs.js';

@@ -22,7 +22,7 @@ import {
   KNOWN_AGENT_NAMES,
   TEAM_CLI_ACCOUNT_ID,
 } from "../shared/types.js";
-import { getConfigDir } from "../utils/paths.js";
+import { getUserConfigPath } from "../utils/paths.js";
 import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "../team/providers.js";
 import { customProviderAcceptsEffort, registerCustomProviders } from "../team/custom-providers.js";
 import { parseJsonc } from "../utils/jsonc.js";
@@ -218,10 +218,8 @@ export const DEFAULT_CONFIG: PluginConfig = buildDefaultConfig();
  * Configuration file locations
  */
 export function getConfigPaths(workingDirectory = process.cwd()): { user: string; project: string } {
-  const userConfigDir = getConfigDir();
-
   return {
-    user: join(userConfigDir, "claude-omc", "config.jsonc"),
+    user: getUserConfigPath(),
     project: join(workingDirectory, ".claude", "omc.jsonc"),
   };
 }

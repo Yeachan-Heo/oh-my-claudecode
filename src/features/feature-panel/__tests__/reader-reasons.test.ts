@@ -195,22 +195,30 @@ describe('retired keys are listed with the reason of their table row, and are ne
   });
 });
 
-describe('manual instructions: the JSON examples parse and pass docs/schemas/omc.schema.json', () => {
-  const examples = REGISTRY.features.flatMap((feature) =>
-    feature.switch.kind === 'manual' ? jsonExamples(feature.switch.howTo).map((text) => [feature.id, text] as const) : [],
-  );
-
+describe('manual instructions: the JSON examples parse and pass their schema', () => {
   // Type alias, as in config-schema.test.ts: ajv.compile takes an object with an index signature.
   const schema = JSON.parse(readFileSync(SCHEMA_PATH, 'utf8')) as Record<string, unknown>;
   const ajv = new Ajv({ strict: false, allErrors: true });
   const validate = ajv.compile(schema);
+  // The answer of a delivery check (scripts/lib/delivery-check.mjs): a verdict of these four, and a reason when it gives one. The config
+  // schema describes omc config files, so the check's answer is validated against this contract instead.
+  const verdictValidate = ajv.compile({
+    type: 'object',
+    required: ['verdict'],
+    properties: { verdict: { enum: ['accepted', 'pending', 'repair', 'refused'] }, reason: { type: 'string' } },
+  });
+  const examples = REGISTRY.features.flatMap((feature) =>
+    feature.switch.kind === 'manual'
+      ? jsonExamples(feature.switch.howTo).map((text) => [feature.id, text, feature.id === 'delivery-check' ? verdictValidate : validate] as const)
+      : [],
+  );
 
   it('finds the examples in the manual instructions', () => {
     expect(examples.length).toBeGreaterThan(0);
   });
 
-  it.each(examples.map(([id, text], index) => [`${id} example ${index + 1}`, text] as const))('%s parses and validates', (_name, text) => {
+  it.each(examples.map(([id, text, check], index) => [`${id} example ${index + 1}`, text, check] as const))('%s parses and validates', (_name, text, check) => {
     const data: unknown = JSON.parse(text);
-    expect(validate(data), JSON.stringify(validate.errors)).toBe(true);
+    expect(check(data), JSON.stringify(check.errors)).toBe(true);
   });
 });

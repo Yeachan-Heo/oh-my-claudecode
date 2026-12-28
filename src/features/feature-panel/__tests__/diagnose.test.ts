@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { getRuntimePackageRoot } from '../../../installer/index.js';
+import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
 import { diagnoseDeps, diagnoseFeature, diagnoseFeatureWith, type DiagnoseDeps } from '../diagnose.js';
 import { defaultDeps, loadPanelWith } from '../panel.js';
 import { FEATURE_REGISTRY } from '../registry.js';

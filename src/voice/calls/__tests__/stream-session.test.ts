@@ -491,7 +491,7 @@ describe('stream session', () => {
     const next = rig.agent.turns[2]?.input;
     expect(next?.heard).toBe('Ile kosztuje bilet? Nie.');
     expect(next?.notes).toEqual(['Zadzwoń po południu.']);
-    expect(next?.ownerLines).toEqual([]);
+    expect(next?.ownerLines).toEqual(['Chwila.']);
     expect(next?.previousHeard).toBeUndefined();
 
     rig.agent.turns[2]?.say('Dwieście.');
@@ -528,13 +528,15 @@ describe('stream session', () => {
     vi.setSystemTime(1_000_000);
     const rig = await startRig();
     const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
     const marks = twilio.count('mark');
 
     rig.events.ended('Ile kosztuje bilet?');
     rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
     rig.agent.turns[1]?.finish();
     await waitUntil(() => twilio.count('mark') === marks + 1);
-    vi.setSystemTime(1_000_500);
+    vi.setSystemTime(1_001_500);
     rig.events.started();
     await waitUntil(() => twilio.count('clear') === 1);
 
@@ -552,13 +554,15 @@ describe('stream session', () => {
     vi.setSystemTime(1_000_000);
     const rig = await startRig();
     const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
     const marks = twilio.count('mark');
 
     rig.events.ended('Ile kosztuje bilet?');
     rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
     rig.agent.turns[1]?.finish();
     await waitUntil(() => twilio.count('mark') === marks + 1);
-    vi.setSystemTime(1_000_500);
+    vi.setSystemTime(1_001_500);
     rig.events.started();
     await waitUntil(() => twilio.count('clear') === 1);
 
@@ -665,6 +669,8 @@ describe('stream session', () => {
     vi.setSystemTime(1_000_000);
     const rig = await startRig();
     const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
     const marks = twilio.count('mark');
 
     rig.events.ended('Ile kosztuje bilet?');
@@ -673,7 +679,7 @@ describe('stream session', () => {
     // The mouth has ended the speech, so its audio is all sent and its mark goes out once it has played.
     await waitUntil(() => twilio.count('mark') === marks + 1);
     // Half of the one second of audio was heard when the callee speaks again.
-    vi.setSystemTime(1_000_500);
+    vi.setSystemTime(1_001_500);
     rig.events.started();
     expect(rig.agent.turns[1]?.cancelled).toBe(true);
     await waitUntil(() => twilio.count('clear') === 1);
@@ -691,12 +697,14 @@ describe('stream session', () => {
     vi.setSystemTime(1_000_000);
     const rig = await startRig();
     const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
 
     rig.events.ended('Ile kosztuje bilet?');
     rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
     // One second of audio is sent; the mouth has not ended, so the rest of its text is not voiced yet.
     rig.mouth.speeches[1]?.release(1);
-    vi.setSystemTime(1_000_500);
+    vi.setSystemTime(1_001_500);
     rig.events.started();
     await waitUntil(() => twilio.count('clear') === 1);
 

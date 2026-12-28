@@ -323,7 +323,7 @@ describe('owner callback', () => {
       await tick();
       expect(manager.list()).toEqual([]);
       const text = logged.mock.calls.map((call) => String(call[0])).join('\n');
-      expect(text).toContain('external models are disabled');
+      expect(text).toContain('stream mode needs external models, which are disabled for this project');
       expect(text).not.toContain(OWNER);
     } finally {
       logged.mockRestore();

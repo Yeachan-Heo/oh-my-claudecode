@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { failureText, runProgram, type RunOutcome, type Site } from '../adapters/command.js';
@@ -56,6 +56,15 @@ const adapters = () => createAdapters(siteOf);
 // What the panel passes to a command: this test's paths and no setting of the developer.
 function commandEnv(): NodeJS.ProcessEnv {
   return { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: claude, OMC_HOME: omcHome, CODEX_HOME: codex };
+}
+
+// `omc mobile enable` refuses unless adb is on the PATH of the command (missingToolReason), so the command gets a stand-in adb first.
+function mobileEnv(): NodeJS.ProcessEnv {
+  const bin = join(root, 'mobile-bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'adb'), '#!/bin/sh\nexit 0\n');
+  chmodSync(join(bin, 'adb'), 0o755);
+  return { ...commandEnv(), PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` };
 }
 
 function writeJson(path: string, value: unknown): void {
@@ -150,7 +159,7 @@ describe.skipIf(WINDOWS)('mobile adapter', () => {
     const before = '{\n  "mcpServers": {}\n}\n';
     writeFileSync(mcp, before);
 
-    const result = await mobile.apply('on', { env: commandEnv() });
+    const result = await mobile.apply('on', { env: mobileEnv() });
     expect(result.ok).toBe(true);
     expect(readFileSync(mcp, 'utf8')).toBe(before);
     expect(mobile.read()).toEqual({ state: 'on' });
@@ -158,7 +167,7 @@ describe.skipIf(WINDOWS)('mobile adapter', () => {
 
   it('removes the server again', async () => {
     const mobile = adapters().mobile;
-    await mobile.apply('on', { env: commandEnv() });
+    await mobile.apply('on', { env: mobileEnv() });
     const result = await mobile.apply('off', { env: commandEnv() });
     expect(result.ok).toBe(true);
     expect(mobile.read()).toEqual({ state: 'off' });

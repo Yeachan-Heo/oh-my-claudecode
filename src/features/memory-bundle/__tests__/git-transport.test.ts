@@ -149,9 +149,10 @@ describe('omc memory git transport', () => {
     const first = git(bare, 'rev-parse', REF);
     const other = commitOf(bare, git(bare, 'rev-parse', `${first}^{tree}`), first, 'written by another clone');
     const marker = join(dirname(bare), 'rejected-once');
+    // Git refuses ref updates inside the quarantine of a pre-receive hook, so the hook leaves it first.
     writeFileSync(
       join(bare, 'hooks', 'pre-receive'),
-      `#!/bin/sh\nif [ ! -e "${marker}" ]; then\n  : > "${marker}"\n  git update-ref ${REF} ${other}\n  echo "moved by another clone" >&2\n  exit 1\nfi\nexit 0\n`,
+      `#!/bin/sh\nif [ ! -e "${marker}" ]; then\n  : > "${marker}"\n  unset GIT_QUARANTINE_PATH\n  git update-ref ${REF} ${other}\n  echo "moved by another clone" >&2\n  exit 1\nfi\nexit 0\n`,
       { mode: 0o755 },
     );
 

@@ -420,8 +420,9 @@ describe('omc features', () => {
       stdout = [];
       await run('reset', TOOL_GROUP);
       expect(exitCodeNow()).toBe(0);
-      expect(await stateOfNow(TOOL_GROUP)).toBe('off');
-      expect(await stateOfNow(CHANNEL)).toBe('off');
+      // Nothing sets either variable now, so each state is the code default: `not set`, as for every reset feature.
+      expect(await stateOfNow(TOOL_GROUP)).toBe('not set');
+      expect(await stateOfNow(CHANNEL)).toBe('not set');
       expect(envNow().OMC_HOMEASSISTANT).toBeUndefined();
       expect(listedItems()).not.toContain('homeassistant');
     });
@@ -436,8 +437,8 @@ describe('omc features', () => {
       stdout = [];
       await run('reset', CHANNEL);
       expect(exitCodeNow()).toBe(0);
-      expect(await stateOfNow(TOOL_GROUP)).toBe('off');
-      expect(await stateOfNow(CHANNEL)).toBe('off');
+      expect(await stateOfNow(TOOL_GROUP)).toBe('not set');
+      expect(await stateOfNow(CHANNEL)).toBe('not set');
       expect(envNow().OMC_HOMEASSISTANT).toBeUndefined();
       expect(listedItems()).not.toContain('homeassistant');
     });
@@ -642,36 +643,6 @@ describe('omc features', () => {
         absent: [],
       },
       {
-        name: 'channel-inbox: reset puts the default item back, and the report names the list only',
-        run: 'reset',
-        feature: 'channel-inbox',
-        settings: { OMC_CHANNEL_SOURCES: 'email' },
-        items: { OMC_CHANNEL_SOURCES: ['email', 'inbox'] },
-        state: ['on'],
-        says: ['saved to settings.json: inbox added to OMC_CHANNEL_SOURCES.'],
-        absent: ['because of'],
-      },
-      {
-        name: 'channel-inbox: reset of a variable that holds an empty list removes the variable',
-        run: 'reset',
-        feature: 'channel-inbox',
-        settings: { OMC_CHANNEL_SOURCES: '' },
-        absentEnv: ['OMC_CHANNEL_SOURCES'],
-        state: ['on'],
-        says: ['saved to settings.json: OMC_CHANNEL_SOURCES removed.'],
-        absent: ['because of'],
-      },
-      {
-        name: 'channel-inbox: reset of a list that already holds the default item changes nothing',
-        run: 'reset',
-        feature: 'channel-inbox',
-        settings: { OMC_CHANNEL_SOURCES: 'inbox,email' },
-        items: { OMC_CHANNEL_SOURCES: ['inbox', 'email'] },
-        state: ['on'],
-        says: ['nothing to change in settings.json.'],
-        absent: ['because of', 'saved to settings.json'],
-      },
-      {
         name: 'plan-reminder: reset with the shell at 0 keeps it off, and the report names the shell',
         run: 'reset',
         feature: 'plan-reminder',
@@ -719,6 +690,13 @@ describe('omc features', () => {
         expect(row.state).toContain(await stateNow(row.feature));
       });
     }
+
+    it('channel-inbox is switched by hand: a reset is refused with the instruction and writes nothing', async () => {
+      await run('reset', 'channel-inbox');
+      expect(exitCodeNow()).toBe(2);
+      expect(stderr.join('\n')).toContain('channel-inbox is switched by hand');
+      expect(existsSync(settings)).toBe(false);
+    });
 
     it('a value the registry does not know in the shell is named without its value when the change is off, and is never printed', async () => {
       process.env.OMC_PLAN_REMINDER = TOKEN;

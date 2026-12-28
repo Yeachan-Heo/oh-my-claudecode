@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { platformAdapter, platformSwitchName } from '../../../notifications/platforms/registry.js';
 import { ADAPTERS } from '../adapters/index.js';
 import { FEATURE_REGISTRY, buildRegistry, variableOf } from '../registry.js';
 import { loadPanelWith, type PanelDeps } from '../panel.js';
@@ -17,15 +18,19 @@ vi.mock('../readers.js', async (importOriginal) => {
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
 
-// Source files of src/ and scripts/ that production code is made of: tests and this feature's own files do not count.
-function productionFiles(dir: string): string[] {
+const CODE_FILE = /\.(ts|tsx|mjs|cjs|js)$/;
+// A skill reads its switches in its shell scripts and in SKILL.md, where the agent runs printenv.
+const SKILL_FILE = /\.(sh|md)$/;
+
+// Source files that production code is made of: tests and this feature's own files do not count.
+function productionFiles(dir: string, accepted: RegExp): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) {
-      return entry.name === '__tests__' || entry.name === 'feature-panel' ? [] : productionFiles(path);
+      return ['__tests__', 'tests', 'feature-panel'].includes(entry.name) ? [] : productionFiles(path, accepted);
     }
     if (entry.name.includes('.test.')) return [];
-    return /\.(ts|tsx|mjs|cjs|js)$/.test(entry.name) ? [path] : [];
+    return accepted.test(entry.name) ? [path] : [];
   });
 }
 
@@ -47,10 +52,13 @@ function sampleFeature(id: string, env: string | undefined): FeatureEntry {
 const sampleFiles = (features: FeatureEntry[]): GroupFile[] => [{ features, settings: [], internal: [] }];
 
 describe('feature registry', () => {
-  it('names only switches that production code reads as literals in src/ or scripts/', () => {
-    const sources = ['src', 'scripts']
-      .flatMap((dir) => productionFiles(join(REPO_ROOT, dir)))
-      .map((file) => readFileSync(file, 'utf8'));
+  it('names only switches that production code reads as literals in src/, scripts/ or skills/', () => {
+    const sources = [
+      ...['src', 'scripts'].flatMap((dir) => productionFiles(join(REPO_ROOT, dir), CODE_FILE)),
+      ...productionFiles(join(REPO_ROOT, 'skills'), SKILL_FILE),
+    ].map((file) => readFileSync(file, 'utf8'));
+    // The switch of a platform is OMC_<ID>, which isAdapterActivated reads through platformSwitchName, not as a literal.
+    const platformReads = sources.some((text) => /\b(?:isAdapterActivated|platformSwitchName)\(/.test(text));
     for (const feature of FEATURE_REGISTRY) {
       const env = variableOf(feature.switch);
       if (env === undefined) {
@@ -58,6 +66,10 @@ describe('feature registry', () => {
         if (feature.switch.kind === 'env' || feature.switch.kind === 'list') {
           throw new Error(`${feature.id}: the switch names no variable`);
         }
+        continue;
+      }
+      if (platformAdapter(feature.id) !== undefined && env === platformSwitchName(feature.id)) {
+        expect(platformReads, env).toBe(true);
         continue;
       }
       const literal = new RegExp(`\\b${env}\\b`);

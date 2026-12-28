@@ -7,7 +7,7 @@
  * local stub server, and the TypeScript configuration (parseJevCore, endpointProfileText).
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -62,18 +62,38 @@ const JEV_ON = { TYPESAFE_API_KEY: 'test-key', OMC_JEV: 'model-routing:active' }
 
 let runs = 0;
 // Runs the real resolver with a clean environment. `fetched` lists the URLs the preload saw (each one was refused).
-function runResolver(request, env, { cwd = tmp, preload = true } = {}) {
+function resolverChild(request, env, { cwd = tmp, preload = true } = {}) {
   const log = join(tmp, `fetch-${++runs}.log`);
   const args = preload ? ['--import', pathToFileURL(preloadFile).href, SCRIPT] : [SCRIPT];
-  const child = spawnSync(NODE, args, {
-    cwd,
-    input: JSON.stringify(request),
-    encoding: 'utf8',
-    env: { PATH: process.env.PATH ?? '', HOME: tmp, OMC_JEV_LOG_DIR: tmp, OMC_JEV_QUIET: '1', JEV_FETCH_LOG: log, ...env },
-  });
+  const options = { cwd, env: { PATH: process.env.PATH ?? '', HOME: tmp, OMC_JEV_LOG_DIR: tmp, OMC_JEV_QUIET: '1', JEV_FETCH_LOG: log, ...env } };
+  return { args, log, options, input: JSON.stringify(request) };
+}
+
+function resolverResult(stdout, log) {
   const fetched = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
-  const lines = child.stdout.trim().split('\n');
+  const lines = stdout.trim().split('\n');
   return { result: JSON.parse(lines.at(-1)), fetched };
+}
+
+function runResolver(request, env, opts) {
+  const child = resolverChild(request, env, opts);
+  const out = spawnSync(NODE, child.args, { ...child.options, input: child.input, encoding: 'utf8' });
+  return resolverResult(out.stdout, child.log);
+}
+
+// For a test that serves the endpoint from this process: spawnSync would block that server while the resolver waits for it.
+async function runResolverAsync(request, env, opts) {
+  const child = resolverChild(request, env, opts);
+  const stdout = await new Promise((resolve, reject) => {
+    const proc = spawn(NODE, child.args, child.options);
+    let out = '';
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => { out += chunk; });
+    proc.on('error', reject);
+    proc.on('close', () => resolve(out));
+    proc.stdin.end(child.input);
+  });
+  return resolverResult(stdout, child.log);
 }
 
 describe('resolveJevProfile with the external LLM switch', () => {
@@ -202,7 +222,7 @@ describe('jev-resolve.mjs as a real child process', () => {
     afterHooks.push(() => new Promise((resolve) => server.close(resolve)));
     const port = server.address().port;
 
-    const { result } = runResolver(request, { OMC_JEV: 'model-routing:active', OMC_JEV_ENDPOINT: `http://127.0.0.1:${port}`, ...SWITCH }, { preload: false });
+    const { result } = await runResolverAsync(request, { OMC_JEV: 'model-routing:active', OMC_JEV_ENDPOINT: `http://127.0.0.1:${port}`, ...SWITCH }, { preload: false });
     expect(result).toMatchObject({ mode: 'active', answer: { type: 'choice', choice: 'opus' } });
     expect(seen).toEqual([undefined]);
   });

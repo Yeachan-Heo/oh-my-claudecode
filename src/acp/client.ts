@@ -324,7 +324,7 @@ export class AcpConnection {
     if (!programOnPath(program, startDir ?? process.cwd(), env)) {
       throw new AcpError(
         'ACP_ADAPTER_FAILED',
-        `cannot start the adapter "${options.spec.command}": the program is not on PATH. Install it, or set another command for this alias under acp.agents in the user config.`,
+        `"${options.spec.command}" is not on PATH. Install it, or set another command for this alias under acp.agents in the user config.`,
       );
     }
     let invocation: AdapterInvocation;

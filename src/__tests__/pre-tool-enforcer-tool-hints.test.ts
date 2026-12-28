@@ -1,7 +1,8 @@
 /**
  * The large-output hint of scripts/pre-tool-enforcer.mjs (tool-hints.mjs): a Bash call that would print a file of 256 KiB or more, or a log
  * without a line limit, is told once per session that sandbox_run keeps the output bounded. The hint never refuses a call. Every hook run
- * gets its own temporary home, state and log directories.
+ * gets its own temporary home, log directory and state directory; the state directory is shared by the runs of this file, as a session's
+ * markers need. The read budget keeps its warn-once state in that state directory, so it is switched off here (see callTool).
  */
 
 import { createHash } from 'crypto';
@@ -88,18 +89,20 @@ function callTool(toolName: string, toolInput: Record<string, unknown>, options:
   if (options.permissionMode !== undefined) payload.permission_mode = options.permissionMode;
   return spawnSync(process.execPath, [SCRIPT_PATH], {
     input: JSON.stringify(payload),
-    env: hookEnv({ OMC_ENABLE_TOOLS: 'sandbox-run', PLUGIN_ROOT: undefined, ...options.env }),
+    // The read budget warns once per file across sessions and denies the next full read of it; this file tests the hint, not that gate.
+    env: hookEnv({ OMC_ENABLE_TOOLS: 'sandbox-run', OMC_READ_BUDGET: 'off', PLUGIN_ROOT: undefined, ...options.env }),
     encoding: 'utf8',
     timeout: 60000,
     windowsHide: true,
   });
 }
 
+// The hook prints one JSON document; the advisory messages are printed indented (pre-tool-enforcer.mjs, emitPreToolUseOutput(..., 2)).
 function outputOf(result: ReturnType<typeof callTool>): any {
   expect(result.status, result.stderr).toBe(0);
   const text = result.stdout.trim();
   if (!text) return null;
-  return JSON.parse(text.split('\n').filter(Boolean).pop() ?? 'null');
+  return JSON.parse(text);
 }
 
 // The hint text of an output, or null. The hint is the only context of this test that names sandbox_run.

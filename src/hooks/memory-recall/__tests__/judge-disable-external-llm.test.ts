@@ -28,6 +28,8 @@ const CLEARED_ENV = ['OMC_SECURITY', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL'] as cons
 
 let root: string;
 let home: string;
+// The provider configuration lives beside the working directory, not in it: a file inside the project of the working directory is refused.
+let admin: string;
 let savedHome: string | undefined;
 let savedIndex: string | undefined;
 let savedEnv: Record<string, string | undefined> = {};
@@ -89,6 +91,7 @@ beforeEach(async () => {
   // Projects that write OMC state live under the home directory, not under the system temp directory.
   root = await fsp.mkdtemp(path.join(os.homedir(), 'recall-disable-root-'));
   home = await fsp.mkdtemp(path.join(os.homedir(), 'recall-disable-home-'));
+  admin = await fsp.mkdtemp(path.join(os.tmpdir(), 'recall-disable-admin-'));
   savedHome = process.env.HOME;
   savedIndex = process.env.OMC_MEMORY_INDEX;
   process.env.HOME = home;
@@ -114,6 +117,7 @@ afterEach(async () => {
   clearSecurityConfigCache();
   await fsp.rm(root, { recursive: true, force: true });
   await fsp.rm(home, { recursive: true, force: true });
+  await fsp.rm(admin, { recursive: true, force: true });
 });
 
 describe('disableExternalLLM and the judge', () => {
@@ -180,7 +184,7 @@ describe('disableExternalLLM and the external memory search', () => {
     await setSwitch(true);
     seedPages();
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"results":[]}'));
-    const env = { ...ON, ...writeProviderFiles(path.join(home, 'admin'), REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
+    const env = { ...ON, ...writeProviderFiles(admin, REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
 
     const context = await recall(env);
 
@@ -191,7 +195,7 @@ describe('disableExternalLLM and the external memory search', () => {
   it('searches a provider at the literal loopback address with the switch set', async () => {
     await setSwitch(true);
     service = await startFakeService(() => ({ status: 200, body: '{"results":[]}' }));
-    const env = { ...ON, ...writeProviderFiles(path.join(home, 'admin'), service.origin, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
+    const env = { ...ON, ...writeProviderFiles(admin, service.origin, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
 
     await recall(env);
 
@@ -200,7 +204,7 @@ describe('disableExternalLLM and the external memory search', () => {
 
   it('searches a remote provider when the switch is not set, as before', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{"results":[]}'));
-    const env = { ...ON, ...writeProviderFiles(path.join(home, 'admin'), REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
+    const env = { ...ON, ...writeProviderFiles(admin, REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
 
     await recall(env);
 
@@ -214,7 +218,7 @@ describe('disableExternalLLM and the project directory', () => {
     seedPages();
     runningIn(home);
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
-    const env = { ...ON, ...writeProviderFiles(path.join(home, 'admin'), REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
+    const env = { ...ON, ...writeProviderFiles(admin, REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } }) };
 
     const context = await recall({ ...env, OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE });
 
@@ -243,7 +247,7 @@ describe('disableExternalLLM and the project directory', () => {
     seedPages();
     runningIn(app);
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
-    const providerEnv = writeProviderFiles(path.join(home, 'admin'), REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } });
+    const providerEnv = writeProviderFiles(admin, REMOTE_MEMORY, { autoRecall: { repositoryRoot: root, timeoutMs: 1500 } });
 
     await recall({ ...ON, OMC_MEMORY_JUDGE_URL: REMOTE_JUDGE });
     await recall({ ...ON, OMC_MEMORY_RERANK_URL: REMOTE_RERANK });
