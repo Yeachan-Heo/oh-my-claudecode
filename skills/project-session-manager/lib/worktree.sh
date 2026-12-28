@@ -201,7 +201,7 @@ psm_relative_filter() {
             while (( first < ${#words[@]} )); do
                 arg="${words[first]}"
                 case "$arg" in
-                    -|*=*) first=$((first + 1)) ;;
+                    -) first=$((first + 1)) ;;
                     --) first=$((first + 1)); break ;;
                     --ignore-environment|--null|--debug|--list-signal-handling|--block-signal|--default-signal|--ignore-signal|--help|--version)
                         first=$((first + 1)) ;;
@@ -240,6 +240,9 @@ psm_relative_filter() {
                         done
                         first=$((first + 1 + consumed_next))
                         ;;
+                    *=*)
+                        # NAME=VALUE before the command; option-like words were handled above.
+                        first=$((first + 1)) ;;
                     *)
                         # The command env runs.
                         break

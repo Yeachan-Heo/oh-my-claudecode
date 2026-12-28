@@ -559,7 +559,8 @@ for command in "sh smudge.sh" "python3 filter.py" "python3 -c 'import json'" "py
     "env sh smudge.sh" "VAR=1 sh smudge.sh" "env VAR=1 python3.12 filter.py" "python3.12 filter.py" \
     "env -i sh smudge.sh" "env -u FOO sh smudge.sh" "env -uFOO python3 filter.py" "env --unset FOO sh smudge.sh" \
     "env --chdir /opt sh smudge.sh" "env --chdir=/opt sh smudge.sh" "env -- sh smudge.sh" "env -i VAR=1 sh smudge.sh" \
-    "env -S sh smudge.sh" "env --split-string sh smudge.sh"; do
+    "env -S sh smudge.sh" "env --split-string sh smudge.sh" "env --split-string=\"sh smudge.sh\"" \
+    "env --split-string=sh smudge.sh" "env --split=sh smudge.sh"; do
     case_dir="$(new_case "interpreter-${command// /-}")"
     make_pr_repo "$case_dir"
     git -C "${case_dir}/local" config filter.rel.smudge "$command"
@@ -609,16 +610,19 @@ for command in "env VAR=1 sh /bin/cat" "env -i sh /bin/cat" "env -u FOO -- VAR=1
     assert_contains "env absolute interpreter '${command}': the result is a created record" "created|" "$out"
 done
 
-case_dir="$(new_case "plain-filter")"
-make_pr_repo "$case_dir"
-git -C "${case_dir}/local" config filter.lfs.smudge "git-lfs smudge -- %f"
-rc=0
-(
-    export HOME="${case_dir}/home"
-    source "${SCRIPT_DIR}/../lib/worktree.sh"
-    psm_relative_filter "${case_dir}/local"
-) > "${case_dir}/out" 2>&1 || rc=$?
-assert_equals "plain filter 'git-lfs smudge -- %f': no relative filter is found" "1" "$rc"
+# Ordinary filters are not refused: the env options before the command are skipped, the command is not an interpreter.
+for command in "git-lfs smudge -- %f" "env --unset=VAR git-lfs smudge -- %f"; do
+    case_dir="$(new_case "plain-filter-${command// /-}")"
+    make_pr_repo "$case_dir"
+    git -C "${case_dir}/local" config filter.lfs.smudge "$command"
+    rc=0
+    (
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_relative_filter "${case_dir}/local"
+    ) > "${case_dir}/out" 2>&1 || rc=$?
+    assert_equals "plain filter '${command}': no relative filter is found" "1" "$rc"
+done
 
 case_dir="$(new_case "empty-filter")"
 make_pr_repo "$case_dir"
