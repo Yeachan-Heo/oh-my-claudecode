@@ -187,4 +187,74 @@ describe('auto-merge hook compatibility', () => {
     ]);
     expect(await drain(handle)).toEqual({ unmerged: [] });
   });
+
+  it('keeps the native order of surviving config hooks across scopes and includes', async (test) => {
+    if (!gitSupportsConfigHooks(config.repoRoot)) {
+      test.skip('Git in PATH does not support config-defined hooks (hook.<name>.event)');
+    }
+    const { repoRoot } = config;
+    const dir = join(repoRoot, '..', 'ordered-config-hooks');
+    const log = join(repoRoot, '..', 'ordered-config-hooks.log');
+    const marker = join(dir, 'setup-ran');
+    const include = join(repoRoot, '..', 'ordered-hooks.gitconfig');
+    const globalConfig = join(repoRoot, '..', 'global-hooks.gitconfig');
+    mkdirSync(dir, { recursive: true });
+    const script = (name: string, checkSetup = false) => {
+      writeFileSync(join(dir, name), [
+        '#!/bin/sh',
+        'if [ "$#" -ne 0 ]; then exit 0; fi',
+        ...(checkSetup
+          ? [`[ -f ${JSON.stringify(marker)} ] || { echo validate-before-setup >&2; exit 1; }`]
+          : []),
+        `echo ${name} >> ${JSON.stringify(log)}`,
+        ...(name === 'setup.sh' ? [`: > ${JSON.stringify(marker)}`] : []),
+        '',
+      ].join('\n'), { mode: 0o755 });
+    };
+    script('global.sh');
+    script('setup.sh');
+    script('validate.sh', true);
+    script('trailing.sh');
+    writeFileSync(globalConfig, [
+      '[hook "global"]',
+      `\tcommand = ${JSON.stringify(join(dir, 'global.sh'))}`,
+      '\tevent = pre-merge-commit',
+      '',
+    ].join('\n'));
+    writeFileSync(include, [
+      '[hook "validate"]',
+      `\tcommand = ${JSON.stringify(join(dir, 'validate.sh'))}`,
+      '\tevent = pre-merge-commit',
+      '',
+    ].join('\n'));
+    vi.stubEnv('GIT_CONFIG_GLOBAL', globalConfig);
+    git(repoRoot, 'config', 'hook.setup.command', join(dir, 'setup.sh'));
+    git(repoRoot, 'config', '--add', 'hook.setup.event', 'pre-merge-commit');
+    git(repoRoot, 'config', '--add', 'hook.setup.event', 'post-merge');
+    git(repoRoot, 'config', 'include.path', include);
+    git(repoRoot, 'config', 'hook.trailing.command', join(dir, 'trailing.sh'));
+    git(repoRoot, 'config', '--add', 'hook.trailing.event', 'pre-merge-commit');
+    const traditional = join(repoRoot, '.git', 'hooks', 'pre-merge-commit');
+    mkdirSync(join(repoRoot, '.git', 'hooks'), { recursive: true });
+    writeFileSync(traditional, [
+      '#!/bin/sh',
+      `echo traditional >> ${JSON.stringify(log)}`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const nativeOrder = git(repoRoot, 'hook', 'list', '--show-scope', 'pre-merge-commit')
+      .split('\n')
+      .map(line => line.includes('\t') ? line.split('\t')[1] : 'traditional')
+      .map(name => name === 'global' ? 'global.sh' : name === 'validate' ? 'validate.sh'
+        : name === 'trailing' ? 'trailing.sh' : name === 'setup' ? 'setup.sh' : name);
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(readFileSync(log, 'utf-8').trim().split('\n')).toEqual(nativeOrder);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
 });

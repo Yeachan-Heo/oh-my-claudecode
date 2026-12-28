@@ -282,14 +282,19 @@ export interface PostMergeHookConfigOverrides {
 
 /**
  * Git arguments that remove only `post-merge` from config-defined hooks
- * (`hook.<name>.event`, Git 2.54+; config-defined hooks ignore core.hooksPath).
- * Reads the effective configuration in `cwd`. For each hook listening for
- * `post-merge`, resets its event list with an empty value and restores its
- * other events in order, so a hook registered for several events still runs
- * on the others. Returns no arguments when no config-defined hook listens for
- * `post-merge`, which also covers older Git. A hook name containing `=`
- * cannot be passed with `-c` (which splits at the first `=`), so those use
- * `--config-env` with the returned environment.
+ * (`hook.<name>.event`, Git 2.54+; config-defined hooks ignore core.hooksPath)
+ * while keeping the native execution order of every hook on its other events.
+ * Reads the effective configuration in `cwd`, which includes config scopes and
+ * includes in parse order. Git runs configured hooks in the order it parses
+ * their event entries and appends the traditional hooks last, so resetting a
+ * hook and restoring it later would move it behind the hooks that followed it.
+ * Every configured hook is cleared and its remaining events are re-emitted in
+ * their original order: Git removes hooks from an event list with a swap and
+ * append, so re-registering a single hook would scramble the others. Returns
+ * no arguments when no config-defined hook listens for `post-merge`, which also
+ * covers older Git. A hook name containing `=` cannot be passed with `-c`
+ * (which splits at the first `=`), so those use `--config-env` with the
+ * returned environment.
  */
 export function postMergeHookConfigOverrides(
   cwd: string,
@@ -301,41 +306,55 @@ export function postMergeHookConfigOverrides(
     stdio: 'pipe',
     windowsHide: true,
   });
-  const eventsByHook = new Map<string, string[]>();
+  // Mirror Git's hook-event parse: an empty value clears the hook from every
+  // event, while a value removes it from that event's list and appends it.
+  // Git's remove swaps the last entry into the gap, so reproduce that order.
+  const removeHook = (hooks: string[], name: string): void => {
+    const index = hooks.indexOf(name);
+    if (index < 0) return;
+    hooks[index] = hooks[hooks.length - 1]!;
+    hooks.pop();
+  };
+  const hooksByEvent = new Map<string, string[]>();
   for (const entry of output.split('\0')) {
     if (!entry) continue;
     const newline = entry.indexOf('\n');
     if (newline < 0) continue; // hook.<name>.event requires a value.
     const name = hookEventName(entry.slice(0, newline));
     if (name === undefined) continue;
-    const value = entry.slice(newline + 1);
-    const events = eventsByHook.get(name) ?? [];
-    if (value === '') {
-      eventsByHook.set(name, []);
-    } else {
-      // Git keeps one entry per (event, hook); mirror its last-seen order.
-      const seen = events.indexOf(value);
-      if (seen >= 0) events.splice(seen, 1);
-      events.push(value);
-      eventsByHook.set(name, events);
+    const event = entry.slice(newline + 1);
+    if (event === '') {
+      for (const hooks of hooksByEvent.values()) removeHook(hooks, name);
+      continue;
     }
+    const hooks = hooksByEvent.get(event) ?? [];
+    removeHook(hooks, name);
+    hooks.push(name);
+    hooksByEvent.set(event, hooks);
   }
+  if (!hooksByEvent.get('post-merge')?.length) return { args: [], env: {} };
   const args: string[] = [];
   const env: Record<string, string> = {};
   let envIndex = 0;
-  for (const [name, events] of eventsByHook) {
-    if (!events.includes('post-merge')) continue;
-    const otherEvents = events.filter(event => event !== 'post-merge');
-    // An empty value clears the list; the other events are restored in order.
-    for (const event of ['', ...otherEvents]) {
-      if (!name.includes('=')) {
-        args.push('-c', `hook.${name}.event=${event}`);
-      } else {
-        const envName = `OMC_HOOK_EVENT_${envIndex++}`;
-        args.push(`--config-env=hook.${name}.event=${envName}`);
-        env[envName] = event;
-      }
+  const addEvent = (name: string, event: string): void => {
+    if (!name.includes('=')) {
+      args.push('-c', `hook.${name}.event=${event}`);
+    } else {
+      const envName = `OMC_HOOK_EVENT_${envIndex++}`;
+      args.push(`--config-env=hook.${name}.event=${envName}`);
+      env[envName] = event;
     }
+  };
+  // Clear every configured hook first so each event list is empty, then append
+  // the surviving events in their native order.
+  const configured = new Set<string>();
+  for (const hooks of hooksByEvent.values()) {
+    for (const name of hooks) configured.add(name);
+  }
+  for (const name of configured) addEvent(name, '');
+  for (const [event, hooks] of hooksByEvent) {
+    if (event === 'post-merge') continue;
+    for (const name of hooks) addEvent(name, event);
   }
   return { args, env };
 }

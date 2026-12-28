@@ -521,6 +521,24 @@ describe('config-defined post-merge hook suppression', () => {
     });
   });
 
+  it('re-emits the other hooks of a shared event so their relative order survives suppression', () => {
+    git('config', 'hook.setup.command', 'true');
+    git('config', '--add', 'hook.setup.event', 'pre-merge-commit');
+    git('config', '--add', 'hook.setup.event', 'post-merge');
+    git('config', 'hook.validate.command', 'true');
+    git('config', '--add', 'hook.validate.event', 'pre-merge-commit');
+
+    expect(postMergeHookConfigOverrides(repoDir)).toEqual({
+      args: [
+        '-c', 'hook.setup.event=',
+        '-c', 'hook.validate.event=',
+        '-c', 'hook.setup.event=pre-merge-commit',
+        '-c', 'hook.validate.event=pre-merge-commit',
+      ],
+      env: {},
+    });
+  });
+
   it('applies empty event resets from the config before deciding', () => {
     git('config', 'hook.cleared.command', 'true');
     git('config', '--add', 'hook.cleared.event', 'post-merge');
