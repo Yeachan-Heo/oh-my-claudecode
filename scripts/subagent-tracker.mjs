@@ -2,6 +2,7 @@
 /* global process, console, setTimeout, clearTimeout */
 import { createRequire } from 'module';
 import { join } from 'path';
+import { existsSync } from 'fs';
 const require = createRequire(import.meta.url);
 import { readStdin } from './lib/stdin.mjs';
 const { roleOf, writeAgentRole } = require('./provider/lib/agent-role.cjs');
@@ -169,6 +170,27 @@ async function saveAgentResult(omcRoot, data, result) {
   } catch { /* fail-open: the stop was answered already */ }
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS): a stopped agent drops its own
+// running record, by its agent_id. A SubagentStop that carries background_tasks also settles the records against the host's list. Called only for a
+// stop that is not blocked. The library is imported and the limit read only when the session's state file exists: the file is written only once
+// the limit has taken a slot, so without it nothing is settled. Fail-open.
+async function settleBackgroundRecords(data) {
+  try {
+    const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+    const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
+    const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+    const omcRoot = await resolveOmcStateRoot(cwd);
+    // The file the library keeps (sessionDirPath(omcRoot, sessionId, BACKGROUND_TASKS_FILE)), named here without importing the library.
+    const { sessionDirPath } = await import('./lib/agent-result-store.mjs');
+    const stateFile = sessionDirPath(omcRoot, sessionId, 'background-tasks.json');
+    if (stateFile === undefined || !existsSync(stateFile)) return;
+    const lib = await import('./lib/background-limit.mjs');
+    if (lib.backgroundTaskLimit(cwd, process.env) === null) return;
+    lib.releaseAgentRecord({ omcRoot, sessionId, agentId: data.agent_id });
+    if (Array.isArray(data.background_tasks)) lib.reconcileWithHost(omcRoot, sessionId, data.background_tasks);
+  } catch { /* fail-open */ }
+}
+
 async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
@@ -235,7 +257,10 @@ async function main() {
         result = contentBlock ?? await handleSubagentStop(data, { yieldPending, ownedTasks: await ownedTasksOf(data) });
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
-        if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') await runAgentPool(data);
+        if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') {
+          await runAgentPool(data);
+          await settleBackgroundRecords(data);
+        }
       }
     } else {
       console.error(`[subagent-tracker] Unknown action: ${action}`);

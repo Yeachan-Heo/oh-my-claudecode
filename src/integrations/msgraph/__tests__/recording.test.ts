@@ -329,6 +329,11 @@ describe('recording notifications', () => {
 
   it('accepts only recording resources with a usable id, and a command that names {wav}', () => {
     expect(parseRecordingResource(RESOURCE)).toEqual({ userId: 'user-1', meetingId: 'MEET-1', recordingId: 'REC-2' });
+    expect(parseRecordingResource("users('user-1')/onlineMeetings('MEET-1')/recordings('REC-2')")).toEqual({
+      userId: 'user-1',
+      meetingId: 'MEET-1',
+      recordingId: 'REC-2',
+    });
     expect(parseRecordingResource("users/user-1/onlineMeetings('MEET-1')/recordings('..')")).toBeNull();
     expect(parseRecordingResource("users/user-1/onlineMeetings('MEET-1')/transcripts('TR-1')")).toBeNull();
     expect(sttTemplateFrom({})).toBeUndefined();

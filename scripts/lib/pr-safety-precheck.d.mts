@@ -1,3 +1,15 @@
+export const SENSITIVE_DIFF_PATTERNS: [string, RegExp][];
+
+export const AMBIENT_CREDENTIAL_PATTERNS: [string, RegExp][];
+
+export const CAT_ENV_SUBSTITUTION: RegExp;
+
+export const SECRET_VALUE_PATTERNS: [string, RegExp][];
+
+export const PROMPT_INJECTION_PATTERNS: [string, RegExp][];
+
+export function hasUrlCredentials(text: string): boolean;
+
 export interface PrSafetyPr {
   headRefOid?: unknown;
   title?: unknown;

@@ -16,8 +16,6 @@ const sharedExternal = [
   'child_process', 'assert', 'module', 'net', 'tls',
   'dns', 'readline', 'tty', 'worker_threads',
   '@ast-grep/napi', 'better-sqlite3',
-  // Avoid bundling jsonc-parser's UMD internals
-  'jsonc-parser',
   // Avoid bundling the Agent SDK and its vulnerable fast-uri in the CLI bundle.
   '@anthropic-ai/claude-agent-sdk',
   // Meeting libraries are not part of the default install: resolved from node_modules when a meeting feature starts.
@@ -55,6 +53,9 @@ const cliConfig = {
     'import.meta.url': 'importMetaUrl',
   },
   external: sharedExternal,
+  // A plugin install has no node_modules, so jsonc-parser is bundled. Its UMD main has requires that esbuild cannot
+  // follow; the ES module entry has none.
+  alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
 };
 
 if (watchMode) {

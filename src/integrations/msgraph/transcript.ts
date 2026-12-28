@@ -1,5 +1,5 @@
 /**
- * Transcript jobs of the msgraph source. A transcript notification fetches the WebVTT once, stores it under the msgraph
+ * Transcript jobs of the msgraph source. A transcript notification fetches the transcript once, stores it under the msgraph
  * folder and emits one channel event. Job states live in `jobs.json`, keyed by notification id, so a repeated
  * notification gives no second fetch and no second event, also after a restart. A repeat of a resource that has a job in
  * progress or a finished one is skipped whatever its notification id. A job that a restart interrupted is run again by
@@ -231,14 +231,15 @@ async function runJob(job: JobRef, ref: TranscriptResource, deps: TranscriptDeps
   return deliverTranscript(job, deps, transcript);
 }
 
-/** The VTT from Graph, stored before the event is emitted. Graph has no content yet: a transient failure. */
+/** The transcript from Graph, stored before the event is emitted. Graph has no content yet: a transient failure. */
 async function fetchTranscript(job: JobRef, ref: TranscriptResource, deps: TranscriptDeps, dir: string): Promise<StoredTranscript> {
-  const vtt = await deps.graph.transcriptContent(ref.userId, ref.meetingId, ref.transcriptId);
-  if (vtt === null) throw new TranscriptNotReadyError();
+  const content = await deps.graph.transcriptContent(ref.userId, ref.meetingId, ref.transcriptId);
+  if (content === null) throw new TranscriptNotReadyError();
+  // The name stays `.vtt` when the text is plain: transcript_path in the event depends on it.
   const transcriptPath = join(dir, 'transcript.vtt');
-  writeFile(transcriptPath, dir, vtt);
+  writeFile(transcriptPath, dir, content);
   saveJob(deps.omcRoot, job.id, { state: 'fetched', resource: job.resource, meetingId: job.meetingId, transcriptPath });
-  return { text: vtt, transcriptPath };
+  return { text: content, transcriptPath };
 }
 
 /**

@@ -138,8 +138,7 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | Auto slash command (24): `createAutoSlashCommandHook`, `processSlashCommand`, `detectSlashCommand`, `extractSlashPromptText` (`extractPromptText`), `parseSlashCommand`, `removeSlashCodeBlocks` (`removeCodeBlocks`), `isExcludedCommand`, `executeSlashCommand`, `findCommand`, `discoverAllCommands`, `listAvailableCommands`, `AUTO_SLASH_COMMAND_HOOK_NAME` (`HOOK_NAME`), `AUTO_SLASH_COMMAND_TAG_OPEN`, `AUTO_SLASH_COMMAND_TAG_CLOSE`, `SLASH_COMMAND_PATTERN`, `EXCLUDED_COMMANDS`, `AutoSlashCommandHookInput`, `AutoSlashCommandHookOutput`, `ParsedSlashCommand`, `AutoSlashCommandResult`, `CommandInfo` (the hook-local type; the root CommandInfo export from ./commands is a different type and is not deprecated), `CommandMetadata`, `CommandScope`, `ExecuteResult` | no replacement; removed in the next major | #5440 |
 | Background agent (10, internal: not exported from the package root or its exports map): `BackgroundManager`, `ConcurrencyManager`, `getBackgroundManager`, `resetBackgroundManager`, `BackgroundTask`, `BackgroundTaskStatus`, `BackgroundTaskConfig`, `LaunchInput`, `ResumeInput`, `TaskProgress` | no replacement; removed in the next major | #5442 |
 | Background notification hook (10): `createBackgroundNotificationHook`, `processBackgroundNotification`, `processBackgroundNotificationHook`, `checkBackgroundNotifications`, `handleBackgroundEvent`, `BACKGROUND_NOTIFICATION_HOOK_NAME` (`HOOK_NAME`), `BackgroundNotificationHookConfig`, `BackgroundNotificationHookInput`, `BackgroundNotificationHookOutput`, `NotificationCheckResult` | no replacement; removed in the next major | #5442 |
-| `silentAutoUpdate`, `initSilentAutoUpdate` (internal: not exported from the package root or its exports map; the `@deprecated` tag is for maintainers) | use `omc update` for manual updates; removed in the next major | #5444 |
-| `SilentUpdateConfig`, `hasPendingUpdateRestart`, `clearPendingUpdateRestart`, `getPendingUpdateVersion` (internal, as above) | no replacement; removed in the next major | #5444 |
+| `SilentUpdateConfig`, `hasPendingUpdateRestart`, `clearPendingUpdateRestart`, `getPendingUpdateVersion` (internal: not exported from the package root or its exports map) | no replacement; removed in the next major | #5444 |
 | `LEGACY_TEAM_MCP_TOOLS` | use `omc team api` operations; removed in the next major | #5445 |
 | `LayoutStabilizer`, `LayoutStabilizerOptions`, `mergeAllWorkerBranches`, `buildLegacyTeamDeprecationHint`, `checkLeaderStaleness`, `maybeNudgeLeader`, `TmuxRunner` | no replacement; removed in the next major | #5445 |
 | `scaleUp`, `scaleDown` | no replacement; removed in the next major | #5446 |
@@ -331,7 +330,9 @@ The legacy mutation exports `watchdogCliWorkers`, `spawnWorkerForTask`,
 startup, dispatch, recovery, and shutdown APIs instead. The scaling entries are the
 `scaleUp` and `scaleDown` functions exported from the team module; they are deprecated with
 no supported replacement and are removed in the next major. They run only with
-`OMC_TEAM_SCALING_ENABLED=1`, and no command or skill starts them. The former
+`OMC_TEAM_SCALING_ENABLED=1`, and no command or skill starts them. With `OMC_TEAM_SKIP_READY_WAIT=1`,
+`scaleUp` does not wait for a CMUX pane to become ready (it never waits for a tmux pane); the switch
+goes away with `scaleUp`. `OMC_TEAM_READY_TIMEOUT_MS` sets the length of that wait. The former
 `done.json` watchdog, five automatic pane-death retries, lowest-index scheduling,
 and watchdog timer `stop()` contract are retired, not recreated inside v2.
 

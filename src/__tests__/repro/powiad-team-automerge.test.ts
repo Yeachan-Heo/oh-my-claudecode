@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const runtimeV2Mocks = vi.hoisted(() => ({
@@ -20,14 +24,20 @@ vi.mock('../../team/runtime-v2.js', async (importOriginal) => {
 
 import { teamCommand } from '../../cli/commands/team.js';
 
-// Expected behaviour (doradca-sonnet, 2026-12-25): with claude workers the merge orchestrator dies with the
-// starting process, so `--auto-merge` must be refused before startTeamV2 runs, not start a team that never merges.
-describe('[D215-N1][D212-N1] --auto-merge with claude workers is refused before the team starts', () => {
+// Auto-merge runs in a detached service that merges into the leader's branch, so a checkout without a branch has nothing to
+// merge into: the start must be refused before startTeamV2 runs.
+describe('[D215-N1][D212-N1] --auto-merge without a leader branch is refused before the team starts', () => {
+  let repo: string;
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
   let logSpy: ReturnType<typeof vi.spyOn>;
   let errorSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    repo = mkdtempSync(join(tmpdir(), 'omc-automerge-'));
+    git('init', '-q', '-b', 'main');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'base');
+    vi.spyOn(process, 'cwd').mockReturnValue(repo);
     runtimeV2Mocks.isRuntimeV2Enabled.mockReturnValue(true);
     runtimeV2Mocks.findActiveTeamsV2.mockResolvedValue([]);
     runtimeV2Mocks.startTeamV2.mockResolvedValue({
@@ -52,16 +62,18 @@ describe('[D215-N1][D212-N1] --auto-merge with claude workers is refused before 
     logSpy.mockRestore();
     errorSpy.mockRestore();
     vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    rmSync(repo, { recursive: true, force: true });
   });
 
-  it('[D215-N1] the --auto-merge flag with a claude worker does not call startTeamV2', async () => {
-    await teamCommand(['1:claude', '--auto-merge', 'zadanie']);
+  it.each([
+    ['[D215-N1] the --auto-merge flag', ['1:claude', '--auto-merge', 'zadanie'], ''],
+    ['[D212-N1] OMC_TEAMS_AUTO_MERGE=1', ['1:claude', 'zadanie'], '1'],
+  ])('%s does not call startTeamV2 on a detached HEAD', async (_name, args, env) => {
+    vi.stubEnv('OMC_TEAMS_AUTO_MERGE', env);
+    git('checkout', '-q', '--detach');
+    await teamCommand(args);
     expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
-  });
-
-  it('[D212-N1] OMC_TEAMS_AUTO_MERGE=1 with a claude worker does not call startTeamV2', async () => {
-    vi.stubEnv('OMC_TEAMS_AUTO_MERGE', '1');
-    await teamCommand(['1:claude', 'zadanie']);
-    expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+    expect(errorSpy.mock.calls.flat().join('\n')).toContain('a non-detached leader branch is required');
   });
 });

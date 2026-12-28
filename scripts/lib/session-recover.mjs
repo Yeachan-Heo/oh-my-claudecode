@@ -338,8 +338,22 @@ export function recordTurnStart(omcRoot, sid) {
   if (stopHookRuns()) writeTurnState(omcRoot, sid, 'started');
 }
 
-/** Stop: the turn of this session has ended normally. Off without OMC_RECOVER=1. */
-export function recordTurnEnd(omcRoot, sid) {
+/** Whether the recorded turn started after `endedAt`. A missing, unreadable or undated record is not newer. */
+function turnStartedAfter(omcRoot, sid, endedAt) {
+  try {
+    const parsed = JSON.parse(readFileSync(turnStatePath(omcRoot, sid), 'utf8'));
+    return parsed?.state === 'started' && Date.parse(parsed.ts) > endedAt;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Stop: the turn of this session has ended normally. Off without OMC_RECOVER=1. With `endedAt` (ms since the epoch, when the
+ * end began), a turn that started later is left open: a late SessionEnd of a resumed session must not close it.
+ */
+export function recordTurnEnd(omcRoot, sid, endedAt) {
+  if (typeof endedAt === 'number' && turnStartedAfter(omcRoot, sid, endedAt)) return;
   writeTurnState(omcRoot, sid, 'ended');
 }
 

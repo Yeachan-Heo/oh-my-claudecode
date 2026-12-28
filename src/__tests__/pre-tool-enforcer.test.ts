@@ -66,6 +66,11 @@ function runPreToolEnforcerWithEnv(
       ANTHROPIC_BASE_URL: '',
       CLAUDE_CODE_USE_BEDROCK: '',
       CLAUDE_CODE_USE_VERTEX: '',
+      // Model aliases (routing.modelAliases) come from the env var first: reset so a host-exported alias cannot change a call.
+      OMC_MODEL_ALIAS_HAIKU: '',
+      OMC_MODEL_ALIAS_SONNET: '',
+      OMC_MODEL_ALIAS_OPUS: '',
+      OMC_MODEL_ALIAS_FABLE: '',
       // Reset tier-resolution chain env vars (resolveTierAliasToSafeModel reads these).
       OMC_MODEL_LOW: '',
       OMC_MODEL_MEDIUM: '',
@@ -2639,6 +2644,105 @@ describe('pre-tool-enforcer agents.<name>.model injection (issue #3242)', () => 
     expect(updatedModel(throttled)).toBe('sonnet');
   });
 });
+describe('pre-tool-enforcer routing.modelAliases for Task and Agent calls', () => {
+  let tempDir: string;
+  let xdgConfigHome: string;
+
+  beforeEach(() => {
+    tempDir = makeGitTemp('pre-tool-enforcer-model-alias-');
+    xdgConfigHome = join(tempDir, 'xdg-config');
+    mkdirSync(join(xdgConfigHome, 'claude-omc'), { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeProjectConfig(jsonc: string): void {
+    const dir = join(tempDir, '.claude');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'omc.jsonc'), jsonc);
+  }
+
+  function run(input: Record<string, unknown>, env: Record<string, string> = {}): Record<string, unknown> {
+    return runPreToolEnforcerWithEnv(
+      { cwd: tempDir, ...input },
+      { XDG_CONFIG_HOME: xdgConfigHome, OMC_ROUTING_FORCE_INHERIT: 'false', ...env },
+    );
+  }
+
+  function updatedModel(output: Record<string, unknown>): unknown {
+    const hookOutput = output.hookSpecificOutput as Record<string, unknown> | undefined;
+    const updatedInput = hookOutput?.updatedInput as Record<string, unknown> | undefined;
+    return updatedInput?.model;
+  }
+
+  // agents/executor.md declares model: sonnet, so the alias of the sonnet group applies to it.
+  it.each(['Task', 'Agent'])('applies the env alias to a %s call that names no model', (toolName) => {
+    const output = run(
+      { tool_name: toolName, toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' }, session_id: 'session-alias-env' },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  it('applies the alias from the project file when no env var is set', () => {
+    writeProjectConfig('{ "routing": { "modelAliases": { "sonnet": "haiku" } } }');
+    const output = run({
+      tool_name: 'Agent',
+      toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+      session_id: 'session-alias-file',
+    });
+    expect(updatedModel(output)).toBe('haiku');
+  });
+
+  it('lets the env var win over the project file', () => {
+    writeProjectConfig('{ "routing": { "modelAliases": { "sonnet": "haiku" } } }');
+    const output = run(
+      {
+        tool_name: 'Task',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-precedence',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  it('keeps an explicit model over the alias', () => {
+    const output = run(
+      {
+        tool_name: 'Task',
+        toolInput: { subagent_type: 'executor', model: 'haiku', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-explicit',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus' },
+    );
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('sets no model for an alias of inherit, even when the session model is known', () => {
+    const output = run(
+      {
+        tool_name: 'Task',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-inherit',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'inherit', CLAUDE_MODEL: 'claude-opus-4-6' },
+    );
+    expect(updatedModel(output)).toBeUndefined();
+  });
+
+  it('changes nothing when no alias is set', () => {
+    const output = run({
+      tool_name: 'Task',
+      toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+      session_id: 'session-alias-unset',
+    });
+    expect(updatedModel(output)).toBeUndefined();
+  });
+});
+
 describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () => {
   let tempDir: string;
 

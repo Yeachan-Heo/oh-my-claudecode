@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { IngressRequest } from '../../../ingress/http.js';
+import type { IngressRequest, IngressResult } from '../../../ingress/http.js';
 import { untrustedEnvelopeAround } from '../../../../scripts/lib/context-text-sanitize.mjs';
 import { CallManager, CallStore, MockProvider, type CallProvider, type ConsultInput } from '../core.js';
 import { readCallsConfig } from '../config.js';
@@ -57,10 +57,16 @@ function gatedConsult() {
   return { consult, release: (line: string) => release(line) };
 }
 
-function twilioRequest(callId: string, params: Record<string, string>) {
-  const target = `/voice/twilio?callId=${callId}`;
+function twilioRequest(callId: string, params: Record<string, string>, target = `/voice/twilio?callId=${callId}`) {
   const headers = { 'x-twilio-signature': twilioSignature(TWILIO_TOKEN, PUBLIC + target, params) };
   return { request: { target, headers } as unknown as IngressRequest, params };
+}
+
+/** The address the TwiML names for the next request: the Gather action or the Redirect. */
+function nextTarget(body: string | undefined): string {
+  const address = /(?:action="|<Redirect method="POST">)([^"<]+)/.exec(body ?? '')?.[1];
+  if (address === undefined) throw new Error(`no next address in: ${body}`);
+  return address.replace(/&amp;/g, '&').slice(PUBLIC.length);
 }
 
 describe('a repeated webhook with the same speech', () => {
@@ -81,7 +87,8 @@ describe('a repeated webhook with the same speech', () => {
     gate.release('Witam');
     const [a, b] = await replies;
     expect(gate.consult).toHaveBeenCalledTimes(1);
-    expect([a.body, b.body].filter((body) => body?.includes('<Say language="pl-PL">Witam</Say>'))).toHaveLength(1);
+    expect(a.body).toContain('<Say language="pl-PL">Witam</Say>');
+    expect(b).toEqual(a);
     const transcript = manager.get(call.callId).transcript;
     expect(transcript.filter((line) => line.who === 'callee' && line.text === 'Dzień dobry')).toHaveLength(1);
     expect(transcript.filter((line) => line.who === 'agent' && line.text === 'Witam')).toHaveLength(1);
@@ -104,10 +111,128 @@ describe('a repeated webhook with the same speech', () => {
     gate.release('Witam');
     const [a, b] = await Promise.all([firstReply, secondReply]);
     expect(gate.consult).toHaveBeenCalledTimes(1);
-    expect([a.body, b.body].filter((body) => body?.includes('<Say language="pl-PL">Witam</Say>'))).toHaveLength(1);
+    expect(a.body).toContain('<Say language="pl-PL">Witam</Say>');
+    expect(b).toEqual(a);
     const transcript = manager.get(call.callId).transcript;
     expect(transcript.filter((line) => line.who === 'callee')).toHaveLength(1);
     expect(transcript.filter((line) => line.who === 'agent')).toHaveLength(1);
+  });
+
+  it('twilio: a sequentially redelivered Gather replays its response and starts no second turn', async () => {
+    const consult = vi.fn(async () => 'Witam');
+    const manager = managerWith(new MockProvider('twilio'), consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    manager.setState(call.callId, 'answered');
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 1000 };
+    const params = { SpeechResult: 'Dzień dobry' };
+    const { request } = twilioRequest(call.callId, params);
+    const first = await handleTwilioWebhook(deps, request, params);
+    const second = await handleTwilioWebhook(deps, request, params);
+    expect(second).toEqual(first);
+    expect(consult).toHaveBeenCalledTimes(1);
+    const transcript = manager.get(call.callId).transcript;
+    expect(transcript.filter((line) => line.who === 'callee' && line.text === 'Dzień dobry')).toHaveLength(1);
+    expect(transcript.filter((line) => line.who === 'agent' && line.text === 'Witam')).toHaveLength(1);
+  });
+
+  it('twilio: a redelivered opening request gets the opening line again', async () => {
+    const consult = vi.fn(async () => 'Witam');
+    const manager = managerWith(new MockProvider('twilio'), consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 1000 };
+    const params = { CallSid: 'CA1', CallStatus: 'in-progress' };
+    const { request } = twilioRequest(call.callId, params);
+    const first = await handleTwilioWebhook(deps, request, params);
+    expect(first.body).toContain('Witam');
+    expect(await handleTwilioWebhook(deps, request, params)).toEqual(first);
+    expect(consult).toHaveBeenCalledTimes(1);
+  });
+
+  it('twilio: overlapping copies of a Gather and of the request after a hold all get the spoken line', async () => {
+    const gate = gatedConsult();
+    const manager = managerWith(new MockProvider('twilio'), gate.consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    manager.setState(call.callId, 'answered');
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 20 };
+    const params = { SpeechResult: 'tak' };
+    const gather = twilioRequest(call.callId, params, `/voice/twilio?callId=${call.callId}&delivery=d1`);
+    const held = await handleTwilioWebhook(deps, gather.request, params);
+    // Twilio may repeat the speech in the request after a hold: it must still be a new request, not the held one again.
+    const next = twilioRequest(call.callId, params, nextTarget(held.body));
+    const slow = { ...deps, waitMs: 5000 };
+    const copies = [handleTwilioWebhook(slow, next.request, params), handleTwilioWebhook(slow, next.request, params)];
+    gate.release('Witam');
+    for (const copy of await Promise.all(copies)) expect(copy.body).toContain('Witam');
+    expect((await handleTwilioWebhook(slow, next.request, params)).body).toContain('Witam');
+    expect(manager.get(call.callId).transcript.filter((line) => line.who === 'agent')).toHaveLength(1);
+  });
+
+  it('twilio: distinct Gather deliveries with the same speech run their own turns and replay only their own response', async () => {
+    const consult = vi.fn(async () => 'Witam');
+    const manager = managerWith(new MockProvider('twilio'), consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    manager.setState(call.callId, 'answered');
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 1000 };
+    const params = { SpeechResult: 'tak' };
+    const firstRequest = twilioRequest(call.callId, params, `/voice/twilio?callId=${call.callId}&delivery=d1`);
+    const secondRequest = twilioRequest(call.callId, params, `/voice/twilio?callId=${call.callId}&delivery=d2`);
+    const first = await handleTwilioWebhook(deps, firstRequest.request, params);
+    expect(await handleTwilioWebhook(deps, firstRequest.request, params)).toEqual(first);
+    await handleTwilioWebhook(deps, secondRequest.request, params);
+    expect(consult).toHaveBeenCalledTimes(2);
+    const transcript = manager.get(call.callId).transcript;
+    expect(transcript.filter((line) => line.who === 'callee' && line.text === 'tak')).toHaveLength(2);
+    expect(transcript.filter((line) => line.who === 'agent' && line.text === 'Witam')).toHaveLength(2);
+  });
+
+  it('twilio: keeps 64 deliveries and replays retained ones after the oldest is evicted', async () => {
+    const consult = vi.fn(async () => 'Witam');
+    const manager = managerWith(new MockProvider('twilio'), consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    manager.setState(call.callId, 'answered');
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 1000 };
+    const params = { SpeechResult: 'tak' };
+    const deliveries: Array<{ request: IngressRequest; params: Record<string, string>; result: IngressResult }> = [];
+    for (let index = 1; index <= 65; index += 1) {
+      const delivery = twilioRequest(call.callId, params, `/voice/twilio?callId=${call.callId}&delivery=d${index}`);
+      const result = await handleTwilioWebhook(deps, delivery.request, params);
+      deliveries.push({ ...delivery, result });
+    }
+    expect(consult).toHaveBeenCalledTimes(65);
+    // A retained delivery replays its response without starting another turn.
+    for (const index of [1, 64]) {
+      const retained = deliveries[index];
+      expect(await handleTwilioWebhook(deps, retained.request, retained.params)).toEqual(retained.result);
+    }
+    expect(consult).toHaveBeenCalledTimes(65);
+    // The first delivery was evicted past the 64-entry bound: it runs again and answers fresh.
+    const oldest = deliveries[0];
+    const replayed = await handleTwilioWebhook(deps, oldest.request, oldest.params);
+    expect(replayed).not.toEqual(oldest.result);
+    expect(consult).toHaveBeenCalledTimes(66);
+  });
+
+  it('twilio: retries a delivery after its cached response rejects instead of replaying the rejection', async () => {
+    const consult = vi.fn(async () => 'Witam');
+    const manager = managerWith(new MockProvider('twilio'), consult);
+    const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
+    manager.setState(call.callId, 'answered');
+    const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 1000 };
+    const params = { SpeechResult: 'Dzień dobry' };
+    const { request } = twilioRequest(call.callId, params);
+    const realTakeTurn = manager.takeTurn.bind(manager);
+    vi.spyOn(manager, 'takeTurn')
+      .mockRejectedValueOnce(new Error('turn lookup failed'))
+      .mockImplementation((callId, waitMs) => realTakeTurn(callId, waitMs));
+    await expect(handleTwilioWebhook(deps, request, params)).rejects.toThrow('turn lookup failed');
+    const retried = await handleTwilioWebhook(deps, request, params);
+    expect(retried.body).toContain('<Say language="pl-PL">Witam</Say>');
+    expect(consult).toHaveBeenCalledTimes(1);
+    expect(await handleTwilioWebhook(deps, request, params)).toEqual(retried);
+    expect(consult).toHaveBeenCalledTimes(1);
+    const transcript = manager.get(call.callId).transcript;
+    expect(transcript.filter((line) => line.who === 'callee' && line.text === 'Dzień dobry')).toHaveLength(1);
+    expect(transcript.filter((line) => line.who === 'agent' && line.text === 'Witam')).toHaveLength(1);
   });
 
   it('plivo: two parallel answer webhooks give one opening turn and one spoken line', async () => {
@@ -221,12 +346,16 @@ describe('twilio gather', () => {
     const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
     manager.setState(call.callId, 'answered');
     const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL' };
+    let target: string | undefined;
     for (let round = 1; round <= 3; round += 1) {
-      const { request, params } = twilioRequest(call.callId, {});
+      const { request, params } = twilioRequest(call.callId, {}, target);
       const result = await handleTwilioWebhook(deps, request, params);
       expect(result.body).toContain('<Gather');
+      // A repeated silent round is the same round, not one more.
+      expect(await handleTwilioWebhook(deps, request, params)).toEqual(result);
+      target = nextTarget(result.body);
     }
-    const { request, params } = twilioRequest(call.callId, {});
+    const { request, params } = twilioRequest(call.callId, {}, target);
     const ended = await handleTwilioWebhook(deps, request, params);
     expect(ended.body).toContain('<Hangup/>');
     expect(manager.get(call.callId).state).toBe('completed');
@@ -238,7 +367,7 @@ describe('twilio gather', () => {
     const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 5 };
     let body = '';
     for (let round = 0; round < 40 && !body.includes('<Hangup/>'); round += 1) {
-      const { request, params } = twilioRequest(call.callId, {});
+      const { request, params } = twilioRequest(call.callId, {}, body === '' ? undefined : nextTarget(body));
       body = (await handleTwilioWebhook(deps, request, params)).body ?? '';
     }
     expect(body).toContain('<Hangup/>');
@@ -253,9 +382,12 @@ describe('turn longer than the webhook wait', () => {
     const manager = managerWith(new MockProvider('twilio'), gate.consult);
     const call = await manager.initiate({ to: TO, task: TASK, policy: 'owner' });
     const deps = { manager, authToken: TWILIO_TOKEN, publicBaseUrl: PUBLIC, language: 'pl-PL', waitMs: 5 };
-    const ask = (params: Record<string, string>) => {
-      const { request } = twilioRequest(call.callId, params);
-      return handleTwilioWebhook(deps, request, params);
+    let target: string | undefined;
+    const ask = async (params: Record<string, string>) => {
+      const { request } = twilioRequest(call.callId, params, target);
+      const result = await handleTwilioWebhook(deps, request, params);
+      target = nextTarget(result.body);
+      return result;
     };
 
     const held = await ask({});
@@ -263,7 +395,7 @@ describe('turn longer than the webhook wait', () => {
     expect(held.body).not.toContain('<Say');
     expect(manager.get(call.callId).state).toBe('answered');
 
-    // A repeated webhook while the turn runs starts no second turn.
+    // A request with speech while the turn runs starts no second turn.
     expect((await ask({ SpeechResult: 'Halo' })).body).toContain('<Pause');
     expect(gate.consult).toHaveBeenCalledTimes(1);
 
@@ -377,7 +509,7 @@ describe('telnyx turn failure', () => {
       headers: { 'telnyx-timestamp': timestamp, 'telnyx-signature-ed25519': signature },
     } as unknown as IngressRequest;
     const result = await handleTelnyxWebhook(
-      { manager, provider, publicKey: publicKeyB64, language: 'pl-PL', now: () => T0 },
+      { manager, publicKey: publicKeyB64, language: 'pl-PL', now: () => T0 },
       request,
       body,
     );

@@ -92,6 +92,7 @@ import {
   resolveOpenQuestionsPlanPath,
 } from "../config/plan-output.js";
 import { formatAutopilotRuntimeInsight } from "./autopilot/runtime-insight.js";
+import { loadPlanOutputConfig } from "./autopilot/plan-config.js";
 import type { AutopilotState } from "./autopilot/types.js";
 import {
   writeSkillActiveState,
@@ -3428,8 +3429,6 @@ async function processAutopilot(input: HookInput): Promise<HookOutput> {
     return { continue: true };
   }
 
-  const config = loadConfig();
-
   if (hasPipelineTracking(state)) {
     const pipelinePrompt = generatePipelinePrompt(directory, input.sessionId);
     const runtimeInsight = formatAutopilotRuntimeInsight(directory, input.sessionId);
@@ -3444,11 +3443,12 @@ async function processAutopilot(input: HookInput): Promise<HookOutput> {
   }
 
   // Check phase and inject appropriate prompt
+  const planConfig = loadPlanOutputConfig(state.project_path || directory);
   const context = {
     idea: state.originalIdea,
     specPath: state.expansion.spec_path || ".omc/autopilot/spec.md",
-    planPath: state.planning.plan_path || resolveAutopilotPlanPath(config),
-    openQuestionsPath: resolveOpenQuestionsPlanPath(config),
+    planPath: state.planning.plan_path || resolveAutopilotPlanPath(planConfig),
+    openQuestionsPath: resolveOpenQuestionsPlanPath(planConfig),
   };
 
   const phasePrompt = getPhasePrompt(state.phase, context);
@@ -3774,6 +3774,7 @@ export async function processHook(
         hookType,
         output,
         performance.now() - legacyStarted,
+        projectDirectory,
       );
     } catch {
       // Shadow observation is advisory and must never change hook behavior.

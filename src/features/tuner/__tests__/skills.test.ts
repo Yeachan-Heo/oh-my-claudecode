@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getGlobalSkillsDirPath } from '../../../hooks/learner/constants.js';
 import { getClaudeConfigDir } from '../../../utils/config-dir.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 import { appendReplayEvent } from '../../../hooks/subagent-tracker/session-replay.js';
 import { revertSkill, tuneSkills } from '../skills.js';
 import { readTunerState, setTunerMode } from '../state.js';
@@ -328,5 +329,52 @@ describe('skill tuner', () => {
     const calls = readCalls(box);
     expect(calls).toHaveLength(1);
     expect(calls[0].prompt).toMatch(/Reset the fake timers instead\./);
+  });
+});
+
+describe('revert of a skill that the security section hides', () => {
+  const MISSING = 'no skill named flaky';
+  const BLOCKED = `${MISSING} (project skills are blocked by security.disableProjectSkills or OMC_SECURITY=strict)`;
+  let savedXdg: string | undefined;
+  let savedSecurity: string | undefined;
+
+  beforeEach(() => {
+    savedXdg = process.env.XDG_CONFIG_HOME;
+    savedSecurity = process.env.OMC_SECURITY;
+    // A user config of its own, so the switches of the machine running the test do not count.
+    process.env.XDG_CONFIG_HOME = join(box.root, 'xdg');
+    delete process.env.OMC_SECURITY;
+    clearSecurityConfigCache();
+  });
+
+  afterEach(() => {
+    if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = savedXdg;
+    if (savedSecurity === undefined) delete process.env.OMC_SECURITY;
+    else process.env.OMC_SECURITY = savedSecurity;
+    clearSecurityConfigCache();
+  });
+
+  async function revertError(): Promise<string> {
+    const error = await revertSkill({ directory: box.project, name: 'flaky' }).catch((caught: unknown) => caught);
+    return (error as Error).message;
+  }
+
+  it('names disableProjectSkills in the user config when the skill is hidden by it', async () => {
+    mkdirSync(join(box.root, 'xdg', 'claude-omc'), { recursive: true });
+    writeFileSync(join(box.root, 'xdg', 'claude-omc', 'config.jsonc'), JSON.stringify({ security: { disableProjectSkills: true } }));
+
+    expect(await revertError()).toBe(BLOCKED);
+  });
+
+  it('names the same switch under OMC_SECURITY=strict', async () => {
+    process.env.OMC_SECURITY = 'strict';
+    clearSecurityConfigCache();
+
+    expect(await revertError()).toBe(BLOCKED);
+  });
+
+  it('gives the plain message when no switch hides project skills', async () => {
+    expect(await revertError()).toBe(MISSING);
   });
 });

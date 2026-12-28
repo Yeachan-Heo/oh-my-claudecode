@@ -1175,8 +1175,8 @@ export function warnSiblingRetrofit(workspaceAnchor: string, sessionId?: string)
     `[omc] workspace-retrofit warning: .omc-workspace anchor found at ${workspaceAnchor}\n` +
     `  but sibling repos have pre-existing local .omc/state/ content:\n${dirList}\n` +
     `  Shared state will go to: ${sharedOmc}\n` +
-    `  To migrate legacy state: OMC_MIGRATE_LEGACY_STATE=1 omc setup\n` +
-    `  Or manually copy state files to ${sharedOmc}/state/\n`
+    `  To migrate legacy state, copy its state files by hand to ${sharedOmc}/state/\n` +
+    `  (OMC_MIGRATE_LEGACY_STATE=1 does not copy them: it copies only mission-state.json within one state root)\n`
   );
 
   // Write disk marker so subsequent hook firings in the same session stay silent

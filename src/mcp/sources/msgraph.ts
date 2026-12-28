@@ -363,14 +363,22 @@ function parseNotifications(body: string, clientState: string): GraphNotificatio
     const subscriptionId = typeof item.subscriptionId === 'string' ? item.subscriptionId : '';
     if (typeof item.lifecycleEvent === 'string') {
       if (!LIFECYCLE_EVENTS.has(item.lifecycleEvent) || subscriptionId.length === 0) return null;
+      // A missed notification without an id is a separate reminder each time, so it gets a new key, as an update without an etag does.
       const id =
         nonEmpty(item.id) ??
-        notificationKey(['lifecycle', subscriptionId, item.lifecycleEvent, String(item.subscriptionExpirationDateTime ?? '')]);
+        (item.lifecycleEvent === 'missed'
+          ? randomUUID()
+          : notificationKey(['lifecycle', subscriptionId, item.lifecycleEvent, String(item.subscriptionExpirationDateTime ?? '')]));
       out.push({ kind: 'lifecycle', id, subscriptionId, lifecycleEvent: item.lifecycleEvent });
       continue;
     }
     if (typeof item.resource !== 'string' || typeof item.changeType !== 'string') return null;
-    const id = nonEmpty(item.id) ?? changeKey(item, ['change', subscriptionId, item.resource, item.changeType]);
+    // A transcript has one key whichever subscription delivers it, so overlapping subscriptions give one event.
+    const keyFields =
+      parseTranscriptResource(item.resource) === null
+        ? [subscriptionId, item.resource, item.changeType]
+        : [item.resource, item.changeType];
+    const id = nonEmpty(item.id) ?? changeKey(item, ['change', ...keyFields]);
     out.push({ kind: 'change', id, subscriptionId, resource: item.resource, changeType: item.changeType });
   }
   return out;
@@ -404,7 +412,8 @@ function changeKey(item: Record<string, unknown>, fields: string[]): string {
  * that was subscribed to, so an entry for a subscription that sends it covers it too.
  */
 function acceptedResource(resource: string, accepted: readonly string[]): boolean {
-  const names = [resource];
+  // Graph writes a user id as users('id') or as users/id; an entry names the second form.
+  const names = [resource, resource.replace(/^users\('([^']+)'\)\//, 'users/$1/')];
   const transcript = parseTranscriptResource(resource);
   if (transcript) {
     names.push(

@@ -166,9 +166,16 @@ export function startChannelSources(
                 if (row.meta.chat_id !== undefined) {
                   const chatId = String(row.meta.chat_id);
                   rememberEmittedChat(source.name, chatId);
-                  if (row.reply !== undefined) source.restoreReply?.(chatId, row.reply);
+                  if (row.reply !== undefined) {
+                    // A reply that cannot be restored does not stop the redelivery: the event is still sent.
+                    try {
+                      source.restoreReply?.(chatId, row.reply);
+                    } catch (error) {
+                      console.error(`[omc-channel] restoring the reply of ${row.eventId} failed: ${error instanceof Error ? error.message : String(error)}`);
+                    }
+                  }
                 }
-                await store.deliver({ eventId: row.eventId, content: row.content, meta: row.meta }, () =>
+                await store.deliver({ eventId: row.eventId, content: row.content, meta: row.meta, reply: row.reply }, () =>
                   sendChannelEvent(server, {
                     source: source.name,
                     content: row.content,

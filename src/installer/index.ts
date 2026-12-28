@@ -11,7 +11,7 @@
 import { existsSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, readdirSync, cpSync, unlinkSync, rmSync, realpathSync, statSync, lstatSync, renameSync, openSync, closeSync, fstatSync } from 'fs';
 import { createHash, randomUUID } from 'crypto';
 import { join, dirname, resolve, isAbsolute, basename, relative, sep } from 'path';
-import { fileURLToPath } from 'url';
+import { getPackageDir, getRuntimePackageRoot } from '../utils/package-dir.js';
 import { homedir } from 'os';
 import { compareVersions } from '../utils/semver-compare.js';
 import { execSync } from 'child_process';
@@ -313,6 +313,7 @@ const OMC_HOOK_FILENAMES = new Set([
  * state-lock.mjs is not listed: the installer provisions it as a bridge.
  */
 export const STANDALONE_HOOK_LIB_FILES = [
+  'agent-model-config.mjs',
   'atomic-write.mjs',
   'beads-detect.mjs',
   'bounded-git-timeout.mjs',
@@ -323,9 +324,12 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'context-text-sanitize.mjs',
   'discipline.mjs',
   'end-gates.mjs',
+  'failure-series-state.mjs',
   'finalize-config.mjs',
   'finalize-receipts.mjs',
   'finalize-verdict.mjs',
+  'jev-failure-series.mjs',
+  'jev-failure-signature.mjs',
   'jev-mask.mjs',
   'kernel-path.mjs',
   'effect-accept.mjs',
@@ -968,7 +972,7 @@ function configureInstallerSettings(
   return settings;
 }
 
-const STANDALONE_HOOK_TEMPLATE_FILES = [
+export const STANDALONE_HOOK_TEMPLATE_FILES = [
   'keyword-detector.mjs',
   'session-start.mjs',
   'session-end.mjs',
@@ -2388,48 +2392,6 @@ function isOmcPluginEnabledInSettings(settings: Record<string, unknown>): boolea
   }
 
   return false;
-}
-
-/**
- * Get the package root directory.
- * Works for both ESM (dist/installer/) and CJS bundles (bridge/).
- * When esbuild bundles to CJS, import.meta is replaced with {} so we
- * fall back to __dirname which is natively available in CJS.
- */
-export function getPackageDir(): string {
-  const resolveFromDir = (baseDir: string): string => {
-    const candidates = [
-      join(baseDir, '..'),
-      join(baseDir, '..', '..'),
-      join(baseDir, '..', '..', '..'),
-    ];
-
-    for (const candidate of candidates) {
-      if (existsSync(join(candidate, 'package.json'))) {
-        return candidate;
-      }
-    }
-
-    return candidates[0];
-  };
-
-  // CJS bundle path (bridge/cli.cjs) and test/dev source imports.
-  if (typeof __dirname !== 'undefined') {
-    return resolveFromDir(__dirname);
-  }
-  // ESM path (works in dev via ts/dist)
-  try {
-    const __filename = fileURLToPath(import.meta.url);
-    const currentDir = dirname(__filename);
-    return resolveFromDir(currentDir);
-  } catch {
-    // import.meta.url unavailable — last resort
-    return process.cwd();
-  }
-}
-
-export function getRuntimePackageRoot(): string {
-  return getPackageDir();
 }
 
 /**

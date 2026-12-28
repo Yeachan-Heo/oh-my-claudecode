@@ -80,4 +80,21 @@ describe('s5974-n2 review worktree of a PR tree with hooks', () => {
     expect(existsSync(join(worktree, '.husky', 'post-checkout')), output).toBe(true);
     expect(existsSync(marker), `post-checkout hook of the PR tree ran\n${output}`).toBe(false);
   }, 150_000);
+
+  it('keeps the whole repository name of a dotted GitHub remote for a bare #number reference', () => {
+    const local = join(root, 'dotted');
+    mkdirSync(local, { recursive: true });
+    git(local, ['init', '-q', '-b', 'main']);
+    git(local, ['remote', 'add', 'origin', 'https://github.com/acme/vue.js.git']);
+
+    const script = ['set -u', `source "${LIB}/parse.sh"`, 'psm_parse_ref "#7"'].join('\n');
+    const result = spawnSync('bash', ['-c', script], {
+      cwd: local,
+      env: { ...env, PSM_PROJECTS: join(root, 'no-projects.json') },
+      encoding: 'utf-8',
+      timeout: 60_000,
+    });
+    // Fields: type|alias|repo|number|...
+    expect(result.stdout.split('|')[2], result.stderr).toBe('acme/vue.js');
+  });
 });

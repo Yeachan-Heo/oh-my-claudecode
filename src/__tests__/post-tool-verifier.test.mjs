@@ -1688,6 +1688,35 @@ describe('dollar signs inside <remember priority> notes in the template hook', (
   });
 });
 
+describe('<remember> notes from the Agent tool in the template hook', () => {
+  // Claude Code names its subagent tool Agent; Task is the older name. The standalone verifier takes both.
+  it.each(['Task', 'Agent', 'agent'])('%s output with a <remember> note reaches the notepad', (toolName) => {
+    withTempDir((tempDir) => {
+      runHookScript(TEMPLATE_HOOK_PATH, {
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `final report\n<remember>note from ${toolName}</remember>`,
+        cwd: tempDir,
+      });
+      const notepadPath = join(tempDir, '.omc', 'notepad.md');
+      expect(existsSync(notepadPath)).toBe(true);
+      expect(readFileSync(notepadPath, 'utf-8')).toContain(`note from ${toolName}`);
+    });
+  });
+
+  it('output of a tool that is not a delegation leaves no notepad', () => {
+    withTempDir((tempDir) => {
+      runHookScript(TEMPLATE_HOOK_PATH, {
+        tool_name: 'Read',
+        tool_input: {},
+        tool_response: '<remember>not a delegation</remember>',
+        cwd: tempDir,
+      });
+      expect(existsSync(join(tempDir, '.omc', 'notepad.md'))).toBe(false);
+    });
+  });
+});
+
 describe('Agent is handled like Task', () => {
   it.each(['Task', 'Agent'])('%s launched in the background reports the launch', (toolName) => {
     const out = runPostToolVerifier({

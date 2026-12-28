@@ -1809,7 +1809,7 @@ const containedFs = () => {
 // directory to rebuild it in.
 const sqlite = async () => {
   // Loaded here, not at the top: a copy of this script alone (without lib/) still answers the other commands.
-  const { loadSqliteEngine } = await import(new URL('./lib/sqlite-engine.mjs', import.meta.url).href);
+  const { loadSqliteEngine } = await import('./lib/sqlite-engine.mjs');
   const { engine, reason } = loadSqliteEngine();
   if (engine === 'better-sqlite3') {
     console.log('sqlite: better-sqlite3 has FTS5');
@@ -2126,7 +2126,7 @@ const crashJournalText = () => {
   return { text: blocks.join('\n\n'), unreadable };
 };
 const issueReport = async () => {
-  const { sanitizeCrashText } = await import(new URL('./lib/crash-sanitize.mjs', import.meta.url).href);
+  const { sanitizeCrashText } = await import('./lib/crash-sanitize.mjs');
   const journal = crashJournalText();
   const checks = [
     ['Step 1: channel and version', step1],

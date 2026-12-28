@@ -33,12 +33,13 @@ import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
 import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { isBackgroundCall } from './lib/background-call.mjs';
 import { loadSecretLiterals } from './lib/secret-literals.mjs';
 import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { checkApprovedSpec } from './lib/spec-approval.mjs';
-import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
+import { resolveConfiguredAgentModel, resolveConfiguredModelAlias, stripJsoncComments } from './lib/agent-model-config.mjs';
 import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
@@ -68,6 +69,7 @@ import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-
 import { writeDeckEntry } from './lib/deck-events.mjs';
 import { hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
+import { sandboxHint } from './lib/tool-hints.mjs';
 import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { evaluateSecretSubagentCall, isCodexPreToolUse, loadSecretCommandRules, secretDenyOutput, secretSandboxDeny, withSecretCommand } from './lib/secret-hook.mjs';
@@ -141,8 +143,7 @@ function hasNormalClaudeActiveModel() {
   return getActiveModelIds().some(isNormalClaudeModelId);
 }
 function isConfigForceInheritProxyEnv() {
-  const config = loadOmcConfig();
-  return config.routing?.forceInherit === true && !hasNormalClaudeActiveModel();
+  return routingForceInheritInConfigFiles() && !hasNormalClaudeActiveModel();
 }
 // A base URL is Anthropic's when its host is anthropic.com or ends in .anthropic.com: the host
 // is parsed (scheme optional, port and credentials ignored) and compared without case, never
@@ -169,9 +170,13 @@ function isNonClaudeProviderEnv(forNamedGate = false) {
     const modelId = process.env.CLAUDE_MODEL || process.env.ANTHROPIC_MODEL || '';
     if (modelId && !modelId.toLowerCase().includes('claude')) return true;
   }
-  const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;
+  if (isCustomBaseUrlEnv()) return true;
   return isConfigForceInheritProxyEnv();
+}
+// A custom ANTHROPIC_BASE_URL: not Anthropic's, not the account pool gateway and not a transparent loopback proxy.
+function isCustomBaseUrlEnv() {
+  const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
+  return Boolean(baseUrl) && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl);
 }
 // The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
 // http://127.0.0.1:<that port> (the same rule as isAccountPoolGateway in scripts/provider/lib/env.cjs).
@@ -1029,6 +1034,52 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
     if (existsSync(join(agentsDir, `${subagentType}.md`))) return readAgentDefinitionModel(subagentType, agentsDir);
   }
   return null;
+}
+
+// The model alias of the model group an agent belongs to (routing.modelAliases, OMC_MODEL_ALIAS_*). The group is the tier
+// of the agent definition's model. An alias of `inherit` sets no model: the call keeps the model of its definition. On
+// Bedrock and Vertex the alias must resolve to a provider model, as an explicit tier alias must; otherwise nothing is set.
+function resolveGroupAliasModel(subagentType, directory) {
+  const group = normalizeToCcAlias(readAgentDefinitionModel(subagentType));
+  if (!group) return null;
+  // A bare name with its own definition in the project or the user agents directory is that agent, not the plugin's group.
+  if (hasOwnAgentDefinition(subagentType, directory)) return null;
+  // routing.forceInherit in omc.jsonc, or the automatic forceInherit of a custom ANTHROPIC_BASE_URL (not overridden by
+  // OMC_ROUTING_FORCE_INHERIT), keeps the call on the model of its definition.
+  if (omcJsoncForceInherit(directory)) return null;
+  if (process.env.OMC_ROUTING_FORCE_INHERIT === undefined && isCustomBaseUrlEnv()) return null;
+  const model = resolveConfiguredModelAlias(group, directory);
+  if (!model || model === 'inherit' || !isTierAlias(model)) return null;
+  if ((isBedrockProviderEnv() || isVertexProviderEnv()) && !resolveTierAliasToSafeModel(model, true)) return null;
+  return model;
+}
+
+// A bare agent name (no oh-my-claudecode: prefix) with a definition in the project or the user agents directory.
+function hasOwnAgentDefinition(subagentType, directory) {
+  if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return false;
+  return [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]
+    .some((agentsDir) => existsSync(join(agentsDir, `${subagentType}.md`)));
+}
+
+// routing.forceInherit as omc.jsonc sets it: the project file first, then the user file (config.jsonc), and the first file
+// that sets it wins, as for the model aliases. Read once per Agent/Task call, by resolveGroupAliasModel.
+function omcJsoncForceInherit(directory) {
+  const userFile = join(process.platform === 'win32'
+    ? (process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'))
+    : (process.env.XDG_CONFIG_HOME || join(homedir(), '.config')), 'claude-omc', 'config.jsonc');
+  for (const path of [join(directory || process.cwd(), '.claude', 'omc.jsonc'), userFile]) {
+    const value = readJsoncObject(path)?.routing?.forceInherit;
+    if (typeof value === 'boolean') return value;
+  }
+  return false;
+}
+
+function readJsoncObject(path) {
+  try {
+    return JSON.parse(stripJsoncComments(readFileSync(path, 'utf-8')));
+  } catch {
+    return null;
+  }
 }
 
 const PARENT_MESSAGE_MAX_CHARS = 4000;
@@ -2668,7 +2719,7 @@ function getSkillProtectionLevel(skillName, rawSkillName) {
   return SKILL_PROTECTION_MAP[normalized] || 'none';
 }
 
-// Load OMC config to check forceInherit setting (issues #1135, #1201)
+// Load OMC config: the first readable of the two config.json files (the hooks' config readers below check both).
 function loadOmcConfig() {
   const configPaths = [
     join(getClaudeConfigDir(), '.omc-config.json'),
@@ -2684,11 +2735,18 @@ function loadOmcConfig() {
   return {};
 }
 
+// routing.forceInherit true in either config.json: the user file in the Claude config directory and the project file in the
+// working directory. Each file is read on its own, so a file without routing does not hide the other one. The same files as
+// readRoutingForceInheritFromConfig in session-start.mjs.
+function routingForceInheritInConfigFiles() {
+  return [join(getClaudeConfigDir(), '.omc-config.json'), join(process.cwd(), '.omc', 'config.json')]
+    .some((path) => readJsonFile(path)?.routing?.forceInherit === true);
+}
+
 // Check if forceInherit is enabled via config or env var
 function isForceInheritEnabled() {
   if (process.env.OMC_ROUTING_FORCE_INHERIT === 'true') return true;
-  const config = loadOmcConfig();
-  return config.routing?.forceInherit === true;
+  return routingForceInheritInConfigFiles();
 }
 
 // Opt-in skill states (OMC_SKILL_STATES=1, scripts/lib/skill-states.mjs). A skill that is off for this user is left out of
@@ -3024,6 +3082,34 @@ function withContentRuleContext(output) {
   return merged;
 }
 
+// The large-output hint (sandboxHint, tool-hints.mjs) rides on the output of an allowed Bash call: a deny, an ask or a stop keeps it for a
+// later call. Its marker is written only when the hint is attached here, so a call that a later guard refuses does not use up the session's hint.
+let toolHintContext = null;
+function withToolHintContext(output) {
+  if (!toolHintContext || !output || typeof output !== 'object') return output;
+  const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
+  if ((hookOutput.permissionDecision !== undefined && hookOutput.permissionDecision !== 'allow') || output.decision === 'block' || output.continue === false) return output;
+  const { text, commit } = toolHintContext;
+  toolHintContext = null;
+  const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext ? `${text}\n\n${hookOutput.additionalContext}` : text;
+  const merged = { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
+  delete merged.suppressOutput; // the hint is meant to be seen
+  commit();
+  return merged;
+}
+
+// The prompt prerequisites advice (promptPrerequisites.enabled: true) rides on the allowed output of the blocking call it concerns, once.
+let promptPrerequisiteAdvice = '';
+function withPromptPrerequisiteAdvice(output) {
+  if (!promptPrerequisiteAdvice || !output || typeof output !== 'object') return output;
+  const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
+  if (hookOutput.permissionDecision === 'deny' || output.decision === 'block' || output.continue === false) return output;
+  const text = promptPrerequisiteAdvice;
+  promptPrerequisiteAdvice = '';
+  const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext ? `${text}\n\n${hookOutput.additionalContext}` : text;
+  return { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
+}
+
 // The handoff warning (OMC_JEV_HANDOFF=1) rides on whatever output the hook emits, unless it denies. The warning counts as given
 // (its frequency in the handoff state, its journal row) only when it is attached here: a call that a later guard refuses keeps it
 // for the next call that passes.
@@ -3287,6 +3373,55 @@ async function recordOwnedBackgroundJob(data, toolName, omcRoot, sessionId) {
   } catch { /* fail-open: the stop then sees no owned job */ }
 }
 
+// Opt-in background limit (permissions.maxBackgroundTasks, OMC_MAX_BACKGROUND_TASKS; scripts/lib/background-limit.mjs): the call prepared here is
+// the one settleBackgroundLimit reserves. The library is imported only for a background-looking call. Fail-open.
+let backgroundLimitCall = null;
+
+async function prepareBackgroundLimit(data, directory, omcRoot) {
+  const toolName = data.tool_name || data.toolName || '';
+  const toolInput = data.tool_input || data.toolInput || {};
+  const sessionId = typeof data.session_id === 'string' ? data.session_id : '';
+  if (!sessionId || !isBackgroundCall(toolName, toolInput, data)) return;
+  try {
+    const lib = await import('./lib/background-limit.mjs');
+    const setting = lib.backgroundTaskLimit(directory, process.env);
+    if (setting === null) return;
+    backgroundLimitCall = { lib, omcRoot, sessionId, setting, toolName, toolInput, toolUseId: typeof data.tool_use_id === 'string' ? data.tool_use_id : undefined };
+  } catch { /* fail-open */ }
+}
+
+// The reservation settleBackgroundLimit took for this call. The agent pool refuses a call after it (settlePoolReservation), and then the reservation
+// is released here, so a refused launch holds no slot.
+let backgroundReserved = null;
+
+function releaseBackgroundLimitReservation() {
+  const held = backgroundReserved;
+  backgroundReserved = null;
+  if (held === null) return;
+  try { held.lib.releaseBackgroundReservation(held); } catch { /* fail-open */ }
+}
+
+// Takes the slot of the prepared background call when the decision is not a deny, under the file lock, so the count and the reservation are one
+// step: a call with the slots full is refused here, with the count and the key that sets the limit. emitPreToolUseOutput runs it before the agent
+// pool, so a call the limit refuses never reaches the pool.
+function settleBackgroundLimit(output) {
+  const call = backgroundLimitCall;
+  backgroundLimitCall = null;
+  backgroundReserved = null;
+  if (call === null || output?.hookSpecificOutput?.permissionDecision === 'deny') return output;
+  try {
+    const outcome = call.lib.reserveBackgroundSlot(call);
+    if (outcome?.taken === true) {
+      backgroundReserved = { lib: call.lib, omcRoot: call.omcRoot, sessionId: call.sessionId, toolUseId: outcome.toolUseId };
+      return output;
+    }
+    if (outcome?.taken !== false) return output;
+    return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: call.lib.backgroundLimitReason(outcome) } };
+  } catch {
+    return output;
+  }
+}
+
 // Opt-in structured result (OMC_AGENT_YIELD=1): an agent_yield call is checked against the declaration of its agent and recorded (see
 // scripts/lib/agent-yield.mjs). The library is imported only for such a call. A call with no agent id or session id is not recorded and
 // passes, as the tool has no agent to answer for. An unsafe id or a busy record refuses the call, so the result is never lost silently.
@@ -3397,6 +3532,8 @@ function withCheckpointNotice(output) {
 }
 
 function emitPreToolUseOutput(output, input, space = 0) {
+  // The background limit goes first: a call it refuses never reaches the agent pool, so the pool reserves nothing for it.
+  output = settleBackgroundLimit(output);
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
@@ -3408,12 +3545,16 @@ function emitPreToolUseOutput(output, input, space = 0) {
   output = withPendingToolAsk(output);
   // After the tool ask, so that the memory reason is shown next to it.
   output = withPendingMemoryAsk(output);
+  output = withToolHintContext(output);
+  output = withPromptPrerequisiteAdvice(output);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
   // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
   // the switch off the output is written as it is.
   if (contextText) output = contextText.cleanHookOutput(output, { whole: wholeTexts });
   output = withSecretCommand(output, input, secretCommandRules);
+  // The last step that can refuse the call: a reserved background slot is released here when the output denies it, so a refused call holds none.
+  if (outputDeniesCall(output)) releaseBackgroundLimitReservation();
   flushJevRouting(output);
   // OpenClaw wake for pre-tool-use: allowed tools only, AskUserQuestion has its own event (non-blocking; OMC_OPENCLAW=1 only).
   {
@@ -4091,6 +4232,24 @@ function evaluateTeamReadWorker(toolName, data, stateDir) {
   }
 }
 
+// Team worker delegation deny (OMC_TEAM_WORKER or OMX_TEAM_WORKER, set by the team launch): a worker completes its task in its own session and does not
+// spawn sub-agents, under either delegation tool name (worker-bootstrap.ts: "Do NOT spawn sub-agents"). The installed template
+// (templates/hooks/pre-tool-use.mjs) and the bridge apply the same rule. This is not the read-role profile above, which only applies
+// under OMC_TEAM_READ_GUARD=1 and only to the shell and edit tools. Returns a deny output, or null when the call is not judged.
+function evaluateTeamWorkerDelegation(toolName) {
+  if (toolName !== 'Task' && toolName !== 'Agent') return null;
+  const worker = String(process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER || '').trim();
+  if (!worker) return null;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `Worker ${worker} cannot spawn/delegate Task/Agent calls in worker mode.`,
+    },
+  };
+}
+
 // The checks of the Bash tool for one bash command of a sandbox run that this hook makes: { deny } with the reason, or { notes } for the
 // context of the call. The git guardrails are not among them: the git-guardrails hook judges the sandbox tools too (hooks.json matcher).
 async function bashCommandChecks(command, data, cwd, stateDir) {
@@ -4538,6 +4697,7 @@ async function main() {
     // resolver used by session-start.mjs and persistent-mode (issue #2518, PR #2532).
     const omcRoot = await resolveOmcStateRoot(directory);
     const stateDir = join(omcRoot, 'state');
+    await prepareBackgroundLimit(data, directory, omcRoot);
 
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): the last main-thread tool of a plan-mode turn.
     await recordTurnTool(data);
@@ -4564,6 +4724,15 @@ async function main() {
     if (tddHardeningDeny) {
       tddHardeningDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('tdd-guard', tddHardeningDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(tddHardeningDeny, data);
+      return;
+    }
+
+    // Team worker delegation deny: a team worker (OMC_TEAM_WORKER) does not spawn sub-agents through Task or Agent. The same rule as the
+    // installed template's worker guard, placed before the guards below so the worker gets this reason and not a later one.
+    const teamWorkerDelegationDeny = evaluateTeamWorkerDelegation(toolName);
+    if (teamWorkerDelegationDeny) {
+      teamWorkerDelegationDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('team-worker-delegation', teamWorkerDelegationDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(teamWorkerDelegationDeny, data);
       return;
     }
 
@@ -4626,6 +4795,18 @@ async function main() {
         : typeof data.sessionId === 'string'
           ? data.sessionId
           : '';
+
+    // Prompt prerequisites (promptPrerequisites.enabled: true): a session without a state file reads nothing more and loads nothing. A blocking
+    // tool gets advice, and a refusal only with OMC_HOOK_ROLLBACK=PreToolUse or OMC_HOOK_DISPATCHER=off. A failure here never breaks the hook.
+    try {
+      const { checkPromptPrerequisites } = await import('./lib/prompt-prerequisites.mjs');
+      const prerequisites = await checkPromptPrerequisites({ omcRoot, directory, sessionId, toolName, toolInput: data.tool_input ?? data.toolInput ?? {} });
+      if (prerequisites?.deny) {
+        emitPreToolUseOutput({ continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: prerequisites.deny } }, data);
+        return;
+      }
+      if (prerequisites?.advice) promptPrerequisiteAdvice = prerequisites.advice;
+    } catch { /* fail-open */ }
 
     // A Write, Edit or MultiEdit that would put masked text in place of a real value is refused: the real value would be overwritten.
     // The stored secret literals are read for these tools only.
@@ -5165,6 +5346,11 @@ async function main() {
       }
     }
 
+    // Opt-in large-output hint (sandbox-run group, tool-hints.mjs): judged after the intercept, so a refused call gets no hint. Bash only, not Codex.
+    if (toolName === 'Bash' && !isCodexPreToolUse(data) && isToolGroupEnabled('sandbox-run', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
+      toolHintContext = sandboxHint({ command: bashCommand, cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory, stateDir, sessionId });
+    }
+
     const modeActive = hasActiveMode(stateDir, sessionId);
 
     // When set, replaces the Task/Agent tool input via hookSpecificOutput.updatedInput
@@ -5314,6 +5500,10 @@ async function main() {
           if (normalizedModel) {
             updatedToolInput = { ...toolInput, model: normalizedModel };
           }
+        } else if (!configuredModel) {
+          // No agents.<name>.model: the model alias of the agent's model group applies (routing.modelAliases).
+          const aliasModel = resolveGroupAliasModel(toolInput.subagent_type, directory);
+          if (aliasModel) updatedToolInput = { ...toolInput, model: aliasModel };
         }
       }
     }

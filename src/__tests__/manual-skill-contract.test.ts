@@ -56,6 +56,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'project-journey', maxBytes: 12288 },
   { name: 'prompt-craft', maxBytes: 5120 },
+  { name: 'provider-add', maxBytes: 8192 },
   { name: 'refactor', maxBytes: 6144 },
   { name: 'refine', maxBytes: 6000 },
   { name: 'repo-health', maxBytes: 6000 },
@@ -83,6 +84,7 @@ const REPO_ROOT_LINKS: Partial<Record<string, string[]>> = {
   'design-extract': ['scripts/', 'scripts/cluster-colors.mjs', 'scripts/extract-tokens.mjs'],
   figma: ['scripts/figma-skills.mjs'],
   'prompt-craft': ['scripts/tool-prompt-probe.mjs'],
+  'provider-add': ['scripts/provider', 'scripts/provider/provider-import.cjs', 'scripts/provider/provider-proxy.mjs', 'scripts/provider/provider-task.cjs'],
   refine: ['scripts/rubric-score.mjs'],
 };
 

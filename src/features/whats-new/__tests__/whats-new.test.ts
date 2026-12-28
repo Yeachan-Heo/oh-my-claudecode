@@ -12,8 +12,11 @@ import {
   buildWhatsNewReport,
   ledgerPath,
   readLedger,
+  readUserSettingsEnv,
+  revisionOf,
   whatsNewNotice,
   writeLedger,
+  writeUserSettingsChanges,
   type WhatsNewEntry,
 } from '../index.js';
 import { JEV_POINT_NAMES } from '../../../../scripts/lib/jev-points.mjs';
@@ -59,7 +62,7 @@ function productionFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
     if (entry.isDirectory()) {
-      return entry.name === '__tests__' || entry.name === 'whats-new' ? [] : productionFiles(path);
+      return entry.name === '__tests__' || entry.name === 'whats-new' || entry.name === 'feature-panel' ? [] : productionFiles(path);
     }
     if (entry.name.includes('.test.')) return [];
     return /\.(ts|tsx|mjs|cjs|js)$/.test(entry.name) ? [path] : [];
@@ -360,7 +363,7 @@ describe('whats-new consent', () => {
 
     const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
     expect(result.exitCode).toBe(2);
-    expect(result.output).toContain('all:active');
+    expect(result.output).not.toContain('all:active');
     expect(result.output).toContain('--force');
     expect(readFileSync(settings, 'utf8')).toBe(before);
     expect(existsSync(`${settings}.bak`)).toBe(false);
@@ -376,6 +379,141 @@ describe('whats-new consent', () => {
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_JEV: 'test-a' });
     expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
+  });
+
+  it('a value changed by hand after it was read is refused, and the hand edit stays', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '{\n  "env": {\n    "OMC_TEST_B": "1"\n  }\n}\n');
+    const expected = revisionOf(readUserSettingsEnv('OMC_TEST_B'));
+    const edited = '{\n  "env": {\n    "OMC_TEST_B": "edited-by-hand"\n  }\n}\n';
+    writeFileSync(settings, edited);
+
+    const [result] = writeUserSettingsChanges([{ kind: 'value', name: 'OMC_TEST_B', to: 'reset', expected }]);
+    expect(result.status).toBe('refused');
+    expect(readFileSync(settings, 'utf8')).toBe(edited);
+    expect(existsSync(`${settings}.bak`)).toBe(false);
+  });
+
+  it('a change read before another writer touched a different variable keeps both changes', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '{}\n');
+    const expected = revisionOf(readUserSettingsEnv('OMC_TEST_B'));
+
+    expect(whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN }).exitCode).toBe(0);
+    const [result] = writeUserSettingsChanges([{ kind: 'value', name: 'OMC_TEST_B', to: '1', expected }]);
+
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_JEV: 'test-a', OMC_TEST_B: '1' });
+  });
+
+  it('two changes to one list keep an item that neither names, in order', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_CHANNEL_SOURCES: 'inbox,foreign-item' } }));
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+    const unsetItems = ['inbox'];
+
+    const results = writeUserSettingsChanges([
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'email', to: 'on', unsetItems, expected },
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'telegram', to: 'on', unsetItems, expected },
+    ]);
+
+    expect(results.map((result) => result.status)).toEqual(['changed', 'changed']);
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_CHANNEL_SOURCES: 'inbox,foreign-item,email,telegram' });
+  });
+
+  it('enabling an item with no variable writes the unset items first: inbox,email', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '{}\n');
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+
+    const [result] = writeUserSettingsChanges([
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'email', to: 'on', unsetItems: ['inbox'], expected },
+    ]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_CHANNEL_SOURCES: 'inbox,email' });
+  });
+
+  it('resetting the last item of a list removes the variable', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_ENABLE_TOOLS: 'git', OTHER: 'x' } }));
+    const expected = revisionOf(readUserSettingsEnv('OMC_ENABLE_TOOLS'));
+
+    const [result] = writeUserSettingsChanges([{ kind: 'item', name: 'OMC_ENABLE_TOOLS', item: 'git', to: 'reset', expected }]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OTHER: 'x' });
+  });
+
+  it('switching off the only unset item writes an empty text, which reads as an empty list', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '{}\n');
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+
+    const [result] = writeUserSettingsChanges([
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'inbox', to: 'off', unsetItems: ['inbox'], expected },
+    ]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_CHANNEL_SOURCES: '' });
+  });
+
+  it('switching off inbox from inbox,email leaves email', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_CHANNEL_SOURCES: 'inbox,email' } }));
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+
+    const [result] = writeUserSettingsChanges([
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'inbox', to: 'off', unsetItems: ['inbox'], expected },
+    ]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_CHANNEL_SOURCES: 'email' });
+  });
+
+  it('resetting inbox from an empty text removes the variable', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_CHANNEL_SOURCES: '' } }));
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+
+    const [result] = writeUserSettingsChanges([
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'inbox', to: 'reset', unsetItems: ['inbox'], expected },
+    ]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({});
+  });
+
+  it('enabling email on an empty text gives email alone', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_CHANNEL_SOURCES: '' } }));
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+
+    const [result] = writeUserSettingsChanges([
+      { kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'email', to: 'on', unsetItems: ['inbox'], expected },
+    ]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_CHANNEL_SOURCES: 'email' });
+  });
+
+  it('a broken settings.json gives the fixed sentence and never its text', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '{ "env": { "OMC_TEST_B": "INVENTED-TOKEN-41" ');
+
+    let message = '';
+    try {
+      writeUserSettingsChanges([{ kind: 'value', name: 'OMC_TEST_B', to: '1', expected: revisionOf(undefined) }]);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe(`settings.json is not valid JSON: ${settings}`);
+    expect(message).not.toContain('INVENTED-TOKEN-41');
+  });
+
+  it('a conflict with a hand-set value never prints that value', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_JEV: 'INVENTED-TOKEN-41' } }));
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain('--force');
+    expect(result.output).not.toContain('INVENTED-TOKEN-41');
+    expect(readFileSync(settings, 'utf8')).toContain('INVENTED-TOKEN-41');
   });
 
   it('a second record on keeps the first .bak and writes the switch into the current settings', () => {

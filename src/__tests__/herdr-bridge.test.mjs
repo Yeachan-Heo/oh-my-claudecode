@@ -828,6 +828,40 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     expect(readArgv()[0]).toContain('--state working');
   });
 
+  it('with OMC_TEAM_PHASE_STRICT_FAILURES=1, a team whose only failure is permanent is over', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('strict-permanent', { tasks: [{ id: '1', status: 'completed' }, { id: '2', status: 'completed', metadata: { permanentlyFailed: true } }] });
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_TEAM_PHASE_STRICT_FAILURES: '1' }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state working');
+    expect(readArgv()[0]).not.toContain('--state blocked');
+  });
+
+  it('with OMC_TEAM_PHASE_STRICT_FAILURES=1, a failed task with retries left still keeps the team open', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('strict-fixing', { tasks: [{ id: '1', status: 'completed' }, { id: '2', status: 'failed', metadata: { retryCount: 0, maxRetries: 3 } }] });
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_TEAM_PHASE_STRICT_FAILURES: '1' }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state blocked');
+  });
+
+  it('with OMC_TEAM_PHASE_STRICT_FAILURES=1, a failed task without retry metadata is over', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('strict-fixing-default', { tasks: [{ id: '1', status: 'completed' }, { id: '2', status: 'failed' }] });
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_TEAM_PHASE_STRICT_FAILURES: '1' }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state working');
+    expect(readArgv()[0]).not.toContain('--state blocked');
+  });
+
+  it('without OMC_TEAM_PHASE_STRICT_FAILURES, a team whose only failure is permanent stays open', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('lenient-permanent', { tasks: [{ id: '1', status: 'completed' }, { id: '2', status: 'completed', metadata: { permanentlyFailed: true } }] });
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state blocked');
+  });
+
   it('does not count a worker status written before its team started', async () => {
     writeTeamModeActive();
     const teamDir = writeTeam('t2', { createdAt: '2026-12-19T10:00:00Z' });

@@ -29,7 +29,7 @@ import { sqliteTools } from './sqlite-tools.js';
 import { gitlabTools } from './gitlab-tools.js';
 import { telegramTools } from './telegram-tools.js';
 import { xReadTools } from './x-read-tools.js';
-import { mediaFrameTool } from './media-tools.js';
+import { mediaFrameTool, mediaReadTool } from './media-tools.js';
 import { remoteTools } from './remote-tools.js';
 import { githubTools } from './github-tools.js';
 import { githubPublishTools } from './github-publish.js';
@@ -206,6 +206,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(groupOn(TOOL_CATEGORIES.A2A, env) ? tagCategory(a2aTools, TOOL_CATEGORIES.A2A) : []),
     // The media group is not named in OMC_ENABLE_TOOLS: its tool follows the media switch of the prompt hook.
     ...(env.OMC_MEDIA_UNDERSTANDING === '1' ? tagCategory([mediaFrameTool], TOOL_CATEGORIES.MEDIA) : []),
+    // media_read also sends the audio to the speech recognizer, so it needs the speech switch as well.
+    ...(env.OMC_MEDIA_UNDERSTANDING === '1' && env.OMC_MEDIA_VIDEO_SPEECH === '1'
+      ? tagCategory([mediaReadTool], TOOL_CATEGORIES.MEDIA) : []),
     ...(groupOn(TOOL_CATEGORIES.MEETINGS, env)
       ? tagCategory(meetingsTools as unknown as ToolDef[], TOOL_CATEGORIES.MEETINGS)
       : []),

@@ -149,6 +149,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'skill-state-expansion-block', script: 'skill-state-expansion.mjs', seed: ['skill-states'], env: { OMC_SKILL_STATES: '1' }, payload: { hook_event_name: 'UserPromptExpansion', command_name: 'oh-my-claudecode:tdd', prompt: '/oh-my-claudecode:tdd' } },
   { id: 'pte-skill-state-deny', script: 'pre-tool-enforcer.mjs', seed: ['skill-states'], env: { OMC_SKILL_STATES: '1' }, payload: pre('Skill', { skill: 'oh-my-claudecode:tdd' }) },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
+  { id: 'mr-list', script: 'skill-injector.mjs', env: { OMC_MESSAGE_REF: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: '#?' }, expectStdout: ['"decision":"block"', 'Recent replies'] },
   { id: 'tom-text', script: 'skill-injector.mjs', env: { OMC_TOP_OF_MIND_TEXT: 'Never push to main' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never push to main'], expectOut: ['<top-of-mind>', 'Never push to main'] },
   { id: 'tom-directives', script: 'skill-injector.mjs', seed: ['project-directive'], env: { OMC_TOP_OF_MIND_DIRECTIVES: '1' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'hi' }, expectStdout: ['<top-of-mind>', 'Never use rm -rf'], expectOut: ['<top-of-mind>', 'Never use rm -rf'] },
   { id: 'mr-prompt', script: 'memory-recall.mjs', seed: ['wiki-deploy'], env: { OMC_MEMORY_RECALL: 'on' }, payload: { hook_event_name: 'UserPromptSubmit', prompt: 'jak ustaliliśmy wcześniej, kiedy robimy deploy?' }, expectOut: ['czwartek'] },
@@ -222,7 +223,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'tcg-stop', script: 'text-toolcall-guard.mjs', env: { OMC_TEXT_TOOLCALL_GUARD: '1' }, payload: stop('<tool_call>{"name":"Read"}</tool_call>') },
   { id: 'persist-stop', script: 'persistent-mode.mjs', payload: stop('Partially done, more to do.') },
   { id: 'acommit-stop', script: 'auto-commit.mjs', payload: stop('Done.') },
-  { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
+  { id: 'budget-stop', script: 'budget-guard.mjs', env: { OMC_RUN_BUDGET_TOKENS: '1000' }, payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
   { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'ac-stop', script: 'auto-check.mjs', args: ['stop'], env: { OMC_AUTO_CHECK: '1' }, payload: stop('Done.') },
@@ -231,6 +232,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'mc-stop', script: 'memory-capture.mjs', env: { OMC_MEMORY_CAPTURE: '1' }, payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
   { id: 'cs-stopfailure', script: 'channel-stream-hook.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-cs', error: 'rate_limit' } },
+  // With OMC_JEV_STOP_FAILURE unset run.cjs ends the record before its script starts, and direct execution writes nothing.
+  { id: 'sfr-stopfailure', script: 'stop-failure-record.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-sfr', error: 'rate_limit' } },
   // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
   { id: 'an-stop', script: 'accounts-notice.mjs', args: ['stop'], payload: stop('Done.') },
   { id: 'an-prompt', script: 'accounts-notice.mjs', args: ['prompt'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },

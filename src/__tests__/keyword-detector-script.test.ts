@@ -9,6 +9,8 @@ import { getProcessStartIdentitySync } from '../platform/process-utils.js';
 import { afterAll, describe, expect, it } from 'vitest';
 import { copyHookLibDir } from './helpers/hook-lib.js';
 import { isUnderspecifiedForExecution } from '../hooks/keyword-detector/index.js';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+import { answerAsk, captureAsk, sharedProjectDir, stampAskOwner } from '../../scripts/lib/wishlist.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const NODE = process.execPath;
@@ -2583,5 +2585,57 @@ describe('keyword-detector quota horizon (OMC_QUOTA_HORIZON=1)', () => {
     const cwd = quotaFixture();
     writeHudCache(cwd, 's1', 95, 42);
     expect(contextOf(runKeywordDetector('hello there', cwd, 's1', {}))).toBe('');
+  });
+});
+
+describe('keyword-detector Polish paths and quotes', () => {
+  it('strips a path with Polish letters in its directories and file name, so a mode word in the name starts nothing', () => {
+    const output = runKeywordDetector('Otwórz docs/zażółć/deepanalyze.md');
+    const context = output.hookSpecificOutput?.additionalContext ?? '';
+
+    expect(context).not.toContain('<analyze-mode>');
+  });
+
+  it('does not start a mode for a command quoted with the Polish low-high quotation marks', () => {
+    const output = runKeywordDetector('Please fix the typo in „запусти ralph”');
+    const context = output.hookSpecificOutput?.additionalContext ?? '';
+
+    expect(context).not.toContain('[MAGIC KEYWORD');
+  });
+});
+
+describe('keyword-detector hand-over of an answer with a systemMessage', () => {
+  it('keeps the systemMessage when an answer to an agent question is handed over', async () => {
+    const sessionId = 'session-ask-systemmessage';
+    const project = mkdtempSync(join(tmpdir(), 'keyword-detector-ask-project-'));
+    const stateDir = mkdtempSync(join(tmpdir(), 'keyword-detector-ask-state-'));
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'pipe' });
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      writeFileSync(join(project, '.claude', 'omc.jsonc'), JSON.stringify({ taskSizeDetection: { enabled: true } }));
+
+      // The hook resolves the same root: the inline resolver with OMC_STATE_DIR set (CLAUDE_PLUGIN_ROOT is empty in the hook run).
+      process.env.OMC_STATE_DIR = stateDir;
+      const omcRoot = await resolveOmcStateRoot(sharedProjectDir(project), true);
+      const { ask_id: askId } = captureAsk(omcRoot, { question: 'Keep the old API?', assumption: 'Keep it; the change is additive' }) as { ask_id: string };
+      stampAskOwner(omcRoot, askId, { session_id: sessionId, agent_id: null });
+      answerAsk(omcRoot, askId, 'Keep it.');
+
+      // A muted slash prints its task-size note as systemMessage through a console.log wrapper, which must survive the answer hand-over.
+      const output = runKeywordDetector('/autopilot fix the typo in the README', project, sessionId, {
+        OMC_STATE_DIR: stateDir,
+        OMC_WISHLIST: '1',
+        OMC_SLASH_SEED_AFTER_FILTERS: '1',
+      }) as { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } };
+
+      expect(output.hookSpecificOutput?.additionalContext).toContain('[OMC ANSWERS]');
+      expect(output.systemMessage).toContain('[TASK-SIZE: SMALL] /autopilot runs as a skill');
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      rmSync(project, { recursive: true, force: true });
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 });

@@ -386,6 +386,122 @@ describe.skipIf(process.platform === 'win32')('offload worker (provider-offload.
     expect(ctx.provider.requests).toHaveLength(0);
   }, SLOW);
 
+  it('both built-in tasks work with an empty offload.tasks and with an unrelated user task', SLOW, async () => {
+    for (const tasks of [{}, { other: { kind: 'digest', model: 'opus' } }]) {
+      const ctx = await setup({
+        tasks,
+        answers: [{ status: 200, body: message('summary text') }, { status: 200, body: message('digest text') }],
+      });
+      writeFileSync(join(ctx.project, 'app.log'), 'ERROR TS2304 in src/a.ts\n');
+      const summary = await run(ctx, { task: 'summary', text: 'what is it?', files: ['app.log'] });
+      expect(summary.code).toBe(0);
+      expect(summary.answer).toMatchObject({
+        ok: true,
+        kind: 'summarize',
+        text: 'summary text',
+        host: `127.0.0.1:${ctx.provider.port}`,
+        model: 'small-model',
+      });
+      const summaryBody = JSON.parse(ctx.provider.requests[0].body);
+      expect(summaryBody.model).toBe('small-model');
+      expect(summaryBody).not.toHaveProperty('temperature');
+      const digest = await run(ctx, { task: 'log-digest', text: 'which errors?', files: ['app.log'] });
+      expect(digest.code).toBe(0);
+      expect(digest.answer).toMatchObject({ ok: true, kind: 'digest', text: 'digest text' });
+      expect(ctx.provider.requests[1].body).toContain('TS2304');
+      expect(JSON.stringify([summary, digest])).not.toContain(KEY);
+    }
+  }, SLOW);
+
+  it('a user task named summary replaces the built-in whole: its own tier and limits, and the current error when its tier is missing', SLOW, async () => {
+    const missing = await setup({
+      models: { opus: MODELS.opus, sonnet: MODELS.sonnet },
+      tasks: { summary: { kind: 'summarize', model: 'haiku' } },
+    });
+    writeFileSync(join(missing.project, 'notes.txt'), 'n\n');
+    const refused = await run(missing, { task: 'summary', text: 'q', files: ['notes.txt'] });
+    expect(refused.code).toBe(2);
+    expect(refused.answer.error).toContain('offload.tasks.summary.model');
+    expect(refused.answer.error).not.toContain(KEY);
+    expect(missing.provider.requests).toHaveLength(0);
+
+    const ctx = await setup({ tasks: { summary: { kind: 'summarize', model: 'sonnet' } } });
+    writeFileSync(join(ctx.project, 'big.txt'), 'M'.repeat(100000));
+    const { code, answer } = await run(ctx, { task: 'summary', text: 'q', files: ['big.txt'] });
+    expect(code).toBe(0);
+    expect(answer.host).toBeUndefined();
+    const sent = JSON.parse(ctx.provider.requests[0].body);
+    expect(sent.model).toBe('mid-model');
+    // The user task keeps its own default limit of 65536 bytes per file, not the built-in 400000.
+    expect(sent.messages[0].content).toContain(`[${100000 - 65536} bytes cut]`);
+  }, SLOW);
+
+  it('a built-in task falls back to sonnet when the profile has no haiku', SLOW, async () => {
+    const ctx = await setup({ models: { opus: MODELS.opus, sonnet: MODELS.sonnet }, tasks: {} });
+    writeFileSync(join(ctx.project, 'notes.txt'), 'n\n');
+    const { code, answer } = await run(ctx, { task: 'summary', text: 'q', files: ['notes.txt'] });
+    expect(code).toBe(0);
+    expect(answer).toMatchObject({ host: `127.0.0.1:${ctx.provider.port}`, model: 'mid-model' });
+    expect(JSON.parse(ctx.provider.requests[0].body).model).toBe('mid-model');
+    const ledger = readFileSync(join(ctx.stateDir, 'offload', 'ledger.jsonl'), 'utf8').trim();
+    expect(JSON.parse(ledger)).toMatchObject({ task: 'summary', tier: 'sonnet' });
+  }, SLOW);
+
+  it('the files of a built-in task share 400000 bytes: a second 300 KB file is cut to the rest, and a file after that is refused before the provider call', SLOW, async () => {
+    const ctx = await setup();
+    // The marks are not letters of the prompt, so they count the file bytes that were sent.
+    writeFileSync(join(ctx.project, 'one.log'), '@'.repeat(300000));
+    writeFileSync(join(ctx.project, 'two.log'), '%'.repeat(300000));
+    writeFileSync(join(ctx.project, 'three.log'), 'three\n');
+    const refused = await run(ctx, { task: 'log-digest', text: 'which errors?', files: ['one.log', 'two.log', 'three.log'] });
+    expect(refused.code).toBe(2);
+    expect(refused.answer.error).toContain('three.log');
+    expect(ctx.provider.requests).toHaveLength(0);
+
+    const { code } = await run(ctx, { task: 'log-digest', text: 'which errors?', files: ['one.log', 'two.log'] });
+    expect(code).toBe(0);
+    const body = ctx.provider.requests[0].body;
+    const sentAt = (body.match(/@/g) ?? []).length;
+    const sentPercent = (body.match(/%/g) ?? []).length;
+    expect(sentAt).toBe(300000);
+    expect(sentPercent).toBe(100000);
+    expect(sentAt + sentPercent).toBeLessThanOrEqual(400000);
+    expect(body).toContain('[200000 bytes cut]');
+  }, SLOW);
+
+  it('OMC_OFFLOAD_PROFILE picks the second profile; an unknown name is exit 2 with no request', SLOW, async () => {
+    const ctx = await setup();
+    const second = await fakeProvider([{ status: 200, body: message('from beta') }]);
+    providers.push(second);
+    const file = ctx.env.OMC_PROVIDER_PROFILES_FILE;
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.beta = { ...doc.profiles.acme, baseUrl: second.url };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(join(ctx.project, 'notes.txt'), 'n\n');
+    const request = { task: 'sum', text: 'q', files: ['notes.txt'] };
+    const withProfile = (value) => ({ ...ctx, env: { ...ctx.env, OMC_OFFLOAD_PROFILE: value } });
+
+    const picked = await run(withProfile('beta'), request);
+    expect(picked.code).toBe(0);
+    expect(picked.answer).toMatchObject({ ok: true, text: 'from beta', host: `127.0.0.1:${second.port}`, model: 'small-model' });
+    expect(picked.out).not.toContain(KEY);
+    expect(second.requests).toHaveLength(1);
+    expect(ctx.provider.requests).toHaveLength(0);
+
+    const unknown = await run(withProfile('nope'), request);
+    expect(unknown.code).toBe(2);
+    expect(unknown.answer.ok).toBe(false);
+    expect(unknown.out).not.toContain(KEY);
+    expect(second.requests).toHaveLength(1);
+    expect(ctx.provider.requests).toHaveLength(0);
+
+    // Empty means today's choice (defaultProfile), and a user task reports no route.
+    const empty = await run(withProfile(''), request);
+    expect(empty.code).toBe(0);
+    expect(empty.answer.host).toBeUndefined();
+    expect(ctx.provider.requests).toHaveLength(1);
+  }, SLOW);
+
   it('a provider error is exit 1, names the status and carries no key', async () => {
     const ctx = await setup({
       answers: [{ status: 401, body: '{"error":{"type":"authentication_error","message":"invalid key"}}' }],

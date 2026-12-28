@@ -61,6 +61,9 @@ const CHROMIUM_CONFIG_NAMES = [
   'microsoft-edge',
   'microsoft-edge-beta',
   'microsoft-edge-dev',
+  'opera',
+  'opera-beta',
+  'opera-developer',
   'vivaldi',
   'vivaldi-snapshot',
 ];
@@ -70,6 +73,7 @@ const FLATPAK_BROWSER_CONFIGS = [
   ['org.chromium.Chromium', 'chromium'],
   ['com.brave.Browser', 'BraveSoftware/Brave-Browser'],
   ['com.microsoft.Edge', 'microsoft-edge'],
+  ['com.opera.Opera', 'opera'],
   ['com.vivaldi.Vivaldi', 'vivaldi'],
 ];
 const EXIT_CODES = {
@@ -131,6 +135,7 @@ function liveRoots(env) {
     join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'Mozilla', 'Firefox'),
     join(home, 'snap', 'chromium', 'common', 'chromium'),
     join(home, 'snap', 'brave', 'current', '.config', 'BraveSoftware', 'Brave-Browser'),
+    join(home, 'snap', 'opera', 'current', '.config', 'opera'),
     ...configs.flatMap((config) => CHROMIUM_CONFIG_NAMES.map((name) => join(config, name))),
     ...FLATPAK_BROWSER_CONFIGS.map(([id, name]) => join(home, '.var', 'app', id, 'config', name)),
   ];

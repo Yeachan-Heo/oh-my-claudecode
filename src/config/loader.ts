@@ -13,7 +13,6 @@ import type {
   AutopilotWorkflowProfileV1,
   PluginConfig,
   ExternalModelsConfig,
-  DelegationProvider,
   TeamRoleAssignmentSpec,
   ModelType,
 } from "../shared/types.js";
@@ -23,7 +22,7 @@ import {
   KNOWN_AGENT_NAMES,
   TEAM_CLI_ACCOUNT_ID,
 } from "../shared/types.js";
-import { getConfigDir } from "../utils/paths.js";
+import { getUserConfigPath } from "../utils/paths.js";
 import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "../team/providers.js";
 import { customProviderAcceptsEffort, registerCustomProviders } from "../team/custom-providers.js";
 import { parseJsonc } from "../utils/jsonc.js";
@@ -33,7 +32,7 @@ import {
   shouldAutoForceInherit,
 } from "./models.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
-import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
+import { retiredKeyNotice, type RetiredKeySources } from "./retired-keys.js";
 import {
   listModelProfileNames,
   modelProfileProblem,
@@ -219,10 +218,8 @@ export const DEFAULT_CONFIG: PluginConfig = buildDefaultConfig();
  * Configuration file locations
  */
 export function getConfigPaths(workingDirectory = process.cwd()): { user: string; project: string } {
-  const userConfigDir = getConfigDir();
-
   return {
-    user: join(userConfigDir, "claude-omc", "config.jsonc"),
+    user: getUserConfigPath(),
     project: join(workingDirectory, ".claude", "omc.jsonc"),
   };
 }
@@ -503,31 +500,18 @@ export function loadEnvConfig(): Partial<PluginConfig> {
   return config;
 }
 
+let retiredKeysWarned = false;
+
 /**
- * Load and merge all configuration sources
+ * One stderr line per process for the retired settings in the raw config files and the environment. The table is in
+ * retired-keys.ts. Stdout is never written, so machine-readable CLI output stays clean.
  */
-function warnOnDeprecatedDelegationRouting(config: PluginConfig): void {
-  const deprecatedProviders = new Set<DelegationProvider>();
-  const defaultProvider = config.delegationRouting?.defaultProvider;
-  if (isDeprecatedMcpProvider(defaultProvider)) {
-    deprecatedProviders.add(defaultProvider);
-  }
-
-  const roles = config.delegationRouting?.roles ?? {};
-  for (const route of Object.values(roles)) {
-    const provider = route?.provider;
-    if (isDeprecatedMcpProvider(provider)) {
-      deprecatedProviders.add(provider);
-    }
-  }
-
-  if (deprecatedProviders.size === 0) {
-    return;
-  }
-
-  console.warn(
-    "[OMC] delegationRouting to Codex/Gemini is deprecated and falls back to Claude Task. Use /team for Codex/Gemini CLI workers instead.",
-  );
+function warnRetiredKeys(sources: RetiredKeySources): void {
+  if (retiredKeysWarned) return;
+  const notice = retiredKeyNotice(sources);
+  if (notice === null) return;
+  retiredKeysWarned = true;
+  console.warn(notice);
 }
 
 /**
@@ -643,10 +627,10 @@ export function validateTeamConfig(config: PluginConfig): void {
       }
     }
     if (ops.multiplexer !== undefined) {
-      const allowed = new Set(["tmux", "herdr"]);
+      const allowed = new Set(["tmux", "herdr", "herdr-core"]);
       if (typeof ops.multiplexer !== "string" || !allowed.has(ops.multiplexer)) {
         throw new Error(
-          `[OMC] team.ops.multiplexer: invalid value "${String(ops.multiplexer)}". Allowed: tmux, herdr`,
+          `[OMC] team.ops.multiplexer: invalid value "${String(ops.multiplexer)}". Allowed: tmux, herdr, herdr-core`,
         );
       }
     }
@@ -1098,6 +1082,7 @@ export function registerTeamCustomProviders(teamCwd: string): void {
   registerCustomProviders(userConfig?.team?.customProviders);
 }
 
+/** Load and merge all configuration sources */
 export function loadConfig(workingDirectory?: string): PluginConfig {
   const paths = getConfigPaths(workingDirectory);
 
@@ -1108,6 +1093,8 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   // project replacement can never mask a malformed user profile.
   const userConfig = loadJsoncFile(paths.user);
   const projectConfig = loadJsoncFile(paths.project);
+  // The raw files and the environment, before any merge: defaults never count as set.
+  warnRetiredKeys({ user: userConfig, project: projectConfig, env: process.env });
   // Before the user layer is merged: a project provider that is ignored must not drop the account of a user role.
   if (projectConfig) ignoreProjectWorkerProviders(projectConfig);
   if (userConfig) {
@@ -1150,8 +1137,6 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
       forceInherit: true,
     };
   }
-
-  warnOnDeprecatedDelegationRouting(config);
 
   // Validate /team role routing post-merge. Throws on invalid shape,
   // walking the parsed object so deepMerge bypasses surface here.

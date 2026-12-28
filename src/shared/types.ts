@@ -32,7 +32,10 @@ export interface AutopilotWorkflowProfileV1 {
 }
 
 export interface AutopilotConfigBlock {
-  /** Maximum total iterations across all phases. */
+  /**
+   * Resumptions the Stop hook allows for an autopilot run (scripts/persistent-mode.mjs). No default: unset means no user cap and
+   * the built-in Stop cap of 20 applies. A positive integer below 20 sets the cap; 20 or more keeps the built-in cap.
+   */
   maxIterations?: number;
   /** Maximum QA test-fix cycles. */
   maxQaCycles?: number;
@@ -64,6 +67,9 @@ export interface AutopilotConfigBlock {
 }
 
 export interface PluginConfig {
+  /** JSON schema URL for editors; OMC does not read it. */
+  $schema?: string;
+
   // Agent model overrides
   agents?: {
     omc?: { model?: string };
@@ -132,20 +138,19 @@ export interface PluginConfig {
 
   // Intelligent model routing configuration
   routing?: {
-    /** Enable intelligent model routing */
+    /** Retired: not read (src/config/retired-keys.ts). */
     enabled?: boolean;
-    /** Default tier when no rules match */
+    /** Retired: not read (src/config/retired-keys.ts). */
     defaultTier?: "LOW" | "MEDIUM" | "HIGH";
     /**
-     * Force all agents to inherit the parent model instead of using OMC model routing.
-     * When true, the `model` parameter is stripped from all Task/Agent calls so agents use
-     * the user's Claude Code model setting. Overrides all per-agent model recommendations.
-     * Env: OMC_ROUTING_FORCE_INHERIT=true
+     * omc serve and ACP: agents use the session model where CLAUDE_MODEL, ANTHROPIC_MODEL or a tier model variable is set.
+     * The plugin hook reads it only from OMC_ROUTING_FORCE_INHERIT or .omc-config.json.
+     * See docs/GETTING-STARTED.md, Model routing configuration.
      */
     forceInherit?: boolean;
-    /** Enable automatic escalation on failure */
+    /** Retired: not read (src/config/retired-keys.ts). */
     escalationEnabled?: boolean;
-    /** Maximum escalation attempts */
+    /** Retired: not read (src/config/retired-keys.ts). */
     maxEscalations?: number;
     /** Model mapping per tier */
     tierModels?: {
@@ -153,7 +158,7 @@ export interface PluginConfig {
       MEDIUM?: string;
       HIGH?: string;
     };
-    /** Agent-specific tier overrides */
+    /** Retired: not read (src/config/retired-keys.ts). */
     agentOverrides?: Record<
       string,
       {
@@ -176,9 +181,9 @@ export interface PluginConfig {
      * Env: OMC_MODEL_ALIAS_HAIKU, OMC_MODEL_ALIAS_SONNET, OMC_MODEL_ALIAS_OPUS, OMC_MODEL_ALIAS_FABLE
      */
     modelAliases?: Partial<Record<"haiku" | "sonnet" | "opus" | "fable", ModelType>>;
-    /** Keywords that force escalation to higher tier */
+    /** Retired: not read (src/config/retired-keys.ts). */
     escalationKeywords?: string[];
-    /** Keywords that suggest lower tier */
+    /** Retired: not read (src/config/retired-keys.ts). */
     simplificationKeywords?: string[];
   };
 
@@ -273,7 +278,7 @@ export interface PluginConfig {
 
   // Prompt prerequisite gating for execution modes (issue #1859)
   promptPrerequisites?: {
-    /** Enable parsing + blocking gate injection for prerequisite sections. Default: true */
+    /** Enable parsing + blocking gate injection for prerequisite sections. The plugin hooks act only when this is true in a config file. */
     enabled?: boolean;
     /** Extensible heading aliases grouped by semantic section kind. */
     sectionNames?: {
@@ -535,11 +540,12 @@ export interface TeamRoleAssignmentSpec {
 /** Orchestrator is pinned to claude; only `model` is user-configurable. */
 export type OrchestratorSpec = Pick<TeamRoleAssignmentSpec, 'model'>;
 
-/** Cost mode reserved for future downgrade behavior (no implementation yet). */
+/** `normal` keeps the team skill's model tiers; `downgrade` applies the skill's downgrade rule (see skills/team/SKILL.md). */
 export type TeamCostMode = 'normal' | 'downgrade';
 
 /** Ops-level knobs for `/team`. */
 export interface TeamOpsConfig {
+  /** Worker ceiling for `omc team`: an integer from 1 to 20. Any other value keeps 20 and warns. */
   maxAgents?: number;
   defaultAgentType?: TeamRoleProvider;
   monitorIntervalMs?: number;
@@ -550,8 +556,9 @@ export interface TeamOpsConfig {
   /**
    * Multiplexer backend for team worker panes. Default (and unset) is tmux.
    * 'herdr' runs workers as tabs/agents inside a Herdr workspace instead.
+   * 'herdr-core' runs workers through the headless hc CLI.
    */
-  multiplexer?: 'tmux' | 'herdr';
+  multiplexer?: 'tmux' | 'herdr' | 'herdr-core';
 }
 
 /** Environment variable that points a CLI provider at its home directory, per provider. Only these providers accept a role `account`. */

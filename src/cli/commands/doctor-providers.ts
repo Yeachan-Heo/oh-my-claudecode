@@ -19,6 +19,7 @@ import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { parseJevCore, isJevEnabled } from '../../hooks/jev/config.js';
+import { apiKeyIsSet } from './jev-status.js';
 import { codexDiscoveryTimeoutMs, codexModelListed, discoverCodexModels } from '../../lib/codex-model-discovery.js';
 import { probeCli, probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
 import { getCliBinaryName, getContract, resolveDefaultWorkerModel } from '../../team/model-contract.js';
@@ -290,6 +291,10 @@ function copilotRow(): { row: ProviderRow; fixes: Fix[] } | null {
 
 function jevRow(): ProviderRow | null {
   const core = parseJevCore(process.env);
+  // The switch withholds a set key from a remote endpoint: the row stays, blocked, so the key is not reported as missing.
+  if (!core.masterOff && core.endpointProfileReason === 'external_llm_disabled' && apiKeyIsSet(process.env)) {
+    return { provider: 'jev', kind: 'jev', status: 'blocked', auth: 'key', model: '-', cost: 'unknown', version: '-' };
+  }
   if (!isJevEnabled(core)) return null;
   return { provider: 'jev', kind: 'jev', status: 'ok', auth: core.apiKey !== null ? 'key' : 'loopback', model: '-', cost: 'unknown', version: '-' };
 }

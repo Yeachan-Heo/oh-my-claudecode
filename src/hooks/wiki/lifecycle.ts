@@ -35,6 +35,7 @@ import {
   getWikiDir,
   isActivePage,
   isPageFilename,
+  pageFileExists,
   parseFrontmatter,
   readAllPages,
   readPage,
@@ -294,6 +295,8 @@ function correct(
   requireRevision(original, request.expectedRevision);
   if (filename === original.filename) throw new Error('the replacement needs another title than the page it replaces');
   if (existing) throw new Error(`a page already exists: ${filename}`);
+  // A page file whose frontmatter does not parse reads as null: replacing it would overwrite the user's text.
+  if (pageFileExists(root, filename)) throw new Error(`a page already exists but cannot be read: ${filename}`);
 
   const now = nowIso();
   const relations = (original.frontmatter.relations ?? []).filter(relation => content.includes(relation.evidence));

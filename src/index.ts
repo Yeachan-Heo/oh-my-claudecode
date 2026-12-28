@@ -27,6 +27,7 @@ import {
   type BackgroundTaskManager,
   type TaskExecutionDecision
 } from './features/background-tasks.js';
+import { getSecurityConfig } from './lib/security-config.js';
 import type { PluginConfig, SessionState } from './shared/types.js';
 
 export { loadConfig, getAgentDefinitions, omcSystemPrompt };
@@ -340,11 +341,13 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   // Get agent definitions
   const agents = getAgentDefinitions({ config });
 
-  // Build MCP servers configuration
+  // Build MCP servers configuration. disableRemoteMcp takes Exa and Context7 out, and with them their allowedTools entries.
+  // The switch is read for this session's directory, so a project's own config can set it too.
+  const remoteMcpDisabled = getSecurityConfig(workingDirectory).disableRemoteMcp;
   const externalMcpServers = getDefaultMcpServers({
     exaApiKey: config.mcpServers?.exa?.apiKey,
-    enableExa: config.mcpServers?.exa?.enabled,
-    enableContext7: config.mcpServers?.context7?.enabled
+    enableExa: remoteMcpDisabled ? false : config.mcpServers?.exa?.enabled,
+    enableContext7: remoteMcpDisabled ? false : config.mcpServers?.context7?.enabled
   });
 
   // Build allowed tools list
