@@ -613,8 +613,24 @@ interface MergeSignaturePolicy {
 
 function gitConfigBoolean(value: string | undefined): boolean {
   if (value === undefined) return true; // Implicit boolean key.
-  const normalized = value.trim().toLowerCase();
-  return !(normalized === '' || normalized === 'false' || normalized === 'no' || normalized === 'off' || normalized === '0');
+  if (value === '') return false;
+  const normalized = value.toLowerCase();
+  if (normalized === 'true' || normalized === 'yes' || normalized === 'on') return true;
+  if (normalized === 'false' || normalized === 'no' || normalized === 'off') return false;
+  // Git parses an integer with a unit suffix; a suffix alone is zero.
+  if (/^[kKmMgG]$/.test(value)) return false;
+  const match = /^[\t\n\v\f\r ]*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)$/.exec(value);
+  // Unparsable values make Git reject the setting; keep verification enabled.
+  if (!match) return true;
+  const digits = match[2]!;
+  const base = /^0[xX]/.test(digits) ? 16 : digits.length > 1 && digits.startsWith('0') ? 8 : 10;
+  const magnitude = parseInt(digits, base);
+  if (!Number.isFinite(magnitude) || magnitude > 2147483647) return true;
+  const unit = match[3]!.toLowerCase();
+  const factor = unit === '' ? 1 : unit === 'k' ? 1024 : unit === 'm' ? 1024 * 1024 : 1024 * 1024 * 1024;
+  // Git rejects values that overflow a signed int after applying the unit.
+  if (magnitude > Math.floor(2147483647 / factor)) return true;
+  return magnitude !== 0;
 }
 
 /** Split a command line with Git's own quoting rules; undefined when Git would refuse it. */
@@ -1077,6 +1093,33 @@ function gitErrorText(err: unknown): string {
 }
 
 /**
+ * Confirm the leader branch still points at `leaderSha` and, when expected,
+ * still has the same checkout. Returns a non-publication outcome otherwise.
+ */
+function revalidatePinnedLeader(
+  repoRoot: string,
+  leaderBranch: string,
+  leaderSha: string,
+  expectedWorktree?: { path: string | undefined },
+): LeaderAdvance | undefined {
+  let tip: string;
+  try {
+    tip = gitRevParseHead(repoRoot, leaderBranch);
+  } catch (err) {
+    return { status: 'blocked', detail: gitErrorText(err) };
+  }
+  if (tip !== leaderSha) return { status: 'moved' };
+  if (!expectedWorktree) return undefined;
+  let worktree: string | undefined;
+  try {
+    worktree = leaderWorktreePath(repoRoot, leaderBranch);
+  } catch (err) {
+    return { status: 'blocked', detail: gitErrorText(err) };
+  }
+  return worktree === expectedWorktree.path ? undefined : { status: 'moved' };
+}
+
+/**
  * Git gained `git hook` in 2.36. Probe the command itself so a hook that
  * fails with its own "is not a git command" diagnostic is not mistaken for
  * an unsupported Git and executed a second time. Run only this probe in the
@@ -1238,9 +1281,11 @@ function leaderCheckoutState(leaderWt: string): string | undefined {
  * or the state cannot be determined.
  */
 function fastForwardLeaderWorktree(
+  repoRoot: string,
   leaderWt: string,
   leaderBranch: string,
   mergeCommit: string,
+  leaderSha: string,
   suppressHooks = false,
 ): LeaderAdvance {
   let suppressedHooks: string | undefined;
@@ -1263,6 +1308,9 @@ function fastForwardLeaderWorktree(
       hookArgs.push('-c', `core.hooksPath=${suppressedHooks}`);
     }
     before = leaderCheckoutState(leaderWt);
+    // `git status` can run clean/smudge filters; revalidate the pinned tip before merging.
+    const rechecked = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
+    if (rechecked) return rechecked;
     if (mergeEnv) {
       gitOutputWithEnv(leaderWt, mergeEnv, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
     } else {
@@ -1322,11 +1370,16 @@ function advanceLeader(
     }
     return true;
   };
-  // Read the ref again right before the update: a reset during the merge must not be carried forward.
-  if (gitRevParseHead(repoRoot, leaderBranch) !== leaderSha) return { status: 'moved' };
+  // Read the ref and checkout again right before the update:
+  // a reset during the merge must not be carried forward.
+  const pinned = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
+  if (pinned) return pinned;
   if (leaderWt) {
     if (verifyBeforePublish?.()) return { status: 'signature-rejected' };
-    const landed = fastForwardLeaderWorktree(leaderWt, leaderBranch, mergeCommit);
+    // Signature verification runs a configured gpg program; the leader can change under it.
+    const verified = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
+    if (verified) return verified;
+    const landed = fastForwardLeaderWorktree(repoRoot, leaderWt, leaderBranch, mergeCommit, leaderSha);
     return landed.status === 'advanced' ? { status: 'advanced', checkoutRequired: true } : landed;
   }
 
@@ -1334,14 +1387,30 @@ function advanceLeader(
   // publish its valid result in the same compare-and-swap. The hook sees the
   // old leader ref; a refused publication leaves the leader untouched for retry.
   if (verifyBeforePublish?.()) return { status: 'signature-rejected' };
+  const beforeHook = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWt });
+  if (beforeHook) return beforeHook;
   try {
     runPostMergeHook(publishedTree, hookConfig);
   } catch (err) {
     // The hook never ran, so publishing would skip it without telling anyone.
     return { status: 'blocked', detail: gitErrorText(err) };
   }
+  // The post-merge hook can move the leader ref; it may also create a checkout.
+  const afterHook = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha);
+  if (afterHook) return afterHook;
+  // The hook can create a worktree for the leader, so re-resolve the checkout
+  // before verifying and publishing the final tip.
+  let leaderWtAfter: string | undefined;
+  try {
+    leaderWtAfter = leaderWorktreePath(repoRoot, leaderBranch);
+  } catch (err) {
+    return { status: 'blocked', detail: gitErrorText(err) };
+  }
   // The post-merge hook can change repository config before the ref update.
   if (verifyBeforePublish?.()) return { status: 'signature-rejected' };
+  // Verification runs a configured gpg program; the leader can change under it.
+  const afterVerify = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWtAfter });
+  if (afterVerify) return afterVerify;
   let hookTip: string | undefined;
   try {
     hookTip = gitOutput(publishedTree, 'rev-parse', '--verify', 'HEAD^{commit}');
@@ -1355,26 +1424,11 @@ function advanceLeader(
     else rejectedHookTip = hookTip;
   }
 
-  // The hook can create a worktree for the leader, so re-resolve the checkout
-  // before publishing the final tip.
-  let leaderWtAfter: string | undefined;
-  try {
-    leaderWtAfter = leaderWorktreePath(repoRoot, leaderBranch);
-  } catch (err) {
-    return { status: 'blocked', detail: gitErrorText(err) };
-  }
-  let currentTip: string;
-  try {
-    currentTip = gitRevParseHead(repoRoot, leaderBranch);
-  } catch (err) {
-    return { status: 'blocked', detail: gitErrorText(err) };
-  }
-  if (currentTip !== leaderSha) return { status: 'moved' };
   const advanced: LeaderAdvance = rejectedHookTip === undefined
     ? { status: 'advanced', checkoutRequired: false }
     : { status: 'advanced', rejectedHookTip, checkoutRequired: false };
   if (leaderWtAfter) {
-    const landed = fastForwardLeaderWorktree(leaderWtAfter, leaderBranch, finalTip, true);
+    const landed = fastForwardLeaderWorktree(repoRoot, leaderWtAfter, leaderBranch, finalTip, leaderSha, true);
     return landed.status === 'advanced' ? { ...advanced, checkoutRequired: true } : landed;
   }
   try {
