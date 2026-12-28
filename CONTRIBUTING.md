@@ -272,6 +272,18 @@ Before committing, restore them:
 git restore dist/ bridge/
 ```
 
+### Release PRs into main refresh committed `dist/` and `bridge/`
+
+Main carries the plugin runtime (`dist/` and `bridge/`) because marketplace plugin installs copy the committed Git tree. A release branch targeting `main` must therefore rebuild and stage the committed runtime closure from source before opening the release PR:
+
+```bash
+npm run build
+npm run plugin:shipping:verify
+npm run plugin:shipping:stage
+```
+
+Commit the staged closure with the signed release commit (or as `chore(release): refresh the generated plugin runtime for vX.Y.Z`). `scripts/release.ts` prints this sequence in its release next steps. CI's **Release Build Freshness** check builds from source and fails when the committed plugin runtime closure differs from the fresh build or is missing, naming the first files and the fix (`npm run build`, then `npm run plugin:shipping:stage`). The release tag job runs the same verification before publishing. **No Committed Build Artifacts** and **Authorize generated artifacts from base trust root** accept a release PR into `main` only when that check proves the committed output equals the build; ordinary PRs and forks remain held.
+
 The ordinary PR **No Committed Build Artifacts** job is a credential-free, candidate-side classifier. It is replaceable by the PR branch, is non-authoritative for every contributor and maintainer, and holds any candidate `dist/` or `bridge/` delta with `OWNER_CONFIRMATION_REQUIRED`; it cannot approve a generated change or authorize a merge.
 
 A generated delta remains held until owners provide protected split-root authorization: workflow root **W** is the reviewed workflow commit on default `main`; verifier/manifest root **B** is the detached protected `dev` event-base commit. The protected evidence must bind the final PR head **H**, its unique merge base, and complete generated delta records, then be evaluated in a fresh eligible event after B exists. Before merge, target-branch governance must remove this ordinary candidate check from required checks or supersede it with the required protected split-root check.

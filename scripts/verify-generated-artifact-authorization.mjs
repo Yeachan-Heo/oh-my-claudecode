@@ -20,6 +20,8 @@ const WORKFLOW_PATH = '.github/workflows/generated-artifact-authorization.yml';
 const API_URL = 'https://api.github.com';
 const MAX_PULL_FILES = 3000;
 const ALLOWED_ACTIONS = new Set(['opened', 'synchronize', 'reopened']);
+const RELEASE_BUILD_FRESHNESS_CHECK_NAME = 'Release Build Freshness';
+const RELEASE_BUILD_FRESHNESS_APP_SLUG = 'github-actions';
 const GENERATED_PREFIXES = ['dist/', 'bridge/'];
 const FILE_STATUSES = new Set(['added', 'modified', 'removed', 'renamed', 'copied', 'changed']);
 
@@ -462,6 +464,75 @@ function assertOwnerCommitSignature(commit, signature, headSha, owner) {
  * Pure authorization decision. All inputs are base-owned or GitHub API data;
  * callers must not pass candidate checkout data to this function.
  */
+function assertOwnerGeneratedArtifactSource(eventData, liveData, trustedManifest, commit, signature) {
+  if (
+    eventData.headRepository !== trustedManifest.repository ||
+    liveData.headRepository !== trustedManifest.repository
+  ) {
+    fail('generated changes from a fork are never authorized');
+  }
+  if (
+    eventData.authorAssociation !== 'OWNER' ||
+    liveData.authorAssociation !== 'OWNER' ||
+    eventData.authorLogin !== trustedManifest.owner ||
+    liveData.authorLogin !== trustedManifest.owner
+  ) {
+    fail('generated changes require the protected owner as the pull request author');
+  }
+  assertOwnerCommitSignature(commit, signature, liveData.headSha, trustedManifest.owner);
+}
+
+function assertReleaseBuildFreshnessEvidence({ evidence, eventData, liveData, trustedManifest }) {
+  if (eventData.baseRef !== 'main' || liveData.baseRef !== 'main') {
+    fail('release build freshness applies only to pull requests into main');
+  }
+  const value = requiredObject(evidence, 'release build freshness evidence');
+  assertExactKeys(value, [
+    'baseVersion',
+    'headVersion',
+    'checkRunId',
+    'checkRunName',
+    'checkRunStatus',
+    'checkRunConclusion',
+    'checkRunAppSlug',
+    'checkRunHeadSha',
+    'checkRunPullNumber',
+  ], 'release build freshness evidence');
+  const baseVersion = requiredString(value.baseVersion, 'release build freshness evidence.baseVersion');
+  const headVersion = requiredString(value.headVersion, 'release build freshness evidence.headVersion');
+  if (baseVersion === headVersion) fail('release build freshness requires a version change');
+  const checkRunName = requiredString(value.checkRunName, 'release build freshness evidence.checkRunName');
+  if (checkRunName !== RELEASE_BUILD_FRESHNESS_CHECK_NAME) fail('release build freshness check name does not match');
+  const checkRunStatus = requiredString(value.checkRunStatus, 'release build freshness evidence.checkRunStatus');
+  if (checkRunStatus !== 'completed') fail('release build freshness check is not completed');
+  const checkRunConclusion = requiredString(value.checkRunConclusion, 'release build freshness evidence.checkRunConclusion');
+  if (checkRunConclusion !== 'success') fail('release build freshness check did not succeed');
+  const checkRunAppSlug = requiredString(value.checkRunAppSlug, 'release build freshness evidence.checkRunAppSlug');
+  if (checkRunAppSlug !== RELEASE_BUILD_FRESHNESS_APP_SLUG) fail('release build freshness check is not from GitHub Actions');
+  const checkRunHeadSha = requiredSha(value.checkRunHeadSha, 'release build freshness evidence.checkRunHeadSha');
+  if (checkRunHeadSha !== liveData.headSha) fail('release build freshness check is not for the exact live head SHA');
+  const checkRunId = requiredPositiveInteger(value.checkRunId, 'release build freshness evidence.checkRunId');
+  const checkRunPullNumber = requiredPositiveInteger(
+    value.checkRunPullNumber,
+    'release build freshness evidence.checkRunPullNumber',
+  );
+  if (checkRunPullNumber !== liveData.pullNumber) fail('release build freshness check is not for the exact pull request');
+  if (eventData.headRepository !== trustedManifest.repository || liveData.headRepository !== trustedManifest.repository) {
+    fail('release build freshness does not accept fork pull requests');
+  }
+  return {
+    baseVersion,
+    headVersion,
+    checkRunId,
+    checkRunName,
+    checkRunStatus,
+    checkRunConclusion,
+    checkRunAppSlug,
+    checkRunHeadSha,
+    checkRunPullNumber,
+  };
+}
+
 export function authorizeGeneratedArtifactPullRequest({
   event,
   environment,
@@ -475,6 +546,7 @@ export function authorizeGeneratedArtifactPullRequest({
   commit,
   signature,
   files,
+  releaseBuildFreshness = null,
   now = new Date(),
 }) {
   const trustedManifest = validateAuthorizationManifest(manifest);
@@ -514,7 +586,23 @@ export function authorizeGeneratedArtifactPullRequest({
   }
 
   const authorization = trustedManifest.authorizations.find(entry => entry.pullNumber === eventData.pullNumber);
-  if (!authorization) fail('generated changes have no base-owned authorization entry');
+  if (!authorization) {
+    if (!releaseBuildFreshness) fail('generated changes have no base-owned authorization entry');
+    const verifiedFreshness = assertReleaseBuildFreshnessEvidence({
+      evidence: releaseBuildFreshness,
+      eventData,
+      liveData,
+      trustedManifest,
+    });
+    assertOwnerGeneratedArtifactSource(eventData, liveData, trustedManifest, commit, signature);
+    const generatedDelta = calculateGeneratedDelta(generatedFiles);
+    return {
+      requiresAuthorization: false,
+      pullNumber: eventData.pullNumber,
+      generatedDelta,
+      releaseBuildFreshness: verifiedFreshness,
+    };
+  }
   if (Date.parse(authorization.expiresAt) <= now.getTime()) {
     fail('generated-artifact authorization has expired');
   }
@@ -527,22 +615,7 @@ export function authorizeGeneratedArtifactPullRequest({
   if (authorization.mergeBaseSha !== compareMergeBaseSha) {
     fail('compare merge base does not match the authorized merge base SHA');
   }
-  if (
-    eventData.headRepository !== trustedManifest.repository ||
-    liveData.headRepository !== trustedManifest.repository
-  ) {
-    fail('generated changes from a fork are never authorized');
-  }
-  if (
-    eventData.authorAssociation !== 'OWNER' ||
-    liveData.authorAssociation !== 'OWNER' ||
-    eventData.authorLogin !== trustedManifest.owner ||
-    liveData.authorLogin !== trustedManifest.owner
-  ) {
-    fail('generated changes require the protected owner as the pull request author');
-  }
-
-  assertOwnerCommitSignature(commit, signature, liveData.headSha, trustedManifest.owner);
+  assertOwnerGeneratedArtifactSource(eventData, liveData, trustedManifest, commit, signature);
 
   const generatedDelta = calculateGeneratedDelta(generatedFiles);
   if (
@@ -639,6 +712,120 @@ export async function fetchCompletePullFiles(api, repository, pullNumber, expect
   return files;
 }
 
+async function readPackageJsonVersionAt(api, repository, sha) {
+  const response = await api.get(
+    apiPath(repository, `/contents/package.json?ref=${encodeURIComponent(sha)}`),
+  );
+  const contents = requiredObject(response, 'package.json contents response');
+  if (requiredString(contents.encoding, 'package.json contents response.encoding') !== 'base64') {
+    fail('package.json contents response is not base64 encoded');
+  }
+  const encoded = requiredString(contents.content, 'package.json contents response.content').replace(/\s+/g, '');
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+  } catch {
+    fail('package.json contents response is not valid JSON');
+  }
+  const packageJson = requiredObject(parsed, 'package.json contents');
+  return requiredString(packageJson.version, 'package.json version');
+}
+
+async function fetchCommitCheckRuns(api, repository, sha) {
+  const checkRuns = [];
+  let totalCount = null;
+  for (let page = 1; page <= 50; page += 1) {
+    const response = await api.get(
+      apiPath(repository, `/commits/${encodeURIComponent(sha)}/check-runs?per_page=100&page=${page}`),
+    );
+    const payload = requiredObject(response, 'check-runs response');
+    if (!Array.isArray(payload.check_runs)) fail('check-runs response check_runs must be an array');
+    if (totalCount === null) {
+      totalCount = requiredNonNegativeInteger(payload.total_count, 'check-runs response total_count');
+    } else if (requiredNonNegativeInteger(payload.total_count, 'check-runs response total_count') !== totalCount) {
+      fail('check-runs response total_count changed between pages');
+    }
+    checkRuns.push(...payload.check_runs);
+    if (totalCount === 0 || checkRuns.length >= totalCount) return { totalCount, checkRuns };
+    if (payload.check_runs.length === 0) fail('check-runs pagination is truncated or inconsistent');
+  }
+  fail('check-runs pagination exceeded the maximum supported page count');
+}
+
+function isReleaseBuildFreshnessCheckRun(run, liveData) {
+  return isObject(run)
+    && run.name === RELEASE_BUILD_FRESHNESS_CHECK_NAME
+    && run.head_sha === liveData.headSha
+    && isObject(run.app)
+    && run.app.slug === RELEASE_BUILD_FRESHNESS_APP_SLUG;
+}
+
+function findReleaseBuildFreshnessCheckRun(checkRuns, liveData) {
+  return checkRuns.find(run => isReleaseBuildFreshnessCheckRun(run, liveData)
+    && run.status === 'completed'
+    && run.conclusion === 'success');
+}
+
+async function fetchReleaseBuildFreshnessEvidence({
+  api,
+  repository,
+  eventData,
+  liveData,
+  owner,
+  files,
+  hasAuthorizationEntry,
+  waitMs = 0,
+}) {
+  if (hasAuthorizationEntry) return null;
+  if (eventData.baseRef !== 'main' || liveData.baseRef !== 'main') return null;
+  if (
+    eventData.headRepository !== repository
+    || liveData.headRepository !== repository
+    || eventData.authorAssociation !== 'OWNER'
+    || liveData.authorAssociation !== 'OWNER'
+    || eventData.authorLogin !== owner
+    || liveData.authorLogin !== owner
+  ) return null;
+  const packageChanged = files.some(record => isObject(record)
+    && record.filename === 'package.json' && record.status !== 'removed');
+  const generatedChanged = files.some(record => {
+    if (!isObject(record) || typeof record.filename !== 'string') return false;
+    return isGeneratedPath(record.filename)
+      || (typeof record.previous_filename === 'string' && isGeneratedPath(record.previous_filename));
+  });
+  if (!packageChanged || !generatedChanged) return null;
+
+  const baseVersion = await readPackageJsonVersionAt(api, repository, liveData.baseSha);
+  const headVersion = await readPackageJsonVersionAt(api, repository, liveData.headSha);
+  if (baseVersion === headVersion) return null;
+
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const { totalCount, checkRuns } = await fetchCommitCheckRuns(api, repository, liveData.headSha);
+    if (checkRuns.length !== totalCount) fail('check-runs response did not contain the complete check-run list');
+    const matching = findReleaseBuildFreshnessCheckRun(checkRuns, liveData);
+    if (matching) {
+      return {
+        baseVersion,
+        headVersion,
+        checkRunId: requiredPositiveInteger(matching.id, 'check-run.id'),
+        checkRunName: matching.name,
+        checkRunStatus: matching.status,
+        checkRunConclusion: matching.conclusion,
+        checkRunAppSlug: matching.app.slug,
+        checkRunHeadSha: matching.head_sha,
+        checkRunPullNumber: liveData.pullNumber,
+      };
+    }
+    const candidates = checkRuns.filter(run => isReleaseBuildFreshnessCheckRun(run, liveData));
+    const completedNonSuccess = candidates.some(run => run.status === 'completed');
+    const pending = candidates.some(run => run.status !== 'completed');
+    const remainingMs = deadline - Date.now();
+    if (completedNonSuccess || (!pending && remainingMs <= 0) || waitMs <= 0) return null;
+    await new Promise(resolve => setTimeout(resolve, Math.min(10_000, Math.max(1, remainingMs))));
+  }
+}
+
 const SIGNATURE_QUERY = `query ExactHeadSignature($owner: String!, $name: String!, $expression: String!) {
   repository(owner: $owner, name: $name) {
     object(expression: $expression) {
@@ -662,6 +849,7 @@ export async function verifyLiveGeneratedArtifactAuthorization({
   token,
   fetchImpl,
   repositoryRoot = REPOSITORY_ROOT,
+  releaseFreshnessWaitMs = 0,
   now = new Date(),
 }) {
   const trustedManifest = validateAuthorizationManifest(manifest);
@@ -709,6 +897,19 @@ export async function verifyLiveGeneratedArtifactAuthorization({
     fail('GitHub GraphQL signature response contains errors');
   }
 
+  const releaseBuildFreshness = await fetchReleaseBuildFreshnessEvidence({
+    api,
+    repository: trustedManifest.repository,
+    eventData,
+    liveData,
+    owner: trustedManifest.owner,
+    files,
+    hasAuthorizationEntry: trustedManifest.authorizations.some(
+      entry => entry.pullNumber === eventData.pullNumber,
+    ),
+    waitMs: releaseFreshnessWaitMs,
+  });
+
   const decision = authorizeGeneratedArtifactPullRequest({
     event,
     environment,
@@ -722,6 +923,7 @@ export async function verifyLiveGeneratedArtifactAuthorization({
     commit,
     signature: graphResponse.data.repository.object,
     files,
+    releaseBuildFreshness,
     now,
   });
 
@@ -751,9 +953,12 @@ async function main() {
     fail('GitHub event payload is unreadable or malformed JSON');
   }
 
+  const waitSeconds = Number(process.env.RELEASE_FRESHNESS_WAIT_SECONDS ?? '0');
+  if (!Number.isFinite(waitSeconds) || waitSeconds < 0) fail('RELEASE_FRESHNESS_WAIT_SECONDS must be a non-negative number');
   const decision = await verifyLiveGeneratedArtifactAuthorization({
     event,
     manifest: loadBaseOwnedManifest(),
+    releaseFreshnessWaitMs: Math.floor(waitSeconds * 1000),
     environment: {
       githubEventName: process.env.GITHUB_EVENT_NAME,
       githubRepository: process.env.GITHUB_REPOSITORY,
@@ -766,7 +971,11 @@ async function main() {
     },
     token: process.env.GITHUB_TOKEN,
   });
-  const prefix = decision.requiresAuthorization ? 'authorized generated delta' : 'no generated changes';
+  const prefix = decision.requiresAuthorization
+    ? 'authorized generated delta'
+    : decision.releaseBuildFreshness
+      ? 'verified release build freshness'
+      : 'no generated changes';
   console.log(`${prefix}: PR #${decision.pullNumber}`);
 }
 
