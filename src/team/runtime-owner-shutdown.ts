@@ -132,8 +132,9 @@ function decideScaleDownFence(
   force: boolean,
 ): ScaleFenceDecision {
   if (!scaleDown) return { release: false, block: false };
-  // Before the effects phase no Git or hook child can have been started by this operation.
-  if (scaleDown.phase !== 'effects') return { release: processGone, block: !processGone };
+  // A first attempt that is still draining has started no Git or hook child. A failed attempt may have
+  // left one, and so may a draining attempt that resumed it (which keeps created_at).
+  if (scaleDown.phase === 'draining' && scaleDown.created_at === scaleDown.updated_at) return { release: processGone, block: !processGone };
   return decideUnfinishedScaleFence(scaleDown, processGone, force, 'scale_down');
 }
 
@@ -164,7 +165,7 @@ export function decideDeadOwnerActiveFences(
     || isFenceProcessStopped(record);
   if (config.active_scale_down) {
     // A killed scale-down can leave its Git/reference-transaction hook behind; only the
-    // descendants' stopped state can release an effects-phase fence with a recorded marker.
+    // descendants' stopped state, or force when it is unknown, releases a fence that may have one.
     const decision = decideScaleDownFence(config.active_scale_down, processGone(config.active_scale_down), force);
     release.active_scale_down = decision.release;
     block.active_scale_down = decision.block;

@@ -97,14 +97,16 @@ export function inspectScaleUpDescendants(
       continue;
     }
     if (!stat || stat.state === 'Z' || stat.state === 'X') continue;
-    // A descendant cannot have started before the scaling process that spawned it.
-    if (minTicks !== undefined && stat.startTicks < minTicks) continue;
+    // A resumed operation keeps its marker under a newer process, so a child of the earlier attempt can
+    // be older than the recorded process. It counts when its marker is readable; an older process that
+    // cannot be read is not held against the operation.
+    const olderThanOperation = minTicks !== undefined && stat.startTicks < minTicks;
     let raw: string;
     try {
       raw = readFileSync(`/proc/${pid}/environ`, 'utf8');
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ESRCH') continue;
+      if (code === 'ENOENT' || code === 'ESRCH' || olderThanOperation) continue;
       // A process exiting between the stat and environ reads can make its
       // proc entry unreadable; only a still-living unreadable process is unknown.
       let recheck: ReturnType<typeof readLinuxProcStat>;

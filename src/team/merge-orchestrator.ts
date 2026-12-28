@@ -878,7 +878,7 @@ export async function startMergeOrchestrator(
    * The rebase targets Git checked out in the worker worktree after `originalSha` was its tip,
    * without the attempts Git aborted. An attempt that neither finished nor aborted still counts:
    * `git rebase --quit` can leave its target in the worker's history. A finished rebase that
-   * returned to another branch does not count unless its result was brought into the worker
+   * returned to another branch does not count unless its target was brought into the worker
    * branch. Undefined unless the HEAD reflog reaches back to originalSha, has no ambiguous
    * entry after it, every recorded target is an ancestor of the current leader, and a missing
    * start entry leaves originalSha in the worker tip (a rewrite without a matched start entry
@@ -900,7 +900,6 @@ export async function startMergeOrchestrator(
       aborted: boolean;
       headsSinceReset?: string[];
       finishReturn?: string;
-      finishResult?: string;
     }> = [];
     for (const entry of entries.slice(boundary)) {
       const latest = attempts[attempts.length - 1];
@@ -917,14 +916,12 @@ export async function startMergeOrchestrator(
         }
       } else if (phase === 'finish' && latest) {
         latest.finishReturn = parseRebaseFinishReturn(entry.message);
-        latest.finishResult = entry.newSha;
       }
     }
     try {
       const workerRef = `refs/heads/${workerBranch}`;
       const targets: string[] = [];
       let allInLeader = true;
-      let workerHasOtherBranchResult = false;
       for (let index = 0; index < attempts.length; index += 1) {
         const attempt = attempts[index]!;
         if (attempt.aborted) continue;
@@ -933,21 +930,15 @@ export async function startMergeOrchestrator(
         // copied its commits under new names.
         const { headsSinceReset, target } = attempt;
         if (headsSinceReset && ![...headsSinceReset, workerSha].some((head) => isAncestor(target, head))) continue;
+        // A rebase of another branch says nothing about the worker's, unless the worker's history or
+        // the start of a later rebase contains its target: then its commits may have come along.
         const otherBranch = attempt.finishReturn !== undefined && attempt.finishReturn !== workerRef;
-        let foldedOtherBranch = false;
-        if (otherBranch && attempt.finishResult) {
-          const result = attempt.finishResult;
-          const folded = isAncestor(result, workerSha)
-            || attempts.slice(index + 1).some((later) => isAncestor(result, later.startedFrom));
-          if (folded && !isAncestor(result, leaderSha)) foldedOtherBranch = true;
-        }
-        if (otherBranch && !foldedOtherBranch) continue;
+        if (otherBranch && ![workerSha, ...attempts.slice(index + 1).map((later) => later.startedFrom)]
+          .some((head) => isAncestor(target, head))) continue;
         targets.push(target);
         if (!isAncestor(target, leaderSha)) allInLeader = false;
-        if (foldedOtherBranch) workerHasOtherBranchResult = true;
       }
       if (targets.length === 0 && !isAncestor(originalSha, workerSha)) return undefined;
-      if (workerHasOtherBranchResult) allInLeader = false;
       return { targets, allInLeader };
     } catch {
       return undefined;

@@ -311,10 +311,10 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
     expect(isAncestor(repoRoot, foreign, worker2Tip)).toBe(false);
   }, 30_000);
 
-  it.each(['reset', 'merge', 'rebase'] as const)(
+  it.each(['reset', 'partial reset', 'merge', 'rebase'] as const)(
     'fails closed when a temporary-branch rebase result is brought into the worker branch by %s',
     async (kind) => {
-      const teamName = `temp-branch-into-worker-${kind}-${randomUUID().slice(0, 12)}`;
+      const teamName = `temp-branch-into-worker-${kind.replace(' ', '-')}-${randomUUID().slice(0, 12)}`;
       vi.stubEnv('OMC_RUNTIME_V2', '1');
       vi.stubEnv('OMC_STATE_DIR', undefined);
       vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -329,13 +329,15 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
       writeFileSync(join(worker.worktreePath, 'temp.txt'), 'temp\n');
       git(worker.worktreePath, 'add', 'temp.txt');
       git(worker.worktreePath, 'commit', '-qm', 'temp work');
+      git(worker.worktreePath, 'commit', '-q', '--allow-empty', '-m', 'more temp work');
       git(worker.worktreePath, 'rebase', foreign);
       const tempResult = git(worker.worktreePath, 'rev-parse', 'HEAD');
       git(worker.worktreePath, 'checkout', worker.branch);
       if (kind === 'reset') git(worker.worktreePath, 'reset', '--hard', 'temp');
+      else if (kind === 'partial reset') git(worker.worktreePath, 'reset', '--hard', 'temp~1');
       else if (kind === 'merge') git(worker.worktreePath, 'merge', '--no-edit', 'temp');
       else git(worker.worktreePath, 'rebase', 'temp');
-      expect(isAncestor(repoRoot, tempResult, `refs/heads/${worker.branch}`)).toBe(true);
+      expect(isAncestor(repoRoot, tempResult, `refs/heads/${worker.branch}`)).toBe(kind !== 'partial reset');
       expect(isAncestor(repoRoot, foreign, `refs/heads/${fixture.leaderBranch}`)).toBe(false);
 
       const stateDir = join(repoRoot, '.omc', 'state', 'team', teamName);

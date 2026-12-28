@@ -74,15 +74,21 @@ describe('dead-owner scale-down fence decisions', () => {
     for (const child of children.splice(0)) await stopChild(child);
   });
 
-  it.skipIf(process.platform !== 'linux')(
-    'keeps an effects-phase scale-down blocked while a surviving descendant carries its marker',
-    async () => {
+  it.skipIf(process.platform !== 'linux').each([
+    ['effects', {}],
+    ['failed', { phase: 'failed' }],
+    ['resumed draining', { phase: 'draining', created_at: '2026-01-01T00:00:00.000Z' }],
+    // The process that resumed the operation started after the child of the first attempt.
+    ['resumed effects', { process_started_at: 'linux:999999999999' }],
+  ])(
+    'keeps a scale-down (%s) blocked while a surviving descendant carries its marker',
+    async (_name, overrides) => {
       const marker = `scale-down-alive-${Date.now()}`;
       const child = spawnLiveChild({ [SCALE_UP_DESCENDANT_ENV_KEY]: marker });
       const deadline = Date.now() + 5_000;
       while (true) {
         const decisions = decideDeadOwnerActiveFences(
-          { active_recovery: undefined, active_scale_down: scaleDownFence({ descendant_marker: marker }) as never },
+          { active_recovery: undefined, active_scale_down: scaleDownFence({ descendant_marker: marker, ...overrides }) as never },
           deadOwner() as never,
           true,
         );
