@@ -1032,8 +1032,9 @@ export async function startMergeOrchestrator(
   }
 
   // Only a completed Git answer can discard a saved receiver base. A failed read keeps it pending for a later check.
-  function checkReceiverBase(base: string, receiverSha: string, targetSha: string): 'keep' | 'drop' | 'unknown' {
+  function checkReceiverBase(base: string, receiverSha: string, targetSha: string): 'keep' | 'drop' | 'delivered' | 'unknown' {
     try {
+      if (isAncestor(targetSha, receiverSha)) return 'delivered';
       if (!isAncestor(base, receiverSha) || !isAncestor(base, targetSha)) return 'drop';
       return 'keep';
     } catch {
@@ -1060,7 +1061,7 @@ export async function startMergeOrchestrator(
           continue;
         }
         const disposition = checkReceiverBase(base, receiverSha, candidate);
-        if (disposition === 'drop') continue;
+        if (disposition === 'drop' || disposition === 'delivered') continue;
         receiverBases[receiverName] = base;
         if (disposition === 'keep' && !receiver.baseSha) receiver.baseSha = base;
       }
@@ -1145,6 +1146,13 @@ export async function startMergeOrchestrator(
     return changed;
   }
 
+  // Forget one stale receiver entry in only the publication being processed, not in newer pending publications.
+  function forgetReceiverBase(trackedBases: Record<string, string> | undefined, workerName: string): void {
+    if (!trackedBases || !(workerName in trackedBases)) return;
+    delete trackedBases[workerName];
+    persistState();
+  }
+
   function resetFanOutRetry(workerName: string): void {
     const receiver = workers.get(workerName);
     if (!receiver) return;
@@ -1176,7 +1184,7 @@ export async function startMergeOrchestrator(
         continue;
       }
       if (savedBase) {
-        let disposition: 'keep' | 'drop' | 'unknown';
+        let disposition: 'keep' | 'drop' | 'delivered' | 'unknown';
         try {
           const receiverSha = gitRevParseHead(config.repoRoot, other.workerBranch);
           const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
@@ -1184,14 +1192,17 @@ export async function startMergeOrchestrator(
         } catch {
           disposition = 'unknown';
         }
-        if (disposition === 'drop') {
+        if (disposition === 'delivered') {
           resetFanOutRetry(other.workerName);
-          if (trackedBases) delete trackedBases[other.workerName];
           if (retireReceiver(other.workerName)) persistState();
           continue;
         }
+        if (disposition === 'drop') {
+          resetFanOutRetry(other.workerName);
+          forgetReceiverBase(trackedBases, other.workerName);
+          continue;
+        }
         if (disposition === 'unknown') continue;
-        if (!other.baseSha) other.baseSha = savedBase;
       }
       if ((other.fanOutRetryAt ?? 0) > pollCycleCount) continue;
       let pausedHere = false;
@@ -1209,13 +1220,13 @@ export async function startMergeOrchestrator(
 
         const tips = readTips(other);
         let status = workerStatus(other, tips, other.baseSha ?? savedBase);
-        if (status === 'unknown' && savedBase && other.baseSha !== savedBase) {
+        if (status === 'unknown' && savedBase && other.baseSha && other.baseSha !== savedBase) {
           status = workerStatus(other, tips, savedBase);
         }
         if (status === 'unknown' && savedBase) {
+          if (other.baseSha === savedBase) other.baseSha = undefined;
           resetFanOutRetry(other.workerName);
-          if (trackedBases) delete trackedBases[other.workerName];
-          if (retireReceiver(other.workerName)) persistState();
+          forgetReceiverBase(trackedBases, other.workerName);
           continue;
         }
         if (status !== 'integrated' && status !== 'eligible') continue;
@@ -1498,6 +1509,8 @@ export async function startMergeOrchestrator(
               return 'publication-blocked';
             }
             if (!leaderWt || gitOutput(leaderWt, 'branch', '--show-current') !== leaderBranchName) return 'publication-blocked';
+            pending.checkoutRequired = false;
+            persistState();
           }
           const result = await finishPublication(entry, pending, pending.candidate, undefined, cycle);
           if (workerSha === pending.workerSha || !canProcess(entry)) return result;
@@ -1679,6 +1692,11 @@ export async function startMergeOrchestrator(
           const head = gitOutput(where, 'rev-parse', 'HEAD');
           return reportBlocked(entry, `Checkout changed during publication. Inspect ${branch || 'detached HEAD'} at ${head} ` +
             `and ${leaderBranchName} before continuing. The candidate was ${candidate}.`);
+        }
+        const publishedPending = pendingFanOut.get(entry.workerName);
+        if (publishedPending?.checkoutRequired && leaderWtAfterPublish && checkedOut === leaderBranchName) {
+          publishedPending.checkoutRequired = false;
+          persistState();
         }
         return await finishPublication(entry, tips, candidate, deadline, cycle);
       } catch (err) {

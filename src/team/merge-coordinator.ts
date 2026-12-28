@@ -258,7 +258,7 @@ const CONFLICT_PATH_RES = [
  */
 function hookConfigOverrides(cwd: string, settings: string[]): string[] {
   if (settings.length === 0) return [];
-  const effective = new Map<string, string[]>();
+  const effective = new Map<string, Array<string | null>>();
   try {
     const output = execFileSync('git', ['config', '--null', '--list'], {
       cwd,
@@ -269,7 +269,8 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
     for (const entry of output.split('\0').filter(Boolean)) {
       const newline = entry.indexOf('\n');
       const key = (newline < 0 ? entry : entry.slice(0, newline)).toLowerCase();
-      const value = newline < 0 ? '' : entry.slice(newline + 1);
+      // A key without a value is implicit true; keep it distinct from an empty value.
+      const value = newline < 0 ? null : entry.slice(newline + 1);
       const values = effective.get(key) ?? [];
       values.push(value);
       effective.set(key, values);
@@ -277,11 +278,11 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
   } catch {
     return settings;
   }
-  const grouped = new Map<string, { settings: string[]; values: string[] }>();
+  const grouped = new Map<string, { settings: string[]; values: Array<string | null> }>();
   for (const setting of settings) {
     const separator = setting.indexOf('=');
     const key = (separator < 0 ? setting : setting.slice(0, separator)).toLowerCase();
-    const value = separator < 0 ? '' : setting.slice(separator + 1);
+    const value = separator < 0 ? null : setting.slice(separator + 1);
     const group = grouped.get(key) ?? { settings: [], values: [] };
     group.settings.push(setting);
     group.values.push(value);
@@ -290,7 +291,11 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
   const overrides: string[] = [];
   for (const [key, group] of grouped) {
     const current = effective.get(key) ?? [];
-    if (current.length === group.values.length && current.every((value, index) => value === group.values[index])) continue;
+    // Every key readMergeConfig() forwards and branch.<name>.mergeOptions is
+    // single-valued in Git with last-one-wins semantics; compare final values.
+    const currentLast = current.length ? current[current.length - 1] : undefined;
+    const settingLast = group.values[group.values.length - 1];
+    if (currentLast === settingLast) continue;
     overrides.push(...group.settings);
   }
   return overrides;

@@ -5,7 +5,7 @@ import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 describe('auto-merge configuration refresh', () => {
   const context = useMergeFixture();
-  const { start, ancestryStatus, commit, events, installGitHook } = context;
+  const { start, ancestryStatus, commit, events, installGitHook, leaderPolicy } = context;
   let fixture: typeof context.fixture;
   let config: typeof context.config;
 
@@ -116,6 +116,27 @@ describe('auto-merge configuration refresh', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(ancestryStatus(workerSha)).toBe(0);
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:shared.txt`)).toBe('driver merge');
+  });
+
+  it('lets a pre-merge-commit hook write and read user.name with --worktree when an onbranch include repeats it', async () => {
+    const { repoRoot } = config;
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', 'extensions.worktreeConfig', 'true');
+    git(repoRoot, 'config', '--file', policy, 'user.name', 'Test User');
+    const handle = await start();
+    const worker = fixture.workers[0];
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+    installGitHook('pre-merge-commit', [
+      'git config --worktree user.name "Hook Worktree User"',
+      'seen=$(git config --get user.name)',
+      '[ "$seen" = "Hook Worktree User" ] || exit 1',
+    ].join('\n'));
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
   });
 
   it('filters unchanged conversion settings for the merger worktree add', async () => {
