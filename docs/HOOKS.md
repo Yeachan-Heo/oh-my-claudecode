@@ -596,14 +596,14 @@ Fires when Claude finishes a response.
 
 | Script | Role | Timeout |
 |--------|------|---------|
-| `context-guard-stop.mjs` | Blocks Stop to suggest `/compact` at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%) | 5s |
+| `context-guard-stop.mjs` | Shows the user a one-time notice that `/compact` is available at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%); never blocks for context | 5s |
 | `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift, and with `OMC_PLAN_TURN_GUARD=1` a plan-mode turn that ends with neither AskUserQuestion nor ExitPlanMode | 10s |
 | `text-toolcall-guard.mjs` | Opt-in (`OMC_TEXT_TOOLCALL_GUARD=1`): blocks a tool call written as text in the final answer (`<tool_call>`, `<function_calls>`, `<invoke name=`, `[TOOL_CALLS]`, a bare call object line), outside code. A Stop that continues another Stop hook (`stop_hook_active` is true) is let through, so the guard checks the first Stop of a turn only | 3s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `auto-commit.mjs` | Commits the files the turn changed (opt-in, `OMC_AUTO_COMMIT=1`; see `docs/REFERENCE.md`) | 10s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
 
-The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWarning` in `settings.json`. Set `OMC_CONTEXT_GUARD_THRESHOLD` to an integer from 1 to 94. Invalid values, including 95 and above, fall back to 75. The guard blocks at most twice per session and allows Stop at 95% usage or higher to avoid a compaction deadlock.
+The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWarning` in `settings.json`. Set `OMC_CONTEXT_GUARD_THRESHOLD` to an integer from 1 to 94. Invalid values, including 95 and above, fall back to 75. The guard never blocks a stop for context. Once per session, when usage reaches the threshold, it prints a `systemMessage` for the user (the model does not read it): `[OMC] Context at 77%. You can run /compact now; the session continues either way.` The notice does not claim that Claude Code compacts on its own. It shows nothing at 95% usage or higher, and nothing on a context-limit stop or a user abort.
 
 To disable only this guard, set `OMC_SKIP_HOOKS=context-guard-stop` or append `context-guard-stop` to your existing comma-separated `OMC_SKIP_HOOKS` list.
 
@@ -612,7 +612,7 @@ To disable only this guard, set `OMC_SKIP_HOOKS=context-guard-stop` or append `c
 Two more places read the context percentage. Both are silent when they find no value:
 
 - **Stop valve in `persistent-mode`.** Before any mode can block a stop, the hook reads the last 4 KB of the transcript. When the last `"context_window"` and `"input_tokens"` numbers there give 95 % or more, the stop is let through. It reads only the transcript, not the hook payload or the HUD cache.
-- **Context guard without HUD memory.** `context-guard-stop` (blocks the stop at 75 %, `OMC_CONTEXT_GUARD_THRESHOLD`, at most twice per session; lets it through at 95 %) and the context warning of `post-tool-verifier` take the percentage from the transcript, then from the hook payload's `context_window`, then from the HUD stdin cache (`hud-stdin-cache.json` in the session state, read through the plugin's built `dist/`). When none of the three has a value, the Stop guard counts 0 % and lets the stop through, and the warning is not shown. A session without HUD memory therefore gets no context warning from these hooks.
+- **Context guard without HUD memory.** `context-guard-stop` (shows the notice at 75 %, `OMC_CONTEXT_GUARD_THRESHOLD`, once per session; shows nothing at 95 %) and the context warning of `post-tool-verifier` take the percentage from the transcript, then from the hook payload's `context_window`, then from the HUD stdin cache (`hud-stdin-cache.json` in the session state, read through the plugin's built `dist/`). When none of the three has a value, the Stop guard counts 0 % and lets the stop through, and the warning is not shown. A session without HUD memory therefore gets no context warning from these hooks.
 
 #### Plan turn guard (`scripts/lib/plan-turn-guard.mjs`)
 
@@ -1087,7 +1087,7 @@ Fields:
 
 A rule with `on: final-text` blocks the stop with its text, once per session; a turn gets one block with the texts of all matching rules. A stop is never blocked when `stop_hook_active` is set, on a context-limit stop, on a user abort or on an authentication error. A SubagentStop content block is decided before the subagent tracker records the stop: the agent stays running and its completion gate is not counted for that stop.
 
-The Stop content block runs inside `context-guard-stop.mjs`: `OMC_SKIP_HOOKS=context-guard-stop` switches off that block only, and it runs only when the context check lets the stop continue. The SubagentStop block runs in `subagent-tracker.mjs`: `OMC_SKIP_HOOKS=subagent-stop` or `OMC_SKIP_HOOKS=subagent-tracker` switches it off, and so does `DISABLE_OMC=1`. When the verdict gate (`OMC_VERDICT_GATE=1`) blocks the same stop, the content block is not decided, so its rule is not used up unseen.
+The Stop content block runs inside `context-guard-stop.mjs` on every Stop, whatever the context notice says. `OMC_SKIP_HOOKS=context-guard-stop` switches off the whole hook: the notice and that block. The SubagentStop block runs in `subagent-tracker.mjs`: `OMC_SKIP_HOOKS=subagent-stop` or `OMC_SKIP_HOOKS=subagent-tracker` switches it off, and so does `DISABLE_OMC=1`. When the verdict gate (`OMC_VERDICT_GATE=1`) blocks the same stop, the content block is not decided, so its rule is not used up unseen.
 
 Limits: the text is cut to 65 536 characters before matching. Each condition may take 100 ms on its own, and all conditions of one call together 500 ms. A condition that runs past its own 100 ms disables its rule for the rest of the agent's session (row `timeout`). A condition cut short by the 500 ms of the call, or a rule not reached before it ran out, is not disabled: the rule is skipped for that call (row `call-budget`). When the text is cut, a rule that does not match the cut text is skipped too (row `text-truncated`). A deny rule that is skipped refuses the call, with a reason that says the rule could not check it (fail closed); a long input to a deny rule is therefore refused, not passed.
 

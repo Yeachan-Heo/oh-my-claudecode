@@ -151,7 +151,7 @@ describe('post-tool-verifier preemptive compaction warnings', () => {
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
         additionalContext:
-          '[OMC WARNING] Context at 72% (warning threshold: 70%). Plan a /compact soon to preserve room for the next large tool output.',
+          '[OMC WARNING] Context at 72% (warning threshold: 70%). Keep tool output small (read fragments, narrow searches) and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.',
       },
     });
   });
@@ -263,7 +263,7 @@ describe('post-tool-verifier preemptive compaction warnings', () => {
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
         additionalContext:
-          '[OMC WARNING] Context at 72% (warning threshold: 70%). Plan a /compact soon to preserve room for the next large tool output.',
+          '[OMC WARNING] Context at 72% (warning threshold: 70%). Keep tool output small (read fragments, narrow searches) and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.',
       },
     });
   });
@@ -293,7 +293,7 @@ describe('post-tool-verifier preemptive compaction warnings', () => {
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
         additionalContext:
-          '[OMC WARNING] Context at 72% (warning threshold: 70%). Plan a /compact soon to preserve room for the next large tool output.',
+          '[OMC WARNING] Context at 72% (warning threshold: 70%). Keep tool output small (read fragments, narrow searches) and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.',
       },
     });
   });
@@ -335,7 +335,7 @@ describe('post-tool-verifier preemptive compaction warnings', () => {
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
         additionalContext:
-          '[OMC WARNING] Context at 72% (warning threshold: 70%). Plan a /compact soon to preserve room for the next large tool output.',
+          '[OMC WARNING] Context at 72% (warning threshold: 70%). Keep tool output small (read fragments, narrow searches) and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.',
       },
     });
   });
@@ -381,7 +381,7 @@ describe('post-tool-verifier preemptive compaction warnings', () => {
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
         additionalContext:
-          '[OMC CRITICAL] Context at 91% (critical threshold: 90%). Run /compact now before continuing with more tools or agent fan-out.',
+          '[OMC CRITICAL] Context at 91% (critical threshold: 90%). Keep tool output minimal, avoid agent fan-out, and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.',
       },
     });
   });
@@ -413,7 +413,7 @@ describe('post-tool-verifier preemptive compaction warnings', () => {
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
         additionalContext:
-          '[OMC WARNING] Context at 72% (warning threshold: 70%). Plan a /compact soon to preserve room for the next large tool output.',
+          '[OMC WARNING] Context at 72% (warning threshold: 70%). Keep tool output small (read fragments, narrow searches) and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.',
       },
     });
   });
@@ -450,7 +450,7 @@ describe('post-tool-verifier preemptive compaction warnings', () => {
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
         additionalContext:
-          '[OMC WARNING] Context at 72% (warning threshold: 70%). Plan a /compact soon to preserve room for the next large tool output.',
+          '[OMC WARNING] Context at 72% (warning threshold: 70%). Keep tool output small (read fragments, narrow searches) and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.',
       },
     });
   });
@@ -482,7 +482,7 @@ describe('post-tool-verifier preemptive compaction warnings', () => {
       hookSpecificOutput: {
         hookEventName: 'PostToolUse',
         additionalContext:
-          '[OMC WARNING] Context at 72% (warning threshold: 70%). Plan a /compact soon to preserve room for the next large tool output.',
+          '[OMC WARNING] Context at 72% (warning threshold: 70%). Keep tool output small (read fragments, narrow searches) and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.',
       },
     });
   });
