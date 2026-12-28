@@ -1,10 +1,10 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 // @ts-expect-error the script module has no type declarations
-import { deliveryTargets, destructiveCommandTargets } from '../../scripts/git-guardrails.mjs';
+import { commandLabels, deliveryTargets, destructiveCommandTargets, parsedDeliveryStages } from '../../scripts/git-guardrails.mjs';
 
 const REPO_ROOT = resolve(__dirname, '..', '..');
 const GUARD = resolve(REPO_ROOT, 'scripts', 'git-guardrails.mjs');
@@ -49,11 +49,9 @@ function dirtyRepo(): string {
   return repo;
 }
 
-function runGuard(command: string, env: Record<string, string>, cwd: string): { status: number | null; stderr: string; stdout: string } {
-  const childEnv: Record<string, string | undefined> = { ...process.env, HOME: home, ...env };
-  delete childEnv.OMC_TEAM_WORKER;
-  delete childEnv.OMC_TEAM_PR_FLOW;
-  const payload = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd });
+function runGuard(command: string, env: Record<string, string>, cwd: string, tool = 'Bash'): { status: number | null; stderr: string; stdout: string } {
+  const childEnv: Record<string, string | undefined> = { ...process.env, HOME: home, OMC_TEAM_WORKER: undefined, OMC_TEAM_PR_FLOW: undefined, ...env };
+  const payload = JSON.stringify({ tool_name: tool, tool_input: { command }, cwd });
   const result = spawnSync(process.execPath, [GUARD], {
     input: payload,
     cwd,
@@ -235,6 +233,113 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label)).toContain('git reset --hard');
     expect(Date.now() - started).toBeLessThan(15_000);
   }, 60_000);
+
+  // The text of an eval runs in this shell, so what it assigns reaches the commands after it.
+  it.each([
+    "eval 'A=1; X=reset'",
+    `eval "eval 'A=1; X=reset'"`,
+    "command eval 'A=1; X=reset'",
+    'eval "$(tool env); X=reset"',
+    "eval '{ export X=reset; }'",
+    "eval 'command export X=reset'",
+    `function f { eval "A=1; X=reset"; }; f`,
+  ])('refuses an alias from a variable that %s changes', (text) => {
+    const command = `export X=status; ${text}; git --config-env=alias.x=X x --hard`;
+    const refused = runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root);
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('blocked "git alias to inspect"');
+  });
+
+  it("refuses an alias whose config an eval assigns", () => {
+    const command = `eval "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0='reset --hard'"; git r`;
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
+  });
+
+  it('reads the program an eval assigns in the delivery check', () => {
+    expect(deliveryTargets("sub=push; p=echo; eval 'A=1; p=git'; $p $sub origin main", root).map((target: { stage: string }) => target.stage)).toEqual(['push']);
+  });
+
+  it.each([
+    "trap 'p=echo; { export p=git; }' DEBUG",
+    "trap 'p=echo; if true; then export p=git; fi' DEBUG",
+    `trap 'p=echo; function f { eval ":;p=git"; }; f' DEBUG`,
+  ])('reads the program that %s assigns in the delivery check', (text) => {
+    expect(deliveryTargets(`git status; sub=push; ${text}; $p $sub origin main`, root).map((target: { stage: string }) => target.stage)).toEqual(['push']);
+  });
+
+  it.each([
+    "eval 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/x'",
+    "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooks GIT_CONFIG_VALUE_0=/x; eval 'GIT_CONFIG_KEY_0+=Path'",
+    "eval 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.$K GIT_CONFIG_VALUE_0=/x'",
+    "export GIT_CONFIG_COUNT=1 GIT_CONFIG_VALUE_0=/x; trap 'GIT_CONFIG_KEY_0=x; printf -v GIT_CONFIG_KEY_0 core.hooksPath' DEBUG",
+  ])('refuses a commit when %s may skip its hooks', (text) => {
+    const refused = runGuard(`${text}; git commit -m x`, { OMC_GIT_GUARDRAILS: '1' }, root);
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('core.hooksPath');
+  });
+
+  it.each([
+    "eval 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/x'; git commit -m x",
+    `eval "export GIT_CONFIG_PARAMETERS=\"'user.name=a'\""; git commit -m x`,
+    `export X=status; bash -c "eval 'A=1; X=reset'"; git --config-env=alias.x=X x`,
+    `export X=status; eval 'A=1; Y=reset'; git --config-env=alias.x=X x`,
+    'eval "$(direnv hook bash)"; git status',
+    'eval "$(ssh-agent -s)" && git push --dry-run && git commit -m "x"',
+    `eval 'A=1; B=2'; git log --oneline; git co main`,
+    `trap 'code=$?; rm -f "$t"; exit $code' EXIT; git commit -m "$code"`,
+  ])('allows a line whose eval or trap changes no variable git reads: %s', (command) => {
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(0);
+  });
+
+  // The hook runner gives the guard its deadline (OMC_HOOK_DEADLINE_MS) and lets a guard that runs past it through.
+  describe('when the time to read the command is over', () => {
+    const late = { OMC_HOOK_DEADLINE_MS: '1' };
+    const slow = 'text that takes too long to inspect';
+
+    it('refuses the command when the guard is on', () => {
+      const refused = runGuard('git log; ls', { OMC_GIT_GUARDRAILS: '1', ...late }, root);
+      expect(refused.status).toBe(2);
+      expect(refused.stderr).toContain(slow);
+      expect(runGuard('git log; ls', { OMC_GIT_GUARDRAILS: '1', OMC_HOOK_DEADLINE_MS: String(Date.now() + 20_000) }, root).status).toBe(0);
+    });
+
+    it('refuses it with OMC_PRESERVE_DIRTY=require, and lets it run with a note with OMC_PRESERVE_DIRTY=1', () => {
+      expect(runGuard('git log', { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require', ...late }, dirtyRepo()).status).toBe(2);
+      const noted = runGuard('git log', { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1', ...late }, dirtyRepo());
+      expect(noted.status).toBe(0);
+      expect(noted.stdout).toContain('not preserved');
+    });
+
+    it('lets it run when no unattended mode is active', () => {
+      const env = { OMC_GIT_GUARDRAILS: '', ...late };
+      expect(runGuard('git reset --hard', env, root).status).toBe(0);
+    });
+
+    // Each text takes many seconds to read when nothing ends the reading.
+    const aliasNames = Array.from({ length: 450 }, (_, i) => [...i.toString(2).padStart(9, '0')].map((bit) => (bit === '1' ? 'X' : 'x')).join(''));
+    const aliases = `${aliasNames.map((name) => `GIT_CONFIG_KEY_0=alias.${name}`).join(' ')} ${aliasNames.map((_, i) => `GIT_CONFIG_VALUE_0=${i}`).join(' ')}`;
+    it.each([
+      ['many aliases of one name', 'Bash', `${aliases}; git xxxxxxxxx; git reset --hard`, { OMC_GIT_GUARDRAILS: '1' }],
+      ['a long PowerShell text', 'PowerShell', `git reset --hard; ${'cd a;'.repeat(41_000)}`, { OMC_GIT_GUARDRAILS: '1' }],
+      ['a long text under the team PR flow', 'Bash', `git status; ${'strace git '.repeat(45_000)}`, { OMC_GIT_GUARDRAILS: '0', OMC_TEAM_PR_FLOW: '1', OMC_TEAM_WORKER: 't/w' }],
+    ])('ends the reading of %s in time', (_name, tool, command, env) => {
+      const started = Date.now();
+      const refused = runGuard(command, { ...env, OMC_HOOK_DEADLINE_MS: String(started + 7_000) }, root, tool);
+      expect(refused.status).toBe(2);
+      expect(refused.stderr).toContain(slow);
+      expect(Date.now() - started).toBeLessThan(6_000);
+    }, 40_000);
+
+    it('gives the delivery check no reading to trust', () => {
+      let now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => (now += 20_000));
+      try {
+        for (const read of [deliveryTargets, commandLabels, parsedDeliveryStages]) expect(() => read('git log', root)).toThrow(slow);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  });
 
   it('never hides a discard label the same line gives without the trap', () => {
     const pairs = [
