@@ -2411,7 +2411,8 @@ describe('runtime v2 startup inbox dispatch', () => {
     const inbox = await readFile(inboxPath, 'utf-8');
     expect(inbox).toContain('"result"');
     expect(inbox).toContain('Subagent skip reason:');
-    expect(inbox).toContain('only when explicitly allowed by the leader');
+    expect(inbox).not.toContain('Subagent spawn evidence:');
+    expect(inbox).not.toContain('only when explicitly allowed by the leader');
   });
 
   it('disposes a verified-clean startup failure while retaining external cleanup evidence', async () => {

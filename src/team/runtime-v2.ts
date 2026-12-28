@@ -318,7 +318,11 @@ import {
   withTaskClaimLock,
   writeAtomic,
 } from "./team-ops.js";
-import { createTaskRecord, validateTaskDependencies } from "./state/tasks.js";
+import {
+  createTaskRecord,
+  requiresDelegationComplianceEvidence,
+  validateTaskDependencies,
+} from "./state/tasks.js";
 
 function workerInstructionStateRoot(
   cwd: string,
@@ -2060,7 +2064,7 @@ export function buildV2TaskInstruction(
         ...publishLines,
         `${completionStep}. On completion (use claim_token from step 1):`,
         `   ${completeTaskCommand}`,
-        `   The result field is required for completion evidence. For broad delegated tasks, include either "Subagent skip reason: <why no nested worker was needed/allowed>" or, only when explicitly allowed by the leader, "Subagent spawn evidence: <child task names/thread ids and integrated findings>".`,
+        `   The result field is required for completion evidence. For broad delegated tasks, include "Subagent skip reason: <why no nested worker was needed/allowed>".`,
         `${completionStep + 1}. On failure (use claim_token from step 1):`,
         `   ${failTaskCommand}`,
         persistentCursor
@@ -10646,10 +10650,9 @@ async function processCliWorkerVerdictsUnderLock(
       if (cursorReviewer) {
         const cursorReviewerSkipEvidenceAllowed =
           terminalStatus === "completed" &&
-          targetTaskDelegation?.skip_allowed_reason_required === true &&
-          (targetTaskDelegation.mode === "auto" ||
-            targetTaskDelegation.mode === "required" ||
-            targetTaskDelegation.required_parallel_probe === true);
+          requiresDelegationComplianceEvidence({
+            delegation: targetTaskDelegation,
+          });
         const cursorSummary = stripCursorDelegationEvidenceMarkers(
           payload.summary,
         );
