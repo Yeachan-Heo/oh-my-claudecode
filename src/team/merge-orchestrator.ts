@@ -67,7 +67,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { checkMergeConflicts, createPostMergeSuppressedHookDir, mergeConfigArgs, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
+import { canonicalConfigKey, checkMergeConflicts, createPostMergeSuppressedHookDir, mergeConfigArgs, mergeWorkerBranch, postMergeHookConfigOverrides, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -325,6 +325,17 @@ function gitOutput(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
+function gitOutputWithEnv(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+    maxBuffer: GIT_OUTPUT_MAX_BUFFER,
+    env,
+  }).trim();
+}
+
 function isDetachedHead(cwd: string): boolean {
   try {
     gitOutput(cwd, 'symbolic-ref', '--quiet', 'HEAD');
@@ -342,7 +353,7 @@ function currentBranch(cwd: string): string | undefined {
   }
 }
 
-const HOOKS_PATH_SETTING = 'core.hookspath=';
+const HOOKS_PATH_KEY = 'core.hookspath';
 
 /**
  * A relative core.hooksPath such as .git/hooks means the leader checkout's own
@@ -387,10 +398,11 @@ function readMergeConfig(cwd: string): string[] {
     throw err;
   }
   return settings.map(setting => {
-    if (!setting.toLowerCase().startsWith(HOOKS_PATH_SETTING)) return setting;
-    const value = setting.slice(HOOKS_PATH_SETTING.length);
+    const separator = setting.indexOf('=');
+    if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== HOOKS_PATH_KEY) return setting;
+    const value = setting.slice(separator + 1);
     const absolute = absoluteLeaderHooksPath(cwd, value);
-    return absolute === undefined ? setting : `${setting.slice(0, HOOKS_PATH_SETTING.length)}${absolute}`;
+    return absolute === undefined ? setting : `${setting.slice(0, separator + 1)}${absolute}`;
   });
 }
 
@@ -419,8 +431,11 @@ function leaderMergeConfig(repoRoot: string, leaderBranch: string, detachedFallb
 
 // Materialize files with the leader's filters without enabling its checkout hooks.
 function conversionArgs(cwd: string, settings: string[]): string[] {
-  const conversions = settings
-    .filter(setting => setting.startsWith('filter.') || /^core\.(attributesfile|autocrlf|eol|safecrlf)(=|$)/.test(setting));
+  const conversions = settings.filter(setting => {
+    const separator = setting.indexOf('=');
+    const key = canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator));
+    return key.startsWith('filter.') || /^core\.(attributesfile|autocrlf|eol|safecrlf)$/.test(key);
+  });
   return mergeConfigArgs(cwd, conversions);
 }
 
@@ -721,6 +736,7 @@ function fastForwardLeaderWorktree(
   suppressHooks = false,
 ): LeaderAdvance {
   let suppressedHooks: string | undefined;
+  let mergeEnv: NodeJS.ProcessEnv | undefined;
   let before: string | undefined;
   try {
     const lock = gitOutput(leaderWt, 'rev-parse', '--path-format=absolute', '--git-path', `refs/heads/${leaderBranch}.lock`);
@@ -730,11 +746,19 @@ function fastForwardLeaderWorktree(
       suppressedHooks = createPostMergeSuppressedHookDir();
       hookArgs.push('-c', `core.hooksPath=${suppressedHooks}`);
       // Config-defined hooks (hook.<name>.event) ignore core.hooksPath.
-      // Disable only their post-merge event so other events still run.
-      hookArgs.push('-c', 'hook.post-merge.enabled=false');
+      // Remove only their post-merge event so other events still run.
+      const hookOverrides = postMergeHookConfigOverrides(leaderWt);
+      hookArgs.push(...hookOverrides.args);
+      if (Object.keys(hookOverrides.env).length > 0) {
+        mergeEnv = { ...process.env, ...hookOverrides.env };
+      }
     }
     before = leaderCheckoutState(leaderWt);
-    gitOutput(leaderWt, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
+    if (mergeEnv) {
+      gitOutputWithEnv(leaderWt, mergeEnv, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
+    } else {
+      gitOutput(leaderWt, ...hookArgs, 'merge', '--ff-only', '--no-verify-signatures', '--no-autostash', '--no-overwrite-ignore', mergeCommit);
+    }
   } catch (err) {
     const mergeError = gitErrorText(err);
     const after = leaderCheckoutState(leaderWt);
@@ -1175,11 +1199,22 @@ export async function startMergeOrchestrator(
     const known = workerBaseShas.get(entry.workerName);
     if (known === baseSha) return;
     if (known) {
+      let older = false;
       try {
-        // Never move the remembered verified base back to an older commit.
-        if (isAncestor(baseSha, known)) return;
+        older = isAncestor(baseSha, known);
       } catch {
         // Let the verified base replace an unreadable one.
+      }
+      if (older) {
+        let containsKnown: boolean | undefined;
+        try {
+          containsKnown = isAncestor(known, gitRevParseHead(config.repoRoot, entry.workerBranch));
+        } catch {
+          // A failed Git read keeps the remembered base.
+          containsKnown = undefined;
+        }
+        // Keep the remembered newer base while the worker branch still contains it.
+        if (containsKnown !== false) return;
       }
     }
     workerBaseShas.set(entry.workerName, baseSha);
@@ -1830,6 +1865,19 @@ export async function startMergeOrchestrator(
       if (knownBase) entry.baseSha = knownBase;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
+        let rememberedBase = knownBase;
+        if (knownBase) {
+          try {
+            if (!isAncestor(knownBase, entry.lastObservedSha)) {
+              // The user reset the worker branch away from the remembered base.
+              rememberedBase = undefined;
+              workerBaseShas.delete(workerName);
+              if (entry.baseSha === knownBase) entry.baseSha = undefined;
+            }
+          } catch {
+            // A failed Git read keeps the remembered base.
+          }
+        }
         const rebaseDir = rebaseStateDir(workerWorktreePath);
         if (rebaseDir) {
           // A rebase paused across the registration keeps its resolution and the commits after it. The base the worktree
@@ -1838,10 +1886,10 @@ export async function startMergeOrchestrator(
           adoptRebase(entry, rebaseDir);
         } else {
           let startupBase = freshWorktreeBaseSha;
-          if (freshWorktreeBaseSha && knownBase) {
+          if (freshWorktreeBaseSha && rememberedBase) {
             try {
               // Prefer the remembered verified base when the startup metadata is older than it.
-              if (isAncestor(freshWorktreeBaseSha, knownBase)) startupBase = undefined;
+              if (isAncestor(freshWorktreeBaseSha, rememberedBase)) startupBase = undefined;
             } catch {
               // A failed comparison keeps the startup base, which workerStatus verifies anyway.
             }

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
+import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, removeHarnessMergeAttributes, postMergeHookConfigOverrides, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 
 describe('harness merge ledger', () => {
@@ -480,5 +480,79 @@ describe('harness-file auto-merge (#3224)', () => {
     const result = mergeWorkerBranch('wkr2', main, repoDir);
     expect(result.success).toBe(false);
     expect(result.conflicts).toContain('app.ts');
+  });
+});
+
+describe('config-defined post-merge hook suppression', () => {
+  let repoDir: string;
+  const git = (...args: string[]): void => {
+    execFileSync('git', args, { cwd: repoDir, stdio: 'pipe' });
+  };
+
+  beforeEach(() => {
+    repoDir = mkdtempSync(join(tmpdir(), 'merge-config-hooks-'));
+    git('init');
+  });
+
+  afterEach(() => {
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('returns nothing when no config-defined hook listens for post-merge', () => {
+    git('config', 'hook.other.command', 'true');
+    git('config', '--add', 'hook.other.event', 'pre-merge-commit');
+    expect(postMergeHookConfigOverrides(repoDir)).toEqual({ args: [], env: {} });
+  });
+
+  it('resets each matching event list and restores the other events in order, preserving hook name case', () => {
+    git('config', 'hook.single.command', 'true');
+    git('config', '--add', 'hook.single.event', 'post-merge');
+    git('config', 'hook.MultiHook.command', 'true');
+    git('config', '--add', 'hook.MultiHook.event', 'post-merge');
+    git('config', '--add', 'hook.MultiHook.event', 'pre-merge-commit');
+
+    expect(postMergeHookConfigOverrides(repoDir)).toEqual({
+      args: [
+        '-c', 'hook.single.event=',
+        '-c', 'hook.MultiHook.event=',
+        '-c', 'hook.MultiHook.event=pre-merge-commit',
+      ],
+      env: {},
+    });
+  });
+
+  it('applies empty event resets from the config before deciding', () => {
+    git('config', 'hook.cleared.command', 'true');
+    git('config', '--add', 'hook.cleared.event', 'post-merge');
+    git('config', '--add', 'hook.cleared.event', '');
+    git('config', 'hook.after-reset.command', 'true');
+    git('config', '--add', 'hook.after-reset.event', 'post-merge');
+    git('config', '--add', 'hook.after-reset.event', '');
+    git('config', '--add', 'hook.after-reset.event', 'pre-merge-commit');
+    git('config', '--add', 'hook.after-reset.event', 'post-merge');
+
+    expect(postMergeHookConfigOverrides(repoDir)).toEqual({
+      args: [
+        '-c', 'hook.after-reset.event=',
+        '-c', 'hook.after-reset.event=pre-merge-commit',
+      ],
+      env: {},
+    });
+  });
+
+  it('uses --config-env for a hook name containing equals', () => {
+    git('config', 'hook.a=b.command', 'true');
+    git('config', '--add', 'hook.a=b.event', 'post-merge');
+    git('config', '--add', 'hook.a=b.event', 'pre-merge-commit');
+
+    const overrides = postMergeHookConfigOverrides(repoDir);
+    expect(overrides.args).toEqual([
+      '--config-env=hook.a=b.event=OMC_HOOK_EVENT_0',
+      '--config-env=hook.a=b.event=OMC_HOOK_EVENT_1',
+    ]);
+    expect(overrides.env).toEqual({
+      OMC_HOOK_EVENT_0: '',
+      OMC_HOOK_EVENT_1: 'pre-merge-commit',
+    });
   });
 });

@@ -136,6 +136,33 @@ describe('auto-merge hook compatibility', () => {
     ]);
   });
 
+  it('handles a config-defined hook whose name contains an equals sign', async (test) => {
+    if (!gitSupportsConfigHooks(config.repoRoot)) {
+      test.skip('Git in PATH does not support config-defined hooks (hook.<name>.event)');
+    }
+    const { repoRoot } = config;
+    const dir = join(repoRoot, '..', 'equals-hooks');
+    const log = join(repoRoot, '..', 'equals-hooks.log');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'equals.sh'), [
+      '#!/bin/sh',
+      `if [ "$#" -eq 0 ]; then echo equals-pre >> ${JSON.stringify(log)}; else echo equals-post >> ${JSON.stringify(log)}; fi`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', 'hook.a=b.command', join(dir, 'equals.sh'));
+    git(repoRoot, 'config', '--add', 'hook.a=b.event', 'post-merge');
+    git(repoRoot, 'config', '--add', 'hook.a=b.event', 'pre-merge-commit');
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(readFileSync(log, 'utf-8').trim().split('\n').sort()).toEqual(['equals-post', 'equals-pre']);
+  });
+
   it('suppresses config post-merge hooks on the hook-created leader fast-forward', async (test) => {
     if (!gitSupportsConfigHooks(config.repoRoot)) {
       test.skip('Git in PATH does not support config-defined hooks (hook.<name>.event)');

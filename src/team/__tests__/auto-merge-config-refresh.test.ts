@@ -5,7 +5,7 @@ import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 describe('auto-merge configuration refresh', () => {
   const context = useMergeFixture();
-  const { start, ancestryStatus, commit, events, installGitHook, leaderPolicy } = context;
+  const { start, drain, ancestryStatus, commit, events, installGitHook, leaderPolicy } = context;
   let fixture: typeof context.fixture;
   let config: typeof context.config;
 
@@ -137,6 +137,24 @@ describe('auto-merge configuration refresh', () => {
 
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it('keeps a signature-verifying leader mergeOptions override over a differently-cased branch.head setting', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(leaderBranch);
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '--verify-signatures');
+    git(repoRoot, 'config', 'branch.head.mergeOptions', '--verify-signatures');
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'unsigned.txt', 'unsigned worker commit\n');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict', worker: worker.name }));
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: worker.name, reason: 'merge-conflict' }] });
   });
 
   it('filters unchanged conversion settings for the merger worktree add', async () => {

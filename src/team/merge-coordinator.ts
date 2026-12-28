@@ -251,6 +251,96 @@ const CONFLICT_PATH_RES = [
 ];
 
 /**
+ * Canonicalize a Git config key for comparison: section and variable names
+ * are case-insensitive, while the subsection between the first and last dot
+ * is case-sensitive (for example branch.HEAD vs branch.head and filter drivers).
+ */
+export function canonicalConfigKey(key: string): string {
+  const firstDot = key.indexOf('.');
+  if (firstDot < 0) return key.toLowerCase();
+  const lastDot = key.lastIndexOf('.');
+  const section = key.slice(0, firstDot).toLowerCase();
+  const variable = key.slice(lastDot + 1).toLowerCase();
+  if (firstDot === lastDot) return `${section}.${variable}`;
+  return `${section}${key.slice(firstDot, lastDot + 1)}${variable}`;
+}
+
+/** Hook name from a `hook.<name>.event` key, preserving its case. */
+function hookEventName(key: string): string | undefined {
+  const firstDot = key.indexOf('.');
+  const lastDot = key.lastIndexOf('.');
+  if (firstDot < 0 || lastDot <= firstDot) return undefined;
+  if (key.slice(0, firstDot).toLowerCase() !== 'hook') return undefined;
+  if (key.slice(lastDot + 1).toLowerCase() !== 'event') return undefined;
+  return key.slice(firstDot + 1, lastDot);
+}
+
+export interface PostMergeHookConfigOverrides {
+  args: string[];
+  env: Record<string, string>;
+}
+
+/**
+ * Git arguments that remove only `post-merge` from config-defined hooks
+ * (`hook.<name>.event`, Git 2.54+; config-defined hooks ignore core.hooksPath).
+ * Reads the effective configuration in `cwd`. For each hook listening for
+ * `post-merge`, resets its event list with an empty value and restores its
+ * other events in order, so a hook registered for several events still runs
+ * on the others. Returns no arguments when no config-defined hook listens for
+ * `post-merge`, which also covers older Git. A hook name containing `=`
+ * cannot be passed with `-c` (which splits at the first `=`), so those use
+ * `--config-env` with the returned environment.
+ */
+export function postMergeHookConfigOverrides(
+  cwd: string,
+  configArgs: string[] = [],
+): PostMergeHookConfigOverrides {
+  const output = execFileSync('git', [...configArgs, 'config', '--null', '--list'], {
+    cwd,
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  });
+  const eventsByHook = new Map<string, string[]>();
+  for (const entry of output.split('\0')) {
+    if (!entry) continue;
+    const newline = entry.indexOf('\n');
+    if (newline < 0) continue; // hook.<name>.event requires a value.
+    const name = hookEventName(entry.slice(0, newline));
+    if (name === undefined) continue;
+    const value = entry.slice(newline + 1);
+    const events = eventsByHook.get(name) ?? [];
+    if (value === '') {
+      eventsByHook.set(name, []);
+    } else {
+      // Git keeps one entry per (event, hook); mirror its last-seen order.
+      const seen = events.indexOf(value);
+      if (seen >= 0) events.splice(seen, 1);
+      events.push(value);
+      eventsByHook.set(name, events);
+    }
+  }
+  const args: string[] = [];
+  const env: Record<string, string> = {};
+  let envIndex = 0;
+  for (const [name, events] of eventsByHook) {
+    if (!events.includes('post-merge')) continue;
+    const otherEvents = events.filter(event => event !== 'post-merge');
+    // An empty value clears the list; the other events are restored in order.
+    for (const event of ['', ...otherEvents]) {
+      if (!name.includes('=')) {
+        args.push('-c', `hook.${name}.event=${event}`);
+      } else {
+        const envName = `OMC_HOOK_EVENT_${envIndex++}`;
+        args.push(`--config-env=hook.${name}.event=${envName}`);
+        env[envName] = event;
+      }
+    }
+  }
+  return { args, env };
+}
+
+/**
  * Return only the settings that differ from what Git already reads in `cwd`.
  * Replaying unchanged values with `-c` exports GIT_CONFIG_PARAMETERS and can
  * override repository config that a hook, filter or merge driver updates
@@ -268,7 +358,7 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
     }).trim();
     for (const entry of output.split('\0').filter(Boolean)) {
       const newline = entry.indexOf('\n');
-      const key = (newline < 0 ? entry : entry.slice(0, newline)).toLowerCase();
+      const key = canonicalConfigKey(newline < 0 ? entry : entry.slice(0, newline));
       // A key without a value is implicit true; keep it distinct from an empty value.
       const value = newline < 0 ? null : entry.slice(newline + 1);
       const values = effective.get(key) ?? [];
@@ -281,7 +371,7 @@ function hookConfigOverrides(cwd: string, settings: string[]): string[] {
   const grouped = new Map<string, { settings: string[]; values: Array<string | null> }>();
   for (const setting of settings) {
     const separator = setting.indexOf('=');
-    const key = (separator < 0 ? setting : setting.slice(0, separator)).toLowerCase();
+    const key = canonicalConfigKey(separator < 0 ? setting : setting.slice(0, separator));
     const value = separator < 0 ? null : setting.slice(separator + 1);
     const group = grouped.get(key) ?? { settings: [], values: [] };
     group.settings.push(setting);
@@ -396,9 +486,9 @@ interface PinnedMergeTarget {
  * Create a temporary hooks directory whose wrappers forward every configured
  * hook except `post-merge` to the hook resolved for the checkout Git runs it
  * in. Callers that ran post-merge separately install it with
- * `-c core.hooksPath=<dir>` and `-c hook.post-merge.enabled=false` (which
- * suppresses only the post-merge event for config-defined hooks in newer Git)
- * and remove the directory when done.
+ * `-c core.hooksPath=<dir>` and the config hook overrides from
+ * `postMergeHookConfigOverrides` (which remove only the post-merge event from
+ * config-defined hooks on Git 2.54+) and remove the directory when done.
  */
 export function createPostMergeSuppressedHookDir(): string {
   const hooksDir = mkdtempSync(join(tmpdir(), 'omc-merge-hooks-'));
@@ -520,16 +610,23 @@ export function mergeWorkerBranch(
       ...(target?.mergeConfig ?? []),
       ...(target?.mergeOptions ? [`branch.HEAD.mergeOptions=${target.mergeOptions}`] : []),
     ]);
+    let mergeEnv: NodeJS.ProcessEnv = target
+      ? { ...process.env, OMC_TEAM_MERGE_TARGET_BRANCH: baseBranch }
+      : process.env;
     if (candidateHooks) {
       mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
       // Config-defined hooks (hook.<name>.event) are not under core.hooksPath.
-      // Disable only their post-merge event so other events still run.
-      mergeConfig.push('-c', 'hook.post-merge.enabled=false');
+      // Remove only their post-merge event so other events still run.
+      const hookOverrides = postMergeHookConfigOverrides(repoRoot, mergeConfig);
+      mergeConfig.push(...hookOverrides.args);
+      if (Object.keys(hookOverrides.env).length > 0) {
+        mergeEnv = { ...mergeEnv, ...hookOverrides.env };
+      }
     }
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true,
       maxBuffer: GIT_MERGE_OUTPUT_LIMIT,
-      env: target ? { ...process.env, OMC_TEAM_MERGE_TARGET_BRANCH: baseBranch } : process.env,
+      env: mergeEnv,
     });
 
     // Get merge commit hash
