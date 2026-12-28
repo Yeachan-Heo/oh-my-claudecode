@@ -214,4 +214,14 @@ describe.skipIf(process.platform === 'win32')('model alias of a model group in t
     expect(r.denied, r.stdout).toBe(true);
     expect(r.model).toBeNull();
   });
+  it.each([
+    ['the project omc.jsonc', () => projectConfig],
+    ['the user config.jsonc', () => userConfig],
+    ['the project .omc/config.json', () => workingConfigFile],
+    ['the user .omc-config.json', () => claudeConfigFile],
+  ])('(29) OMC_ROUTING_FORCE_INHERIT=false wins over forceInherit true in %s', (_name, file) => {
+    setConfig(file(), { routing: { forceInherit: true } });
+    expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable' }).model).toBeNull();
+    expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'fable', OMC_ROUTING_FORCE_INHERIT: 'false' }).model).toBe('fable');
+  });
 });
