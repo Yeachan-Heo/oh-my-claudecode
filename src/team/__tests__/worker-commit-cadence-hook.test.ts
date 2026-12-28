@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { installPostToolUseHook } from '../../team/worker-commit-cadence.js';
 
 let savedEnv: NodeJS.ProcessEnv;
@@ -130,5 +130,25 @@ describe('worker auto-commit hook: harness overlay files stay out of worker comm
     expect(committed.sort()).toEqual(['pkg/a/a.ts', 'pkg/b/b.ts', 'root.ts']);
     expect(committed).not.toContain('AGENTS.md');
     expect(committed.some((p) => p.endsWith('settings.local.json'))).toBe(false);
+  }, 30_000);
+});
+
+describe('worker auto-commit hook: git rebase --apply guard', () => {
+  it('does not commit while a git rebase --apply is in progress, and commits once it ends', async () => {
+    await installPostToolUseHook(wt, 'worker-1');
+    const command = autoCommitCommand();
+    const head = git(['rev-parse', 'HEAD']);
+
+    // git rev-parse --git-path may print a path relative to the worktree, so resolve it against wt.
+    const applyDir = resolve(wt, git(['rev-parse', '--git-path', 'rebase-apply']).trim());
+    mkdirSync(applyDir, { recursive: true });
+    writeFileSync(join(wt, 'app.ts'), 'export const app = 1;\n');
+
+    execFileSync('sh', ['-c', command], { cwd: wt, stdio: 'pipe' });
+    expect(git(['rev-parse', 'HEAD'])).toBe(head);
+
+    rmSync(applyDir, { recursive: true, force: true });
+    execFileSync('sh', ['-c', command], { cwd: wt, stdio: 'pipe' });
+    expect(git(['rev-parse', 'HEAD'])).not.toBe(head);
   }, 30_000);
 });

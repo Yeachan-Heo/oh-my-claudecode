@@ -550,7 +550,7 @@ describe("GitHub channel: replies and failures", () => {
       { outcome: "thread_failed", key: "thread:5" },
       { outcome: "answer_dropped", key: ANSWERED_KEY, reason: "hold_expired" },
     ]);
-    expect(readPollState()).toMatchObject({ answers: {} });
+    expect(readPollState().answers).toEqual({});
     expect(Date.parse(readPollState().cursor as string)).toBeGreaterThan(Date.parse(cursor));
     expect(fx.posts()).toEqual([]);
   });
