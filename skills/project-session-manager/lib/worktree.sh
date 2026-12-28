@@ -163,14 +163,15 @@ psm_disable_worktree_hooks() {
 # Prints the key of the first smudge or process filter of the clone whose command has a relative path, and returns 0; returns 1
 # when none has. worktree add runs those filters on the PR tree (it skips only the hooks), so a relative command is a file of the PR.
 # A word of the command counts as relative when it has a '/' and does not start with '/' or '~'. A command whose first word
-# is an interpreter (sh, bash, dash, zsh, python, python3, python3.*, node, perl, ruby), after any env and NAME=value words, is also
+# is an interpreter (sh, bash, dash, zsh, python, python3, python3.*, node, perl, ruby), after any env options, env operands
+# and NAME=value words, is also
 # relative when its first argument that is not an option is relative, because the interpreter runs that file.
 # The operand of an option (python3 -c 'code', python3 -m name, node -r name, perl -I dir) counts as that argument on purpose: such a filter can
 # load a file of the PR tree too. python3 -c 'import json' runs a json.py of the PR, because python3 -c looks for modules in the work tree first.
 # Usage: psm_relative_filter <local_repo>
 psm_relative_filter() {
     local local_repo="$1"
-    local entry key value word interp arg i first k
+    local entry key value word interp arg i first k rest ch consumed_next
     local -a words=()
     while IFS= read -r -d '' entry; do
         [[ "$entry" == *$'\n'* ]] || continue
@@ -187,13 +188,65 @@ psm_relative_filter() {
                 return 0
             fi
         done
-        # env and NAME=value words in front of the interpreter do not change what runs.
+        # env options, operands, and NAME=value words in front of the interpreter do not change what runs:
+        # env [OPTION]... [-] [NAME=VALUE]... [COMMAND [ARG]...]
         first=0
         while (( first < ${#words[@]} )); do
-            case "${words[first]##*/}" in
-                env|*=*) first=$((first + 1)) ;;
-                *) break ;;
-            esac
+            word="${words[first]##*/}"
+            if [[ "$word" == *=* ]]; then
+                first=$((first + 1))
+                continue
+            fi
+            [[ "$word" == env ]] || break
+            first=$((first + 1))
+            while (( first < ${#words[@]} )); do
+                arg="${words[first]}"
+                case "$arg" in
+                    -|*=*) first=$((first + 1)) ;;
+                    --) first=$((first + 1)); break ;;
+                    --ignore-environment|--null|--debug|--list-signal-handling|--block-signal|--default-signal|--ignore-signal|--help|--version)
+                        first=$((first + 1)) ;;
+                    --unset|--chdir)
+                        first=$((first + 2)) ;;
+                    --unset=*|--chdir=*|--block-signal=*|--default-signal=*|--ignore-signal=*)
+                        first=$((first + 1)) ;;
+                    --split-string|--split-string=*)
+                        # The operand is a command line of its own; the word split cannot tell its words apart.
+                        printf '%s\n' "$key"
+                        return 0
+                        ;;
+                    --*)
+                        # An unknown option makes env refuse the command; refuse the review rather than guess.
+                        printf '%s\n' "$key"
+                        return 0
+                        ;;
+                    -*)
+                        # Short options can cluster; -u, -C and -S take an operand.
+                        rest="${arg#-}"
+                        consumed_next=0
+                        while [[ -n "$rest" ]]; do
+                            ch="${rest:0:1}"
+                            rest="${rest:1}"
+                            case "$ch" in
+                                i|0|v) ;;
+                                u|C)
+                                    if [[ -z "$rest" ]]; then consumed_next=1; fi
+                                    rest=""
+                                    ;;
+                                *)
+                                    printf '%s\n' "$key"
+                                    return 0
+                                    ;;
+                            esac
+                        done
+                        first=$((first + 1 + consumed_next))
+                        ;;
+                    *)
+                        # The command env runs.
+                        break
+                        ;;
+                esac
+            done
         done
         (( first < ${#words[@]} )) || continue
         interp="${words[first]##*/}"

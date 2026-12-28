@@ -253,9 +253,23 @@ function whenHolds(when: NeedWhen, context: NeedContext): boolean {
   return when.not === true ? !holds : holds;
 }
 
+/** Whether a need's own condition holds: a need without `when` is active. */
+function needActive(need: Need, context: NeedContext): boolean {
+  if ((need.kind === 'env' || need.kind === 'any') && need.when !== undefined) return whenHolds(need.when, context);
+  return true;
+}
+
+/** The leaves of the needs whose conditions hold, with an `any`'s condition applied to its members. */
+export function activeLeafNeeds(needs: readonly Need[], context: NeedContext): Need[] {
+  return needs.flatMap((need) => {
+    if (!needActive(need, context)) return [];
+    return need.kind === 'any' ? activeLeafNeeds(need.of, context) : [need];
+  });
+}
+
 function missingOf(need: Need, context: NeedContext): string[] {
   // A need with a condition is not checked while the condition does not hold.
-  if ((need.kind === 'env' || need.kind === 'any') && need.when !== undefined && !whenHolds(need.when, context)) return [];
+  if (!needActive(need, context)) return [];
   switch (need.kind) {
     case 'program': {
       const found = need.anyOf.some((name) => findOnPath(name, context.processEnv) !== null);
