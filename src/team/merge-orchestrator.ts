@@ -938,10 +938,7 @@ function runPostMergeHook(cwd: string, settings: string[]): void {
   try {
     runHook(cwd, 'post-merge', ['0'], settings);
   } catch (err) {
-    if (err instanceof MissingHookShellError) {
-      process.stderr.write(`[team/merge-orchestrator] WARNING: ${err.message}\n`);
-      throw err;
-    }
+    if (err instanceof MissingHookShellError) throw err;
     // A post-merge hook cannot change the result of the candidate merge.
   }
 }
@@ -1070,7 +1067,12 @@ function advanceLeader(
   // publish its valid result in the same compare-and-swap. The hook sees the
   // old leader ref; a refused publication leaves the leader untouched for retry.
   if (verifyBeforePublish?.()) return { status: 'signature-rejected' };
-  runPostMergeHook(publishedTree, hookConfig);
+  try {
+    runPostMergeHook(publishedTree, hookConfig);
+  } catch (err) {
+    // The hook never ran, so publishing would skip it without telling anyone.
+    return { status: 'blocked', detail: gitErrorText(err) };
+  }
   // The post-merge hook can change repository config before the ref update.
   if (verifyBeforePublish?.()) return { status: 'signature-rejected' };
   let hookTip: string | undefined;

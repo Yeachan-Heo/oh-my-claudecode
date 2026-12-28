@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
+import { leaderInboxPath } from '../leader-inbox.js';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 function realCommand(name: string): string {
@@ -66,7 +67,7 @@ describe('auto-merge legacy Git fallback', () => {
     expect(readFileSync(hook + '.calls', 'utf8').trim().split('\n')).toHaveLength(1);
   });
 
-  it('selects the win32 branch with a git-only PATH and finds Git\'s bundled shell', async () => {
+  it.each([true, false])('win32 branch with a git-only PATH: bundled shell present = %s', async (hasShell) => {
     const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
     try {
       const { repoRoot } = config;
@@ -82,12 +83,14 @@ describe('auto-merge legacy Git fallback', () => {
       const shellMarker = join(repoRoot, '..', 'bundled-shell-used');
       const bundledShell = join(installRoot, 'usr', 'bin', 'sh.exe');
       mkdirSync(join(installRoot, 'usr', 'bin'), { recursive: true });
-      writeFileSync(bundledShell, [
-        '#!/bin/sh',
-        `echo bundled >> ${JSON.stringify(shellMarker)}`,
-        `exec ${JSON.stringify(realCommand('sh'))} "$@"`,
-        '',
-      ].join('\n'), { mode: 0o755 });
+      if (hasShell) {
+        writeFileSync(bundledShell, [
+          '#!/bin/sh',
+          `echo bundled >> ${JSON.stringify(shellMarker)}`,
+          `exec ${JSON.stringify(realCommand('sh'))} "$@"`,
+          '',
+        ].join('\n'), { mode: 0o755 });
+      }
 
       const onlyGitDir = join(repoRoot, '..', 'git-only-path');
       mkdirSync(onlyGitDir);
@@ -114,6 +117,13 @@ describe('auto-merge legacy Git fallback', () => {
       Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
 
       await handle.pollOnce();
+      if (!hasShell) {
+        expect(ancestryStatus(sha)).toBe(1);
+        expect(existsSync(hook + '.calls')).toBe(false);
+        const inbox = readFileSync(leaderInboxPath(config.teamName, config.cwd), 'utf8');
+        expect(inbox).toContain('Could not run post-merge hook');
+        return;
+      }
       expect(ancestryStatus(sha)).toBe(0);
       expect(readFileSync(hook + '.calls', 'utf8').trim().split('\n')).toHaveLength(1);
       expect(readFileSync(shellMarker, 'utf8').trim()).toBe('bundled');
