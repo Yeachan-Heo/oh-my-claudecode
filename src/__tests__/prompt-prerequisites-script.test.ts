@@ -339,6 +339,34 @@ describe('prompt prerequisites on the plugin hooks', () => {
       postTool(sb, 'Read', { file_path: skeletonPath }, SKELETON);
       expect(stateJson(stateOf(sb) as string).completed_file_paths).toEqual([]);
     });
+
+    it('leaves the required file open when the skeleton file is missing before PostToolUse', () => {
+      const sb = sandbox(ENABLED);
+      writeFileSync(join(sb.project, 'src', 'big.ts'), bigSource());
+      submit(sb, PROMPT);
+      const first = preTool(sb, 'Read', { file_path: 'src/big.ts' }, SKELETON);
+      const skeletonPath = String(first.hookSpecificOutput?.updatedInput?.file_path);
+      expect(skeletonPath).toMatch(/[\\/]skeleton[\\/][0-9a-f]{12}\.ts$/);
+      const before = stateJson(stateOf(sb) as string);
+      rmSync(skeletonPath);
+      const out = postTool(sb, 'Read', { file_path: skeletonPath }, SKELETON);
+      expect(out.continue).not.toBe(false);
+      expect(stateJson(stateOf(sb) as string)).toEqual(before);
+    });
+
+    it('leaves the required file open when the skeleton header is invalid', () => {
+      const sb = sandbox(ENABLED);
+      writeFileSync(join(sb.project, 'src', 'big.ts'), bigSource());
+      submit(sb, PROMPT);
+      const first = preTool(sb, 'Read', { file_path: 'src/big.ts' }, SKELETON);
+      const skeletonPath = String(first.hookSpecificOutput?.updatedInput?.file_path);
+      expect(skeletonPath).toMatch(/[\\/]skeleton[\\/][0-9a-f]{12}\.ts$/);
+      writeFileSync(skeletonPath, '// skeleton of src/big.ts\nexport function one(): void {}\n');
+      const before = stateJson(stateOf(sb) as string);
+      const out = postTool(sb, 'Read', { file_path: skeletonPath }, SKELETON);
+      expect(out.continue).not.toBe(false);
+      expect(stateJson(stateOf(sb) as string)).toEqual(before);
+    });
   });
 
   it('does not hold the run on a required file that does not exist', () => {
