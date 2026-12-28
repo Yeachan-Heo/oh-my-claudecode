@@ -67,6 +67,54 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(events().filter((event) => event.type === 'rebase_succeeded' && event.worker === receiver.name)).toHaveLength(0);
   });
 
+  it.each([
+    ['after', false], ['before', false], ['after', true], ['before', true],
+  ])('does not replay a hook delivery when the leader is reset %s fan-out (amended merge: %s)', async (when, amended) => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const original = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    // The receiver is polled first, so only the fan-out sees it between the hook and the reset.
+    await handle.registerWorker(receiver.name);
+    await handle.registerWorker(sender.name);
+    const hook = installGitHook('post-merge', [
+      'git symbolic-ref -q HEAD || exit 0',
+      'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX',
+      ...(amended ? ['git -c core.hooksPath=/dev/null commit --amend -m amended'] : []),
+      `git -C ${JSON.stringify(receiver.worktreePath)} rebase ${leaderBranch}`,
+      ...(when === 'before' ? [`git reset --hard ${original}`] : []),
+    ].join('\n'));
+    const senderSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    await handle.pollOnce();
+    git(receiver.worktreePath, 'merge-base', '--is-ancestor', senderSha, 'HEAD');
+    rmSync(hook, { force: true });
+
+    git(repoRoot, 'reset', '--hard', original);
+    await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(original);
+    expect(existsSync(join(repoRoot, 'sender.txt'))).toBe(false);
+  });
+
+  it('still publishes receiver work after a post-merge hook delivered the leader', async () => {
+    const [sender, receiver] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(receiver.name);
+    await handle.registerWorker(sender.name);
+    installGitHook('post-merge', [
+      'git symbolic-ref -q HEAD || exit 0',
+      'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX',
+      `git -C ${JSON.stringify(receiver.worktreePath)} rebase ${config.leaderBranch}`,
+    ].join('\n'));
+    await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    await handle.pollOnce();
+    const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(receiverSha)).toBe(0);
+  });
+
   async function withdrawReceiverPublication() {
     const { leaderBranch } = config;
     const [sender, receiver] = fixture.workers;

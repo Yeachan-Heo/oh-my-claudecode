@@ -2070,6 +2070,23 @@ export async function startMergeOrchestrator(
     }
   }
 
+  // A receiver can already hold a publication, for example when a post-merge hook rebased it. Its baseline moves to what it
+  // received, as after our own rebase: an older one would let its next publication replay the delivery after a leader reset.
+  function adoptDelivery(entry: WorkerEntry, receiverSha: string, delivery: WorkerTips, leaderSha: string): void {
+    if (withdrawnTips.has(entry.workerName) || !['none', 'confirmed'].includes(pendingPublicationStatus(entry))) return;
+    // A hook may amend the merge, so the delivery is recognized by both histories it joins, not by its own SHA.
+    const parts = [delivery.leaderSha, delivery.workerSha];
+    if (!parts.every((sha) => isAncestor(sha, receiverSha))) return;
+    // A part the leader no longer has stays the baseline, so the receiver cannot publish it again.
+    const base = parts.find((sha) => !isAncestor(sha, leaderSha)) ?? leaderSha;
+    if (!isAncestor(base, receiverSha)) return;
+    for (const known of [entry.baseSha, workerBaseShas.get(entry.workerName)]) {
+      if (known && known !== base && isAncestor(base, known) && isAncestor(known, receiverSha)) return;
+    }
+    setWorkerBase(entry, base);
+    entry.rebaseBaseSha = base;
+  }
+
   function rememberPendingFanOut(workerName: string, tips: WorkerTips, candidate: string, checkoutRequired: boolean): void {
     const receiverBases = collectReceiverBases(workerName);
     const previous = pendingFanOut.get(workerName)?.receiverBases;
@@ -2233,7 +2250,17 @@ export async function startMergeOrchestrator(
   // A publication the leader lost invalidates every saved base for this worker so an older pending
   // fan-out or a later registration cannot make the withdrawn commits eligible again.
   function withdrawPublication(entry: WorkerEntry, workerSha: string, published: string): void {
+    const pending = pendingFanOut.get(entry.workerName);
     let changed = pendingFanOut.delete(entry.workerName);
+    for (const receiverName of Object.keys(pending?.receiverBases ?? {})) {
+      const receiver = workers.get(receiverName);
+      if (!pending || !receiver) continue;
+      try {
+        adoptDelivery(receiver, gitRevParseHead(config.repoRoot, receiver.workerBranch), pending, published);
+      } catch {
+        // An unreadable receiver keeps its baseline.
+      }
+    }
     if (retireReceiver(entry.workerName)) changed = true;
     if (workerBaseShas.delete(entry.workerName)) changed = true;
     const withdrawn = withdrawnTips.get(entry.workerName);
@@ -2390,6 +2417,8 @@ export async function startMergeOrchestrator(
           const receiverSha = gitRevParseHead(config.repoRoot, other.workerBranch);
           const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
           disposition = checkReceiverBase(savedBase, receiverSha, leaderSha);
+          const delivery = pendingFanOut.get(triggeringWorker);
+          if (disposition === 'delivered' && delivery) adoptDelivery(other, receiverSha, delivery, leaderSha);
         } catch {
           disposition = 'unknown';
         }
