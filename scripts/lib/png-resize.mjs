@@ -26,7 +26,7 @@ const MAX_MAX_PX = 8000;
 // temporary files of this module older than COPY_MAX_AGE_MS are removed.
 const COPY_NAME = /^[0-9a-f]{12}\.png$/;
 const COPY_TEMP_NAME = /^[0-9a-f]{12}\.png\.[0-9a-f]{12}\.tmp$/;
-// A copy remembers the source path its latest downscaled Read was made from, per session (see rememberDownscaledSource).
+// The source path of one downscaled Read, beside its copy (see rememberDownscaledSource).
 const COPY_SOURCE_NAME = /^[0-9a-f]{12}\.png\.[0-9a-f]{12}\.source$/;
 const COPY_SOURCE_TEMP_NAME = /^[0-9a-f]{12}\.png\.[0-9a-f]{12}\.source\.[0-9a-f]{12}\.tmp$/;
 const COPY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -264,29 +264,27 @@ function isRegularFile(path) {
   }
 }
 
-// A copy's latest downscaled Read remembers its source path per session, in a sidecar beside the copy. Two source paths with the same bytes
-// share one copy (its name hashes the bytes), so the sidecar keeps the path that Read was made from.
-function copySourceDigest(sessionId) {
-  return createHash('sha256').update(String(sessionId ?? '')).digest('hex').slice(0, 12);
-}
-function copySourcePath(stateDir, copyPath, sessionId) {
+// Two source paths with the same bytes share one copy (its name hashes the bytes), and their Reads can run in parallel, so each downscaled Read
+// keeps its source path in a file of its own beside the copy, named after the session and the tool call.
+function copySourcePath(stateDir, copyPath, sessionId, toolUseId) {
   const name = basename(copyPath);
-  return COPY_NAME.test(name) ? join(stateDir, IMAGES_DIR, `${name}.${copySourceDigest(sessionId)}.source`) : null;
+  const call = createHash('sha256').update(JSON.stringify([sessionId ?? '', toolUseId ?? ''])).digest('hex').slice(0, 12);
+  return COPY_NAME.test(name) ? join(stateDir, IMAGES_DIR, `${name}.${call}.source`) : null;
 }
 
-/** Records that `copyPath` was made from `source` in `sessionId`, so PostToolUse can name the file the Read was made from. */
-export function rememberDownscaledSource(stateDir, copyPath, source, sessionId) {
-  const target = copySourcePath(stateDir, copyPath, sessionId);
+/** Records that the Read `toolUseId` of `sessionId` gets `copyPath` in place of `source`, so PostToolUse can name the file it was made from. */
+export function rememberDownscaledSource(stateDir, copyPath, source, sessionId, toolUseId) {
+  const target = copySourcePath(stateDir, copyPath, sessionId, toolUseId);
   if (!target) return;
   const temp = `${target}.${randomBytes(6).toString('hex')}.tmp`;
   writeFileSync(temp, source, { mode: 0o600, flag: 'wx' });
   renameSync(temp, target);
 }
 
-/** The source path recorded for this copy in this session, or null. */
-export function downscaledSourceOf(stateDir, copyPath, sessionId) {
+/** The source path recorded for this copy and this Read, or null. */
+export function downscaledSourceOf(stateDir, copyPath, sessionId, toolUseId) {
   try {
-    const path = copySourcePath(stateDir, copyPath, sessionId);
+    const path = copySourcePath(stateDir, copyPath, sessionId, toolUseId);
     return path ? readFileSync(path, 'utf8') || null : null;
   } catch {
     return null;

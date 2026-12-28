@@ -94,19 +94,19 @@ function submit(sb: Sandbox, text: string): void {
   runScript('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', session_id: SESSION, prompt: text }, sb);
 }
 
-function preTool(sb: Sandbox, toolName: string, toolInput: Record<string, unknown>, extra: Record<string, string> = {}): HookOutput {
+function preTool(sb: Sandbox, toolName: string, toolInput: Record<string, unknown>, extra: Record<string, string> = {}, toolUseId = 'toolu_1'): HookOutput {
   return runScript(
     'pre-tool-enforcer.mjs',
-    { hook_event_name: 'PreToolUse', session_id: SESSION, tool_name: toolName, tool_input: toolInput },
+    { hook_event_name: 'PreToolUse', session_id: SESSION, tool_use_id: toolUseId, tool_name: toolName, tool_input: toolInput },
     sb,
     extra,
   );
 }
 
-function postTool(sb: Sandbox, toolName: string, toolInput: Record<string, unknown>, extra: Record<string, string> = {}): HookOutput {
+function postTool(sb: Sandbox, toolName: string, toolInput: Record<string, unknown>, extra: Record<string, string> = {}, toolUseId = 'toolu_1'): HookOutput {
   return runScript(
     'post-tool-verifier.mjs',
-    { hook_event_name: 'PostToolUse', session_id: SESSION, tool_name: toolName, tool_input: toolInput, tool_response: 'ok' },
+    { hook_event_name: 'PostToolUse', session_id: SESSION, tool_use_id: toolUseId, tool_name: toolName, tool_input: toolInput, tool_response: 'ok' },
     sb,
     extra,
   );
@@ -161,6 +161,21 @@ describe('OMC_IMAGE_DOWNSCALE copies and prompt prerequisites', () => {
 
     postTool(sb, 'Read', { file_path: 'src/notes.md' });
     expect(stateOf(sb)).toBeUndefined();
+  });
+
+  it.skipIf(copyOff)('counts both of two identical required PNGs that are read in parallel', () => {
+    const sb = sandbox();
+    writeFileSync(join(sb.project, 'src', 'first.png'), picture(180));
+    writeFileSync(join(sb.project, 'src', 'second.png'), picture(180));
+    submit(sb, 'ralph fix src/first.png, ok?\n\n## CONTEXT\nRead `src/first.png`, `src/second.png` and `src/notes.md` before editing.\n');
+
+    const firstCopy = copyOf(preTool(sb, 'Read', { file_path: 'src/first.png' }, DOWNSCALE, 'toolu_a'));
+    const secondCopy = copyOf(preTool(sb, 'Read', { file_path: 'src/second.png' }, DOWNSCALE, 'toolu_b'));
+    expect(secondCopy).toBe(firstCopy);
+    postTool(sb, 'Read', { file_path: firstCopy }, DOWNSCALE, 'toolu_a');
+    expect(completedNames(stateOf(sb) as string)).toEqual(['first.png']);
+    postTool(sb, 'Read', { file_path: secondCopy }, DOWNSCALE, 'toolu_b');
+    expect(completedNames(stateOf(sb) as string)).toEqual(['first.png', 'second.png']);
   });
 
   it.skipIf(copyOff)('does not read an oversized required PNG before the image copy being read', () => {
