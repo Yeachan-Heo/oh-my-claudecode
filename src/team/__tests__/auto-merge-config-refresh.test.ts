@@ -5,7 +5,7 @@ import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 describe('auto-merge configuration refresh', () => {
   const context = useMergeFixture();
-  const { start, ancestryStatus, installGitHook } = context;
+  const { start, ancestryStatus, commit, events, installGitHook } = context;
   let fixture: typeof context.fixture;
   let config: typeof context.config;
 
@@ -45,5 +45,105 @@ describe('auto-merge configuration refresh', () => {
     await handle.pollOnce();
     expect(ancestryStatus(sha)).toBe(0);
     expect(readFileSync(join(hooks, 'post-merge.seen'), 'utf8').trim()).toBe('Merge Hook');
+  });
+
+  it('lets a merge driver read back the user.name it sets during the preview and candidate merge', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '.gitattributes'), 'shared.txt merge=recheck\n');
+    writeFileSync(join(repoRoot, 'shared.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'shared.txt');
+    git(repoRoot, 'commit', '-m', 'add shared file');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const driver = join(repoRoot, '..', 'merge-driver.sh');
+    writeFileSync(driver, [
+      '#!/bin/sh',
+      'git config --local user.name "Merge Driver"',
+      'seen=$(git config --get user.name)',
+      'if [ "$seen" != "Merge Driver" ]; then exit 1; fi',
+      'printf "driver merge\\n" > "$2"',
+      'exit 0',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', 'merge.recheck.driver', `sh ${driver} %O %A %B %L %P`);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    commit(repoRoot, 'shared.txt', 'leader\n');
+    const workerSha = await fixture.commitFile(worker.name, 'shared.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(workerSha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:shared.txt`)).toBe('driver merge');
+  });
+
+  it('filters an unchanged leader mergeOptions setting for the pinned candidate merge', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    writeFileSync(join(repoRoot, '.gitattributes'), 'shared.txt merge=recheck\n');
+    writeFileSync(join(repoRoot, 'shared.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'shared.txt');
+    git(repoRoot, 'commit', '-m', 'add shared file');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const counter = join(repoRoot, '..', 'driver.calls');
+    const driver = join(repoRoot, '..', 'merge-options-driver.sh');
+    writeFileSync(driver, [
+      '#!/bin/sh',
+      `n=$(cat ${JSON.stringify(counter)} 2>/dev/null || echo 0)`,
+      'n=$((n + 1))',
+      `echo "$n" > ${JSON.stringify(counter)}`,
+      'if [ "$n" = 1 ]; then printf "driver merge\\n" > "$2"; exit 0; fi',
+      'git config --local branch.HEAD.mergeOptions "--no-commit"',
+      'seen=$(git config --get branch.HEAD.mergeOptions)',
+      'if [ "$seen" != "--no-commit" ]; then exit 1; fi',
+      'printf "driver merge\\n" > "$2"',
+      'exit 0',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', 'merge.recheck.driver', `sh ${driver} %O %A %B %L %P`);
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '--no-edit');
+    git(repoRoot, 'config', 'branch.HEAD.mergeOptions', '--no-edit');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    commit(repoRoot, 'shared.txt', 'leader\n');
+    const workerSha = await fixture.commitFile(worker.name, 'shared.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(workerSha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:shared.txt`)).toBe('driver merge');
+  });
+
+  it('filters unchanged conversion settings for the merger worktree add', async () => {
+    const { repoRoot } = config;
+    writeFileSync(join(repoRoot, '.gitattributes'), 'smoke.txt filter=mutate\n');
+    writeFileSync(join(repoRoot, 'smoke.txt'), 'content\n');
+    git(repoRoot, 'add', '.gitattributes', 'smoke.txt');
+    git(repoRoot, 'commit', '-m', 'add filtered file');
+    const marker = join(repoRoot, '..', 'smudge-seen');
+    const smudge = join(repoRoot, '..', 'smudge.sh');
+    writeFileSync(smudge, [
+      '#!/bin/sh',
+      'git config --local filter.mutate.smudge "changed"',
+      'seen=$(git config --get filter.mutate.smudge)',
+      `printf '%s\\n' "$seen" > ${JSON.stringify(marker)}`,
+      'if [ "$seen" != "changed" ]; then',
+      `  git config --local filter.mutate.smudge ${JSON.stringify(`sh ${smudge}`)}`,
+      '  exit 1',
+      'fi',
+      `git config --local filter.mutate.smudge ${JSON.stringify(`sh ${smudge}`)}`,
+      'cat',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(repoRoot, 'config', 'filter.mutate.smudge', `sh ${smudge}`);
+    git(repoRoot, 'config', 'filter.mutate.clean', 'cat');
+
+    await start();
+
+    expect(readFileSync(marker, 'utf8').trim()).toBe('changed');
   });
 });

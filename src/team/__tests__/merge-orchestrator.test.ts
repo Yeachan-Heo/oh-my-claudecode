@@ -305,7 +305,7 @@ describe('Git process construction', () => {
       }
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cmd: 'git',
-        args: ['worktree', 'add', '--force', '--detach', expect.any(String), cfg.leaderBranch],
+        args: ['worktree', 'add', '--force', '--detach', '--no-checkout', expect.any(String), cfg.leaderBranch],
         cwd: repoRoot,
         options: expect.objectContaining({ stdio: 'pipe', windowsHide: true }),
       }));
@@ -746,6 +746,7 @@ describe('commit watcher + auto-merge', () => {
         .filter(({ args }) => args.includes('--no-ff') || args.includes('--ff-only') || (args[0] === 'checkout' && args.includes('--detach')))
         .map(({ args }) => args.at(-1));
       expect(sequence).toEqual([
+        cfg.leaderBranch,
         leaderHeadSha, 'a-1', 'merged-a-1',
         'merged-a-1', 'b-1', 'merged-b-1',
       ]);
@@ -1722,7 +1723,7 @@ describe('leader ref prefix and merger reuse', () => {
 
       expect(mocks.calls).toContainEqual(expect.objectContaining({
         cmd: 'git',
-        args: ['worktree', 'add', '--force', '--detach', expect.any(String), 'feat/integration'],
+        args: ['worktree', 'add', '--force', '--detach', '--no-checkout', expect.any(String), 'feat/integration'],
       }));
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });

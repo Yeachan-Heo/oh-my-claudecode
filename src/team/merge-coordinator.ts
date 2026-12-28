@@ -250,16 +250,13 @@ const CONFLICT_PATH_RES = [
   /^CONFLICT \(rename\/rename\): .+? renamed to (.+?) in .+? and to (.+?) in /,
 ];
 
-function mergeConfigArgs(settings: string[] = []): string[] {
-  return settings.flatMap(setting => ['-c', setting]);
-}
-
 /**
  * Return only the settings that differ from what Git already reads in `cwd`.
  * Replaying unchanged values with `-c` exports GIT_CONFIG_PARAMETERS and can
- * override repository config that a hook updates before its child Git commands.
+ * override repository config that a hook, filter or merge driver updates
+ * before its child Git commands.
  */
-export function hookConfigOverrides(cwd: string, settings: string[]): string[] {
+function hookConfigOverrides(cwd: string, settings: string[]): string[] {
   if (settings.length === 0) return [];
   const effective = new Map<string, string[]>();
   try {
@@ -300,6 +297,15 @@ export function hookConfigOverrides(cwd: string, settings: string[]): string[] {
 }
 
 /**
+ * Build `-c` overrides for settings taken from another checkout. Keep only the
+ * settings that differ from what Git already reads in `cwd`, so child Git
+ * processes in that directory do not see stale GIT_CONFIG_PARAMETERS values.
+ */
+export function mergeConfigArgs(cwd: string, settings: string[] = []): string[] {
+  return hookConfigOverrides(cwd, settings).flatMap(setting => ['-c', setting]);
+}
+
+/**
  * Check for merge conflicts between a worker branch and the base branch.
  * Does NOT actually merge — uses `git merge-tree --write-tree` (Git 2.38+)
  * for non-destructive three-way merge simulation.
@@ -318,7 +324,7 @@ export function checkMergeConflicts(
   // Try git merge-tree --write-tree (Git 2.38+) for accurate conflict detection
   try {
     execFileSync(
-      'git', [...mergeConfigArgs(mergeConfig), 'merge-tree', '--write-tree', baseBranch, workerBranch],
+      'git', [...mergeConfigArgs(repoRoot, mergeConfig), 'merge-tree', '--write-tree', baseBranch, workerBranch],
       { cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
     );
     // Exit code 0 means no conflicts
@@ -442,11 +448,10 @@ export function mergeWorkerBranch(
 
   try {
     // Check smudged files with the same clean filters as the candidate merge.
-    const mergeConfig = mergeConfigArgs(hookConfigOverrides(repoRoot, target?.mergeConfig ?? []));
     // Abort if working tree has uncommitted changes to tracked files to prevent clobbering.
     // Uses diff-index which ignores untracked files (e.g. .omc/ worktree metadata).
     try {
-      execFileSync('git', [...mergeConfig, 'diff-index', '--quiet', 'HEAD', '--'], {
+      execFileSync('git', [...mergeConfigArgs(repoRoot, target?.mergeConfig ?? []), 'diff-index', '--quiet', 'HEAD', '--'], {
         cwd: repoRoot, stdio: 'pipe', windowsHide: true
       });
     } catch {
@@ -483,16 +488,19 @@ export function mergeWorkerBranch(
         return undefined;
       }
 
-      if (target.mergeOptions) mergeConfig.push('-c', `branch.HEAD.mergeOptions=${target.mergeOptions}`);
       // Always install the wrapper directory so the candidate never runs
       // post-merge, including when the merge adds it under a versioned
       // core.hooksPath; publication runs it once. Repositories with no hooks
       // pay for the temporary directory, one executable wrapper per candidate
       // hook name, and a wrapper `git rev-parse` lookup for each hook Git consults.
       candidateHooks = createPostMergeSuppressedHookDir();
-      mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
     }
     mergeStarted = true;
+    const mergeConfig = mergeConfigArgs(repoRoot, [
+      ...(target?.mergeConfig ?? []),
+      ...(target?.mergeOptions ? [`branch.HEAD.mergeOptions=${target.mergeOptions}`] : []),
+    ]);
+    if (candidateHooks) mergeConfig.push('-c', `core.hooksPath=${candidateHooks}`);
     execFileSync('git', [...mergeConfig, 'merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true,
       maxBuffer: GIT_MERGE_OUTPUT_LIMIT,

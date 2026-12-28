@@ -67,7 +67,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { checkMergeConflicts, createPostMergeSuppressedHookDir, hookConfigOverrides, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
+import { checkMergeConflicts, createPostMergeSuppressedHookDir, mergeConfigArgs, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -395,7 +395,7 @@ function leaderMergeConfig(repoRoot: string, leaderBranch: string, detachedFallb
 function conversionArgs(cwd: string, settings: string[]): string[] {
   const conversions = settings
     .filter(setting => setting.startsWith('filter.') || /^core\.(attributesfile|autocrlf|eol|safecrlf)(=|$)/.test(setting));
-  return hookConfigOverrides(cwd, conversions).flatMap(setting => ['-c', setting]);
+  return mergeConfigArgs(cwd, conversions);
 }
 
 function gitRevParseHead(repoRoot: string, branch: string): string {
@@ -464,8 +464,8 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
     });
     return;
   }
-  const conversions = conversionArgs(mergerPath, leaderMergeConfig(repoRoot, leaderBranch, registered ? mergerPath : undefined));
   if (registered) {
+    const conversions = conversionArgs(mergerPath, leaderMergeConfig(repoRoot, leaderBranch, mergerPath));
     // A merger left on the leader branch by an older build would move that ref.
     // Detaching moves no ref.
     let attached = true;
@@ -489,8 +489,16 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
     return; // reuse
   }
   // --detach: the leader branch may already be checked out in the leader's worktree.
-  execFileSync('git', [...conversions, 'worktree', 'add', '--force', '--detach', mergerPath, leaderBranch], {
+  // Register the worktree without a checkout so the conversions are filtered
+  // against the new worktree itself before its files are materialized.
+  execFileSync('git', ['worktree', 'add', '--force', '--detach', '--no-checkout', mergerPath, leaderBranch], {
     cwd: repoRoot,
+    stdio: 'pipe',
+    windowsHide: true,
+  });
+  const conversions = conversionArgs(mergerPath, leaderMergeConfig(repoRoot, leaderBranch));
+  execFileSync('git', [...conversions, 'checkout', '--force', '--detach', leaderBranch], {
+    cwd: mergerPath,
     stdio: 'pipe',
     windowsHide: true,
   });
@@ -595,7 +603,7 @@ function supportsGitHookCommand(cwd: string, configArgs: string[]): boolean {
  * replayed, so a hook can change repository config before its child Git commands.
  */
 function runPostMergeHook(cwd: string, settings: string[]): void {
-  const configArgs = hookConfigOverrides(cwd, settings).flatMap(setting => ['-c', setting]);
+  const configArgs = mergeConfigArgs(cwd, settings);
   if (supportsGitHookCommand(cwd, configArgs)) {
     try {
       execFileSync('git', [...configArgs, 'hook', 'run', 'post-merge', '--', '0'], {
