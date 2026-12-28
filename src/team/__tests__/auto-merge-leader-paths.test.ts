@@ -307,6 +307,35 @@ describe('auto-merge leader path settings', () => {
     },
   );
 
+  it.skipIf(!sshSigningAvailable)(
+    'publishes an SSH-signed worker trusted only by an uncommitted relative allowedSignersFile in the leader checkout',
+    async () => {
+      const { repoRoot } = config;
+      const worker = fixture.workers[0];
+      const { key, pub } = createKey(repoRoot, 'worker-key');
+      const other = createKey(repoRoot, 'other-key');
+      commit(repoRoot, 'allowed_signers', `test@example.com ${other.pub}\n`);
+      const base = git(repoRoot, 'rev-parse', 'HEAD');
+      git(worker.worktreePath, 'reset', '--hard', base);
+      configureSshFormat(repoRoot, key);
+      configureLeaderVerification(repoRoot, {
+        'gpg.ssh.allowedSignersFile': 'allowed_signers',
+      });
+      writeFileSync(join(repoRoot, 'allowed_signers'), `test@example.com ${pub}\n`);
+      const handle = await start();
+      await handle.registerWorker(worker.name, base);
+      const sha = await commitSignedWorker(worker.name, worker.worktreePath, worker.branch, 'result.txt', 'worker\n');
+
+      await handle.pollOnce();
+
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(readFileSync(join(repoRoot, 'result.txt'), 'utf-8')).toBe('worker\n');
+      expect(readFileSync(join(repoRoot, 'allowed_signers'), 'utf-8')).toBe(`test@example.com ${pub}\n`);
+      expect(git(repoRoot, 'diff', '--name-only')).toBe('allowed_signers');
+    },
+  );
+
   it('replays a branch-conditioned required clean filter that names a .git-private executable', async () => {
     const { repoRoot } = config;
     const worker = fixture.workers[0];

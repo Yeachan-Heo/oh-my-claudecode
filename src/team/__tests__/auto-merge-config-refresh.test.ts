@@ -151,6 +151,7 @@ describe('auto-merge configuration refresh', () => {
 
     await handle.pollOnce();
 
+    expect(git(handle.getState().mergerWorktreePath, 'rev-parse', 'HEAD')).toBe(base);
     expect(ancestryStatus(sha)).toBe(1);
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict', worker: worker.name }));
