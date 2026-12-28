@@ -655,7 +655,14 @@ export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: D
 
   const shell = shellOf(deps.env, ctx.loadedFromSettings);
   const model = loadPanelWith({ ...deps, env: shell });
-  if (model.problem !== undefined) {
+  // A broken project settings file is a problem for a session feature; a command-line feature reads no project file.
+  const brokenProjectFile =
+    entry.surface !== 'cli' &&
+    [LOCAL_SETTINGS, SHARED_SETTINGS].some((label) => {
+      const path = resolve(deps.cwd, label);
+      return existsSync(path) && jsonObject(path) === undefined;
+    });
+  if (model.problem !== undefined || brokenProjectFile) {
     return [
       problem(
         'A settings file cannot be read, so the feature cannot be diagnosed yet.',

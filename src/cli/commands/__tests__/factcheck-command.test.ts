@@ -208,7 +208,9 @@ describe('omc factcheck', () => {
   });
 
   it('--claims with the readiness subcommand is refused with exit 1, and readiness does not run', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
     const { buildProgram } = await import('../../index.js');
+    vi.unstubAllEnvs();
     try {
       await buildProgram().parseAsync(['node', 'omc', 'factcheck', '--claims', 'claims.json', 'readiness'], { from: 'node' });
 

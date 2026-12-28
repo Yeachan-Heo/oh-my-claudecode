@@ -320,7 +320,7 @@ describe('launchCommand with --headroom', () => {
   it('a --profile launch does not take the gate switch from the default settings.json', async () => {
     mkdirSync(join(root, 'claude'), { recursive: true });
     writeFileSync(join(root, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_HEADROOM: '1' } }));
-    mkdirSync(join(root, 'profiles', 'x'), { recursive: true });
+    mkdirSync(join(root, 'profiles', 'xx'), { recursive: true });
     process.env.OMC_PROFILES_DIR = join(root, 'profiles');
     delete process.env.OMC_HEADROOM;
     const { launch, settings } = await importLaunchFromSettings();
@@ -330,7 +330,7 @@ describe('launchCommand with --headroom', () => {
     });
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    await expect(launch.launchCommand(['--headroom', '--profile', 'x', 'hello'])).rejects.toThrow('exit 1');
+    await expect(launch.launchCommand(['--headroom', '--profile', 'xx', 'hello'])).rejects.toThrow('exit 1');
 
     expect(exit).toHaveBeenCalledWith(1);
     expect(errors.mock.calls.map((call) => call.join(' ')).join('\n')).toContain('--headroom needs OMC_HEADROOM=1');

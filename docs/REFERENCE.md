@@ -1876,7 +1876,7 @@ omc board run --max-usd <n> [--yes]
 - The claim is renewed every 5 minutes. If a renewal fails, the session is killed and the task is left unfinished.
 - After a session, the dispatcher itself runs the task's verify command in the project folder, with your rights and without a sandbox. That command runs code the session may have changed. A task without a verify command is finished as "submitted, not verified".
 - `SIGHUP`, `SIGINT` and `SIGTERM` kill the session, release the task and exit with 128 plus the signal number. Closing the terminal stops a run also when it was started with `nohup`: the run installs its own `SIGHUP` listener.
-- A signal that arrives while the verify command runs takes effect after it: the task is then finished or counted as a failed attempt, not released.
+- A signal that arrives while the verify command runs takes effect when the command ends: its result is ignored and the task is released, with no attempt counted.
 - Risk: a run edits the project, runs whatever Bash commands the project's and local rules allow, and runs its verify commands with your rights. Keep the budget small and read the diff afterwards.
 
 ### Non-interactive automation and CI/CD

@@ -92,7 +92,7 @@ describe('owned process registry', () => {
   });
 
   it.skipIf(process.platform === 'win32')('keeps the record of a group whose leader ended while a member lives on, as orphan', async () => {
-    const leader = spawn(process.execPath, ['-e', "const { spawn } = require('child_process'); const member = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); console.log(member.pid);"], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const leader = spawn(process.execPath, ['-e', "const { spawn } = require('child_process'); const member = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); member.unref(); console.log(member.pid);"], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const pid = leader.pid as number;
     const registration = registerOwned({ pid, kind: 'test', group: true });
     let out = '';
