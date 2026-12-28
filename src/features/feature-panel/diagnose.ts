@@ -260,8 +260,13 @@ function stateFindings(run: Run): Finding[] {
       if (view.note !== undefined) findings.push(ok(view.note));
       return findings;
     }
-    case 'custom':
-      return [problem(view.note ?? `${entry.title} holds a value the registry does not know; ${origin}.`, customStep(run))];
+    case 'custom': {
+      const sentence = `${entry.title} holds a value the registry does not know; ${origin}.`;
+      if (view.note === undefined) return [problem(sentence, customStep(run))];
+      // A value from a variable says so first; the note then tells where the file's value is not seen.
+      const fromVariable = found !== undefined && decidesState(found, view.source);
+      return [problem(fromVariable ? `${sentence} ${view.note}` : view.note, customStep(run))];
+    }
     case 'depends':
       return [unknown(view.note === undefined ? `${entry.title}: the state depends on other settings.` : `${entry.title}: ${view.note}`)];
   }
@@ -280,7 +285,7 @@ function customStep(run: Run): string {
   if (view.howTo !== undefined) return view.howTo;
   if (!view.canToggle) return 'Fix the file that holds the switch, then run: omc features list.';
   // A command adapter's custom state comes from the file or state it reads, not from the switch variable.
-  if (entry.switch.kind === 'command' && view.note !== undefined) {
+  if (entry.switch.kind === 'command' && view.source === 'other-file') {
     return 'Fix the file or state named above, then run: omc features list.';
   }
   const name = variableOf(entry.switch);

@@ -1,12 +1,18 @@
 // Reproduces D06085: installWorktreeRootAgents writes the generated worker overlay with writeFileSync
 // to <worktree>/AGENTS.md. When AGENTS.md is a link to CLAUDE.md, that write changes the user's
 // CLAUDE.md. Expected correct behavior: CLAUDE.md keeps its content whatever the overlay path does.
-import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { execFileSync } from 'child_process';
 
-import { installWorktreeRootAgents } from '../../team/git-worktree.js';
+import {
+  createWorkerWorktree,
+  installWorktreeRootAgents,
+  removeWorkerWorktree,
+  restoreWorktreeRootAgents,
+} from '../../team/git-worktree.js';
 import { teamOmcRoot } from '../../team/state-paths.js';
 
 const roots: string[] = [];
@@ -15,7 +21,11 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-describe('worktree root AGENTS.md overlay', () => {
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' });
+}
+
+describe.skipIf(process.platform === 'win32')('worktree root AGENTS.md overlay', () => {
   it('does not write the overlay through an AGENTS.md link into the user’s CLAUDE.md', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-d06085-')));
     roots.push(root);
@@ -30,5 +40,117 @@ describe('worktree root AGENTS.md overlay', () => {
     installWorktreeRootAgents('team-d06085', 'worker-1', repoRoot, worktreePath, 'OVERLAY\n');
 
     expect(readFileSync(claudePath, 'utf-8')).toBe('USER RULES\n');
+  });
+
+  describe('AGENTS.md tracked as a symlink', () => {
+    const teamName = 'team-link';
+    const workerName = 'worker-link';
+    let repoRoot: string;
+
+    beforeEach(() => {
+      repoRoot = realpathSync(mkdtempSync(join(tmpdir(), 'omc-agents-link-')));
+      roots.push(repoRoot);
+      git(repoRoot, ['init']);
+      git(repoRoot, ['config', 'user.email', 'test@test.com']);
+      git(repoRoot, ['config', 'user.name', 'Test']);
+      writeFileSync(join(repoRoot, 'CLAUDE.md'), 'USER RULES\n', 'utf-8');
+      symlinkSync('CLAUDE.md', join(repoRoot, 'AGENTS.md'));
+      git(repoRoot, ['add', '.']);
+      git(repoRoot, ['commit', '-m', 'Add root agents link']);
+    });
+
+    it('restores the link to the same target with a clean git status', () => {
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+      const agentsPath = join(info.path, 'AGENTS.md');
+
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: true });
+
+      expect(lstatSync(agentsPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(agentsPath)).toBe('CLAUDE.md');
+      expect(git(info.path, ['status', '--porcelain'])).toBe('');
+    });
+
+    it('removes the worktree after the overlay was installed', () => {
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      expect(() => removeWorkerWorktree(teamName, workerName, repoRoot)).not.toThrow();
+
+      expect(existsSync(info.path)).toBe(false);
+    });
+
+    it('restores a link whose target does not exist', () => {
+      rmSync(join(repoRoot, 'AGENTS.md'));
+      symlinkSync('MISSING.md', join(repoRoot, 'AGENTS.md'));
+      git(repoRoot, ['add', '.']);
+      git(repoRoot, ['commit', '-m', 'Dangling root agents link']);
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+      const agentsPath = join(info.path, 'AGENTS.md');
+
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: true });
+
+      expect(lstatSync(agentsPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(agentsPath)).toBe('MISSING.md');
+      expect(git(info.path, ['status', '--porcelain'])).toBe('');
+    });
+
+    it('keeps the link and the target file when the install was interrupted after the backup was written', () => {
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      const claudePath = join(info.path, 'CLAUDE.md');
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      // The backup is written before the link is replaced, so an interruption leaves the link in place.
+      rmSync(agentsPath);
+      symlinkSync('CLAUDE.md', agentsPath);
+      // A write through the link would change the modification time; content alone would not show it.
+      const past = new Date('2000-01-01T00:00:00Z');
+      utimesSync(claudePath, past, past);
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: true });
+
+      expect(lstatSync(agentsPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(agentsPath)).toBe('CLAUDE.md');
+      expect(readFileSync(claudePath, 'utf-8')).toBe('USER RULES\n');
+      expect(statSync(claudePath).mtimeMs).toBe(past.getTime());
+    });
+
+    it('reports agents_dirty and keeps a link the worker pointed at a missing target', () => {
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      rmSync(agentsPath);
+      symlinkSync('NOWY.md', agentsPath);
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: false, reason: 'agents_dirty' });
+
+      expect(lstatSync(agentsPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(agentsPath)).toBe('NOWY.md');
+    });
+
+    it('keeps the original link target when the overlay is installed again', () => {
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY 2\n');
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: true });
+
+      expect(lstatSync(agentsPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(agentsPath)).toBe('CLAUDE.md');
+      expect(git(info.path, ['status', '--porcelain'])).toBe('');
+    });
+
+    it('reports agents_dirty when the worker edits the installed overlay', () => {
+      const info = createWorkerWorktree(teamName, workerName, repoRoot);
+      const agentsPath = join(info.path, 'AGENTS.md');
+      installWorktreeRootAgents(teamName, workerName, repoRoot, info.path, 'OVERLAY\n');
+      writeFileSync(agentsPath, 'EDITED\n', 'utf-8');
+
+      expect(restoreWorktreeRootAgents(teamName, workerName, repoRoot, info.path)).toEqual({ restored: false, reason: 'agents_dirty' });
+
+      expect(readFileSync(agentsPath, 'utf-8')).toBe('EDITED\n');
+    });
   });
 });

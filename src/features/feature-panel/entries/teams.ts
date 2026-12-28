@@ -40,7 +40,7 @@ const features: FeatureEntry[] = [
     id: 'worker-lean-start',
     group: 'teams',
     title: 'Lean start for team workers',
-    summary: 'Plugin only: team workers skip start notices, auto memory, wiki index, ralph restore and pending tasks.',
+    summary: 'Plugin only: team workers skip start notices, auto memory, wiki index, ralph restore, pending tasks, code map.',
     switch: { kind: 'env', env: 'OMC_WORKER_LEAN_START', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1306,7 +1306,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAMS_REQUIRE_MENTION',
     feature: 'teams',
     title: 'Require a mention in Teams groups',
-    summary: 'Group messages reach the bot only when they mention it; 0 or false lets allowed senders in without a mention.',
+    summary: 'Only senders in OMC_TEAMS_ALLOWED_USERS or the pairing file get in; groups need a mention unless 0 or false.',
     // notifications/platforms/teams.ts teamsSettings: unset, or any value but 0 and false, requires the mention
     switch: { kind: 'env', env: 'OMC_TEAMS_REQUIRE_MENTION', on: '1', off: '0', onAlso: ['true'], offAlso: ['false'] },
     whenUnset: { state: 'on' },

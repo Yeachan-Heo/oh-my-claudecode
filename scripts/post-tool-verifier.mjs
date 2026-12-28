@@ -790,10 +790,10 @@ function shouldSuppressPreemptiveWarning(directory, sessionId, severity, now) {
 
 function buildPreemptiveContextMessage(percentUsed, severity) {
   if (severity === 'critical') {
-    return `[OMC CRITICAL] Context at ${percentUsed}% (critical threshold: ${getPreemptiveCriticalThreshold()}%). Run /compact now before continuing with more tools or agent fan-out.`;
+    return `[OMC CRITICAL] Context at ${percentUsed}% (critical threshold: ${getPreemptiveCriticalThreshold()}%). Keep tool output minimal, avoid agent fan-out, and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.`;
   }
 
-  return `[OMC WARNING] Context at ${percentUsed}% (warning threshold: ${getPreemptiveWarningThreshold()}%). Plan a /compact soon to preserve room for the next large tool output.`;
+  return `[OMC WARNING] Context at ${percentUsed}% (warning threshold: ${getPreemptiveWarningThreshold()}%). Keep tool output small (read fragments, narrow searches) and save work state to .omc/notepad.md or .omc/state. Keep working; do not stop or ask the user to run /compact.`;
 }
 
 async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory, rawData, literals) {
@@ -846,7 +846,7 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory, 
   });
   
   // In active mode, use Jev's action instead of heuristic, but only below the
-  // critical threshold: at or above it the hook always asks for /compact.
+  // critical threshold: at or above it the hook always emits the critical message.
   // OMC_JEV_APPLIED_LOG: the action Jev changed, written with the message it led to.
   let appliedPruning;
   if (jevResult && jevResult.mode === 'active' && jevResult.answer && percentUsed < criticalThreshold) {
@@ -2088,7 +2088,8 @@ async function main() {
     if (SESSION_ID_ALLOWLIST.test(prerequisiteSessionId)) {
       try {
         const prerequisiteOmcRoot = await resolveOmcStateRoot(directory);
-        if (existsSync(join(prerequisiteOmcRoot, 'state', 'sessions', prerequisiteSessionId, 'prompt-prerequisites-state.json'))) {
+        const { sessionScopedPath: prerequisiteStatePath } = await resolveSessionStatePathsForHook(directory, 'prompt-prerequisites', prerequisiteSessionId, { omcRoot: prerequisiteOmcRoot });
+        if (prerequisiteStatePath && existsSync(prerequisiteStatePath)) {
           const { recordPromptPrerequisiteProgressOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'prompt-prerequisites.mjs')).href);
           await recordPromptPrerequisiteProgressOnSuccess({ omcRoot: prerequisiteOmcRoot, directory, sessionId: prerequisiteSessionId, toolName, toolInput });
         }

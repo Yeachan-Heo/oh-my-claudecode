@@ -543,8 +543,15 @@ const MANUAL_VALUES: ReadonlyMap<string, (value: string) => ManualVerdict> = new
       return number > 0 ? 'on' : 'off';
     },
   ],
-  // background-limit.mjs backgroundTaskLimit: a whole number from 1 to the largest limit; any other value is ignored.
-  ['OMC_MAX_BACKGROUND_TASKS', (value) => (/^[1-9]\d*$/.test(value) && Number(value) <= BACKGROUND_LIMIT_MAX ? 'on' : 'custom')],
+  // background-limit.mjs backgroundTaskLimit: a whole number from 1 to the largest limit; an empty value is unset, so the config files decide
+  // (depends); any other value is ignored.
+  [
+    'OMC_MAX_BACKGROUND_TASKS',
+    (value) => {
+      if (value === '') return 'depends';
+      return /^[1-9]\d*$/.test(value) && Number(value) <= BACKGROUND_LIMIT_MAX ? 'on' : 'custom';
+    },
+  ],
   // bash-intercept.mjs bashInterceptRules: a list with at least one rule name turns the intercept on; a name that is not a rule is ignored.
   ['OMC_BASH_INTERCEPT', (value) => (bashInterceptRules({ OMC_BASH_INTERCEPT: value }).rules.size > 0 ? 'on' : 'custom')],
   // media-letta.mjs videoProviderSwitch: trimmed; empty is unset; `letta` is on; any other value is rejected.
@@ -556,8 +563,8 @@ const MANUAL_VALUES: ReadonlyMap<string, (value: string) => ManualVerdict> = new
       return trimmed === 'letta' ? 'on' : 'custom';
     },
   ],
-  // alias-resolver.ts isWarningOptedOut: exactly 1 hides the warnings.
-  ['OMC_ALIAS_WARNINGS_DISABLED', (value) => (value === '1' ? 'on' : 'custom')],
+  // alias-resolver.ts isWarningOptedOut: exactly 1 hides the warnings; an empty value does not, so the warnings stay shown (off).
+  ['OMC_ALIAS_WARNINGS_DISABLED', (value) => (value === '1' ? 'on' : value === '' ? 'off' : 'custom')],
   // spend-admission.mjs positiveInteger: trimmed digits up to 15 digits; a number above 0 is the ceiling; any other value is rejected.
   [
     'OMC_SPEND_CEILING_TOKENS',

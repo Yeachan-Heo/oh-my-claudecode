@@ -509,7 +509,7 @@ Without its variable, `learner-extraction` and `simplifier-trigger` do not wait 
 | 1.5 to < 2.5 | `aging` | `[OMC WARNING]` |
 | 2.5 to 3 | `stale` | `[OMC CRITICAL]` |
 
-- Jev changes the level only below the critical threshold (default 90%). At or above it the hook always emits `[OMC CRITICAL]` and asks for `/compact`, whatever Jev answers, subject to the usual warning cooldown.
+- Jev changes the level only below the critical threshold (default 90%). At or above it the hook always emits `[OMC CRITICAL]`, whatever Jev answers, subject to the usual warning cooldown. The message asks the agent to keep tool output minimal, avoid agent fan-out, save work state to `.omc/notepad.md` or `.omc/state`, and keep working, without stopping or asking the user to run `/compact`.
 - With `OMC_JEV_CRITICAL_THRESHOLD_ONLY=1` (off by default) critical is reserved for the critical threshold: below it a `stale` answer gives `[OMC WARNING]` and writes a warning cooldown, which never suppresses a critical message that follows, and at or above it the hook does not wait for Jev, because Jev cannot change the action there. Unset or any other value keeps the behavior above.
 - A `fresh` or `recent` answer removes the warning in the 70 to 90% band, so in active mode that band shows a message only for `aging` and `stale` answers.
 - A score outside 0-3, a non-numeric score, or an answer of another type is ignored and the heuristic action stays, even when that answer carries a `choice`. In a score answer, a string `choice` that names one of the four labels, matched case-insensitively, takes precedence over the score.

@@ -13,7 +13,7 @@
  * worker changes.
  */
 
-import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
@@ -87,6 +87,8 @@ interface WorktreeRootAgentsBackup {
   worktreePath: string;
   hadOriginal: boolean;
   originalContent?: string;
+  /** Target of a symlinked AGENTS.md, recorded by the first install. Restored as a link, even when the target is missing. */
+  originalLink?: string;
   installedContent: string;
   installedAt: string;
 }
@@ -424,12 +426,16 @@ export function installWorktreeRootAgents(
     throw error;
   }
 
+  const originalLink = !previous && lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()
+    ? readlinkSync(agentsPath)
+    : undefined;
   const backup: WorktreeRootAgentsBackup = previous
     ? { ...previous, worktreePath, installedContent: overlayContent, installedAt: new Date().toISOString() }
     : {
       worktreePath,
       hadOriginal: currentContent !== undefined,
       ...(currentContent !== undefined ? { originalContent: currentContent } : {}),
+      ...(originalLink !== undefined ? { originalLink } : {}),
       installedContent: overlayContent,
       installedAt: new Date().toISOString(),
     };
@@ -443,7 +449,8 @@ export function installWorktreeRootAgents(
 /**
  * Restore or remove a managed worktree-root AGENTS.md when it is still unchanged.
  * If a worker edited AGENTS.md, leave it and report agents_dirty so cleanup can
- * preserve the worktree instead of overwriting user changes.
+ * preserve the worktree instead of overwriting user changes. A link is kept only
+ * while it still points at the original target; any other link is agents_dirty.
  */
 export function restoreWorktreeRootAgents(
   teamName: string,
@@ -468,17 +475,37 @@ export function restoreWorktreeRootAgents(
 
   const agentsPath = join(resolvedWorktreePath, 'AGENTS.md');
   validateResolvedPath(agentsPath, resolvedWorktreePath);
-  const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
+  // lstat before any branch: a link is judged by its own target and is never read through or replaced.
+  const agentsStat = lstatSync(agentsPath, { throwIfNoEntry: false });
+  const linkTarget = agentsStat?.isSymbolicLink() ? readlinkSync(agentsPath) : undefined;
+  if (linkTarget !== undefined && linkTarget !== backup.originalLink) {
+    return { restored: false, reason: 'agents_dirty' };
+  }
+  const currentContent = agentsStat && linkTarget === undefined ? readFileSync(agentsPath, 'utf-8') : undefined;
 
   const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? '');
   if (currentContent !== undefined && currentContent !== backup.installedContent && !isPartialInstallOriginal) {
     return { restored: false, reason: 'agents_dirty' };
   }
 
-  if (backup.hadOriginal) {
-    writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
-  } else if (existsSync(agentsPath)) {
-    unlinkSync(agentsPath);
+  // A link that still points at the original target, left by an interrupted install, is kept and never written through.
+  if (linkTarget === undefined) {
+    if (backup.originalLink !== undefined) {
+      if (agentsStat) unlinkSync(agentsPath);
+      try {
+        symlinkSync(backup.originalLink, agentsPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code ?? 'unknown';
+        process.stderr.write(`[omc] warning: could not recreate worktree AGENTS.md link to ${backup.originalLink}: ${code}\n`);
+        // No permission to create links (e.g. Windows): restore the content as a plain file instead.
+        if (backup.hadOriginal) writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
+      }
+    } else if (backup.hadOriginal) {
+      // Content already equal to the original needs no write.
+      if (!isPartialInstallOriginal) writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
+    } else if (agentsStat) {
+      unlinkSync(agentsPath);
+    }
   }
 
   try {
