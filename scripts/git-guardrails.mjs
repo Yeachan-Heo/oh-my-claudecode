@@ -1395,7 +1395,7 @@ function scanLabel(tokens, from, inherited = new Map()) {
       (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j), assigned) : null) ??
       parsedDestructiveLabel(word, undefined, assigned) ??
       (attached === null ? null : textLabel(attached, undefined, assigned));
-    if (label) return label;
+    if (label && !isSkipped(label)) return label;
   }
   return null;
 }
@@ -1803,7 +1803,7 @@ function excludesPath(pathspec) {
 }
 
 // The labels dev does not know. The second detector (parsedDestructiveLabel) leaves them out of the line it reads when the first detector found
-// only such labels: it reads the rest of the line, so git checkout -f . still gives the checkout label. skipNewLabels is set only for that reading.
+// only such labels: it reads the rest of the line, so git checkout -f . still gives the checkout label.
 const NEW_LABELS = new Set([
   LABELS.checkoutForce,
   LABELS.switchForce,
@@ -1812,9 +1812,12 @@ const NEW_LABELS = new Set([
   LABELS.worktreeForce,
   LABELS.branchOverwrite,
 ]);
-let skipNewLabels = false;
+// The labels whose snapshot, if any, holds no copy of the work tree the line runs in. A line with only these may still discard that tree.
+const NO_TREE_COPY_LABELS = new Set([LABELS.push, LABELS.forceDelete, LABELS.stashRemove, LABELS.worktreeForce, LABELS.branchOverwrite]);
+// The labels that the current reading of the second detector passes over.
+let skippedLabels = new Set();
 function isSkipped(label) {
-  return skipNewLabels && NEW_LABELS.has(label);
+  return skippedLabels.has(label);
 }
 
 // topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
@@ -2079,19 +2082,26 @@ export function destructiveCommandTargets(command, cwd) {
     // Only the targets of the command line's own commands decide: a target of a fedTexts command never stops the second detector.
     const ownKnown = targets.some((target) => !fromFed.has(target) && !NEW_LABELS.has(target.label));
     if (oversized && (fedOversized || !ownKnown)) return [...targets, { label: OVERSIZED_LABEL, dir: location.dir, gitArgs: null, targetUncertain: true }];
-    // The second detector reads the command line as text, and only when the splitter found no target of a label dev knows: it gives one target, the first label it finds.
-    // With targets of new labels it reads the line without those labels.
-    if (!ownKnown) {
+    // The second detector reads the command line as text and gives one target, the first label it finds that is not skipped.
+    const addParsedTarget = (skipped) => {
       activeBudget = freshBudget();
-      const previousSkip = skipNewLabels;
-      skipNewLabels = targets.length > 0;
+      const previousSkip = skippedLabels;
+      skippedLabels = skipped;
       let label;
       try {
         label = parsedDestructiveLabel(command, new Set(), assigned, true);
       } finally {
-        skipNewLabels = previousSkip;
+        skippedLabels = previousSkip;
       }
       if (label) targets.push({ label, dir: cwd, gitArgs: null, targetUncertain: true });
+      return label !== null;
+    };
+    // It runs when the splitter found no target of a label dev knows. With targets of new labels it reads the line without those labels.
+    if (!ownKnown) addParsedTarget(targets.length > 0 ? NEW_LABELS : new Set());
+    // A push or a branch deletion must not hide a command that discards the work tree: `git push; git reset --hard>/dev/null`. The line is read again
+    // without the labels found so far, until a target copies the tree or nothing is left. Each reading finds a new label, so the loop ends.
+    while (targets.length > 0 && targets.every((target) => NO_TREE_COPY_LABELS.has(target.label))) {
+      if (!addParsedTarget(new Set(targets.map((target) => target.label)))) break;
     }
     return targets;
   } finally {
@@ -3326,7 +3336,7 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
     const own = ownAssigned(subcommand, assigned);
     for (const words of expandGitAliases(subcommand, own)) {
       const label = destructiveLabel(words, own, topLevel && words === subcommand);
-      if (label) return label;
+      if (label && !isSkipped(label)) return label;
       const nestedCommand = shellCommand(words);
       if (nestedCommand !== null) {
         // The text of an alias is read through aliasTextLabel, which counts the depth of the chain.
