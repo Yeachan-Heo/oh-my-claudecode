@@ -59,8 +59,8 @@ function writeState(path: string, state: Record<string, unknown>): void {
   writeFileSync(path, JSON.stringify({ active: true, ...state }));
 }
 
-function clearRalph(workingDirectory: string, sessionId = SESSION) {
-  return stateClearTool.handler({ mode: 'ralph', session_id: sessionId, workingDirectory });
+function clearRalph(workingDirectory?: string, sessionId = SESSION) {
+  return stateClearTool.handler({ mode: 'ralph', session_id: sessionId, ...(workingDirectory ? { workingDirectory } : {}) });
 }
 
 // Runs the git guardrail hook the way the agent does: a Bash payload on stdin, with the session and the directory of the command.
@@ -114,6 +114,17 @@ describe('state_clear of ralph state named at another repository', () => {
     writeState(repoStatePath(), { session_id: SESSION, project_path: repo });
 
     const result = await clearRalph(repo);
+
+    expect(result.isError).toBeFalsy();
+    expect(existsSync(repoStatePath())).toBe(false);
+    expect(existsSync(homeStatePath())).toBe(false);
+  });
+
+  it('#5589: clears the project_path root without an explicit workingDirectory', async () => {
+    writeState(homeStatePath(), { session_id: SESSION, project_path: repo });
+    writeState(repoStatePath(), { session_id: SESSION, project_path: repo });
+
+    const result = await clearRalph();
 
     expect(result.isError).toBeFalsy();
     expect(existsSync(repoStatePath())).toBe(false);

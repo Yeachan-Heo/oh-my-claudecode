@@ -98,7 +98,7 @@ describe('omc ralph verify closeout gate', () => {
     expect(output).toContain('closeout recorded');
   });
 
-  it('keeps the sibling ralph state active until post-deslop verification succeeds', () => {
+  it('deactivates the sibling ralph state when the closeout is recorded', () => {
     const directory = workspace();
     writePrd(directory, [{ passes: true, architectVerified: true }]);
     const statePath = join(directory, '.omc', 'state', 'sessions', SESSION, 'ralph-state.json');
@@ -107,18 +107,20 @@ describe('omc ralph verify closeout gate', () => {
 
     const recorded = capture(() => ralphCloseout({ session: SESSION, deslop: 'completed' }, directory, verifiedAt));
     expect(recorded.code).toBe(0);
-    expect(JSON.parse(readFileSync(statePath, 'utf8')).active).toBe(true);
-
-    const verified = capture(() => ralphVerify({ session: SESSION }, directory, verifiedAt));
-    expect(verified.code).toBe(0);
 
     const state = JSON.parse(readFileSync(statePath, 'utf8'));
     expect(state.active).toBe(false);
     expect(state.completed_at).toBe('2026-01-02T03:04:05.000Z');
     expect(state.iteration).toBe(3);
+
+    const verified = capture(() => ralphVerify({ session: SESSION }, directory, new Date('2026-01-02T04:05:06.000Z')));
+    expect(verified.code).toBe(0);
+    const afterVerify = JSON.parse(readFileSync(statePath, 'utf8'));
+    expect(afterVerify.active).toBe(false);
+    expect(afterVerify.completed_at).toBe('2026-01-02T03:04:05.000Z');
   });
 
-  it('keeps the sibling ralph state active when post-deslop verification fails', () => {
+  it('leaves the closed-out sibling ralph state inactive when post-deslop verification fails', () => {
     const directory = workspace();
     writePrd(directory, [{ passes: true, architectVerified: true }]);
     const statePath = join(directory, '.omc', 'state', 'sessions', SESSION, 'ralph-state.json');
@@ -133,7 +135,7 @@ describe('omc ralph verify closeout gate', () => {
 
     const verified = capture(() => ralphVerify({ session: SESSION }, directory, new Date()));
     expect(verified.code).toBe(1);
-    expect(JSON.parse(readFileSync(statePath, 'utf8')).active).toBe(true);
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).active).toBe(false);
   });
 
   it('deactivates the sibling ralph state after a successful verify without a baseline in json mode', () => {
@@ -149,13 +151,15 @@ describe('omc ralph verify closeout gate', () => {
     expect(JSON.parse(readFileSync(statePath, 'utf8')).active).toBe(false);
   });
 
-  it('keeps the sibling ralph state active when no feedback command ran', () => {
+  it('keeps an active sibling ralph state when no feedback command ran', () => {
     const directory = workspace();
     writePrd(directory, [{ passes: true, architectVerified: true }]);
     const statePath = join(directory, '.omc', 'state', 'sessions', SESSION, 'ralph-state.json');
     const prdPath = join(directory, '.omc', 'state', 'sessions', SESSION, 'prd.json');
     writeFileSync(statePath, JSON.stringify({ active: true, session_id: SESSION, iteration: 3 }, null, 2));
     capture(() => ralphCloseout({ session: SESSION, deslop: 'completed' }, directory, new Date()));
+    // Simulate a closeout recorded without releasing the state, as an older record may be.
+    writeFileSync(statePath, JSON.stringify({ active: true, session_id: SESSION, iteration: 3 }, null, 2));
 
     for (const feedbackCommands of [['omc-no-such-bin-xyz'], []]) {
       const prd = JSON.parse(readFileSync(prdPath, 'utf8'));

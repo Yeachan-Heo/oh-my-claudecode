@@ -698,6 +698,9 @@ export function ralphCloseout(
     return 1;
   }
   const written = writeCloseout(path, { sessionId, deslop: options.deslop, criteriaRevision }, now);
+  // The closeout record ends the run: the sibling session-scoped ralph state is marked inactive so a guard that resolves
+  // state under the repository root does not keep blocking after a session whose cwd is elsewhere closes out.
+  if (written) deactivateRalphStateForCloseout(stateRoot, sessionId, now);
   if (options.json) {
     console.log(JSON.stringify({ sessionId, written, path, criteriaRevision, deslop: options.deslop }));
   } else if (written) {
