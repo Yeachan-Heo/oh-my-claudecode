@@ -40123,8 +40123,8 @@ function tmuxCall(socket, server, command) {
 }
 function listPanesAt(socket, withServer2) {
   try {
-    const format3 = (withServer2 ? "#{pid}:#{start_time} " : "") + "#{session_name}:#{window_index}.#{pane_index} #{pane_id} #{pane_active} #{window_name} #{pane_title}";
-    const result = tmuxExec(onSocket(socket, ["list-panes", "-a", "-F", format3]), {
+    const format4 = (withServer2 ? "#{pid}:#{start_time} " : "") + "#{session_name}:#{window_index}.#{pane_index} #{pane_id} #{pane_active} #{window_name} #{pane_title}";
+    const result = tmuxExec(onSocket(socket, ["list-panes", "-a", "-F", format4]), {
       stripTmux: true,
       timeout: 5e3
     });
@@ -60321,7 +60321,7 @@ var require_vocab = __commonJS({
 var require_env = __commonJS({
   "scripts/provider/lib/env.cjs"(exports2, module2) {
     "use strict";
-    var { isAbsolute: isAbsolute95, join: join504, normalize: normalize18, parse: parse18 } = require("node:path");
+    var { isAbsolute: isAbsolute95, join: join504, normalize: normalize18, parse: parse19 } = require("node:path");
     var { ADVISOR_EVENTS } = require_vocab();
     var CREDENTIAL_ENV = Object.freeze(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
     var MARKER_ENV = Object.freeze(["OMC_PROVIDER", "OMC_PROVIDER_SETTINGS_FILE"]);
@@ -60533,7 +60533,7 @@ var require_env = __commonJS({
     }
     function withoutTrailingSeparator(dir) {
       const normal = normalize18(dir);
-      const root = parse18(normal).root;
+      const root = parse19(normal).root;
       return normal.length > root.length && /[\\/]$/.test(normal) ? normal.slice(0, -1) : normal;
     }
     function claudeConfigDirEnvOf(env2, home) {
@@ -71278,7 +71278,7 @@ function findForwardCycle(nodeIds, adjacency) {
   const visited = /* @__PURE__ */ new Set();
   const active3 = /* @__PURE__ */ new Set();
   const stack = [];
-  const visit3 = (nodeId) => {
+  const visit4 = (nodeId) => {
     if (active3.has(nodeId)) {
       const start = stack.indexOf(nodeId);
       return [...stack.slice(start), nodeId];
@@ -71288,7 +71288,7 @@ function findForwardCycle(nodeIds, adjacency) {
     active3.add(nodeId);
     stack.push(nodeId);
     for (const target2 of adjacency.get(nodeId) ?? []) {
-      const cycle = visit3(target2);
+      const cycle = visit4(target2);
       if (cycle) return cycle;
     }
     stack.pop();
@@ -71296,7 +71296,7 @@ function findForwardCycle(nodeIds, adjacency) {
     return void 0;
   };
   for (const nodeId of nodeIds) {
-    const cycle = visit3(nodeId);
+    const cycle = visit4(nodeId);
     if (cycle) return cycle;
   }
   return void 0;
@@ -73621,9 +73621,9 @@ function displayValue2(value) {
     return `<${typeof value}>`;
   }
 }
-function parseSchedulerInput(parse18, input, what) {
+function parseSchedulerInput(parse19, input, what) {
   try {
-    return parse18(input);
+    return parse19(input);
   } catch (error2) {
     fail5(
       "invalid_input",
@@ -104328,7 +104328,7 @@ var require_visit = __commonJS({
     var BREAK = /* @__PURE__ */ Symbol("break visit");
     var SKIP = /* @__PURE__ */ Symbol("skip children");
     var REMOVE = /* @__PURE__ */ Symbol("remove node");
-    function visit3(node, visitor) {
+    function visit4(node, visitor) {
       const visitor_ = initVisitor(visitor);
       if (identity2.isDocument(node)) {
         const cd = visit_(null, node.contents, visitor_, Object.freeze([node]));
@@ -104337,9 +104337,9 @@ var require_visit = __commonJS({
       } else
         visit_(null, node, visitor_, Object.freeze([]));
     }
-    visit3.BREAK = BREAK;
-    visit3.SKIP = SKIP;
-    visit3.REMOVE = REMOVE;
+    visit4.BREAK = BREAK;
+    visit4.SKIP = SKIP;
+    visit4.REMOVE = REMOVE;
     function visit_(key, node, visitor, path29) {
       const ctrl = callVisitor(key, node, visitor, path29);
       if (identity2.isNode(ctrl) || identity2.isPair(ctrl)) {
@@ -104473,7 +104473,7 @@ var require_visit = __commonJS({
         throw new Error(`Cannot replace node with ${pt} parent`);
       }
     }
-    exports2.visit = visit3;
+    exports2.visit = visit4;
     exports2.visitAsync = visitAsync;
   }
 });
@@ -104483,7 +104483,7 @@ var require_directives = __commonJS({
   "node_modules/yaml/dist/doc/directives.js"(exports2) {
     "use strict";
     var identity2 = require_identity();
-    var visit3 = require_visit();
+    var visit4 = require_visit();
     var escapeChars = {
       "!": "%21",
       ",": "%2C",
@@ -104627,7 +104627,7 @@ var require_directives = __commonJS({
         let tagNames;
         if (doc && tagEntries.length > 0 && identity2.isNode(doc.contents)) {
           const tags = {};
-          visit3.visit(doc.contents, (_key, node) => {
+          visit4.visit(doc.contents, (_key, node) => {
             if (identity2.isNode(node) && node.tag)
               tags[node.tag] = true;
           });
@@ -104654,7 +104654,7 @@ var require_anchors = __commonJS({
   "node_modules/yaml/dist/doc/anchors.js"(exports2) {
     "use strict";
     var identity2 = require_identity();
-    var visit3 = require_visit();
+    var visit4 = require_visit();
     function anchorIsValid(anchor) {
       if (/[\x00-\x19\s,[\]{}]/.test(anchor)) {
         const sa = JSON.stringify(anchor);
@@ -104665,7 +104665,7 @@ var require_anchors = __commonJS({
     }
     function anchorNames(root) {
       const anchors = /* @__PURE__ */ new Set();
-      visit3.visit(root, {
+      visit4.visit(root, {
         Value(_key, node) {
           if (node.anchor)
             anchors.add(node.anchor);
@@ -104845,7 +104845,7 @@ var require_Alias = __commonJS({
   "node_modules/yaml/dist/nodes/Alias.js"(exports2) {
     "use strict";
     var anchors = require_anchors();
-    var visit3 = require_visit();
+    var visit4 = require_visit();
     var identity2 = require_identity();
     var Node2 = require_Node();
     var toJS = require_toJS();
@@ -104871,7 +104871,7 @@ var require_Alias = __commonJS({
           nodes = ctx.aliasResolveCache;
         } else {
           nodes = [];
-          visit3.visit(doc, {
+          visit4.visit(doc, {
             Node: (_key, node) => {
               if (identity2.isAlias(node) || identity2.hasAnchor(node))
                 nodes.push(node);
@@ -106605,14 +106605,14 @@ var require_bool = __commonJS({
 var require_stringifyNumber = __commonJS({
   "node_modules/yaml/dist/stringify/stringifyNumber.js"(exports2) {
     "use strict";
-    function stringifyNumber({ format: format3, minFractionDigits, tag, value }) {
+    function stringifyNumber({ format: format4, minFractionDigits, tag, value }) {
       if (typeof value === "bigint")
         return String(value);
       const num2 = typeof value === "number" ? value : Number(value);
       if (!isFinite(num2))
         return isNaN(num2) ? ".nan" : num2 < 0 ? "-.inf" : ".inf";
       let n = Object.is(value, -0) ? "-0" : JSON.stringify(value);
-      if (!format3 && minFractionDigits && (!tag || tag === "tag:yaml.org,2002:float") && /^-?\d/.test(n) && !n.includes("e")) {
+      if (!format4 && minFractionDigits && (!tag || tag === "tag:yaml.org,2002:float") && /^-?\d/.test(n) && !n.includes("e")) {
         let i = n.indexOf(".");
         if (i < 0) {
           i = n.length;
@@ -109793,15 +109793,15 @@ var require_cst_visit = __commonJS({
     var BREAK = /* @__PURE__ */ Symbol("break visit");
     var SKIP = /* @__PURE__ */ Symbol("skip children");
     var REMOVE = /* @__PURE__ */ Symbol("remove item");
-    function visit3(cst, visitor) {
+    function visit4(cst, visitor) {
       if ("type" in cst && cst.type === "document")
         cst = { start: cst.start, value: cst.value };
       _visit(Object.freeze([]), cst, visitor);
     }
-    visit3.BREAK = BREAK;
-    visit3.SKIP = SKIP;
-    visit3.REMOVE = REMOVE;
-    visit3.itemAtPath = (cst, path29) => {
+    visit4.BREAK = BREAK;
+    visit4.SKIP = SKIP;
+    visit4.REMOVE = REMOVE;
+    visit4.itemAtPath = (cst, path29) => {
       let item = cst;
       for (const [field, index] of path29) {
         const tok = item?.[field];
@@ -109812,8 +109812,8 @@ var require_cst_visit = __commonJS({
       }
       return item;
     };
-    visit3.parentCollection = (cst, path29) => {
-      const parent = visit3.itemAtPath(cst, path29.slice(0, -1));
+    visit4.parentCollection = (cst, path29) => {
+      const parent = visit4.itemAtPath(cst, path29.slice(0, -1));
       const field = path29[path29.length - 1][0];
       const coll = parent?.[field];
       if (coll && "items" in coll)
@@ -109844,7 +109844,7 @@ var require_cst_visit = __commonJS({
       }
       return typeof ctrl === "function" ? ctrl(item, path29) : ctrl;
     }
-    exports2.visit = visit3;
+    exports2.visit = visit4;
   }
 });
 
@@ -111493,7 +111493,7 @@ var require_public_api = __commonJS({
       }
       return doc;
     }
-    function parse18(src, reviver, options) {
+    function parse19(src, reviver, options) {
       let _reviver = void 0;
       if (typeof reviver === "function") {
         _reviver = reviver;
@@ -111534,7 +111534,7 @@ var require_public_api = __commonJS({
         return value.toString(options);
       return new Document.Document(value, _replacer, options).toString(options);
     }
-    exports2.parse = parse18;
+    exports2.parse = parse19;
     exports2.parseAllDocuments = parseAllDocuments;
     exports2.parseDocument = parseDocument7;
     exports2.stringify = stringify2;
@@ -111560,7 +111560,7 @@ var require_dist = __commonJS({
     var lineCounter = require_line_counter();
     var parser = require_parser();
     var publicApi = require_public_api();
-    var visit3 = require_visit();
+    var visit4 = require_visit();
     exports2.Composer = composer.Composer;
     exports2.Document = Document.Document;
     exports2.Schema = Schema.Schema;
@@ -111588,8 +111588,8 @@ var require_dist = __commonJS({
     exports2.parseAllDocuments = publicApi.parseAllDocuments;
     exports2.parseDocument = publicApi.parseDocument;
     exports2.stringify = publicApi.stringify;
-    exports2.visit = visit3.visit;
-    exports2.visitAsync = visit3.visitAsync;
+    exports2.visit = visit4.visit;
+    exports2.visitAsync = visit4.visitAsync;
   }
 });
 
@@ -112671,6 +112671,1457 @@ var init_edit = __esm({
   }
 });
 
+// node_modules/jsonc-parser/lib/esm/impl/scanner.js
+function createScanner(text18, ignoreTrivia = false) {
+  const len = text18.length;
+  let pos = 0, value = "", tokenOffset = 0, token = 16, lineNumber = 0, lineStartOffset = 0, tokenLineStartOffset = 0, prevTokenLineStartOffset = 0, scanError = 0;
+  function scanHexDigits(count2, exact) {
+    let digits = 0;
+    let value2 = 0;
+    while (digits < count2 || !exact) {
+      let ch = text18.charCodeAt(pos);
+      if (ch >= 48 && ch <= 57) {
+        value2 = value2 * 16 + ch - 48;
+      } else if (ch >= 65 && ch <= 70) {
+        value2 = value2 * 16 + ch - 65 + 10;
+      } else if (ch >= 97 && ch <= 102) {
+        value2 = value2 * 16 + ch - 97 + 10;
+      } else {
+        break;
+      }
+      pos++;
+      digits++;
+    }
+    if (digits < count2) {
+      value2 = -1;
+    }
+    return value2;
+  }
+  function setPosition(newPosition) {
+    pos = newPosition;
+    value = "";
+    tokenOffset = 0;
+    token = 16;
+    scanError = 0;
+  }
+  function scanNumber() {
+    let start = pos;
+    if (text18.charCodeAt(pos) === 48) {
+      pos++;
+    } else {
+      pos++;
+      while (pos < text18.length && isDigit(text18.charCodeAt(pos))) {
+        pos++;
+      }
+    }
+    if (pos < text18.length && text18.charCodeAt(pos) === 46) {
+      pos++;
+      if (pos < text18.length && isDigit(text18.charCodeAt(pos))) {
+        pos++;
+        while (pos < text18.length && isDigit(text18.charCodeAt(pos))) {
+          pos++;
+        }
+      } else {
+        scanError = 3;
+        return text18.substring(start, pos);
+      }
+    }
+    let end = pos;
+    if (pos < text18.length && (text18.charCodeAt(pos) === 69 || text18.charCodeAt(pos) === 101)) {
+      pos++;
+      if (pos < text18.length && text18.charCodeAt(pos) === 43 || text18.charCodeAt(pos) === 45) {
+        pos++;
+      }
+      if (pos < text18.length && isDigit(text18.charCodeAt(pos))) {
+        pos++;
+        while (pos < text18.length && isDigit(text18.charCodeAt(pos))) {
+          pos++;
+        }
+        end = pos;
+      } else {
+        scanError = 3;
+      }
+    }
+    return text18.substring(start, end);
+  }
+  function scanString() {
+    let result = "", start = pos;
+    while (true) {
+      if (pos >= len) {
+        result += text18.substring(start, pos);
+        scanError = 2;
+        break;
+      }
+      const ch = text18.charCodeAt(pos);
+      if (ch === 34) {
+        result += text18.substring(start, pos);
+        pos++;
+        break;
+      }
+      if (ch === 92) {
+        result += text18.substring(start, pos);
+        pos++;
+        if (pos >= len) {
+          scanError = 2;
+          break;
+        }
+        const ch2 = text18.charCodeAt(pos++);
+        switch (ch2) {
+          case 34:
+            result += '"';
+            break;
+          case 92:
+            result += "\\";
+            break;
+          case 47:
+            result += "/";
+            break;
+          case 98:
+            result += "\b";
+            break;
+          case 102:
+            result += "\f";
+            break;
+          case 110:
+            result += "\n";
+            break;
+          case 114:
+            result += "\r";
+            break;
+          case 116:
+            result += "	";
+            break;
+          case 117:
+            const ch3 = scanHexDigits(4, true);
+            if (ch3 >= 0) {
+              result += String.fromCharCode(ch3);
+            } else {
+              scanError = 4;
+            }
+            break;
+          default:
+            scanError = 5;
+        }
+        start = pos;
+        continue;
+      }
+      if (ch >= 0 && ch <= 31) {
+        if (isLineBreak(ch)) {
+          result += text18.substring(start, pos);
+          scanError = 2;
+          break;
+        } else {
+          scanError = 6;
+        }
+      }
+      pos++;
+    }
+    return result;
+  }
+  function scanNext() {
+    value = "";
+    scanError = 0;
+    tokenOffset = pos;
+    lineStartOffset = lineNumber;
+    prevTokenLineStartOffset = tokenLineStartOffset;
+    if (pos >= len) {
+      tokenOffset = len;
+      return token = 17;
+    }
+    let code2 = text18.charCodeAt(pos);
+    if (isWhiteSpace(code2)) {
+      do {
+        pos++;
+        value += String.fromCharCode(code2);
+        code2 = text18.charCodeAt(pos);
+      } while (isWhiteSpace(code2));
+      return token = 15;
+    }
+    if (isLineBreak(code2)) {
+      pos++;
+      value += String.fromCharCode(code2);
+      if (code2 === 13 && text18.charCodeAt(pos) === 10) {
+        pos++;
+        value += "\n";
+      }
+      lineNumber++;
+      tokenLineStartOffset = pos;
+      return token = 14;
+    }
+    switch (code2) {
+      // tokens: []{}:,
+      case 123:
+        pos++;
+        return token = 1;
+      case 125:
+        pos++;
+        return token = 2;
+      case 91:
+        pos++;
+        return token = 3;
+      case 93:
+        pos++;
+        return token = 4;
+      case 58:
+        pos++;
+        return token = 6;
+      case 44:
+        pos++;
+        return token = 5;
+      // strings
+      case 34:
+        pos++;
+        value = scanString();
+        return token = 10;
+      // comments
+      case 47:
+        const start = pos - 1;
+        if (text18.charCodeAt(pos + 1) === 47) {
+          pos += 2;
+          while (pos < len) {
+            if (isLineBreak(text18.charCodeAt(pos))) {
+              break;
+            }
+            pos++;
+          }
+          value = text18.substring(start, pos);
+          return token = 12;
+        }
+        if (text18.charCodeAt(pos + 1) === 42) {
+          pos += 2;
+          const safeLength = len - 1;
+          let commentClosed = false;
+          while (pos < safeLength) {
+            const ch = text18.charCodeAt(pos);
+            if (ch === 42 && text18.charCodeAt(pos + 1) === 47) {
+              pos += 2;
+              commentClosed = true;
+              break;
+            }
+            pos++;
+            if (isLineBreak(ch)) {
+              if (ch === 13 && text18.charCodeAt(pos) === 10) {
+                pos++;
+              }
+              lineNumber++;
+              tokenLineStartOffset = pos;
+            }
+          }
+          if (!commentClosed) {
+            pos++;
+            scanError = 1;
+          }
+          value = text18.substring(start, pos);
+          return token = 13;
+        }
+        value += String.fromCharCode(code2);
+        pos++;
+        return token = 16;
+      // numbers
+      case 45:
+        value += String.fromCharCode(code2);
+        pos++;
+        if (pos === len || !isDigit(text18.charCodeAt(pos))) {
+          return token = 16;
+        }
+      // found a minus, followed by a number so
+      // we fall through to proceed with scanning
+      // numbers
+      case 48:
+      case 49:
+      case 50:
+      case 51:
+      case 52:
+      case 53:
+      case 54:
+      case 55:
+      case 56:
+      case 57:
+        value += scanNumber();
+        return token = 11;
+      // literals and unknown symbols
+      default:
+        while (pos < len && isUnknownContentCharacter(code2)) {
+          pos++;
+          code2 = text18.charCodeAt(pos);
+        }
+        if (tokenOffset !== pos) {
+          value = text18.substring(tokenOffset, pos);
+          switch (value) {
+            case "true":
+              return token = 8;
+            case "false":
+              return token = 9;
+            case "null":
+              return token = 7;
+          }
+          return token = 16;
+        }
+        value += String.fromCharCode(code2);
+        pos++;
+        return token = 16;
+    }
+  }
+  function isUnknownContentCharacter(code2) {
+    if (isWhiteSpace(code2) || isLineBreak(code2)) {
+      return false;
+    }
+    switch (code2) {
+      case 125:
+      case 93:
+      case 123:
+      case 91:
+      case 34:
+      case 58:
+      case 44:
+      case 47:
+        return false;
+    }
+    return true;
+  }
+  function scanNextNonTrivia() {
+    let result;
+    do {
+      result = scanNext();
+    } while (result >= 12 && result <= 15);
+    return result;
+  }
+  return {
+    setPosition,
+    getPosition: () => pos,
+    scan: ignoreTrivia ? scanNextNonTrivia : scanNext,
+    getToken: () => token,
+    getTokenValue: () => value,
+    getTokenOffset: () => tokenOffset,
+    getTokenLength: () => pos - tokenOffset,
+    getTokenStartLine: () => lineStartOffset,
+    getTokenStartCharacter: () => tokenOffset - prevTokenLineStartOffset,
+    getTokenError: () => scanError
+  };
+}
+function isWhiteSpace(ch) {
+  return ch === 32 || ch === 9;
+}
+function isLineBreak(ch) {
+  return ch === 10 || ch === 13;
+}
+function isDigit(ch) {
+  return ch >= 48 && ch <= 57;
+}
+var CharacterCodes;
+var init_scanner = __esm({
+  "node_modules/jsonc-parser/lib/esm/impl/scanner.js"() {
+    "use strict";
+    (function(CharacterCodes2) {
+      CharacterCodes2[CharacterCodes2["lineFeed"] = 10] = "lineFeed";
+      CharacterCodes2[CharacterCodes2["carriageReturn"] = 13] = "carriageReturn";
+      CharacterCodes2[CharacterCodes2["space"] = 32] = "space";
+      CharacterCodes2[CharacterCodes2["_0"] = 48] = "_0";
+      CharacterCodes2[CharacterCodes2["_1"] = 49] = "_1";
+      CharacterCodes2[CharacterCodes2["_2"] = 50] = "_2";
+      CharacterCodes2[CharacterCodes2["_3"] = 51] = "_3";
+      CharacterCodes2[CharacterCodes2["_4"] = 52] = "_4";
+      CharacterCodes2[CharacterCodes2["_5"] = 53] = "_5";
+      CharacterCodes2[CharacterCodes2["_6"] = 54] = "_6";
+      CharacterCodes2[CharacterCodes2["_7"] = 55] = "_7";
+      CharacterCodes2[CharacterCodes2["_8"] = 56] = "_8";
+      CharacterCodes2[CharacterCodes2["_9"] = 57] = "_9";
+      CharacterCodes2[CharacterCodes2["a"] = 97] = "a";
+      CharacterCodes2[CharacterCodes2["b"] = 98] = "b";
+      CharacterCodes2[CharacterCodes2["c"] = 99] = "c";
+      CharacterCodes2[CharacterCodes2["d"] = 100] = "d";
+      CharacterCodes2[CharacterCodes2["e"] = 101] = "e";
+      CharacterCodes2[CharacterCodes2["f"] = 102] = "f";
+      CharacterCodes2[CharacterCodes2["g"] = 103] = "g";
+      CharacterCodes2[CharacterCodes2["h"] = 104] = "h";
+      CharacterCodes2[CharacterCodes2["i"] = 105] = "i";
+      CharacterCodes2[CharacterCodes2["j"] = 106] = "j";
+      CharacterCodes2[CharacterCodes2["k"] = 107] = "k";
+      CharacterCodes2[CharacterCodes2["l"] = 108] = "l";
+      CharacterCodes2[CharacterCodes2["m"] = 109] = "m";
+      CharacterCodes2[CharacterCodes2["n"] = 110] = "n";
+      CharacterCodes2[CharacterCodes2["o"] = 111] = "o";
+      CharacterCodes2[CharacterCodes2["p"] = 112] = "p";
+      CharacterCodes2[CharacterCodes2["q"] = 113] = "q";
+      CharacterCodes2[CharacterCodes2["r"] = 114] = "r";
+      CharacterCodes2[CharacterCodes2["s"] = 115] = "s";
+      CharacterCodes2[CharacterCodes2["t"] = 116] = "t";
+      CharacterCodes2[CharacterCodes2["u"] = 117] = "u";
+      CharacterCodes2[CharacterCodes2["v"] = 118] = "v";
+      CharacterCodes2[CharacterCodes2["w"] = 119] = "w";
+      CharacterCodes2[CharacterCodes2["x"] = 120] = "x";
+      CharacterCodes2[CharacterCodes2["y"] = 121] = "y";
+      CharacterCodes2[CharacterCodes2["z"] = 122] = "z";
+      CharacterCodes2[CharacterCodes2["A"] = 65] = "A";
+      CharacterCodes2[CharacterCodes2["B"] = 66] = "B";
+      CharacterCodes2[CharacterCodes2["C"] = 67] = "C";
+      CharacterCodes2[CharacterCodes2["D"] = 68] = "D";
+      CharacterCodes2[CharacterCodes2["E"] = 69] = "E";
+      CharacterCodes2[CharacterCodes2["F"] = 70] = "F";
+      CharacterCodes2[CharacterCodes2["G"] = 71] = "G";
+      CharacterCodes2[CharacterCodes2["H"] = 72] = "H";
+      CharacterCodes2[CharacterCodes2["I"] = 73] = "I";
+      CharacterCodes2[CharacterCodes2["J"] = 74] = "J";
+      CharacterCodes2[CharacterCodes2["K"] = 75] = "K";
+      CharacterCodes2[CharacterCodes2["L"] = 76] = "L";
+      CharacterCodes2[CharacterCodes2["M"] = 77] = "M";
+      CharacterCodes2[CharacterCodes2["N"] = 78] = "N";
+      CharacterCodes2[CharacterCodes2["O"] = 79] = "O";
+      CharacterCodes2[CharacterCodes2["P"] = 80] = "P";
+      CharacterCodes2[CharacterCodes2["Q"] = 81] = "Q";
+      CharacterCodes2[CharacterCodes2["R"] = 82] = "R";
+      CharacterCodes2[CharacterCodes2["S"] = 83] = "S";
+      CharacterCodes2[CharacterCodes2["T"] = 84] = "T";
+      CharacterCodes2[CharacterCodes2["U"] = 85] = "U";
+      CharacterCodes2[CharacterCodes2["V"] = 86] = "V";
+      CharacterCodes2[CharacterCodes2["W"] = 87] = "W";
+      CharacterCodes2[CharacterCodes2["X"] = 88] = "X";
+      CharacterCodes2[CharacterCodes2["Y"] = 89] = "Y";
+      CharacterCodes2[CharacterCodes2["Z"] = 90] = "Z";
+      CharacterCodes2[CharacterCodes2["asterisk"] = 42] = "asterisk";
+      CharacterCodes2[CharacterCodes2["backslash"] = 92] = "backslash";
+      CharacterCodes2[CharacterCodes2["closeBrace"] = 125] = "closeBrace";
+      CharacterCodes2[CharacterCodes2["closeBracket"] = 93] = "closeBracket";
+      CharacterCodes2[CharacterCodes2["colon"] = 58] = "colon";
+      CharacterCodes2[CharacterCodes2["comma"] = 44] = "comma";
+      CharacterCodes2[CharacterCodes2["dot"] = 46] = "dot";
+      CharacterCodes2[CharacterCodes2["doubleQuote"] = 34] = "doubleQuote";
+      CharacterCodes2[CharacterCodes2["minus"] = 45] = "minus";
+      CharacterCodes2[CharacterCodes2["openBrace"] = 123] = "openBrace";
+      CharacterCodes2[CharacterCodes2["openBracket"] = 91] = "openBracket";
+      CharacterCodes2[CharacterCodes2["plus"] = 43] = "plus";
+      CharacterCodes2[CharacterCodes2["slash"] = 47] = "slash";
+      CharacterCodes2[CharacterCodes2["formFeed"] = 12] = "formFeed";
+      CharacterCodes2[CharacterCodes2["tab"] = 9] = "tab";
+    })(CharacterCodes || (CharacterCodes = {}));
+  }
+});
+
+// node_modules/jsonc-parser/lib/esm/impl/string-intern.js
+var cachedSpaces, maxCachedValues, cachedBreakLinesWithSpaces, supportedEols;
+var init_string_intern = __esm({
+  "node_modules/jsonc-parser/lib/esm/impl/string-intern.js"() {
+    cachedSpaces = new Array(20).fill(0).map((_, index) => {
+      return " ".repeat(index);
+    });
+    maxCachedValues = 200;
+    cachedBreakLinesWithSpaces = {
+      " ": {
+        "\n": new Array(maxCachedValues).fill(0).map((_, index) => {
+          return "\n" + " ".repeat(index);
+        }),
+        "\r": new Array(maxCachedValues).fill(0).map((_, index) => {
+          return "\r" + " ".repeat(index);
+        }),
+        "\r\n": new Array(maxCachedValues).fill(0).map((_, index) => {
+          return "\r\n" + " ".repeat(index);
+        })
+      },
+      "	": {
+        "\n": new Array(maxCachedValues).fill(0).map((_, index) => {
+          return "\n" + "	".repeat(index);
+        }),
+        "\r": new Array(maxCachedValues).fill(0).map((_, index) => {
+          return "\r" + "	".repeat(index);
+        }),
+        "\r\n": new Array(maxCachedValues).fill(0).map((_, index) => {
+          return "\r\n" + "	".repeat(index);
+        })
+      }
+    };
+    supportedEols = ["\n", "\r", "\r\n"];
+  }
+});
+
+// node_modules/jsonc-parser/lib/esm/impl/format.js
+function format(documentText, range, options) {
+  let initialIndentLevel;
+  let formatText2;
+  let formatTextStart;
+  let rangeStart;
+  let rangeEnd;
+  if (range) {
+    rangeStart = range.offset;
+    rangeEnd = rangeStart + range.length;
+    formatTextStart = rangeStart;
+    while (formatTextStart > 0 && !isEOL(documentText, formatTextStart - 1)) {
+      formatTextStart--;
+    }
+    let endOffset = rangeEnd;
+    while (endOffset < documentText.length && !isEOL(documentText, endOffset)) {
+      endOffset++;
+    }
+    formatText2 = documentText.substring(formatTextStart, endOffset);
+    initialIndentLevel = computeIndentLevel(formatText2, options);
+  } else {
+    formatText2 = documentText;
+    initialIndentLevel = 0;
+    formatTextStart = 0;
+    rangeStart = 0;
+    rangeEnd = documentText.length;
+  }
+  const eol = getEOL(options, documentText);
+  const eolFastPathSupported = supportedEols.includes(eol);
+  let numberLineBreaks = 0;
+  let indentLevel = 0;
+  let indentValue;
+  if (options.insertSpaces) {
+    indentValue = cachedSpaces[options.tabSize || 4] ?? repeat(cachedSpaces[1], options.tabSize || 4);
+  } else {
+    indentValue = "	";
+  }
+  const indentType = indentValue === "	" ? "	" : " ";
+  let scanner = createScanner(formatText2, false);
+  let hasError = false;
+  function newLinesAndIndent() {
+    if (numberLineBreaks > 1) {
+      return repeat(eol, numberLineBreaks) + repeat(indentValue, initialIndentLevel + indentLevel);
+    }
+    const amountOfSpaces = indentValue.length * (initialIndentLevel + indentLevel);
+    if (!eolFastPathSupported || amountOfSpaces > cachedBreakLinesWithSpaces[indentType][eol].length) {
+      return eol + repeat(indentValue, initialIndentLevel + indentLevel);
+    }
+    if (amountOfSpaces <= 0) {
+      return eol;
+    }
+    return cachedBreakLinesWithSpaces[indentType][eol][amountOfSpaces];
+  }
+  function scanNext() {
+    let token = scanner.scan();
+    numberLineBreaks = 0;
+    while (token === 15 || token === 14) {
+      if (token === 14 && options.keepLines) {
+        numberLineBreaks += 1;
+      } else if (token === 14) {
+        numberLineBreaks = 1;
+      }
+      token = scanner.scan();
+    }
+    hasError = token === 16 || scanner.getTokenError() !== 0;
+    return token;
+  }
+  const editOperations = [];
+  function addEdit(text18, startOffset2, endOffset) {
+    if (!hasError && (!range || startOffset2 < rangeEnd && endOffset > rangeStart) && documentText.substring(startOffset2, endOffset) !== text18) {
+      editOperations.push({ offset: startOffset2, length: endOffset - startOffset2, content: text18 });
+    }
+  }
+  let firstToken = scanNext();
+  if (options.keepLines && numberLineBreaks > 0) {
+    addEdit(repeat(eol, numberLineBreaks), 0, 0);
+  }
+  if (firstToken !== 17) {
+    let firstTokenStart = scanner.getTokenOffset() + formatTextStart;
+    let initialIndent = indentValue.length * initialIndentLevel < 20 && options.insertSpaces ? cachedSpaces[indentValue.length * initialIndentLevel] : repeat(indentValue, initialIndentLevel);
+    addEdit(initialIndent, formatTextStart, firstTokenStart);
+  }
+  while (firstToken !== 17) {
+    let firstTokenEnd = scanner.getTokenOffset() + scanner.getTokenLength() + formatTextStart;
+    let secondToken = scanNext();
+    let replaceContent = "";
+    let needsLineBreak = false;
+    while (numberLineBreaks === 0 && (secondToken === 12 || secondToken === 13)) {
+      let commentTokenStart = scanner.getTokenOffset() + formatTextStart;
+      addEdit(cachedSpaces[1], firstTokenEnd, commentTokenStart);
+      firstTokenEnd = scanner.getTokenOffset() + scanner.getTokenLength() + formatTextStart;
+      needsLineBreak = secondToken === 12;
+      replaceContent = needsLineBreak ? newLinesAndIndent() : "";
+      secondToken = scanNext();
+    }
+    if (secondToken === 2) {
+      if (firstToken !== 1) {
+        indentLevel--;
+      }
+      ;
+      if (options.keepLines && numberLineBreaks > 0 || !options.keepLines && firstToken !== 1) {
+        replaceContent = newLinesAndIndent();
+      } else if (options.keepLines) {
+        replaceContent = cachedSpaces[1];
+      }
+    } else if (secondToken === 4) {
+      if (firstToken !== 3) {
+        indentLevel--;
+      }
+      ;
+      if (options.keepLines && numberLineBreaks > 0 || !options.keepLines && firstToken !== 3) {
+        replaceContent = newLinesAndIndent();
+      } else if (options.keepLines) {
+        replaceContent = cachedSpaces[1];
+      }
+    } else {
+      switch (firstToken) {
+        case 3:
+        case 1:
+          indentLevel++;
+          if (options.keepLines && numberLineBreaks > 0 || !options.keepLines) {
+            replaceContent = newLinesAndIndent();
+          } else {
+            replaceContent = cachedSpaces[1];
+          }
+          break;
+        case 5:
+          if (options.keepLines && numberLineBreaks > 0 || !options.keepLines) {
+            replaceContent = newLinesAndIndent();
+          } else {
+            replaceContent = cachedSpaces[1];
+          }
+          break;
+        case 12:
+          replaceContent = newLinesAndIndent();
+          break;
+        case 13:
+          if (numberLineBreaks > 0) {
+            replaceContent = newLinesAndIndent();
+          } else if (!needsLineBreak) {
+            replaceContent = cachedSpaces[1];
+          }
+          break;
+        case 6:
+          if (options.keepLines && numberLineBreaks > 0) {
+            replaceContent = newLinesAndIndent();
+          } else if (!needsLineBreak) {
+            replaceContent = cachedSpaces[1];
+          }
+          break;
+        case 10:
+          if (options.keepLines && numberLineBreaks > 0) {
+            replaceContent = newLinesAndIndent();
+          } else if (secondToken === 6 && !needsLineBreak) {
+            replaceContent = "";
+          }
+          break;
+        case 7:
+        case 8:
+        case 9:
+        case 11:
+        case 2:
+        case 4:
+          if (options.keepLines && numberLineBreaks > 0) {
+            replaceContent = newLinesAndIndent();
+          } else {
+            if ((secondToken === 12 || secondToken === 13) && !needsLineBreak) {
+              replaceContent = cachedSpaces[1];
+            } else if (secondToken !== 5 && secondToken !== 17) {
+              hasError = true;
+            }
+          }
+          break;
+        case 16:
+          hasError = true;
+          break;
+      }
+      if (numberLineBreaks > 0 && (secondToken === 12 || secondToken === 13)) {
+        replaceContent = newLinesAndIndent();
+      }
+    }
+    if (secondToken === 17) {
+      if (options.keepLines && numberLineBreaks > 0) {
+        replaceContent = newLinesAndIndent();
+      } else {
+        replaceContent = options.insertFinalNewline ? eol : "";
+      }
+    }
+    const secondTokenStart = scanner.getTokenOffset() + formatTextStart;
+    addEdit(replaceContent, firstTokenEnd, secondTokenStart);
+    firstToken = secondToken;
+  }
+  return editOperations;
+}
+function repeat(s, count2) {
+  let result = "";
+  for (let i = 0; i < count2; i++) {
+    result += s;
+  }
+  return result;
+}
+function computeIndentLevel(content, options) {
+  let i = 0;
+  let nChars = 0;
+  const tabSize = options.tabSize || 4;
+  while (i < content.length) {
+    let ch = content.charAt(i);
+    if (ch === cachedSpaces[1]) {
+      nChars++;
+    } else if (ch === "	") {
+      nChars += tabSize;
+    } else {
+      break;
+    }
+    i++;
+  }
+  return Math.floor(nChars / tabSize);
+}
+function getEOL(options, text18) {
+  for (let i = 0; i < text18.length; i++) {
+    const ch = text18.charAt(i);
+    if (ch === "\r") {
+      if (i + 1 < text18.length && text18.charAt(i + 1) === "\n") {
+        return "\r\n";
+      }
+      return "\r";
+    } else if (ch === "\n") {
+      return "\n";
+    }
+  }
+  return options && options.eol || "\n";
+}
+function isEOL(text18, offset) {
+  return "\r\n".indexOf(text18.charAt(offset)) !== -1;
+}
+var init_format = __esm({
+  "node_modules/jsonc-parser/lib/esm/impl/format.js"() {
+    "use strict";
+    init_scanner();
+    init_string_intern();
+  }
+});
+
+// node_modules/jsonc-parser/lib/esm/impl/parser.js
+function parse8(text18, errors = [], options = ParseOptions.DEFAULT) {
+  let currentProperty = null;
+  let currentParent = [];
+  const previousParents = [];
+  function onValue(value) {
+    if (Array.isArray(currentParent)) {
+      currentParent.push(value);
+    } else if (currentProperty !== null) {
+      currentParent[currentProperty] = value;
+    }
+  }
+  const visitor = {
+    onObjectBegin: () => {
+      const object4 = {};
+      onValue(object4);
+      previousParents.push(currentParent);
+      currentParent = object4;
+      currentProperty = null;
+    },
+    onObjectProperty: (name) => {
+      currentProperty = name;
+    },
+    onObjectEnd: () => {
+      currentParent = previousParents.pop();
+    },
+    onArrayBegin: () => {
+      const array2 = [];
+      onValue(array2);
+      previousParents.push(currentParent);
+      currentParent = array2;
+      currentProperty = null;
+    },
+    onArrayEnd: () => {
+      currentParent = previousParents.pop();
+    },
+    onLiteralValue: onValue,
+    onError: (error2, offset, length) => {
+      errors.push({ error: error2, offset, length });
+    }
+  };
+  visit(text18, visitor, options);
+  return currentParent[0];
+}
+function parseTree(text18, errors = [], options = ParseOptions.DEFAULT) {
+  let currentParent = { type: "array", offset: -1, length: -1, children: [], parent: void 0 };
+  function ensurePropertyComplete(endOffset) {
+    if (currentParent.type === "property") {
+      currentParent.length = endOffset - currentParent.offset;
+      currentParent = currentParent.parent;
+    }
+  }
+  function onValue(valueNode) {
+    currentParent.children.push(valueNode);
+    return valueNode;
+  }
+  const visitor = {
+    onObjectBegin: (offset) => {
+      currentParent = onValue({ type: "object", offset, length: -1, parent: currentParent, children: [] });
+    },
+    onObjectProperty: (name, offset, length) => {
+      currentParent = onValue({ type: "property", offset, length: -1, parent: currentParent, children: [] });
+      currentParent.children.push({ type: "string", value: name, offset, length, parent: currentParent });
+    },
+    onObjectEnd: (offset, length) => {
+      ensurePropertyComplete(offset + length);
+      currentParent.length = offset + length - currentParent.offset;
+      currentParent = currentParent.parent;
+      ensurePropertyComplete(offset + length);
+    },
+    onArrayBegin: (offset, length) => {
+      currentParent = onValue({ type: "array", offset, length: -1, parent: currentParent, children: [] });
+    },
+    onArrayEnd: (offset, length) => {
+      currentParent.length = offset + length - currentParent.offset;
+      currentParent = currentParent.parent;
+      ensurePropertyComplete(offset + length);
+    },
+    onLiteralValue: (value, offset, length) => {
+      onValue({ type: getNodeType(value), offset, length, parent: currentParent, value });
+      ensurePropertyComplete(offset + length);
+    },
+    onSeparator: (sep74, offset, length) => {
+      if (currentParent.type === "property") {
+        if (sep74 === ":") {
+          currentParent.colonOffset = offset;
+        } else if (sep74 === ",") {
+          ensurePropertyComplete(offset);
+        }
+      }
+    },
+    onError: (error2, offset, length) => {
+      errors.push({ error: error2, offset, length });
+    }
+  };
+  visit(text18, visitor, options);
+  const result = currentParent.children[0];
+  if (result) {
+    delete result.parent;
+  }
+  return result;
+}
+function findNodeAtLocation(root, path29) {
+  if (!root) {
+    return void 0;
+  }
+  let node = root;
+  for (let segment of path29) {
+    if (typeof segment === "string") {
+      if (node.type !== "object" || !Array.isArray(node.children)) {
+        return void 0;
+      }
+      let found = false;
+      for (const propertyNode of node.children) {
+        if (Array.isArray(propertyNode.children) && propertyNode.children[0].value === segment && propertyNode.children.length === 2) {
+          node = propertyNode.children[1];
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        return void 0;
+      }
+    } else {
+      const index = segment;
+      if (node.type !== "array" || index < 0 || !Array.isArray(node.children) || index >= node.children.length) {
+        return void 0;
+      }
+      node = node.children[index];
+    }
+  }
+  return node;
+}
+function visit(text18, visitor, options = ParseOptions.DEFAULT) {
+  const _scanner = createScanner(text18, false);
+  const _jsonPath = [];
+  let suppressedCallbacks = 0;
+  function toNoArgVisit(visitFunction) {
+    return visitFunction ? () => suppressedCallbacks === 0 && visitFunction(_scanner.getTokenOffset(), _scanner.getTokenLength(), _scanner.getTokenStartLine(), _scanner.getTokenStartCharacter()) : () => true;
+  }
+  function toOneArgVisit(visitFunction) {
+    return visitFunction ? (arg) => suppressedCallbacks === 0 && visitFunction(arg, _scanner.getTokenOffset(), _scanner.getTokenLength(), _scanner.getTokenStartLine(), _scanner.getTokenStartCharacter()) : () => true;
+  }
+  function toOneArgVisitWithPath(visitFunction) {
+    return visitFunction ? (arg) => suppressedCallbacks === 0 && visitFunction(arg, _scanner.getTokenOffset(), _scanner.getTokenLength(), _scanner.getTokenStartLine(), _scanner.getTokenStartCharacter(), () => _jsonPath.slice()) : () => true;
+  }
+  function toBeginVisit(visitFunction) {
+    return visitFunction ? () => {
+      if (suppressedCallbacks > 0) {
+        suppressedCallbacks++;
+      } else {
+        let cbReturn = visitFunction(_scanner.getTokenOffset(), _scanner.getTokenLength(), _scanner.getTokenStartLine(), _scanner.getTokenStartCharacter(), () => _jsonPath.slice());
+        if (cbReturn === false) {
+          suppressedCallbacks = 1;
+        }
+      }
+    } : () => true;
+  }
+  function toEndVisit(visitFunction) {
+    return visitFunction ? () => {
+      if (suppressedCallbacks > 0) {
+        suppressedCallbacks--;
+      }
+      if (suppressedCallbacks === 0) {
+        visitFunction(_scanner.getTokenOffset(), _scanner.getTokenLength(), _scanner.getTokenStartLine(), _scanner.getTokenStartCharacter());
+      }
+    } : () => true;
+  }
+  const onObjectBegin = toBeginVisit(visitor.onObjectBegin), onObjectProperty = toOneArgVisitWithPath(visitor.onObjectProperty), onObjectEnd = toEndVisit(visitor.onObjectEnd), onArrayBegin = toBeginVisit(visitor.onArrayBegin), onArrayEnd = toEndVisit(visitor.onArrayEnd), onLiteralValue = toOneArgVisitWithPath(visitor.onLiteralValue), onSeparator = toOneArgVisit(visitor.onSeparator), onComment = toNoArgVisit(visitor.onComment), onError = toOneArgVisit(visitor.onError);
+  const disallowComments = options && options.disallowComments;
+  const allowTrailingComma = options && options.allowTrailingComma;
+  function scanNext() {
+    while (true) {
+      const token = _scanner.scan();
+      switch (_scanner.getTokenError()) {
+        case 4:
+          handleError(
+            14
+            /* ParseErrorCode.InvalidUnicode */
+          );
+          break;
+        case 5:
+          handleError(
+            15
+            /* ParseErrorCode.InvalidEscapeCharacter */
+          );
+          break;
+        case 3:
+          handleError(
+            13
+            /* ParseErrorCode.UnexpectedEndOfNumber */
+          );
+          break;
+        case 1:
+          if (!disallowComments) {
+            handleError(
+              11
+              /* ParseErrorCode.UnexpectedEndOfComment */
+            );
+          }
+          break;
+        case 2:
+          handleError(
+            12
+            /* ParseErrorCode.UnexpectedEndOfString */
+          );
+          break;
+        case 6:
+          handleError(
+            16
+            /* ParseErrorCode.InvalidCharacter */
+          );
+          break;
+      }
+      switch (token) {
+        case 12:
+        case 13:
+          if (disallowComments) {
+            handleError(
+              10
+              /* ParseErrorCode.InvalidCommentToken */
+            );
+          } else {
+            onComment();
+          }
+          break;
+        case 16:
+          handleError(
+            1
+            /* ParseErrorCode.InvalidSymbol */
+          );
+          break;
+        case 15:
+        case 14:
+          break;
+        default:
+          return token;
+      }
+    }
+  }
+  function handleError(error2, skipUntilAfter = [], skipUntil = []) {
+    onError(error2);
+    if (skipUntilAfter.length + skipUntil.length > 0) {
+      let token = _scanner.getToken();
+      while (token !== 17) {
+        if (skipUntilAfter.indexOf(token) !== -1) {
+          scanNext();
+          break;
+        } else if (skipUntil.indexOf(token) !== -1) {
+          break;
+        }
+        token = scanNext();
+      }
+    }
+  }
+  function parseString(isValue) {
+    const value = _scanner.getTokenValue();
+    if (isValue) {
+      onLiteralValue(value);
+    } else {
+      onObjectProperty(value);
+      _jsonPath.push(value);
+    }
+    scanNext();
+    return true;
+  }
+  function parseLiteral() {
+    switch (_scanner.getToken()) {
+      case 11:
+        const tokenValue = _scanner.getTokenValue();
+        let value = Number(tokenValue);
+        if (isNaN(value)) {
+          handleError(
+            2
+            /* ParseErrorCode.InvalidNumberFormat */
+          );
+          value = 0;
+        }
+        onLiteralValue(value);
+        break;
+      case 7:
+        onLiteralValue(null);
+        break;
+      case 8:
+        onLiteralValue(true);
+        break;
+      case 9:
+        onLiteralValue(false);
+        break;
+      default:
+        return false;
+    }
+    scanNext();
+    return true;
+  }
+  function parseProperty() {
+    if (_scanner.getToken() !== 10) {
+      handleError(3, [], [
+        2,
+        5
+        /* SyntaxKind.CommaToken */
+      ]);
+      return false;
+    }
+    parseString(false);
+    if (_scanner.getToken() === 6) {
+      onSeparator(":");
+      scanNext();
+      if (!parseValue2()) {
+        handleError(4, [], [
+          2,
+          5
+          /* SyntaxKind.CommaToken */
+        ]);
+      }
+    } else {
+      handleError(5, [], [
+        2,
+        5
+        /* SyntaxKind.CommaToken */
+      ]);
+    }
+    _jsonPath.pop();
+    return true;
+  }
+  function parseObject2() {
+    onObjectBegin();
+    scanNext();
+    let needsComma = false;
+    while (_scanner.getToken() !== 2 && _scanner.getToken() !== 17) {
+      if (_scanner.getToken() === 5) {
+        if (!needsComma) {
+          handleError(4, [], []);
+        }
+        onSeparator(",");
+        scanNext();
+        if (_scanner.getToken() === 2 && allowTrailingComma) {
+          break;
+        }
+      } else if (needsComma) {
+        handleError(6, [], []);
+      }
+      if (!parseProperty()) {
+        handleError(4, [], [
+          2,
+          5
+          /* SyntaxKind.CommaToken */
+        ]);
+      }
+      needsComma = true;
+    }
+    onObjectEnd();
+    if (_scanner.getToken() !== 2) {
+      handleError(7, [
+        2
+        /* SyntaxKind.CloseBraceToken */
+      ], []);
+    } else {
+      scanNext();
+    }
+    return true;
+  }
+  function parseArray2() {
+    onArrayBegin();
+    scanNext();
+    let isFirstElement = true;
+    let needsComma = false;
+    while (_scanner.getToken() !== 4 && _scanner.getToken() !== 17) {
+      if (_scanner.getToken() === 5) {
+        if (!needsComma) {
+          handleError(4, [], []);
+        }
+        onSeparator(",");
+        scanNext();
+        if (_scanner.getToken() === 4 && allowTrailingComma) {
+          break;
+        }
+      } else if (needsComma) {
+        handleError(6, [], []);
+      }
+      if (isFirstElement) {
+        _jsonPath.push(0);
+        isFirstElement = false;
+      } else {
+        _jsonPath[_jsonPath.length - 1]++;
+      }
+      if (!parseValue2()) {
+        handleError(4, [], [
+          4,
+          5
+          /* SyntaxKind.CommaToken */
+        ]);
+      }
+      needsComma = true;
+    }
+    onArrayEnd();
+    if (!isFirstElement) {
+      _jsonPath.pop();
+    }
+    if (_scanner.getToken() !== 4) {
+      handleError(8, [
+        4
+        /* SyntaxKind.CloseBracketToken */
+      ], []);
+    } else {
+      scanNext();
+    }
+    return true;
+  }
+  function parseValue2() {
+    switch (_scanner.getToken()) {
+      case 3:
+        return parseArray2();
+      case 1:
+        return parseObject2();
+      case 10:
+        return parseString(true);
+      default:
+        return parseLiteral();
+    }
+  }
+  scanNext();
+  if (_scanner.getToken() === 17) {
+    if (options.allowEmptyContent) {
+      return true;
+    }
+    handleError(4, [], []);
+    return false;
+  }
+  if (!parseValue2()) {
+    handleError(4, [], []);
+    return false;
+  }
+  if (_scanner.getToken() !== 17) {
+    handleError(9, [], []);
+  }
+  return true;
+}
+function getNodeType(value) {
+  switch (typeof value) {
+    case "boolean":
+      return "boolean";
+    case "number":
+      return "number";
+    case "string":
+      return "string";
+    case "object": {
+      if (!value) {
+        return "null";
+      } else if (Array.isArray(value)) {
+        return "array";
+      }
+      return "object";
+    }
+    default:
+      return "null";
+  }
+}
+var ParseOptions;
+var init_parser = __esm({
+  "node_modules/jsonc-parser/lib/esm/impl/parser.js"() {
+    "use strict";
+    init_scanner();
+    (function(ParseOptions2) {
+      ParseOptions2.DEFAULT = {
+        allowTrailingComma: false
+      };
+    })(ParseOptions || (ParseOptions = {}));
+  }
+});
+
+// node_modules/jsonc-parser/lib/esm/impl/edit.js
+function setProperty(text18, originalPath2, value, options) {
+  const path29 = originalPath2.slice();
+  const errors = [];
+  const root = parseTree(text18, errors);
+  let parent = void 0;
+  let lastSegment = void 0;
+  while (path29.length > 0) {
+    lastSegment = path29.pop();
+    parent = findNodeAtLocation(root, path29);
+    if (parent === void 0 && value !== void 0) {
+      if (typeof lastSegment === "string") {
+        value = { [lastSegment]: value };
+      } else {
+        value = [value];
+      }
+    } else {
+      break;
+    }
+  }
+  if (!parent) {
+    if (value === void 0) {
+      throw new Error("Can not delete in empty document");
+    }
+    return withFormatting(text18, { offset: root ? root.offset : 0, length: root ? root.length : 0, content: JSON.stringify(value) }, options);
+  } else if (parent.type === "object" && typeof lastSegment === "string" && Array.isArray(parent.children)) {
+    const existing = findNodeAtLocation(parent, [lastSegment]);
+    if (existing !== void 0) {
+      if (value === void 0) {
+        if (!existing.parent) {
+          throw new Error("Malformed AST");
+        }
+        const propertyIndex = parent.children.indexOf(existing.parent);
+        let removeBegin;
+        let removeEnd = existing.parent.offset + existing.parent.length;
+        if (propertyIndex > 0) {
+          let previous = parent.children[propertyIndex - 1];
+          removeBegin = previous.offset + previous.length;
+        } else {
+          removeBegin = parent.offset + 1;
+          if (parent.children.length > 1) {
+            let next = parent.children[1];
+            removeEnd = next.offset;
+          }
+        }
+        return withFormatting(text18, { offset: removeBegin, length: removeEnd - removeBegin, content: "" }, options);
+      } else {
+        return withFormatting(text18, { offset: existing.offset, length: existing.length, content: JSON.stringify(value) }, options);
+      }
+    } else {
+      if (value === void 0) {
+        return [];
+      }
+      const newProperty = `${JSON.stringify(lastSegment)}: ${JSON.stringify(value)}`;
+      const index = options.getInsertionIndex ? options.getInsertionIndex(parent.children.map((p) => p.children[0].value)) : parent.children.length;
+      let edit;
+      if (index > 0) {
+        let previous = parent.children[index - 1];
+        edit = { offset: previous.offset + previous.length, length: 0, content: "," + newProperty };
+      } else if (parent.children.length === 0) {
+        edit = { offset: parent.offset + 1, length: 0, content: newProperty };
+      } else {
+        edit = { offset: parent.offset + 1, length: 0, content: newProperty + "," };
+      }
+      return withFormatting(text18, edit, options);
+    }
+  } else if (parent.type === "array" && typeof lastSegment === "number" && Array.isArray(parent.children)) {
+    const insertIndex = lastSegment;
+    if (insertIndex === -1) {
+      const newProperty = `${JSON.stringify(value)}`;
+      let edit;
+      if (parent.children.length === 0) {
+        edit = { offset: parent.offset + 1, length: 0, content: newProperty };
+      } else {
+        const previous = parent.children[parent.children.length - 1];
+        edit = { offset: previous.offset + previous.length, length: 0, content: "," + newProperty };
+      }
+      return withFormatting(text18, edit, options);
+    } else if (value === void 0 && parent.children.length >= 0) {
+      const removalIndex = lastSegment;
+      const toRemove = parent.children[removalIndex];
+      let edit;
+      if (parent.children.length === 1) {
+        edit = { offset: parent.offset + 1, length: parent.length - 2, content: "" };
+      } else if (parent.children.length - 1 === removalIndex) {
+        let previous = parent.children[removalIndex - 1];
+        let offset = previous.offset + previous.length;
+        let parentEndOffset = parent.offset + parent.length;
+        edit = { offset, length: parentEndOffset - 2 - offset, content: "" };
+      } else {
+        edit = { offset: toRemove.offset, length: parent.children[removalIndex + 1].offset - toRemove.offset, content: "" };
+      }
+      return withFormatting(text18, edit, options);
+    } else if (value !== void 0) {
+      let edit;
+      const newProperty = `${JSON.stringify(value)}`;
+      if (!options.isArrayInsertion && parent.children.length > lastSegment) {
+        const toModify = parent.children[lastSegment];
+        edit = { offset: toModify.offset, length: toModify.length, content: newProperty };
+      } else if (parent.children.length === 0 || lastSegment === 0) {
+        edit = { offset: parent.offset + 1, length: 0, content: parent.children.length === 0 ? newProperty : newProperty + "," };
+      } else {
+        const index = lastSegment > parent.children.length ? parent.children.length : lastSegment;
+        const previous = parent.children[index - 1];
+        edit = { offset: previous.offset + previous.length, length: 0, content: "," + newProperty };
+      }
+      return withFormatting(text18, edit, options);
+    } else {
+      throw new Error(`Can not ${value === void 0 ? "remove" : options.isArrayInsertion ? "insert" : "modify"} Array index ${insertIndex} as length is not sufficient`);
+    }
+  } else {
+    throw new Error(`Can not add ${typeof lastSegment !== "number" ? "index" : "property"} to parent of type ${parent.type}`);
+  }
+}
+function withFormatting(text18, edit, options) {
+  if (!options.formattingOptions) {
+    return [edit];
+  }
+  let newText = applyEdit(text18, edit);
+  let begin = edit.offset;
+  let end = edit.offset + edit.content.length;
+  if (edit.length === 0 || edit.content.length === 0) {
+    while (begin > 0 && !isEOL(newText, begin - 1)) {
+      begin--;
+    }
+    while (end < newText.length && !isEOL(newText, end)) {
+      end++;
+    }
+  }
+  const edits = format(newText, { offset: begin, length: end - begin }, { ...options.formattingOptions, keepLines: false });
+  for (let i = edits.length - 1; i >= 0; i--) {
+    const edit2 = edits[i];
+    newText = applyEdit(newText, edit2);
+    begin = Math.min(begin, edit2.offset);
+    end = Math.max(end, edit2.offset + edit2.length);
+    end += edit2.content.length - edit2.length;
+  }
+  const editLength = text18.length - (newText.length - end) - begin;
+  return [{ offset: begin, length: editLength, content: newText.substring(begin, end) }];
+}
+function applyEdit(text18, edit) {
+  return text18.substring(0, edit.offset) + edit.content + text18.substring(edit.offset + edit.length);
+}
+var init_edit2 = __esm({
+  "node_modules/jsonc-parser/lib/esm/impl/edit.js"() {
+    "use strict";
+    init_format();
+    init_parser();
+  }
+});
+
+// node_modules/jsonc-parser/lib/esm/main.js
+function printParseErrorCode(code2) {
+  switch (code2) {
+    case 1:
+      return "InvalidSymbol";
+    case 2:
+      return "InvalidNumberFormat";
+    case 3:
+      return "PropertyNameExpected";
+    case 4:
+      return "ValueExpected";
+    case 5:
+      return "ColonExpected";
+    case 6:
+      return "CommaExpected";
+    case 7:
+      return "CloseBraceExpected";
+    case 8:
+      return "CloseBracketExpected";
+    case 9:
+      return "EndOfFileExpected";
+    case 10:
+      return "InvalidCommentToken";
+    case 11:
+      return "UnexpectedEndOfComment";
+    case 12:
+      return "UnexpectedEndOfString";
+    case 13:
+      return "UnexpectedEndOfNumber";
+    case 14:
+      return "InvalidUnicode";
+    case 15:
+      return "InvalidEscapeCharacter";
+    case 16:
+      return "InvalidCharacter";
+  }
+  return "<unknown ParseErrorCode>";
+}
+function format2(documentText, range, options) {
+  return format(documentText, range, options);
+}
+function modify(text18, path29, value, options) {
+  return setProperty(text18, path29, value, options);
+}
+function applyEdits(text18, edits) {
+  let sortedEdits = edits.slice(0).sort((a, b) => {
+    const diff = a.offset - b.offset;
+    if (diff === 0) {
+      return a.length - b.length;
+    }
+    return diff;
+  });
+  let lastModifiedOffset = text18.length;
+  for (let i = sortedEdits.length - 1; i >= 0; i--) {
+    let e = sortedEdits[i];
+    if (e.offset + e.length <= lastModifiedOffset) {
+      text18 = applyEdit(text18, e);
+    } else {
+      throw new Error("Overlapping edit");
+    }
+    lastModifiedOffset = e.offset;
+  }
+  return text18;
+}
+var ScanError, SyntaxKind, parse9, parseTree2, findNodeAtLocation2, ParseErrorCode;
+var init_main = __esm({
+  "node_modules/jsonc-parser/lib/esm/main.js"() {
+    "use strict";
+    init_format();
+    init_edit2();
+    init_scanner();
+    init_parser();
+    (function(ScanError2) {
+      ScanError2[ScanError2["None"] = 0] = "None";
+      ScanError2[ScanError2["UnexpectedEndOfComment"] = 1] = "UnexpectedEndOfComment";
+      ScanError2[ScanError2["UnexpectedEndOfString"] = 2] = "UnexpectedEndOfString";
+      ScanError2[ScanError2["UnexpectedEndOfNumber"] = 3] = "UnexpectedEndOfNumber";
+      ScanError2[ScanError2["InvalidUnicode"] = 4] = "InvalidUnicode";
+      ScanError2[ScanError2["InvalidEscapeCharacter"] = 5] = "InvalidEscapeCharacter";
+      ScanError2[ScanError2["InvalidCharacter"] = 6] = "InvalidCharacter";
+    })(ScanError || (ScanError = {}));
+    (function(SyntaxKind2) {
+      SyntaxKind2[SyntaxKind2["OpenBraceToken"] = 1] = "OpenBraceToken";
+      SyntaxKind2[SyntaxKind2["CloseBraceToken"] = 2] = "CloseBraceToken";
+      SyntaxKind2[SyntaxKind2["OpenBracketToken"] = 3] = "OpenBracketToken";
+      SyntaxKind2[SyntaxKind2["CloseBracketToken"] = 4] = "CloseBracketToken";
+      SyntaxKind2[SyntaxKind2["CommaToken"] = 5] = "CommaToken";
+      SyntaxKind2[SyntaxKind2["ColonToken"] = 6] = "ColonToken";
+      SyntaxKind2[SyntaxKind2["NullKeyword"] = 7] = "NullKeyword";
+      SyntaxKind2[SyntaxKind2["TrueKeyword"] = 8] = "TrueKeyword";
+      SyntaxKind2[SyntaxKind2["FalseKeyword"] = 9] = "FalseKeyword";
+      SyntaxKind2[SyntaxKind2["StringLiteral"] = 10] = "StringLiteral";
+      SyntaxKind2[SyntaxKind2["NumericLiteral"] = 11] = "NumericLiteral";
+      SyntaxKind2[SyntaxKind2["LineCommentTrivia"] = 12] = "LineCommentTrivia";
+      SyntaxKind2[SyntaxKind2["BlockCommentTrivia"] = 13] = "BlockCommentTrivia";
+      SyntaxKind2[SyntaxKind2["LineBreakTrivia"] = 14] = "LineBreakTrivia";
+      SyntaxKind2[SyntaxKind2["Trivia"] = 15] = "Trivia";
+      SyntaxKind2[SyntaxKind2["Unknown"] = 16] = "Unknown";
+      SyntaxKind2[SyntaxKind2["EOF"] = 17] = "EOF";
+    })(SyntaxKind || (SyntaxKind = {}));
+    parse9 = parse8;
+    parseTree2 = parseTree;
+    findNodeAtLocation2 = findNodeAtLocation;
+    (function(ParseErrorCode2) {
+      ParseErrorCode2[ParseErrorCode2["InvalidSymbol"] = 1] = "InvalidSymbol";
+      ParseErrorCode2[ParseErrorCode2["InvalidNumberFormat"] = 2] = "InvalidNumberFormat";
+      ParseErrorCode2[ParseErrorCode2["PropertyNameExpected"] = 3] = "PropertyNameExpected";
+      ParseErrorCode2[ParseErrorCode2["ValueExpected"] = 4] = "ValueExpected";
+      ParseErrorCode2[ParseErrorCode2["ColonExpected"] = 5] = "ColonExpected";
+      ParseErrorCode2[ParseErrorCode2["CommaExpected"] = 6] = "CommaExpected";
+      ParseErrorCode2[ParseErrorCode2["CloseBraceExpected"] = 7] = "CloseBraceExpected";
+      ParseErrorCode2[ParseErrorCode2["CloseBracketExpected"] = 8] = "CloseBracketExpected";
+      ParseErrorCode2[ParseErrorCode2["EndOfFileExpected"] = 9] = "EndOfFileExpected";
+      ParseErrorCode2[ParseErrorCode2["InvalidCommentToken"] = 10] = "InvalidCommentToken";
+      ParseErrorCode2[ParseErrorCode2["UnexpectedEndOfComment"] = 11] = "UnexpectedEndOfComment";
+      ParseErrorCode2[ParseErrorCode2["UnexpectedEndOfString"] = 12] = "UnexpectedEndOfString";
+      ParseErrorCode2[ParseErrorCode2["UnexpectedEndOfNumber"] = 13] = "UnexpectedEndOfNumber";
+      ParseErrorCode2[ParseErrorCode2["InvalidUnicode"] = 14] = "InvalidUnicode";
+      ParseErrorCode2[ParseErrorCode2["InvalidEscapeCharacter"] = 15] = "InvalidEscapeCharacter";
+      ParseErrorCode2[ParseErrorCode2["InvalidCharacter"] = 16] = "InvalidCharacter";
+    })(ParseErrorCode || (ParseErrorCode = {}));
+  }
+});
+
 // src/tools/oc-path/jsonc/parse.ts
 function findEffectiveJsoncNode(root, path29) {
   let node = root;
@@ -112699,14 +114150,14 @@ function parseJsonc2(raw) {
   const errors = [];
   let root = null;
   try {
-    const tree = (0, import_jsonc_parser.parseTree)(parseSource2, errors, {
+    const tree = parseTree2(parseSource2, errors, {
       allowTrailingComma: true,
       disallowComments: false,
       allowEmptyContent: true
     });
     const treeEnd = tree ? tree.offset + tree.length : 0;
     if (tree && errors.every((error2) => {
-      const code2 = (0, import_jsonc_parser.printParseErrorCode)(error2.error);
+      const code2 = printParseErrorCode(error2.error);
       return code2 === "EndOfFileExpected" || code2 === "InvalidSymbol" && error2.offset >= treeEnd;
     })) {
       root = nodeToJsoncValue(tree, parseSource2, createLineForOffset(parseSource2), 0);
@@ -112795,11 +114246,11 @@ function createLineForOffset(raw) {
     return Math.max(1, high + 1);
   };
 }
-var import_jsonc_parser, MAX_PARSE_DEPTH, MAX_JSONC_INPUT_BYTES;
+var MAX_PARSE_DEPTH, MAX_JSONC_INPUT_BYTES;
 var init_parse = __esm({
   "src/tools/oc-path/jsonc/parse.ts"() {
     "use strict";
-    import_jsonc_parser = require("jsonc-parser");
+    init_main();
     MAX_PARSE_DEPTH = 256;
     MAX_JSONC_INPUT_BYTES = 16 * 1024 * 1024;
   }
@@ -112814,7 +114265,7 @@ function setJsoncOcPath(ast, path29, newValue) {
   if (target2 === null) {
     throw new OcPathEditError("unresolved");
   }
-  const tree = (0, import_jsonc_parser2.parseTree)(ast.raw, [], { allowTrailingComma: true });
+  const tree = parseTree2(ast.raw, [], { allowTrailingComma: true });
   const node = tree && findEffectiveJsoncNode(tree, target2.path);
   if (!node) {
     throw new OcPathEditError("unresolved");
@@ -112822,7 +114273,7 @@ function setJsoncOcPath(ast, path29, newValue) {
   const content = JSON.stringify(
     jsoncValueToJson(newValue, `oc://${path29.file}/${target2.path.join("/")}`)
   );
-  const replaced = (0, import_jsonc_parser2.applyEdits)(ast.raw, [{ offset: node.offset, length: node.length, content }]);
+  const replaced = applyEdits(ast.raw, [{ offset: node.offset, length: node.length, content }]);
   return reparse(formatEditedRange(replaced, node.offset, content.length));
 }
 function insertJsoncOcPath(ast, parentPath, indexOrKey, newValue) {
@@ -112844,8 +114295,8 @@ function insertJsoncOcPath(ast, parentPath, indexOrKey, newValue) {
   } else if (target2.value.kind !== "array") {
     throw new OcPathEditError("unresolved");
   }
-  const tree = (0, import_jsonc_parser2.parseTree)(ast.raw, [], { allowTrailingComma: true });
-  if (tree && (0, import_jsonc_parser2.findNodeAtLocation)(tree, target2.path) !== findEffectiveJsoncNode(tree, target2.path)) {
+  const tree = parseTree2(ast.raw, [], { allowTrailingComma: true });
+  if (tree && findNodeAtLocation2(tree, target2.path) !== findEffectiveJsoncNode(tree, target2.path)) {
     throw new OcPathEditError(
       "not-writable",
       "insertion under a duplicated key is ambiguous; merge the duplicate keys into one (keeping the last, effective value), then retry the insertion"
@@ -112863,13 +114314,13 @@ function applyJsoncEdit(ast, path29, newValue, isArrayInsertion, file2) {
       return reparse(onOwnLine);
     }
   }
-  const edits = (0, import_jsonc_parser2.modify)(ast.raw, path29, json, { isArrayInsertion });
+  const edits = modify(ast.raw, path29, json, { isArrayInsertion });
   if (edits.length !== 1) {
     throw new OcPathEditError("unresolved");
   }
   const [edit] = edits;
   const moved = keepLineCommentWithPreviousMember(ast.raw, edit);
-  const inserted = (0, import_jsonc_parser2.applyEdits)(ast.raw, [moved]);
+  const inserted = applyEdits(ast.raw, [moved]);
   return reparse(formatEditedRange(inserted, moved.offset, moved.content.length));
 }
 function keepLineCommentWithPreviousMember(raw, edit) {
@@ -112884,8 +114335,8 @@ function keepLineCommentWithPreviousMember(raw, edit) {
   return { offset: edit.offset, length: comment.length, content };
 }
 function insertFirstElementOnOwnLine(raw, arrayPath, value) {
-  const tree = (0, import_jsonc_parser2.parseTree)(raw, [], { allowTrailingComma: true });
-  const array2 = tree ? (0, import_jsonc_parser2.findNodeAtLocation)(tree, arrayPath) : void 0;
+  const tree = parseTree2(raw, [], { allowTrailingComma: true });
+  const array2 = tree ? findNodeAtLocation2(tree, arrayPath) : void 0;
   const first = array2?.type === "array" ? array2.children?.[0] : void 0;
   if (first === void 0) {
     return null;
@@ -112895,12 +114346,12 @@ function insertFirstElementOnOwnLine(raw, arrayPath, value) {
     return null;
   }
   const eol = raw.includes("\r\n") ? "\r\n" : "\n";
-  return (0, import_jsonc_parser2.applyEdits)(raw, [{ offset: first.offset, length: 0, content: `${value},${eol}${indent}` }]);
+  return applyEdits(raw, [{ offset: first.offset, length: 0, content: `${value},${eol}${indent}` }]);
 }
 function formatEditedRange(text18, offset, length) {
-  return (0, import_jsonc_parser2.applyEdits)(
+  return applyEdits(
     text18,
-    (0, import_jsonc_parser2.format)(text18, { offset, length }, { ...FORMATTING, keepLines: false })
+    format2(text18, { offset, length }, { ...FORMATTING, keepLines: false })
   );
 }
 function reparse(nextRaw) {
@@ -112935,11 +114386,11 @@ function jsoncValueToJson(value, guardPath) {
     ])
   );
 }
-var import_jsonc_parser2, FORMATTING, COMMENT_AFTER_MEMBER;
-var init_edit2 = __esm({
+var FORMATTING, COMMENT_AFTER_MEMBER;
+var init_edit3 = __esm({
   "src/tools/oc-path/jsonc/edit.ts"() {
     "use strict";
-    import_jsonc_parser2 = require("jsonc-parser");
+    init_main();
     init_edit_error();
     init_emit();
     init_oc_path();
@@ -113054,7 +114505,7 @@ function setJsonlOcPath(ast, path29, newValue) {
   }
   const editPath = match.path;
   const bomLength = target2.raw.startsWith("\uFEFF") ? 1 : 0;
-  const tree = (0, import_jsonc_parser3.parseTree)(target2.raw.slice(bomLength), [], { allowTrailingComma: true });
+  const tree = parseTree2(target2.raw.slice(bomLength), [], { allowTrailingComma: true });
   const node = tree && findEffectiveJsoncNode(tree, editPath);
   if (!node) {
     throw new OcPathEditError("unresolved");
@@ -113075,11 +114526,10 @@ function appendJsonlOcPath(ast, value) {
   const rendered = renderJsoncValue(value, `oc:///L${nextLineNo}`);
   return parseJsonl(ast.raw + separator + rendered + finalNewline);
 }
-var import_jsonc_parser3;
-var init_edit3 = __esm({
+var init_edit4 = __esm({
   "src/tools/oc-path/jsonl/edit.ts"() {
     "use strict";
-    import_jsonc_parser3 = require("jsonc-parser");
+    init_main();
     init_edit_error();
     init_emit();
     init_parse();
@@ -113281,7 +114731,7 @@ var init_encode = __esm({
 });
 
 // node_modules/mdurl/lib/format.mjs
-function format2(url2) {
+function format3(url2) {
   let result = "";
   result += url2.protocol || "";
   result += url2.slashes ? "//" : "";
@@ -113297,7 +114747,7 @@ function format2(url2) {
   result += url2.hash || "";
   return result;
 }
-var init_format = __esm({
+var init_format2 = __esm({
   "node_modules/mdurl/lib/format.mjs"() {
   }
 });
@@ -113494,14 +114944,14 @@ var mdurl_exports = {};
 __export(mdurl_exports, {
   decode: () => decode_default,
   encode: () => encode_default,
-  format: () => format2,
+  format: () => format3,
   parse: () => parse_default
 });
 var init_mdurl = __esm({
   "node_modules/mdurl/index.mjs"() {
     init_decode();
     init_encode();
-    init_format();
+    init_format2();
     init_parse3();
   }
 });
@@ -114854,7 +116304,7 @@ function isSpace2(code2) {
   }
   return false;
 }
-function isWhiteSpace(code2) {
+function isWhiteSpace2(code2) {
   if (code2 >= 8192 && code2 <= 8202) return true;
   switch (code2) {
     case 9:
@@ -115314,8 +116764,8 @@ function process_inlines(tokens2, state) {
       }
       const isLastPunctChar = isMdAsciiPunct(lastChar) || isPunctCharCode(lastChar);
       const isNextPunctChar = isMdAsciiPunct(nextChar) || isPunctCharCode(nextChar);
-      const isLastWhiteSpace = isWhiteSpace(lastChar);
-      const isNextWhiteSpace = isWhiteSpace(nextChar);
+      const isLastWhiteSpace = isWhiteSpace2(lastChar);
+      const isNextWhiteSpace = isWhiteSpace2(nextChar);
       if (isNextWhiteSpace) canOpen = false;
       else if (isNextPunctChar) {
         if (!(isLastWhiteSpace || isLastPunctChar)) canOpen = false;
@@ -116923,7 +118373,7 @@ var init_markdown_it = __esm({
       isPunctCharCode: () => isPunctCharCode,
       isSpace: () => isSpace2,
       isValidEntityCode: () => isValidEntityCode,
-      isWhiteSpace: () => isWhiteSpace,
+      isWhiteSpace: () => isWhiteSpace2,
       lib: () => lib,
       normalizeReference: () => normalizeReference,
       unescapeAll: () => unescapeAll,
@@ -117934,8 +119384,8 @@ var init_markdown_it = __esm({
         } else if ((nextChar & 64512) === 56320) nextChar = 65533;
         const isLastPunctChar = isMdAsciiPunct(lastChar) || isPunctCharCode(lastChar);
         const isNextPunctChar = isMdAsciiPunct(nextChar) || isPunctCharCode(nextChar);
-        const isLastWhiteSpace = isWhiteSpace(lastChar);
-        const isNextWhiteSpace = isWhiteSpace(nextChar);
+        const isLastWhiteSpace = isWhiteSpace2(lastChar);
+        const isNextWhiteSpace = isWhiteSpace2(nextChar);
         const left_flanking = !isNextWhiteSpace && (!isNextPunctChar || isLastWhiteSpace || isLastPunctChar);
         const right_flanking = !isLastWhiteSpace && (!isLastPunctChar || isNextWhiteSpace || isNextPunctChar);
         return {
@@ -118208,7 +119658,7 @@ var init_markdown_it = __esm({
         if (parsed.pathname) parsed.pathname = encode_default(parsed.pathname);
         if (parsed.search) parsed.search = encode_default(parsed.search);
         if (parsed.hash) parsed.hash = encode_default(parsed.hash);
-        return format2(parsed);
+        return format3(parsed);
       }
       /**
       * Function used to decode link url to a human-readable format`
@@ -118221,7 +119671,7 @@ var init_markdown_it = __esm({
           } catch (er) {
           }
         }
-        return decode_default(format2(parsed), decode_default.defaultChars + "%");
+        return decode_default(format3(parsed), decode_default.defaultChars + "%");
       }
       constructor(...args) {
         _defineProperty(
@@ -119017,7 +120467,7 @@ function cloneDoc(ast) {
   return { doc: cloned, lineCounter, numericSources };
 }
 var import_node_util4, import_yaml5;
-var init_edit4 = __esm({
+var init_edit5 = __esm({
   "src/tools/oc-path/yaml/edit.ts"() {
     "use strict";
     import_node_util4 = require("node:util");
@@ -119578,9 +121028,9 @@ var init_universal = __esm({
     init_edit_error();
     init_emit();
     init_frontmatter_format();
-    init_edit2();
-    init_resolve2();
     init_edit3();
+    init_resolve2();
+    init_edit4();
     init_resolve3();
     init_oc_path();
     init_parse4();
@@ -119588,7 +121038,7 @@ var init_universal = __esm({
     init_sentinel();
     init_slug();
     init_source();
-    init_edit4();
+    init_edit5();
     init_resolve4();
   }
 });
@@ -121121,7 +122571,7 @@ var require_ip = __commonJS({
       }
       return addr;
     };
-    var parse18 = (ip) => {
+    var parse19 = (ip) => {
       return ip.indexOf(":") === -1 ? parseIPv4(ip) : parseIPv6(ip);
     };
     var bitAt = (rawAddress, idx) => {
@@ -121132,7 +122582,7 @@ var require_ip = __commonJS({
     var validate2 = (ip) => IPv4Reg.test(ip) || IPv6Reg.test(ip);
     exports2.default = {
       bitAt,
-      parse: parse18,
+      parse: parse19,
       validate: validate2
     };
   }
@@ -122011,7 +123461,7 @@ var require_ip2 = __commonJS({
       }
       return addr;
     };
-    var parse18 = (ip) => {
+    var parse19 = (ip) => {
       return ip.indexOf(":") === -1 ? parseIPv4(ip) : parseIPv6(ip);
     };
     var bitAt = (rawAddress, idx) => {
@@ -122025,7 +123475,7 @@ var require_ip2 = __commonJS({
     };
     exports2.default = {
       bitAt,
-      parse: parse18,
+      parse: parse19,
       validate: validate2
     };
   }
@@ -125908,7 +127358,7 @@ function addHunkLine(hunk, text18, lineNo) {
   }
 }
 var BEGIN, END, MOVE_TO, END_OF_FILE, MAX_PATCH_OPERATIONS, MAX_PATCH_BYTES, PatchError;
-var init_parser = __esm({
+var init_parser2 = __esm({
   "src/tools/patch/parser.ts"() {
     "use strict";
     BEGIN = "*** Begin Patch";
@@ -136012,7 +137462,7 @@ var MATCH_WORK_LIMIT, PUNCTUATION, exactly, exactlyIgnoringCr, foldedContext, fo
 var init_match = __esm({
   "src/tools/patch/match.ts"() {
     "use strict";
-    init_parser();
+    init_parser2();
     MATCH_WORK_LIMIT = 1e6;
     PUNCTUATION = [
       [/[\u2018\u2019\u201A\u201B]/g, "'"],
@@ -136326,7 +137776,7 @@ var init_plan = __esm({
     init_regular_file();
     init_detect();
     init_match();
-    init_parser();
+    init_parser2();
     init_project_files();
     BOM3 = "\uFEFF";
   }
@@ -136506,7 +137956,7 @@ var init_undo = __esm({
     import_fs123 = require("fs");
     import_path139 = require("path");
     init_regular_file();
-    init_parser();
+    init_parser2();
     init_project_files();
     MANIFEST = "manifest.json";
     RECORD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -136590,7 +138040,7 @@ var init_apply = __esm({
     import_fs124 = require("fs");
     import_path140 = require("path");
     init_regular_file();
-    init_parser();
+    init_parser2();
     init_plan();
     init_project_files();
     init_undo();
@@ -136683,7 +138133,7 @@ var init_paths4 = __esm({
     import_path141 = require("path");
     init_worktree_paths();
     init_tool_output();
-    init_parser();
+    init_parser2();
   }
 });
 
@@ -139960,26 +141410,26 @@ function archiveFormat(path29) {
   throw new Error(`Unsupported archive format: ${path29}. Supported: .zip, .tar, .tar.gz, .tgz`);
 }
 async function openArchive(path29) {
-  const format3 = archiveFormat(path29);
-  if (format3 === "zip") return openZip(path29);
+  const format4 = archiveFormat(path29);
+  if (format4 === "zip") return openZip(path29);
   const info = await (0, import_promises20.stat)(path29);
   if (!info.isFile()) throw new Error(`Not a regular file: ${path29}`);
-  const limit = format3 === "tar.gz" ? MAX_TAR_GZ_FILE_BYTES : MAX_ARCHIVE_BYTES;
+  const limit = format4 === "tar.gz" ? MAX_TAR_GZ_FILE_BYTES : MAX_ARCHIVE_BYTES;
   if (info.size > limit) {
     throw new Error(
       `Archive too large to open: ${info.size} bytes (limit ${limit}). Extract a subset with a dedicated tool.`
     );
   }
-  if (format3 === "tar.gz") {
+  if (format4 === "tar.gz") {
     const container = await inflateTarContainer(await (0, import_promises20.readFile)(path29));
     const source = { size: container.length, read: async (at2, length) => container.subarray(at2, at2 + length) };
-    return { format: format3, entries: await openTarEntries(source), close: async () => {
+    return { format: format4, entries: await openTarEntries(source), close: async () => {
     } };
   }
   const handle3 = await (0, import_promises20.open)(path29, "r");
   try {
     const source = { size: info.size, read: (at2, length) => readTarBytes(handle3, at2, length) };
-    return { format: format3, entries: await openTarEntries(source), close: () => handle3.close() };
+    return { format: format4, entries: await openTarEntries(source), close: () => handle3.close() };
   } catch (error2) {
     await handle3.close();
     throw error2;
@@ -144173,14 +145623,14 @@ async function blockRange(path29, text18, line) {
   if (!parser || !native) throw new EditError("parse", `${path29}: block operations need a parser for this file type`);
   const root = parser.parse(native, text18).root();
   const starting3 = [];
-  const visit3 = (node) => {
+  const visit4 = (node) => {
     const range = node.range();
     if (range.start.line === line - 1 && range.end.line > range.start.line) {
       starting3.push({ start: range.start.line, end: range.end.line });
     }
-    for (const child of node.children()) visit3(child);
+    for (const child of node.children()) visit4(child);
   };
-  for (const child of root.children()) visit3(child);
+  for (const child of root.children()) visit4(child);
   if (starting3.length === 0) throw new EditError("ambiguous_boundary", `no block starts on line ${line} of ${path29}`);
   const block2 = starting3.reduce((best, next) => next.end - next.start > best.end - best.start ? next : best);
   return { a: block2.start, b: block2.end + 1 };
@@ -144312,8 +145762,8 @@ function langOrNull(parser, language) {
   }
 }
 function hasParseError(parser, lang, content) {
-  const visit3 = (node) => node.kind() === "ERROR" || node.children().some(visit3);
-  return visit3(parser.parse(lang, content).root());
+  const visit4 = (node) => node.kind() === "ERROR" || node.children().some(visit4);
+  return visit4(parser.parse(lang, content).root());
 }
 async function checkParse(plans) {
   const notes = [];
@@ -156558,22 +158008,22 @@ function checkSnapshotSize(snapshot) {
       throw new ExplorerError("REPORT_TOO_LARGE", "Normalized snapshot exceeds the byte limit.");
     }
   };
-  const visit3 = (value) => {
+  const visit4 = (value) => {
     if (Array.isArray(value)) {
       add3(2 + Math.max(0, value.length - 1));
-      for (const entry2 of value) visit3(entry2);
+      for (const entry2 of value) visit4(entry2);
     } else if (value !== null && typeof value === "object") {
       const entries3 = Object.entries(value).filter(([, entry2]) => entry2 !== void 0);
       add3(2 + Math.max(0, entries3.length - 1));
       for (const [key, entry2] of entries3) {
         add3(Buffer.byteLength(JSON.stringify(key)) + 1);
-        visit3(entry2);
+        visit4(entry2);
       }
     } else {
       add3(Buffer.byteLength(JSON.stringify(value)));
     }
   };
-  visit3(snapshot);
+  visit4(snapshot);
 }
 async function readBounded4(path29, max, checkCtime = true) {
   const file2 = await (0, import_promises24.open)(path29, import_node_fs100.constants.O_RDONLY | (import_node_fs100.constants.O_NOFOLLOW ?? 0) | (import_node_fs100.constants.O_NONBLOCK ?? 0));
@@ -158439,9 +159889,9 @@ async function downloadImage(url2, options = {}) {
       throw new Error(`Image download failed with HTTP ${status2}.`);
     }
     const bytes5 = await readBounded5(response, limit);
-    const format3 = rasterFormatOf(bytes5);
-    if (!format3) throw new Error("Image response is not a png, jpeg, gif or webp image.");
-    return { data: bytes5.toString("base64"), mimeType: MIME_BY_RASTER_FORMAT[format3] };
+    const format4 = rasterFormatOf(bytes5);
+    if (!format4) throw new Error("Image response is not a png, jpeg, gif or webp image.");
+    return { data: bytes5.toString("base64"), mimeType: MIME_BY_RASTER_FORMAT[format4] };
   }
 }
 var import_node_https3, import_node_net9, REDIRECT_STATUSES2, DATA_URL_PATTERN;
@@ -158467,9 +159917,9 @@ function loadProjectImage(path29, bytesLeft) {
   if (size > IMAGE_MAX_BYTES) throw new Error(`Input image is larger than 35 MiB: ${path29}`);
   if (size > bytesLeft) throw new Error(IMAGE_TOTAL_TOO_LARGE_MESSAGE);
   const bytes5 = (0, import_node_fs101.readFileSync)(file2);
-  const format3 = rasterFormatOf(bytes5);
-  if (!format3) throw new Error(`Input image is not a png, jpeg, gif or webp image: ${path29}`);
-  return { data: bytes5.toString("base64"), mimeType: MIME_BY_RASTER_FORMAT[format3] };
+  const format4 = rasterFormatOf(bytes5);
+  if (!format4) throw new Error(`Input image is not a png, jpeg, gif or webp image: ${path29}`);
+  return { data: bytes5.toString("base64"), mimeType: MIME_BY_RASTER_FORMAT[format4] };
 }
 async function resolveInputImages(values, signal) {
   if (values.length > MAX_INPUT_IMAGES) {
@@ -158567,14 +160017,14 @@ var init_http2 = __esm({
 });
 
 // src/tools/image/providers/openai.ts
-function requestFields(call2, format3) {
+function requestFields(call2, format4) {
   const { options } = call2;
   return {
     model: call2.model,
     prompt: call2.prompt,
     n: options.count,
     quality: options.quality,
-    output_format: format3,
+    output_format: format4,
     ...options.size ? { size: options.size } : {},
     ...options.background ? { background: options.background } : {},
     ...options.complexity ? { complexity: options.complexity } : {},
@@ -158583,14 +160033,14 @@ function requestFields(call2, format3) {
     ...options.frameDurationMs !== void 0 ? { frame_duration_ms: options.frameDurationMs } : {}
   };
 }
-function editForm(call2, format3) {
+function editForm(call2, format4) {
   const form = new FormData();
   const field = call2.inputImages.length > 1 ? "image[]" : "image";
   for (const image2 of call2.inputImages) {
     const blob = new Blob([Buffer.from(image2.data, "base64")], { type: image2.mimeType });
     form.append(field, blob, `source.${extensionForMime(image2.mimeType)}`);
   }
-  for (const [name, value] of Object.entries(requestFields(call2, format3))) form.set(name, String(value));
+  for (const [name, value] of Object.entries(requestFields(call2, format4))) form.set(name, String(value));
   return form;
 }
 var openaiImageProvider;
@@ -158602,18 +160052,18 @@ var init_openai = __esm({
     openaiImageProvider = {
       defaultBaseUrl: "https://api.openai.com/v1",
       async generate(call2, signal) {
-        const format3 = call2.options.outputFormat;
+        const format4 = call2.options.outputFormat;
         const editing = call2.inputImages.length > 0;
         const route = editing ? "images/edits" : "images/generations";
         const headers = { accept: "application/json", authorization: `Bearer ${call2.apiKey}` };
-        const body = editing ? editForm(call2, format3) : JSON.stringify(requestFields(call2, format3));
+        const body = editing ? editForm(call2, format4) : JSON.stringify(requestFields(call2, format4));
         const rawText = await postRequest(`${call2.baseUrl}/${route}`, headers, body, signal, "OpenAI image request", call2.apiKey);
         const reply10 = parseJsonReply(rawText, "OpenAI");
         if (!Array.isArray(reply10.data)) throw new Error("OpenAI image reply has no data list.");
         const images = [];
         for (const item of reply10.data) {
           if (typeof item.b64_json === "string" && item.b64_json.length > 0) {
-            images.push(inlineImageOf(item.b64_json, format3));
+            images.push(inlineImageOf(item.b64_json, format4));
           }
         }
         return { images };
@@ -170226,17 +171676,17 @@ function communities(graph) {
   const sorted = [...groups.values()].map((members) => members.sort()).sort((a, b) => b.length - a.length || a[0].localeCompare(b[0]));
   return sorted.map((members, i) => `community ${i + 1} (${members.length} pages): ${members.join(", ")}`).join("\n") || "no communities";
 }
-function exportToFile(root, graph, format3) {
-  const document = exportGraph(graph, format3);
+function exportToFile(root, graph, format4) {
+  const document = exportGraph(graph, format4);
   ensureWikiDir(root);
-  const file2 = (0, import_path195.join)(getWikiDir(root), `graph.${EXPORT_EXTENSION[format3]}`);
+  const file2 = (0, import_path195.join)(getWikiDir(root), `graph.${EXPORT_EXTENSION[format4]}`);
   atomicWriteFileSync(file2, document);
   return `exported ${Buffer.byteLength(document, "utf-8")} bytes to ${file2}`;
 }
-function exportGraph(graph, format3) {
+function exportGraph(graph, format4) {
   const pages = [...graph.pages.values()];
-  if (format3 === "graphml") return toGraphML(graph, pages);
-  if (format3 === "jsonld") return toJsonLd(graph, pages);
+  if (format4 === "graphml") return toGraphML(graph, pages);
+  if (format4 === "jsonld") return toJsonLd(graph, pages);
   return JSON.stringify({
     nodes: pages.map((p) => ({ id: p.filename, title: p.frontmatter.title, tags: p.frontmatter.tags })),
     edges: graph.edges
@@ -172002,7 +173452,7 @@ var require_regexp_tree = __commonJS({
       /**
        * Parses a string.
        */
-      parse: function parse18(string4, parseOptions3) {
+      parse: function parse19(string4, parseOptions3) {
         if (!tokenizer) {
           throw new Error("Tokenizer instance wasn't specified.");
         }
@@ -172706,8 +174156,8 @@ var require_node_path = __commonJS({
       }, {
         key: "jsonEncode",
         value: function jsonEncode() {
-          var _ref = arguments.length > 0 && arguments[0] !== void 0 ? arguments[0] : {}, format3 = _ref.format, useLoc = _ref.useLoc;
-          return JSON.stringify(this.node, useLoc ? null : jsonSkipLoc, format3);
+          var _ref = arguments.length > 0 && arguments[0] !== void 0 ? arguments[0] : {}, format4 = _ref.format, useLoc = _ref.useLoc;
+          return JSON.stringify(this.node, useLoc ? null : jsonSkipLoc, format4);
         }
         /**
          * Returns previous sibling.
@@ -172815,7 +174265,7 @@ var require_traverse = __commonJS({
       var pre = options.pre;
       var post3 = options.post;
       var skipProperty = options.skipProperty;
-      function visit3(node, parent, prop, idx) {
+      function visit4(node, parent, prop, idx) {
         if (!node || typeof node.type !== "string") {
           return;
         }
@@ -172841,12 +174291,12 @@ var require_traverse = __commonJS({
                 var index = 0;
                 NodePath.traversingIndexStack.push(index);
                 while (index < child.length) {
-                  visit3(child[index], node, _prop, index);
+                  visit4(child[index], node, _prop, index);
                   index = NodePath.updateTraversingIndex(1);
                 }
                 NodePath.traversingIndexStack.pop();
               } else {
-                visit3(child, node, _prop);
+                visit4(child, node, _prop);
               }
             }
           }
@@ -172855,7 +174305,7 @@ var require_traverse = __commonJS({
           post3(node, parent, prop, idx);
         }
       }
-      visit3(root, null);
+      visit4(root, null);
     }
     module2.exports = {
       /**
@@ -176112,7 +177562,7 @@ var require_regexp_tree2 = __commonJS({
        *
        * @return Object AST
        */
-      parse: function parse18(regexp, options) {
+      parse: function parse19(regexp, options) {
         return parser.parse("" + regexp, options);
       },
       /**
@@ -176714,7 +178164,7 @@ function capLabelIndex(text18) {
   return text18.slice(0, LABEL_INDEX_CHARS);
 }
 var LABEL_INDEX_CHARS;
-var init_format2 = __esm({
+var init_format3 = __esm({
   "src/hooks/memory-recall/format.ts"() {
     "use strict";
     LABEL_INDEX_CHARS = 4e3;
@@ -176877,7 +178327,7 @@ function endpointAllowed(raw) {
 var init_judge = __esm({
   "src/hooks/memory-recall/judge.ts"() {
     "use strict";
-    init_format2();
+    init_format3();
     init_provider2();
   }
 });
@@ -177426,7 +178876,7 @@ function parseArrayValue(rawValue, lines2, currentIndex) {
   return { value: parseStringValue(rawValue), consumed: 1 };
 }
 var import_node_crypto63;
-var init_parser2 = __esm({
+var init_parser3 = __esm({
   "src/hooks/learner/parser.ts"() {
     "use strict";
     import_node_crypto63 = require("node:crypto");
@@ -177482,7 +178932,7 @@ var init_loader3 = __esm({
     import_crypto85 = require("crypto");
     import_path200 = require("path");
     init_finder2();
-    init_parser2();
+    init_parser3();
     init_constants5();
   }
 });
@@ -181160,12 +182610,12 @@ var init_errors3 = __esm({
 });
 
 // node_modules/zod/v4/classic/parse.js
-var parse10, parseAsync2, safeParse3, safeParseAsync2;
+var parse12, parseAsync2, safeParse3, safeParseAsync2;
 var init_parse9 = __esm({
   "node_modules/zod/v4/classic/parse.js"() {
     init_core3();
     init_errors3();
-    parse10 = /* @__PURE__ */ _parse(ZodRealError);
+    parse12 = /* @__PURE__ */ _parse(ZodRealError);
     parseAsync2 = /* @__PURE__ */ _parseAsync(ZodRealError);
     safeParse3 = /* @__PURE__ */ _safeParse(ZodRealError);
     safeParseAsync2 = /* @__PURE__ */ _safeParseAsync(ZodRealError);
@@ -181401,7 +182851,7 @@ var init_schemas4 = __esm({
         reg.add(inst, meta);
         return inst;
       });
-      inst.parse = (data, params) => parse10(inst, data, params, { callee: inst.parse });
+      inst.parse = (data, params) => parse12(inst, data, params, { callee: inst.parse });
       inst.safeParse = (data, params) => safeParse3(inst, data, params);
       inst.parseAsync = async (data, params) => parseAsync2(inst, data, params, { callee: inst.parseAsync });
       inst.safeParseAsync = async (data, params) => safeParseAsync2(inst, data, params);
@@ -188650,7 +190100,7 @@ var require_fast_uri = __commonJS({
         normalizeString(uri, options);
       } else if (typeof uri === "object") {
         uri = /** @type {T} */
-        parse18(serialize(uri, options), options);
+        parse19(serialize(uri, options), options);
       }
       return uri;
     }
@@ -188693,8 +190143,8 @@ var require_fast_uri = __commonJS({
     function resolveComponent(base, relative73, options, skipNormalization) {
       const target2 = {};
       if (!skipNormalization) {
-        base = parse18(serialize(base, options), options);
-        relative73 = parse18(serialize(relative73, options), options);
+        base = parse19(serialize(base, options), options);
+        relative73 = parse19(serialize(relative73, options), options);
       }
       options = options || {};
       if (!options.tolerant && relative73.scheme) {
@@ -189012,7 +190462,7 @@ var require_fast_uri = __commonJS({
       }
       return { parsed, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme };
     }
-    function parse18(uri, opts) {
+    function parse19(uri, opts) {
       return parseWithStatus(uri, opts).parsed;
     }
     function normalizeString(uri, opts) {
@@ -189049,7 +190499,7 @@ var require_fast_uri = __commonJS({
       resolveComponent,
       equal,
       serialize,
-      parse: parse18
+      parse: parse19
     };
     module2.exports = fastUri;
     module2.exports.default = fastUri;
@@ -189451,10 +190901,10 @@ var require_core = __commonJS({
         return this;
       }
       // Add format
-      addFormat(name, format3) {
-        if (typeof format3 == "string")
-          format3 = new RegExp(format3);
-        this.formats[name] = format3;
+      addFormat(name, format4) {
+        if (typeof format4 == "string")
+          format4 = new RegExp(format4);
+        this.formats[name] = format4;
         return this;
       }
       errorsText(errors = this.errors, { separator = ", ", dataVar = "data" } = {}) {
@@ -189572,9 +191022,9 @@ var require_core = __commonJS({
     }
     function addInitialFormats() {
       for (const name in this.opts.formats) {
-        const format3 = this.opts.formats[name];
-        if (format3)
-          this.addFormat(name, format3);
+        const format4 = this.opts.formats[name];
+        if (format4)
+          this.addFormat(name, format4);
       }
     }
     function addInitialKeywords(defs) {
@@ -191257,18 +192707,18 @@ var require_format = __commonJS({
           });
           const fDef = gen.const("fDef", (0, codegen_1._)`${fmts}[${schemaCode}]`);
           const fType = gen.let("fType");
-          const format3 = gen.let("format");
-          gen.if((0, codegen_1._)`typeof ${fDef} == "object" && !(${fDef} instanceof RegExp)`, () => gen.assign(fType, (0, codegen_1._)`${fDef}.type || "string"`).assign(format3, (0, codegen_1._)`${fDef}.validate`), () => gen.assign(fType, (0, codegen_1._)`"string"`).assign(format3, fDef));
+          const format4 = gen.let("format");
+          gen.if((0, codegen_1._)`typeof ${fDef} == "object" && !(${fDef} instanceof RegExp)`, () => gen.assign(fType, (0, codegen_1._)`${fDef}.type || "string"`).assign(format4, (0, codegen_1._)`${fDef}.validate`), () => gen.assign(fType, (0, codegen_1._)`"string"`).assign(format4, fDef));
           cxt.fail$data((0, codegen_1.or)(unknownFmt(), invalidFmt()));
           function unknownFmt() {
             if (opts.strictSchema === false)
               return codegen_1.nil;
-            return (0, codegen_1._)`${schemaCode} && !${format3}`;
+            return (0, codegen_1._)`${schemaCode} && !${format4}`;
           }
           function invalidFmt() {
-            const callFormat = schemaEnv.$async ? (0, codegen_1._)`(${fDef}.async ? await ${format3}(${data}) : ${format3}(${data}))` : (0, codegen_1._)`${format3}(${data})`;
-            const validData = (0, codegen_1._)`(typeof ${format3} == "function" ? ${callFormat} : ${format3}.test(${data}))`;
-            return (0, codegen_1._)`${format3} && ${format3} !== true && ${fType} === ${ruleType} && !${validData}`;
+            const callFormat = schemaEnv.$async ? (0, codegen_1._)`(${fDef}.async ? await ${format4}(${data}) : ${format4}(${data}))` : (0, codegen_1._)`${format4}(${data})`;
+            const validData = (0, codegen_1._)`(typeof ${format4} == "function" ? ${callFormat} : ${format4}.test(${data}))`;
+            return (0, codegen_1._)`${format4} && ${format4} !== true && ${fType} === ${ruleType} && !${validData}`;
           }
         }
         function validateFormat() {
@@ -191279,7 +192729,7 @@ var require_format = __commonJS({
           }
           if (formatDef === true)
             return;
-          const [fmtType, format3, fmtRef] = getFormat(formatDef);
+          const [fmtType, format4, fmtRef] = getFormat(formatDef);
           if (fmtType === ruleType)
             cxt.pass(validCondition());
           function unknownFormat() {
@@ -191306,7 +192756,7 @@ var require_format = __commonJS({
                 throw new Error("async format in sync schema");
               return (0, codegen_1._)`await ${fmtRef}(${data})`;
             }
-            return typeof format3 == "function" ? (0, codegen_1._)`${fmtRef}(${data})` : (0, codegen_1._)`${fmtRef}.test(${data})`;
+            return typeof format4 == "function" ? (0, codegen_1._)`${fmtRef}(${data})` : (0, codegen_1._)`${fmtRef}.test(${data})`;
           }
         }
       }
@@ -191321,8 +192771,8 @@ var require_format2 = __commonJS({
     "use strict";
     Object.defineProperty(exports2, "__esModule", { value: true });
     var format_1 = require_format();
-    var format3 = [format_1.default];
-    exports2.default = format3;
+    var format4 = [format_1.default];
+    exports2.default = format4;
   }
 });
 
@@ -191964,17 +193414,17 @@ var require_limit = __commonJS({
           cxt.fail$data((0, codegen_1.or)((0, codegen_1._)`typeof ${fmt} != "object"`, (0, codegen_1._)`${fmt} instanceof RegExp`, (0, codegen_1._)`typeof ${fmt}.compare != "function"`, compareCode(fmt)));
         }
         function validateFormat() {
-          const format3 = fCxt.schema;
-          const fmtDef = self.formats[format3];
+          const format4 = fCxt.schema;
+          const fmtDef = self.formats[format4];
           if (!fmtDef || fmtDef === true)
             return;
           if (typeof fmtDef != "object" || fmtDef instanceof RegExp || typeof fmtDef.compare != "function") {
-            throw new Error(`"${keyword}": format "${format3}" does not define "compare" function`);
+            throw new Error(`"${keyword}": format "${format4}" does not define "compare" function`);
           }
           const fmt = gen.scopeValue("formats", {
-            key: format3,
+            key: format4,
             ref: fmtDef,
-            code: opts.code.formats ? (0, codegen_1._)`${opts.code.formats}${(0, codegen_1.getProperty)(format3)}` : void 0
+            code: opts.code.formats ? (0, codegen_1._)`${opts.code.formats}${(0, codegen_1.getProperty)(format4)}` : void 0
           });
           cxt.fail$data(compareCode(fmt));
         }
@@ -193225,7 +194675,7 @@ var require_parse = __commonJS({
       }
       return parsed;
     }
-    function parse18(command, args, options) {
+    function parse19(command, args, options) {
       if (args && !Array.isArray(args)) {
         options = args;
         args = null;
@@ -193244,7 +194694,7 @@ var require_parse = __commonJS({
       };
       return options.shell ? parsed : parseNonShell(parsed);
     }
-    module2.exports = parse18;
+    module2.exports = parse19;
   }
 });
 
@@ -193303,16 +194753,16 @@ var require_cross_spawn = __commonJS({
   "node_modules/cross-spawn/index.js"(exports2, module2) {
     "use strict";
     var cp = require("child_process");
-    var parse18 = require_parse();
+    var parse19 = require_parse();
     var enoent = require_enoent();
     function spawn59(command, args, options) {
-      const parsed = parse18(command, args, options);
+      const parsed = parse19(command, args, options);
       const spawned = cp.spawn(parsed.command, parsed.args, parsed.options);
       enoent.hookChildProcess(spawned, parsed);
       return spawned;
     }
     function spawnSync58(command, args, options) {
-      const parsed = parse18(command, args, options);
+      const parsed = parse19(command, args, options);
       const result = cp.spawnSync(parsed.command, parsed.args, parsed.options);
       result.error = result.error || enoent.verifyENOENTSync(result.status, parsed);
       return result;
@@ -193320,7 +194770,7 @@ var require_cross_spawn = __commonJS({
     module2.exports = spawn59;
     module2.exports.spawn = spawn59;
     module2.exports.sync = spawnSync58;
-    module2.exports._parse = parse18;
+    module2.exports._parse = parse19;
     module2.exports._enoent = enoent;
   }
 });
@@ -196030,9 +197480,9 @@ var require_content_type = __commonJS({
     var QESC_REGEXP = /\\([\u000b\u0020-\u00ff])/g;
     var QUOTE_REGEXP = /([\\"])/g;
     var TYPE_REGEXP = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+\/[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
-    exports2.format = format3;
-    exports2.parse = parse18;
-    function format3(obj) {
+    exports2.format = format4;
+    exports2.parse = parse19;
+    function format4(obj) {
       if (!obj || typeof obj !== "object") {
         throw new TypeError("argument obj is required");
       }
@@ -196055,7 +197505,7 @@ var require_content_type = __commonJS({
       }
       return string4;
     }
-    function parse18(string4) {
+    function parse19(string4) {
       if (!string4) {
         throw new TypeError("argument string is required");
       }
@@ -215878,7 +217328,7 @@ var require_svgPath = __commonJS({
       ["Z", 0],
       ["z", 0]
     ]);
-    var parse18 = function(path29) {
+    var parse19 = function(path29) {
       var cmd;
       var ret = [];
       var args = [];
@@ -216200,7 +217650,7 @@ var require_svgPath = __commonJS({
       return result;
     };
     exports2.svgPathToOperators = function(path29) {
-      return apply(parse18(path29));
+      return apply(parse19(path29));
     };
   }
 });
@@ -226460,7 +227910,7 @@ var init_finalize_receipts = __esm({
 function stripControlChars(text18) {
   return String(text18).replace(CONTROL_CHARS_RE, "");
 }
-function stripComments2(text18) {
+function stripComments3(text18) {
   let out = "";
   let inString = false;
   for (let i = 0; i < text18.length; i++) {
@@ -226491,7 +227941,7 @@ function stripComments2(text18) {
   return out;
 }
 function stripJsonc(text18) {
-  const noComments = stripComments2(text18);
+  const noComments = stripComments3(text18);
   const closing = /\s*[}\]]/y;
   let out = "";
   let inString = false;
@@ -234762,17 +236212,17 @@ function validateStartTaskDependencies(tasks) {
   }
   const visiting = /* @__PURE__ */ new Set();
   const visited = /* @__PURE__ */ new Set();
-  const visit3 = (index) => {
+  const visit4 = (index) => {
     if (visiting.has(index))
       throw new Error(`cyclic_task_dependency:task-${index + 1}`);
     if (visited.has(index)) return;
     visiting.add(index);
     for (const dependencyId of dependencyByIndex.get(index) ?? [])
-      visit3(Number(dependencyId) - 1);
+      visit4(Number(dependencyId) - 1);
     visiting.delete(index);
     visited.add(index);
   };
-  for (let index = 0; index < taskCount; index++) visit3(index);
+  for (let index = 0; index < taskCount; index++) visit4(index);
   return dependencyByIndex;
 }
 function buildV2TaskInstruction(teamName, workerName, task, taskId, agentType, cliOutputContract, prFlowBaseBranch) {
@@ -246822,7 +248272,7 @@ var require_advisor_verdict = __commonJS({
       if (!profile2) return null;
       return [common, profile2].filter(Boolean).join("\n\n");
     }
-    function parse18(text18, { protocol, token } = {}) {
+    function parse19(text18, { protocol, token } = {}) {
       const raw = String(text18 ?? "");
       const none = (reason2) => ({ state: "none", reason: reason2, verdict: null, controlLine: false, concerns: [], citations: [], summary: null, criteria: null, text: raw });
       if (!raw.trim()) return none("empty");
@@ -246926,7 +248376,7 @@ var require_advisor_verdict = __commonJS({
       const warning = validation.invalid.length > 0 ? validation.invalid.map((c) => `WARNING: invalid citation (${c.raw}: ${c.reason})`).join("\n") : null;
       return { status: ADVISOR_STATUSES.OK, code: 0, advisory: true, warning };
     }
-    module2.exports = { PROTOCOLS, VERDICTS: VERDICTS3, controlToken: controlToken2, parseProfiles, systemRole, parse: parse18, validateCitations: validateCitations2, capAdvice, decide, ANNOUNCEMENT_THRESHOLD, ANNOUNCEMENT_PATTERN };
+    module2.exports = { PROTOCOLS, VERDICTS: VERDICTS3, controlToken: controlToken2, parseProfiles, systemRole, parse: parse19, validateCitations: validateCitations2, capAdvice, decide, ANNOUNCEMENT_THRESHOLD, ANNOUNCEMENT_PATTERN };
   }
 });
 
@@ -252199,8 +253649,8 @@ function renderAgentsMultiLine(agents, maxLines = 5) {
   }
   return { headerPart, detailLines };
 }
-function renderAgentsByFormat(agents, format3) {
-  switch (format3) {
+function renderAgentsByFormat(agents, format4) {
+  switch (format4) {
     case "count":
       return renderAgents(agents);
     case "codes":
@@ -252797,9 +254247,9 @@ var init_permission = __esm({
 });
 
 // src/hud/elements/thinking.ts
-function renderThinking(state, format3 = "text", labels = DEFAULT_HUD_LABELS) {
+function renderThinking(state, format4 = "text", labels = DEFAULT_HUD_LABELS) {
   if (!state?.active) return null;
-  switch (format3) {
+  switch (format4) {
     case "bubble":
       return "\u{1F4AD}";
     case "brain":
@@ -253054,10 +254504,10 @@ function pathToFileUrl(absPath2) {
   const url2 = (0, import_node_url31.pathToFileURL)(`${normalized}${import_node_path239.sep}`).href;
   return url2.slice(0, -1);
 }
-function renderCwd(cwd, format3 = "relative", useHyperlinks = false) {
+function renderCwd(cwd, format4 = "relative", useHyperlinks = false) {
   if (!cwd) return null;
   let displayPath2;
-  switch (format3) {
+  switch (format4) {
     case "relative": {
       const home = (0, import_node_os39.homedir)().replace(/\\/g, "/");
       const normalizedCwd = cwd.replace(/\\/g, "/");
@@ -253611,9 +255061,9 @@ function extractVersion(modelId) {
   if (displayMatch) return displayMatch[1];
   return null;
 }
-function formatModelName(modelId, format3 = "short") {
+function formatModelName(modelId, format4 = "short") {
   if (!modelId) return null;
-  if (format3 === "full") {
+  if (format4 === "full") {
     return truncateToWidth(modelId, 40);
   }
   const id = modelId.toLowerCase();
@@ -253624,14 +255074,14 @@ function formatModelName(modelId, format3 = "short") {
   if (!shortName2) {
     return truncateToWidth(modelId, 20);
   }
-  if (format3 === "versioned") {
+  if (format4 === "versioned") {
     const version4 = extractVersion(id);
     if (version4) return `${shortName2} ${version4}`;
   }
   return shortName2;
 }
-function renderModel(modelId, format3 = "versioned", labels = DEFAULT_HUD_LABELS, brackets = true) {
-  const name = formatModelName(modelId, format3);
+function renderModel(modelId, format4 = "versioned", labels = DEFAULT_HUD_LABELS, brackets = true) {
+  const name = formatModelName(modelId, format4);
   if (!name) return null;
   return cyan(brackets ? `${labels.model}:[${name}]` : `${labels.model}: ${name}`);
 }
@@ -253708,22 +255158,22 @@ var init_api_key_source = __esm({
 });
 
 // src/hud/elements/call-counts.ts
-function shouldUseAscii(format3 = "auto") {
-  if (format3 === "ascii") return true;
-  if (format3 === "emoji") return false;
+function shouldUseAscii(format4 = "auto") {
+  if (format4 === "ascii") return true;
+  if (format4 === "emoji") return false;
   return process.platform === "win32" || isWSL();
 }
-function getIcons(format3 = "auto", labels = DEFAULT_HUD_LABELS) {
-  const useAscii = shouldUseAscii(format3);
+function getIcons(format4 = "auto", labels = DEFAULT_HUD_LABELS) {
+  const useAscii = shouldUseAscii(format4);
   return {
     tool: useAscii ? `${labels.tool}:` : "\u{1F527}",
     agent: useAscii ? `${labels.agent}:` : "\u{1F916}",
     skill: useAscii ? `${labels.skill}:` : "\u26A1"
   };
 }
-function renderCallCounts(toolCalls, agentInvocations, skillUsages, format3 = "auto", labels = DEFAULT_HUD_LABELS) {
+function renderCallCounts(toolCalls, agentInvocations, skillUsages, format4 = "auto", labels = DEFAULT_HUD_LABELS) {
   const parts = [];
-  const icons = getIcons(format3, labels);
+  const icons = getIcons(format4, labels);
   if (toolCalls > 0) {
     parts.push(`${icons.tool}${toolCalls}`);
   }
@@ -254192,8 +255642,8 @@ async function render6(context, config5) {
     if (ctx) rendered.set("contextBar", ctx);
   }
   if (enabledElements.agents) {
-    const format3 = enabledElements.agentsFormat || "codes";
-    if (format3 === "multiline") {
+    const format4 = enabledElements.agentsFormat || "codes";
+    if (format4 === "multiline") {
       const maxLines = enabledElements.agentsMaxLines || 5;
       const result = renderAgentsMultiLine(context.activeAgents, maxLines);
       if (result.headerPart) rendered.set("agents", result.headerPart);
@@ -254201,7 +255651,7 @@ async function render6(context, config5) {
         renderedDetail.set("agents", result.detailLines);
       }
     } else {
-      const agents = renderAgentsByFormat(context.activeAgents, format3);
+      const agents = renderAgentsByFormat(context.activeAgents, format4);
       if (agents) rendered.set("agents", agents);
     }
   }
@@ -269900,8 +271350,8 @@ var init_action_watchdog = __esm({
 });
 
 // src/hooks/session-end/callbacks.ts
-function formatSessionSummary(metrics, format3 = "markdown") {
-  if (format3 === "json") {
+function formatSessionSummary(metrics, format4 = "markdown") {
+  if (format4 === "json") {
     return JSON.stringify(metrics, null, 2);
   }
   const duration3 = metrics.duration_ms ? `${Math.floor(metrics.duration_ms / 1e3 / 60)}m ${Math.floor(metrics.duration_ms / 1e3 % 60)}s` : "unknown";
@@ -270435,7 +271885,7 @@ var init_session_hooks = __esm({
     init_config7();
     init_open_conflicts();
     init_gate();
-    init_format2();
+    init_format3();
   }
 });
 
@@ -283299,21 +284749,21 @@ function docsExportCommand(input, options) {
   if (!parsedFormat.success) {
     return fail9(`--to must be one of: ${DOC_FORMATS.join(", ")}`, 1);
   }
-  const format3 = parsedFormat.data;
+  const format4 = parsedFormat.data;
   if (!(0, import_node_fs73.existsSync)(input) || !(0, import_node_fs73.statSync)(input).isFile()) {
     return fail9(`input file not found: ${input}`, 1);
   }
   if (options.referenceDoc !== void 0) {
-    if (!REFERENCE_FORMATS.includes(format3)) {
+    if (!REFERENCE_FORMATS.includes(format4)) {
       return fail9(`--reference-doc applies only to ${REFERENCE_FORMATS.join(" and ")}`, 1);
     }
     if (!(0, import_node_fs73.existsSync)(options.referenceDoc) || !(0, import_node_fs73.statSync)(options.referenceDoc).isFile()) {
       return fail9(`reference document not found: ${options.referenceDoc}`, 1);
     }
   }
-  const outArg = options.out ?? (0, import_node_path74.join)((0, import_node_path74.dirname)(input), `${(0, import_node_path74.basename)(input, (0, import_node_path74.extname)(input))}.${format3}`);
-  if ((0, import_node_path74.extname)(outArg) !== `.${format3}`) {
-    return fail9(`the output path must end in .${format3} for --to ${format3}: ${outArg}`, 1);
+  const outArg = options.out ?? (0, import_node_path74.join)((0, import_node_path74.dirname)(input), `${(0, import_node_path74.basename)(input, (0, import_node_path74.extname)(input))}.${format4}`);
+  if ((0, import_node_path74.extname)(outArg) !== `.${format4}`) {
+    return fail9(`the output path must end in .${format4} for --to ${format4}: ${outArg}`, 1);
   }
   const outDir = (0, import_node_path74.dirname)(outArg);
   if (!(0, import_node_fs73.existsSync)(outDir)) {
@@ -283326,14 +284776,14 @@ function docsExportCommand(input, options) {
   try {
     return withFileLockSync(
       lockPathFor(initialTarget.path),
-      () => exportLocked(input, outArg, outDir, format3, options),
+      () => exportLocked(input, outArg, outDir, format4, options),
       { timeoutMs: PANDOC_TIMEOUT_MS + 1e4 }
     );
   } catch (error2) {
     return fail9(`could not lock output ${outArg}: ${error2 instanceof Error ? error2.message : String(error2)}`, 1);
   }
 }
-function exportLocked(input, outArg, outDir, format3, options) {
+function exportLocked(input, outArg, outDir, format4, options) {
   const target2 = outputTarget(outArg);
   if (target2 === "dangling") {
     return fail9(`output is a dangling symbolic link: ${outArg}`, 1);
@@ -283355,7 +284805,7 @@ function exportLocked(input, outArg, outDir, format3, options) {
     return fail9(PANDOC_HINT, 2);
   }
   const args = [input, "-o", outArg];
-  if (format3 === "pdf") {
+  if (format4 === "pdf") {
     const engine3 = PDF_ENGINES.find(toolAvailable);
     if (engine3 === void 0) {
       return fail9(
@@ -287332,7 +288782,7 @@ init_security_config();
 // src/policy/schema.ts
 var import_fs188 = require("fs");
 var import_path214 = require("path");
-var import_jsonc_parser4 = require("jsonc-parser");
+init_main();
 init_security_config();
 var POLICY_RELATIVE_PATH = (0, import_path214.join)(".omc", "policy.jsonc");
 var POLICY_INVALID_CHECK = "policy/policy-jsonc-invalid";
@@ -287401,12 +288851,12 @@ function checkObject(value, fields, path29, findings) {
 }
 function parsePolicy(text18) {
   const errors = [];
-  const value = (0, import_jsonc_parser4.parse)(text18, errors, { allowTrailingComma: true });
+  const value = parse9(text18, errors, { allowTrailingComma: true });
   if (errors.length > 0) {
     const first = errors[0];
     return {
       policy: null,
-      findings: [invalid4("", `the file is not valid JSONC: ${(0, import_jsonc_parser4.printParseErrorCode)(first.error)} at offset ${first.offset}`)]
+      findings: [invalid4("", `the file is not valid JSONC: ${printParseErrorCode(first.error)} at offset ${first.offset}`)]
     };
   }
   if (!isObject6(value)) {
@@ -288285,8 +289735,8 @@ function parseEspeakLine(line) {
   return { id: columns[4], name: columns[3] };
 }
 function parseDefaultLines(output, platform2) {
-  const parse18 = platform2 === "darwin" ? parseSayLine : parseEspeakLine;
-  return output.split(/\r?\n/).map((line) => parse18(line)).filter((entry2) => entry2 !== null);
+  const parse19 = platform2 === "darwin" ? parseSayLine : parseEspeakLine;
+  return output.split(/\r?\n/).map((line) => parse19(line)).filter((entry2) => entry2 !== null);
 }
 function run4(command, args, env2) {
   return new Promise((resolve194, reject) => {
@@ -296452,13 +297902,13 @@ function writeExport(path29, text18, force) {
 }
 async function sessionExportCommand(sessionId, options, logger = console) {
   return runSessionCommand(logger, async () => {
-    const format3 = options.format ?? "md";
-    if (format3 !== "md" && format3 !== "json") throw new Error(`Unknown format: ${format3} (use md or json)`);
+    const format4 = options.format ?? "md";
+    if (format4 !== "md" && format4 !== "json") throw new Error(`Unknown format: ${format4} (use md or json)`);
     const lookup3 = lookupSession(sessionId, options);
     if (!lookup3.ok) throw new Error(lookup3.message);
     const loaded3 = await loadTranscript(lookup3.ref, false);
     const turns = exportTurns(recordsOf(loaded3.entries, false), options.full === true);
-    const text18 = format3 === "json" ? `${JSON.stringify({ sessionId, turns }, null, 2)}
+    const text18 = format4 === "json" ? `${JSON.stringify({ sessionId, turns }, null, 2)}
 ` : toMarkdown(sessionId, turns);
     if (options.out === void 0) {
       logger.log(text18.trimEnd());
@@ -304003,9 +305453,9 @@ function parseTaskDelegationPlan(value) {
     plan.subtask_candidates = raw.subtask_candidates;
   }
   if ("child_report_format" in raw) {
-    const format3 = raw.child_report_format;
-    if (format3 !== "bullets" && format3 !== "json") throw new Error("delegation.child_report_format must be bullets or json when provided");
-    plan.child_report_format = format3;
+    const format4 = raw.child_report_format;
+    if (format4 !== "bullets" && format4 !== "json") throw new Error("delegation.child_report_format must be bullets or json when provided");
+    plan.child_report_format = format4;
   }
   if ("skip_allowed_reason_required" in raw) {
     if (typeof raw.skip_allowed_reason_required !== "boolean") throw new Error("delegation.skip_allowed_reason_required must be a boolean when provided");
@@ -311447,7 +312897,7 @@ var import_fs241 = require("fs");
 var import_path271 = require("path");
 init_worktree_paths();
 init_constants5();
-init_parser2();
+init_parser3();
 init_constants5();
 init_frontmatter();
 init_paths();
@@ -316214,7 +317664,7 @@ async function launchCommand(args) {
 // src/cli/model-profile.ts
 var import_fs250 = require("fs");
 var import_path279 = require("path");
-var import_jsonc_parser5 = require("jsonc-parser");
+init_main();
 init_atomic_write();
 init_loader();
 init_model_profiles();
@@ -316243,11 +317693,11 @@ function setActiveModelProfile(name, options) {
   const target2 = (0, import_fs250.existsSync)(configPath2) ? (0, import_fs250.realpathSync)(configPath2) : configPath2;
   const text18 = (0, import_fs250.existsSync)(target2) ? (0, import_fs250.readFileSync)(target2, "utf-8") : "";
   const source = text18.trim() ? text18 : "{}\n";
-  const edits = (0, import_jsonc_parser5.modify)(source, ["activeModelProfile"], name, {
+  const edits = modify(source, ["activeModelProfile"], name, {
     formattingOptions: { insertSpaces: true, tabSize: 2, eol: "\n" }
   });
   ensureDirSync((0, import_path279.dirname)(target2));
-  atomicWriteFileSync(target2, (0, import_jsonc_parser5.applyEdits)(source, edits));
+  atomicWriteFileSync(target2, applyEdits(source, edits));
   return target2;
 }
 function overriddenWarning(name, cwd, envName) {
@@ -317180,16 +318630,16 @@ function relativeTo(operations, operationsFor) {
 function measureTree(reader, topMtimeMs, ownedByFence) {
   let newestMs = ownedByFence ? 0 : topMtimeMs;
   let bytes5 = 0;
-  const visit3 = (directory, isTop) => {
+  const visit4 = (directory, isTop) => {
     for (const name of directory.names()) {
       if (ownedByFence && isTop && isFenceEntry(name)) continue;
       const stat10 = directory.stat(name);
       newestMs = Math.max(newestMs, stat10.mtimeMs);
       if (stat10.isFile()) bytes5 += stat10.size;
-      if (stat10.isDirectory()) directory.enter(name, stat10, (inner) => visit3(inner, false));
+      if (stat10.isDirectory()) directory.enter(name, stat10, (inner) => visit4(inner, false));
     }
   };
-  visit3(reader, true);
+  visit4(reader, true);
   return { newestMs, bytes: bytes5 };
 }
 function measureRun(runDir) {
@@ -318890,7 +320340,7 @@ function readRules(file2) {
 function listIndexableFiles(root) {
   const rules = [...readRules((0, import_path286.join)(root, ".gitignore")), ...readRules((0, import_path286.join)(root, ".omcignore"))];
   const files = [];
-  const visit3 = (directory, relDirectory) => {
+  const visit4 = (directory, relDirectory) => {
     const entries3 = (0, import_fs256.readdirSync)(directory, { withFileTypes: true }).sort(
       (a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0
     );
@@ -318901,7 +320351,7 @@ function listIndexableFiles(root) {
       if (entry2.isDirectory()) {
         if (EXCLUDED_DIRECTORIES.has(entry2.name) || ignoredBy2(rules, relPath, entry2.name, true)) continue;
         try {
-          visit3(absolute, relPath);
+          visit4(absolute, relPath);
         } catch (error2) {
           if (!isSkippableFileError(error2)) throw error2;
         }
@@ -318919,7 +320369,7 @@ function listIndexableFiles(root) {
       }
     }
   };
-  visit3(root, "");
+  visit4(root, "");
   return files;
 }
 function readIndexableText(absolute) {
@@ -325037,7 +326487,7 @@ async function modelCostCommand(options) {
   }
   const provider = options.provider ?? "codex";
   const mode = options.mode ?? "current";
-  const format3 = options.format ?? "text";
+  const format4 = options.format ?? "text";
   if (!PROVIDERS2.includes(provider)) {
     console.error(`[OMC] --provider must be one of: ${PROVIDERS2.join(", ")}`);
     return 2;
@@ -325046,7 +326496,7 @@ async function modelCostCommand(options) {
     console.error(`[OMC] --mode must be one of: ${MODES4.join(", ")}`);
     return 2;
   }
-  if (!FORMATS.includes(format3)) {
+  if (!FORMATS.includes(format4)) {
     console.error(`[OMC] --format must be one of: ${FORMATS.join(", ")}`);
     return 2;
   }
@@ -325073,7 +326523,7 @@ async function modelCostCommand(options) {
     }
     const totalCost = aggregateCosts(entries3).get(model) ?? null;
     const latest2 = latestDayCost(entries3, model);
-    if (format3 === "json") {
+    if (format4 === "json") {
       printJson4({
         provider,
         mode,
@@ -325099,7 +326549,7 @@ async function modelCostCommand(options) {
     console.error("[OMC] No model breakdowns found in codexbar cost payload.");
     return 2;
   }
-  if (format3 === "json") {
+  if (format4 === "json") {
     printJson4({
       provider,
       mode,
@@ -328151,7 +329601,7 @@ function lineMatches(content, search2) {
   }
   return found;
 }
-function applyEdit(content, edit, path29) {
+function applyEdit2(content, edit, path29) {
   const eol = eolOf(content);
   let search2 = withEol(edit.search, eol);
   let replace2 = withEol(edit.replace, eol);
@@ -328199,7 +329649,7 @@ function applyWebchatBlocks(root, blocks, options) {
       file2.wholeFile = true;
     } else {
       if (file2.content === null) throw new WebchatError(`${block2.path} does not exist; SEARCH/REPLACE needs an existing file`);
-      for (const edit of block2.edits) file2.content = applyEdit(file2.content, edit, block2.path);
+      for (const edit of block2.edits) file2.content = applyEdit2(file2.content, edit, block2.path);
     }
   }
   const lib2 = loadAdvisorInput();
@@ -330503,8 +331953,8 @@ function hasDsnWord(key) {
     return lower2.startsWith("dsn") || lower2.endsWith("dsn");
   });
 }
-function isSensitiveInput(key, format3) {
-  if (format3?.toLowerCase() === "password") return true;
+function isSensitiveInput(key, format4) {
+  if (format4?.toLowerCase() === "password") return true;
   if (NON_SECRET_KEY_NAME.test(key)) return false;
   return SENSITIVE_INPUT_KEY.test(key) || hasDsnWord(key) || SECRET_KEY_SUFFIX.test(key);
 }
