@@ -273,6 +273,8 @@ describe('auto-merge publication signature verification', () => {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     runGpg(verifyHome, ['--batch', '--quiet', '--check-trustdb']);
+    // Extra GPG output in `git log` must not hide the result.
+    git(repoRoot, 'config', 'log.showSignature', 'true');
     enableVerificationFromHook();
     const handle = await start();
     await handle.registerWorker(worker.name);

@@ -564,7 +564,10 @@ function verifyWorkerSignature(context: string, settings: string[], workerSha: s
       });
       return true;
     }
-    const validity = execFileSync('git', ['--no-pager', ...configArgs, 'log', '-1', '--format=%G?', workerSha], {
+    // log.showSignature would print GPG output before the format.
+    const validity = execFileSync('git', [
+      '--no-pager', ...configArgs, 'log', '-1', '--no-show-signature', '--format=%G?', workerSha,
+    ], {
       cwd: context,
       encoding: 'utf-8',
       stdio: 'pipe',
