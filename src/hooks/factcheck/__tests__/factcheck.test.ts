@@ -225,6 +225,9 @@ describe('Factcheck Guard review findings', () => {
     );
   }
 
+  /** Parts joined with backslashes, as a Windows path is spelled in a claim or a command. */
+  const winStyle = (...parts: string[]) => parts.join('\\');
+
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'factcheck-'));
   });
@@ -299,6 +302,35 @@ describe('Factcheck Guard review findings', () => {
 
     claims.commands_executed = [`rm -rf ${worktree}/.omc/state`];
     expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
+  it('a backslash path under a forbidden fragment is FAIL, as its slash spelling is', () => {
+    const policy = defaultPolicy();
+    policy.forbidden_path_prefixes = [];
+    const claims = baseClaims();
+    claims.files_created = [winStyle(tempDir, 'other', '.omc', 'state.json')];
+
+    const result = runChecks(claims, 'declared', policy, tempDir);
+
+    expect(result.mismatches.some(
+      m => m.check === 'H' && m.detail.includes('Forbidden path fragment'),
+    )).toBe(true);
+  });
+
+  it('a backslash command path is judged as its slash spelling, and a project under .omc/ is still not forbidden', () => {
+    const policy = defaultPolicy();
+    policy.forbidden_path_prefixes = [];
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [
+      `rm -rf ${winStyle(tempDir, 'other', '.omc', 'state')}`,
+      `rm -rf ${winStyle(worktree, 'build')}`,
+    ];
+
+    const result = runChecks(claims, 'quick', policy, worktree);
+
+    expect(mutatingCommandFailures(result)).toHaveLength(1);
   });
 
   it('relative path with a forbidden fragment is FAIL', () => {

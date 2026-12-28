@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readCallsConfig } from '../config.js';
 import { MockProvider } from '../core.js';
 import { createVoiceRuntime, type VoiceRuntime } from '../runtime.js';
@@ -42,12 +42,14 @@ describe('owner callback in the voice runtime', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await runtime?.close();
     runtime = undefined;
     rmSync(root, { recursive: true, force: true });
   });
 
-  it('answers a signed owner call with a busy reject, and a close before the 3 s callback leaves no call', async () => {
+  /** Starts the receiver of a Twilio runtime on a free port. The provider is a stand-in that places nothing. */
+  async function startReceiver() {
     const port = await freePort();
     const file = join(root, 'calls.json');
     writeFileSync(
@@ -63,14 +65,19 @@ describe('owner callback in the voice runtime', () => {
       }),
     );
     const provider = new MockProvider('twilio');
-    runtime = createVoiceRuntime({
+    const active = createVoiceRuntime({
       config: readCallsConfig(file),
       env: { OMC_TWILIO_AUTH_TOKEN: TOKEN },
       stateDir: root,
       provider,
     });
-    await runtime.ensureReceiver();
+    runtime = active;
+    await active.ensureReceiver();
+    return { port, provider, active };
+  }
 
+  /** The owner calls: the receiver answers with a busy reject, and the callback is scheduled. */
+  async function ownerCalls(port: number): Promise<void> {
     const params = { From: OWNER, To: TWILIO, CallSid: 'CA-runtime-1' };
     const response = await fetch(`http://127.0.0.1:${port}/voice/twilio`, {
       method: 'POST',
@@ -82,10 +89,27 @@ describe('owner callback in the voice runtime', () => {
     });
     expect(response.status).toBe(200);
     expect(await response.text()).toBe(BUSY);
+  }
 
-    // Closed before the 3 s delay: the callback is cancelled, so no call is placed at the provider.
-    await runtime.close();
+  it('a close before the 3 s callback leaves no call, also once 3 s have passed on the test clock', async () => {
+    const { port, provider, active } = await startReceiver();
+    // The callback timer is created while the clock is faked, so advancing the clock is what would fire it.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await ownerCalls(port);
+
+    await active.close();
     runtime = undefined;
+    await vi.advanceTimersByTimeAsync(3_001);
     expect(provider.calls.size).toBe(0);
+  });
+
+  it('without a close, the owner callback places exactly one call once 3 s have passed on the test clock', async () => {
+    const { port, provider } = await startReceiver();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await ownerCalls(port);
+
+    await vi.advanceTimersByTimeAsync(3_001);
+    await vi.waitFor(() => expect(provider.calls.size).toBe(1));
+    expect(provider.calls.size).toBe(1);
   });
 });

@@ -774,6 +774,33 @@ describe('parseTeamArgs comma-separated multi-type specs', () => {
   it('throws on total count exceeding maximum', () => {
     expect(() => parseTeamArgs(['15:codex,10:gemini', 'big task'])).toThrow('exceeds maximum');
   });
+
+  it('uses the configured default agent type for a bare count and a role-only spec', () => {
+    const bare = parseTeamArgs(['3'], 'codex');
+    expect(bare.workerCount).toBe(3);
+    expect(bare.agentTypes).toEqual(['codex', 'codex', 'codex']);
+
+    const roleOnly = parseTeamArgs(['2:architect'], 'codex');
+    expect(roleOnly.agentTypes).toEqual(['codex', 'codex']);
+    expect(roleOnly.role).toBe('architect');
+    expect(roleOnly.workerSpecs).toEqual([
+      { agentType: 'codex', role: 'architect' },
+      { agentType: 'codex', role: 'architect' },
+    ]);
+
+    const comma = parseTeamArgs(['1,1:gemini'], 'codex');
+    expect(comma.agentTypes).toEqual(['codex', 'gemini']);
+  });
+
+  it('keeps an explicit agent type over the configured default', () => {
+    const parsed = parseTeamArgs(['2:claude'], 'codex');
+    expect(parsed.agentTypes).toEqual(['claude', 'claude']);
+  });
+
+  it('keeps claude for a bare count when no default agent type is given', () => {
+    const parsed = parseTeamArgs(['2']);
+    expect(parsed.agentTypes).toEqual(['claude', 'claude']);
+  });
 });
 
 

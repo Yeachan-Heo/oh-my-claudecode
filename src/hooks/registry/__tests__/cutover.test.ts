@@ -1,18 +1,33 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import {
   clearDispatchTelemetryForTests,
+  type DispatchTelemetryRecord,
   hookEventForType,
   isDispatcherEnabled,
   isFamilyCutoverEnabled,
   readDispatchTelemetryTail,
   recordDispatchTelemetry,
   shouldLoosenOrdinaryEnforcement,
+  telemetryPath,
 } from '../cutover.js';
+
+const atomicWriteFailure = vi.hoisted(() => ({ armed: false }));
+
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      if (atomicWriteFailure.armed) throw new Error('simulated atomic write failure');
+      return actual.atomicWriteFileSync(...args);
+    },
+  };
+});
 
 describe('hook dispatcher cutover flags (#3708)', () => {
   const envKeys = ['OMC_HOOK_DISPATCHER', 'OMC_HOOK_CUTOVER', 'OMC_HOOK_ROLLBACK', 'OMC_HOOK_DISPATCHER_ROLLBACK'] as const;
@@ -156,6 +171,46 @@ describe('hook dispatcher bounded telemetry (#3708)', () => {
       recordedAt: new Date().toISOString(),
     });
     expect(readDispatchTelemetryTail(2).at(-1)?.appliedDecision).toBe('advisory');
+  });
+
+  const record: DispatchTelemetryRecord = {
+    schemaVersion: 1,
+    event: 'PostToolUse',
+    hookType: 'post-tool-use',
+    appliedDecision: 'none',
+    durationMs: 3,
+    recordedAt: '2026-12-28T00:00:00.000Z',
+  };
+
+  function seedTelemetry(): string {
+    const file = telemetryPath();
+    mkdirSync(dirname(file), { recursive: true });
+    const before = Array.from({ length: 600 }, (_, seq) => JSON.stringify({ schemaVersion: 1, seq })).join('\n') + '\n';
+    writeFileSync(file, before);
+    return file;
+  }
+
+  it('keeps the prior telemetry intact when the trimmed rewrite fails', () => {
+    const file = seedTelemetry();
+    const before = readFileSync(file, 'utf-8');
+
+    atomicWriteFailure.armed = true;
+    try {
+      expect(() => recordDispatchTelemetry(record)).not.toThrow();
+    } finally {
+      atomicWriteFailure.armed = false;
+    }
+    // Only the new record was appended; nothing was cut from the old lines.
+    expect(readFileSync(file, 'utf-8')).toBe(before + JSON.stringify(record) + '\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the telemetry file mode when it trims', () => {
+    const file = seedTelemetry();
+    chmodSync(file, 0o640);
+
+    recordDispatchTelemetry(record);
+    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(500);
+    expect(statSync(file).mode & 0o777).toBe(0o640);
   });
 });
   it('bridge preserves delegation hard stops under cutover (material enforcement)', async () => {

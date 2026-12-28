@@ -19,6 +19,7 @@ import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { createHookDispatcher } from './dispatcher.js';
 import { buildHookRegistry } from './registry.js';
@@ -211,7 +212,12 @@ function boundShadowFile(file: string): void {
     bytes += next;
     start -= 1;
   }
-  fs.writeFileSync(file, lines.slice(start).map((line) => `${line}\n`).join(''));
+  // Atomic replace keeps the prior log intact if the write fails; the temp file is private, so the
+  // existing mode is re-applied before the rename.
+  const mode = fs.statSync(file).mode & 0o7777;
+  atomicWriteFileSync(file, lines.slice(start).map((line) => `${line}\n`).join(''), {
+    beforeRename: ({ fd }) => fs.fchmodSync(fd, mode),
+  });
 }
 
 /** Append one record to the shadow log. A failed write is ignored: observation never changes the hook result. */

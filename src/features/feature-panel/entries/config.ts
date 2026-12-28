@@ -982,10 +982,10 @@ const file: GroupFile = {
     { name: 'omc-jsonc:routing.escalationKeywords', reason: retiredReason('routing.escalationKeywords') },
     { name: 'omc-jsonc:routing.maxEscalations', reason: retiredReason('routing.maxEscalations') },
     { name: 'omc-jsonc:routing.simplificationKeywords', reason: retiredReason('routing.simplificationKeywords') },
-    { name: 'omc-jsonc:startupCodebaseMap.enabled', reason: retiredReason('startupCodebaseMap.enabled') },
-    { name: 'omc-jsonc:startupCodebaseMap.maxDepth', reason: retiredReason('startupCodebaseMap.maxDepth') },
-    { name: 'omc-jsonc:startupCodebaseMap.maxFiles', reason: retiredReason('startupCodebaseMap.maxFiles') },
-    { name: 'omc-jsonc:startupCodebaseMap.skipSymlinks', reason: retiredReason('startupCodebaseMap.skipSymlinks') },
+    { name: 'omc-jsonc:startupCodebaseMap.enabled', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: true (src/config/loader.ts).' },
+    { name: 'omc-jsonc:startupCodebaseMap.maxDepth', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: 4 (src/config/loader.ts).' },
+    { name: 'omc-jsonc:startupCodebaseMap.maxFiles', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: 200 (src/config/loader.ts).' },
+    { name: 'omc-jsonc:startupCodebaseMap.skipSymlinks', reason: 'Read at session start by scripts/session-start.mjs, through buildAgentsOverlay (src/hooks/agents-overlay.ts), only when the user config file sets startupCodebaseMap. A value in .claude/omc.jsonc does not start the map. Standalone installs do not build it. Default: false (src/hooks/agents-overlay.ts).' },
   ],
 };
 

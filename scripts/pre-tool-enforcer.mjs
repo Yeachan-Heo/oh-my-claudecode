@@ -1034,14 +1034,13 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
 }
 
 // The model alias of the model group an agent belongs to (routing.modelAliases, OMC_MODEL_ALIAS_*). The group is the tier
-// of the agent definition's model. `inherit` takes the tier of the session model. On Bedrock and Vertex the alias must
-// resolve to a provider model, as an explicit tier alias must; otherwise nothing is set.
+// of the agent definition's model. An alias of `inherit` sets no model: the call keeps the model of its definition. On
+// Bedrock and Vertex the alias must resolve to a provider model, as an explicit tier alias must; otherwise nothing is set.
 function resolveGroupAliasModel(subagentType, directory) {
   const group = normalizeToCcAlias(readAgentDefinitionModel(subagentType));
   if (!group) return null;
-  const target = resolveConfiguredModelAlias(group, directory);
-  const model = target === 'inherit' ? normalizeToCcAlias(normalizedSessionModelId()) : target;
-  if (!model || !isTierAlias(model)) return null;
+  const model = resolveConfiguredModelAlias(group, directory);
+  if (!model || model === 'inherit' || !isTierAlias(model)) return null;
   if ((isBedrockProviderEnv() || isVertexProviderEnv()) && !resolveTierAliasToSafeModel(model, true)) return null;
   return model;
 }

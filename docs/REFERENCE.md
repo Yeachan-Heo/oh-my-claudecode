@@ -178,6 +178,173 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_STATE_TMP_ROOTS_SENSITIVE` | _(unset)_ | Set to `1` to treat subdirectories of `/tmp` and `/private/tmp` as sensitive locations for non-git state, as `/var` and `/usr` already are. Unset, only the exact paths `/tmp` and `/private/tmp` are refused; the directory named by `TMPDIR` is refused either way. The difference shows only when `TMPDIR` is not `/tmp` (always on macOS). |
 | `OMC_JEV_LOCAL_BACKEND` | _(unset)_ | Base URL of the OpenAI-compatible engine for the local Jev server (`node scripts/jev-local-server.mjs --port <N>`). Required to start it. See [Local engine on loopback](JEV.md#local-engine-on-loopback). |
 | `OMC_JEV_LOCAL_MODEL` | `gemma3:1b` | Model the local Jev server asks the engine for. |
+| `OMC_ALIAS_WARNINGS` | on (unset) | Set to `0` to stop the warning about a workflow alias. `OMC_QUIET=1` also hides it. |
+| `OMC_ALIAS_WARNING_OPT_OUT` | _(unset)_ | Older name of the `OMC_ALIAS_WARNINGS` opt-out, same values. Read only when `OMC_ALIAS_WARNINGS` is unset. |
+| `OMC_ALIAS_NO_WARNING` | _(unset)_ | Another older name of the same opt-out. Read last: only when `OMC_ALIAS_WARNINGS` and `OMC_ALIAS_WARNING_OPT_OUT` are both unset. |
+| `OMC_ALIAS_WARNINGS_DISABLED` | _(unset)_ | Set to `1` to hide the workflow alias warnings. |
+| `OMC_DISABLE_ALIAS_RESOLVER` | _(unset)_ | Set to `1` to turn workflow alias resolution off. |
+| `OMC_QUIET` | _(unset)_ | Set to `1` to hide the hook hints after tool calls and the alias warnings. Set to `2` to also hide the hints about agents and tasks. |
+| `OMC_APPROVAL_MODE` | `default` | Recorded only: the value is copied into the permissions snapshot of the team manifest. |
+| `OMC_NETWORK_ACCESS` | `0` | Recorded only: `1` is copied as `network_access: true` into the permissions snapshot of the team manifest. |
+| `OMC_BROWSER_PROFILE` | `omc` | Browser profile the browser MCP uses when `--profile` is not given. Profiles are declared under `browser.profiles`. |
+| `OMC_CADENCE_HINT` | `0` | Set to `1` to add the long-task cadence hint to persistent mode. |
+| `OMC_CHANNELS_OPS` | `0` | Set to `1` to keep the directory of chats and people the reply listener has seen. |
+| `OMC_CLI_SKIP_PARSE` | _(unset)_ | When set to a non-empty value, the CLI does not apply the `env` block of `settings.json` at startup. |
+| `OMC_CODEX_DISCOVERY` | `0` | Set to `1` to ask the Codex app server for its model list during provider checks and `omc config --validate`. |
+| `OMC_CODEX_DISCOVERY_TIMEOUT_MS` | `10000` | Time limit of one Codex model discovery in milliseconds. Non-integer or non-positive values use the default. |
+| `OMC_COOKIE_EXPORT` | `0` | Set to `1` to allow `scripts/cookie-export.mjs`. Otherwise it refuses to run. |
+| `OMC_COUNCIL_ROSTER` | _(unset)_ | Roster specification read by `omc council`. |
+| `OMC_COUNCIL_MAX_PARALLEL` | `2` | Maximum number of council calls run in parallel. Positive integer. |
+| `OMC_COUNCIL_PROVIDER_MAX_PARALLEL` | `1` | Parallel calls per provider when the provider-specific variable is not set. |
+| `OMC_COUNCIL_MAX_PARALLEL_CLAUDE` | `OMC_COUNCIL_PROVIDER_MAX_PARALLEL` | Parallel calls to the Claude provider. |
+| `OMC_COUNCIL_MAX_PARALLEL_CODEX` | `OMC_COUNCIL_PROVIDER_MAX_PARALLEL` | Parallel calls to the Codex provider. |
+| `OMC_COUNCIL_MAX_PARALLEL_GEMINI` | `OMC_COUNCIL_PROVIDER_MAX_PARALLEL` | Parallel calls to the Gemini provider. |
+| `OMC_COUNCIL_PROVIDER_PROBE` | `0` | Set to `1` to probe the providers before the council runs. |
+| `OMC_COUNCIL_REQUIRE_CONTEXT` | `0` | Set to `1` to turn on the context requirement of `omc council`. |
+| `OMC_COUNCIL_CHAIR_FALLBACK_MAX` | `1` | Non-negative integer: how many fallback chairs the council may use. |
+| `OMC_COUNCIL_QUOTE_VERIFY` | `1` | Set to `0` to turn off verification of the quotes in council answers. |
+| `OMC_COUNCIL_REQUIRE_GROUNDED_APPROVE` | `0` | Set to `1` to require grounded approvals in `omc council`. |
+| `OMC_COUNCIL_DIFF_BASE` | `HEAD` | Git revision the council diffs against for grounding. |
+| `OMC_CURSOR_DEFAULT_MODEL` | _(unset)_ | Default Cursor model for the external-model defaults. |
+| `OMC_DAILY_CHAIN_LIMIT` | `10` | Chain links allowed per intent per local calendar day. Fractions are floored; values below 1 use the default. |
+| `OMC_DEBUG_HOOKS` | _(unset)_ | Set to `1` to turn on hook debug output in `scripts/run.cjs`. |
+| `OMC_DELEGATE` | _(unset)_ | Set to `1` to turn on the delegate guard in the pre-tool enforcer, which denies some tool calls. |
+| `OMC_DISCORD_MENTION` | _(unset)_ | Mention text added to Discord notifications. The value is validated before use. |
+| `OMC_DISCORD_NOTIFIER_BOT_TOKEN` | _(unset)_ | Discord bot token for notifications. Alternative to `OMC_DISCORD_WEBHOOK_URL`. |
+| `OMC_DISCORD_NOTIFIER_CHANNEL` | _(unset)_ | Discord channel ID for the bot notifier. |
+| `OMC_DISCORD_WEBHOOK_URL` | _(unset)_ | Discord incoming webhook URL for notifications. |
+| `OMC_ENDPOINT_PROFILES_FILE` | `endpoints.jsonc` in the config directory | Path of the endpoint profile registry. |
+| `OMC_ESCALATION` | `0` | Set to `1` to show the open escalations of the project at session start. |
+| `OMC_EXTERNAL_MODELS_DEFAULT_PROVIDER` | _(unset)_ | Default external provider: `codex`, `gemini` or `antigravity`. Other values are ignored. |
+| `OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL` | _(unset)_ | Default model for the Codex provider. |
+| `OMC_EXTERNAL_MODELS_DEFAULT_GEMINI_MODEL` | _(unset)_ | Default model for the Gemini provider. |
+| `OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL` | _(unset)_ | Default model for the Antigravity provider. |
+| `OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL` | _(unset)_ | Default model for the Cursor provider. |
+| `OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL` | _(unset)_ | Default model for the Grok provider. |
+| `OMC_EXTERNAL_MODELS_FALLBACK_POLICY` | _(unset)_ | Model-failure fallback: `provider_chain`, `cross_provider` or `claude_only`. Other values are ignored. |
+| `OMC_FEISHU_APP_ID` | _(unset)_ | Feishu app ID for notifications. |
+| `OMC_FEISHU_APP_SECRET` | _(unset)_ | Feishu app secret for notifications. |
+| `OMC_FEISHU_CHAT_ID` | _(unset)_ | Feishu group chat ID (`oc_...`). |
+| `OMC_FEISHU_AUTHORIZED_OPEN_IDS` | empty | Comma-separated open IDs (`ou_...`) allowed to inject replies. Empty rejects all senders. |
+| `OMC_FEISHU_DOMAIN` | `feishu.cn` | `lark` selects `open.larksuite.com`; any other value selects `open.feishu.cn`. |
+| `OMC_FEISHU_PROVIDER` | `0` | Set to `1` to enable the Lark provider through `lark-cli`. |
+| `OMC_FEISHU_CONSUME` | `0` | Set to `1` to read Lark events (messages and card clicks) in the reply listener. Needs `OMC_FEISHU_PROVIDER=1`. |
+| `OMC_FEISHU_STEWARD_APP_ID` | _(unset)_ | Steward app ID for review notifications. Set together with `OMC_FEISHU_STEWARD_APP_SECRET`, or neither. |
+| `OMC_FEISHU_STEWARD_APP_SECRET` | _(unset)_ | Steward app secret. Set together with `OMC_FEISHU_STEWARD_APP_ID`, or neither. |
+| `OMC_FLEET_GH_TOKEN` | _(unset)_ | Token that the generated PR fleet ingest script uses for `gh`. |
+| `OMC_FOLLOW_THROUGH` | `0` | Set to `1` to turn on the commitment ledger, which records the owner's promises from authorized private conversations. |
+| `OMC_HOOK_CONFIG` | `omc_config.hook.json` in the Claude config directory | Path of the hook notification config file. |
+| `OMC_HUD_DISABLE_NPM_FALLBACK` | _(unset)_ | Set to `1` to stop the HUD wrapper from falling back to the npm package. |
+| `OMC_JEV_ENDPOINT_PROFILE` | _(unset)_ | Name of a `jev` endpoint profile in the endpoint registry. |
+| `OMC_JEV_FALLBACK_PROFILE` | _(unset)_ | Profile used while the breaker of the primary profile is open. |
+| `OMC_JOBS_DIR` | `team-jobs` in the global OMC state directory | Directory of the team job files. |
+| `OMC_LARK_CLI` | `lark-cli` | Binary that runs the Lark CLI. |
+| `OMC_LOCK_DEBUG` | _(unset)_ | Any non-empty value writes state-lock diagnostics to stderr. |
+| `OMC_LSP_CONTAINER_ID` | _(unset)_ | Container ID used for LSP instead of the detected devcontainer. |
+| `OMC_MCP_REGISTRY_PATH` | `mcp-registry.json` in the global OMC config directory | Path of the MCP registry file. |
+| `OMC_MEMORY_WEIGHT_STATED` | `1.0` | Ranking weight of memories with origin `stated`. Non-negative number; other values warn and use the default. |
+| `OMC_MEMORY_WEIGHT_UNKNOWN` | `0.8` | Ranking weight of memories with origin `unknown`. Same rules as `OMC_MEMORY_WEIGHT_STATED`. |
+| `OMC_MEMORY_WEIGHT_INFERRED` | `0.7` | Ranking weight of memories with origin `inferred`. Same rules as `OMC_MEMORY_WEIGHT_STATED`. |
+| `OMC_MEMORY_WEIGHT_IMPORTED` | `0.6` | Ranking weight of memories with origin `imported`. Same rules as `OMC_MEMORY_WEIGHT_STATED`. |
+| `OMC_MEMORY_WEIGHT_TOOL` | `0.5` | Ranking weight of memories with origin `tool`. Same rules as `OMC_MEMORY_WEIGHT_STATED`. |
+| `OMC_NEXTCLOUD_TALK_HOST` | `127.0.0.1` | Address the Nextcloud Talk webhook listens on. |
+| `OMC_NEXTCLOUD_TALK_PORT` | `8647` | Port the Nextcloud Talk webhook listens on. |
+| `OMC_NEXTCLOUD_TALK_ROOM` | _(unset)_ | Talk room token that receives the notifications. |
+| `OMC_NEXTCLOUD_TALK_SECRET` | _(unset)_ | Secret that signs the inbound and outbound Talk messages. |
+| `OMC_NOSTR_HOME_CHANNEL` | _(unset)_ | Nostr public key (x-only, hex) that receives the notifications. |
+| `OMC_NOSTR_RELAYS` | _(unset)_ | Comma-separated `ws://` or `wss://` relay URLs. |
+| `OMC_NOTIFY_TMUX_TAIL_LINES` | `15` | Lines of the tmux pane tail included in notifications. Positive integer; this variable beats `tmuxTailLines` in the config. |
+| `OMC_OBSERVER_SLACK_CHANNELS` | _(unset)_ | Comma-separated Slack channel IDs read by `scripts/observe-live-probe.mjs`. |
+| `OMC_OBS_REMOTE` | `0` | Set to `1` to queue captured observations for the relay. |
+| `OMC_OBS_REMOTE_URL` | _(unset)_ | Relay URL that captured observations are sent to. |
+| `OMC_OBS_REMOTE_SECRET_ENV` | _(unset)_ | Name of the environment variable that holds the relay secret. The variable holds the name, not the secret. |
+| `OMC_OPENCLAW` | `0` | Set to `1` to turn on OpenClaw wake-up messages. |
+| `OMC_OPENCLAW_CONFIG` | _(default location)_ | Path of the OpenClaw config file. |
+| `OMC_OPENCLAW_DEBUG` | `0` | Set to `1` to write the OpenClaw wake debug log to a file. |
+| `OMC_PERSISTENT_MODE_TIMEOUT_MS` | `18000` | Safety timeout of the persistent-mode stop hook in milliseconds. Positive integer. |
+| `OMC_QQBOT_APP_ID` | _(unset)_ | QQ Bot app ID. Required with `OMC_QQBOT_CLIENT_SECRET`. |
+| `OMC_QQBOT_CLIENT_SECRET` | _(unset)_ | QQ Bot client secret. Required with `OMC_QQBOT_APP_ID`. |
+| `OMC_QQBOT_HOME_CHANNEL` | _(unset)_ | Default target: `c2c:<user openid>` or `group:<group openid>`. |
+| `OMC_QQBOT_TOKEN_URL` | `https://bots.qq.com/app/getAppAccessToken` | Endpoint that issues the QQ Bot access token. |
+| `OMC_RALPH_VERIFY_REUSE` | `0` | Set to `1` to skip a verify command when the commit and the working tree match its last remembered result. |
+| `OMC_RALPH_VERIFY_TIMEOUT_SECONDS` | `600` | Per-command timeout of `omc ralph verify` in seconds. `--timeout` overrides it. |
+| `OMC_READ_BUDGET` | on | Set to `off` to disable the read-budget gate. It is on unless `context.readBudget.enabled` is `false`. |
+| `OMC_READ_BUDGET_MAX_LINES` | `1500` | Line threshold of the read budget for one run. Positive integer. |
+| `OMC_READ_BUDGET_MAX_BYTES` | `45000` | Byte threshold of the read budget for one run. Positive integer. |
+| `OMC_REPLY_CARRY_CURSORS` | `0` | Set to `1` to keep the reply cursors of the last listener run across a restart. |
+| `OMC_REPLY_DISCORD_USER_IDS` | _(unset)_ | Comma-separated Discord user IDs allowed to send replies. |
+| `OMC_REPLY_SLACK_USER_IDS` | _(unset)_ | Comma-separated Slack user IDs allowed to send replies. |
+| `OMC_REPLY_INCLUDE_PREFIX` | `true` | `true` or `false` sets the `[reply:<platform>]` prefix. Without it, the prefix is on unless `includePrefix` is `false` in the config. |
+| `OMC_REPLY_POLL_INTERVAL_MS` | `3000` | Polling interval of the reply listener in milliseconds. |
+| `OMC_REPLY_RATE_LIMIT` | `10` | Maximum number of reply messages per minute. |
+| `OMC_RESEARCH_GATE` | _(unset)_ | Set to `1` to block a Stop while a research run of the session is open, up to three times without progress. |
+| `OMC_REVIEW_APPROACH_ROUNDS` | `5` | Review round from which the approach signal may speak. Positive integer. |
+| `OMC_REVIEW_NAV_GLOBS` | `docs/**/_meta.ts` | Comma-separated globs for the docs navigation of reviews. Unset or empty uses the default. |
+| `OMC_REVIEW_NOTIFY` | _(unset)_ | Set to `1` to enable `omc review-notify`; the command refuses to run otherwise. |
+| `OMC_RUNTIME_CLI_PATH` | _(resolved from the package)_ | Path of the team runtime CLI, used instead of the resolved one. |
+| `OMC_SKILL_CURATOR` | _(unset)_ | Set to `1` to turn on the skill curator. With it off, no skill usage is recorded. |
+| `OMC_SLACK_BOT_TOKEN` | _(unset)_ | Slack bot token for the Slack bot notifier. |
+| `OMC_SLACK_APP_TOKEN` | _(unset)_ | Slack app-level token for the Slack bot notifier. |
+| `OMC_SLACK_BOT_CHANNEL` | _(unset)_ | Slack channel ID for the Slack bot notifier. |
+| `OMC_SLACK_MENTION` | _(unset)_ | Mention text added to Slack notifications. The value is validated before use. |
+| `OMC_SLACK_WEBHOOK_URL` | _(unset)_ | Slack incoming webhook URL for notifications. |
+| `OMC_SSH_BIN` | _(resolved by OMC)_ | Path of the `ssh` binary used by the SSH tools. |
+| `OMC_SYNOLOGY_CHAT_PORT` | `8648` | Port the Synology Chat webhook listens on. |
+| `OMC_SYNOLOGY_CHAT_TOKEN` | _(unset)_ | Token that inbound Synology Chat form posts must carry. |
+| `OMC_SYNOLOGY_CHAT_WEBHOOK_URL` | _(unset)_ | Synology Chat incoming webhook URL. It must be `https`. |
+| `OMC_TASK_EVENTS_HEARTBEAT_MS` | `20000` | Heartbeat interval of the task events stream in milliseconds. |
+| `OMC_TEAM_ALLOW_KILL_CURRENT_SESSION` | `0` | Set to `1` to let a team cleanup end the tmux session you work in. |
+| `OMC_TEAM_AUTO_INTERRUPT_RETRY` | `1` | Set to `0` to turn off resending a message that stayed unsent after a busy pane became ready. |
+| `OMC_TEAM_LEADER_STALE_MS` | `120000` | Staleness threshold of the team leader in milliseconds. Accepted: 10000 to 600000; other values use the default. |
+| `OMC_TEAM_LEADER_NUDGE_COOLDOWN_MS` | `60000` | Minimum time between two team leader nudges in milliseconds. Accepted: 5000 to 600000. |
+| `OMC_TEAM_LEADER_MAX_NUDGE_COUNT` | `5` | Maximum number of team leader nudges. Accepted: 1 to 100. |
+| `OMC_TEAM_NO_RC` | `0` | Set to `1` to start worker panes without the shell start file. |
+| `OMC_TEAM_ROLE_OVERRIDES` | _(unset)_ | JSON object with team role routing overrides. Invalid JSON is ignored with a warning. |
+| `OMC_TEAMS_AUTO_MERGE` | `0` | Set to `1` to merge each worker's edits into the current branch while the team runs. `main` and `master` are refused. |
+| `OMC_TEAM_SERVER_DISABLE_AUTOSTART` | `0` | Set to `1` to stop the team MCP server from starting. |
+| `OMC_TEAM_SHELL_READY_TIMEOUT_MS` | `5000` | Time to wait for a worker pane shell to be ready, in milliseconds. |
+| `OMC_TEAM_START_ACK_TIMEOUT_MS` | `8000` | Time to wait for a worker launch acknowledgement, in milliseconds. |
+| `OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS` | `15000` | Time to wait for the decision after a launch acknowledgement, in milliseconds. |
+| `OMC_TEAM_START_SUBMIT_TIMEOUT_MS` | `8000` | Time to wait for the start prompt to be submitted, in milliseconds. |
+| `OMC_TEAM_TRACK_RECORD` | `0` | Set to `1` to add each finished team task's outcome to the track-record file. |
+| `OMC_TEAM_SCALING_ENABLED` | _(unset)_ | Set to `1` (also `true`, `yes`, `on` or `enabled`) to enable dynamic team scaling. Off otherwise. |
+| `OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS` | `15000` | Time to wait for the team dispatch lock in milliseconds. Values are clamped to 1000 to 120000. |
+| `OMC_TELEGRAM_NOTIFIER_BOT_TOKEN` | _(unset)_ | Telegram bot token for notifications (`OMC_TELEGRAM_BOT_TOKEN` is read too). |
+| `OMC_TELEGRAM_NOTIFIER_CHAT_ID` | _(unset)_ | Telegram chat ID for notifications. |
+| `OMC_TELEGRAM_NOTIFIER_UID` | _(unset)_ | Last fallback for the Telegram chat ID, read after the other chat ID variables. |
+| `OMC_TLON_URL` | _(unset)_ | Base URL of the Tlon ship (Eyre channel API). |
+| `OMC_TLON_SHIP` | _(unset)_ | Tlon ship of the bot, for example `~zod`. |
+| `OMC_TLON_TARGET` | _(unset)_ | Ship whose direct messages carry the notifications. |
+| `OMC_TUNER_DAILY_CALLS` | `10` | Model calls per tuner in 24 hours. Positive integer; other values use the default. |
+| `OMC_TWITCH_TOKEN` | _(unset)_ | Twitch OAuth token. The `oauth:` prefix is removed. |
+| `OMC_TWITCH_NICK` | _(unset)_ | Twitch bot login, lower-cased. |
+| `OMC_TWITCH_HOST` | `irc.chat.twitch.tv` | Twitch IRC host. |
+| `OMC_TWITCH_PORT` | _(adapter default)_ | Twitch IRC port. |
+| `OMC_ULTRAGOAL_BOUNDARY_REVIEW` | `0` | Set to `1` to require reviewer records at every complete ultragoal checkpoint, not only the final one. |
+| `OMC_ULTRAGOAL_INSPECT` | `0` | Set to `1` to enable `omc ultragoal inspect`, a read-only check of `goals.json` against `ledger.jsonl`. |
+| `OMC_ULTRAGOAL_STRICT_REVIEWERS` | _(unset)_ | A non-empty value turns on the strict reviewer gate of the ultragoal review. |
+| `OMC_VERIFY_ASSETS_REPO` | _(unset)_ | Repository that holds the `omc verify-pr` evidence assets. Overrides the user config; needs `OMC_VERIFY_ASSETS_BRANCH` too. |
+| `OMC_VERIFY_ASSETS_BRANCH` | _(unset)_ | Branch of the evidence repository. Overrides the user config; needs `OMC_VERIFY_ASSETS_REPO` too. |
+| `OMC_ZALO_BOT_TOKEN` | _(unset)_ | Zalo Bot token. |
+| `OMC_ZALO_BOT_SECRET` | _(unset)_ | Secret compared with the `X-Bot-Api-Secret-Token` header of inbound webhooks. |
+| `OMC_ZALO_BOT_HOST` | `127.0.0.1` | Address the Zalo Bot webhook listens on. |
+| `OMC_ZALO_BOT_PORT` | `8649` | Port the Zalo Bot webhook listens on. |
+| `OMC_WORKSPACE` | current working directory | Workspace root used by the factcheck hook. |
+| `OMC_TOOL_WORKER_SCRIPT` | _(bundled worker)_ | Path of another tool-worker bundle. The file must exist. |
+| `OMC_REPAIR_PLUGIN_CACHE_PLATFORM` | `process.platform` | Platform used when `scripts/repair-plugin-cache.mjs` patches `hooks.json`. |
+| `OMC_COORDINATOR_PROBE_STARTER` | `claude` | Command that `scripts/coordinator-probe.mjs` starts. |
+| `OMC_PRE_TOOL_ADVISORY_COOLDOWN_MS` | `300000` | Cooldown between repeated pre-tool advisories in milliseconds. Non-negative integer. |
+| `OMC_THINKING_VALIDATOR_CURRENT_FAMILIES` | `0` | Set to `1` to let the thinking-block validator treat the 5.x, haiku and fable model families as accepting synthetic thinking blocks. Off by default because the API behaviour for them is not confirmed. |
+| `OMC_CLICKCLACK_URL` | _(unset)_ | Base URL of the ClickClack server. Its realtime socket carries the inbound messages. |
+| `OMC_CLICKCLACK_TOKEN` | _(unset)_ | ClickClack API token. |
+| `OMC_CLICKCLACK_WORKSPACE` | _(unset)_ | ClickClack workspace whose messages the adapter receives. |
+| `OMC_CLICKCLACK_HOME_CHANNEL` | _(unset)_ | ClickClack channel that outbound notifications are posted to through the REST API. |
+| `OMC_RALPLAN_INTENT` | _(unset)_ | Set to `1` to allow the `intent` phase of `ralplan`. Without it that phase is refused. |
+| `OMC_ESCALATION_ENABLED` | _(unset)_ | Retired. The config loader still copies it into `routing.escalationEnabled`. |
+| `OMC_ROUTING_ENABLED` | _(unset)_ | Retired. The config loader still copies `true` or `false` into `routing.enabled`. |
+| `OMC_ROUTING_DEFAULT_TIER` | _(unset)_ | Retired. The config loader still copies it into `routing.defaultTier`. |
+| `OMC_DELEGATION_ROUTING_ENABLED` | _(unset)_ | Retired. The config loader still copies it into `delegationRouting.enabled`. |
+| `OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER` | _(unset)_ | Retired. The config loader still copies it into `delegationRouting.defaultProvider`. |
 | `OMC_ADVISOR` | _(unset)_ | Set to `1` to turn on the session advisor: a detached `claude -p` review of the main session transcript, whose notes the next tool call of that session shows. Any other value leaves it off. See [Session advisor](#session-advisor-omc-advisor). |
 | `OMC_ADVISOR_EVERY_MIN` | `20` | Minutes since the last review after which the next one is due, when a counted tool call has happened since. |
 | `OMC_ADVISOR_EVERY_TOOLS` | `0` | Counted main-session tool calls since the last review after which the next one is due; `0` turns this count off. |

@@ -1,6 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import {
@@ -19,6 +19,19 @@ import {
 } from '../index.js';
 import { findPluginHooksJson, shadowLogPath } from '../shadow.js';
 import { processHook } from '../../bridge.js';
+
+const atomicWriteFailure = vi.hoisted(() => ({ armed: false }));
+
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      if (atomicWriteFailure.armed) throw new Error('simulated atomic write failure');
+      return actual.atomicWriteFileSync(...args);
+    },
+  };
+});
 
 const ENV_KEYS = ['OMC_HOOK_SHADOW', 'DISABLE_OMC', 'OMC_STATE_DIR'] as const;
 let savedEnv: Record<string, string | undefined> = {};
@@ -222,6 +235,37 @@ describe('shadow log — file record while enabled', () => {
     expect(JSON.parse(readFileSync(file, 'utf-8').trim().split('\n').pop() ?? '')).toMatchObject({
       hookType: 'keyword-detector',
     });
+  });
+
+  it('keeps the prior log intact when the trimmed rewrite fails', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const file = shadowLogPath();
+    mkdirSync(dirname(file), { recursive: true });
+    const before = Array.from({ length: 600 }, (_, seq) => JSON.stringify({ seq })).join('\n') + '\n';
+    writeFileSync(file, before);
+
+    atomicWriteFailure.armed = true;
+    try {
+      await runShadowObservation('keyword-detector', { continue: true }, 3);
+    } finally {
+      atomicWriteFailure.armed = false;
+    }
+    // Only the new record was appended; nothing was cut from the old lines.
+    const after = readFileSync(file, 'utf-8');
+    expect(after.startsWith(before)).toBe(true);
+    expect(after.slice(before.length).trim().split('\n')).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the log file mode when it trims', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const file = shadowLogPath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, Array.from({ length: 600 }, (_, seq) => JSON.stringify({ seq })).join('\n') + '\n');
+    chmodSync(file, 0o640);
+
+    await runShadowObservation('keyword-detector', { continue: true }, 3);
+    expect(readFileSync(file, 'utf-8').trim().split('\n')).toHaveLength(500);
+    expect(statSync(file).mode & 0o777).toBe(0o640);
   });
 
   it('records an observation error in the buffer and the log file', async () => {

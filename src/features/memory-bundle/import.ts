@@ -497,12 +497,14 @@ async function localVersions(projectRoot: string, unreadable: string[] = []): Pr
 /**
  * Removes the stale elements an import created. An element whose text or metadata changed since that import, or whose key two elements
  * share, is spared. So is one that cannot be read (a skill under an unreadable folder, a wiki page, the project memory) and one whose file
- * is the same file as a file the bundle holds under another name. Returns how many were removed and the keys that were spared.
+ * is the same file as a file the bundle holds under another name. So is a skill whose location differs from a location the bundle holds only
+ * in letter case. Returns how many were removed and the keys that were spared.
  */
 async function removeStaleElements(
   projectRoot: string,
   stale: JournalEntry[],
   presentPaths: string[],
+  presentLocations: string[],
   warnings: string[],
 ): Promise<{ removed: number; spared: Set<string> }> {
   const unreadable: string[] = [];
@@ -529,6 +531,13 @@ async function removeStaleElements(
     }
     const version = versions.get(key);
     if (version === undefined) return false;
+    // Letter case counts only in this decision: on a case-insensitive file system a location that differs only in case may be the same file.
+    const location = typeof entry.location === 'string' ? entry.location : undefined;
+    if (entry.kind === 'skill' && location !== undefined && presentLocations.some((present) => present !== location && present.toLowerCase() === location.toLowerCase())) {
+      spared.add(key);
+      warnings.push(`skill ${location} was not removed: the bundle holds its location in another letter case`);
+      return false;
+    }
     const file = fileOf(projectRoot, entry);
     if (entry.kind === 'skill' && file === undefined) {
       spared.add(key);
@@ -672,6 +681,17 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
       warnings.push(`skill ${prior} moved to ${String(element.meta.location)} in the bundle: the file at ${prior} is kept and a prune will not remove it`);
     }
   }
+  // The same for a location that differs from a bundle location only in letter case: its key is another one, so the loop above does not reach it.
+  const presentKeys = new Set(elements.map(keyOf));
+  const presentSkillLocations = elements.filter((element) => element.kind === 'skill').map((element) => String(element.meta.location));
+  for (const entry of journalled.values()) {
+    const prior = entry.location;
+    if (entry.kind !== 'skill' || prior === undefined || presentKeys.has(keyOf(entry))) continue;
+    const twin = presentSkillLocations.find((location) => location !== prior && location.toLowerCase() === prior.toLowerCase());
+    if (twin !== undefined && existsSync(join(projectRoot, prior))) {
+      warnings.push(`skill ${prior} moved to ${twin} in the bundle: the file at ${prior} is kept and a prune will not remove it`);
+    }
+  }
   if (dryRun) return { ...empty, code: warnings.length > 0 ? 1 : 0, written: 0, unchanged, wouldWrite: written, warnings, lint };
   // The versions after the writes, read back from the project, so the journal records what is on disk and not the bundle's text.
   const after = await localVersions(projectRoot);
@@ -713,7 +733,7 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
       return path === undefined ? [] : [path];
     });
     const stale = [...owned.values()].filter((entry) => PRUNABLE.has(entry.kind) && !present.has(keyOf(entry)));
-    const result = await removeStaleElements(projectRoot, stale, presentPaths, warnings);
+    const result = await removeStaleElements(projectRoot, stale, presentPaths, presentSkillLocations, warnings);
     removed = result.removed;
     for (const entry of stale) {
       if (!result.spared.has(keyOf(entry))) owned.delete(keyOf(entry));

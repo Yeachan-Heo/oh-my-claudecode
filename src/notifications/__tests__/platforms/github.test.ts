@@ -44,7 +44,13 @@ function failingThreadFixtures(at: string): void {
 }
 
 /** Writes the poll state the channel reads at the start of a poll. */
-function seedPoll(state: { connectedAt: string; cursor: string | null; seen: string[]; answers?: Record<string, string> }): void {
+function seedPoll(state: {
+  connectedAt: string;
+  cursor: string | null;
+  seen: string[];
+  answers?: Record<string, string>;
+  heldSince?: string;
+}): void {
   mkdirSync(pollDir(), { recursive: true });
   writeFileSync(join(pollDir(), "poll.json"), JSON.stringify(state));
 }
@@ -539,9 +545,22 @@ describe("GitHub channel: replies and failures", () => {
     expect(fx.posts()).toEqual(["kept answer"]);
   });
 
-  it("drops the stored answer, logs the drop and moves the cursor on once a failed thread has held it for 24 hours", async () => {
-    const cursor = new Date(Date.now() - 25 * HOUR_MS).toISOString();
+  it("holds a stored answer from its first failed poll, even when the cursor is older than 24 hours", async () => {
+    const cursor = new Date(Date.now() - 3 * 24 * HOUR_MS).toISOString();
     seedPoll({ connectedAt: CONNECTED, cursor, seen: [], answers: { [ANSWERED_KEY]: "kept answer" } });
+    failingThreadFixtures(new Date().toISOString());
+
+    expect(await pollGithubOnce(options)).toMatchObject([{ outcome: "thread_failed", key: "thread:5" }]);
+    expect(readPollState()).toMatchObject({ cursor, answers: { [ANSWERED_KEY]: "kept answer" } });
+    const heldSince = Date.parse(readPollState().heldSince as string);
+    expect(heldSince).toBeGreaterThan(Date.now() - HOUR_MS);
+    expect(heldSince).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("drops the stored answer, logs the drop and moves the cursor on once a failed thread has held it for 24 hours", async () => {
+    const cursor = new Date(Date.now() - HOUR_MS).toISOString();
+    const heldSince = new Date(Date.now() - 25 * HOUR_MS).toISOString();
+    seedPoll({ connectedAt: CONNECTED, cursor, seen: [], answers: { [ANSWERED_KEY]: "kept answer" }, heldSince });
     failingThreadFixtures(new Date().toISOString());
 
     const decisions = await pollGithubOnce(options);
@@ -551,6 +570,7 @@ describe("GitHub channel: replies and failures", () => {
       { outcome: "answer_dropped", key: ANSWERED_KEY, reason: "hold_expired" },
     ]);
     expect(readPollState().answers).toEqual({});
+    expect(readPollState()).not.toHaveProperty("heldSince");
     expect(Date.parse(readPollState().cursor as string)).toBeGreaterThan(Date.parse(cursor));
     expect(fx.posts()).toEqual([]);
   });

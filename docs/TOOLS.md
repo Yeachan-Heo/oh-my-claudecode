@@ -566,7 +566,7 @@ ast_grep_replace(
 
 > **Always run with `dryRun=true` first to review changes before applying.**
 
-The same 20-second time budget applies to the directory walk and the file scan. When it is reached, the output names the number of files searched and says that results may be incomplete. An apply (`dryRun=false`) stopped by the budget says `PARTIALLY APPLIED` in its header and how many files it left unchanged, or that their number is unknown when the listing was cut short.
+The same 20-second time budget applies to the directory walk and the file scan. When it is reached, the output names the number of files searched and says that results may be incomplete. An apply (`dryRun=false`) stopped by the budget says `PARTIALLY APPLIED` in its header when the run found at least one match. Its notes then say how many files it left unchanged, or that their number is unknown when the listing was cut short. A run that found no match says `No matches found` with the same budget note.
 
 When applying (`dryRun=false`), a file that cannot be written safely is reported as `Failed to write <file>: <reason>` and is not counted as replaced. Files are refused when they are not writable, or when they have other hard links (the write would split them). The new content is written to a new file that replaces the old one, so file watchers see a rename rather than a change, and the file keeps its mode and owner. On Windows, when the rename is refused because another process holds the file open, the content is written into the existing file instead and the file is listed as `Written in place (rename refused)`.
 
@@ -2028,7 +2028,7 @@ Mermaid source (`graph LR`) of a symbol: its callers up to `depth` steps (1 to 3
 
 With `OMC_CODE_POINTERS=1`, the `UserPromptSubmit` hook (`skill-injector.mjs`) adds up to three definitions that a task prompt most likely means, as an `Index pointers for this prompt` block with `path:start-end name` lines. The request is the prompt without `<task>` and `<issue>` wrappers and without sentences about how to work; secrets are written as `[redacted]`. A prompt without an action word, a low-confidence match (a second candidate within one matched word) and a block that is not ready within 2.5 seconds give no block. The block only points; it never asks for an edit.
 
-With `OMC_CODE_POINTERS_AGENTS=1`, the `PreToolUse` hook (`pre-tool-enforcer.mjs`) for `Agent` and `Task` adds the same block to the subagent prompt through `updatedInput`. For that call the hook sets `permissionDecision` to `allow`, so the subagent prompt is not shown for approval. The block is computed inside those hooks, which are registered either way: with both switches off no extra hook process starts and nothing from the pointer module is loaded.
+With `OMC_CODE_POINTERS_AGENTS=1`, the `PreToolUse` hook (`pre-tool-enforcer.mjs`) for `Agent` and `Task` adds the same block to the subagent prompt through `updatedInput`. The block is computed inside those hooks, which are registered either way: with both switches off no extra hook process starts and nothing from the pointer module is loaded.
 
 ---
 
@@ -2199,7 +2199,7 @@ Web search through one configured provider. The `web` group is opt-in: its tool 
 
 #### `web_search`
 
-Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. The longest texts are cut first. Only when the URLs alone do not fit in 12,000 bytes are the last rows left out, and `truncated` is `true`. `security.disableExternalLLM` and `security.disableRemoteMcp` are not checked by `web_search`, so Perplexity is outside them: with only `OPENROUTER_API_KEY` set, the Perplexity provider asks OpenRouter for the model `perplexity/sonar`.
+Searches the web and returns a meta line, then one JSON line per row: `kind` (`results`, `answer` or `error`), `title`, `url`, `snippet` and `published` (a `YYYY-MM-DD` day). A row whose URL is not http or https is dropped. The results are untrusted web text: they are framed as untrusted data, and the whole reply stays within 12,000 bytes. The longest texts are cut first. Only when the URLs alone do not fit in 12,000 bytes are the last rows left out, and `truncated` is `true`. `security.disableExternalLLM` is checked by the Perplexity provider itself, so its refusal also holds when `OMC_WEB_SEARCH_PROVIDER` names Perplexity (see below). `security.disableRemoteMcp` is not checked by `web_search`. With only `OPENROUTER_API_KEY` set, the Perplexity provider asks OpenRouter for the model `perplexity/sonar`.
 
 Parameters: `query` (required), `count` (1 to 20, default 10).
 

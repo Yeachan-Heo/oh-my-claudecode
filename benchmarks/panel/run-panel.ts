@@ -120,25 +120,30 @@ export function panelCost(entries: Array<{ provider?: unknown; cost_usd?: unknow
   return { usd };
 }
 
-// The solo answer and cost of one `claude -p --output-format json` call.
-export function parseSoloOutput(stdout: string): { ok: true; text: string; cost: Cost } | { ok: false; error: string } {
+// The solo answer, or the error, and the cost of one `claude -p --output-format json` call. The cost is read on a failed call too:
+// claude states total_cost_usd with is_error.
+export function parseSoloOutput(stdout: string): { ok: true; text: string; cost: Cost } | { ok: false; error: string; cost: Cost } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    return { ok: false, error: 'claude output is not JSON' };
+    return { ok: false, error: 'claude output is not JSON', cost: soloCostOf(undefined) };
   }
   const messages: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
   const result = [...messages].reverse().find((item): item is Record<string, unknown> => (
     typeof item === 'object' && item !== null && (item as Record<string, unknown>).type === 'result'
   ));
-  if (!result) return { ok: false, error: 'claude output has no result message' };
-  if (result.is_error === true) return { ok: false, error: `claude reported an error: ${String(result.subtype ?? 'error')}` };
-  if (typeof result.result !== 'string' || result.result.trim() === '') return { ok: false, error: 'claude result is empty' };
-  const cost: Cost = validCost(result.total_cost_usd)
+  if (!result) return { ok: false, error: 'claude output has no result message', cost: soloCostOf(undefined) };
+  const cost = soloCostOf(result);
+  if (result.is_error === true) return { ok: false, error: `claude reported an error: ${String(result.subtype ?? 'error')}`, cost };
+  if (typeof result.result !== 'string' || result.result.trim() === '') return { ok: false, error: 'claude result is empty', cost };
+  return { ok: true, text: result.result, cost };
+}
+
+function soloCostOf(result: Record<string, unknown> | undefined): Cost {
+  return result && validCost(result.total_cost_usd)
     ? { usd: result.total_cost_usd }
     : { usd: null, reason: 'no data: claude output has no total_cost_usd' };
-  return { ok: true, text: result.result, cost };
 }
 
 // ============================================================
@@ -237,14 +242,14 @@ async function runSolo(outDir: string, fixture: PanelFixture, run: number): Prom
     '--append-system-prompt', systemPrompt,
   ];
   const proc = await exec('claude', args, { input: `${TASK}\n\n${code}`, timeoutMs: SOLO_TIMEOUT_MS });
-  const noCost: Cost = { usd: null, reason: 'no data: claude call failed' };
+  // The cost comes from stdout on every exit, so a failed claude call keeps the cost it stated.
+  const parsed = parseSoloOutput(proc.stdout);
   if (proc.code !== 0) {
-    settle(outDir, 'solo', fixture, run, proc.ms, { answer: null, error: `claude exited ${proc.code}: ${proc.stderr.trim()}`, cost: noCost }, {});
+    settle(outDir, 'solo', fixture, run, proc.ms, { answer: null, error: `claude exited ${proc.code}: ${proc.stderr.trim()}`, cost: parsed.cost }, {});
     return;
   }
-  const parsed = parseSoloOutput(proc.stdout);
   if (!parsed.ok) {
-    settle(outDir, 'solo', fixture, run, proc.ms, { answer: null, error: parsed.error, cost: noCost }, { 'raw.json': proc.stdout });
+    settle(outDir, 'solo', fixture, run, proc.ms, { answer: null, error: parsed.error, cost: parsed.cost }, { 'raw.json': proc.stdout });
     return;
   }
   settle(outDir, 'solo', fixture, run, proc.ms, { answer: parsed.text, error: null, cost: parsed.cost }, { 'raw.json': proc.stdout });

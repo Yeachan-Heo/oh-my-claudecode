@@ -17,7 +17,7 @@ const DEFAULT_BASE_URL = 'wss://api.deepgram.com';
 /** 80 ms of 8 kHz mu-law, one byte per sample. */
 const FRAME_BYTES = 640;
 const BYTES_PER_SECOND = 8000;
-/** A result may end this much before the event time and still reach it: one frame, and the silence after the words. */
+/** A final result may end this much before the event time and still cover it: one frame, and the silence after the words. */
 const COVER_TOLERANCE_S = 0.2;
 /** Time without any message from Flux, while audio is sent, after which the ears fail. */
 const DEFAULT_IDLE_TIMEOUT_MS = 5000;
@@ -115,7 +115,8 @@ export function fluxEars(apiKey: string, options: FluxOptions = {}): OpenEars {
         .map(([, item]) => item.text)
         .join(' ');
     const finalCovers = (upTo: number): boolean => finalEnd >= upTo - COVER_TOLERANCE_S;
-    const heardReaches = (upTo: number): boolean => novaAlive && heardEnd >= upTo - COVER_TOLERANCE_S;
+    // Interim words reach the event only when they end at it; the tolerance is for final results alone.
+    const heardReaches = (upTo: number): boolean => novaAlive && (finalCovers(upTo) || heardEnd >= upTo);
 
     /** Fixes the step's report. Nova-3's words are used when it reached the event; otherwise Flux's text. */
     const settle = (step: Step): void => {

@@ -155,6 +155,11 @@ function projectDirsOf(baseDir: string): string[] {
   return [dir, realPathOf(dir)];
 }
 
+/** Backslashes read as forward slashes, so a Windows spelling matches the `/`-spelled fragments. */
+function forwardSlashes(text: string): string {
+  return text.replace(/\\/g, '/');
+}
+
 /**
  * The text a path fragment is matched in. A path inside the project is cut down to its path relative to the project root, with a
  * leading separator, so `/.omc/` still names a .omc directory of the project while the place of the project does not count (a
@@ -213,7 +218,7 @@ export function checkPaths(
     if (prefixBlocked) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path prefix: ${pathStr}` });
     } else if (policy.forbidden_path_substrings.some(fragment =>
-      forms.some(form => fragmentSubject(form, projectDirs).includes(fragment)),
+      forms.some(form => forwardSlashes(fragmentSubject(form, projectDirs)).includes(fragment)),
     )) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path fragment: ${pathStr}` });
     }
@@ -300,8 +305,10 @@ function referencesForbiddenPath(cmd: string, policy: FactcheckPolicy, projectDi
   ))) {
     return true;
   }
+  // Project dirs are cut from the command with the same separators as the command, so a Windows project path is cut too.
+  const dirs = projectDirs.map(forwardSlashes);
   return forms.some(form => {
-    const subject = cutProjectDirs(form, projectDirs);
+    const subject = forwardSlashes(cutProjectDirs(forwardSlashes(form), dirs));
     return policy.forbidden_path_substrings.some(fragment =>
       subject.includes(fragment) || subject.includes(fragment.replace(/^\//, '')),
     );

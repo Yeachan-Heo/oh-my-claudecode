@@ -997,7 +997,7 @@ function formatUpdateNoticeForUser(updateInfo, options = {}) {
   const currentVersion = updateInfo?.currentVersion || 'unknown';
   const action = options.autoUpgradePrompt === false
     ? 'To update later, run: omc update'
-    : 'Run /update to upgrade now, or use /plugin install oh-my-claudecode';
+    : 'Run omc update to upgrade now, or use /plugin install oh-my-claudecode';
   return `[OMC UPDATE AVAILABLE] oh-my-claudecode v${latestVersion} is available (current: v${currentVersion}). ${action}`;
 }
 

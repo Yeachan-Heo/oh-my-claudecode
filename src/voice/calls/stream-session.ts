@@ -374,7 +374,7 @@ class StreamSession implements LiveCall {
     if (this.closed || this.failure !== undefined) return;
     const probe = this.queue.find((turn) => turn.kind === 'answer' && !turn.go);
     if (probe !== undefined) {
-      if (probe.calleeLine === text) return;
+      if (sameLine(probe.calleeLine, text)) return;
       this.giveBack(probe);
     }
     const line = text === '' ? null : text;
@@ -391,7 +391,7 @@ class StreamSession implements LiveCall {
     this.calleeSpeaking = false;
     this.silentPeriods = 0;
     const probe = this.queue.find((turn) => turn.kind === 'answer' && !turn.go);
-    if (probe !== undefined && probe.calleeLine === text) {
+    if (probe !== undefined && sameLine(probe.calleeLine, text)) {
       probe.go = true;
       this.advance();
     } else {
@@ -715,6 +715,13 @@ function wordsWithin(text: string, count: number): string {
   if (/\s/.test(text.charAt(count))) return head.trim();
   const lastSpace = head.search(/\s\S*$/);
   return lastSpace === -1 ? '' : head.slice(0, lastSpace).trim();
+}
+
+/** Whether two callee lines are the same words: case and spacing do not count, nor punctuation except a mark right before a digit and the % and ‰ signs. `null` equals only `null` or an empty line. */
+function sameLine(first: string | null, second: string | null): boolean {
+  if (first === null || second === null) return (first ?? '') === '' && (second ?? '') === '';
+  const words = (text: string): string => text.toLowerCase().replace(/(?![%‰])\p{P}(?!\p{N})/gu, '').replace(/\s+/g, ' ').trim();
+  return words(first) === words(second);
 }
 
 /** Joins two pieces of callee words. An empty side leaves the other one as it is; both empty gives null. */

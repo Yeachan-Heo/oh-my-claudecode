@@ -239,6 +239,8 @@ async function askEngine({ base, model, fetchFn, timeoutMs, messages }) {
         top_logprobs: TOP_LOGPROBS,
       }),
       signal: controller.signal,
+      // A redirect would send the question to another host: refuse it.
+      redirect: "error",
     });
     if (!response.ok) throw new HttpError(502, `engine answered HTTP ${response.status}`);
     return await response.json();

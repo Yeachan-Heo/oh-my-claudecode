@@ -167,7 +167,7 @@ describe.skipIf(WINDOWS)('mobile adapter', () => {
 
   it('removes the server again', async () => {
     const mobile = adapters().mobile;
-    await mobile.apply('on', { env: mobileEnv() });
+    expect((await mobile.apply('on', { env: mobileEnv() })).ok).toBe(true);
     const result = await mobile.apply('off', { env: commandEnv() });
     expect(result.ok).toBe(true);
     expect(mobile.read()).toEqual({ state: 'off' });

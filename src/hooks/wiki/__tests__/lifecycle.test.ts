@@ -107,6 +107,26 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(page?.frontmatter.lifecycle).toBeUndefined();
   });
 
+  it('refuses a correct whose new title names a page file with a broken header, and changes neither file', () => {
+    seed('auth.md', 'Auth', 'old text');
+    fs.writeFileSync(wikiPath('auth-v2.md'), '# Auth v2\n\nno frontmatter here\n');
+    const originalBefore = sha256Hex(fs.readFileSync(wikiPath('auth.md')));
+    const brokenBefore = sha256Hex(fs.readFileSync(wikiPath('auth-v2.md')));
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-broken-target',
+      reason: 'fixed the flow',
+    })).toThrow(/a page already exists but cannot be read: auth-v2\.md/);
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('auth.md')))).toBe(originalBefore);
+    expect(sha256Hex(fs.readFileSync(wikiPath('auth-v2.md')))).toBe(brokenBefore);
+  });
+
   it('keeps superseded and withdrawn pages out of query and index unless asked for', () => {
     seed('auth.md', 'Auth', 'old text');
     runWikiLifecycle(tempDir, {

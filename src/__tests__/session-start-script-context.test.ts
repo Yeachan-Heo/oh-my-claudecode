@@ -158,6 +158,41 @@ function startSessionStartProcess(
   return { child, output };
 }
 
+// Runs session-start with its user config file at <xdgConfigHome>/claude-omc/config.jsonc (or with no such file when `userConfig` is
+// null). The plugin root is the repository, so the build in dist/ is found.
+function sessionStartContextWithUserConfig(
+  projectDir: string,
+  homeDir: string,
+  xdgConfigHome: string,
+  userConfig: string | null,
+): string {
+  if (userConfig !== null) {
+    mkdirSync(join(xdgConfigHome, 'claude-omc'), { recursive: true });
+    writeFileSync(join(xdgConfigHome, 'claude-omc', 'config.jsonc'), userConfig);
+  }
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    XDG_CONFIG_HOME: xdgConfigHome,
+    APPDATA: xdgConfigHome,
+    CLAUDE_CONFIG_DIR: join(homeDir, '.claude'),
+    CLAUDE_PLUGIN_ROOT: join(__dirname, '..', '..'),
+  };
+  const raw = execFileSync(NODE, [SCRIPT_PATH], {
+    input: JSON.stringify({
+      hook_event_name: 'SessionStart',
+      session_id: 'session-startup-map',
+      cwd: projectDir,
+    }),
+    encoding: 'utf-8',
+    env,
+    timeout: 15000,
+  }).trim();
+  const output = JSON.parse(raw) as { hookSpecificOutput?: { additionalContext?: string } };
+  return output.hookSpecificOutput?.additionalContext ?? '';
+}
+
 async function waitForFilesToDisappear(paths: string[], timeoutMs: number) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -1217,6 +1252,31 @@ ${'- oversized startup guidance\n'.repeat(700)}
     expect(context.length).toBeLessThanOrEqual(6000);
   });
 
+  it('adds the startup codebase map when the user config file sets startupCodebaseMap', () => {
+    writeFileSync(join(fakeProject, 'startup-marker.ts'), 'export const marker = 1;\n');
+    const context = sessionStartContextWithUserConfig(
+      fakeProject,
+      fakeHome,
+      join(tempDir, 'xdg-explicit'),
+      '{\n  // explicit opt-in\n  "startupCodebaseMap": { "enabled": true }\n}\n',
+    );
+
+    expect(context).toContain('[CODEBASE MAP]');
+    expect(context).toContain('startup-marker.ts');
+  });
+
+  it('adds no codebase map when the user config file does not set startupCodebaseMap', () => {
+    writeFileSync(join(fakeProject, 'startup-marker.ts'), 'export const marker = 1;\n');
+    const context = sessionStartContextWithUserConfig(
+      fakeProject,
+      fakeHome,
+      join(tempDir, 'xdg-default'),
+      '{\n  "features": { "parallelExecution": true }\n}\n',
+    );
+
+    expect(context).not.toContain('[CODEBASE MAP]');
+  });
+
   it('surfaces update notices through systemMessage without injecting them into additionalContext', () => {
     const claudeDir = join(fakeHome, '.claude');
     const pluginRoot = join(tempDir, 'plugin');
@@ -1263,7 +1323,8 @@ ${'- oversized startup guidance\n'.repeat(700)}
     expect(output.continue).toBe(true);
     expect(output.systemMessage).toContain('[OMC UPDATE AVAILABLE]');
     expect(output.systemMessage).toContain('v999.0.0');
-    expect(output.systemMessage).toContain('/update');
+    expect(output.systemMessage).toContain('Run omc update to upgrade now');
+    expect(output.systemMessage).not.toContain('/update');
     expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain('[OMC UPDATE AVAILABLE]');
     expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain('999.0.0');
   });

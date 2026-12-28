@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { platformAdapter, platformSwitchName } from '../../../notifications/platforms/registry.js';
+import { isAdapterActivated, platformAdapter, platformSwitchName } from '../../../notifications/platforms/registry.js';
 import { ADAPTERS } from '../adapters/index.js';
 import { FEATURE_REGISTRY, buildRegistry, variableOf } from '../registry.js';
 import { loadPanelWith, type PanelDeps } from '../panel.js';
@@ -61,8 +61,6 @@ describe('feature registry', () => {
       ...productionFiles(join(REPO_ROOT, 'skills'), SHELL_FILE),
     ].map((file) => readFileSync(file, 'utf8'));
     const skillTexts = productionFiles(join(REPO_ROOT, 'skills'), SKILL_DOC).map((file) => readFileSync(file, 'utf8'));
-    // The switch of a platform is OMC_<ID>, which isAdapterActivated reads through platformSwitchName, not as a literal.
-    const platformReads = sources.some((text) => /\b(?:isAdapterActivated|platformSwitchName)\(/.test(text));
     for (const feature of FEATURE_REGISTRY) {
       const env = variableOf(feature.switch);
       if (env === undefined) {
@@ -72,8 +70,10 @@ describe('feature registry', () => {
         }
         continue;
       }
+      // A platform's switch is OMC_<ID>, read by isAdapterActivated through platformSwitchName, not as a literal: it is checked there.
       if (platformAdapter(feature.id) !== undefined && env === platformSwitchName(feature.id)) {
-        expect(platformReads, env).toBe(true);
+        expect(isAdapterActivated(feature.id, { [env]: '1' }), env).toBe(true);
+        expect(isAdapterActivated(feature.id, {}), env).toBe(false);
         continue;
       }
       const literal = new RegExp(`\\b${env}\\b`);

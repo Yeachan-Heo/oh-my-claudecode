@@ -46,6 +46,7 @@ describe('deriveTeamLeaderGuidance', () => {
 
     expect(guidance.nextAction).toBe('launch-new-team');
     expect(guidance.reason).toContain('no_alive_workers');
+    expect(guidance.message).toContain('omc team api recover-worker');
   });
 
   it('returns keep-checking-status when workers are still active', () => {

@@ -457,6 +457,99 @@ describe('stream session', () => {
     await waitUntil(() => twilio.count('media') > media);
   });
 
+  it('a reply kept for a line that ends with other punctuation and case is not asked again', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    const media = twilio.count('media');
+
+    rig.events.likelyEnded('dobrze, jutro');
+    rig.agent.turns[1]?.say('Do zobaczenia.');
+    rig.agent.turns[1]?.finish();
+    await sleep(60);
+    expect(twilio.count('media')).toBe(media);
+
+    rig.events.ended('Dobrze. Jutro.');
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Do zobaczenia.')));
+
+    expect(rig.agent.turns).toHaveLength(2);
+    expect(rig.agent.turns[1]?.cancelled).toBe(false);
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'dobrze, jutro', 'Do zobaczenia.']);
+  });
+
+  it('a reply is dropped when a decimal comma changes the number, though the words are the same', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+
+    rig.events.likelyEnded('to będzie 1,5');
+    rig.agent.turns[1]?.say('Tak.');
+    rig.agent.turns[1]?.finish();
+    rig.events.ended('to będzie 15');
+
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+    expect(rig.agent.turns).toHaveLength(3);
+    expect(rig.agent.turns[2]?.input.heard).toBe('to będzie 15');
+  });
+
+  it('a reply is dropped when a percent sign is added to a number, in either order', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+
+    rig.events.likelyEnded('10%');
+    rig.agent.turns[1]?.say('Tak.');
+    rig.agent.turns[1]?.finish();
+    rig.events.ended('10');
+
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+    expect(rig.agent.turns).toHaveLength(3);
+    expect(rig.agent.turns[2]?.input.heard).toBe('10');
+
+    const other = await startRig();
+    await beginCall(other);
+
+    other.events.likelyEnded('10');
+    other.agent.turns[1]?.say('Tak.');
+    other.agent.turns[1]?.finish();
+    other.events.ended('10%');
+
+    expect(other.agent.turns[1]?.cancelled).toBe(true);
+    expect(other.agent.turns).toHaveLength(3);
+    expect(other.agent.turns[2]?.input.heard).toBe('10%');
+  });
+
+  it('a reply is dropped when the line ends with another word, though the punctuation is the same', async () => {
+    const rig = await startRig();
+    await beginCall(rig);
+
+    rig.events.likelyEnded('dobrze, jutro');
+    rig.agent.turns[1]?.say('Do zobaczenia.');
+    rig.agent.turns[1]?.finish();
+    rig.events.ended('Dobrze, wieczorem.');
+
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+    expect(rig.agent.turns).toHaveLength(3);
+    expect(rig.agent.turns[2]?.input.heard).toBe('Dobrze, wieczorem.');
+  });
+
+  it('a probe for a line with no words is kept when the line ends with no words', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.events.started();
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+
+    rig.events.likelyEnded('');
+    rig.events.ended('');
+    expect(rig.agent.turns).toHaveLength(3);
+    expect(rig.agent.turns[2]?.cancelled).toBe(false);
+    expect(rig.agent.turns[2]?.input.heard).toBe('Ile kosztuje bilet?');
+
+    rig.agent.turns[2]?.say('Dwieście złotych.');
+    rig.agent.turns[2]?.finish();
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Dwieście złotych.')));
+    expect(texts(rig)).toEqual(['Dzień dobry.', 'Ile kosztuje bilet?', 'Dwieście złotych.']);
+  });
+
   it('resumed drops the reply and joins the callee words of the whole line', async () => {
     const rig = await startRig();
     const twilio = await beginCall(rig);

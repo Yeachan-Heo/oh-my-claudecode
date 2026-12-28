@@ -802,6 +802,21 @@ describe('omc features', () => {
       expect(existsSync(settings)).toBe(false);
     });
 
+    it('an extra operand of a subcommand exits 1 with commander\'s message, and changes nothing', async () => {
+      const root = featuresCommand();
+      // Commander ends the process on an error, unless the command throws it instead.
+      for (const command of [root, ...root.commands]) {
+        command.exitOverride();
+        command.configureOutput({ writeErr: () => {} });
+      }
+      await expect(root.parseAsync(['disable', first.id, 'extra'], { from: 'user' })).rejects.toMatchObject({
+        code: 'commander.excessArguments',
+        exitCode: 1,
+        message: expect.stringContaining("too many arguments for 'disable'"),
+      });
+      expect(existsSync(settings)).toBe(false);
+    });
+
     it('set refuses a value that is not on, off or a mode, and a token given as that value appears nowhere', async () => {
       const option = envOption();
       await run('set', option.feature, option.name, TOKEN);

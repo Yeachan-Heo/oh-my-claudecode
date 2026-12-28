@@ -742,5 +742,8 @@ export function featuresCommand(): Command {
     .option('--on', 'Only the features that are on')
     .action((options: ListOptions) => run(() => features(options)));
 
+  // The subcommands keep commander's default, which ignores an extra operand; each one refuses it as the parent does.
+  for (const sub of cmd.commands) sub.allowExcessArguments(false);
+
   return cmd;
 }

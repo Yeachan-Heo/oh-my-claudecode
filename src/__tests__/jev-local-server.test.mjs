@@ -268,6 +268,27 @@ describe('jev-local-server refuses', () => {
     expect(response.status).toBe(400);
   });
 
+  it('an engine redirect, which would carry the question to another host', async () => {
+    let elsewhere = 0;
+    const other = createHttpServer((_req, res) => {
+      elsewhere += 1;
+      res.end(JSON.stringify(logprobReply([['A', 1]], 'A')));
+    });
+    await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
+    try {
+      engineHandler = (_body, res) => {
+        res.writeHead(307, { Location: `http://127.0.0.1:${other.address().port}/v1/chat/completions` });
+        res.end();
+      };
+      const response = await jevPost({ state: {}, questions: { route: ROUTE } });
+      expect(response.status).toBe(502);
+      expect(elsewhere).toBe(0);
+    } finally {
+      other.closeAllConnections();
+      await new Promise((resolve) => other.close(resolve));
+    }
+  });
+
   it('to start without an engine address', () => {
     expect(() => createJevLocalServer({ backend: '' })).toThrow(/backend/);
     expect(() => createJevLocalServer({ backend: 'ftp://127.0.0.1/' })).toThrow(/backend/);
