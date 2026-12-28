@@ -178,6 +178,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_BROWSER_PROFILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_BUDGET_CEILING",
       "class": "public"
     },

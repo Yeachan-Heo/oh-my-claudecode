@@ -99,8 +99,10 @@ describe.skipIf(process.platform === 'win32')('model alias of a model group in t
     expect(r.model).toBeNull();
     expect(r.denied).toBe(false);
   });
-  it('(8) inherit takes the tier of the session model', () => {
-    expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'inherit', CLAUDE_MODEL: 'claude-sonnet-5' }).model).toBe('sonnet');
+  it('(8) inherit sets no model: the call keeps the model of its agent definition', () => {
+    const r = run(executor, { OMC_MODEL_ALIAS_OPUS: 'inherit', CLAUDE_MODEL: 'claude-sonnet-5' });
+    expect(r.model).toBeNull();
+    expect(r.denied).toBe(false);
   });
   it('(9) inherit with a session model that has no tier sets nothing', () => {
     expect(run(executor, { OMC_MODEL_ALIAS_OPUS: 'inherit', CLAUDE_MODEL: 'gpt-5' }).model).toBeNull();
