@@ -121,6 +121,7 @@ const LINUX = {
       '/usr/lib/chromium-browser/chromium-browser',
     ],
   },
+  Firefox: { names: ['firefox'], paths: ['/usr/bin/firefox', '/snap/bin/firefox'] },
   // Linux packages no Chrome Canary.
   'Chrome Canary': { names: [], paths: [] },
 };
@@ -132,6 +133,7 @@ const DARWIN_APPS = {
   Edge: ['Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge'],
   Opera: ['Opera.app', 'Contents', 'MacOS', 'Opera'],
   Chromium: ['Chromium.app', 'Contents', 'MacOS', 'Chromium'],
+  Firefox: ['Firefox.app', 'Contents', 'MacOS', 'firefox'],
   'Chrome Canary': ['Google Chrome Canary.app', 'Contents', 'MacOS', 'Google Chrome Canary'],
 };
 
@@ -150,6 +152,7 @@ const WINDOWS = {
   },
   Chromium: { roots: ['LOCALAPPDATA', 'ProgramFiles'], rel: ['Chromium', 'Application', 'chrome.exe'] },
   'Chrome Canary': { roots: ['LOCALAPPDATA'], rel: ['Google', 'Chrome SxS', 'Application', 'chrome.exe'] },
+  Firefox: { roots: ['ProgramFiles', 'ProgramFiles(x86)'], rel: ['Mozilla Firefox', 'firefox.exe'] },
 };
 
 // Executable names looked up on PATH on Windows. Chrome Canary has none: its executable is chrome.exe as well.
@@ -160,6 +163,7 @@ const WINDOWS_NAMES = {
   Opera: ['opera.exe'],
   Chromium: ['chromium.exe'],
   'Chrome Canary': [],
+  Firefox: ['firefox.exe'],
 };
 
 // Executables inside a Playwright browser folder, per platform.
@@ -272,4 +276,13 @@ export function detectBrowser({
   const last = findBrowserIn(LAST_BROWSERS, context);
   if (last) return last;
   throw new Error(`no browser found (checked: ${[...BROWSERS, 'Playwright Chromium', ...LAST_BROWSERS].join(', ')}); set CHROME_PATH to a browser executable`);
+}
+
+/**
+ * The Firefox that the native driver starts: `executablePath` when the profile names one (null when it is not an executable
+ * file), otherwise the firefox on PATH or in a usual install folder. Null when none is found.
+ */
+export function findFirefox({ executablePath, env = process.env, platform = process.platform, fsRoot = '', home = homedir() } = {}) {
+  if (executablePath !== undefined) return isExecutableFile(executablePath) ? executablePath : null;
+  return findBrowserIn(['Firefox'], { env, platform, fsRoot, home })?.path ?? null;
 }

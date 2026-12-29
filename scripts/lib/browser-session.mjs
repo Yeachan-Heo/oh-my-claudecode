@@ -195,7 +195,7 @@ function liveLeases(stateRoot, profileName) {
  * Run `fn` holding the lock directory. The owner file holds `pid startTime`, so a live pid that was reused by another
  * process does not keep the lock. A lock with no owner file yet is stale once its directory is older than STALE_LOCK_MS.
  */
-async function withLock(lockPath, fn, timeoutMs = LOCK_TIMEOUT_MS) {
+export async function withLock(lockPath, fn, timeoutMs = LOCK_TIMEOUT_MS) {
   mkdirSync(dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -255,7 +255,7 @@ function staleOwnerOf(lockPath) {
  * another process, so the lock is stale. An owner without a recorded identity, or whose identity cannot be read now, counts as
  * live: a lock is never taken from a process that may still hold it.
  */
-function lockOwnerLive(pid, start) {
+export function lockOwnerLive(pid, start) {
   const identity = chromeIdentity(pid, start);
   return identity === 'same' || identity === 'unknown';
 }

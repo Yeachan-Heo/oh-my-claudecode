@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import * as nodeFs from 'node:fs';
 import { exportCookies, readCookies } from '../../scripts/cookie-export.mjs';
-import { buildPlaywrightArgs, loadBrowserProfiles, readBrowserProfiles } from '../../scripts/lib/browser-profiles.mjs';
+import { buildMcpArgs, buildPlaywrightArgs, CHROME_DEVTOOLS_MCP_VERSION, loadBrowserProfiles, readBrowserProfiles } from '../../scripts/lib/browser-profiles.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = join(REPO, 'scripts', 'cookie-export.mjs');
@@ -713,14 +713,19 @@ describe('storage state and executable path in a browser profile', () => {
     expect(args.slice(at, at + 5)).toEqual(['--isolated', '--storage-state', '/state/cookies/ex.com.json', '--executable-path', '/usr/bin/chromium']);
   });
 
-  it('adds no storage state or executable path arguments by default', async () => {
+  it('adds no storage state or executable path arguments by default, and runs the default profile on the native driver', async () => {
     // With no config the only profile is the managed default that readBrowserProfiles always adds.
     const dir = mkdtempSync(join(tmpdir(), 'omc-cookie-default-'));
     const [profile] = (await readBrowserProfiles(dir, { XDG_CONFIG_HOME: dir })).values();
-    const args = buildPlaywrightArgs({ profile, wsEndpoint: WS });
-    expect(args).not.toContain('--isolated');
-    expect(args).not.toContain('--storage-state');
-    expect(args).not.toContain('--executable-path');
+    expect(profile.driver).toBe('native');
+    expect(buildMcpArgs({ profile, wsEndpoint: WS })).toEqual([
+      '-y',
+      `chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION}`,
+      '--wsEndpoint',
+      WS,
+      '--no-usage-statistics',
+      '--no-performance-crux',
+    ]);
   });
 
   it('rejects a storageState or executablePath that is not a non-empty string', async () => {

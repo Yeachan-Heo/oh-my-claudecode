@@ -8,17 +8,22 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import {
+  browserDataDir,
+  buildMcpArgs,
   buildPlaywrightArgs,
+  CHROME_DEVTOOLS_MCP_VERSION,
+  FIREFOX_MCP_VERSION,
   findFreePort,
   findPlaywrightFirefox,
   loadBrowserProfiles,
@@ -36,6 +41,7 @@ import {
   startTimeOf,
 } from '../../scripts/lib/browser-session.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
+import { relayStdio } from '../../scripts/lib/browser-relay.mjs';
 import { claudeInvocation, main as launcherMain, nodeProblem } from '../../scripts/browser-mcp.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -118,6 +124,12 @@ wss.on('connection', (socket) => {
       socket.send(JSON.stringify({ id: message.id, result: {} }));
       socket.send(JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'S1', targetInfo: { type: 'page' } } }));
       socket.send(JSON.stringify({ method: 'Page.javascriptDialogOpening', params: { type: 'confirm', message: 'x' }, sessionId: 'S1' }));
+    } else if (message.method === 'Target.createTarget' || message.method === 'Target.closeTarget') {
+      // FAKE_CHROME_WINDOW_FAIL=create or =close: that command is refused, as a Chrome that cannot open or close a window refuses it.
+      fs.appendFileSync(path.join(root, 'windows.log'), JSON.stringify(message) + '\n');
+      const refused = process.env.FAKE_CHROME_WINDOW_FAIL === (message.method === 'Target.createTarget' ? 'create' : 'close');
+      if (refused) socket.send(JSON.stringify({ id: message.id, error: { code: -32000, message: 'window refused' } }));
+      else socket.send(JSON.stringify({ id: message.id, result: message.method === 'Target.createTarget' ? { targetId: 'W1' } : {} }));
     } else if (message.method === 'Page.handleJavaScriptDialog') {
       fs.appendFileSync(path.join(root, 'dialog-replies.log'), JSON.stringify(message) + '\\n');
     }
@@ -176,6 +188,7 @@ if (mode) {
   // The pid comes first: a test that sees the argv file can read the pid at once.
   fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-pid-' + process.env.FAKE_NPX_ID + '.txt'), String(process.pid));
   fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-' + process.env.FAKE_NPX_ID + '.json'), JSON.stringify(process.argv.slice(2)));
+  fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-env-' + process.env.FAKE_NPX_ID + '.txt'), process.env.CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS || '');
   const release = process.env.FAKE_NPX_RELEASE;
   if (!release) process.exit(0);
   const timer = setInterval(() => { if (fs.existsSync(release)) process.exit(0); }, 50);
@@ -295,6 +308,12 @@ async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> 
     if (Date.now() > deadline) throw new Error('waitFor timed out');
     await new Promise((resolveWait) => setTimeout(resolveWait, 50));
   }
+}
+
+// The value that follows a flag in an argv, or undefined when the flag is absent.
+function argValue(argv: string[], flag: string): string | undefined {
+  const index = argv.indexOf(flag);
+  return index === -1 ? undefined : argv[index + 1];
 }
 
 function readLines(path: string): string[] {
@@ -571,7 +590,7 @@ describe.runIf(NODE_22_OR_NEWER)('firefox profile run and doctor', () => {
   it('run uses a firefox profile that the project file declares', () => {
     const sb = makeSandbox({ chrome: true });
     mkdirSync(join(sb.root, '.claude'), { recursive: true });
-    writeFileSync(join(sb.root, '.claude', 'omc.jsonc'), JSON.stringify({ browser: { profiles: { ff: { browser: 'firefox', headless: false } } } }));
+    writeFileSync(join(sb.root, '.claude', 'omc.jsonc'), JSON.stringify({ browser: { profiles: { ff: { browser: 'firefox', headless: false, driver: 'playwright' } } } }));
     const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffp' });
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
     expect(JSON.parse(readFileSync(join(sb.root, 'npx-ffp.json'), 'utf8'))).toEqual(['-y', `@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}`, '--browser', 'firefox', '--isolated']);
@@ -633,7 +652,7 @@ describe.runIf(NODE_22_OR_NEWER)('firefox profile run and doctor', () => {
 
   it('doctor warns about X11 for a windowed firefox profile in Firefox terms', () => {
     const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox', headless: false } } } });
+    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox', headless: false, driver: 'playwright' } } } });
     const browsers = join(sb.root, 'ms-playwright');
     mkdirSync(join(browsers, 'firefox-1509'), { recursive: true });
     const result = launcher(sb, ['doctor', '--profile', 'ff'], { PLAYWRIGHT_BROWSERS_PATH: browsers, XDG_SESSION_TYPE: 'x11' });
@@ -655,7 +674,7 @@ describe.runIf(NODE_22_OR_NEWER)('firefox profile run and doctor', () => {
 
 // Spawns the launcher itself, which refuses below Node.js 22: these suites run where the feature runs.
 describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => {
-  it('run starts Chrome with its own data dir and passes the /json/version endpoint to npx', () => {
+  it('run starts Chrome with its own data dir and passes the /json/version endpoint to chrome-devtools-mcp', () => {
     const sb = makeSandbox({ chrome: true });
     const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'b' });
     expect(result.status).toBe(0);
@@ -668,10 +687,13 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     const npxArgv: string[] = JSON.parse(readFileSync(join(sb.root, 'npx-b.json'), 'utf8'));
     expect(npxArgv).toEqual([
       '-y',
-      `@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}`,
-      '--cdp-endpoint',
+      `chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION}`,
+      '--wsEndpoint',
       `ws://127.0.0.1:${port}/devtools/browser/fake`,
+      '--no-usage-statistics',
+      '--no-performance-crux',
     ]);
+    expect(readFileSync(join(sb.root, 'npx-env-b.txt'), 'utf8')).toBe('1');
   }, 60_000);
 
   it('enable registers the launcher as user-scope MCP server omc-browser; disable removes it', () => {
@@ -982,8 +1004,8 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     expect(result.stdout).toContain('ok tools/list: 2 tools,');
     expect(result.stdout).toContain('  tool browser_navigate:');
     const argv = JSON.parse(readFileSync(join(sb.root, 'mcp-argv.json'), 'utf8')) as string[];
-    expect(argv).toContain('--cdp-endpoint');
-    expect(argv[argv.indexOf('--cdp-endpoint') + 1]).toMatch(/^ws:\/\//);
+    expect(argv).toContain('--wsEndpoint');
+    expect(argv[argv.indexOf('--wsEndpoint') + 1]).toMatch(/^ws:\/\//);
     const chromePid = Number(readFileSync(join(sb.root, 'chrome-pid.txt'), 'utf8'));
     await waitFor(() => !isAlive(chromePid));
     expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(false);
@@ -2475,6 +2497,566 @@ describe('claude CLI invocation', () => {
   });
 });
 
+describe('driver field and MCP server argv', () => {
+  it('defaults to the native driver, and to playwright when a profile sets allowedOrigins or storageState', async () => {
+    const profiles = await loadBrowserProfiles(JSON.stringify({
+      browser: { profiles: {
+        plain: {},
+        origins: { allowedOrigins: ['https://a.com'] },
+        state: { storageState: '/state/s.json' },
+        emptyOrigins: { allowedOrigins: [] },
+      } },
+    }));
+    expect(profiles.get('plain')?.driver).toBe('native');
+    expect(profiles.get('origins')?.driver).toBe('playwright');
+    expect(profiles.get('state')?.driver).toBe('playwright');
+    expect(profiles.get('emptyOrigins')?.driver).toBe('native');
+  });
+
+  it('keeps an explicit driver, and refuses native together with allowedOrigins or storageState', async () => {
+    const profiles = await loadBrowserProfiles(JSON.stringify({ browser: { profiles: { forced: { driver: 'playwright' } } } }));
+    expect(profiles.get('forced')?.driver).toBe('playwright');
+    await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { driver: 'native', allowedOrigins: ['https://a.com'] } } } })))
+      .rejects.toThrow(/allowedOrigins requires driver "playwright"/);
+    await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { driver: 'native', storageState: '/s.json' } } } })))
+      .rejects.toThrow(/storageState requires driver "playwright"/);
+  });
+
+  it('rejects a driver that is neither native nor playwright', async () => {
+    await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { driver: 'selenium' } } } })))
+      .rejects.toThrow(/driver must be "native" or "playwright"/);
+  });
+
+  it('lets the project file set the driver', async () => {
+    const profiles = await loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { driver: 'playwright' } } } }), 'project');
+    expect(profiles.get('x')?.driver).toBe('playwright');
+  });
+
+  it('allows executablePath for a native firefox profile, and refuses it for a playwright one', async () => {
+    const native = await loadBrowserProfiles(JSON.stringify({ browser: { profiles: { ff: { browser: 'firefox', executablePath: '/opt/ff/firefox' } } } }));
+    expect(native.get('ff')).toMatchObject({ driver: 'native', executablePath: '/opt/ff/firefox' });
+    await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { ff: { browser: 'firefox', driver: 'playwright', executablePath: '/opt/ff/firefox' } } } })))
+      .rejects.toThrow(/executablePath is not allowed with browser "firefox" and driver "playwright"/);
+  });
+
+  it('builds the argv of each server: chrome-devtools-mcp, @mozilla/firefox-mcp, or Playwright MCP', () => {
+    const ws = 'ws://127.0.0.1:18801/devtools/browser/abc';
+    expect(buildMcpArgs({ profile: { name: 'omc', browser: 'chrome', driver: 'native' }, wsEndpoint: ws })).toEqual([
+      '-y',
+      `chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION}`,
+      '--wsEndpoint',
+      ws,
+      '--no-usage-statistics',
+      '--no-performance-crux',
+    ]);
+    expect(buildMcpArgs({ profile: { name: 'ff', browser: 'firefox', driver: 'native', headless: false }, dataDir: '/d/ff' })).toEqual([
+      '-y',
+      `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`,
+      '--profile-path',
+      '/d/ff',
+    ]);
+    expect(buildMcpArgs({ profile: { name: 'ff', browser: 'firefox', driver: 'native', headless: true, executablePath: '/opt/ff/firefox' }, dataDir: '/d/ff' })).toEqual([
+      '-y',
+      `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`,
+      '--profile-path',
+      '/d/ff',
+      '--headless',
+      '--firefox-path',
+      '/opt/ff/firefox',
+    ]);
+    expect(buildMcpArgs({ profile: { name: 'ff', browser: 'firefox', driver: 'native', headless: false } })).toEqual([
+      '-y',
+      `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`,
+      '--profile-path',
+      browserDataDir('ff'),
+    ]);
+    const playwright = { name: 'omc', browser: 'chrome', driver: 'playwright', headless: true, allowedOrigins: [] };
+    expect(buildMcpArgs({ profile: playwright, wsEndpoint: ws })).toEqual(buildPlaywrightArgs({ profile: playwright, wsEndpoint: ws }));
+  });
+});
+
+// Firefox native: the first session runs on the profile dir; a session that starts while a live one holds it gets a copy.
+// The fake npx records the argv of each session, so the --profile-path it was given is the data dir that session ran on.
+describe.runIf(NODE_22_OR_NEWER && process.platform !== 'win32')('native firefox data dir and sessions', () => {
+  const FF = { browser: { profiles: { ff: { browser: 'firefox', headless: true } } } };
+  // The folder of the data dir that the Firefox MCP server keeps its profile in, and holds the `lock` link.
+  const MCP_PROFILE_DIR = 'firefox_mcp_profile';
+  const ffDir = (sb: Sandbox): string => join(sb.home, '.omc', 'browser', 'ff');
+  const argvOf = (sb: Sandbox, id: string): string[] => JSON.parse(readFileSync(join(sb.root, `npx-${id}.json`), 'utf8'));
+
+  it('creates the profile dir 0700 and runs the first session on it, then releases it', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ff1' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(statSync(ffDir(sb)).mode & 0o777).toBe(0o700);
+    expect(argValue(argvOf(sb, 'ff1'), '--profile-path')).toBe(ffDir(sb));
+    expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
+  }, 60_000);
+
+  it('starts @mozilla/firefox-mcp with --headless and --firefox-path for a native profile that names an executable', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox', headless: true, executablePath: '/opt/ff/firefox' } } } });
+    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffargs' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(argvOf(sb, 'ffargs')).toEqual([
+      '-y',
+      `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`,
+      '--profile-path',
+      ffDir(sb),
+      '--headless',
+      '--firefox-path',
+      '/opt/ff/firefox',
+    ]);
+  }, 60_000);
+
+  it('gives a second session a copy without the lock files, and removes the copy when that session ends', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    mkdirSync(join(ffDir(sb), 'cache2'), { recursive: true });
+    writeFileSync(join(ffDir(sb), 'logins.json'), '{"logins":[]}');
+    writeFileSync(join(ffDir(sb), 'cache2', 'entry'), 'cached');
+    for (const name of ['lock', '.parentlock', 'parent.lock']) writeFileSync(join(ffDir(sb), name), '');
+
+    const first = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffa', FAKE_NPX_RELEASE: join(sb.root, 'release-ffa') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-ffa.json')));
+    expect(argValue(argvOf(sb, 'ffa'), '--profile-path')).toBe(ffDir(sb));
+
+    const second = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffb', FAKE_NPX_RELEASE: join(sb.root, 'release-ffb') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-ffb.json')));
+    const copy = argValue(argvOf(sb, 'ffb'), '--profile-path') as string;
+    expect(copy.startsWith(`${ffDir(sb)}.sessions/`)).toBe(true);
+    const names = readdirSync(copy);
+    expect(names).toContain('logins.json');
+    for (const skipped of ['lock', '.parentlock', 'parent.lock', 'cache2']) expect(names).not.toContain(skipped);
+
+    writeFileSync(join(sb.root, 'release-ffb'), '');
+    await second.done;
+    expect(existsSync(copy)).toBe(false);
+
+    writeFileSync(join(sb.root, 'release-ffa'), '');
+    await first.done;
+    expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
+  }, 60_000);
+
+  it('takes over the profile dir from an owner whose process is gone', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    mkdirSync(ffDir(sb), { recursive: true });
+    writeFileSync(join(ffDir(sb), 'omc-owner.json'), JSON.stringify({ pid: 999_999, start: 'gone' }));
+    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffdead' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(argValue(argvOf(sb, 'ffdead'), '--profile-path')).toBe(ffDir(sb));
+    expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
+  }, 60_000);
+
+  it('removes the copies of sessions that are gone when a session starts', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    const stale = join(`${ffDir(sb)}.sessions`, '999998');
+    mkdirSync(stale, { recursive: true });
+    writeFileSync(join(stale, 'omc-owner.json'), JSON.stringify({ pid: 999_998, start: 'gone' }));
+    writeFileSync(join(stale, 'logins.json'), '{}');
+    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffsweep' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(existsSync(stale)).toBe(false);
+  }, 60_000);
+
+  it('removes a copy only after the Firefox that runs on it has exited, though that Firefox writes into the copy until then', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    // The holder stands for the Firefox of the copy: it writes into the copy for 1.5 s, and its pid is in the copy's lock link.
+    writeFileSync(join(sb.root, 'holder.cjs'), `
+const fs = require('fs');
+const path = require('path');
+const dir = process.env.HOLD_DIR;
+const end = Date.now() + Number(process.env.HOLD_MS);
+const tick = () => {
+  if (Date.now() >= end) process.exit(0);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'late.txt'), 'x');
+  setTimeout(tick, 50);
+};
+tick();
+`);
+    const first = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffc1', FAKE_NPX_RELEASE: join(sb.root, 'release-ffc1') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-ffc1.json')));
+    const second = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffc2', FAKE_NPX_RELEASE: join(sb.root, 'release-ffc2') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-ffc2.json')));
+    const copy = argValue(argvOf(sb, 'ffc2'), '--profile-path') as string;
+    expect(copy.startsWith(`${ffDir(sb)}.sessions/`)).toBe(true);
+
+    const holder = spawn(process.execPath, [join(sb.root, 'holder.cjs')], { env: { ...process.env, HOLD_DIR: copy, HOLD_MS: '1500' }, stdio: 'ignore' });
+    let holderExited = false;
+    holder.on('exit', () => { holderExited = true; });
+    mkdirSync(join(copy, MCP_PROFILE_DIR), { recursive: true });
+    symlinkSync(`localhost:+${holder.pid}`, join(copy, MCP_PROFILE_DIR, 'lock'));
+
+    writeFileSync(join(sb.root, 'release-ffc2'), '');
+    await second.done;
+    expect(holderExited).toBe(true);
+    expect(existsSync(copy)).toBe(false);
+
+    writeFileSync(join(sb.root, 'release-ffc1'), '');
+    await first.done;
+  }, 60_000);
+
+  it('keeps the owner of the profile dir while its Firefox still holds the dir, and releases it once that Firefox has exited', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    mkdirSync(ffDir(sb), { recursive: true });
+    const firefox = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    const exited = new Promise<void>((resolveExit) => firefox.on('exit', () => resolveExit()));
+    try {
+      // The lock link of a running Firefox names `host:+pid` of that Firefox, in the folder the Firefox MCP server uses.
+      mkdirSync(join(ffDir(sb), MCP_PROFILE_DIR), { recursive: true });
+      symlinkSync(`localhost:+${firefox.pid}`, join(ffDir(sb), MCP_PROFILE_DIR, 'lock'));
+      const session = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffw', FAKE_NPX_RELEASE: join(sb.root, 'release-ffw') });
+      await waitFor(() => existsSync(join(sb.root, 'npx-ffw.json')));
+      writeFileSync(join(sb.root, 'release-ffw'), '');
+      await new Promise((resolveWait) => setTimeout(resolveWait, 1_000));
+      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(true);
+
+      firefox.kill();
+      await exited;
+      await session.done;
+      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
+    } finally {
+      firefox.kill();
+    }
+  }, 60_000);
+
+  it('stops waiting for a Firefox that is still up after 5 s, and releases the owner of the profile dir anyway', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    mkdirSync(ffDir(sb), { recursive: true });
+    const firefox = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    const exited = new Promise<void>((resolveExit) => firefox.on('exit', () => resolveExit()));
+    try {
+      mkdirSync(join(ffDir(sb), MCP_PROFILE_DIR), { recursive: true });
+      symlinkSync(`localhost:+${firefox.pid}`, join(ffDir(sb), MCP_PROFILE_DIR, 'lock'));
+      const session = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffslow', FAKE_NPX_RELEASE: join(sb.root, 'release-ffslow') });
+      await waitFor(() => existsSync(join(sb.root, 'npx-ffslow.json')));
+      const released = Date.now();
+      writeFileSync(join(sb.root, 'release-ffslow'), '');
+      await session.done;
+      expect(Date.now() - released).toBeGreaterThanOrEqual(4_500);
+      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
+    } finally {
+      firefox.kill();
+      await exited;
+    }
+  }, 60_000);
+
+  it('doctor finds the Firefox on PATH for a native profile, and warns with the install advice when the executable is missing', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeExecutable(join(sb.bin, 'firefox'), '');
+    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox' } } } });
+    const found = launcher(sb, ['doctor', '--profile', 'ff']);
+    expect(found.status, `${found.stdout}${found.stderr}`).toBe(0);
+    expect(found.stdout).toContain('ok driver: native');
+    expect(found.stdout).toContain(`ok firefox: ${join(sb.bin, 'firefox')}`);
+
+    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox', executablePath: join(sb.root, 'no-firefox') } } } });
+    const missing = launcher(sb, ['doctor', '--profile', 'ff']);
+    expect(missing.status).toBe(0);
+    expect(missing.stdout).toContain('warn firefox: no Firefox executable found: install Firefox');
+  });
+});
+
+// The window of a native Chrome session: opened before the server starts, closed after it exits, and no other window is touched.
+describe.runIf(NODE_22_OR_NEWER)('native chrome session window', () => {
+  const windowCalls = (sb: Sandbox): Array<{ id: number; method: string; params: Record<string, unknown> }> =>
+    readLines(join(sb.root, 'windows.log')).map((line) => JSON.parse(line));
+
+  it('opens the session window before the server starts, and closes that window after it exits', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const session = startSession(sb, { FAKE_NPX_ID: 'win', FAKE_NPX_RELEASE: join(sb.root, 'release-win') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-win.json')));
+    // The server has started, so its window was opened first and is not closed yet.
+    expect(windowCalls(sb).map((call) => call.method)).toEqual(['Target.createTarget']);
+    expect(windowCalls(sb)[0].params).toEqual({ url: 'about:blank', newWindow: true });
+
+    writeFileSync(join(sb.root, 'release-win'), '');
+    await session.done;
+    const calls = windowCalls(sb);
+    expect(calls.map((call) => call.method)).toEqual(['Target.createTarget', 'Target.closeTarget']);
+    // Only the window the session opened is closed.
+    expect(calls[1].params).toEqual({ targetId: 'W1' });
+  }, 60_000);
+
+  it('reports a window that cannot be opened, and runs the session without one', () => {
+    const sb = makeSandbox({ chrome: true });
+    const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'nowin', FAKE_CHROME_WINDOW_FAIL: 'create' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stderr).toContain('cannot open a window for this session');
+    expect(existsSync(join(sb.root, 'npx-nowin.json'))).toBe(true);
+    expect(windowCalls(sb).map((call) => call.method)).toEqual(['Target.createTarget']);
+  }, 60_000);
+
+  it('reports a window that cannot be closed, and the session still ends with status 0', () => {
+    const sb = makeSandbox({ chrome: true });
+    const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'noclose', FAKE_CHROME_WINDOW_FAIL: 'close' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stderr).toContain('cannot close the window of this session');
+    expect(windowCalls(sb).map((call) => call.method)).toEqual(['Target.createTarget', 'Target.closeTarget']);
+  }, 60_000);
+
+  it('doctor --deep opens its window before the server starts and closes it after the tools are listed', () => {
+    const sb = makeSandbox({ chrome: true });
+    const result = launcher(sb, ['doctor', '--deep'], { FAKE_MCP_MODE: 'success' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(windowCalls(sb).map((call) => call.method)).toEqual(['Target.createTarget', 'Target.closeTarget']);
+  }, 60_000);
+});
+
+// The relay of a native Chrome session, with a fake server (a child process that logs what it gets) and a fake browser on a
+// DevTools WebSocket (which logs the scripts run on each page).
+describe.runIf(NODE_22_OR_NEWER)('native chrome relay', () => {
+  // The fake server answers tools/call. list_pages shows a page of another session, and the page of a window.open whose fragment
+  // the fake browser logged; FAKE_TAB_MISSING=1 hides that page. Every line it gets goes to raw.log, and its stdin end to the log too.
+  const SERVER_SCRIPT = `
+const fs = require('fs');
+const path = require('path');
+const root = process.env.FAKE_ROOT;
+const rawLog = path.join(root, 'raw.log');
+let buffer = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf('\\n')) !== -1) {
+    const line = buffer.slice(0, index);
+    buffer = buffer.slice(index + 1);
+    fs.appendFileSync(rawLog, line + '\\n');
+    const message = JSON.parse(line);
+    if (message.method !== 'tools/call') continue;
+    const name = message.params.name;
+    const args = message.params.arguments || {};
+    const text = name === 'list_pages' ? pagesText() : name === 'navigate_page' ? 'navigated page ' + args.pageId + ' to ' + args.url : name + ' ok';
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text }] } }) + '\\n');
+  }
+});
+process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); process.exit(0); });
+function pagesText() {
+  const lines = ['## Pages', '1: https://other.test [selected]'];
+  const evaluated = fs.existsSync(path.join(root, 'evaluated.log')) ? fs.readFileSync(path.join(root, 'evaluated.log'), 'utf8') : '';
+  const match = /#omc-([0-9a-f]+)/.exec(evaluated);
+  if (match && process.env.FAKE_TAB_MISSING !== '1') lines.push('2: about:blank#omc-' + match[1]);
+  return lines.join('\\n');
+}
+`;
+
+  interface FakeBrowser {
+    wsUrl: string;
+    evaluations: Array<{ path: string; expression: string; userGesture: unknown }>;
+    close: () => void;
+  }
+
+  // Answers Runtime.evaluate on a page socket. With `refuse`, the script throws, as a page that blocks window.open does.
+  async function fakeBrowser(root: string, refuse: boolean): Promise<FakeBrowser> {
+    const evaluations: FakeBrowser['evaluations'] = [];
+    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await new Promise<void>((resolveListen) => wss.once('listening', () => resolveListen()));
+    const port = (wss.address() as AddressInfo).port;
+    wss.on('connection', (socket, request) => {
+      socket.on('message', (data) => {
+        const message = JSON.parse(String(data));
+        if (message.method !== 'Runtime.evaluate') return;
+        const { expression, userGesture } = message.params;
+        evaluations.push({ path: request.url ?? '', expression, userGesture });
+        appendFileSync(join(root, 'evaluated.log'), `${expression}\n`);
+        const result = refuse ? { exceptionDetails: { text: 'Uncaught' } } : { result: { type: 'object' } };
+        socket.send(JSON.stringify({ id: message.id, result }));
+      });
+    });
+    return { wsUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`, evaluations, close: () => wss.close() };
+  }
+
+  // A relay between a client (the test) and the fake server, with the window the session opened, or null for none.
+  function startRelay(sb: Sandbox, sessionWindow: { wsUrl: string; targetId: string } | null, extra: Record<string, string> = {}) {
+    writeFileSync(join(sb.root, 'server.cjs'), SERVER_SCRIPT);
+    const server = spawn(process.execPath, [join(sb.root, 'server.cjs')], {
+      cwd: sb.root,
+      env: { ...process.env, FAKE_ROOT: sb.root, ...extra },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    const input = new PassThrough();
+    const output = new PassThrough();
+    output.setEncoding('utf8');
+    let text = '';
+    output.on('data', (chunk: string) => {
+      text += chunk;
+    });
+    relayStdio({ server, input, output, sessionWindow });
+    const exited = new Promise<number | null>((resolveExit) => server.on('close', (code) => resolveExit(code)));
+    return {
+      send: (message: unknown) => input.write(`${JSON.stringify(message)}\n`),
+      sendRaw: (chunk: string) => input.write(chunk),
+      clientLines: (): Array<Record<string, any>> => text.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line)),
+      exited,
+      end: () => input.end(),
+      kill: () => server.kill(),
+    };
+  }
+
+  // The lines the fake server got, as sent; the stdin end marker is left out.
+  const serverLines = (sb: Sandbox): string[] => readLines(join(sb.root, 'raw.log')).filter((line) => line !== 'STDIN-ENDED');
+  const newPage = (id: number, args: Record<string, unknown>) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'new_page', arguments: args } });
+  const listPages = (id: number) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'list_pages', arguments: {} } });
+  const navigates = (sb: Sandbox) => serverLines(sb).map((line) => JSON.parse(line)).filter((message) => message.params?.name === 'navigate_page');
+
+  it('opens a new page in the session window, navigates it to the URL, and answers under the client id with no answer of its own', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' });
+    try {
+      relay.send(newPage(7, { url: 'https://example.com/a', timeout: 3000 }));
+      await waitFor(() => relay.clientLines().length === 1);
+
+      expect(browser.evaluations).toHaveLength(1);
+      expect(browser.evaluations[0].path).toBe('/devtools/page/W1');
+      expect(browser.evaluations[0].expression).toMatch(/^window\.open\('about:blank#omc-[0-9a-f]+', '_blank', 'noopener'\)$/);
+      expect(browser.evaluations[0].userGesture).toBe(true);
+      expect(navigates(sb)).toEqual([{ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'navigate_page', arguments: { type: 'url', url: 'https://example.com/a', pageId: 2, timeout: 3000 } } }]);
+      expect(serverLines(sb).some((line) => line.includes('"name":"new_page"'))).toBe(false);
+      // The relay's own list_pages went to the server under its own id, and its answer stayed off the client.
+      expect(serverLines(sb).some((line) => line.includes('"id":"omc-relay:'))).toBe(true);
+      expect(relay.clientLines()).toEqual([{ jsonrpc: '2.0', id: 7, result: { content: [{ type: 'text', text: "navigated page 2 to https://example.com/a\nOpened page 2 in this session's window." }] } }]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('names the pages this session opened in list_pages, and keeps the other pages of the browser in the answer', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' });
+    try {
+      relay.send(newPage(7, { url: 'https://example.com/a' }));
+      await waitFor(() => relay.clientLines().length === 1);
+      relay.send(listPages(8));
+      await waitFor(() => relay.clientLines().length === 2);
+      const text: string = relay.clientLines()[1].result.content[0].text;
+      expect(text).toContain('1: https://other.test [selected]');
+      expect(text.endsWith('\nPages opened by this session: 2')).toBe(true);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('says no page is opened by the session before one is', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' });
+    try {
+      relay.send(listPages(8));
+      await waitFor(() => relay.clientLines().length === 1);
+      expect(relay.clientLines()[0].result.content[0].text).toBe('## Pages\n1: https://other.test [selected]\nPages opened by this session: none');
+      expect(browser.evaluations).toHaveLength(0);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('passes the new_page on unchanged when window.open fails in the session window', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, true);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' });
+    try {
+      const message = newPage(9, { url: 'https://example.com/b' });
+      relay.send(message);
+      await waitFor(() => relay.clientLines().length === 1);
+      expect(serverLines(sb)).toContain(JSON.stringify(message));
+      expect(navigates(sb)).toEqual([]);
+      expect(relay.clientLines()).toEqual([{ jsonrpc: '2.0', id: 9, result: { content: [{ type: 'text', text: 'new_page ok' }] } }]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('passes the new_page on unchanged when the new page does not show in list_pages within 5 s', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' }, { FAKE_TAB_MISSING: '1' });
+    try {
+      const message = newPage(10, { url: 'https://example.com/c' });
+      relay.send(message);
+      await waitFor(() => relay.clientLines().length === 1);
+      expect(serverLines(sb)).toContain(JSON.stringify(message));
+      expect(navigates(sb)).toEqual([]);
+      expect(serverLines(sb).filter((line) => line.includes('"list_pages"')).length).toBeGreaterThan(1);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('passes every message unchanged when the session has no window', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const relay = startRelay(sb, null);
+    try {
+      const message = newPage(11, { url: 'https://example.com/d' });
+      relay.send(message);
+      await waitFor(() => relay.clientLines().length === 1);
+      expect(serverLines(sb)).toEqual([JSON.stringify(message)]);
+      relay.send(listPages(12));
+      await waitFor(() => relay.clientLines().length === 2);
+      expect(relay.clientLines()[1].result.content[0].text).toBe('## Pages\n1: https://other.test [selected]');
+    } finally {
+      relay.kill();
+    }
+  }, 60_000);
+
+  it('passes other messages on unchanged, and a new_page with isolatedContext too', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' });
+    try {
+      const sent = [
+        { jsonrpc: '2.0', id: 12, method: 'tools/list' },
+        newPage(13, { url: 'https://example.com/e', isolatedContext: 'ctx' }),
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+      ].map((message) => JSON.stringify(message));
+      for (const line of sent) relay.sendRaw(`${line}\n`);
+      await waitFor(() => serverLines(sb).length === 3);
+      expect(serverLines(sb)).toEqual(sent);
+      expect(browser.evaluations).toHaveLength(0);
+      await waitFor(() => relay.clientLines().length === 1);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('joins a message that arrives in pieces, and splits two messages that arrive in one piece', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const relay = startRelay(sb, null);
+    try {
+      const [a, b, c] = [21, 22, 23].map((id) => JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list' }));
+      relay.sendRaw(a.slice(0, 10));
+      relay.sendRaw(`${a.slice(10)}\n${b}\n${c.slice(0, 5)}`);
+      relay.sendRaw(`${c.slice(5)}\n`);
+      await waitFor(() => serverLines(sb).length === 3);
+      expect(serverLines(sb)).toEqual([a, b, c]);
+    } finally {
+      relay.kill();
+    }
+  }, 60_000);
+
+  it('ends the server stdin when the client stdin ends, and the server exit code is the session result', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const relay = startRelay(sb, null);
+    relay.end();
+    expect(await relay.exited).toBe(0);
+    expect(readLines(join(sb.root, 'raw.log'))).toContain('STDIN-ENDED');
+  }, 60_000);
+});
+
 describe('browser skill', () => {
   it('runs the launcher through CLAUDE_PLUGIN_ROOT, as the other plugin skills do', () => {
     const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
@@ -2490,6 +3072,31 @@ describe('browser skill', () => {
     expect(skill).toContain('Opera');
   });
 
+  it('documents the drivers, the default one, and the dialog tool of each', () => {
+    const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
+    expect(skill).toContain('## Drivers');
+    expect(skill).toContain('`native` (default)');
+    expect(skill).toContain('`handle_dialog`');
+    expect(skill).toContain('`accept_dialog`');
+    expect(skill).toContain('`dismiss_dialog`');
+    expect(skill).toContain('`browser_handle_dialog`');
+  });
+
+  it('says later Firefox sessions run on a copy under <name>.sessions/<pid>, and keeps Playwright out of the description', () => {
+    const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
+    expect(skill).toContain('<name>.sessions/<pid>');
+    const description = /^description: (.*)$/m.exec(skill)?.[1] ?? '';
+    expect(description).not.toMatch(/Playwright/);
+  });
+
+  it('says each native Chrome session gets its own window, new_page pages go into it, and the agent works only in the pages this session opened', () => {
+    const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
+    expect(skill).toContain('its own window');
+    expect(skill).toContain('pages that `new_page` opens go into that window');
+    expect(skill).toContain('says which pages this session opened');
+    expect(skill).toContain('does not close windows or pages it did not open');
+  });
+
   it('needs no npm package on Node.js 22 and does not ask a plugin user to install ws', () => {
     const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
     expect(skill).toContain('Node.js 22 or newer');
@@ -2501,6 +3108,8 @@ describe('browser skill', () => {
 describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live browser (CHROME_PATH set)', () => {
   it('two sessions of one profile share one Chrome and its tab, as the skill says', async () => {
     const sb = makeSandbox({ chrome: false });
+    // The live checks below use Playwright tool names, so this profile is declared with the playwright driver.
+    writeUserConfig(sb, { browser: { profiles: { omc: { driver: 'playwright' } } } });
     const env: Record<string, string> = {
       PATH: process.env.PATH ?? '',
       HOME: sb.home,

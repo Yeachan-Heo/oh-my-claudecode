@@ -11,6 +11,12 @@ export interface FoundBrowser {
 /** Find an executable on PATH; returns its full path or null. On win32 the PATHEXT extensions are tried too. */
 export function findOnPath(name: string, env?: Env, platform?: string): string | null;
 
+/**
+ * The Firefox that the native driver starts: `executablePath` when the profile names one (null when it is not an executable
+ * file), otherwise the firefox on PATH or in a usual install folder. Null when none is found.
+ */
+export function findFirefox(options?: { executablePath?: string; env?: Env; platform?: string; home?: string; fsRoot?: string }): string | null;
+
 /** The folder of Playwright's own Firefox build (`firefox-<number>`), or null when there is none. */
 export function findPlaywrightFirefox(options?: { env?: Env; platform?: string; home?: string }): string | null;
 

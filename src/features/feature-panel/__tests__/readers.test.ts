@@ -313,8 +313,8 @@ describe('checks: met, not met, and not checked', () => {
     expect(result.text).toContain('CHROME_PATH');
   });
 
-  it('browser-found for a Firefox profile is met by Playwright Firefox, and says how to install it when missing', () => {
-    writeUserBrowserConfig({ omc: { browser: 'firefox' } });
+  it('browser-found for a playwright Firefox profile is met by Playwright Firefox, and says how to install it when missing', () => {
+    writeUserBrowserConfig({ omc: { browser: 'firefox', driver: 'playwright' } });
     const cache = join(root, 'pw');
     mkdirSync(join(cache, 'firefox-1234'), { recursive: true });
     expect(checkResult('browser-found', checkCtx({ XDG_CONFIG_HOME: xdg, PLAYWRIGHT_BROWSERS_PATH: cache })).met).toBe(true);
@@ -324,6 +324,19 @@ describe('checks: met, not met, and not checked', () => {
     const missing = checkResult('browser-found', checkCtx({ XDG_CONFIG_HOME: xdg, PLAYWRIGHT_BROWSERS_PATH: empty }));
     expect(missing.met).toBe(false);
     expect(missing.text).toContain('install-browser firefox');
+  });
+
+  it('browser-found for a native Firefox profile is met by the executablePath it names, and says how to install Firefox when missing', () => {
+    const exe = join(root, 'firefox');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    writeUserBrowserConfig({ omc: { browser: 'firefox', executablePath: exe } });
+    expect(checkResult('browser-found', checkCtx({ XDG_CONFIG_HOME: xdg })).met).toBe(true);
+
+    writeUserBrowserConfig({ omc: { browser: 'firefox', executablePath: join(root, 'no-firefox') } });
+    const missing = checkResult('browser-found', checkCtx({ XDG_CONFIG_HOME: xdg }));
+    expect(missing.met).toBe(false);
+    expect(missing.text).toContain('Install Firefox');
   });
 
   it('browser-found for an attach profile needs no program, so no browser is looked for', () => {

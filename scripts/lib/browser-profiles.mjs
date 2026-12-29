@@ -19,6 +19,9 @@ export { findPlaywrightFirefox, profileExecutable } from './browser-detect.mjs';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
+// Pinned releases of the browser makers' own MCP servers: the native driver. Bump them deliberately, as above.
+export const CHROME_DEVTOOLS_MCP_VERSION = '1.17.0';
+export const FIREFOX_MCP_VERSION = '0.11.2';
 export const DEFAULT_PROFILE_NAME = 'omc';
 export const PORT_RANGE_START = 18800;
 export const PORT_RANGE_COUNT = 100;
@@ -68,10 +71,22 @@ function normalizeProfile(name, raw, source) {
     throw new Error(`browser.profiles.${name}.browser must be "chrome" or "firefox"`);
   }
   if (browser === 'firefox' && mode === 'attach') {
-    throw new Error(`browser.profiles.${name}.browser "firefox" is not allowed with mode "attach": Playwright MCP starts Firefox itself and cannot attach to a running browser`);
+    throw new Error(`browser.profiles.${name}.browser "firefox" is not allowed with mode "attach": Firefox is started by its MCP server and cannot attach to a running browser`);
   }
-  if (browser === 'firefox' && raw.executablePath !== undefined) {
-    throw new Error(`browser.profiles.${name}.executablePath is not allowed with browser "firefox": Playwright MCP runs its own Firefox build`);
+  // allowedOrigins and storageState are Playwright MCP options, so a profile that sets either runs on Playwright unless it says otherwise.
+  const playwrightOnly = (Array.isArray(raw.allowedOrigins) && raw.allowedOrigins.length > 0) || raw.storageState !== undefined;
+  const driver = raw.driver ?? (playwrightOnly ? 'playwright' : 'native');
+  if (driver !== 'native' && driver !== 'playwright') {
+    throw new Error(`browser.profiles.${name}.driver must be "native" or "playwright"`);
+  }
+  if (driver === 'native') {
+    if (Array.isArray(raw.allowedOrigins) && raw.allowedOrigins.length > 0) {
+      throw new Error(`browser.profiles.${name}.allowedOrigins requires driver "playwright"`);
+    }
+    if (raw.storageState !== undefined) throw new Error(`browser.profiles.${name}.storageState requires driver "playwright"`);
+  }
+  if (browser === 'firefox' && driver === 'playwright' && raw.executablePath !== undefined) {
+    throw new Error(`browser.profiles.${name}.executablePath is not allowed with browser "firefox" and driver "playwright": Playwright MCP runs its own Firefox build`);
   }
   if (mode === 'attach' && typeof raw.cdpUrl !== 'string') {
     throw new Error(`browser.profiles.${name}.cdpUrl is required for mode "attach"`);
@@ -102,6 +117,7 @@ function normalizeProfile(name, raw, source) {
     name,
     mode,
     browser,
+    driver,
     headless,
     dialogPolicy,
     allowedOrigins: [...allowedOrigins],
@@ -204,6 +220,29 @@ export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_
   }
   if (profile.executablePath) args.push('--executable-path', profile.executablePath);
   return args;
+}
+
+/**
+ * The MCP server argv of a profile. The playwright driver gets buildPlaywrightArgs. The native driver gets the browser maker's
+ * server: chrome-devtools-mcp attaches to the DevTools endpoint of the managed Chrome, and @mozilla/firefox-mcp starts Firefox on
+ * `dataDir` (the profile's own data dir unless a session copy is given).
+ */
+export function buildMcpArgs({ profile, wsEndpoint, dataDir = browserDataDir(profile.name) }) {
+  if (profile.driver === 'playwright') return buildPlaywrightArgs({ profile, wsEndpoint });
+  if (profile.browser === 'firefox') {
+    const args = ['-y', `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`, '--profile-path', dataDir];
+    if (profile.headless) args.push('--headless');
+    if (profile.executablePath) args.push('--firefox-path', profile.executablePath);
+    return args;
+  }
+  return [
+    '-y',
+    `chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION}`,
+    '--wsEndpoint',
+    wsEndpoint,
+    '--no-usage-statistics',
+    '--no-performance-crux',
+  ];
 }
 
 /** Chrome arguments for a managed profile. --no-sandbox is added only for root, which Chrome refuses to run without it. */

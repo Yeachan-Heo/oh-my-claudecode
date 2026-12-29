@@ -866,7 +866,11 @@
         "headless": { "type": "boolean" },
         "browser": {
           "enum": ["chrome", "firefox"],
-          "description": "chrome (default) is the installed Chromium-based browser; firefox is Playwright's own Firefox build."
+          "description": "chrome (default) is the installed Chromium-based browser; firefox is an installed Firefox, or Playwright's own Firefox build with driver playwright."
+        },
+        "driver": {
+          "enum": ["native", "playwright"],
+          "description": "native (default) uses the browser maker's MCP server; playwright uses Playwright MCP. allowedOrigins and storageState need playwright; without driver, a profile that sets either uses playwright."
         },
         "dialogPolicy": { "enum": ["must_respond", "auto_dismiss", "auto_accept"] },
         "allowedOrigins": { "type": "array", "items": { "type": "string" } },

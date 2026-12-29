@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /* global process, console, Buffer */
 /**
- * Controlled browser for OMC: Playwright MCP driving a Chrome that this launcher owns or attaches to, or (browser "firefox")
- * a Firefox that Playwright MCP starts itself.
+ * Controlled browser for OMC: a Chrome or a Firefox that this launcher starts or attaches to, driven by the browser maker's MCP
+ * server (driver "native": chrome-devtools-mcp, @mozilla/firefox-mcp) or by Playwright MCP (driver "playwright").
  *
  *   run [--profile <name>]           serve MCP over stdio (the command `enable` registers)
  *   enable | disable                 add or remove the user-scope MCP server "omc-browser" (claude CLI)
@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import {
-  buildPlaywrightArgs,
+  buildMcpArgs,
   DEFAULT_PROFILE_NAME,
   profileWarnings,
   readBrowserProfiles,
@@ -30,7 +30,10 @@ import {
   browserDataDir,
   PLAYWRIGHT_MCP_VERSION,
 } from './lib/browser-profiles.mjs';
-import { findPlaywrightFirefox, profileExecutable } from './lib/browser-detect.mjs';
+import { findFirefox, findPlaywrightFirefox, profileExecutable } from './lib/browser-detect.mjs';
+import { openFirefoxSession } from './lib/firefox-sessions.mjs';
+import { closeSessionWindow, openSessionWindow } from './lib/browser-window.mjs';
+import { relayStdio } from './lib/browser-relay.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
 import { loadBrowserPackage } from './lib/browser-packages.mjs';
 import {
@@ -81,6 +84,38 @@ function signalExitCode(signal) {
   return signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 1;
 }
 
+// The MCP server runs with the launcher's environment. chrome-devtools-mcp is told not to check for updates when it starts.
+function serverEnv(profile, env) {
+  if (profile.driver !== 'native' || profile.browser === 'firefox') return env;
+  return { ...env, CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS: '1' };
+}
+
+// Only Chrome with the native driver gets a window per session. A playwright session keeps the tabs it already had.
+function opensWindow(profile) {
+  return profile.driver === 'native' && profile.browser === 'chrome';
+}
+
+// The window a session opened, with the endpoint it was opened on. A window that cannot be opened is reported, and the session
+// goes on without one.
+async function openWindow(wsUrl) {
+  try {
+    return { wsUrl, targetId: await openSessionWindow(wsUrl) };
+  } catch (error) {
+    console.error(`omc-browser: cannot open a window for this session: ${redactUrl(error.message)}`);
+    return null;
+  }
+}
+
+// Closes only the window the session opened. A failure is reported; it does not stop the cleanup.
+async function closeWindow(sessionWindow) {
+  if (sessionWindow === null) return;
+  try {
+    await closeSessionWindow(sessionWindow.wsUrl, sessionWindow.targetId);
+  } catch (error) {
+    console.error(`omc-browser: cannot close the window of this session: ${redactUrl(error.message)}`);
+  }
+}
+
 async function runSession({ profile, env }) {
   // Resolve npx before a browser is started, so a missing npx starts nothing that then has to be released.
   const npx = resolveNpx({ env });
@@ -93,6 +128,8 @@ async function runSession({ profile, env }) {
   let guard = null;
   let child = null;
   let requestedSignal = null;
+  let firefoxSession = null;
+  let sessionWindow = null;
   const controller = new AbortController();
   const onSignal = (signal) => {
     if (requestedSignal !== null) return;
@@ -105,7 +142,7 @@ async function runSession({ profile, env }) {
   process.on('SIGINT', onSigint);
   process.on('SIGTERM', onSigterm);
   try {
-    // A Firefox profile has no Chrome to acquire and no DevTools endpoint for the dialog guard: Playwright MCP starts Firefox.
+    // A Firefox profile has no Chrome to acquire and no DevTools endpoint for the dialog guard: its MCP server starts Firefox.
     let wsEndpoint;
     if (profile.browser !== 'firefox') {
       ({ wsEndpoint } = await acquireBrowser({ profile, ownerPid, env }));
@@ -126,20 +163,40 @@ async function runSession({ profile, env }) {
     }
     if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
-    child = spawn(npx.command, [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })], { stdio: 'inherit', env });
+    if (opensWindow(profile)) {
+      sessionWindow = await openWindow(wsEndpoint);
+      if (requestedSignal !== null) return signalExitCode(requestedSignal);
+    }
+
+    let dataDir;
+    if (profile.browser === 'firefox' && profile.driver === 'native') {
+      firefoxSession = await openFirefoxSession({ profile, env });
+      dataDir = firefoxSession.dataDir;
+      if (requestedSignal !== null) return signalExitCode(requestedSignal);
+    }
+
+    // A native Chrome server talks to the client through this launcher, which relays the messages (browser-relay.mjs).
+    const relayed = opensWindow(profile);
+    child = spawn(npx.command, [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, dataDir })], {
+      stdio: relayed ? ['pipe', 'pipe', 'inherit'] : 'inherit',
+      env: serverEnv(profile, env),
+    });
+    if (relayed) relayStdio({ server: child, input: process.stdin, output: process.stdout, sessionWindow });
     const code = await new Promise((resolveExit) => {
       child.on('error', (error) => {
         console.error(`omc-browser: cannot start npx: ${error.message}`);
         resolveExit(1);
       });
-      child.on('exit', (exitCode, signal) => resolveExit(exitCode ?? (signal ? 1 : 0)));
+      child.on('close', (exitCode, signal) => resolveExit(exitCode ?? (signal ? 1 : 0)));
     });
     return code;
   } finally {
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigterm);
+    await firefoxSession?.close();
     const guardClosed = guard ? guard.close() : Promise.resolve();
     try {
+      await closeWindow(sessionWindow);
       if (acquired) reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
     } finally {
       await guardClosed;
@@ -273,12 +330,14 @@ async function deepCheck({ profile, env, out, npx }) {
   const ownerPid = process.pid;
   const firefox = profile.browser === 'firefox';
   const wsEndpoint = firefox ? undefined : (await acquireBrowser({ profile, ownerPid, env })).wsEndpoint;
+  const sessionWindow = opensWindow(profile) ? await openWindow(wsEndpoint) : null;
+  const session = firefox && profile.driver === 'native' ? await openFirefoxSession({ profile, env }) : null;
   const client = new Client({ name: 'omc-browser-doctor', version: '1' });
   try {
     await client.connect(new StdioClientTransport({
       command: npx.command,
-      args: [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })],
-      env,
+      args: [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, dataDir: session?.dataDir })],
+      env: serverEnv(profile, env),
       stderr: 'ignore',
     }));
     const { tools } = await client.listTools();
@@ -291,6 +350,8 @@ async function deepCheck({ profile, env, out, npx }) {
     out(`ok tools/list: ${tools.length} tools, ${total} bytes of input schemas`);
   } finally {
     await client.close().catch(() => {});
+    await session?.close();
+    await closeWindow(sessionWindow);
     if (!firefox) reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
   }
 }
@@ -321,8 +382,13 @@ async function doctor({ profile, deep, env, out, problem }) {
   };
 
   if (problem !== null) report('fail', 'node', problem);
+  report('ok', 'driver', profile.driver);
 
-  if (profile.browser === 'firefox') {
+  if (profile.browser === 'firefox' && profile.driver === 'native') {
+    const firefox = findFirefox({ executablePath: profile.executablePath, env });
+    if (firefox !== null) report('ok', 'firefox', firefox);
+    else report('warn', 'firefox', 'no Firefox executable found: install Firefox, or set the executablePath of the profile to one');
+  } else if (profile.browser === 'firefox') {
     const folder = findPlaywrightFirefox({ env });
     if (folder !== null) report('ok', 'firefox', folder);
     else {
