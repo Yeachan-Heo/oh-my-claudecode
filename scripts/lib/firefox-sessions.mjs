@@ -8,16 +8,15 @@
  * Claims are taken under the profile's state lock, so two launchers cannot both take the dir. An owner whose process is gone, or
  * whose pid was reused, is taken over unless a Firefox still runs on the dir; copies of such owners are removed at the next start.
  */
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { browserDataDir, browserStateDir, refusePersonalProfile } from './browser-profiles.mjs';
 import { lockOwnerLive, startTimeOf, withLock } from './browser-session.mjs';
+import { firefoxRunning } from './firefox-running.mjs';
 import { publishOwnerFile } from './state-lock.mjs';
 
 const OWNER_FILE = 'omc-owner.json';
-// The Firefox MCP server keeps its profile in this folder of the data dir, and its `lock` link is there too.
-const MCP_PROFILE_DIR = 'firefox_mcp_profile';
 // A close waits this long for Firefox to let go of its data dir, and for the copy to stay removed. Past it, the close goes on.
 const CLOSE_WAIT_MS = 5_000;
 const CLOSE_STEP_MS = 250;
@@ -41,55 +40,6 @@ function readOwner(dir) {
 // An owner is live when its process is alive with the identity it recorded, or when that identity cannot be read (lockOwnerLive).
 function ownerLive(owner) {
   return owner !== null && lockOwnerLive(owner.pid, owner.start);
-}
-
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
-
-// Whether a link in MCP_PROFILE_DIR names a pid that is alive. Firefox writes `host:+pid` of itself into the link while it runs, and a
-// clean exit removes the link; a link left by a crash names a pid that is dead, so that is not running.
-function pidLinkAlive(path) {
-  let target;
-  try {
-    target = readlinkSync(path);
-  } catch {
-    return false;
-  }
-  const pid = Number.parseInt(target.slice(target.lastIndexOf(':') + 1).replace(/^\+/, ''), 10);
-  return Number.isSafeInteger(pid) && pidAlive(pid);
-}
-
-// Whether a file can be opened by this process. Firefox creates parent.lock with no sharing and keeps it open while it runs, so an
-// open that fails for any reason but a missing file means it is held. A file that opens is not held, though it stays after the exit.
-function heldOpen(path) {
-  let fd;
-  try {
-    fd = openSync(path, 'r');
-  } catch (error) {
-    return error.code !== 'ENOENT';
-  }
-  closeSync(fd);
-  return false;
-}
-
-/**
- * Whether a Firefox runs on `dataDir`. Mozilla's nsProfileLock.cpp leaves a different lock file per platform, and a file that exists
- * proves nothing on its own, because it stays after the exit:
- * - Linux: `lock`, a link to `host:+pid`, removed on a clean exit.
- * - macOS: `.parentlock`, held with an fcntl lock that Node cannot query. Only the link fallback of nsProfileLock names a pid, so a
- *   plain `.parentlock` file is not read as running: a macOS Firefox holding its fcntl lock is not seen here.
- * - Windows: `parent.lock`, created with no sharing and never deleted; a running Firefox holds it open, so it cannot be opened.
- */
-export function firefoxRunning(dataDir, platform = process.platform) {
-  const profile = join(dataDir, MCP_PROFILE_DIR);
-  if (platform === 'win32') return heldOpen(join(profile, 'parent.lock'));
-  return pidLinkAlive(join(profile, platform === 'darwin' ? '.parentlock' : 'lock'));
 }
 
 // Waits, up to CLOSE_WAIT_MS, until the Firefox of `dataDir` has exited.

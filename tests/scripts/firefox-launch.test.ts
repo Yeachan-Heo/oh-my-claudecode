@@ -10,7 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isSnapFirefox } from '../../scripts/lib/browser-detect.mjs';
-import { firefoxRunning, openFirefoxSession } from '../../scripts/lib/firefox-sessions.mjs';
+import { firefoxRunning } from '../../scripts/lib/firefox-running.mjs';
+import { openFirefoxSession } from '../../scripts/lib/firefox-sessions.mjs';
 
 // Cases that make symbolic links: creating one needs a privilege on Windows.
 const LINKS = process.platform !== 'win32';
