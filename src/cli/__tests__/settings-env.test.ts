@@ -12,6 +12,7 @@ import { join } from 'path';
 import type { FeatureEntry, SettingEntry } from '../../features/feature-panel/types.js';
 import { REGISTRY } from '../../features/feature-panel/registry.js';
 import { resolveHeadroomLaunch } from '../commands/headroom.js';
+import { readContainerTeamConfig } from '../../team/container-launch.js';
 
 type SettingsEnvModule = typeof import('../settings-env.js');
 type ProfileModule = typeof import('../commands/profile.js');
@@ -286,6 +287,13 @@ describe('switches of the both surface and readByOmc values that omc loads at st
       expect(shell[sw.env]).toBe(sw.off);
     },
   );
+
+  it.each(['preserve-dirty', 'auto-checkpoint'])('passes an opt-out of %s in settings.json on to the container of a team worker', (id) => {
+    const sw = envSwitchOf(id);
+    const env: NodeJS.ProcessEnv = { OMC_TEAM_CONTAINER_IMAGE: 'worker:1' };
+    loadRegistry(env, configDir(`worker-opt-out-${id}`, { env: { [sw.env]: sw.off } }));
+    expect(readContainerTeamConfig(env).envNames).toEqual([sw.env]);
+  });
 
   it('loads the spend ceiling from settings.json for omc team, and a shell value wins', () => {
     // OMC_SPEND_CEILING_TOKENS is a manual switch of spend-ceiling; the others are values of the same feature.
