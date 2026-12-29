@@ -11870,6 +11870,9 @@ async function runShutdownTeamV2(
               throw new Error(retired === "recovering" ? "runtime_owner_unavailable" : "shutdown_request_timeout");
             }
             deadOwnerGroupRetired = true;
+          } else if (owner.pid !== process.pid && !record.shutdown_mailbox) {
+            // An owner of an older version never reads the mailbox. Shut down here, as that version does: its loop ends
+            // once the team is gone.
           } else if (owner.pid !== process.pid) {
             const retryLocally = record.service_owner_started_at
               ? () => shutdownTeamV2(sanitized, cwd, { ...options, instanceId: boundInstance.instance_id })

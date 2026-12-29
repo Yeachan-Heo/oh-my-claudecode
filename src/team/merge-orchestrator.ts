@@ -1618,6 +1618,14 @@ export async function startMergeOrchestrator(
         }
 
         if (!result.mergeCommit) return 'worker-base-unknown';
+        // A post-merge hook can move the merger before Git returns. The leader must never move to a commit without its work.
+        if (!isAncestor(tips.leaderSha, result.mergeCommit)) {
+          throw new Error(`merge result ${result.mergeCommit} does not contain ${leaderBranchName} at ${tips.leaderSha}`);
+        }
+        if (!isAncestor(workerSha, result.mergeCommit)) {
+          mergePublicationUndone = true;
+          return 'worker-base-unknown';
+        }
         const landed = advanceLeader(config.repoRoot, leaderBranchName, tips.leaderSha, result.mergeCommit);
         // A hook or checkout error can still leave the leader ref at the merge commit, and a
         // compare-and-swap can lose to a concurrent update that already published this merge.

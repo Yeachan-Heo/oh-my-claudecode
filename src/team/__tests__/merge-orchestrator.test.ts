@@ -227,13 +227,13 @@ function defaultHappyPath(_repoRoot: string, leaderBranch: string): void {
       return '';
     },
   );
-  // Worker commits share the starting commit. Only a merge adds them to leader history.
+  // Worker commits share the starting commit. Only a merge adds them to the history of the merger, and then of the leader.
   on(
     (args) => args[0] === 'merge-base' && args[1] === '--is-ancestor',
     (args) => {
       const [, , , ancestor, descendant] = args;
       if (ancestor === descendant || ancestor === leaderHeadSha) return '';
-      if ((descendant === leaderRef || descendant === leaderTip) && leaderHistory.has(ancestor)) return '';
+      if ([leaderRef, leaderTip, mergerHead].includes(descendant) && leaderHistory.has(ancestor)) return '';
       return { throwStatus: 1 };
     },
   );

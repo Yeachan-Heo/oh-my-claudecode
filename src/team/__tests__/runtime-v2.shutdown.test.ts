@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
 import { execFileSync } from 'child_process';
 import { mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'fs';
 import { join } from 'path';
@@ -1310,6 +1312,57 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     await expect(shutdownTeamV2(name, repoDir, { timeoutMs: 1_000 })).rejects.toThrow('interrupted_after_admission');
     expect((await readRevisionedTeamConfig(name, repoDir))?.config.lifecycle_state).toBe('shutting_down');
     await expect(retry()).resolves.toEqual({ outcome: 'cleaned' });
+  });
+
+  describe('with a live owner in another process', () => {
+    let owner: ReturnType<typeof spawn>;
+
+    beforeEach(() => {
+      owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    });
+
+    afterEach(() => {
+      owner.kill('SIGKILL');
+    });
+
+    async function seedOwner(name: string, legacy: boolean): Promise<void> {
+      const config = await seedServiceTeam(name);
+      let record = publishOwnerEpoch(repoDir, name, 1, { pid: owner.pid });
+      if (legacy) {
+        // The record as versions without the shutdown mailbox write it.
+        const { payload_hash: _hash, shutdown_mailbox: _mailbox, ...rest } = record;
+        const unsigned = Object.fromEntries(Object.entries(rest).sort(([a], [b]) => (a < b ? -1 : 1)));
+        const payload_hash = createHash('sha256').update(JSON.stringify(unsigned)).digest('hex');
+        record = { ...unsigned, payload_hash } as typeof record;
+        writeFileSync(absPath(repoDir, TeamPaths.ownerEpoch(name, 1)), JSON.stringify(record));
+      }
+      config.runtime_owner_epoch = record;
+      writeFileSync(join(fixtureTeamRoot(repoDir, name), 'config.json'), JSON.stringify(config));
+    }
+
+    it.each([true, false])('shuts down locally when an older owner cannot read the request (force: %s)', async (force) => {
+      const name = 'shutdown-legacy-owner';
+      await seedOwner(name, true);
+      await seedServiceTeam('shutdown-without-owner');
+      const { shutdownTeamV2 } = await import('../runtime-v2.js');
+      // The worker has no launch record, so only a forced shutdown can clean up. A team without an owner ends the same way.
+      const expected = force
+        ? { outcome: 'cleaned' }
+        : { outcome: 'preserved', reason: 'provider_cleanup_unverified', workers: ['worker-1'] };
+      await expect(shutdownTeamV2('shutdown-without-owner', repoDir, { force, timeoutMs: 0 })).resolves.toEqual(expected);
+      await expect(shutdownTeamV2(name, repoDir, { force, timeoutMs: 0 })).resolves.toEqual(expected);
+      expect(existsSync(join(fixtureTeamRoot(repoDir, name), 'config.json'))).toBe(!force);
+    }, 20_000);
+
+    it('forwards the shutdown to a current owner without a strict start identity', async () => {
+      const name = 'shutdown-current-owner';
+      await seedOwner(name, false);
+      const { shutdownTeamV2 } = await import('../runtime-v2.js');
+      const shutdown = shutdownTeamV2(name, repoDir, { timeoutMs: 0 });
+      setTimeout(() => owner.kill('SIGKILL'), 1_000);
+      await expect(shutdown).rejects.toThrow('runtime_owner_unavailable');
+      expect((await readRevisionedTeamConfig(name, repoDir))?.config.lifecycle_state).toBe('active');
+    }, 20_000);
   });
 
   it('honors a worker rejection across an interrupted graceful owner shutdown', async () => {

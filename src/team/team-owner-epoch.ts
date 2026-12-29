@@ -15,6 +15,8 @@ export interface OwnerFence {
 export interface OwnerEpochRecord extends TeamRuntimeOwnerEpoch {
   schema_version: 1;
   service_owner_started_at?: string;
+  /** The owner reads shutdown requests from its mailbox. Owners of older versions lack this field and never answer. */
+  shutdown_mailbox?: true;
   heartbeat?: { observed_at: string; detail?: string };
   payload_hash: string;
 }
@@ -324,6 +326,7 @@ export function publishOwnerEpoch(cwd: string, teamName: string, epoch: number, 
     pid,
     process_started_at: start,
     ...(input.serviceOwnerStartedAt ? { service_owner_started_at: input.serviceOwnerStartedAt } : {}),
+    shutdown_mailbox: true as const,
     created_at: new Date().toISOString(),
     ...(input.heartbeat ? { heartbeat: input.heartbeat } : {}),
   };

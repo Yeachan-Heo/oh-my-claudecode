@@ -190,4 +190,30 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
+
+  it.each([
+    ['and leaves HEAD readable', ''],
+    ['and leaves HEAD unreadable', 'git symbolic-ref HEAD refs/heads/missing'],
+  ])('keeps leader work when a post-merge hook resets the merger to an older commit %s', async (_name, breakHead) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const older = fixture.getBranchSha(leaderBranch);
+    const leaderWork = commit(repoRoot, 'leader.txt', 'leader work\n');
+    git(repoRoot, 'checkout', '--detach');
+    const handle = await start();
+    await handle.registerWorker(worker.name, older);
+    const sha = await fixture.commitFile(worker.name, 'worker.txt', 'worker work\n');
+    const hook = installGitHook('post-merge', [': > "$0.ran"', 'git reset --hard ' + older, breakHead].join('\n'));
+
+    await handle.pollOnce();
+    expect(existsSync(hook + '.ran')).toBe(true);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(leaderWork);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+
+    // Nothing was published, so the work merges once the hook no longer interferes.
+    writeFileSync(hook, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(ancestryStatus(leaderWork)).toBe(0);
+  });
 });
