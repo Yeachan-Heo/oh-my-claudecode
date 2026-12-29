@@ -1265,8 +1265,9 @@ const DEFAULT_READ_NAMES = new Map([
 const DECLARE_BUILTINS = new Set(['declare', 'typeset', 'local']);
 // A name with the subscript that may follow it: p[0] writes p.
 const NAMED_WORD = /^([A-Za-z_]\w*)(?:\[[\s\S]*)?$/;
-// The array name of read -a with the name glued to it: read -ap writes p, read -aarr writes arr (the first a of the word is the option).
-const GLUED_ARRAY_NAME = /^-[a-zA-Z]*?a(\w+)$/;
+// The array name of read -a with the name glued to it: read -ap writes p, read -aarr writes arr (the first a of the word is the option). The letters
+// before that a are not a, so the first a is the one matched and the pattern is linear in the word length.
+const GLUED_ARRAY_NAME = /^-[b-zA-Z]*a(\w+)$/;
 // The commands whose arguments are words to print: a read or for among them writes nothing.
 const PRINTING_COMMANDS = new Set(['echo', 'printf']);
 function namesWrittenBy(words) {

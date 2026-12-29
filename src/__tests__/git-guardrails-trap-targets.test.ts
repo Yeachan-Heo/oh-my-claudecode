@@ -338,6 +338,11 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(deliveryTargets(command, root).map((target: { stage: string }) => target.stage)).toEqual([kind]);
   });
 
+  it('refuses a reset in time after read -a with a 300,000-letter word', () => {
+    const command = `trap 'read -${'a'.repeat(300_000)}.' EXIT; git reset --hard`;
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
+  }, 30_000);
+
   it.each([
     "p=echo; sub=push; trap 'echo could not read p' EXIT; $p $sub origin main",
     "p=echo; sub=push; trap 'echo wait for p' EXIT; $p $sub origin main",
