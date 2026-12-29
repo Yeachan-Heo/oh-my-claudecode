@@ -107,9 +107,11 @@ function stateWord(view: SwitchView): StateWord {
   return view.state;
 }
 
-/** The state word, with a star when the feature is on but something it needs is missing. */
+/** The state word, for `not set` with what the default gives, and with a star when the feature is on but something it needs is missing. */
 function listedState(view: FeatureView): string {
-  return view.state === 'on' && view.missing.length > 0 ? `${stateWord(view)}*` : stateWord(view);
+  const word = stateWord(view);
+  const state = word === 'not set' ? `${word} (${view.state})` : word;
+  return view.state === 'on' && view.missing.length > 0 ? `${state}*` : state;
 }
 
 function switchLabel(sw: Switch): string {
@@ -204,7 +206,7 @@ function list(options: ListOptions): void {
     .filter((view) => options.on !== true || view.state === 'on');
 
   if (options.json === true) {
-    const features = views.map((view) => ({ id: view.id, title: view.title, state: stateWord(view), missing: view.missing }));
+    const features = views.map((view) => ({ id: view.id, title: view.title, state: stateWord(view), effective: view.state, missing: view.missing }));
     say(JSON.stringify({ features }, null, 2));
     return;
   }
@@ -220,7 +222,7 @@ function list(options: ListOptions): void {
   lines.push(
     '',
     'Details, effects and needs: omc features show <id>. Turn on or off: omc features enable|disable <id>.',
-    '"not set" leaves the default of the code. * means on, but something it needs is missing.',
+    '"not set" leaves the default of the code, given in brackets. * means on, but something it needs is missing.',
   );
   say(lines.join('\n'));
 }
@@ -610,20 +612,33 @@ interface FeatureChangeOptions {
   force?: boolean;
 }
 
+/**
+ * The mode that the user's settings.json already holds for a switch, so that a repeated enable (or `set … on`) does not turn a stricter
+ * mode into the first one. A mode from the shell or a project file is not taken: it can be older than the file, and the write is for every project.
+ */
+function savedModeOf(view: SwitchView, sw: Switch | undefined): string | undefined {
+  const saved = savedValueOf(variableOfSwitch(sw));
+  // A switch can list its off value as a mode; that is not a mode to keep.
+  const off = sw?.kind === 'env' ? sw.off : undefined;
+  return view.modes?.find((mode) => mode.value === saved && mode.value !== off)?.value;
+}
+
 async function switchFeature(id: string, to: Change['to'], options: FeatureChangeOptions): Promise<void> {
   const model = loadModel();
   if (model === undefined) return;
   const view = featureOf(model, id);
   if (view === undefined || !modeKnown(view, id, options.mode)) return;
+  const sw = REGISTRY.features.find((candidate) => candidate.id === id)?.switch;
+  const mode = options.mode ?? (to === 'on' ? savedModeOf(view, sw) : undefined);
   await change({
     label: id,
-    sw: REGISTRY.features.find((candidate) => candidate.id === id)?.switch,
+    sw,
     target: { feature: id },
     view,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
     to,
-    ...(options.mode === undefined ? {} : { mode: options.mode }),
+    ...(mode === undefined ? {} : { mode }),
     force: options.force === true,
   });
 }
@@ -664,14 +679,17 @@ async function setSetting(id: string, name: string, value: string, options: { fo
     fail(`${name} takes one of: ${choices.join(', ')}`, 2);
     return;
   }
-  const mode = value === 'on' || value === 'off' ? undefined : value;
+  const sw = optionSwitchOf(name);
+  let mode: string | undefined;
+  if (value === 'on') mode = savedModeOf(control, sw);
+  else if (value !== 'off') mode = value;
   await change({
     label: name,
     target: { option: name },
     view: control,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
-    sw: optionSwitchOf(name),
+    sw,
     to: value === 'off' ? 'off' : 'on',
     ...(mode === undefined ? {} : { mode }),
     force: options.force === true,
@@ -699,6 +717,12 @@ async function unsetSetting(id: string, name: string, options: { force?: boolean
 
 // ---- doctor
 
+/** An unmet need of a feature that only the code default turns on is no problem: nobody asked for it, and it waits until the need is met. */
+function waitingByDefault(finding: Finding, view: FeatureView): Finding {
+  if (finding.status !== 'problem' || !view.missing.includes(finding.message)) return finding;
+  return { ...finding, status: 'unknown', message: `On by default, but it does nothing yet. ${finding.message}` };
+}
+
 async function doctor(id: string | undefined, options: { json?: boolean }): Promise<void> {
   const model = loadModel();
   if (model === undefined) return;
@@ -712,7 +736,9 @@ async function doctor(id: string | undefined, options: { json?: boolean }): Prom
 
   const reports: Array<{ id: string; findings: Finding[] }> = [];
   for (const featureId of ids) {
-    reports.push({ id: featureId, findings: await diagnoseFeature(featureId, { loadedFromSettings }) });
+    const findings = await diagnoseFeature(featureId, { loadedFromSettings });
+    const view = model.features.find((feature) => feature.id === featureId);
+    reports.push({ id: featureId, findings: id === undefined && view?.source === 'default' ? findings.map((finding) => waitingByDefault(finding, view)) : findings });
   }
   if (reports.some((report) => report.findings.some((finding) => finding.status === 'problem'))) {
     process.exitCode = 1;

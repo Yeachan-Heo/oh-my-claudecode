@@ -126,6 +126,22 @@ describe('part 5: state in a Claude Code session (CLAUDECODE=1)', () => {
     expect(view.held).toBe('.claude/settings.json sets it; change it there.');
   });
 
+  it('a project file does not hold a switch that only the omc commands read, nor an option of such a feature', async () => {
+    writeUserEnv({});
+    writeProjectEnv({ OMC_CODEX_DISCOVERY: '0', OMC_GRAPH_REPAIR_TORN_WAL: '1', OMC_TELEGRAM: '0' });
+    const deps = depsWith({});
+    const model = loadPanelWith(deps);
+    const view = featureOf(model, 'codex-discovery');
+    expect(view.held).toBeUndefined();
+    const option = model.features.flatMap((feature) => feature.settings).find((setting) => setting.name === 'OMC_GRAPH_REPAIR_TORN_WAL');
+    expect(option?.control).toBeDefined();
+    expect(option?.control?.held).toBeUndefined();
+    expect(featureOf(model, 'telegram').held).toBe('.claude/settings.json sets it; change it there.');
+    const [result] = await applyChangesWith(deps, [{ target: { feature: 'codex-discovery' }, to: 'on', expected: view.revision }]);
+    expect(result.status).toBe('changed');
+    expect(featureOf(loadPanelWith(deps), 'codex-discovery').state).toBe('on');
+  });
+
   it('the same shell value outside a Claude Code session: on from the shell, nothing is written', () => {
     writeUserEnv({});
     const view = featureOf(loadBundlePanelWith(depsWith({ OMC_TELEGRAM: '1' })), 'telegram');
