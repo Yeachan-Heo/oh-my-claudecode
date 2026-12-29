@@ -1,0 +1,230 @@
+import type { GuideFile } from '../types.js';
+
+export const guide: GuideFile = {
+  bundles: {
+    'plan-first': {
+      does: 'OMC holds back code changes while it plans. In ralplan, where agents write and review a plan, and in deep-interview, which asks you about a vague idea, Claude\'s file edits outside the plan folders are refused. The planner agent may save only plan files.',
+      when: 'You asked for a plan, and Claude began to change code before you had read it.',
+      after: 'Shell commands and agents other than the planner are not checked, so files can still change that way. In Claude Code\'s own plan mode, Claude is sent back if it stops without a plan or a question. Ralplan writes down the goal first and may ask you about it. To stop planning, run /oh-my-claudecode:cancel.',
+      youNeed: 'OMC installed as a Claude Code plugin.',
+    },
+    'saved-plans': {
+      does: 'Plans stay easy to find after the conversation that made them. A new session starts with a reminder of the latest unfinished plan, omc plans lists and archives plans, and Claude is told when a plan whose text you recorded has changed.',
+      when: 'You return to a project after a few days and no longer know which plan was current or how far it got.',
+      after: 'The reminder is already on by default; the set adds the command omc plans and the warning. The warning covers only plans you record with /oh-my-claudecode:plan-attest and the file\'s path. The list does not show plans from Claude Code\'s own plan mode. Plans unchanged for 14 days are not brought up.',
+      youNeed: 'OMC installed as a Claude Code plugin, for the reminder and the warning. omc plans works without it.',
+    },
+    'mode-triggers': {
+      does: 'Asking about an OMC mode no longer starts it. OMC reacts to words in your messages, for example ralph, a mode that works until a task is done. In a question about it ending with "?", such a word now starts nothing. Without such a word, Claude may get a skill suggestion.',
+      when: 'You only wanted to know what ralph can do, and OMC treated your question as an order.',
+      after: 'Requests such as "can you run autopilot?" and commands such as /oh-my-claudecode:ralph still start a mode. If a request phrased as a question starts nothing, use the command. Tips go to Claude, each skill at most once per session.',
+      youNeed: 'OMC installed as a Claude Code plugin.',
+    },
+    'task-tracking': {
+      does: 'Open tasks are not forgotten when a conversation is shortened or continued later. OMC saves Claude\'s list of steps and shows the open ones to Claude again. You can read and change the list, and a history of its changes is kept.',
+      when: 'After a resume, Claude no longer knows which steps of a long job were still open.',
+      after: 'Claude still has to write its steps into the list, and OMC does not check that a step is really done. Open tasks do not keep Claude working unless you turn on the option Keep working while tasks are open. Lists are removed after 7 days without use. The task tool appears after you restart Claude Code.',
+      youNeed: 'OMC installed as a Claude Code plugin.',
+    },
+    'research-runs': {
+      does: 'Claude can answer a question with real calculations, and you can check how it got there. It runs Python, saves each piece of code with its result in a notebook, and writes a report. If it stops too early, it is reminded to finish.',
+      when: 'You want to know what a data file shows, and a guess without calculations is not enough.',
+      after: 'The Python code runs with your own access rights and no sandbox, so it can change files and use the network. If a run is still open, Claude is sent back, at most three times without progress. The tools appear after you restart Claude Code. Files stay in .omc/research in the project.',
+      youNeed: 'Python 3: a .venv folder in the project, or the command python3 (python on Windows).',
+    },
+    'agent-ideas': {
+      does: 'Claude can leave you a question or an idea and keep working. They wait in a list that you read later, and your answers go back to Claude. A separate command looks through recent commits and suggests what may need attention.',
+      when: 'Claude works while you are away, and its small questions should neither stop it nor get lost.',
+      after: 'Claude goes on with its own assumption until you answer. Open questions are named once when it stops. Read them with omc answer and the other notes with omc wish list. Suggestions appear only when you run omc dream dry-run. The new tools appear after you restart Claude Code.',
+      youNeed: 'The OMC plugin, so that your answers reach Claude. A project in git, for the suggestions from commits.',
+    },
+    beads: {
+      does: 'Claude learns that your project keeps its tasks in Beads, a separate task tracker with the command bd. In Claude Code sessions on the web, OMC can also install bd when it is missing.',
+      when: 'Your team tracks work in Beads, but Claude keeps a list of its own and never opens the team\'s tasks.',
+      after: 'The two parts work in different setups. The hint appears while taskTool in .omc-config.json is not set to Beads. A web session does not get your own settings, so its setup must give it OMC_BEADS_WEB_INSTALL=1 and taskTool beads; a .beads folder may be added. On your computer, install bd yourself.',
+      youNeed: 'For the hint, a project with a .beads folder. For the installation, OMC installed as a Claude Code plugin.',
+    },
+  },
+  features: {
+    'plan-phase-write-guard': {
+      does: 'While Claude is still planning, OMC refuses its file edits outside the plan folders. This covers two OMC modes: ralplan, where agents write and review a plan, and deep-interview, which asks you about a vague idea. The refusal tells Claude to write the plan instead.',
+      when: 'You started ralplan to think a change through, and Claude edits the code before you approve anything.',
+      example: 'During ralplan Claude tries to edit src/app.ts and is refused. Writing .omc/plans/login.md goes through.',
+      after: 'Only edits with file tools in the main conversation are refused. A shell command or another agent can still change files, and Claude Code\'s own plan mode is not covered. It ends with the planning, when a mode such as ralph takes over, or after two hours without progress. Works only with the OMC plugin.',
+      with: [
+        { feature: 'planner-write-guard', why: 'It covers the planner agent, whose edits are not checked here.' },
+      ],
+    },
+    'planner-write-guard': {
+      does: 'OMC\'s planner, the agent that writes plans, can save only Markdown files in the project\'s .omc/plans folder. Any other edit it tries with file tools is refused, and the refusal names the right folder.',
+      when: 'You let the planner agent prepare a change and want to be sure that it leaves the code alone.',
+      after: 'Shell commands are not checked, so the planner could still write a file through one. Your main conversation and other agents are not limited. To limit other agents, name all of them in OMC_PLANNER_WRITE_GUARD_TYPES, for example oh-my-claudecode:planner,oh-my-claudecode:analyst. Works only with the OMC plugin.',
+      with: [],
+    },
+    'plan-turn-guard': {
+      does: 'A stop in Claude Code\'s plan mode, where Claude reads and plans but does not edit, should leave you something to decide. If Claude stops without a plan to approve or a question in the question window, it is sent back to give you one of the two.',
+      when: 'In plan mode Claude ends with a long text, and you get neither a plan to approve nor a question to answer.',
+      after: 'A question written as plain text does not count, so Claude is sent back to ask it properly. If it stops again straight after that, it is let go. Nothing is checked when your message ends with a question mark. Works only with the OMC plugin.',
+      with: [],
+    },
+    'ralplan-intent': {
+      does: 'The plan begins with a short section you can check: the goal, what is out of scope, how success will be seen, assumptions and open questions. It is an extra first step of ralplan, the OMC mode in which agents write and review a plan.',
+      when: 'Ralplan gave you a polished plan for something slightly different from what you meant.',
+      example: 'You ask ralplan for a faster search. Before it plans, it asks whether results may be an hour old.',
+      after: 'Planning can now pause: a question marked as blocking waits for your answer before the plan is written. The reviewing agents read the section too. It changes only ralplan and takes effect after you restart Claude Code.',
+      with: [],
+    },
+    'replan-hints': {
+      does: 'New plans can repeat what worked for you and avoid what did not. Claude reads up to three short hints when ralplan, the planning mode, starts, and when ultragoal, the mode for a list of goals, hands over the next goal.',
+      when: 'Every new plan proposes an approach that you have already rejected.',
+      example: 'Run omc hint add --kind avoid --summary "No new database" --source-ref review-12. The next ralplan starts with this hint.',
+      after: 'Until you rate a goal with omc ultragoal reward or add a hint, nothing changes. On the scale from 1 to 5, 4 or 5 means prefer and 1 or 2 means avoid. A hint is only advice. One from a rating expires after 30 days; for one you add, you can set the time. For ralplan you need the OMC plugin.',
+      with: [],
+    },
+    'quality-gates': {
+      does: 'Skills of your choice check the work before an OMC mode finishes it. You list them separately for deep-interview (questions about an idea), ralplan (a reviewed plan) and omc-review (a code review). Each one runs as its own review task.',
+      when: 'Your team has a security checklist as a skill, and every plan should pass it before work begins.',
+      example: 'With security-audit listed as blocking under ralplan, a plan it rejects goes back for changes.',
+      after: 'Each review costs model use, and ralplan repeats it for every new version of the plan. This panel cannot switch it on: list the skills under qualityGates in .claude/omc.jsonc. A review only advises unless its mode is blocking, and even then Claude follows the verdict as an instruction that no program enforces.',
+      with: [],
+    },
+    plans: {
+      does: 'The command omc plans list shows the saved plans of the project, newest first, with the number of finished steps. omc plans archive moves one out of the way, and omc plans restore brings it back.',
+      when: 'The .omc/plans folder has collected dozens of files, and you cannot tell which ones are finished.',
+      example: 'omc plans archive old-login shows what would move. With --yes the plan goes to the archive folder.',
+      after: 'Nothing moves without --yes, and nothing is deleted. The plan in use cannot be archived. The list covers .omc/plans and the plans of ultragoal, OMC\'s mode for a list of goals. Plans from Claude Code\'s own plan mode are not in it.',
+      with: [
+        { feature: 'dream', why: 'It points out plans that nobody has changed for 30 days.' },
+      ],
+    },
+    'plan-reminder': {
+      does: 'A new session knows which plan you were working on. At the start Claude gets the plan\'s title and file, and for a plan with checkbox steps the next open one and the number done. On the branch where it was written, a plan with open steps comes with its text.',
+      when: 'You open a new session the next morning and do not want to explain the plan again.',
+      after: 'On by default. Claude is told to use the plan only if it fits your request. Finished plans and plans unchanged for 14 days are left out; after /clear the limit is 12 hours. A long plan is shortened. For this, OMC notes in the project which plan files Claude writes. Works only with the OMC plugin.',
+      with: [],
+    },
+    'plan-attest-guard': {
+      does: 'Claude is warned when a plan is no longer the one you checked. You record its text once with /oh-my-claudecode:plan-attest and the file\'s path. With each message you send, OMC compares the file with that record and, if they differ, tells Claude to ask you.',
+      when: 'You checked a plan, and later another agent added steps to the file.',
+      after: 'Plans you never recorded are not watched. The warning is a note to Claude, shown once per session for each changed version, and it blocks nothing. Ticking off a step counts as a change too, until you record the plan again with omc plan attest <file> --checkbox-only. Works only with the OMC plugin.',
+      with: [],
+    },
+    'plan-copy': {
+      does: 'Finished plans also land in a folder of your project, for example docs/plans, where you can commit them. The plan skill makes the copy when it saves a plan; the original stays in .omc/plans.',
+      when: 'Your team reads plans in the repository, but OMC keeps them in a folder that git ignores.',
+      example: 'With planOutput.directory set to docs/plans, the plan ralplan-login.md also appears as docs/plans/ralplan-login.md.',
+      after: 'A later version of the same plan is not copied, because a file with other content is never overwritten. This panel cannot switch it on: set planOutput.directory in .claude/omc.jsonc to a folder inside the project. Claude makes the copy as a step of the skill, and no program checks that it did.',
+      with: [],
+    },
+    'keyword-question-gate': {
+      does: 'You can ask about an OMC mode without starting it. Normally a word such as ralph, the name of a mode that works until a task is done, can start work wherever it stands in your message. Now it starts nothing in a question about it that ends with "?".',
+      when: 'You ask "does ralph handle merge conflicts?", and Claude begins to plan a task instead of answering.',
+      example: '"Does ralph handle merge conflicts?" gets an answer. "Can you run autopilot?" still starts autopilot.',
+      after: 'It goes mostly by the question mark: a question without one can still start a mode, and a request ending in one may start nothing. Then type the command, for example /oh-my-claudecode:ralph. A line beginning with cancelomc or stopomc still stops a running mode. Works only with the OMC plugin.',
+      with: [],
+    },
+    'stage-hints': {
+      does: 'You do not have to know OMC\'s skills by name. When your message looks like debugging, a release, planning or research, Claude gets one line that names the matching skill. A skill is a ready set of instructions for one kind of work.',
+      when: 'You paste an error and do not know that OMC has a skill for debugging.',
+      example: '"Plan the new login" brings a tip about the plan skill. A pasted stack trace line such as "at login (src/auth.js:12:5)" brings one about debug.',
+      after: 'The tip goes to Claude, which decides whether to follow it or tell you about it. It depends on a short list of English and Polish words, so many messages get none. Each skill is suggested once per session. Works only with the OMC plugin.',
+      with: [],
+    },
+    'task-size': {
+      does: 'A small request is handled as an ordinary message even if it names a heavy OMC mode. Such modes take many steps: autopilot goes from an idea to working code, ralph works until a task is done, and ralplan has a plan written and reviewed.',
+      when: 'You write "autopilot fix this typo", and correcting one word should not become a long run.',
+      example: '"autopilot fix this typo" is handled directly. "force: autopilot fix this typo" starts the mode.',
+      after: 'Small usually means 50 words or fewer, so many requests stop starting a mode by name. Words such as refactor or migrate make a request large. To start the mode anyway, begin with force: or type its command. A vague ralph request of up to 15 words goes to planning first in any case. Works only with the OMC plugin.',
+      with: [],
+    },
+    'keyword-routing': {
+      does: 'A word you use every day stops starting an OMC skill. OMC loads a skill when your message contains its trigger word, for example autopilot, tdd or wiki. The skills on your list are skipped, and the others work as before.',
+      when: 'You write about your company wiki, and OMC keeps starting its own wiki skill.',
+      example: 'With "keywordDetector": {"disabled": ["wiki"]} in .claude/omc.jsonc, the word wiki starts nothing.',
+      after: 'This panel cannot switch it on: write the names in .claude/omc.jsonc for one project or in ~/.config/claude-omc/config.jsonc for all. A project\'s list replaces the general one. You can still start a listed skill with its command. cancel stays active even if listed, because it stops running modes.',
+      with: [],
+    },
+    'magic-keywords': {
+      does: 'Words you choose ask Claude for more thorough work on a message. There are three kinds: search starts a wide search with several agents, analyze has Claude gather facts before it proposes changes, and ultrathink asks it to think longer.',
+      when: 'You often ask for a deep search in your own words, and the built-in trigger does not react to them.',
+      example: 'With "magicKeywords": {"search": ["hunt"]}, the message "hunt for every use of this function" starts a wide search.',
+      after: 'Choose rare words: a match in the middle of a sentence counts too, and a wide search runs several agents. This panel cannot switch it on: add the words in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc. A list\'s built-in words, such as find for search or think for ultrathink, are ignored.',
+      with: [],
+    },
+    'task-list': {
+      does: 'Claude\'s open steps survive a shortened or resumed conversation. Claude and each helper agent keep a list of steps, OMC saves it, and the open tasks are shown to Claude again after the break. You can change Claude\'s list too.',
+      when: 'A long job has ten steps, the conversation is shortened halfway, and step seven is forgotten.',
+      example: '/oh-my-claudecode:task-list shows the list. /oh-my-claudecode:task-list done 2 marks the second task as done.',
+      after: 'The list holds what Claude writes in it; nothing checks that a task is really done. It keeps up to 50 tasks and is removed after 7 days without use. The new tool task_list appears after you restart Claude Code. Without the OMC plugin the tool exists, but no list is saved.',
+      with: [],
+    },
+    'task-journal': {
+      does: 'Later you can see how a task list changed and when. Each record has a number, a time and the list after the change. omc tasks events tail prints the records, and omc tasks events serve offers them to other programs on this computer.',
+      when: 'You build a small dashboard of what Claude is doing, or want to find out when a task was dropped.',
+      after: 'It records nothing unless task lists are saved. Changes made at the same moment can share one record, and a change that could not be written leaves no trace. A record is removed only when it is older than 7 days and not among the newest 100,000. Works only with the OMC plugin.',
+      with: [
+        { feature: 'task-list', why: 'Needed: the history is made from the lists it saves.' },
+      ],
+    },
+    'task-ado': {
+      does: 'Tasks from Claude\'s list can appear as work items in Azure DevOps, Microsoft\'s service for planning team work, and work items from there can enter the list. You start each exchange yourself with omc tasks ado push, pull or sync.',
+      when: 'Your team follows its work in Azure DevOps, and you copy Claude\'s tasks there by hand.',
+      example: 'omc tasks ado push --dry-run prints what would be sent. Without --dry-run it creates the work items.',
+      after: 'Task texts leave your computer. Set the organization, project and token in AZURE_DEVOPS_ORG, AZURE_DEVOPS_PROJECT and AZURE_DEVOPS_PAT. Only Claude\'s main list is synced. Tasks from Claude Code\'s own task tool are not sent, and pull is refused while the list holds them. If both sides changed, the newer one wins.',
+      with: [
+        { feature: 'task-list', why: 'Needed: only the list it saves can be synced.' },
+      ],
+    },
+    'tools-research': {
+      does: 'Results come with the code that produced them. Claude starts a research run with a goal and works through it in Python, and each step is saved with its output in a notebook. At the end it writes a report.',
+      when: 'You have a file of sales figures and want numbers you can check, not an estimate.',
+      example: 'Ask Claude: start a research run on data/sales.csv and find the weakest month. You get a notebook and a report.',
+      after: 'The code runs with your access rights and no sandbox, so it can change files and use the network. A step stops after 60 seconds unless Claude allows more, up to 10 minutes. You need Python 3, and the tools appear after you restart Claude Code. Files are kept in .omc/research in the project.',
+      with: [
+        { feature: 'security-python-sandbox', why: 'Leave it off: it refuses the tool that runs the Python steps.' },
+      ],
+    },
+    'research-gate': {
+      does: 'Claude is reminded to finish research it would leave half done. When it stops while a research run is open, it is told which runs are left and asked to judge each claim and write the final report.',
+      when: 'Claude ran several calculations and stopped, and you never got a conclusion.',
+      after: 'Each reminder starts another round, which uses tokens. If Claude stops again straight after it, it is let go. At most three reminders come without a new step or note in the research. Claude can also close a run early with a draft report. Runs untouched for 24 hours are ignored.',
+      with: [
+        { feature: 'tools-research', why: 'Needed: it starts the research runs that are checked here.' },
+      ],
+    },
+    wishlist: {
+      does: 'Claude can note a question, an idea or a decision for you without stopping its work. With a question it also writes down what it assumes in the meantime. Your answer reaches Claude after its next step or with your next message.',
+      when: 'Claude works on its own for an hour, and a small question should not hold it up.',
+      example: 'omc answer lists the open questions with their ids. omc answer <id> Keep the old API sends your answer.',
+      after: 'Until you answer, Claude goes on with its assumption. Open questions are named once when Claude stops. omc wish list shows the other notes: at most 20 open, one new per message of yours. Answer in your own terminal. Restart Claude Code to get the tools. Answers reach Claude only with the OMC plugin.',
+      with: [],
+    },
+    dream: {
+      does: 'One command points out what is easy to miss: a file changed again and again, a problem that keeps coming back, a plan nobody has touched for a month. It reads the project\'s commits and OMC\'s own notes.',
+      when: 'You finished a week of small fixes and want to see what should be tidied up.',
+      example: 'omc dream dry-run reports that src/login.ts changed in 5 of the last 20 commits and may need one refactor.',
+      after: 'Nothing runs on its own, and a suggestion starts no work. The rules are plain counts, for example a file changed in at least 3 of the last 20 commits, so check a suggestion before you act on it. /oh-my-claudecode:dream has Claude check them for you. It needs git.',
+      with: [
+        { feature: 'wishlist', why: 'Lets you keep a suggestion with omc dream submit.' },
+      ],
+    },
+    'beads-detect': {
+      does: 'Claude starts a session knowing that this project uses Beads, a task tracker with the command bd. The hint says how to see open tasks, how to take one over, and what belongs in Beads rather than in Claude\'s own list.',
+      when: 'A colleague added Beads to the project, and Claude does not look at the tasks there.',
+      after: 'It is only a hint, so Claude may still use its own list. OMC looks for a .beads folder where you start Claude Code and at the top of the git project, and does not check that bd is installed. With the OMC plugin, taskTool set to beads or beads-rust in .omc-config.json replaces it with fuller instructions.',
+      with: [],
+    },
+    'beads-web-install': {
+      does: 'When the command bd of the task tracker Beads is missing in a Claude Code session on the web, OMC installs it in the background at the start of the session.',
+      when: 'Your project uses Beads, and every new web session starts without the bd command.',
+      after: 'It downloads bd from npm, else builds it with Go, and adds a .beads folder if the project has none. A web session does not get your own settings, so its setup must add the OMC plugin, set OMC_BEADS_WEB_INSTALL=1, and put taskTool beads in ~/.claude/.omc-config.json. Your own computer is not touched.',
+      with: [],
+    },
+  },
+  options: {
+    OMC_SLASH_SEED_AFTER_FILTERS: 'Turn it on if you also type /autopilot for small tasks. The skill then still runs, but OMC does not hold Claude to it until the work is done, and you see a message about it. For the full mode, write force: autopilot and the task.',
+    'omc-jsonc:taskSizeDetection.suppressHeavyModesForSmallTasks': 'On by default, and most people should leave it on. With false, autopilot, ralph and ralplan start for small tasks again. Set false in .claude/omc.jsonc of one project to lift the check only there.',
+    OMC_TASK_LIST_STOP: 'Turn it on if Claude often stops halfway. Claude is sent back, but may stop on its next try. At most three reminders while the list stays the same, one for a helper agent. A question to you lets it stop. Each extra round uses tokens.',
+    OMC_TASK_LIST_EAGER: 'Turn it on if Claude starts long jobs without a list. With the task list on, 1 and native ask for the same list. With it off, only native works, using Claude Code\'s task tool; newer models then need CLAUDE_CODE_ENABLE_TODO_TOOLS=1.',
+  },
+};
