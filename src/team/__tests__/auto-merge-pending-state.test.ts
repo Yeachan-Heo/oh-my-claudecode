@@ -202,9 +202,11 @@ describe('auto-merge pending checkout confirmation', () => {
   });
 
   it.skipIf(process.platform === 'win32').each([
-    ['at once', false],
-    ['after an unreadable confirmation', true],
-  ])('promotes an older fan-out base to the confirmed publication tip before retiring it: %s', async (_name, unreadable) => {
+    ['at once', false, false],
+    ['after an unreadable confirmation', true, false],
+    ['after the worker dropped its last commit', false, true],
+    ['after an unreadable confirmation of a dropped commit', true, true],
+  ])('promotes an older fan-out base to the confirmed publication before retiring it: %s', async (_name, unreadable, rewritten) => {
     const { repoRoot, leaderBranch } = config;
     const [sender, receiver] = fixture.workers;
     const handle = await start();
@@ -219,15 +221,18 @@ describe('auto-merge pending checkout confirmation', () => {
     // The receiver publishes while the leader checkout moves away, so confirmation is still pending.
     const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
     const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    const tip = rewritten ? await fixture.commitFile(receiver.name, 'dropped.txt', 'dropped later\n') : receiverSha;
     await handle.pollOnce();
-    expect(ancestryStatus(receiverSha)).toBe(0);
+    expect(ancestryStatus(tip)).toBe(0);
     expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
     rmSync(hook, { force: true });
 
+    if (rewritten) git(receiver.worktreePath, 'reset', '--keep', receiverSha);
     // Newer receiver work conflicts with the sender publication while confirmation runs.
     const newer = await fixture.commitFile(receiver.name, 'sender.txt', 'newer receiver work\n');
     git(repoRoot, 'checkout', leaderBranch);
-    if (unreadable) await withFailingGit(repoRoot, `merge-base --is-ancestor -- ${receiverSha} ${newer}`, () => handle.pollOnce());
+    const confirmation = `merge-base ${rewritten ? '--all' : '--is-ancestor'} -- ${tip} ${newer}`;
+    if (unreadable) await withFailingGit(repoRoot, confirmation, () => handle.pollOnce());
     else await handle.pollOnce();
     expect(fixture.getBranchSha(receiver.branch)).toBe(newer);
     // Newer work waits for a readable confirmation, so its conflict is reported only without the failed read.

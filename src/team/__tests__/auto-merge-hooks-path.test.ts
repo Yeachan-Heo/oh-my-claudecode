@@ -104,10 +104,18 @@ describe('auto-merge leader hooksPath', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
-  it('resolves a relative hooksPath to an untracked directory in the leader', async () => {
+  it.each([
+    ['local-hooks', false],
+    // As a Git pattern this name matches the tracked file checks1.
+    ['checks[1]', false],
+    ['checks[1]', true],
+  ])('resolves hooksPath %s to an untracked directory in the leader (absolute: %s)', async (name, absolute) => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
-    const hooksDir = join(repoRoot, 'local-hooks');
+    writeFileSync(join(repoRoot, 'checks1'), 'tracked\n');
+    git(repoRoot, 'add', '--', 'checks1');
+    git(repoRoot, 'commit', '-m', 'add checks1');
+    const hooksDir = join(repoRoot, name);
     mkdirSync(hooksDir, { recursive: true });
     const log = join(repoRoot, '..', 'untracked-pre-merge.log');
     writeFileSync(join(hooksDir, 'pre-merge-commit'), [
@@ -116,7 +124,7 @@ describe('auto-merge leader hooksPath', () => {
       'exit 1',
       '',
     ].join('\n'), { mode: 0o755 });
-    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', 'local-hooks');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', absolute ? hooksDir.replace(/\\/g, '/') : name);
     const base = git(repoRoot, 'rev-parse', 'HEAD');
     const handle = await start();
     await handle.registerWorker(worker.name, base);

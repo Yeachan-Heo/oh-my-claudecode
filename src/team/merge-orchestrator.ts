@@ -440,7 +440,8 @@ function cleanCheckoutPath(cwd: string, path: string): { absolute: string; track
 function leaderTracksName(cwd: string, name: string): boolean {
   if (name === '.') return true;
   try {
-    gitOutput(cwd, 'ls-files', '--error-unmatch', '--', name);
+    // The name is a path, not a pattern: `checks[1]` must not match a tracked `checks1`.
+    gitOutput(cwd, '--literal-pathspecs', 'ls-files', '--error-unmatch', '--', name);
     return true;
   } catch {
     return false;
@@ -2899,6 +2900,18 @@ export async function startMergeOrchestrator(
     return 'leader-blocked';
   }
 
+  /** The newest published commit that a rewritten worker branch still contains, preferring one this publication added. */
+  function retainedPublication(tips: WorkerTips, liveWorkerSha: string): string | undefined {
+    let shared: string[];
+    try {
+      shared = gitOutput(config.repoRoot, 'merge-base', '--all', '--', tips.workerSha, liveWorkerSha).split('\n').filter(Boolean);
+    } catch (err) {
+      if ((err as { status?: number }).status === 1) return undefined;
+      throw err;
+    }
+    return shared.find(sha => !isAncestor(sha, tips.leaderSha)) ?? shared[0];
+  }
+
   async function finishPublication(
     entry: WorkerEntry,
     tips: WorkerTips,
@@ -2920,22 +2933,24 @@ export async function startMergeOrchestrator(
       setWorkerBase(entry, tips.workerSha);
     } else {
       // An older fan-out can fill a pre-publication base before confirmation.
-      // Promote it to the confirmed tip only while the live worker still contains that tip and the base is older.
-      let promoteBase = false;
+      // Promote it to the confirmed tip, or to the part of it that a rewritten worker branch kept, if the base is older.
+      let promotedBase: string | undefined;
       try {
         const liveWorkerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
-        const workerContainsTip = isAncestor(tips.workerSha, liveWorkerSha);
+        const retained = isAncestor(tips.workerSha, liveWorkerSha)
+          ? tips.workerSha
+          : retainedPublication(tips, liveWorkerSha);
         // Without a base, commits this process first saw after a restart may have been published and removed before.
-        const baseIsOlder = entry.baseSha
-          ? isAncestor(entry.baseSha, tips.workerSha)
-          : entry.lastObservedSha === tips.workerSha;
-        promoteBase = workerContainsTip && baseIsOlder;
+        const baseIsOlder = retained !== undefined && (entry.baseSha
+          ? isAncestor(entry.baseSha, retained)
+          : entry.lastObservedSha === tips.workerSha);
+        if (baseIsOlder) promotedBase = retained;
       } catch {
         // Retiring the publication with the older base would let a later poll merge it again after a leader reset.
         // Only a base whose commit is gone cannot be read later either.
         if (!entry.baseSha || !isMissingObject(entry.baseSha)) return 'worker-base-unknown';
       }
-      if (promoteBase) setWorkerBase(entry, tips.workerSha);
+      if (promotedBase) setWorkerBase(entry, promotedBase);
     }
     entry.consecutiveFailures = 0;
     entry.publicationBlocker = undefined;
