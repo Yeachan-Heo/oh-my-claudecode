@@ -343,6 +343,42 @@ describe('omc doctor processes', () => {
     expect(recordFiles(home)).toEqual([]);
   });
 
+  it.skipIf(process.platform !== 'linux' || spawnSync('python3', ['-c', ''], { stdio: 'ignore' }).status !== 0)('stops an orphan whose leader is a zombie while another thread runs, and the process ends', async () => {
+    // Python's pthread_exit ends only the main thread: the leader becomes a zombie with num_threads above 1, and a daemon thread still runs.
+    const leader = spawn(
+      'python3',
+      ['-c', "import ctypes, threading, time\nthreading.Thread(target=lambda: time.sleep(30), daemon=True).start()\ntime.sleep(0.05)\nctypes.CDLL(None).pthread_exit(None)"],
+      { detached: true, stdio: 'ignore' },
+    );
+    started.push(leader);
+    const pid = leader.pid as number;
+    const zombieWithThread = (): boolean => {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        return fields[0] === 'Z' && Number(fields[17]) > 1;
+      } catch {
+        return false;
+      }
+    };
+    for (let i = 0; i < 200 && !zombieWithThread(); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(zombieWithThread()).toBe(true);
+
+    expect(registerOwned({ pid, kind: 'lsp', group: false })).not.toBeNull();
+    // The registering process is gone: the pid of a child that spawnSync has already reaped.
+    const record = recordAt(home, pid);
+    writeFileSync(record.path, JSON.stringify({ ...record.value, parentPid: spawnSync('true').pid }));
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
+
+    const code = await doctorProcessesCommand({ stop: String(pid) });
+
+    expect(code).toBe(0);
+    expect(logged.join('\n')).toContain('signalled');
+    expect(logged.join('\n')).not.toContain('already-ended');
+    expect(await waitEnded(pid)).toBe(true);
+    expect(recordFiles(home)).toEqual([]);
+  });
+
   it.skipIf(process.platform !== 'linux')('does not take text inside the process name for a zombie state', async () => {
     const { pid } = registerAsOrphan('named', 'lsp', false);
     expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
