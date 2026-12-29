@@ -67,17 +67,19 @@ export type ScaleUpDescendantState =
 
 /**
  * Whether the process runs under this user, also as the real user of a setuid program. The owner of the files in
- * /proc/<pid> does not tell: they belong to root once a process has turned off core dumps.
+ * /proc/<pid> does not tell: they belong to root once a process has turned off core dumps. A process that is gone
+ * proves nothing about its user, and it may have left a child behind.
  */
-function linuxProcOwnedByCurrentUser(pid: number): boolean | null {
+function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-  if (uid === undefined) return null;
+  if (uid === undefined) return 'unknown';
   try {
     const uids = /^Uid:\s+(.+)$/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1];
-    return uids === undefined ? null : uids.trim().split(/\s+/).includes(String(uid));
+    if (uids === undefined) return 'unknown';
+    return uids.trim().split(/\s+/).includes(String(uid)) ? 'current' : 'other';
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' || code === 'ESRCH' ? false : null;
+    return code === 'ENOENT' || code === 'ESRCH' ? 'gone' : 'unknown';
   }
 }
 
@@ -142,8 +144,9 @@ function scanScaleUpDescendants(
     try {
       stat = readLinuxProcStat(pid);
     } catch {
-      if (linuxProcOwnedByCurrentUser(pid) === false) continue;
-      unknown.push({ pid, reason: `proc_stat_unreadable:${pid}` });
+      const user = linuxProcUser(pid);
+      if (user === 'gone') exited = true;
+      else if (user !== 'other') unknown.push({ pid, reason: `proc_stat_unreadable:${pid}` });
       continue;
     }
     if (!stat || stat.exiting) {
@@ -171,6 +174,8 @@ function scanScaleUpDescendants(
       }
       // A process exiting between the stat and environ reads can make its
       // proc entry unreadable; only a still-living unreadable process is unknown.
+      // The user is read first, so the recheck also shows whether it is the user of this process.
+      const user = linuxProcUser(pid);
       let recheck: ReturnType<typeof readLinuxProcStat>;
       try {
         recheck = readLinuxProcStat(pid);
@@ -178,11 +183,11 @@ function scanScaleUpDescendants(
         unknown.push({ pid, reason: `proc_stat_recheck_unreadable:${pid}` });
         continue;
       }
-      if (!recheck || recheck.exiting || recheck.startTicks !== stat.startTicks) {
+      if (user === 'gone' || !recheck || recheck.exiting || recheck.startTicks !== stat.startTicks) {
         exited = true;
         continue;
       }
-      if (linuxProcOwnedByCurrentUser(pid) === false) {
+      if (user === 'other') {
         unrelated.add(pid);
         continue;
       }

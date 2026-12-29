@@ -12,6 +12,8 @@ const fault = vi.hoisted(() => ({
   procEntries: null as string[] | null,
   emptyEnvironPid: 0,
   afterEmptyEnviron: '' as '' | 'gone' | 'exiting' | 'reused',
+  statusPid: 0,
+  afterStatus: '' as '' | 'gone' | 'reused' | 'running',
   readPaths: [] as string[],
 }));
 
@@ -47,6 +49,19 @@ vi.mock('node:fs', async (importOriginal) => {
         const fields = stat.slice(close).split(' ');
         if (fault.afterEmptyEnviron === 'exiting') fields[6] = String(Number(fields[6]) | 0x4);
         if (fault.afterEmptyEnviron === 'reused') fields[19] = String(Number(fields[19]) + 1);
+        return stat.slice(0, close) + fields.join(' ');
+      }
+      if (fault.statusPid && path === `/proc/${fault.statusPid}/status`) {
+        fault.statReads = 1;
+        if (fault.afterStatus === 'gone') throw Object.assign(new Error('ENOENT: simulated exit'), { code: 'ENOENT' });
+        const other = (process.getuid?.() ?? 0) + 1;
+        return `Name:\tother\nUid:\t${other}\t${other}\t${other}\t${other}\n`;
+      }
+      if (fault.statusPid && fault.statReads && fault.afterStatus === 'reused' && path === `/proc/${fault.statusPid}/stat`) {
+        const stat = String(realReadFileSync(path, 'utf8'));
+        const close = stat.lastIndexOf(')') + 2;
+        const fields = stat.slice(close).split(' ');
+        fields[19] = String(Number(fields[19]) + 1);
         return stat.slice(0, close) + fields.join(' ');
       }
       if (fault.statPid && path === `/proc/${fault.statPid}/stat`) {
@@ -92,6 +107,8 @@ afterEach(() => {
   fault.procEntries = null;
   fault.emptyEnvironPid = 0;
   fault.afterEmptyEnviron = '';
+  fault.statusPid = 0;
+  fault.afterStatus = '';
   fault.readPaths = [];
   for (const child of children.splice(0)) {
     try {
@@ -193,6 +210,37 @@ describe('scale-up descendant inspection', () => {
       fault.afterEmptyEnviron = after;
 
       expect(inspectScaleUpDescendants(marker, testStartIdentity())).toEqual({ status: 'alive', pids: [pid] });
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux').each(['gone', 'reused'] as const)(
+    'scans again when the PID of an unreadable process is %s once its user is read',
+    async (after) => {
+      const marker = `scale-up-user-${after}-${process.pid}`;
+      const parent = spawnChild();
+      const pid = spawnChild(marker);
+      await vi.waitFor(() => {
+        expect(readFileSync(`/proc/${pid}/environ`, 'utf8')).toContain(`${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`);
+      }, { timeout: 5_000 });
+      // The process hid its environment, forked the marked child after the list was read, and exited.
+      fault.procEntries = [String(parent)];
+      fault.environPid = parent;
+      fault.statusPid = parent;
+      fault.afterStatus = after;
+
+      expect(inspectScaleUpDescendants(marker, testStartIdentity())).toEqual({ status: 'alive', pids: [pid] });
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'rules out an unreadable process of another user in one scan',
+    () => {
+      const running = spawnChild();
+      fault.procEntries = [String(running)];
+      fault.environPid = running;
+      fault.statusPid = running;
+      fault.afterStatus = 'running';
+      expect(inspectScaleUpDescendants(`scale-up-other-user-${process.pid}`, testStartIdentity())).toEqual({ status: 'stopped' });
     },
   );
 
