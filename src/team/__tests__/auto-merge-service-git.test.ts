@@ -397,7 +397,10 @@ describe('auto-merge service with real git', () => {
     git(worker2Worktree, 'add', 'conflict.txt');
     git(worker2Worktree, 'commit', '-qm', 'worker-2 conflict');
 
-    const handle = await startMergeOrchestrator({ teamName: team, repoRoot: repo, leaderBranch: 'lead', cwd: repo });
+    // Only the polls below run: a timer tick between them would delay the retry after the conflict.
+    const handle = await startMergeOrchestrator({
+      teamName: team, repoRoot: repo, leaderBranch: 'lead', cwd: repo, pollIntervalMs: 60_000,
+    });
     try {
       await handle.registerWorker('worker-1', workerWorktreeBaseCommit(repo, team, 'worker-1'));
       await handle.registerWorker('worker-2', workerWorktreeBaseCommit(repo, team, 'worker-2'));

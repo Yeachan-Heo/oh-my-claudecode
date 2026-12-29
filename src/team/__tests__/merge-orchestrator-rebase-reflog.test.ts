@@ -231,6 +231,24 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
     expect(git(repoRoot, 'show', `${fixture.leaderBranch}:worker-2.txt`)).toBe('two');
   }, 30_000);
 
+  it.each(['scratch(start)', 'scratch(finish)', '(start)', 'scratch-start'])('merges after a fan-out rebase of a worker that merged the branch %s', async (branch) => {
+    const { repoRoot, handle } = await setupTwoWorkers(`merged-branch-${randomUUID().slice(0, 12)}`);
+    const worker2 = fixture.workers[1]!;
+    git(worker2.worktreePath, 'checkout', '-q', '-b', branch);
+    await fixture.commitFile('worker-2', 'scratch.txt', 'scratch\n');
+    git(worker2.worktreePath, 'checkout', '-q', worker2.branch);
+    await fixture.commitFile('worker-2', 'worker2.txt', 'worker two\n');
+    git(worker2.worktreePath, 'merge', '--no-ff', '--no-edit', branch);
+    expect(git(worker2.worktreePath, 'reflog', '-1', '--format=%gs')).toContain(`merge ${branch}: Merge made by`);
+    await fixture.commitFile('worker-1', 'worker1.txt', 'worker one\n');
+
+    for (let poll = 0; poll < 4; poll += 1) await handle.pollOnce();
+
+    const tip = git(repoRoot, 'rev-parse', `refs/heads/${worker2.branch}`);
+    expect(isAncestor(repoRoot, tip, `refs/heads/${fixture.leaderBranch}`)).toBe(true);
+    expect(git(repoRoot, 'show', `${fixture.leaderBranch}:scratch.txt`)).toBe('scratch');
+  }, 30_000);
+
   it('fails closed when a custom GIT_REFLOG_ACTION makes rebase entries ambiguous', async () => {
     const teamName = `custom-action-colon-${randomUUID().slice(0, 12)}`;
     vi.stubEnv('OMC_RUNTIME_V2', '1');

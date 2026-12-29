@@ -139,6 +139,8 @@ interface RetiredBaseEvidence {
   ontoSha: string;
   /** Retirement before a scratch merge; absent for rebase evidence. */
   kind?: 'rebase' | 'merge';
+  /** True when Git's own state showed the rebase running onto `ontoSha`. */
+  observed?: boolean;
 }
 
 interface PersistedState {
@@ -172,7 +174,10 @@ function parseRebaseReflogPhase(message: string): RebaseReflogPhase {
   const colon = message.indexOf(':');
   if (colon < 0) return 'none';
   const prefix = message.slice(0, colon);
-  const token = /\(([^()]*)\)$/.exec(prefix);
+  // A merge names the merged branch, which may end in `(start)` or be called `(start)`.
+  if (/^(?:merge|pull) /.test(prefix) && /^: (?:Merge made by |Fast-forward)/.test(message.slice(colon))) return 'none';
+  // Git separates the phase from the action with a space; an empty action leaves the phase alone.
+  const token = /(?:^| )\(([^()]*)\)$/.exec(prefix);
   if (token) {
     const phase = token[1];
     const text = message.slice(colon + 1);
@@ -201,24 +206,14 @@ function parseRebaseFinishReturn(message: string): string | undefined {
   return match?.[1];
 }
 
-function isHeadReflogAbsent(worktreePath: string): boolean {
-  try {
-    const reported = gitOutput(worktreePath, 'rev-parse', '--git-path', 'logs/HEAD');
-    if (!reported) return false;
-    const logPath = isAbsolute(reported) ? reported : join(worktreePath, reported);
-    return readFileSync(logPath, 'utf-8').trim().length === 0;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ENOENT';
-  }
-}
-
 function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const candidate = value as Partial<RetiredBaseEvidence>;
   return typeof candidate.baseSha === 'string' && OBJECT_SHA.test(candidate.baseSha)
     && typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha)
     && typeof candidate.ontoSha === 'string' && OBJECT_SHA.test(candidate.ontoSha)
-    && (candidate.kind === undefined || candidate.kind === 'rebase' || candidate.kind === 'merge');
+    && (candidate.kind === undefined || candidate.kind === 'rebase' || candidate.kind === 'merge')
+    && (candidate.observed === undefined || typeof candidate.observed === 'boolean');
 }
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
@@ -406,28 +401,32 @@ interface HeadReflogEntry {
   message: string;
 }
 
-/** Raw HEAD reflog of a worktree, or undefined when it is missing, empty, or malformed. */
+/**
+ * Raw HEAD reflog of a worktree: empty when there is none, undefined when it is malformed. Throws when it
+ * cannot be read, so callers keep their evidence and try again.
+ */
 function readHeadReflog(worktreePath: string): HeadReflogEntry[] | undefined {
+  const reported = gitOutput(worktreePath, 'rev-parse', '--git-path', 'logs/HEAD');
+  if (!reported) return undefined;
+  let raw: string;
   try {
-    const reported = gitOutput(worktreePath, 'rev-parse', '--git-path', 'logs/HEAD');
-    if (!reported) return undefined;
-    const logPath = isAbsolute(reported) ? reported : join(worktreePath, reported);
-    const raw = readFileSync(logPath, 'utf-8');
-    const entries: HeadReflogEntry[] = [];
-    for (const rawLine of raw.split('\n')) {
-      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-      if (!line) continue;
-      const tab = line.indexOf('\t');
-      const header = tab >= 0 ? line.slice(0, tab) : line;
-      const message = tab >= 0 ? line.slice(tab + 1) : '';
-      const match = /^([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) /.exec(header);
-      if (!match) return undefined;
-      entries.push({ oldSha: match[1], newSha: match[2], message });
-    }
-    return entries;
-  } catch {
-    return undefined;
+    raw = readFileSync(isAbsolute(reported) ? reported : join(worktreePath, reported), 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw err;
   }
+  const entries: HeadReflogEntry[] = [];
+  for (const rawLine of raw.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line) continue;
+    const tab = line.indexOf('\t');
+    const header = tab >= 0 ? line.slice(0, tab) : line;
+    const message = tab >= 0 ? line.slice(tab + 1) : '';
+    const match = /^([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) /.exec(header);
+    if (!match) return undefined;
+    entries.push({ oldSha: match[1], newSha: match[2], message });
+  }
+  return entries;
 }
 
 function rebaseStateDir(worktreePath: string): string | undefined {
@@ -928,33 +927,29 @@ export async function startMergeOrchestrator(
         for (const attempt of attempts) attempt.resets.push({ to: entry.newSha, headsSince: [entry.newSha] });
       }
     }
-    try {
-      const workerRef = `refs/heads/${workerBranch}`;
-      const targets: string[] = [];
-      let allInLeader = true;
-      for (let index = 0; index < attempts.length; index += 1) {
-        const attempt = attempts[index]!;
-        if (attempt.aborted) continue;
-        // Everything an attempt rewrote descends from its target. A reset of the worker branch to the attempt's
-        // start, or to a commit before it, discarded it only if HEAD never contained that target again: a later rebase
-        // could have copied its commits under new names.
-        const { resets, startedFrom, target } = attempt;
-        if (resets.some((reset) => isAncestor(reset.to, startedFrom)
-          && ![...reset.headsSince, workerSha].some((head) => isAncestor(target, head)))) continue;
-        // A rebase of another branch or of a detached HEAD says nothing about the worker's, unless the worker's history or
-        // the start of a later rebase contains its target: then its commits may have come along.
-        const otherBranch = attempt.leftForWorker
-          || (attempt.finishReturn !== undefined && attempt.finishReturn !== workerRef);
-        if (otherBranch && ![workerSha, ...attempts.slice(index + 1).map((later) => later.startedFrom)]
-          .some((head) => isAncestor(target, head))) continue;
-        targets.push(target);
-        if (!isAncestor(target, leaderSha)) allInLeader = false;
-      }
-      if (targets.length === 0 && !isAncestor(originalSha, workerSha)) return undefined;
-      return { targets, allInLeader };
-    } catch {
-      return undefined;
+    const workerRef = `refs/heads/${workerBranch}`;
+    const targets: string[] = [];
+    let allInLeader = true;
+    for (let index = 0; index < attempts.length; index += 1) {
+      const attempt = attempts[index]!;
+      if (attempt.aborted) continue;
+      // Everything an attempt rewrote descends from its target. A reset of the worker branch to the attempt's
+      // start, or to a commit before it, discarded it only if HEAD never contained that target again: a later rebase
+      // could have copied its commits under new names.
+      const { resets, startedFrom, target } = attempt;
+      if (resets.some((reset) => isAncestor(reset.to, startedFrom)
+        && ![...reset.headsSince, workerSha].some((head) => isAncestor(target, head)))) continue;
+      // A rebase of another branch or of a detached HEAD says nothing about the worker's, unless the worker's history or
+      // the start of a later rebase contains its target: then its commits may have come along.
+      const otherBranch = attempt.leftForWorker
+        || (attempt.finishReturn !== undefined && attempt.finishReturn !== workerRef);
+      if (otherBranch && ![workerSha, ...attempts.slice(index + 1).map((later) => later.startedFrom)]
+        .some((head) => isAncestor(target, head))) continue;
+      targets.push(target);
+      if (!isAncestor(target, leaderSha)) allInLeader = false;
     }
+    if (targets.length === 0 && !isAncestor(originalSha, workerSha)) return undefined;
+    return { targets, allInLeader };
   }
 
   /**
@@ -962,6 +957,7 @@ export async function startMergeOrchestrator(
    * authorizes only that real target, and only while every recorded target is in the
    * leader's history; it never falls back to a stale snapshot. The retired base is restored
    * only when the worker tip still contains the original commit and ancestry confirms it.
+   * Throws when Git's data cannot be read; the caller then keeps the evidence.
    */
   function resolveRewrittenBase(
     evidence: {
@@ -977,19 +973,15 @@ export async function startMergeOrchestrator(
     workerBranch: string,
   ): { base?: string; landedOnto?: string } {
     const entries = readHeadReflog(worktreePath);
-    if (!entries || entries.length === 0) {
-      if (!isHeadReflogAbsent(worktreePath)) return {};
+    if (!entries) return {};
+    if (entries.length === 0) {
       // Without a reflog, accept only the real onto this owner read from the active rebase
       // state directory after an actual rewrite, validated against both tips. An aborted or
       // quit rebase leaves originalSha in place and must not be accepted here.
       const observed = evidence.observedOnto;
       if (observed) {
         if (workerSha === evidence.originalSha) return {};
-        try {
-          if (!isAncestor(observed, workerSha) || !isAncestor(observed, leaderSha)) return {};
-        } catch {
-          return {};
-        }
+        if (!isAncestor(observed, workerSha) || !isAncestor(observed, leaderSha)) return {};
         return { landedOnto: observed, base: observed };
       }
       // A refused rebase never started and wrote no state. Restore the retired base only
@@ -997,13 +989,9 @@ export async function startMergeOrchestrator(
       // the base and recorded onto still reach both tips.
       if (evidence.rebaseStarted || !evidence.baseSha || !evidence.ontoSha
           || workerSha !== evidence.originalSha) return {};
-      try {
-        if (!isAncestor(evidence.baseSha, workerSha)
-            || !isAncestor(evidence.baseSha, leaderSha)
-            || !isAncestor(evidence.ontoSha, leaderSha)) return {};
-      } catch {
-        return {};
-      }
+      if (!isAncestor(evidence.baseSha, workerSha)
+          || !isAncestor(evidence.baseSha, leaderSha)
+          || !isAncestor(evidence.ontoSha, leaderSha)) return {};
       return { base: evidence.baseSha };
     }
     const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch);
@@ -1069,9 +1057,13 @@ export async function startMergeOrchestrator(
       }
       const observedOnto = entry.rebase && entry.rebase.originalSha === pending.originalSha
         ? entry.rebase.onto
-        : undefined;
+        : pending.observed ? pending.ontoSha : undefined;
       const resolved = resolveRewrittenBase(
-        { ...pending, ...(observedOnto ? { observedOnto } : {}), ...(entry.rebase ? { rebaseStarted: true } : {}) },
+        {
+          ...pending,
+          ...(observedOnto ? { observedOnto } : {}),
+          ...(entry.rebase || pending.observed ? { rebaseStarted: true } : {}),
+        },
         workerSha,
         leaderSha,
         wtPath,
@@ -1722,11 +1714,14 @@ export async function startMergeOrchestrator(
       if (resolved.base) entry.baseSha = resolved.base;
     } catch {
       // Leave the base unknown when its ancestry cannot be verified, and keep the evidence for the next poll,
-      // drain or owner. A rebase that was adopted, not started here, has none saved yet.
-      if (!entry.retiredBase && rebase.baseSha && rebase.onto) {
+      // drain or owner. A rebase that was adopted, not started here, has none saved yet, and without a reflog
+      // only the target seen while the rebase ran can prove the outcome.
+      const saved = entry.retiredBase;
+      const baseSha = rebase.baseSha ?? saved?.baseSha;
+      if (baseSha && rebase.onto && (!saved || saved.originalSha === rebase.originalSha)) {
         entry.baseSha = undefined;
         entry.retiredBase = {
-          baseSha: rebase.baseSha, originalSha: rebase.originalSha, ontoSha: rebase.onto, kind: 'rebase',
+          baseSha, originalSha: rebase.originalSha, ontoSha: rebase.onto, kind: 'rebase', observed: true,
         };
       }
     }
