@@ -165,6 +165,8 @@ function sensitiveAbsoluteRoots() {
     const drive = /^[a-zA-Z]:/.exec(resolve(homedir()))?.[0];
     if (drive) roots.push(`${drive}\\Windows`, `${drive}\\Program Files`, `${drive}\\Program Files (x86)`, `${drive}\\ProgramData`);
   } else {
+    // As sensitiveAbsoluteRoots in src/lib/worktree-paths.ts: /tmp subdirectories count only behind OMC_STATE_TMP_ROOTS_SENSITIVE=1.
+    if (process.env.OMC_STATE_TMP_ROOTS_SENSITIVE === '1') roots.push('/tmp', '/private/tmp');
     roots.push('/var', '/usr', '/etc', '/opt', '/private/var');
   }
   return roots;

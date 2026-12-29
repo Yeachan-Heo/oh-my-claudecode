@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { getSessionStartTime, recordSessionMetrics, type SessionEndInput } from '../index.js';
+import { getSessionStartTime, processSessionEnd, recordSessionMetrics, type SessionEndInput } from '../index.js';
 
 /**
  * Tests for issue #573: session duration was overreported because
@@ -290,5 +290,81 @@ describe('recordSessionMetrics - duration accuracy (issue #573)', () => {
 
     expect(metrics.started_at).toBeUndefined();
     expect(metrics.duration_ms).toBeUndefined();
+  });
+});
+
+describe('recordSessionMetrics - session state directory', () => {
+  function writeSessionState(sessionId: string, filename: string, state: Record<string, unknown>): void {
+    const dir = path.join(stateDir(), 'sessions', sessionId);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, filename), JSON.stringify(state), 'utf-8');
+  }
+
+  it('reads start time and modes from the session own state directory', () => {
+    writeSessionState('current-session', 'autopilot-state.json', {
+      active: true,
+      session_id: 'current-session',
+      started_at: '2026-02-11T10:00:00.000Z',
+    });
+    writeSessionState('current-session', 'ralph-state.json', {
+      active: true,
+      started_at: '2026-02-11T11:00:00.000Z',
+    });
+
+    const metrics = recordSessionMetrics(tmpDir, makeInput());
+
+    expect(metrics.started_at).toBe('2026-02-11T10:00:00.000Z');
+    expect(metrics.modes_used).toEqual(['autopilot', 'ralph']);
+  });
+
+  it('skips state of another session, in its own directory and in the legacy files', () => {
+    writeSessionState('other-session', 'autopilot-state.json', {
+      active: true,
+      started_at: '2026-02-08T08:00:00.000Z',
+    });
+    writeSessionState('current-session', 'ralph-state.json', {
+      active: true,
+      session_id: 'other-session',
+      started_at: '2026-02-08T09:00:00.000Z',
+    });
+    writeState('deep-interview-state.json', {
+      active: true,
+      session_id: 'other-session',
+      started_at: '2026-02-08T10:00:00.000Z',
+    });
+
+    const metrics = recordSessionMetrics(tmpDir, makeInput());
+
+    expect(metrics.started_at).toBeUndefined();
+    expect(metrics.modes_used).toEqual([]);
+  });
+
+  it('uses the legacy files when the session has no state of its own', () => {
+    writeState('autopilot-state.json', {
+      active: true,
+      started_at: '2026-02-11T10:00:00.000Z',
+    });
+
+    const metrics = recordSessionMetrics(tmpDir, makeInput());
+
+    expect(metrics.started_at).toBe('2026-02-11T10:00:00.000Z');
+    expect(metrics.modes_used).toEqual(['autopilot']);
+  });
+
+  it('writes the summary from the session state before the session state is removed', async () => {
+    writeSessionState('current-session', 'autopilot-state.json', {
+      active: true,
+      session_id: 'current-session',
+      started_at: '2026-02-11T10:00:00.000Z',
+    });
+
+    await processSessionEnd(makeInput());
+
+    const summary = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, '.omc', 'sessions', 'current-session.json'), 'utf-8'),
+    );
+    expect(summary.started_at).toBe('2026-02-11T10:00:00.000Z');
+    expect(summary.modes_used).toEqual(['autopilot']);
+    expect(fs.existsSync(path.join(stateDir(), 'sessions', 'current-session', 'autopilot-state.json'))).toBe(false);
   });
 });

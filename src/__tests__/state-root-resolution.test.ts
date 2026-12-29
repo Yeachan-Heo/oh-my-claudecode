@@ -889,3 +889,87 @@ describe('team state anchored at the repository root', () => {
     expect(out).toBe(join(anchor, 'omc-via-dist'));
   });
 });
+
+/**
+ * OMC_STATE_TMP_ROOTS_SENSITIVE=1 makes subdirectories of /tmp and /private/tmp sensitive for a workspace marker
+ * (isSensitiveStateLocation in src/lib/worktree-paths.ts). The hook copies state-root.mjs and state-root.cjs read the switch
+ * the same way, so a hook that runs without a built dist picks the state root the CLI picks.
+ */
+describe.skipIf(process.platform === 'win32')('state root with OMC_STATE_TMP_ROOTS_SENSITIVE', () => {
+  const STATE_ROOT_MJS = join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs');
+  const STATE_ROOT_CJS = join(REPO_ROOT, 'scripts', 'lib', 'state-root.cjs');
+  const MJS_PROGRAM = `const { resolveOmcStateRoot } = await import(${JSON.stringify(STATE_ROOT_MJS)});\nconsole.log(await resolveOmcStateRoot(process.argv[1]));`;
+  const CJS_PROGRAM = `require(${JSON.stringify(STATE_ROOT_CJS)}).resolveOmcStateRoot(process.argv[1]).then((r) => console.log(r), (e) => { console.error(e.message); process.exit(3); });`;
+  let tempDir: string;
+  let workspace: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousTmpdir: string | undefined;
+  let previousSwitch: string | undefined;
+  let previousStateDir: string | undefined;
+
+  beforeEach(() => {
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousTmpdir = process.env.TMPDIR;
+    previousSwitch = process.env.OMC_STATE_TMP_ROOTS_SENSITIVE;
+    previousStateDir = process.env.OMC_STATE_DIR;
+    tempDir = realpathSync(mkdtempSync(join(tmpdir(), 'omc-tmp-roots-home-')));
+    mkdirSync(join(tempDir, 'tmp'), { recursive: true });
+    // The workspace lies under /tmp itself, not under the TMPDIR root: only the switch decides whether it is sensitive.
+    workspace = realpathSync(mkdtempSync(join('/tmp', 'omc-tmp-roots-ws-')));
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.TMPDIR = join(tempDir, 'tmp');
+    delete process.env.OMC_STATE_DIR;
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    const restore = (key: string, value: string | undefined): void => {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    };
+    restore('HOME', previousHome);
+    restore('USERPROFILE', previousUserProfile);
+    restore('TMPDIR', previousTmpdir);
+    restore('OMC_STATE_TMP_ROOTS_SENSITIVE', previousSwitch);
+    restore('OMC_STATE_DIR', previousStateDir);
+    clearWorktreeCache();
+    rmSync(tempDir, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
+  });
+
+  /** The state root of the workspace as the TypeScript resolver, the .mjs hook copy and the .cjs hook copy give it. */
+  const resolveAllRoots = (switchValue: string | undefined): { ts: string; mjs: string; cjs: string } => {
+    restoreSwitch(switchValue);
+    clearWorktreeCache();
+    const ts = getOmcRoot(workspace);
+    const env = buildHookEnv();
+    const mjs = execFileSync(NODE, ['--input-type=module', '-e', MJS_PROGRAM, workspace], { encoding: 'utf-8', env, timeout: 15000 }).trim();
+    const cjs = execFileSync(NODE, ['-e', CJS_PROGRAM, workspace], { encoding: 'utf-8', env, timeout: 15000 }).trim();
+    return { ts, mjs, cjs };
+  };
+
+  const restoreSwitch = (switchValue: string | undefined): void => {
+    if (switchValue === undefined) delete process.env.OMC_STATE_TMP_ROOTS_SENSITIVE;
+    else process.env.OMC_STATE_TMP_ROOTS_SENSITIVE = switchValue;
+  };
+
+  it('without the switch, a workspace under /tmp keeps its own .omc in all three resolvers', () => {
+    expect(resolveAllRoots(undefined)).toEqual({
+      ts: join(workspace, '.omc'),
+      mjs: join(workspace, '.omc'),
+      cjs: join(workspace, '.omc'),
+    });
+  });
+
+  it('with OMC_STATE_TMP_ROOTS_SENSITIVE=1, all three resolvers fall back to the home root', () => {
+    expect(resolveAllRoots('1')).toEqual({
+      ts: join(tempDir, '.omc'),
+      mjs: join(tempDir, '.omc'),
+      cjs: join(tempDir, '.omc'),
+    });
+  });
+});
