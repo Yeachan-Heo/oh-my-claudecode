@@ -84,6 +84,12 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard('git push origin main', PR_FLOW_WORKER)).toBe(2);
   });
 
+  it('blocks git send-pack and git http-push, which run no pre-push hook', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('git send-pack "$(git remote get-url origin)" HEAD:refs/heads/main', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git http-push https://example.invalid/repo.git main', PR_FLOW_WORKER)).toBe(2);
+  });
+
   it('blocks a forced push of the worker branch', () => {
     setBranch(WORKER_BRANCH);
     expect(runGuard('git push --force origin HEAD', PR_FLOW_WORKER)).toBe(2);

@@ -131,6 +131,8 @@ class StreamSession implements LiveCall {
    * is started without new words, so the question is answered once.
    */
   private unheard = false;
+  /** The last cut reply was heard in no word. Cleared by a reply that plays in full and by a cut that the callee heard words of. */
+  private cutUnheard = false;
   private calleeSpeaking = false;
   private silentPeriods = 0;
   private greetingSpoken = false;
@@ -215,21 +217,24 @@ class StreamSession implements LiveCall {
     const head = this.queue[0];
     // Only the head can be on the line. Its audio is cleared once, and what it made the callee hear is recorded below.
     const report = head?.sounding && head.audioSent && this.line !== undefined ? this.line.clear() : SILENT;
+    // Counted before the flags are read: a head the callee heard part of is not a reply the callee missed.
+    const headHeard = head?.sounding && head.audioSent ? heardWords(head, report) : '';
     const lines: SpokenLine[] = [];
     // The flag is set now, or a turn that took it leaves unfinished: the callee has not heard the last reply.
     let unheard = this.unheard;
     for (const turn of this.queue.splice(0)) {
-      if (turn.unheardBefore) unheard = true;
+      if (turn.unheardBefore && (turn !== head || headHeard === '')) unheard = true;
       if (turn === head && turn.kind !== 'owner' && turn.sounding && turn.audioSent) {
-        lines.push(...spokenLines(turn, heardWords(turn, report)));
+        lines.push(...spokenLines(turn, headHeard));
       } else if (turn.kind === 'owner') {
-        if (turn === head && turn.sounding && turn.audioSent) lines.push(...spokenLines(turn, heardWords(turn, report)));
+        if (turn === head && turn.sounding && turn.audioSent) lines.push(...spokenLines(turn, headHeard));
       } else if (turn.kind === 'answer') {
         this.owed = joinWords(this.owed, turn.heard);
       }
       lines.push(...turn.after);
       stopTurn(turn);
     }
+    if (this.cutUnheard && headHeard === '') unheard = true;
     const unanswered = this.owed;
     this.owed = null;
     this.clearTimers();
@@ -450,6 +455,7 @@ class StreamSession implements LiveCall {
     this.record(turn, heard, true);
     this.drop(turn);
     this.cutHeard = heard;
+    this.cutUnheard = heard === '';
   }
 
   /**
@@ -609,6 +615,7 @@ class StreamSession implements LiveCall {
   private played(turn: Turn): void {
     if (this.closed || turn.stopped) return;
     if (turn.kind === 'greeting') this.greetingSpoken = true;
+    if (turn.kind === 'answer') this.cutUnheard = false;
     try {
       this.record(turn, turn.text, false);
       this.drop(turn);

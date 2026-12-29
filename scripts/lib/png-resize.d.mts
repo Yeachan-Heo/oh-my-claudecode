@@ -21,6 +21,11 @@ export function decodePng(bytes: Uint8Array): RgbaImage | null;
 export function encodePng(image: RgbaImage): Buffer;
 export function resizeRgba(image: RgbaImage, maxSide: number): RgbaImage;
 export function imageMaxPx(raw: string | undefined): number;
+export function downscaledCopyPath(stateDir: string, bytes: Uint8Array, maxPx: number): string;
+export function isDownscaleSource(path: string): boolean;
+export function downscaledSourceStateName(toolUseId: string | undefined): string;
+export function rememberDownscaledSource(statePath: string, copy: string, source: string): void;
+export function takeDownscaledSource(statePath: string, copy: string): string | null;
 export function isDownscaleCandidate(options: {
   toolName: string;
   toolInput: unknown;

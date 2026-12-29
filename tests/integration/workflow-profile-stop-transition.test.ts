@@ -528,6 +528,21 @@ describe.each(['plugin', 'installed-template'])('workflow profile stop transitio
     expect(stateAfter).toMatchObject({ active: true, phase: 'execution', pipelineTracking: { currentStageIndex: 1 } });
   });
 
+  it('a paused named run releases a stop_hook_active re-entry without advancing or blocking', () => {
+    const f = fixture(kind);
+    writeState(f, workflowState(f, ['ralplan', 'execution', 'qa']));
+    appendRecord(f, { message: { role: 'assistant', content: completion('ralplan') } });
+    expect(invoke(f).reason).toBe(expectedStagePrompt('execution'));
+    appendRecord(f, { message: { role: 'assistant', content: completion('execution') } });
+    writeState(f, { ...readState(f), paused_at: new Date().toISOString() });
+    const bytesBefore = readFileSync(f.statePath);
+
+    // Same stage and transcript as the re-entry advancement test above, with the pause as the only difference.
+    expect(invoke(f, { stop_hook_active: true })).toEqual({ continue: true, suppressOutput: true });
+    expect(readFileSync(f.statePath)).toEqual(bytesBefore);
+    expect(readState(f).pipelineTracking).toMatchObject({ currentStageIndex: 1, trackingRevision: 1 });
+  });
+
   it('allows concurrent duplicate stops to commit only one revision', async () => {
     const f = fixture(kind);
     writeState(f, workflowState(f));

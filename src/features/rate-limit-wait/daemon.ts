@@ -47,7 +47,7 @@ import {
   DaemonResponse,
   type BlockedPane as BlockedPaneType,
 } from './types.js';
-import { isProcessAlive } from '../../platform/index.js';
+import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/index.js';
 import {
   createInitialState,
   getUsageProfileHash,
@@ -228,27 +228,53 @@ function writeDaemonState(state: DaemonState, config: Required<DaemonConfig>): v
   writeSecureFile(config.stateFilePath, JSON.stringify(state, null, 2));
 }
 
+/** PID file contents: the daemon PID, and its start identity when one could be read. */
+interface DaemonPidRecord {
+  pid: number;
+  startIdentity: string | null;
+}
+
 /**
- * Read PID file
+ * Read PID file. Line 1 is the PID; line 2, when present, is the start identity.
+ * A file holding only a PID (written before identities were recorded) is valid.
  */
-function readPidFile(config: Required<DaemonConfig>): number | null {
+function readPidFile(config: Required<DaemonConfig>): DaemonPidRecord | null {
   try {
     if (!existsSync(config.pidFilePath)) {
       return null;
     }
-    const content = readFileSync(config.pidFilePath, 'utf-8');
-    return parseInt(content.trim(), 10);
+    const [pidLine = '', identityLine = ''] = readFileSync(config.pidFilePath, 'utf-8').split('\n');
+    const startIdentity = identityLine.trim();
+    return {
+      pid: parseInt(pidLine.trim(), 10),
+      startIdentity: startIdentity === '' ? null : startIdentity,
+    };
   } catch {
     return null;
   }
 }
 
 /**
- * Write PID file with secure permissions
+ * Write PID file with secure permissions.
+ * The start identity is read synchronously, so it must be captured right after spawn.
+ * If it cannot be read, the file holds only the PID.
  */
 function writePidFile(pid: number, config: Required<DaemonConfig>): void {
   ensureStateDir(config);
-  writeSecureFile(config.pidFilePath, String(pid));
+  const startIdentity = getProcessStartIdentitySync(pid);
+  writeSecureFile(config.pidFilePath, startIdentity === null ? String(pid) : `${pid}\n${startIdentity}`);
+}
+
+/**
+ * Whether the PID record names a live daemon. A PID alone can be reused by another process,
+ * so when both the recorded and the current identity are known they must match.
+ * If either is unknown, the PID alone decides, as it did before identities were recorded.
+ */
+function isDaemonRecordAlive(record: DaemonPidRecord): boolean {
+  if (!isProcessAlive(record.pid)) return false;
+  if (record.startIdentity === null) return true;
+  const currentIdentity = getProcessStartIdentitySync(record.pid);
+  return currentIdentity === null || currentIdentity === record.startIdentity;
 }
 
 /**
@@ -266,13 +292,13 @@ function removePidFile(config: Required<DaemonConfig>): void {
  */
 export function isDaemonRunning(config?: DaemonConfig): boolean {
   const cfg = getConfig(config);
-  const pid = readPidFile(cfg);
+  const record = readPidFile(cfg);
 
-  if (pid === null) {
+  if (record === null) {
     return false;
   }
 
-  return isProcessAlive(pid);
+  return isDaemonRecordAlive(record);
 }
 
 /**
@@ -694,16 +720,17 @@ export async function runDaemonForeground(config?: DaemonConfig): Promise<void> 
  */
 export function stopDaemon(config?: DaemonConfig): DaemonResponse {
   const cfg = getConfig(config);
-  const pid = readPidFile(cfg);
+  const record = readPidFile(cfg);
 
-  if (pid === null) {
+  if (record === null) {
     return {
       success: true,
       message: 'Daemon is not running',
     };
   }
 
-  if (!isProcessAlive(pid)) {
+  const pid = record.pid;
+  if (!isDaemonRecordAlive(record)) {
     removePidFile(cfg);
     return {
       success: true,
@@ -789,12 +816,14 @@ export async function detectBlockedPanes(config?: DaemonConfig): Promise<DaemonR
     ...(herdrEnabled ? await scanForBlockedHerdrPanes(cfg.paneLinesToCapture) : []),
   ];
 
+  const running = isDaemonRunning(cfg);
+
   return {
     success: true,
     message: formatBlockedPanesSummary(blockedPanes),
     state: {
-      isRunning: isDaemonRunning(cfg),
-      pid: readPidFile(cfg),
+      isRunning: running,
+      pid: running ? (readPidFile(cfg)?.pid ?? null) : null,
       startedAt: null,
       lastPollAt: new Date(),
       rateLimitStatus,

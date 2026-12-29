@@ -55,7 +55,7 @@ describe('ralph skill: Step 7.7 factcheck gate', () => {
   });
 
   it('names the user config path on Windows', () => {
-    expect(factcheckStep()).toContain('(%APPDATA%\\claude-omc\\config.jsonc on Windows)');
+    expect(factcheckStep()).toContain('or `%APPDATA%\\claude-omc\\config.jsonc` on Windows)');
   });
 
   it('is the only place the skill mentions omc factcheck', () => {

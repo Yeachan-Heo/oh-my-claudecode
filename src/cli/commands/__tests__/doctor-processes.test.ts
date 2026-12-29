@@ -16,15 +16,19 @@ const OWNED_MODULE = fileURLToPath(new URL('../../../../scripts/lib/owned-proces
 
 // A process that registers one child and exits. Its exit is reaped by spawnSync, so the registering process is gone
 // when the test reads the record: the child is an orphan. 'detached' starts a process-group leader with a grandchild.
+// 'shielded' is the same, but the grandchild ignores SIGTERM, so a stop ends the leader and leaves a member of the group alive.
 const REGISTRANT = `
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { registerOwned } from ${JSON.stringify(OWNED_MODULE)};
 
 const [mode, kind, group, out] = process.argv.slice(2);
+const grandchildScript = mode === 'shielded'
+  ? '(trap "" TERM; exec sleep 1000) & echo $! > "$0"; wait'
+  : 'sleep 1000 & echo $! > "$0"; wait';
 let pid;
-if (mode === 'detached') {
-  const leader = spawn('sh', ['-c', 'sleep 1000 & echo $! > "$0"; wait', out + '.grandchild'], { detached: true, stdio: 'ignore' });
+if (mode === 'detached' || mode === 'shielded') {
+  const leader = spawn('sh', ['-c', grandchildScript, out + '.grandchild'], { detached: true, stdio: 'ignore' });
   leader.unref();
   pid = leader.pid;
 } else {
@@ -33,7 +37,7 @@ if (mode === 'detached') {
   pid = child.pid;
 }
 registerOwned({ pid, kind, group: group === '1' });
-if (mode === 'detached') {
+if (mode === 'detached' || mode === 'shielded') {
   for (let i = 0; i < 300; i++) {
     if (existsSync(out + '.grandchild') && readFileSync(out + '.grandchild', 'utf8').trim()) break;
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -124,7 +128,7 @@ describe('omc doctor processes', () => {
 
   // Starts a registrant under the temporary home and returns the pid it registered. The registrant has exited and
   // been reaped when this returns. Detached mode also returns the grandchild pid it started.
-  function registerAsOrphan(mode: 'detached' | 'plain', kind: string, group: boolean): { pid: number; grandchild?: number } {
+  function registerAsOrphan(mode: 'detached' | 'shielded' | 'plain', kind: string, group: boolean): { pid: number; grandchild?: number } {
     const script = join(home, `registrant-${randomUUID()}.mjs`);
     writeFileSync(script, REGISTRANT);
     const out = join(home, `pid-${randomUUID()}`);
@@ -136,7 +140,7 @@ describe('omc doctor processes', () => {
     expect(result.status).toBe(0);
     const pid = Number(readFileSync(out, 'utf8'));
     pids.push(pid);
-    if (mode !== 'detached') return { pid };
+    if (mode === 'plain') return { pid };
     const grandchild = Number(readFileSync(`${out}.grandchild`, 'utf8'));
     expect(grandchild).toBeGreaterThan(1);
     pids.push(grandchild);
@@ -185,6 +189,19 @@ describe('omc doctor processes', () => {
     expect(await waitEnded(grandchild!)).toBe(true);
     expect(recordFiles(home)).toEqual([]);
   });
+
+  it.skipIf(process.platform === 'win32')('keeps the record while a member of the stopped group lives on, and says so', async () => {
+    const { pid, grandchild } = registerAsOrphan('shielded', 'council', true);
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
+
+    const code = await doctorProcessesCommand({ stop: String(pid) });
+
+    expect(code).toBe(0);
+    expect(await waitEnded(pid)).toBe(true);
+    expect(endedNow(grandchild!)).toBe(false);
+    expect(recordFiles(home)).toHaveLength(1);
+    expect(logged.join('\n')).toContain('other members of its process group are still running');
+  }, 15_000);
 
   it.skipIf(process.platform === 'win32')('stops an orphan language-server child by its identity and removes the record', async () => {
     const { pid } = registerAsOrphan('plain', 'lsp', false);

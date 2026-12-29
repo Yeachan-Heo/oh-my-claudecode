@@ -443,6 +443,38 @@ describe('whats-new consent', () => {
     expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OTHER: 'x' });
   });
 
+  it('switching off a tool group matches it without case and keeps the other items as written', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_ENABLE_TOOLS: 'SSH,Git' } }));
+    const expected = revisionOf(readUserSettingsEnv('OMC_ENABLE_TOOLS'));
+
+    const [result] = writeUserSettingsChanges([{ kind: 'item', name: 'OMC_ENABLE_TOOLS', item: 'ssh', to: 'off', expected }]);
+    expect(result.status).toBe('changed');
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_ENABLE_TOOLS: 'Git' });
+  });
+
+  it('switching on a tool group that is listed in another case changes nothing', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_ENABLE_TOOLS: 'SSH,Git' } }));
+    const before = readFileSync(settings, 'utf8');
+    const expected = revisionOf(readUserSettingsEnv('OMC_ENABLE_TOOLS'));
+
+    const [result] = writeUserSettingsChanges([{ kind: 'item', name: 'OMC_ENABLE_TOOLS', item: 'ssh', to: 'on', expected }]);
+    expect(result.status).toBe('unchanged');
+    expect(readFileSync(settings, 'utf8')).toBe(before);
+  });
+
+  it('switching off a channel listed in another case changes nothing: only tool groups ignore case', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, JSON.stringify({ env: { OMC_CHANNEL_SOURCES: 'Email' } }));
+    const before = readFileSync(settings, 'utf8');
+    const expected = revisionOf(readUserSettingsEnv('OMC_CHANNEL_SOURCES'));
+
+    const [result] = writeUserSettingsChanges([{ kind: 'item', name: 'OMC_CHANNEL_SOURCES', item: 'email', to: 'off', expected }]);
+    expect(result.status).toBe('unchanged');
+    expect(readFileSync(settings, 'utf8')).toBe(before);
+  });
+
   it('switching off the only unset item writes an empty text, which reads as an empty list', () => {
     const settings = join(config, 'settings.json');
     writeFileSync(settings, '{}\n');

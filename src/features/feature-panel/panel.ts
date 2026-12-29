@@ -25,7 +25,14 @@ import { GROUPS } from './groups.js';
 import { featureChoices, missingNeeds, type NeedContext } from './needs.js';
 import { loadedBySettings, readsSessionLayers, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
 import { READERS, type ReaderOutcome } from './readers.js';
-import { readUserSettingsEnv, revisionOf, writeUserSettingsChanges, type EnvChange, type EnvChangeResult } from '../whats-new/index.js';
+import {
+  readUserSettingsEnv,
+  revisionOf,
+  TOOL_GROUP_VARIABLES,
+  writeUserSettingsChanges,
+  type EnvChange,
+  type EnvChangeResult,
+} from '../whats-new/index.js';
 import type {
   AdapterName,
   Change,
@@ -87,9 +94,6 @@ function itemsOf(text: string): string[] {
     .filter((item) => item !== '');
 }
 
-/** The variables whose items name tool groups. The tool registry matches a group name without case (scripts/lib/tool-groups.mjs). */
-const TOOL_GROUP_VARIABLES: readonly string[] = ['OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS'];
-
 /** The items of a list variable as the code reads them: a tool group is matched without case. */
 function listItemsOf(variable: string, text: string): string[] {
   const items = itemsOf(text);
@@ -108,11 +112,13 @@ interface Lookup {
 
 /**
  * The layers that decide a variable: the shell, the project files, the user settings. `problem` names the user settings file when it
- * cannot be read, `projectProblem` the first project file that cannot be read; neither quotes the file.
+ * cannot be read, `projectProblem` the first project file that cannot be read; neither quotes the file. `projectProblemFile` is that
+ * project file by its name in the project, `.claude/settings.json` or `.claude/settings.local.json`.
  */
 interface Layers {
   problem?: string;
   projectProblem?: string;
+  projectProblemFile?: string;
   lookup(name: string): Lookup | undefined;
   /** Every layer that sets the name, in the order they win. */
   all(name: string): Lookup[];
@@ -177,10 +183,13 @@ function layersOf(deps: PanelDeps): { session: Layers; command: Layers } {
   };
   const problem = userProblem;
   const projectProblem = local.problem ?? project.problem;
+  const projectProblemFile =
+    local.problem !== undefined ? '.claude/settings.local.json' : project.problem !== undefined ? '.claude/settings.json' : undefined;
   return {
     session: {
       problem,
       projectProblem,
+      projectProblemFile,
       lookup: (name) => allIn(name, true)[0],
       all: (name) => allIn(name, true),
       user,
@@ -651,8 +660,11 @@ function isSetOf(sw: Switch, ctx: Ctx): boolean {
   }
 }
 
-function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[]): SwitchView {
-  return { ...resolved, modes: modesOf(sw), whenUnset, effects, canReset: sw.kind !== 'command' };
+/** The view of a switch. `layers` are the session layers `applyWith` reads, so the view shows what a change would refuse. */
+function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[], layers: Layers): SwitchView {
+  const view: SwitchView = { ...resolved, modes: modesOf(sw), whenUnset, effects, canReset: sw.kind !== 'command' };
+  if (resolved.state === 'custom' || !storedCustom(sw, view, layers)) return view;
+  return { ...view, storedCustom: true };
 }
 
 /** A setting of a feature: a value the user types, or an option. `ctx` is the session context; the feature's own context is derived from it. */
@@ -671,6 +683,7 @@ function settingViewOf(setting: SettingEntry, feature: FeatureEntry, ctx: Ctx): 
     setting.switch,
     setting.whenUnset,
     setting.effects,
+    ctx.layers,
   );
   return {
     name: setting.name,
@@ -728,7 +741,7 @@ function buildPanel(deps: PanelDeps): Built {
     const settings = deps.registry.settings.filter((setting) => setting.feature === feature.id);
     const variable = variableOf(feature.switch);
     return {
-      ...switchViewOf(resolved, feature.switch, feature.whenUnset, feature.effects),
+      ...switchViewOf(resolved, feature.switch, feature.whenUnset, feature.effects, ctx.layers),
       id: feature.id,
       title: feature.title,
       summary: feature.summary,
@@ -745,6 +758,7 @@ function buildPanel(deps: PanelDeps): Built {
     groups: GROUPS.map((group) => ({ id: group.id, title: group.title })),
     features,
     ...(ctx.layers.problem === undefined ? {} : { problem: ctx.layers.problem }),
+    ...(ctx.layers.projectProblemFile === undefined ? {} : { projectProblemFile: ctx.layers.projectProblemFile }),
   };
   return { model, ctx };
 }
@@ -981,7 +995,11 @@ export function keepersOf(deps: PanelDeps, target: Change['target'], wanted: 'on
   const alreadyOn = ownVariable !== undefined && secondOn(subject.reader, ownVariable, ctx) !== undefined;
   const own = ownKeepers(deps.registry, subject.sw, wanted, ctx.layers, alreadyOn);
   const second = wanted === 'off' && isAlsoOnReader(subject.reader) ? secondKeepers(deps.registry, subject.reader, ownVariable, ctx) : [];
-  return [...own, ...second];
+  const keepers = [...own, ...second];
+  // Two files of one layer (settings.local.json and settings.json of the project) can hold the same value: one row per name and source.
+  return keepers.filter(
+    (keeper, index) => keepers.findIndex((other) => other.name === keeper.name && other.source === keeper.source) === index,
+  );
 }
 
 /**

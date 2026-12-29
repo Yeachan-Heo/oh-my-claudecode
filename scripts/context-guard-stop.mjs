@@ -41,7 +41,7 @@ const DEFAULT_THRESHOLD = 75;
 const CRITICAL_THRESHOLD = 95;
 
 // A malformed override (e.g. "abc") used to parse to NaN, so `pct >= NaN` was
-// never true and the guard silently stopped blocking. Only accept a whole
+// never true and the guard silently stopped showing the notice. Only accept a whole
 // percentage below the critical fail-open point; anything else uses the default.
 function readThresholdEnv(raw) {
   if (typeof raw !== 'string' || !/^\d{1,3}$/.test(raw.trim())) return DEFAULT_THRESHOLD;

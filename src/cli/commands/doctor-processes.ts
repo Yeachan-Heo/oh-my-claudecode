@@ -12,6 +12,7 @@
 
 import { readFileSync } from 'node:fs';
 import {
+  groupAlive,
   listOwned,
   unregisterOwned,
   type OwnedProcess,
@@ -59,13 +60,13 @@ function hasEnded(pid: number): boolean {
   }
 }
 
-async function waitForEnd(pid: number): Promise<boolean> {
+/** Waits until the leader has ended and, for a group record, no member of its group is left, or the deadline passes. */
+async function waitForEnd(pid: number, group: boolean): Promise<void> {
   const until = Date.now() + STOP_DEADLINE_MS;
-  while (!hasEnded(pid)) {
-    if (Date.now() >= until) return false;
+  while (!hasEnded(pid) || (group && groupAlive(pid))) {
+    if (Date.now() >= until) return;
     await sleep(ENDED_POLL_MS);
   }
-  return true;
 }
 
 /** The record is still an orphan with the same id and pid now, so its start identity matches at this moment. */
@@ -110,18 +111,21 @@ async function stopRecord(text: string): Promise<StopResult> {
   }
 
   if (outcome === 'already-dead') {
-    unregisterOwned({ id: record.id, pid });
+    unregisterOwned({ id: record.id, pid, group: record.group });
     return { pid: text, outcome: 'already-ended', reason: 'the process had already ended' };
   }
   if (outcome !== 'terminated') return refusal(text, `the stop was refused: ${outcome}`);
 
-  const ended = await waitForEnd(pid);
-  if (ended) unregisterOwned({ id: record.id, pid });
-  return {
-    pid: text,
-    outcome: 'signalled',
-    reason: ended ? 'SIGTERM sent; the process has ended' : 'SIGTERM sent; the process has not ended yet',
-  };
+  await waitForEnd(pid, record.group);
+  // unregisterOwned keeps a group record while the group has members, so the record outlives a leader that ended first.
+  if (hasEnded(pid)) unregisterOwned({ id: record.id, pid, group: record.group });
+  let reason = 'SIGTERM sent; the process has not ended yet';
+  if (hasEnded(pid)) {
+    reason = record.group && groupAlive(pid)
+      ? 'SIGTERM sent; the process has ended, but other members of its process group are still running'
+      : 'SIGTERM sent; the process has ended';
+  }
+  return { pid: text, outcome: 'signalled', reason };
 }
 
 function printStop(result: StopResult, json: boolean): void {

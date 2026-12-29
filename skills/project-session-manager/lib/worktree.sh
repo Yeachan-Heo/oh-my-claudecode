@@ -162,23 +162,43 @@ psm_disable_worktree_hooks() {
 
 # Prints the key of the first smudge or process filter of the clone whose command has a relative path, and returns 0; returns 1
 # when none has. worktree add runs those filters on the PR tree (it skips only the hooks), so a relative command is a file of the PR.
-# A word of the command counts as relative when it has a '/' and does not start with '/' or '~'.
+# A word of the command counts as relative when it has a '/' and does not start with '/' or '~'. A command whose first word
+# is an interpreter (sh, bash, dash, zsh, python, python3, node, perl, ruby) is also relative when its first argument that is
+# not an option is relative, because the interpreter runs that file.
+# The operand of an option (python3 -c 'code', python3 -m name, node -r name, perl -I dir) counts as that argument on purpose: such a filter can
+# load a file of the PR tree too. python3 -c 'import json' runs a json.py of the PR, because python3 -c looks for modules in the work tree first.
 # Usage: psm_relative_filter <local_repo>
 psm_relative_filter() {
     local local_repo="$1"
-    local entry key value word
+    local entry key value word interp arg i
     local -a words=()
     while IFS= read -r -d '' entry; do
         [[ "$entry" == *$'\n'* ]] || continue
         key="${entry%%$'\n'*}"
         value="${entry#*$'\n'}"
         read -r -a words <<< "$value"
+        (( ${#words[@]} )) || continue
+        for i in "${!words[@]}"; do
+            words[i]="${words[i]//[\"\']/}"
+        done
         for word in "${words[@]}"; do
-            word="${word//[\"\']/}"
             if [[ "$word" == */* && "$word" != /* && "$word" != '~'* ]]; then
                 printf '%s\n' "$key"
                 return 0
             fi
+        done
+        interp="${words[0]##*/}"
+        case "$interp" in
+            sh|bash|dash|zsh|python|python3|node|perl|ruby) ;;
+            *) continue ;;
+        esac
+        for arg in "${words[@]:1}"; do
+            [[ "$arg" == -* ]] && continue
+            if [[ "$arg" != /* && "$arg" != '~'* ]]; then
+                printf '%s\n' "$key"
+                return 0
+            fi
+            break
         done
     done < <(git -C "$local_repo" config -z --get-regexp '^filter\..+\.(smudge|process)$' 2>/dev/null)
     return 1

@@ -693,7 +693,7 @@ The note is a fixed block of at most 520 bytes. It names the agent roles to use 
 | `omc features unset <id> <name> [--force]` | Removes a sub-switch of a feature. |
 | `omc features doctor [<id>] [--json]` | Diagnoses the switched-on features, or only `<id>` when it is given. |
 
-Exit codes: 0 when the change was made or was already set; 2 for an unknown id, group, mode or value, or a refused change; 1 for an unreadable file, a failed or skipped change, or a doctor problem.
+Exit codes: 0 when the change was made or was already set; 2 for an unknown id, group, mode or value, or a refused change; 1 for an unreadable user settings file, a failed or skipped change, or a doctor problem.
 
 **Doctor.** It checks the settings and config files it reads, the value of each switch and where that value comes from, the hook kill switches and the hook file, the required programs and their versions, the keys, the features a feature needs, and the system. It changes nothing and makes no network call. A program it starts has a 3 s limit; no answer is reported as `unknown`. When a value that a command needs is set only in `settings.json`, doctor asks you to set it in the shell and does not print it.
 

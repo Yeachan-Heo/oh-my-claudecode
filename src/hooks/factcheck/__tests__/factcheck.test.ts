@@ -315,6 +315,18 @@ describe('Factcheck Guard review findings', () => {
     expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
   });
 
+  it('project under .omc/: a project root closed by ) in a command substitution is not forbidden, one naming its .omc/ still is', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [`x=$(ls ${worktree})`];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+
+    claims.commands_executed = [`x=$(rm -rf ${worktree}/.omc/state)`];
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
   it('project under .omc/: a command that climbs out of the project with .. still names its .omc/ and is FAIL', () => {
     const worktree = join(tempDir, '.omc', 'team', 'w1');
     mkdirSync(worktree, { recursive: true });
@@ -344,10 +356,11 @@ describe('Factcheck Guard review findings', () => {
       `rm -rf ${worktree}/src/../..;true`,
       `(rm -rf ${worktree}/src/../..)`,
       `rm -rf ${worktree}/src/../..&&ls`,
+      `rm -rf ${worktree}/src/../..|cat`,
       `rm -rf ${worktree}/src/../".."`,
     ];
 
-    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(4);
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(5);
   });
 
   it('project under .omc/: a .. that resolves inside the project does not make a separator-terminated command forbidden', () => {
@@ -362,6 +375,16 @@ describe('Factcheck Guard review findings', () => {
   it('a project dir that starts with // is judged by its normalized root, so a path inside it is cut and a path out of it is not', () => {
     expect(cutProjectDirs('//serwer/udzial/build', ['//serwer/udzial'])).toBe(`${sep}/build`);
     expect(cutProjectDirs('//serwer/udzial/../w2/a', ['//serwer/udzial'])).toBe('//serwer/udzial/../w2/a');
+  });
+
+  it('a command that spells a // project root (network share) names the project, so its build dir is not forbidden and its .omc/ still is', () => {
+    const worktree = '//server/share/.omc/team/w1';
+    const claims = baseClaims();
+    claims.commands_executed = ['rm -rf //server/share/.omc/team/w1/build'];
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+
+    claims.commands_executed = ['rm -rf //server/share/.omc/team/w1/.omc/state'];
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
   });
 
   it('run from the .omc/ directory of a git project: the project is its git root, so a relative path into .omc/ is FAIL', () => {

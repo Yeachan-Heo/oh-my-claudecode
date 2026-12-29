@@ -20,6 +20,7 @@ export {
   readUserSettingsEnv,
   revisionOf,
   SwitchConflictError,
+  TOOL_GROUP_VARIABLES,
   writeSwitchToUserSettings,
   writeUserSettingsChanges,
 } from './record.js';

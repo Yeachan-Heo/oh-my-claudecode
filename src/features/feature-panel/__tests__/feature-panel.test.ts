@@ -599,6 +599,13 @@ describe('keepers and refusals that name the layer', () => {
     ]);
   });
 
+  it('names a value that settings.local.json and settings.json of the project both hold once, as one project row', () => {
+    writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_MULTI: '1' } }));
+    writeFileSync(join(project, '.claude', 'settings.local.json'), JSON.stringify({ env: { OMC_MULTI: '1' } }));
+    const deps: PanelDeps = { registry, env: {}, cwd: project, home, adapters: ADAPTERS };
+    expect(keepersOf(deps, { feature: 'multi' }, 'off')).toEqual([{ name: 'OMC_MULTI=1', source: 'project' }]);
+  });
+
   it('replaces a value in settings.json when only the shell value is custom', async () => {
     writeFileSync(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_STORED: '1' } }));
     const deps: PanelDeps = { registry, env: { OMC_STORED: 'false' }, cwd: project, home, adapters: ADAPTERS };

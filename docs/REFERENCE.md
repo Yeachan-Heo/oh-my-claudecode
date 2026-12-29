@@ -2738,12 +2738,14 @@ The autopilot aliases (`autopilot`, `auto-pilot`, `full auto`, `fullsend`) start
 | `ralph: <task>`                   | Persistence until verified complete                                                           |
 | `ralplan`                                                                      | Iterative planning consensus with structured deliberation (`--deliberate` for high-risk mode) |
 | `deep interview`, `ouroboros`                                                  | Deep Socratic interview with mathematical clarity gating                                      |
-| `deepsearch`, `search the codebase`, `find in codebase`                        | Codebase-focused search mode                                                                  |
-| `deepanalyze`, `deep-analyze`                                                  | Deep analysis mode                                                                            |
+| `deepsearch`, `search the codebase`, `search (the) code`†, `search (the) files`†, `search (the) project`†, `find in codebase`                        | Codebase-focused search mode                                                                  |
+| `deepanalyze`, `deep-analyze`, `deep analyze`                                                  | Deep analysis mode                                                                            |
 | `tdd`, `test first`, `red green`                                               | TDD workflow enforcement                                                                      |
 | `code review`, `review code`                                                   | Comprehensive code review mode                                                                |
 | `security review`, `review security`                                           | Security-focused review mode                                                                  |
 | `cancelomc`, `stopomc` | Unified cancellation                                                                                |
+
+† Plugin only: recognized by the plugin hook (`scripts/keyword-detector.mjs`) and not by `templates/hooks/keyword-detector.mjs` or `src/hooks/keyword-detector/index.ts`.
 
 ### Localized triggers (Korean / Japanese)
 

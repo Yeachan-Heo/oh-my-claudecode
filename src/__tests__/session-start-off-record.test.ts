@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -165,6 +165,24 @@ describe('session-start.mjs off-record session', () => {
     });
   }
 
+  /**
+   * The detached refresh child writes the update cache after its registry request, under a lock that it releases last.
+   * waitForFile cannot tell the stale cache from the refreshed one, so this waits for the registry field and the released lock.
+   * The cache is read before the lock is checked: the field is only written while the lock is held.
+   */
+  async function waitForUpdateCacheRefresh(timeoutMs = 15_000): Promise<void> {
+    const cachePath = join(claudeDir, '.omc', 'update-check.json');
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (existsSync(cachePath)) {
+        const cached = JSON.parse(readFileSync(cachePath, 'utf8')) as { claudeCodeCheckedAt?: number };
+        if (typeof cached.claudeCodeCheckedAt === 'number' && !existsSync(`${cachePath}.lock`)) return;
+      }
+      if (Date.now() > deadline) throw new Error('timed out waiting for the update cache refresh');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
   function settle(): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
   }
@@ -234,6 +252,7 @@ describe('session-start.mjs off-record session', () => {
     expect(JSON.parse(out.lastLine).continue).toBe(true);
 
     await waitForRequest();
+    await waitForUpdateCacheRefresh();
   }, 30_000);
 
   it('control: a marker without the switch changes nothing, so the session runs as before', async () => {
