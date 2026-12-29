@@ -42,7 +42,6 @@ import {
   isSelectableBundle,
   isSelectableHome,
   limitedKeysOf,
-  membersOf,
   pickRows,
   rowKey,
   savedViewOf,
@@ -112,8 +111,6 @@ type MenuAction =
   | { kind: 'also'; control: Control; queue: Control[]; declined: string[] }
   /** Keeps a value the panel does not know: that switch stays as it is, and the other needs in `queue` go on. */
   | { kind: 'keep'; control: Control; queue: Control[]; declined: string[] }
-  /** Takes back the changes made by hand that turn on a bundle which is on only by hand. */
-  | { kind: 'takeBackByHand'; bundle: string }
   | { kind: 'review' }
   | { kind: 'quit' };
 
@@ -387,12 +384,9 @@ export function effectsOf(change: PendingChange): Effect[] {
     .filter((effect) => effect.mode === undefined || change.mode === undefined || effect.mode === change.mode);
 }
 
-/**
- * The state of a switch after the save, as far as the screen can tell. This is the one answer that the checks of needs, warnings and
- * proposals read. A switch that another place holds (`held`) keeps the state it has now: the save does not decide it.
- */
+/** The state of a switch after the save, as far as the screen can tell: its waiting change, or else the state it has now. */
 function stateAfterSave(pending: ReadonlyMap<string, PendingChange>, key: string, view: SwitchView): 'on' | 'off' | 'unknown' {
-  const change = view.held === undefined ? pending.get(key) : undefined;
+  const change = pending.get(key);
   if (change !== undefined) {
     const ends = endStates(change);
     return ends.length === 1 ? ends[0] : 'unknown';
@@ -441,12 +435,8 @@ function stopsWorking(state: ScreenState, feature: FeatureView): string[] {
 /** Everything that still stands between a change and a working feature. */
 export function openConditions(state: ScreenState, change: PendingChange): OpenCondition[] {
   const { control } = change;
-  const { feature, view } = control;
+  const { feature } = control;
   const open: OpenCondition[] = [];
-  if (view.source === 'shell') open.push({ text: 'The shell sets this too, and it wins over what is saved here.', warning: true });
-  if (view.source === 'project') {
-    open.push({ text: 'A project settings file sets this too, and it wins over what is saved here.', warning: true });
-  }
   if (!control.isOption && endStates(change).includes('off')) {
     for (const title of stopsWorking(state, feature)) open.push({ text: `${title} stops working`, warning: true });
   }
@@ -455,7 +445,7 @@ export function openConditions(state: ScreenState, change: PendingChange): OpenC
   if (control.isOption && !feature.offeredByHand && stateAfterSave(state.pending, `feature:${feature.id}`, feature) === 'off') {
     open.push({ text: `${feature.title} is off, and this setting does nothing without it.`, warning: true });
   }
-  for (const gap of gapsAfterSave(state.model, plannedOf(state.model, state.pending), feature)) {
+  for (const gap of gapsAfterSave(state.model, plannedOf(state.pending), feature)) {
     const met = (gap.anyOf ?? []).map((id) => metBySave(state, id)).find((title) => title !== undefined);
     const text = gapText(state.model, gap);
     open.push(met === undefined ? { text } : { text, metBy: met });
@@ -474,17 +464,11 @@ function metBySave(state: ScreenState, id: string): string | undefined {
   return stateAfterSave(state.pending, control.key, control.view) === 'on' ? control.feature.title : undefined;
 }
 
-/**
- * The waiting changes as `gapsAfter` reads them. A switch that another place holds (`held`) is left out: that place decides its state,
- * so its waiting change gives no value that a need reads.
- */
-export function plannedOf(model: PanelModel, pending: ReadonlyMap<string, PendingChange>): PlannedChange[] {
+/** The waiting changes as `gapsAfter` reads them: a feature id, or `option:<name>` for a setting. */
+export function plannedOf(pending: ReadonlyMap<string, PendingChange>): PlannedChange[] {
   const planned: PlannedChange[] = [];
   for (const [key, change] of pending) {
-    // A key is `feature:<id>` for a feature, and `option:<name>` for a setting: the switch id that a PlannedChange names.
     const id = key.startsWith('feature:') ? key.slice('feature:'.length) : key;
-    // The held state comes from the model, the files and the shell as the panel reads them.
-    if (controlOfSwitch(model, id)?.view.held !== undefined) continue;
     planned.push({ id, to: change.to, ...(change.mode === undefined ? {} : { mode: change.mode }) });
   }
   return planned;
@@ -499,8 +483,6 @@ export function gapsAfterSave(model: PanelModel, planned: readonly PlannedChange
 export function withPending(model: PanelModel, pending: ReadonlyMap<string, PendingChange>): PanelModel {
   if (pending.size === 0) return model;
   const applied = (view: SwitchView, change: PendingChange): SwitchView => {
-    // A switch that another place holds keeps its state: the save does not change it, so the lists show it as it is.
-    if (view.held !== undefined) return view;
     const to = change.to === 'reset' ? change.control.view.whenUnset.state : change.to;
     const mode = to === 'on' ? change.mode ?? view.mode : undefined;
     return { ...view, state: to, mode, ...(change.to === 'reset' ? { source: 'default' as const } : {}) };
@@ -521,7 +503,7 @@ export function withPending(model: PanelModel, pending: ReadonlyMap<string, Pend
     return { ...next, settings: options };
   });
   const onNow = (id: string): boolean => met.has(id);
-  const planned = plannedOf(model, pending);
+  const planned = plannedOf(pending);
   const features = withSwitches.map((feature) => {
     // The needs are read with the planned values, so a need that a waiting value fills is no gap, and one that is still open stays.
     const gaps = gapsAfterSave(model, planned, feature).filter((gap) => !(gap.kind === 'switch' && (gap.anyOf ?? []).some(onNow)));
@@ -774,15 +756,14 @@ function proposals(state: ScreenState, control: Control, declined: readonly stri
     : feature.gaps
         .map((gap) => gapFeatures(state.model, gap))
         .filter((named) => named.every((other) => stateAfterSave(state.pending, `feature:${other.id}`, other) !== 'on'));
-  // A switch that already waits to turn on is not offered again: one that another place holds stays off after the save, and its need
-  // then stays open in the confirmation instead of asking the same question once more.
+  // A switch that another place decides is not offered: turning it on here would change nothing, so its need stays in the confirmation.
   const open = needs.map((named) =>
     named.filter(
       (other) =>
         other.canToggle &&
         other.state !== 'custom' &&
+        other.held === undefined &&
         heldByHand(other) === undefined &&
-        state.pending.get(`feature:${other.id}`)?.to !== 'on' &&
         !declined.includes(targetKey({ feature: other.id })),
     ),
   );
@@ -881,11 +862,22 @@ const READ_ONLY = 'Read only: nothing can be changed. Fix it, then run omc featu
 /** Why a switch cannot be changed here, or undefined when it can. */
 function blockedReason(state: ScreenState, control: Control): string | undefined {
   if (state.model.problem !== undefined) return READ_ONLY;
+  if (control.view.held !== undefined) return heldBlock(control);
   const held = heldByHand(control.view);
   if (held !== undefined) return held;
   if (control.view.canToggle) return undefined;
   if (control.view.howTo === undefined) return control.view.note ?? 'This one cannot be switched from here.';
   return state.view.name === 'details' ? 'Set this one by hand; "By hand" says how.' : 'Set this one by hand; Enter shows how.';
+}
+
+/**
+ * A switch that the shell or the project file decides: a change here would not change it. The sentence says who decides and where to
+ * change it; for a project file it also names the command that writes the user's own setting.
+ */
+function heldBlock(control: Control): string {
+  const { view, feature } = control;
+  if (view.source !== 'project' || control.isOption) return `${view.held} A change here would do nothing.`;
+  return `${view.held} A change here would do nothing in this project. To write your own setting, run omc features enable ${feature.id} or omc features disable ${feature.id}; the project file still wins here.`;
 }
 
 function chooser(state: ScreenState, control: Control): ScreenState {
@@ -1248,23 +1240,23 @@ function bundleSpace(state: ScreenState, id: string): ScreenState {
   }
   if (view.state === 'hand') return openBundleDetails(state, id);
   if (view.state === 'on' || view.state === 'setup') {
-    // The words follow the files: a bundle that is on only through changes that wait is set by hand, and not saved yet.
-    const saved = savedViewOf(state, id)?.state;
-    if (saved !== 'on' && saved !== 'setup') {
-      // Turning the bundle off does nothing here: a plan keeps what was changed by hand. Taking those changes back is what turns it off.
-      const hand = handOnOf(state, id);
+    // The words follow the files: a bundle whose files do not hold it on is on only through the changes that wait for the save.
+    const saved = savedViewOf(state, id);
+    if (saved === undefined || (saved.state !== 'on' && saved.state !== 'setup')) {
+      // Turning the bundle off takes the parts that the files hold on; with none of them, there is nothing for it to turn off.
+      const partsOn = (saved?.places.on ?? 0) > 0;
       return openMenu(state, {
         title: bundle.title,
-        text: ['Set by hand and not saved yet; s saves it.'],
+        text: ['Its state comes from changes that wait for a save; s saves them. Each one can be undone on its own row.'],
         options: [
-          ...(hand.length === 0 ? [] : [{ label: `Take back the ${plural(hand.length, 'change')} made by hand`, action: { kind: 'takeBackByHand' as const, bundle: id } }]),
+          ...(partsOn ? [{ label: 'Turn the bundle off', action: { kind: 'flow' as const, bundle: id, answers: freshAnswers('off') } }] : []),
           { label: 'Leave it as it is', action: { kind: 'close' } },
         ],
       });
     }
     return openMenu(state, {
       title: bundle.title,
-      text: [saved === 'on' ? 'This bundle is on.' : 'This bundle is on, but something it needs is not set up yet.'],
+      text: [saved.state === 'on' ? 'This bundle is on.' : 'This bundle is on, but something it needs is not set up yet.'],
       options: [
         { label: 'Turn on the rest', action: { kind: 'flow', bundle: id, answers: freshAnswers('on') } },
         { label: 'Turn the bundle off', action: { kind: 'flow', bundle: id, answers: freshAnswers('off') } },
@@ -1273,25 +1265,6 @@ function bundleSpace(state: ScreenState, id: string): ScreenState {
     });
   }
   return flow(state, id, freshAnswers('on')).state;
-}
-
-/** The changes made by hand, not by a bundle, that turn on a switch of this bundle: what "take back" undoes. */
-function handOnOf(state: ScreenState, id: string): Array<[string, PendingChange]> {
-  const bundle = state.catalog.bundles.find((candidate) => candidate.id === id);
-  if (bundle === undefined) return [];
-  const members = membersOf(bundle);
-  return [...state.pending].filter(
-    ([key, change]) => change.bundle === undefined && members.includes(change.control.feature.id) && stateAfterSave(state.pending, key, change.control.view) === 'on',
-  );
-}
-
-/** Takes back the changes made by hand that turn on a bundle which is on only by hand, and says how many there were. */
-function takeBackByHand(state: ScreenState, id: string): ScreenState {
-  const hand = handOnOf(state, id);
-  if (hand.length === 0) return say(state, 'Nothing to take back here.');
-  const title = state.catalog.bundles.find((bundle) => bundle.id === id)?.title ?? id;
-  const pending = new Map([...state.pending].filter(([key]) => !hand.some(([taken]) => taken === key)));
-  return say({ ...state, pending }, `Took back ${plural(hand.length, 'change')} made by hand in ${title}.`);
 }
 
 /** The key of the row under the cursor of a bundle view, so the cursor can find the same row again. */
@@ -1341,7 +1314,7 @@ function memberSpace(state: ScreenState, view: Extract<View, { name: 'bundle' }>
   const choice = bundle?.choices.find((candidate) => candidate.pick === 'one' && candidate.of.some((member) => member.feature === control.feature.id));
   const turningOn = (state.pending.get(control.key)?.to ?? control.view.state) !== 'on';
   if (choice !== undefined && turningOn) {
-    // A rival counts as on when it is on after the save, so a rival that another place holds on still blocks the second route.
+    // A rival counts as on when it is on after the save.
     const rival = choice.of
       .filter((member) => member.feature !== control.feature.id)
       .map((member) => featureById(state.model, member.feature))
@@ -1444,8 +1417,6 @@ function answer(closed: ScreenState, action: MenuAction): Step {
       return { state: keep(closed, action.control, action.queue, action.declined) };
     case 'flow':
       return flow(closed, action.bundle, action.answers);
-    case 'takeBackByHand':
-      return { state: takeBackByHand(closed, action.bundle) };
     case 'review':
       return { state: review(closed) };
     case 'quit':
@@ -1648,7 +1619,31 @@ function onInput(state: ScreenState, event: InputEvent): Step {
   }
 }
 
+/**
+ * Drops the waiting changes of switches that another place decides by now, such as a model that was read again. A change of that kind
+ * would not be saved to change the switch; the line says which change went and who decides the switch.
+ */
+function withoutHeldChanges(state: ScreenState): { state: ScreenState; message?: string } {
+  const lost: string[] = [];
+  const pending = new Map(state.pending);
+  for (const [key, change] of state.pending) {
+    const id = key.startsWith('feature:') ? key.slice('feature:'.length) : key;
+    const held = controlOfSwitch(state.model, id)?.view.held;
+    if (held === undefined) continue;
+    pending.delete(key);
+    lost.push(`The waiting change of ${change.control.title} was dropped: ${held}`);
+  }
+  return lost.length === 0 ? { state } : { state: { ...state, pending }, message: lost.join(' ') };
+}
+
 export function update(state: ScreenState, event: ScreenEvent): Step {
+  const kept = withoutHeldChanges(state);
+  const step = advance(kept.state, event);
+  if (kept.message === undefined || step.state.message !== undefined) return step;
+  return { ...step, state: { ...step.state, message: kept.message } };
+}
+
+function advance(state: ScreenState, event: ScreenEvent): Step {
   switch (event.type) {
     case 'key':
     case 'text':

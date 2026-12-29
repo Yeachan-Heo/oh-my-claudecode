@@ -1,3 +1,4 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -547,13 +548,6 @@ describe('features screen: the confirmation', () => {
     const text = new Driver().find('recall').press(' ', 's').text();
     expect(text).toContain('removes protection');
     expect(text).toContain('Old notes are not checked any more.');
-  });
-
-  it('says when another source wins over what is saved', () => {
-    const model = sample({ features: [{ ...RECALL, source: 'shell' }] });
-    const text = flat(new Driver(model).find('recall').press(' ', 's').text());
-    expect(text).toContain('The shell sets this too');
-    expect(text).not.toContain('Still missing');
   });
 
   it('saves nothing before y, whatever else is pressed', () => {
@@ -1482,24 +1476,35 @@ describe('features screen: the rest of the keys inside a bundle', () => {
 });
 
 describe('features screen: a bundle that is on only by hand, and not saved yet', () => {
-  it('says so, and offers what fits, when "a" is pressed after the parts were switched by hand', () => {
+  it('a bundle that the files hold partly, and that waiting changes turn on, says so neutrally and offers no "Take back"', () => {
+    const model = patchedModel({ 'chat-core': { state: 'on', source: 'settings' } });
+    const driver = cursorToBundle(new Driver(model, NORMAL, BUNDLE_CATALOG), 'chat').press('enter', 'down', 'down', 'down', ' ', 'a');
+    expect(viewName(driver)).toBe('menu');
+    const text = flat(driver.text());
+    expect(text).toContain('Its state comes from changes that wait for a save; s saves them.');
+    expect(text).not.toContain('Set by hand');
+    expect(text).not.toContain('Take back');
+    expect(text).not.toContain('This bundle is on.');
+    expect(text).toContain('Turn the bundle off');
+    expect(text).not.toContain('Turn on the rest');
+  });
+
+  it('"Turn the bundle off" on such a bundle turns off the part the files hold on, and nothing else', () => {
+    const model = patchedModel({ 'chat-core': { state: 'on', source: 'settings' } });
+    const driver = cursorToBundle(new Driver(model, NORMAL, BUNDLE_CATALOG), 'chat').press('enter', 'down', 'down', 'down', ' ', 'a');
+    // With no part on in the files there is no "Turn the bundle off" to choose; here it is the first option of the menu.
+    driver.press('enter');
+    expect(driver.state.pending.get('feature:chat-core')?.to).toBe('reset');
+    expect(pendingKeys(driver)).not.toContain('feature:chat-ledger');
+  });
+
+  it('a bundle with no part on in the files offers no "Turn the bundle off"', () => {
     const driver = cursorToBundle(bundleDriver(), 'checks-all').press('enter', 'down', ' ', 'down', ' ', 'down', ' ', 'a');
     expect(viewName(driver)).toBe('menu');
     const text = flat(driver.text());
-    expect(text).toContain('Set by hand and not saved yet; s saves it.');
-    expect(text).not.toContain('This bundle is on.');
-    expect(text).toContain('Take back the 3 changes made by hand');
+    expect(text).toContain('Its state comes from changes that wait for a save; s saves them.');
     expect(text).not.toContain('Turn the bundle off');
-    expect(text).not.toContain('Turn on the rest');
-    expect(pendingKeys(driver)).toEqual(['feature:content-rules', 'feature:gen-guard', 'feature:sec-patterns']);
-  });
-
-  it('"Take back" undoes the changes made by hand, and says how many', () => {
-    const driver = cursorToBundle(bundleDriver(), 'checks-all').press('enter', 'down', ' ', 'down', ' ', 'down', ' ', 'a');
-    driver.press('enter');
-    expect(viewName(driver)).toBe('bundle');
-    expect(pendingKeys(driver)).toEqual([]);
-    expect(driver.state.message).toBe('Took back 3 changes made by hand in Refuse risky file edits.');
+    expect(text).not.toContain('Take back');
   });
 
   it('still says the bundle is on when the files hold it on, and offers the rest', () => {
@@ -1578,32 +1583,22 @@ describe('features screen: the question about money for a switch that a change b
 describe('features screen: what a waiting switch meets', () => {
   const waiting = (feature: FeatureView, to: 'on' | 'off' = 'on'): ReadonlyMap<string, PendingChange> =>
     new Map([[`feature:${feature.id}`, { control: controlsOf(feature)[0] as Control, to, force: false }]]);
-  const withChannel = (channel: Partial<FeatureView>): PanelModel =>
-    sample({ features: sample().features.map((feature) => (feature.id === 'channel' ? { ...feature, ...channel } : feature)) });
   const gapsOfEmail = (model: PanelModel, pending: ReadonlyMap<string, PendingChange>): number =>
     withPending(model, pending).features.find((feature) => feature.id === 'email')?.gaps.length ?? -1;
   // A model whose `gapsAfter` reads the planned changes: the need of email is met only when channel is planned on.
-  const planning = (channel: Partial<FeatureView>): PanelModel => ({
-    ...withChannel(channel),
+  const planning: PanelModel = {
+    ...sample(),
     gapsAfter: (feature, changes) =>
       feature === 'email' && !changes.some((change) => change.id === 'channel' && change.to === 'on') ? [switchGap('Turn on channel first.', 'channel')] : [],
-  });
+  };
 
   it('a switch that waits meets the need of another feature', () => {
     expect(gapsOfEmail(sample(), waiting(CHANNEL))).toBe(0);
   });
 
-  it('a switch that another place holds does not meet it while its own change waits', () => {
-    expect(gapsOfEmail(withChannel({ held: 'A project settings file sets this too, and it wins over what is saved here.' }), waiting(CHANNEL))).toBe(1);
-  });
-
-  it('a planned value that another place holds does not take the need of a switch away, when the planned values are read', () => {
-    expect(gapsOfEmail(planning({}), waiting(CHANNEL))).toBe(0);
-    expect(gapsOfEmail(planning({ held: 'A project settings file sets this too, and it wins over what is saved here.' }), waiting(CHANNEL))).toBe(1);
-  });
-
-  it('a switch that another place holds on still meets it, as it did before', () => {
-    expect(gapsOfEmail(withChannel({ state: 'on', source: 'project', held: 'A project settings file sets this too.' }), waiting(WATCH, 'off'))).toBe(0);
+  it('a need that gapsAfter reads with the planned change is met only when the change is planned on', () => {
+    expect(gapsOfEmail(planning, waiting(CHANNEL))).toBe(0);
+    expect(gapsOfEmail(planning, waiting(CHANNEL, 'off'))).toBe(1);
   });
 });
 
@@ -1628,78 +1623,100 @@ describe('features screen: a need that the planned values decide, in the real pa
   });
 });
 
-describe('features screen: a switch that another place holds does not meet a need', () => {
+describe('features screen: a switch that another place decides', () => {
   const home = join(tmpdir(), 'omc-features-screen-held-no-such-home');
   const panelWith = (env: Record<string, string>): PanelModel =>
     loadPanelWith({ ...defaultDeps(), env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...env }, home, cwd: home });
+  const SHELL_DECIDES = 'The shell sets it; change it there. A change here would do nothing.';
 
-  it('the shell holds the task list off: the confirmation says the need is still missing, not turned on in this save', () => {
-    const driver = new Driver(panelWith({ OMC_TASK_LIST: '0' }), NORMAL).find('task-journal').press(' ', 'enter', 's');
-    expect(viewName(driver)).toBe('confirm');
-    const text = flat(driver.wholeText());
+  it('Space on a switch that the shell holds changes nothing, and says who decides it', () => {
+    const driver = new Driver(panelWith({ OMC_TASK_LIST: '0' }), NORMAL).find('task-list').press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(driver.state.message).toBe(SHELL_DECIDES);
+  });
+
+  it('Space on a switch with modes that the shell holds does not open the modes, and Enter in its details does not either', () => {
+    const list = new Driver(panelWith({ OMC_BUDGET_ENFORCE: 'hard' }), NORMAL).find('budget-enforce').press(' ');
+    expect(viewName(list)).toBe('list');
+    expect(pendingKeys(list)).toEqual([]);
+    expect(list.state.message).toBe(SHELL_DECIDES);
+    const details = new Driver(panelWith({ OMC_BUDGET_ENFORCE: 'hard' }), NORMAL).find('budget-enforce').press('enter', 'enter');
+    expect(viewName(details)).toBe('details');
+    expect(pendingKeys(details)).toEqual([]);
+    expect(details.state.message).toBe(SHELL_DECIDES);
+  });
+
+  it('Space on a setting that the shell holds changes nothing, and says who decides it', () => {
+    const model = sample({
+      features: sample().features.map((feature) =>
+        feature.id !== 'recall'
+          ? feature
+          : {
+              ...feature,
+              settings: feature.settings.map((setting) =>
+                setting.name !== 'OMC_RECALL_DEEP' || setting.control === undefined
+                  ? setting
+                  : { ...setting, control: { ...setting.control, source: 'shell' as const, held: 'The shell sets it; change it there.' } },
+              ),
+            },
+      ),
+    });
+    const driver = new Driver(model).find('recall').press('enter');
+    for (let step = 0; step < 40 && !driver.lines().some((line) => line.startsWith(' › ') && line.includes('Deep recall')); step += 1) driver.press('down');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(driver.state.message).toBe(SHELL_DECIDES);
+  });
+
+  it('a switch that the project file holds says so, and names the command that writes the own setting', () => {
+    const project = mkdtempSync(join(tmpdir(), 'omc-features-screen-project-'));
+    try {
+      mkdirSync(join(project, '.claude'));
+      writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_TASK_LIST: '0' } }));
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: project, CLAUDE_CONFIG_DIR: join(project, 'user-claude') }, home: project, cwd: project });
+      const driver = new Driver(model, NORMAL).find('task-list').press(' ');
+      expect(pendingKeys(driver)).toEqual([]);
+      expect(driver.state.message).toContain('sets it; change it there.');
+      expect(driver.state.message).toContain('A change here would do nothing in this project.');
+      expect(driver.state.message).toContain('omc features enable task-list or omc features disable task-list; the project file still wins here.');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('a need that the shell holds is not proposed, and stays in the confirmation as still missing', () => {
+    const driver = new Driver(panelWith({ OMC_TASK_LIST: '0' }), NORMAL).find('task-journal').press(' ');
+    expect(viewName(driver)).toBe('list');
+    expect(pendingKeys(driver)).toEqual(['feature:task-journal']);
+    const text = flat(driver.press('s').wholeText());
     expect(text).toContain('Still missing:');
     expect(text).not.toContain('turned on in this save');
   });
 
-  it('without the shell value the planned task list meets the need, so the confirmation lists no open need', () => {
-    const driver = new Driver(panelWith({}), NORMAL).find('task-journal').press(' ', 'enter', 's');
-    const text = flat(driver.wholeText());
-    expect(text).toContain('History of task list changes off → on');
-    expect(text).not.toContain('Still missing:');
-    expect(text).not.toContain('turned on in this save');
+  it('a switch that the shell holds on counts as on for a conflict, so the pair warns when its partner turns on', () => {
+    const model = patchedModel({
+      'pr-flow': { state: 'on', source: 'shell', held: 'The shell sets it; change it there.' },
+      'auto-merge': { state: 'off', source: 'default' },
+    });
+    const driver = new Driver(model, NORMAL, BUNDLE_CATALOG).find('auto-merge').press(' ', 's');
+    expect(viewName(driver)).toBe('confirm');
+    expect(driver.wholeText()).toContain("Get in each other's way");
+    expect(driver.wholeText()).toContain('Both merge the same pull request.');
   });
 
-  /** The conditions of a change to `email`, with the given switches waiting to turn on in the same save. */
-  const conditionsAfter = (model: PanelModel, waiting: string[]): ReturnType<typeof openConditions> => {
-    const controls = model.features.flatMap((feature) => controlsOf(feature));
-    const control = (key: string): Control => controls.find((candidate) => candidate.key === key) as Control;
-    const pending = new Map<string, PendingChange>(
-      ['feature:email', ...waiting].map((key) => [key, { control: control(key), to: 'on' as const, force: false }]),
-    );
-    return openConditions({ ...initialState(model, EMPTY_CATALOG), pending }, pending.get('feature:email') as PendingChange);
-  };
-
-  it('a feature that the project file holds off does not meet the need of another one while its change waits', () => {
-    const project = 'A project settings file sets this too, and it wins over what is saved here.';
-    const held = sample({ features: sample().features.map((feature) => (feature.id === 'channel' ? { ...feature, source: 'project', held: project } : feature)) });
-    const heldOpen = conditionsAfter(held, ['feature:channel']);
-    expect(heldOpen.some((condition) => condition.metBy !== undefined)).toBe(false);
-    expect(heldOpen.map((condition) => condition.text).join(' ')).toContain('Turn on channel first.');
-    const plain = conditionsAfter(sample(), ['feature:channel']);
-    expect(plain.find((condition) => condition.metBy !== undefined)?.metBy).toBe('Channel server');
+  it('a bundle plan leaves a core switch that the shell holds to the steps by hand, and adds no change for it', () => {
+    const model = patchedModel({ 'chat-core': { state: 'off', source: 'shell', held: 'The shell sets it; change it there.' } });
+    const driver = cursorToBundle(new Driver(model, NORMAL, BUNDLE_CATALOG), 'chat').press(' ', ' ', 'enter', 's');
+    expect(pendingKeys(driver)).not.toContain('feature:chat-core');
+    expect(flat(driver.wholeText())).toContain('Chat core: The shell sets it; change it there.');
   });
 
-  it('a setting that the shell holds off does not meet the need of a feature while its change waits', () => {
-    const setting = {
-      name: 'OMC_CHANNEL_MODE',
-      kind: 'option' as const,
-      isSet: false,
-      title: 'Channel mode',
-      summary: 'Pick a mode.',
-      control: switchView({ state: 'off', held: 'The shell sets it; change it there.' }),
-    };
-    const withSetting = (held: boolean): PanelModel =>
-      sample({
-        features: sample().features.map((feature) => {
-          if (feature.id === 'channel') return { ...feature, settings: [held ? setting : { ...setting, control: switchView({ state: 'off' }) }] };
-          if (feature.id === 'email') return { ...feature, gaps: [switchGap('Set the channel mode.', 'option:OMC_CHANNEL_MODE')] };
-          return feature;
-        }),
-      });
-    const heldOpen = conditionsAfter(withSetting(true), ['option:OMC_CHANNEL_MODE']);
-    expect(heldOpen.some((condition) => condition.metBy !== undefined)).toBe(false);
-    expect(heldOpen.map((condition) => condition.text).join(' ')).toContain('Set the channel mode.');
-    expect(conditionsAfter(withSetting(false), ['option:OMC_CHANNEL_MODE']).find((condition) => condition.metBy !== undefined)?.metBy).toBe('Channel server');
-  });
-});
-
-describe('features screen: a route of "one" against a rival that another place holds', () => {
-  it('a rival that the shell holds on still blocks the second route, when its change to off waits', () => {
-    const held = patchedModel({ 'auto-merge': { held: 'The shell sets it; change it there.' } });
-    const driver = new Driver(held, NORMAL, BUNDLE_CATALOG).find('auto-merge').press(' ', 'escape');
-    expect(pendingKeys(driver)).toEqual(['feature:auto-merge']);
-    cursorToBundle(driver, 'solo-one', 'area').press('enter', 'down', 'down', ' ');
-    expect(driver.state.message).toBe('Turn off Auto merge first; only one of these can be on.');
-    expect(pendingKeys(driver)).toEqual(['feature:auto-merge']);
+  it('a waiting change whose switch another place decides after the model is read again is dropped, and the line says so', () => {
+    const driver = new Driver(fixtureModel(), NORMAL, BUNDLE_CATALOG).find('chat-ledger').press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-ledger']);
+    driver.state = { ...driver.state, model: patchedModel({ 'chat-ledger': { held: 'The shell sets it; change it there.' } }) };
+    driver.press('down');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(driver.state.message).toBe('The waiting change of Chat ledger was dropped: The shell sets it; change it there.');
   });
 });
