@@ -74,7 +74,8 @@ function linuxProcOwnedByCurrentUser(pid: number): boolean | null {
  * platforms return unknown (never a guessed kill on command-line evidence).
  *
  * A process can fork a child after the PID list is read and exit before it is inspected, so the child is in
- * no list. A scan that meets such an exit is repeated, unless an earlier scan showed the process is unrelated.
+ * no list. A scan that meets such an exit is repeated. A repeat skips the processes that an earlier scan ruled
+ * out: it then takes so little time that a busy machine, where some process always exits, still gets an answer.
  */
 export function inspectScaleUpDescendants(
   marker: string,
@@ -114,10 +115,6 @@ function scanScaleUpDescendants(
     return { status: 'unknown', reason: 'proc_unreadable' };
   }
   let exited = false;
-  // An exit is settled once: a zombie that an earlier scan saw cannot fork again.
-  const noteExit = (pid: number): void => {
-    if (!unrelated.has(pid)) exited = true;
-  };
   const alive: number[] = [];
   // One unreadable process must not hide a descendant that is known to be alive.
   const unknown: Array<{ pid: number; reason: string }> = [];
@@ -125,7 +122,7 @@ function scanScaleUpDescendants(
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
     // The shutdown process and the scaling process itself are not descendants to wait for.
-    if (pid <= 1 || pid === process.pid || pid === operationPid) continue;
+    if (pid <= 1 || pid === process.pid || pid === operationPid || unrelated.has(pid)) continue;
     let stat: ReturnType<typeof readLinuxProcStat>;
     try {
       stat = readLinuxProcStat(pid);
@@ -135,7 +132,8 @@ function scanScaleUpDescendants(
       continue;
     }
     if (!stat || stat.state === 'Z' || stat.state === 'X') {
-      noteExit(pid);
+      exited = true;
+      // A zombie cannot fork again, so its exit is settled once.
       if (stat) unrelated.add(pid);
       continue;
     }
@@ -149,7 +147,7 @@ function scanScaleUpDescendants(
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ESRCH') {
-        noteExit(pid);
+        exited = true;
         continue;
       }
       if (olderThanOperation) {
@@ -166,15 +164,21 @@ function scanScaleUpDescendants(
         continue;
       }
       if (!recheck || recheck.state === 'Z' || recheck.state === 'X' || recheck.startTicks !== stat.startTicks) {
-        noteExit(pid);
+        exited = true;
         continue;
       }
-      if (linuxProcOwnedByCurrentUser(pid) === false) continue;
+      if (linuxProcOwnedByCurrentUser(pid) === false) {
+        unrelated.add(pid);
+        continue;
+      }
       // A non-dumpable process (for example a setuid/system daemon) has a root-owned
       // environ file that cannot belong to a normal same-user Git/hook descendant.
       try {
         const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-        if (uid !== undefined && statSync(`/proc/${pid}/environ`).uid !== uid) continue;
+        if (uid !== undefined && statSync(`/proc/${pid}/environ`).uid !== uid) {
+          unrelated.add(pid);
+          continue;
+        }
       } catch {
         // Keep the unknown answer when ownership cannot be read.
       }

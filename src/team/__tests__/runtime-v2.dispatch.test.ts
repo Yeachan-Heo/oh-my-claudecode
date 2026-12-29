@@ -2838,6 +2838,45 @@ describe('runtime v2 startup inbox dispatch', () => {
     }
   });
 
+  it('installs the Claude hook but leaves fallback watchers to the persistent owner', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-persistent-cadence-');
+    execFileSync('git', ['init'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd, stdio: 'pipe' });
+    await writeFile(join(cwd, 'README.md'), 'persistent cadence test\n', 'utf-8');
+    execFileSync('git', ['add', 'README.md'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'initial'], { cwd, stdio: 'pipe' });
+    execFileSync('git', ['checkout', '-b', 'feature-auto-merge'], { cwd, stdio: 'pipe' });
+    cadenceMocks.installCommitCadence.mockResolvedValue({ method: 'fallback-poll' });
+    const startServiceOwner = vi.fn(async () => undefined);
+    vi.resetModules();
+    vi.doMock('../runtime-owner-client.js', async (importOriginal) => ({
+      ...await importOriginal<typeof import('../runtime-owner-client.js')>(),
+      startServiceOwner,
+    }));
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Persistent cadence', description: 'Leave the watcher to the owner' }],
+        cwd,
+        autoMerge: true,
+        persistentOwner: true,
+      });
+    } finally {
+      vi.doUnmock('../runtime-owner-client.js');
+      vi.resetModules();
+    }
+
+    expect(startServiceOwner).toHaveBeenCalledTimes(1);
+    expect(cadenceMocks.installCommitCadence).toHaveBeenCalledWith(expect.objectContaining({
+      workerName: 'worker-1', agentType: 'claude', enabled: true,
+    }));
+    expect(cadenceMocks.startFallbackPoller).not.toHaveBeenCalled();
+  });
+
   it('drains auto-merge before preserving state for live worker panes on shutdown', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-auto-merge-live-pane-');
     execFileSync('git', ['init'], { cwd, stdio: 'pipe' });

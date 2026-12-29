@@ -8,6 +8,7 @@ const fault = vi.hoisted(() => ({
   statReads: 0,
   failStatAfter: 0,
   procEntries: null as string[] | null,
+  readPaths: [] as string[],
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -27,6 +28,7 @@ vi.mock('node:fs', async (importOriginal) => {
     }) as typeof realReaddirSync,
     readFileSync: ((...args: Parameters<typeof realReadFileSync>) => {
       const path = String(args[0]);
+      fault.readPaths.push(path);
       if (fault.environPid && path === `/proc/${fault.environPid}/environ`) {
         throw Object.assign(new Error('EIO: simulated environ read failure'), { code: 'EIO' });
       }
@@ -70,6 +72,7 @@ afterEach(() => {
   fault.statReads = 0;
   fault.failStatAfter = 0;
   fault.procEntries = null;
+  fault.readPaths = [];
   for (const child of children.splice(0)) {
     try {
       child.kill('SIGKILL');
@@ -107,6 +110,23 @@ describe('scale-up descendant inspection', () => {
       // process forked is not in the snapshot.
       fault.procEntries = ['2147483647'];
       expect(inspectScaleUpDescendants(marker, testStartIdentity())).toEqual({ status: 'alive', pids: [pid] });
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'does not read a process again that the scan before an exit ruled out',
+    async () => {
+      const marker = `scale-up-repeat-${process.pid}`;
+      const unrelated = spawnChild();
+      const pid = spawnChild(marker);
+      await vi.waitFor(() => {
+        expect(readFileSync(`/proc/${pid}/environ`, 'utf8')).toContain(`${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`);
+      }, { timeout: 5_000 });
+      fault.procEntries = [String(unrelated), '2147483647'];
+      fault.readPaths = [];
+
+      expect(inspectScaleUpDescendants(marker, testStartIdentity())).toEqual({ status: 'alive', pids: [pid] });
+      expect(fault.readPaths.filter(path => path === `/proc/${unrelated}/environ`)).toHaveLength(1);
     },
   );
 

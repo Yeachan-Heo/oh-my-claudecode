@@ -2244,6 +2244,8 @@ interface SpawnV2WorkerOptions {
   workerCwd?: string;
   worktreePath?: string;
   autoMerge?: boolean;
+  /** The detached owner starts the fallback watchers, so this process must not. */
+  persistentOwner?: boolean;
   /** Base branch of the team PR flow; the task instruction then carries the publication step. */
   prFlowBaseBranch?: string;
   /**
@@ -3054,7 +3056,7 @@ async function spawnV2Worker(
     };
     const cadence = await installCommitCadence(cadenceContext);
     const poller =
-      cadence.method === "fallback-poll"
+      cadence.method === "fallback-poll" && !opts.persistentOwner
         ? startFallbackPoller(opts.worktreePath, opts.workerName, opts.cwd)
         : undefined;
     registerTeamCadence(opts.teamName, cadenceContext, poller);
@@ -9748,6 +9750,7 @@ export async function startTeamV2(
           worktreePath: workerInfo.worktree_path,
           // Claude reads its hook at launch. Only the persistent owner starts fallback watchers.
           autoMerge: Boolean(config.autoMerge && (!config.persistentOwner || prepared.agentType === "claude")),
+          persistentOwner: Boolean(config.persistentOwner),
           ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
           ...(prepared.permissionRole ? { permissionRole: prepared.permissionRole } : {}),

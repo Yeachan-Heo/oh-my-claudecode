@@ -545,6 +545,9 @@ async function handleStart(args: unknown): Promise<TeamToolResponse> {
     child = spawn(process.execPath, [runtimeCliPath], {
       env: { ...process.env, OMC_JOB_ID: jobId, OMC_JOBS_DIR },
       stdio: ['pipe', 'pipe', 'pipe'],
+      // Recovery can make this runtime the team's owner. Its Git and hook children are found by its process group,
+      // so it must not share the group of this server. Windows finds them through parent links instead.
+      detached: process.platform !== 'win32',
     });
   } catch (error) {
     try {
