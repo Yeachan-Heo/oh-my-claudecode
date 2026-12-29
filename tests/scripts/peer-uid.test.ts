@@ -16,13 +16,13 @@ const CLIENT_ADDRESS = '0100007F:9C41';
 const SERVER_ADDRESS = '0100007F:11D7';
 const PEER = { remotePort: CLIENT_PORT, localPort: SERVER_PORT };
 
-// Row layout: index, local, remote, state, tx:rx, tr:tm, retransmits, uid, timeout, inode.
-function tableRow(local: string, remote: string, uid: number, index = 0): string {
-  return `${String(index).padStart(4)}: ${local} ${remote} 01 00000000:00000000 00:00000000 00000000 ${String(uid).padStart(5)}        0 12345 1 0000000000000000 100 0 0 10 0`;
+// Row layout: index, local, remote, state, tx:rx, tr:tm, retransmits, uid, timeout, inode. State 01 is ESTABLISHED.
+function tableRow(local: string, remote: string, uid: number, index = 0, state = '01'): string {
+  return `${String(index).padStart(4)}: ${local} ${remote} ${state} 00000000:00000000 00:00000000 00000000 ${String(uid).padStart(5)}        0 12345 1 0000000000000000 100 0 0 10 0`;
 }
 
 // The client socket: local is the client port, remote is the server port.
-const clientRow = (uid: number, index = 0) => tableRow(CLIENT_ADDRESS, SERVER_ADDRESS, uid, index);
+const clientRow = (uid: number, index = 0, state = '01') => tableRow(CLIENT_ADDRESS, SERVER_ADDRESS, uid, index, state);
 // The server socket of the same connection: the addresses are swapped.
 const serverRow = (uid: number, index = 0) => tableRow(SERVER_ADDRESS, CLIENT_ADDRESS, uid, index);
 
@@ -46,8 +46,8 @@ afterEach(async () => {
   }
 });
 
-async function startServer(onConnection: (socket: Socket) => void): Promise<number> {
-  const server = createServer((socket) => {
+async function startServer(onConnection: (socket: Socket) => void, options: { allowHalfOpen?: boolean } = {}): Promise<number> {
+  const server = createServer({ allowHalfOpen: options.allowHalfOpen ?? false }, (socket) => {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
     socket.on('error', () => {});
@@ -103,6 +103,14 @@ describe('peerAllowed', () => {
     expect(allowedWith(tableWith(clientRow(OWN_UID, 0), clientRow(OTHER_UID, 1)))).toBe(false);
   });
 
+  it.each(['05', '06'])('refuses a client row in state %s (FIN_WAIT2 or TIME_WAIT)', (state) => {
+    expect(allowedWith(tableWith(clientRow(OWN_UID, 0, state)))).toBe(false);
+  });
+
+  it('ignores a closed row of another owner when the live row of the connection is the only match', () => {
+    expect(allowedWith(tableWith(clientRow(OTHER_UID, 0, '06'), clientRow(OWN_UID, 1)))).toBe(true);
+  });
+
   it('refuses when the table cannot be read', () => {
     const readTable = () => {
       throw new Error('EACCES: permission denied, open /proc/net/tcp');
@@ -131,18 +139,53 @@ describe('peerAllowed', () => {
   });
 
   if (process.platform === 'linux') {
-    it('accepts 200 real loopback connections from the same user without a false refusal', async () => {
+    it('accepts 1000 real loopback connections from the same user without a false refusal', async () => {
       const port = await startServer((socket) => {
         const allowed = peerAllowed({ remotePort: socket.remotePort as number, localPort: socket.localPort as number });
         socket.end(allowed ? '1' : '0');
       });
-      for (let i = 0; i < 200; i++) {
+      for (let i = 0; i < 1000; i++) {
         const client = connect(port, '127.0.0.1');
         const answer = await readAnswer(client);
         client.destroy();
         expect(answer, `connection ${i}`).toBe('1');
       }
-    });
+    }, 60_000);
+
+    it('accepts a client that keeps its sending side open', async () => {
+      const port = await startServer((socket) => {
+        socket.once('data', () => {
+          const allowed = peerAllowed({ remotePort: socket.remotePort as number, localPort: socket.localPort as number });
+          socket.end(allowed ? '1' : '0');
+        });
+      });
+      for (let i = 0; i < 100; i++) {
+        const client = connect(port, '127.0.0.1');
+        client.write('ping');
+        const answer = await readAnswer(client);
+        client.destroy();
+        expect(answer, `connection ${i}`).toBe('1');
+      }
+    }, 60_000);
+
+    // The client sends its request and closes its sending side (FIN). The check runs after the FIN has arrived,
+    // so the client socket is already in FIN_WAIT1 or FIN_WAIT2 and the row is refused every time.
+    it('refuses a client that has closed its sending side before the check, every time', async () => {
+      const port = await startServer((socket) => {
+        socket.resume();
+        socket.on('end', () => {
+          const allowed = peerAllowed({ remotePort: socket.remotePort as number, localPort: socket.localPort as number });
+          socket.end(allowed ? '1' : '0');
+        });
+      }, { allowHalfOpen: true });
+      for (let i = 0; i < 100; i++) {
+        const client = connect(port, '127.0.0.1');
+        client.end('ping');
+        const answer = await readAnswer(client);
+        client.destroy();
+        expect(answer, `connection ${i}`).toBe('0');
+      }
+    }, 60_000);
 
     it('refuses a real loopback connection when the expected uid is not the owner', async () => {
       const otherUid = (process.getuid?.() ?? 0) + 1;

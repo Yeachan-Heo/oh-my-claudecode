@@ -134,9 +134,6 @@ describe('commands on another agent\'s pages', () => {
     const w = await standard();
     const targets = kind === 'screencast' ? ['shotA'] : ['tabA', 'frameA'];
     for (const target of targets) {
-      const own = await w.lanes.handle('A', { id: 1, method, params: build(target) });
-      expect(own.type).toBe('success');
-
       const sentBefore = w.fx.sent.length;
       const foreign = await w.lanes.handle('B', { id: 2, method, params: build(target) });
       expect(foreign.type).toBe('error');
@@ -144,6 +141,9 @@ describe('commands on another agent\'s pages', () => {
       expect(foreign.error).toBe('no such frame');
       expect(foreign.message).toBe('omc-browser: this page does not belong to this session');
       expect(w.fx.sent.length).toBe(sentBefore);
+
+      const own = await w.lanes.handle('A', { id: 1, method, params: build(target) });
+      expect(own.type).toBe('success');
     }
   });
 
@@ -316,6 +316,21 @@ describe('dialogs, downloads and replays', () => {
     expect(received(w.b, PROMPT)).toEqual([]);
   });
 
+  it('a new subscription replays the open tabs and dialogs once, even when new ones arrive live during the replay delay', async () => {
+    const w = await standard();
+    w.lanes.event(event(PROMPT, { context: 'frameA', type: 'alert', message: 'open before' }));
+    w.lanes.detach('A');
+    const again: Session = { id: 'A', events: [] };
+    w.lanes.attach('A', (message: any) => again.events.push(message));
+    await subscribe(w.lanes, 'A', [CREATED, PROMPT]);
+    // Live, before the replay timer fires: a new frame and a new dialog of tabA.
+    w.lanes.event(created('frameA2', { parent: 'tabA' }));
+    w.lanes.event(event(PROMPT, { context: 'tabA', type: 'confirm', message: 'live' }));
+    await tick();
+    expect(received(again, CREATED).sort()).toEqual(['frameA', 'frameA2', 'tabA']);
+    expect(received(again, PROMPT).sort()).toEqual(['frameA', 'tabA']);
+  });
+
   it('download events reach the owner of the page only', async () => {
     const w = await standard();
     w.lanes.event(event(DOWNLOAD, { context: 'tabB', url: 'https://x.test/f' }));
@@ -392,6 +407,22 @@ describe('the queue of create and activate', () => {
     expect(response.type).toBe('error');
     expect(w.fx.sent.some((call) => call.method === 'browsingContext.close' && call.params.context === 'lateTab')).toBe(true);
   });
+
+  it('an activate whose limit passes while getTree is still running is never sent', async () => {
+    const w = makeLanes({ queueTimeoutMs: 40 });
+    join(w.lanes, 'A');
+    await openTab(w, 'A', 'tabA');
+    await openTab(w, 'A', 'tabA2');
+    let release: (value: unknown) => void = () => {};
+    w.fx.responders['browsingContext.getTree'] = () => new Promise((resolve) => { release = resolve; });
+    const late = await w.lanes.handle('A', { id: 1, method: 'browsingContext.activate', params: { context: 'tabA' } });
+    expect(late.error).toBe('unknown error');
+    expect(late.message).toBe('omc-browser: Firefox did not finish browsingContext.activate within 0.04 s');
+    // The window holds two tabs, so without the limit this answer would lead to an activate.
+    release({ contexts: w.fx.tree });
+    await tick();
+    expect(w.fx.count('browsingContext.activate')).toBe(0);
+  });
 });
 
 describe('leaving and resetting', () => {
@@ -413,6 +444,50 @@ describe('leaving and resetting', () => {
 
     const bTree = await w.lanes.handle('B', { id: 1, method: 'browsingContext.getTree', params: {} });
     expect(bTree.result.contexts.map((info: Info) => info.context)).toEqual(['tabB']);
+  });
+
+  it('a cleanup command that never answers does not hold up the agent\'s other tabs', async () => {
+    const w = await standard();
+    w.lanes.event(created('popA', { originalOpener: 'tabA' }));
+    w.lanes.event(event(PROMPT, { context: 'frameA', type: 'alert', message: 'x' }));
+    w.fx.responders['browsingContext.stopScreencast'] = () => new Promise(() => {});
+    w.fx.responders['browsingContext.handleUserPrompt'] = () => new Promise(() => {});
+    w.fx.responders['browsingContext.close'] = (params) => (params.context === 'tabA' ? new Promise(() => {}) : {});
+    const sentBefore = w.fx.sent.length;
+    await w.lanes.dropAgent('A');
+    expect(w.fx.sent.slice(sentBefore).map((call) => call.method)).toEqual([
+      'browsingContext.stopScreencast',
+      'browsingContext.handleUserPrompt',
+      'browsingContext.close',
+      'browsingContext.close',
+    ]);
+    expect(w.fx.sent.slice(sentBefore).map((call) => call.params.context)).toEqual([undefined, 'frameA', 'tabA', 'popA']);
+    const bTree = await w.lanes.handle('B', { id: 1, method: 'browsingContext.getTree', params: {} });
+    expect(bTree.result.contexts.map((info: Info) => info.context)).toEqual(['tabB']);
+  });
+
+  it('a recording outlives its closed tab: only its own agent can stop it, with stopScreencast', async () => {
+    const w = await standard();
+    w.lanes.event(event(DESTROYED, { context: 'tabA' }));
+    const sentBefore = w.fx.sent.length;
+    const foreign = await w.lanes.handle('B', { id: 1, method: 'browsingContext.stopScreencast', params: { screencast: 'shotA' } });
+    expect(foreign.error).toBe('no such frame');
+    expect(w.fx.sent.length).toBe(sentBefore);
+
+    const own = await w.lanes.handle('A', { id: 2, method: 'browsingContext.stopScreencast', params: { screencast: 'shotA' } });
+    expect(own.type).toBe('success');
+    expect(w.fx.sent.slice(sentBefore)).toEqual([{ method: 'browsingContext.stopScreencast', params: { screencast: 'shotA' } }]);
+
+    const again = await w.lanes.handle('A', { id: 3, method: 'browsingContext.stopScreencast', params: { screencast: 'shotA' } });
+    expect(again.error).toBe('no such frame');
+  });
+
+  it('dropping an agent stops a recording whose tab is already closed', async () => {
+    const w = await standard();
+    w.lanes.event(event(DESTROYED, { context: 'tabA' }));
+    const sentBefore = w.fx.sent.length;
+    await w.lanes.dropAgent('A');
+    expect(w.fx.sent.slice(sentBefore)).toEqual([{ method: 'browsingContext.stopScreencast', params: { screencast: 'shotA' } }]);
   });
 
   it('a dropped agent tab is not a user tab, and the user tab is', async () => {

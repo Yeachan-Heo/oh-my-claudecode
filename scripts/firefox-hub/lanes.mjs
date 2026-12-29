@@ -94,7 +94,7 @@ export class Lanes {
   #created = new Map(); // context -> contextCreated params
   #prompts = new Map(); // context -> open userPromptOpened params
   #startup = new Set(); // blank tab that the launch opened
-  #screencasts = new Map(); // screencast id -> { agent, context }
+  #screencasts = new Map(); // screencast id -> the agent that started it
   #queue = []; // create and activate jobs waiting for their turn
   #current = null; // the job that Firefox is working on
 
@@ -167,8 +167,8 @@ export class Lanes {
     this.#queue = this.#queue.filter((entry) => entry.agent !== agent);
     for (const entry of dropped) this.#reject(entry, sessionClosed());
     this.#agents.delete(agent);
-    for (const [screencast, shot] of [...this.#screencasts]) {
-      if (shot.agent !== agent) continue;
+    for (const [screencast, owner] of [...this.#screencasts]) {
+      if (owner !== agent) continue;
       this.#screencasts.delete(screencast);
       await this.#quiet('browsingContext.stopScreencast', { screencast });
     }
@@ -291,8 +291,10 @@ export class Lanes {
   }
 
   #activate(agent, params) {
-    return this.#enqueue(agent, 'browsingContext.activate', async () => {
+    return this.#enqueue(agent, 'browsingContext.activate', async (entry) => {
       const tree = await this.#call('browsingContext.getTree', { maxDepth: 0 });
+      // The limit may have passed while Firefox answered; the agent already has its error, so nothing is sent.
+      if (entry.done) return {};
       const contexts = tree?.contexts ?? [];
       const info = contexts.find((c) => c.context === params.context);
       const window = info?.clientWindow;
@@ -310,12 +312,12 @@ export class Lanes {
       await this.#quiet('browsingContext.stopScreencast', { screencast });
       throw sessionClosed();
     }
-    this.#screencasts.set(screencast, { agent, context: params.context });
+    this.#screencasts.set(screencast, agent);
     return result;
   }
 
   async #stopScreencast(agent, params) {
-    if (this.#screencasts.get(params.screencast)?.agent !== agent) throw noSuchFrame();
+    if (this.#screencasts.get(params.screencast) !== agent) throw noSuchFrame();
     const result = await this.#call('browsingContext.stopScreencast', { ...params });
     this.#screencasts.delete(params.screencast);
     return result;
@@ -344,7 +346,7 @@ export class Lanes {
       for (const context of params.contexts) this.#requireOwned(agent, context);
       contexts = new Set(params.contexts);
     }
-    const sub = { id: randomUUID(), events: new Set(events), contexts };
+    const sub = { id: randomUUID(), events: new Set(events), contexts, pending: this.#openFor(agent, events, contexts) };
     this.#record(agent).subs.push(sub);
     setTimeout(() => this.#replay(agent, sub), this.#replayDelayMs);
     return { subscription: sub.id };
@@ -397,33 +399,39 @@ export class Lanes {
   #deliver(agent, method, context, params) {
     const rec = this.#agents.get(agent);
     if (!rec?.emit) return;
-    if (!rec.subs.some((sub) => wants(sub, method, context))) return;
+    const subs = rec.subs.filter((sub) => wants(sub, method, context));
+    if (subs.length === 0) return;
+    for (const sub of subs) sub.pending.get(method)?.delete(context);
     rec.emit({ type: 'event', method, params });
   }
 
-  // Sends the events a new subscription has missed: its agent's tabs and frames, parents first, then open dialogs.
+  // The tabs and dialogs that a new subscription has to receive: the agent's open ones at this moment.
+  #openFor(agent, events, contexts) {
+    const mine = (context) => this.#owner(context) === agent && (contexts === null || contexts.has(context));
+    const pending = new Map();
+    if (events.includes(CONTEXT_CREATED)) pending.set(CONTEXT_CREATED, new Set([...this.#created.keys()].filter(mine)));
+    if (events.includes(PROMPT_OPENED)) pending.set(PROMPT_OPENED, new Set([...this.#prompts.keys()].filter(mine)));
+    return pending;
+  }
+
+  // Sends the open tabs and frames that a new subscription has not received live, parents first, then open dialogs.
   #replay(agent, sub) {
     const rec = this.#agents.get(agent);
     if (!rec?.emit || !rec.subs.includes(sub)) return;
     const emit = rec.emit;
-    const owned = [...new Set([...this.#parent.keys(), ...this.#owners.keys()])]
-      .filter((context) => this.#owner(context) === agent && (sub.contexts === null || sub.contexts.has(context)))
-      .sort((a, b) => this.#depth(a) - this.#depth(b));
-    if (sub.events.has(CONTEXT_CREATED)) {
-      for (const context of owned) {
-        const params = this.#created.get(context);
-        if (params) emit({ type: 'event', method: CONTEXT_CREATED, params });
-      }
-    }
-    if (sub.events.has(PROMPT_OPENED)) {
-      for (const context of owned) {
-        const params = this.#prompts.get(context);
-        if (params) emit({ type: 'event', method: PROMPT_OPENED, params });
+    for (const method of [CONTEXT_CREATED, PROMPT_OPENED]) {
+      const open = sub.pending.get(method);
+      if (!open) continue;
+      const contexts = [...open].sort((a, b) => this.#depth(a) - this.#depth(b));
+      for (const context of contexts) {
+        const params = method === CONTEXT_CREATED ? this.#created.get(context) : this.#prompts.get(context);
+        if (params && this.#owner(context) === agent) emit({ type: 'event', method, params });
       }
     }
   }
 
   // Forgets a context and its frames. Used after contextDestroyed has been sent to the owner.
+  // Recordings stay with their agent until stopScreencast or dropAgent.
   #forget(context) {
     const dead = new Set([context]);
     let grew;
@@ -442,9 +450,6 @@ export class Lanes {
       this.#created.delete(id);
       this.#prompts.delete(id);
       this.#startup.delete(id);
-    }
-    for (const [screencast, shot] of [...this.#screencasts]) {
-      if (dead.has(shot.context)) this.#screencasts.delete(screencast);
     }
   }
 
@@ -531,7 +536,7 @@ export class Lanes {
   #run(entry) {
     let pending;
     try {
-      pending = Promise.resolve(entry.job());
+      pending = Promise.resolve(entry.job(entry));
     } catch (error) {
       pending = Promise.reject(error);
     }
@@ -569,12 +574,19 @@ export class Lanes {
     entry.reject(error);
   }
 
+  // A cleanup command with the same limit as the queued jobs. If Firefox does not answer in time, the caller goes on.
   async #quiet(method, params) {
     if (method === 'browsingContext.close' && typeof params?.context !== 'string') return;
+    let timer;
+    const limit = new Promise((resolve) => {
+      timer = setTimeout(resolve, this.#queueTimeoutMs);
+    });
     try {
-      await this.#call(method, params);
+      await Promise.race([this.#call(method, params), limit]);
     } catch {
       // The context or recording is already gone.
+    } finally {
+      clearTimeout(timer);
     }
   }
 }
