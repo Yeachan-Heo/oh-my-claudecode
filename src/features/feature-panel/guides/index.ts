@@ -25,6 +25,7 @@ import { guide as safety3 } from './safety-3.js';
 import { guide as sessions1 } from './sessions-1.js';
 import { guide as sessions2 } from './sessions-2.js';
 import { guide as teams1 } from './teams-1.js';
+import { guide as teams2 } from './teams-2.js';
 
 /** Every guide file of the panel, in the order they are listed. */
 export const guides: readonly GuideFile[] = [
@@ -54,4 +55,5 @@ export const guides: readonly GuideFile[] = [
   sessions1,
   sessions2,
   teams1,
+  teams2,
 ];
