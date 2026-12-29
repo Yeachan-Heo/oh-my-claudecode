@@ -4576,16 +4576,20 @@ function claudeMemoryDirectories() {
 }
 
 // acp_run (the MCP tool of the acp group) runs an external agent with that agent's own permissions. It is refused in plan
-// mode, and for an agent type whose definition disallows both Write and Edit, so such an agent cannot write through ACP.
+// mode, for an agent type whose definition disallows both Write and Edit, and for an agent type whose definition cannot be read, so
+// such an agent cannot write through ACP.
 const ACP_RUN_TOOL_RE = /(?:^|__)acp_run$/;
 
+// The disallowedTools of an agent type: [] when it has no definition file, null when the definition exists but its frontmatter cannot be
+// read (a FIFO, an unreadable file, or a header that does not close within FRONTMATTER_READ_LIMIT). readAgentFrontmatter reads only a
+// regular file, so a FIFO in place of the definition cannot block the hook.
 function agentDisallowedTools(subagentType) {
   const agentType = String(subagentType ?? '').trim().replace(/^oh-my-claudecode:/, '');
   if (!/^[a-zA-Z0-9_-]+$/.test(agentType)) return [];
   const agentFile = getPluginAgentDirs().map((dir) => join(dir, `${agentType}.md`)).find((file) => existsSync(file));
   if (!agentFile) return [];
-  // readAgentFrontmatter reads only a regular file, so a FIFO in place of the definition cannot block the hook.
-  const frontmatter = readAgentFrontmatter(agentFile) ?? '';
+  const frontmatter = readAgentFrontmatter(agentFile);
+  if (frontmatter === null) return null;
   const line = /^disallowedTools:[ \t]*(.*)$/m.exec(frontmatter)?.[1] ?? '';
   return line.split(',').map((name) => name.trim()).filter(Boolean);
 }
@@ -4664,9 +4668,12 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
   if (data?.permission_mode === 'plan') {
     reason = 'plan mode';
   } else {
-    const disallowed = agentDisallowedTools(data?.agent_type ?? data?.agentType);
-    if (disallowed.includes('Write') && disallowed.includes('Edit')) {
-      reason = `agent type "${data.agent_type ?? data.agentType}" disallows Write and Edit`;
+    const agentType = data?.agent_type ?? data?.agentType;
+    const disallowed = agentDisallowedTools(agentType);
+    if (disallowed === null) {
+      reason = `the definition of agent type "${agentType}" could not be read`;
+    } else if (disallowed.includes('Write') && disallowed.includes('Edit')) {
+      reason = `agent type "${agentType}" disallows Write and Edit`;
     }
   }
   if (!reason) return null;

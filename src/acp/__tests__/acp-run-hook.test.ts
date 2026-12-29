@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
@@ -96,6 +96,46 @@ describe('PreToolUse guard for acp_run', () => {
     );
 
     expect(output?.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('denies acp_run for an agent definition whose header closes past the read limit', () => {
+    const pluginRoot = join(tmp, 'plugin-long-header');
+    mkdirSync(join(pluginRoot, 'agents'), { recursive: true });
+    writeFileSync(
+      join(pluginRoot, 'agents', 'acp-long-writer.md'),
+      ['---', 'name: acp-long-writer', `description: ${'x'.repeat(70 * 1024)}`, 'disallowedTools: Write, Edit', '---', 'Body text.', ''].join('\n'),
+    );
+    const output = runHook(
+      { tool_name: ACP_RUN, tool_input: { agent: 'claude', task: 'x' }, permission_mode: 'default', agent_type: 'acp-long-writer' },
+      { ...ACP_ON, CLAUDE_PLUGIN_ROOT: pluginRoot },
+    );
+
+    expect(output?.hookSpecificOutput?.permissionDecision).toBe('deny');
+    expect(output?.hookSpecificOutput?.permissionDecisionReason).toContain('could not be read');
+  });
+
+  // runHook has a 60 s spawn timeout: a hook that blocks on the FIFO is killed there and the status check fails.
+  it.skipIf(process.platform === 'win32')('denies acp_run without hanging for an agent definition that is a FIFO', () => {
+    const pluginRoot = join(tmp, 'plugin-fifo');
+    mkdirSync(join(pluginRoot, 'agents'), { recursive: true });
+    execFileSync('mkfifo', [join(pluginRoot, 'agents', 'acp-fifo.md')]);
+    const output = runHook(
+      { tool_name: ACP_RUN, tool_input: { agent: 'claude', task: 'x' }, permission_mode: 'default', agent_type: 'acp-fifo' },
+      { ...ACP_ON, CLAUDE_PLUGIN_ROOT: pluginRoot },
+    );
+
+    expect(output?.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('allows acp_run for an agent type with no definition file', () => {
+    const pluginRoot = join(tmp, 'plugin-no-definition');
+    mkdirSync(join(pluginRoot, 'agents'), { recursive: true });
+    const output = runHook(
+      { tool_name: ACP_RUN, tool_input: { agent: 'claude', task: 'x' }, permission_mode: 'default', agent_type: 'acp-no-definition' },
+      { ...ACP_ON, CLAUDE_PLUGIN_ROOT: pluginRoot },
+    );
+
+    expect(output?.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
   it('allows acp_run outside plan mode for an agent type that may write', () => {
