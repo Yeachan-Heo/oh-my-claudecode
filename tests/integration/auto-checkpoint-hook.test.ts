@@ -589,7 +589,8 @@ exec '${realGit}' "$@"
 
       // A filter in the program's repository does not take the point of the session's repository.
       writeFileSync(join(other, 'a.txt'), 'more other work\n');
-      const inThird = { ...call, cwd: other, toolName: 'mcp__t__acp_run', input: { cwd: third } };
+      // A second session: the pause of the first one is kept in its own file, so this session is not held by it.
+      const inThird = { ...call, sessionId: 's2', cwd: other, toolName: 'mcp__t__acp_run', input: { cwd: third } };
       expect(await saveWork(inThird)).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
       expect([count(third), count(other)]).toEqual([0, 1]);
       expect(await saveWork(inThird)).toBeUndefined();
