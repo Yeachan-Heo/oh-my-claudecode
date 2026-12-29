@@ -132,11 +132,17 @@ interface WithdrawnRecord {
   base?: string;
 }
 
+/** Published tips that hold a worker back, and the leader commit a worker that drops them can start again from. */
+interface LostDeliveries {
+  tips: string[];
+  base: string;
+}
+
 interface PersistedState {
   lastShas: Record<string, string>;
   baseShas?: Record<string, string>;
   withdrawnShas?: { instanceId?: string; leaderBranch: string; workers: Record<string, WithdrawnRecord | string> };
-  lostDeliveries?: { instanceId?: string; leaderBranch: string; workers: Record<string, string[]> };
+  lostDeliveries?: { instanceId?: string; leaderBranch: string; workers: Record<string, LostDeliveries> };
   service?: { generation: number; attemptId: string; instanceId?: string };
   pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
 }
@@ -626,6 +632,19 @@ function isLeaderCommandPath(value: string): boolean {
     && !/[$`*?\[\]{}()<>&;|=]/.test(value);
 }
 
+/** The file names an operand may carry inside one word: `--file=x`, `if=x`, `-fx`, `-nfx` and `-vname=x`. */
+function attachedOperands(word: string): string[] {
+  const named = /^(?:--|-[A-Za-z])?[A-Za-z_][\w-]*=([\s\S]+)$/.exec(word);
+  const operands = named ? [named[1]!] : [];
+  // Where the letters of short options end depends on the program, so each end is tried. A name without a separator or
+  // a dot is taken as more letters.
+  for (let end = 2; /^-[A-Za-z0-9]+$/.test(word.slice(0, end)) && end < word.length; end += 1) {
+    const operand = word.slice(end);
+    if (hasPathSeparator(operand) || operand.includes('.')) operands.push(operand);
+  }
+  return operands;
+}
+
 /** False too for text that cannot name a file, such as an inline script longer than a file name may be. */
 function isExistingFile(path: string): boolean {
   try {
@@ -903,9 +922,14 @@ function commandMentionsLeaderPath(
     if (!started) return;
     if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData, variables)) opensPath = true;
     // A bare word is a file only as an operand or a redirection (`python3 filter.py`): as the program it is looked up in PATH.
-    const namesFile = hasPathSeparator(word)
-      || ((inputRedirection || program !== undefined) && isExistingFile(join(cwd, word)));
-    const leaderPath = isLeaderCommandPath(word) && namesFile && absoluteLeaderTreePath(cwd, word, incomingTree) !== undefined;
+    const isOperand = inputRedirection || program !== undefined;
+    const namesLeaderPath = (name: string): boolean => isLeaderCommandPath(name)
+      && (hasPathSeparator(name) || (isOperand && isExistingFile(join(cwd, name))))
+      && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined;
+    const leaderPath = namesLeaderPath(word);
+    // The shell itself uses an assignment, and test takes each argument as a whole.
+    const attachedPath = !inputRedirection && program !== undefined && !['export', 'readonly', 'test', '['].includes(program)
+      && attachedOperands(word).some(namesLeaderPath);
     if (inputRedirection) {
       // The shell opens an input redirection, whatever the program is.
       if (leaderPath) opensPath = true;
@@ -917,7 +941,7 @@ function commandMentionsLeaderPath(
     } else if (program === 'test' || program === '[') {
       testArguments.push({ word, leaderPath });
     }
-    if (leaderPath) mentionsPath = true;
+    if (leaderPath || attachedPath) mentionsPath = true;
     word = '';
     started = false;
   };
@@ -2318,7 +2342,7 @@ export async function startMergeOrchestrator(
   const withdrawnTips = new Map<string, WithdrawnRecord>();
   // Published tips in a worker's history that its base may not cover: the sides of a delivery the leader lost, and what a
   // rewritten branch kept of its own publication. One base cannot cover two unrelated tips.
-  const lostDeliveries = new Map<string, string[]>();
+  const lostDeliveries = new Map<string, LostDeliveries>();
   if (existsSync(persistedPath)) {
     try {
       const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
@@ -2368,9 +2392,11 @@ export async function startMergeOrchestrator(
       }
       const lost = saved.lostDeliveries;
       if (lost?.leaderBranch === leaderBranchName && lost.instanceId === config.instanceId) {
-        for (const [name, tips] of Object.entries(lost.workers ?? {})) {
-          if (Array.isArray(tips) && tips.length > 0
-            && tips.every(sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha))) lostDeliveries.set(name, tips);
+        for (const [name, record] of Object.entries(lost.workers ?? {})) {
+          if (Array.isArray(record?.tips) && record.tips.length > 0
+            && [record.base, ...record.tips].every(sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha))) {
+            lostDeliveries.set(name, { tips: record.tips, base: record.base });
+          }
         }
       }
     } catch {
@@ -2510,11 +2536,12 @@ export async function startMergeOrchestrator(
     return sharedTips(part, workerSha).some((sha) => !isAncestor(sha, leaderSha));
   }
 
-  function rememberLostParts(workerName: string, parts: string[]): void {
-    const known = lostDeliveries.get(workerName) ?? [];
+  /** `base` is a leader commit without these parts. A worker that drops them can start again from it or from a later one. */
+  function rememberLostParts(workerName: string, parts: string[], base: string): void {
+    const known = lostDeliveries.get(workerName)?.tips ?? [];
     const added = parts.filter((sha) => !known.includes(sha));
     if (!added.length) return;
-    lostDeliveries.set(workerName, [...known, ...added]);
+    lostDeliveries.set(workerName, { tips: [...known, ...added], base });
     persistState();
   }
 
@@ -2522,7 +2549,16 @@ export async function startMergeOrchestrator(
   // They are forgotten only once the leader has the whole worker branch: a restart can bring an older base back.
   // Throws when Git cannot tell.
   function lostDeliveryBlocks(entry: WorkerEntry, tips: WorkerTips): boolean {
-    return (lostDeliveries.get(entry.workerName) ?? []).some((part) => holdsLostPart(part, tips.workerSha, tips.leaderSha));
+    return (lostDeliveries.get(entry.workerName)?.tips ?? [])
+      .some((part) => holdsLostPart(part, tips.workerSha, tips.leaderSha));
+  }
+
+  // A worker that dropped a lost delivery, for example with a reset and new commits between two polls, also dropped the
+  // base that delivery gave it. It gets a common base with the leader that is not older than the loss.
+  function baseAfterDroppedDelivery(entry: WorkerEntry, tips: WorkerTips): string | undefined {
+    const lost = lostDeliveries.get(entry.workerName);
+    if (!lost || !entry.baseSha || isAncestor(entry.baseSha, tips.workerSha)) return undefined;
+    return sharedTips(tips.workerSha, tips.leaderSha).find((sha) => sha === tips.leaderSha || isAncestor(lost.base, sha));
   }
 
   // A receiver can already hold a publication, for example when a post-merge hook rebased it. Its baseline moves to what it
@@ -2531,7 +2567,9 @@ export async function startMergeOrchestrator(
   function adoptDelivery(entry: WorkerEntry, receiverSha: string, delivery: WorkerTips, leaderSha: string): boolean {
     // A hook may amend the merge, so the delivery is recognized by both histories it joins, not by its own SHA.
     const parts = [delivery.leaderSha, delivery.workerSha];
-    rememberLostParts(entry.workerName, parts.filter((sha) => holdsLostPart(sha, receiverSha, leaderSha)));
+    // The delivery can replace a base that covers other published work, so that base is remembered with it.
+    const published = [...parts, ...[entry.baseSha, workerBaseShas.get(entry.workerName)].filter((sha) => sha !== undefined)];
+    rememberLostParts(entry.workerName, published.filter((sha) => holdsLostPart(sha, receiverSha, leaderSha)), leaderSha);
     if (withdrawnTips.has(entry.workerName)) return false;
     const own = pendingPublicationStatus(entry);
     if (own === 'unreadable') throw new Error(`Could not verify the publication of ${entry.workerName}`);
@@ -2838,6 +2876,11 @@ export async function startMergeOrchestrator(
       setWorkerBase(entry, baseSha);
       return 'eligible';
     }
+    const newBase = baseAfterDroppedDelivery(entry, tips);
+    if (newBase) {
+      setWorkerBase(entry, newBase);
+      return 'eligible';
+    }
     return 'unknown';
   }
 
@@ -3141,7 +3184,7 @@ export async function startMergeOrchestrator(
    */
   function retainedPublication(entry: WorkerEntry, tips: WorkerTips, liveWorkerSha: string): string | undefined {
     const shared = sharedTips(tips.workerSha, liveWorkerSha);
-    rememberLostParts(entry.workerName, shared);
+    rememberLostParts(entry.workerName, shared, tips.leaderSha);
     return shared.find(sha => !isAncestor(sha, tips.leaderSha)) ?? shared[0];
   }
 

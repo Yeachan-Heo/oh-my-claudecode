@@ -77,15 +77,31 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     expect(ancestryStatus(receiverSha)).toBe(0);
   }, 30_000);
 
-  it('publishes receiver work once the receiver drops both sides', async () => {
+  it.each([
+    ['with a poll in between', true, false, false],
+    ['between two polls', false, false, false],
+    ['while the leader moves on', false, true, false],
+    ['before a restart', false, false, true],
+  ])('publishes receiver work once the receiver drops both sides: %s', async (_name, polled, leaderMoves, again) => {
+    const { repoRoot } = config;
     const { sender, receiver, base, receiverSha } = await removeBothSidesAfterCrash();
-    const handle = await start();
+    let handle = await start();
     await handle.registerWorker(receiver.name, base);
     await handle.registerWorker(sender.name, base);
     for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
     git(receiver.worktreePath, 'reset', '--hard', base);
-    await handle.pollOnce();
+    if (polled) await handle.pollOnce();
     git(receiver.worktreePath, 'cherry-pick', receiverSha);
+    if (leaderMoves) {
+      writeFileSync(join(repoRoot, 'later.txt'), 'later\n');
+      git(repoRoot, 'add', 'later.txt');
+      git(repoRoot, 'commit', '-m', 'later leader work');
+    }
+    if (again) {
+      await drain(handle);
+      handle = await start();
+      await handle.registerWorker(receiver.name, base);
+    }
     const kept = fixture.getBranchSha(receiver.branch);
     for (let poll = 0; poll < 4; poll += 1) await handle.pollOnce();
 
