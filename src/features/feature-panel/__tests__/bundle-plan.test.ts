@@ -1,0 +1,887 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getUserConfigPath } from '../../../utils/paths.js';
+import { ADAPTERS } from '../adapters/index.js';
+import { bundleView, conflictsAfter, planBundle } from '../bundle-plan.js';
+import { catalog as repoCatalog } from '../catalog.js';
+import { applyChangesWith, defaultDeps, loadBundlePanelWith, loadPanelWith, type PanelDeps } from '../panel.js';
+import type { AdapterName, BundleEntry, Catalog, FeatureAdapter, FeatureConflict, PanelModel } from '../types.js';
+import type { BundlePlan } from '../bundle-plan.js';
+
+// Cases for the bundle state and for the enable and disable plans, run against the real registry.
+
+const SESSION_NOTE = 'This session still holds an earlier value; start a new session. If your shell sets it, change it there.';
+const HELD_PROJECT = '.claude/settings.json sets it; change it there.';
+
+let root: string;
+let config: string;
+let project: string;
+let home: string;
+let bin: string;
+let xdg: string;
+let savedConfig: string | undefined;
+let savedXdg: string | undefined;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-bundle-plan-'));
+  config = join(root, 'claude');
+  project = join(root, 'project');
+  home = join(root, 'home');
+  bin = join(root, 'bin');
+  xdg = join(root, 'xdg');
+  for (const dir of [config, project, home, bin, xdg]) mkdirSync(dir, { recursive: true });
+  // Fake programs on PATH, so that `program` needs are met and the plans do not depend on the machine.
+  for (const name of ['claude', 'tmux', 'git', 'gh']) writeFileSync(join(bin, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  savedConfig = process.env.CLAUDE_CONFIG_DIR;
+  savedXdg = process.env.XDG_CONFIG_HOME;
+  process.env.CLAUDE_CONFIG_DIR = config;
+  process.env.XDG_CONFIG_HOME = xdg;
+});
+
+afterEach(() => {
+  if (savedConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+  else process.env.CLAUDE_CONFIG_DIR = savedConfig;
+  if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = savedXdg;
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** The deps of a panel read: the shell values, the user settings and the project settings of this sandbox. */
+function depsWith(
+  shell: Record<string, string> = {},
+  user: Record<string, string> = {},
+  projectEnv?: Record<string, string>,
+  adapters: Record<AdapterName, FeatureAdapter> = ADAPTERS,
+): PanelDeps {
+  writeFileSync(join(config, 'settings.json'), JSON.stringify({ env: user }));
+  if (projectEnv !== undefined) {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: projectEnv }));
+  }
+  return { ...defaultDeps(), env: { PATH: bin, ...shell }, cwd: project, home, adapters };
+}
+
+function userEnv(): Record<string, string> {
+  return JSON.parse(readFileSync(join(config, 'settings.json'), 'utf8')).env;
+}
+
+function titleOf(model: PanelModel, id: string): string {
+  const view = model.features.find((candidate) => candidate.id === id);
+  if (view === undefined) throw new Error(`no view for ${id}`);
+  return view.title;
+}
+
+function viewOf(model: PanelModel, id: string) {
+  const view = model.features.find((candidate) => candidate.id === id);
+  if (view === undefined) throw new Error(`no view for ${id}`);
+  return view;
+}
+
+const EMPTY_GUIDES = { bundles: {}, features: {}, options: {} };
+
+function bundleOf(id: string, over: Partial<BundleEntry> = {}): BundleEntry {
+  return { id, group: 'messages', title: id, summary: 'x', core: [], choices: [], addons: [], uses: [], skills: [], ...over };
+}
+
+function catalogOf(bundles: BundleEntry[], conflicts: FeatureConflict[] = []): Catalog {
+  return { bundles, standalone: [], conflicts, guides: EMPTY_GUIDES };
+}
+
+function leftIds(plan: BundlePlan): string[] {
+  return plan.left.map((item) => item.id);
+}
+
+function changeIds(plan: BundlePlan): string[] {
+  return plan.changes.map((change) => ('feature' in change.target ? change.target.feature : `option:${change.target.option}`));
+}
+
+const CHAT = repoCatalog;
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Place values (ok, hand, custom, off), seen through places, byHand and the state
+
+describe('place value', () => {
+  it('ok: an on core feature, an on route and an on part each count as a place that is on', () => {
+    const core = bundleOf('core', { core: [{ feature: 'runtime-v2' }] });
+    const route = bundleOf('route', { choices: [{ id: 'r', title: 'Route', pick: 'any', of: [{ feature: 'telegram' }] }] });
+    const part = bundleOf('part', { choices: [{ id: 'p', title: 'Part', pick: 'all', of: [{ feature: 'restricted-surface' }] }] });
+    const d = depsWith({}, { OMC_TELEGRAM: '1', OMC_RESTRICTED_SURFACE: '1' });
+    const model = loadPanelWith(d);
+    expect(bundleView(model, catalogOf([core, route, part]), 'core').places).toEqual({ on: 1, total: 1 });
+    expect(bundleView(model, catalogOf([core, route, part]), 'route').places).toEqual({ on: 1, total: 1 });
+    expect(bundleView(model, catalogOf([core, route, part]), 'part').places).toEqual({ on: 1, total: 1 });
+  });
+
+  it('hand: a core feature, a route and all parts that only the user switches by hand', () => {
+    const core = bundleOf('core', { core: [{ feature: 'provider-workers' }] });
+    const route = bundleOf('route', { choices: [{ id: 'r', title: 'Route', pick: 'any', of: [{ feature: 'provider-workers' }] }] });
+    const part = bundleOf('part', {
+      choices: [{ id: 'p', title: 'Part', pick: 'all', of: [{ feature: 'provider-workers' }, { feature: 'channel-inbox' }] }],
+    });
+    const model = loadPanelWith(depsWith());
+    const cat = catalogOf([core, route, part]);
+    expect(bundleView(model, cat, 'core').byHand).toBe(1);
+    expect(bundleView(model, cat, 'route').byHand).toBe(1);
+    expect(bundleView(model, cat, 'part').byHand).toBe(1);
+  });
+
+  it('custom: a value the panel does not know gives setup for a core feature, a route and a part', () => {
+    const core = bundleOf('core', { core: [{ feature: 'telegram' }] });
+    const route = bundleOf('route', { choices: [{ id: 'r', title: 'Route', pick: 'any', of: [{ feature: 'telegram' }] }] });
+    const part = bundleOf('part', { choices: [{ id: 'p', title: 'Part', pick: 'all', of: [{ feature: 'telegram' }] }] });
+    const model = loadPanelWith(depsWith({}, { OMC_TELEGRAM: 'maybe' }));
+    const cat = catalogOf([core, route, part]);
+    for (const id of ['core', 'route', 'part']) {
+      expect(bundleView(model, cat, id).state).toBe('setup');
+      expect(bundleView(model, cat, id).places.on).toBe(0);
+    }
+  });
+
+  it('off: a place that is off, a depends feature included, is not on and not by hand', () => {
+    const core = bundleOf('core', { core: [{ feature: 'notify' }] });
+    const model = loadPanelWith(depsWith());
+    const view = bundleView(model, catalogOf([core]), 'core');
+    expect(view.state).toBe('off');
+    expect(view.places).toEqual({ on: 0, total: 1 });
+    expect(view.byHand).toBe(0);
+  });
+});
+
+describe('bundle state', () => {
+  it('hand: every core and choice place is by hand', () => {
+    const b = bundleOf('hand', { core: [{ feature: 'provider-workers' }] });
+    expect(bundleView(loadPanelWith(depsWith()), catalogOf([b]), 'hand').state).toBe('hand');
+  });
+
+  it('off: no core or choice place is on or custom', () => {
+    const b = bundleOf('off', { core: [{ feature: 'telegram' }] });
+    expect(bundleView(loadPanelWith(depsWith()), catalogOf([b]), 'off').state).toBe('off');
+  });
+
+  it('partly: a place is off while another is on', () => {
+    const view = bundleView(loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1' })), CHAT, 'chat-notifications');
+    expect(view.state).toBe('partly');
+    expect(view.places).toEqual({ on: 1, total: 2 });
+  });
+
+  it('setup: two routes of one one-choice are on', () => {
+    const b = bundleOf('pair', {
+      choices: [{ id: 'd', title: 'Delivery', pick: 'one', of: [{ feature: 'team-pr-flow' }, { feature: 'teams-auto-merge' }] }],
+    });
+    const view = bundleView(loadPanelWith(depsWith({}, { OMC_TEAM_PR_FLOW: '1', OMC_TEAMS_AUTO_MERGE: '1' })), catalogOf([b]), 'pair');
+    expect(view.state).toBe('setup');
+    expect(view.notes).toContain('Only one of these can be on.');
+  });
+
+  it('on: every place is on and nothing is missing', () => {
+    const b = bundleOf('on', { core: [{ feature: 'runtime-v2' }] });
+    expect(bundleView(loadPanelWith(depsWith()), catalogOf([b]), 'on').state).toBe('on');
+  });
+});
+
+describe('bundle state examples', () => {
+  it('chat notifications, nothing set: off, 0 of 2 places', () => {
+    const view = bundleView(loadPanelWith(depsWith()), CHAT, 'chat-notifications');
+    expect(view.state).toBe('off');
+    expect(view.places).toEqual({ on: 0, total: 2 });
+  });
+
+  it('chat notifications, notify depends and Telegram on: partly, 1 of 2', () => {
+    const view = bundleView(loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1' })), CHAT, 'chat-notifications');
+    expect(view.state).toBe('partly');
+    expect(view.places).toEqual({ on: 1, total: 2 });
+  });
+
+  it('chat notifications, both on, no token: setup', () => {
+    const view = bundleView(loadPanelWith(depsWith({}, { OMC_NOTIFY: '1', OMC_TELEGRAM: '1' })), CHAT, 'chat-notifications');
+    expect(view.state).toBe('setup');
+  });
+
+  it('chat notifications, both on, token set, add-ons off: on, 0 of 9 add-ons', () => {
+    const shell = { OMC_TELEGRAM_BOT_TOKEN: 'token', OMC_TELEGRAM_CHAT_ID: 'chat' };
+    const view = bundleView(loadPanelWith(depsWith(shell, { OMC_NOTIFY: '1', OMC_TELEGRAM: '1' })), CHAT, 'chat-notifications');
+    expect(view.state).toBe('on');
+    expect(view.counter).toEqual({ kind: 'add-ons', on: 0, total: 9 });
+  });
+
+  it('a core made only of features the user switches by hand: hand', () => {
+    const b = bundleOf('manual', { core: [{ feature: 'provider-workers' }] });
+    expect(bundleView(loadPanelWith(depsWith()), catalogOf([b]), 'manual').state).toBe('hand');
+  });
+
+  it('session channel: channel on, three routes by hand: on, 1 by hand, not checked', () => {
+    const b = bundleOf('session-channel', {
+      core: [{ feature: 'channel' }],
+      choices: [
+        {
+          id: 'sources',
+          title: 'Sources',
+          pick: 'any',
+          of: [{ feature: 'channel-inbox' }, { feature: 'channel-homeassistant' }, { feature: 'channel-msgraph' }],
+        },
+      ],
+    });
+    const view = bundleView(loadPanelWith(depsWith({}, { OMC_CHANNEL: '1' })), catalogOf([b]), 'session-channel');
+    expect(view.state).toBe('on');
+    expect(view.byHand).toBe(1);
+  });
+
+  it('write checks, all off: off, 0 of 4 parts', () => {
+    const view = bundleView(loadPanelWith(depsWith()), catalogOf([WRITE_CHECKS]), 'write-checks');
+    expect(view.state).toBe('off');
+    expect(view.counter).toEqual({ kind: 'parts', on: 0, total: 4 });
+  });
+
+  it('write checks, only security-patterns on: on, 1 of 4 parts', () => {
+    const view = bundleView(loadPanelWith(depsWith({}, { OMC_SECURITY_PATTERNS: 'block' })), catalogOf([WRITE_CHECKS]), 'write-checks');
+    expect(view.state).toBe('on');
+    expect(view.counter).toEqual({ kind: 'parts', on: 1, total: 4 });
+  });
+
+  it('team delivery, both routes on: setup, with the one-only note', () => {
+    const b = bundleOf('team-delivery', {
+      choices: [{ id: 'delivery', title: 'Delivery', pick: 'one', of: [{ feature: 'team-pr-flow' }, { feature: 'teams-auto-merge' }] }],
+    });
+    const view = bundleView(loadPanelWith(depsWith({}, { OMC_TEAM_PR_FLOW: '1', OMC_TEAMS_AUTO_MERGE: '1' })), catalogOf([b]), 'team-delivery');
+    expect(view.state).toBe('setup');
+    expect(view.notes).toEqual(['Only one of these can be on.']);
+  });
+});
+
+describe('BundleView fields', () => {
+  it('places: counts the core, the choices and the uses', () => {
+    const b = bundleOf('places', {
+      core: [{ feature: 'runtime-v2' }],
+      choices: [{ id: 'r', title: 'Route', pick: 'any', of: [{ feature: 'telegram' }] }],
+      uses: [{ anyOf: ['provider-workers'] }],
+    });
+    expect(bundleView(loadPanelWith(depsWith()), catalogOf([b]), 'places').places.total).toBe(3);
+  });
+
+  it('counter, add-ons: the add-ons that are on out of all of them', () => {
+    const view = bundleView(loadPanelWith(depsWith({}, { OMC_NOTIFY_COMPACTION: '1' })), CHAT, 'chat-notifications');
+    expect(view.counter).toEqual({ kind: 'add-ons', on: 1, total: 9 });
+  });
+
+  it('counter, parts: the parts and the add-ons together when the bundle has an all choice', () => {
+    const view = bundleView(loadPanelWith(depsWith({}, { OMC_GENERATED_FILE_GUARD: '1' })), catalogOf([WRITE_CHECKS]), 'write-checks');
+    expect(view.counter).toEqual({ kind: 'parts', on: 1, total: 4 });
+  });
+
+  it('byHand: the places that the user switches by hand', () => {
+    const b = bundleOf('by-hand', { core: [{ feature: 'provider-workers' }], choices: [{ id: 'c', title: 'C', pick: 'any', of: [{ feature: 'channel-inbox' }] }] });
+    expect(bundleView(loadPanelWith(depsWith()), catalogOf([b]), 'by-hand').byHand).toBe(2);
+  });
+
+  it('notes: a mode other than the bundle uses reads "on, <mode>; the bundle uses on"', () => {
+    const b = bundleOf('modes', { core: [{ feature: 'role-bash-guard' }] });
+    const model = loadPanelWith(depsWith({}, { OMC_ROLE_BASH_GUARD: 'shadow' }));
+    expect(bundleView(model, catalogOf([b]), 'modes').notes).toEqual([`${titleOf(model, 'role-bash-guard')}: on, shadow; the bundle uses on`]);
+  });
+
+  it('notes: an earlier value in a Claude Code session gives one session note', () => {
+    const b = bundleOf('session', { core: [{ feature: 'telegram' }] });
+    const model = loadBundlePanelWith(depsWith({ CLAUDECODE: '1', OMC_TELEGRAM: '1' }));
+    expect(bundleView(model, catalogOf([b]), 'session').notes).toEqual([SESSION_NOTE]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Picking routes (`pick`)
+
+const DELIVERY = bundleOf('delivery', {
+  choices: [{ id: 'd', title: 'Delivery', pick: 'one', of: [{ feature: 'team-pr-flow' }, { feature: 'teams-auto-merge' }] }],
+});
+const ANY_ROUTES = bundleOf('any-routes', {
+  choices: [{ id: 'a', title: 'Platform', pick: 'any', of: [{ feature: 'telegram' }, { feature: 'discord' }] }],
+});
+const ALL_PARTS = bundleOf('all-parts', {
+  choices: [{ id: 'p', title: 'Checks', pick: 'all', of: [{ feature: 'security-patterns' }, { feature: 'generated-file-guard' }] }],
+});
+const ALL_CAT = catalogOf([ALL_PARTS]);
+const WRITE_CHECKS = bundleOf('write-checks', {
+  choices: [{ id: 'checks', title: 'Edit checks', pick: 'all', of: [{ feature: 'security-patterns' }, { feature: 'generated-file-guard' }] }],
+  addons: [
+    { feature: 'content-rules', without: 'Your own text rules are not applied.', startsOff: 'Does nothing until you write rule files.' },
+    { feature: 'session-guard', without: 'Writes cannot be frozen to one folder.', startsOff: 'Acts only after you freeze a folder.' },
+  ],
+});
+
+describe('uses', () => {
+  const USES_ONE = bundleOf('uses-one', { uses: [{ anyOf: ['telegram'] }] });
+  const USES_SEVERAL = bundleOf('uses-several', { uses: [{ anyOf: ['telegram', 'discord'] }] });
+
+  it('one id: no question, the feature is turned on', () => {
+    const plan = planBundle(loadPanelWith(depsWith()), catalogOf([USES_ONE]), 'uses-one', 'on');
+    expect(plan.questions).toEqual([]);
+    expect(changeIds(plan)).toEqual(['telegram']);
+  });
+
+  it('several ids: asks with id uses-1 and title Needs one of; a pick turns on that one', () => {
+    const cat = catalogOf([USES_SEVERAL]);
+    const asked = planBundle(loadPanelWith(depsWith()), cat, 'uses-several', 'on');
+    expect(asked.status).toBe('needs-pick');
+    expect(asked.questions.map((question) => [question.id, question.title, question.pick])).toEqual([['uses-1', 'Needs one of', 'any']]);
+    expect(changeIds(planBundle(loadPanelWith(depsWith()), cat, 'uses-several', 'on', { picks: ['discord'] }))).toEqual(['discord']);
+  });
+});
+
+describe('picking routes', () => {
+  it('one: nothing is asked when a route is on; another route is invalid; nothing on and no picks asks; one pick turns it on; two are invalid', () => {
+    const cat = catalogOf([DELIVERY]);
+    const onModel = loadPanelWith(depsWith({}, { OMC_TEAM_PR_FLOW: '1' }));
+    expect(planBundle(onModel, cat, 'delivery', 'on').status).toBe('nothing');
+    expect(planBundle(onModel, cat, 'delivery', 'on').questions).toEqual([]);
+    const other = planBundle(onModel, cat, 'delivery', 'on', { picks: ['teams-auto-merge'] });
+    expect(other.status).toBe('invalid');
+    expect(other.problem).toBe(`Turn off ${titleOf(onModel, 'team-pr-flow')} first; only one of these can be on.`);
+
+    const offModel = loadPanelWith(depsWith());
+    const asked = planBundle(offModel, cat, 'delivery', 'on');
+    expect(asked.status).toBe('needs-pick');
+    expect(asked.questions.map((question) => question.id)).toEqual(['d']);
+    expect(planBundle(offModel, cat, 'delivery', 'on', { picks: ['team-pr-flow'] }).status).toBe('ready');
+    const two = planBundle(offModel, cat, 'delivery', 'on', { picks: ['team-pr-flow', 'teams-auto-merge'] });
+    expect(two.status).toBe('invalid');
+    expect(two.problem).toBe('Pick one of these.');
+  });
+
+  it('any: a route that is on does not ask, and a pick adds to it; nothing on and no picks asks; picks turn all of them on', () => {
+    const cat = catalogOf([ANY_ROUTES]);
+    const onModel = loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1' }));
+    const added = planBundle(onModel, cat, 'any-routes', 'on', { picks: ['discord'] });
+    expect(added.status).toBe('ready');
+    expect(changeIds(added)).toEqual(['discord']);
+
+    const offModel = loadPanelWith(depsWith());
+    expect(planBundle(offModel, cat, 'any-routes', 'on').status).toBe('needs-pick');
+    const both = planBundle(offModel, cat, 'any-routes', 'on', { picks: ['telegram', 'discord'] });
+    expect(both.status).toBe('ready');
+    expect(changeIds(both)).toEqual(['telegram', 'discord']);
+  });
+
+  it('all: nothing is asked; parts are switched on by the rules; a pick is invalid, since there are no routes', () => {
+    const cat = catalogOf([ALL_PARTS]);
+    const model = loadPanelWith(depsWith({}, { OMC_SECURITY_PATTERNS: 'block' }));
+    const plan = planBundle(model, cat, 'all-parts', 'on');
+    expect(plan.questions).toEqual([]);
+    expect(changeIds(plan)).toEqual(['generated-file-guard']);
+    const picked = planBundle(loadPanelWith(depsWith()), cat, 'all-parts', 'on', { picks: ['security-patterns'] });
+    expect(picked.status).toBe('invalid');
+    expect(picked.problem).toBe('Use --with or --without; this bundle has no routes.');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Enable: what happens to a part or an add-on
+
+const POSITION = (...addons: BundleEntry['addons']) => catalogOf([bundleOf('pos', { addons })]);
+
+describe('enable: parts and add-ons', () => {
+  it('custom value: left, it holds a value the panel does not know', () => {
+    const model = loadPanelWith(depsWith({}, { OMC_CONTENT_RULES: 'maybe' }));
+    const plan = planBundle(model, POSITION({ feature: 'content-rules', without: 'w' }), 'pos', 'on');
+    expect(plan.left).toEqual([{ id: 'content-rules', title: titleOf(model, 'content-rules'), role: 'addon', text: 'holds a value the panel does not know' }]);
+    expect(plan.changes).toEqual([]);
+  });
+
+  it('on in another mode than the bundle uses: left, "on, <mode>; the bundle uses <mode>"', () => {
+    const model = loadPanelWith(depsWith({}, { OMC_ROLE_BASH_GUARD: 'shadow' }));
+    const plan = planBundle(model, POSITION({ feature: 'role-bash-guard', mode: 'deny', without: 'w' }), 'pos', 'on');
+    expect(plan.left.map((item) => item.text)).toEqual(['on, shadow; the bundle uses deny']);
+    expect(plan.changes).toEqual([]);
+  });
+
+  it('on: no row and no left line; nothing to do', () => {
+    const model = loadPanelWith(depsWith({}, { OMC_CONTENT_RULES: '1' }));
+    const plan = planBundle(model, POSITION({ feature: 'content-rules', without: 'w' }), 'pos', 'on');
+    expect(plan.status).toBe('nothing');
+    expect(plan.rows).toEqual([]);
+    expect(plan.left).toEqual([]);
+    expect(plan.byHand).toEqual([]);
+  });
+
+  it('left out with --without: left, "you left it out"', () => {
+    const model = loadPanelWith(depsWith());
+    const plan = planBundle(model, POSITION({ feature: 'content-rules', without: 'w' }), 'pos', 'on', { without: ['content-rules'] });
+    expect(plan.left.map((item) => item.text)).toEqual(['you left it out']);
+  });
+
+  it('starts off and not taken with --with: left with its startsOff text; with --with it is changed', () => {
+    const addon = { feature: 'content-rules', without: 'w', startsOff: 'Does nothing until you write rule files.' };
+    const model = loadPanelWith(depsWith());
+    const left = planBundle(model, POSITION(addon), 'pos', 'on');
+    expect(left.left.map((item) => item.text)).toEqual(['Does nothing until you write rule files.']);
+    expect(changeIds(planBundle(model, POSITION(addon), 'pos', 'on', { with: ['content-rules'] }))).toEqual(['content-rules']);
+  });
+
+  it('a switch the panel cannot change: byHand with its howTo', () => {
+    const model = loadPanelWith(depsWith());
+    const plan = planBundle(model, POSITION({ feature: 'channel-inbox', without: 'w' }), 'pos', 'on');
+    expect(plan.byHand).toEqual([{ id: 'channel-inbox', title: titleOf(model, 'channel-inbox'), howTo: viewOf(model, 'channel-inbox').howTo ?? '' }]);
+    expect(plan.changes).toEqual([]);
+  });
+
+  it('held by another place: byHand with the held sentence', () => {
+    const model = loadPanelWith(depsWith({}, {}, { OMC_CONTENT_RULES: '0' }));
+    const plan = planBundle(model, POSITION({ feature: 'content-rules', without: 'w' }), 'pos', 'on');
+    expect(plan.byHand).toEqual([{ id: 'content-rules', title: titleOf(model, 'content-rules'), howTo: HELD_PROJECT }]);
+  });
+
+  it('off by the user settings and not taken with --with: left, "off, set by you"', () => {
+    const model = loadPanelWith(depsWith({}, { OMC_CONTENT_RULES: '0' }));
+    const plan = planBundle(model, POSITION({ feature: 'content-rules', without: 'w' }), 'pos', 'on');
+    expect(plan.left.map((item) => item.text)).toEqual(['off, set by you']);
+  });
+
+  it('a missing need: left, "left off: <text>"', () => {
+    const model = loadPanelWith(depsWith());
+    const plan = planBundle(model, POSITION({ feature: 'tools-telegram', without: 'w' }), 'pos', 'on');
+    const missing = viewOf(model, 'tools-telegram').gaps.filter((gap) => gap.kind === 'missing').map((gap) => gap.text);
+    expect(missing.length).toBeGreaterThan(0);
+    expect(plan.left.map((item) => item.text)).toEqual([`left off: ${missing.join(' ')}`]);
+  });
+
+  it('a switch need that stays unmet: left, "left off: turn on <titles> first"', () => {
+    const model = loadPanelWith(depsWith());
+    const plan = planBundle(model, POSITION({ feature: 'notify-outbox', without: 'w' }), 'pos', 'on');
+    const titles = ['webhook', 'relay'].map((id) => titleOf(model, id));
+    expect(plan.left.map((item) => item.text)).toEqual([`left off: turn on ${titles[0]} or ${titles[1]} first`]);
+    expect(plan.changes).toEqual([]);
+  });
+
+  it('the rest: changed, with the mode of the bundle', () => {
+    const model = loadPanelWith(depsWith());
+    const plan = planBundle(model, POSITION({ feature: 'content-rules', without: 'w' }), 'pos', 'on');
+    expect(plan.changes).toEqual([{ target: { feature: 'content-rules' }, to: 'on', expected: viewOf(model, 'content-rules').revision }]);
+    expect(plan.status).toBe('ready');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Examples
+
+describe('enable examples', () => {
+  it('any, Telegram picked with token and chat in the shell: four changes, seven left, and the write gives four entries', async () => {
+    const d = depsWith({ OMC_TELEGRAM_BOT_TOKEN: 'token', OMC_TELEGRAM_CHAT_ID: 'chat' });
+    const model = loadPanelWith(d);
+    const plan = planBundle(model, CHAT, 'chat-notifications', 'on', { picks: ['telegram'] });
+    expect(plan.status).toBe('ready');
+    expect(changeIds(plan)).toEqual(['telegram', 'notify', 'notify-compaction', 'event-ledger']);
+    expect(leftIds(plan)).toEqual(['notify-send', 'notify-last-reply', 'notify-outbox', 'presence-gate', 'tools-telegram', 'secrets-op', 'secrets-helper']);
+    expect(plan.consent).toEqual([]);
+    expect(plan.warnings).toEqual([]);
+    expect(planBundle(model, CHAT, 'chat-notifications', 'on').status).toBe('needs-pick');
+
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_TELEGRAM: '1', OMC_NOTIFY: '1', OMC_NOTIFY_COMPACTION: '1', OMC_EVENT_LEDGER: '1' });
+  });
+
+  it('all, nothing left out: two changes, and the write sets both values', async () => {
+    const d = depsWith();
+    const plan = planBundle(loadPanelWith(d), ALL_CAT, 'all-parts', 'on');
+    expect(changeIds(plan)).toEqual(['security-patterns', 'generated-file-guard']);
+    expect(plan.left).toEqual([]);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_SECURITY_PATTERNS: 'block', OMC_GENERATED_FILE_GUARD: '1' });
+  });
+
+  it('all, one part left out with --without: one change', () => {
+    const plan = planBundle(loadPanelWith(depsWith()), ALL_CAT, 'all-parts', 'on', { without: ['generated-file-guard'] });
+    expect(changeIds(plan)).toEqual(['security-patterns']);
+    expect(plan.left.map((item) => item.text)).toEqual(['you left it out']);
+  });
+
+  it('all, a start-off part taken with --with: one more change', () => {
+    const cat = POSITION({ feature: 'session-guard', without: 'w', startsOff: 'Acts only after you freeze a folder.' });
+    const plan = planBundle(loadPanelWith(depsWith()), cat, 'pos', 'on', { with: ['session-guard'] });
+    expect(changeIds(plan)).toEqual(['session-guard']);
+  });
+
+  it('all, picks given: invalid, since this bundle has no routes', () => {
+    const plan = planBundle(loadPanelWith(depsWith()), ALL_CAT, 'all-parts', 'on', { picks: ['security-patterns'] });
+    expect(plan.status).toBe('invalid');
+    expect(plan.problem).toBe('Use --with or --without; this bundle has no routes.');
+  });
+
+  it('one, team delivery: a pick adds the route and the add-on; two picks and a second route on are invalid', () => {
+    const b = bundleOf('team-delivery', {
+      choices: [{ id: 'd', title: 'Delivery', pick: 'one', of: [{ feature: 'team-pr-flow' }, { feature: 'teams-auto-merge' }] }],
+      addons: [{ feature: 'team-stack-base', without: 'Stacked branches are not created.' }],
+    });
+    const cat = catalogOf([b]);
+    const model = loadPanelWith(depsWith());
+    expect(changeIds(planBundle(model, cat, 'team-delivery', 'on', { picks: ['team-pr-flow'] }))).toEqual(['team-pr-flow', 'team-stack-base']);
+    expect(planBundle(model, cat, 'team-delivery', 'on', { picks: ['team-pr-flow', 'teams-auto-merge'] }).problem).toBe('Pick one of these.');
+    const withAuto = loadPanelWith(depsWith({}, { OMC_TEAMS_AUTO_MERGE: '1' }));
+    expect(planBundle(withAuto, cat, 'team-delivery', 'on', { picks: ['team-pr-flow'] }).problem).toBe(
+      `Turn off ${titleOf(withAuto, 'teams-auto-merge')} first; only one of these can be on.`,
+    );
+  });
+
+  it('manual switch with an option, without --with: three changes, the option feature left with startsOff; with --with: four entries', async () => {
+    const parts = bundleOf('team-worker-safety', {
+      choices: [
+        {
+          id: 'safety',
+          title: 'Worker safety',
+          pick: 'all',
+          of: [
+            { feature: 'runtime-v2' },
+            { feature: 'restricted-surface' },
+            { feature: 'worker-binary-attest' },
+            { feature: 'worker-descriptor-trust-check' },
+            {
+              feature: 'team-read-guard',
+              options: [{ name: 'OMC_TEAM_WORKER_PERMISSIONS', mode: 'guarded' }],
+              startsOff: 'Workers that write are also refused calls your rules do not allow, instead of asking you.',
+              without: 'Claude read-only workers can edit files and run any shell command.',
+            },
+          ],
+        },
+      ],
+    });
+    const cat = catalogOf([parts]);
+    const d = depsWith();
+    const plan = planBundle(loadPanelWith(d), cat, 'team-worker-safety', 'on');
+    expect(changeIds(plan)).toEqual(['restricted-surface', 'worker-binary-attest', 'worker-descriptor-trust-check']);
+    expect(plan.left.map((item) => item.id)).toEqual(['team-read-guard']);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_RESTRICTED_SURFACE: '1', OMC_WORKER_BINARY_ATTEST: '1', OMC_WORKER_DESCRIPTOR_TRUST_CHECK: '1' });
+
+    const withGuard = planBundle(loadPanelWith(depsWith()), cat, 'team-worker-safety', 'on', { with: ['team-read-guard'] });
+    // Options come after the parts of the same unit: the data order of the bundle.
+    expect(changeIds(withGuard)).toEqual(['restricted-surface', 'worker-binary-attest', 'worker-descriptor-trust-check', 'option:OMC_TEAM_WORKER_PERMISSIONS']);
+    expect(withGuard.byHand).toEqual([]);
+    expect(withGuard.rows.find((row) => row.id === 'option:OMC_TEAM_WORKER_PERMISSIONS')?.mode).toBe('guarded');
+    const afterPlan = loadPanelWith(depsWith({}, { OMC_RESTRICTED_SURFACE: '1', OMC_WORKER_BINARY_ATTEST: '1', OMC_WORKER_DESCRIPTOR_TRUST_CHECK: '1', OMC_TEAM_WORKER_PERMISSIONS: 'guarded' }));
+    expect(bundleView(afterPlan, cat, 'team-worker-safety').counter).toEqual({ kind: 'parts', on: 4, total: 5 });
+  });
+
+  it('session channel, routes by hand only: channel and watch change, three routes stay by hand, a second plan has nothing to do', async () => {
+    const b = bundleOf('session-channel', {
+      core: [{ feature: 'channel' }],
+      choices: [
+        {
+          id: 'sources',
+          title: 'Sources',
+          pick: 'any',
+          of: [{ feature: 'channel-inbox' }, { feature: 'channel-homeassistant' }, { feature: 'channel-msgraph' }],
+        },
+      ],
+      addons: [{ feature: 'watch', without: 'Claude is not told about panes.' }],
+    });
+    const cat = catalogOf([b]);
+    const d = depsWith();
+    const plan = planBundle(loadPanelWith(d), cat, 'session-channel', 'on');
+    expect(changeIds(plan)).toEqual(['channel', 'watch']);
+    expect(plan.questions).toEqual([]);
+    expect(plan.byHand.map((item) => item.id)).toEqual(['channel-inbox', 'channel-homeassistant', 'channel-msgraph']);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_CHANNEL: '1', OMC_WATCH: '1' });
+    const second = planBundle(loadPanelWith(d), cat, 'session-channel', 'on');
+    expect(second.status).toBe('nothing');
+    expect(second.byHand.map((item) => item.id)).toEqual(['channel-inbox', 'channel-homeassistant', 'channel-msgraph']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Disable
+
+describe('disable rules', () => {
+  const ADDON = (feature: string) => catalogOf([bundleOf('off', { addons: [{ feature, without: 'w' }] })]);
+
+  it('off or depends: no row and no line; a value the user saved as off stays', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_CONTENT_RULES: '0' })), ADDON('content-rules'), 'off', 'off');
+    expect(plan.status).toBe('nothing');
+    expect(plan.rows).toEqual([]);
+    expect(plan.left).toEqual([]);
+  });
+
+  it('custom value: left, it holds a value the panel does not know', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_CONTENT_RULES: 'maybe' })), ADDON('content-rules'), 'off', 'off');
+    expect(plan.left.map((item) => item.text)).toEqual(['holds a value the panel does not know']);
+  });
+
+  it('a manual feature with options: no row for the feature; an on option gets a line with the command that turns it off', () => {
+    const cat = catalogOf([bundleOf('guard', { addons: [{ feature: 'team-read-guard', without: 'w', options: [{ name: 'OMC_TEAM_WORKER_PERMISSIONS', mode: 'guarded' }] }] })]);
+    const model = loadPanelWith(depsWith({}, { OMC_TEAM_WORKER_PERMISSIONS: 'guarded' }));
+    const plan = planBundle(model, cat, 'guard', 'off');
+    expect(plan.rows).toEqual([]);
+    expect(plan.left.map((item) => item.text)).toEqual([
+      'this option stays on; turn it off with: omc features unset team-read-guard OMC_TEAM_WORKER_PERMISSIONS',
+    ]);
+  });
+
+  it('a switch the panel cannot change: byHand, "Undo by hand: <howTo>"', () => {
+    const model = loadPanelWith(depsWith({}, { OMC_STATE_DIR: '1' }));
+    const plan = planBundle(model, ADDON('state-dir'), 'off', 'off');
+    expect(plan.byHand).toEqual([{ id: 'state-dir', title: titleOf(model, 'state-dir'), howTo: `Undo by hand: ${viewOf(model, 'state-dir').howTo ?? ''}` }]);
+    expect(plan.rows).toEqual([]);
+  });
+
+  it('held by another place: byHand with the held sentence', () => {
+    const model = loadPanelWith(depsWith({}, {}, { OMC_TELEGRAM: '1' }));
+    const plan = planBundle(model, ADDON('telegram'), 'off', 'off');
+    expect(plan.byHand).toEqual([{ id: 'telegram', title: titleOf(model, 'telegram'), howTo: HELD_PROJECT }]);
+  });
+
+  it('on by default and nothing saved: left, "on by default"', () => {
+    const plan = planBundle(loadPanelWith(depsWith()), ADDON('runtime-v2'), 'off', 'off');
+    expect(plan.left.map((item) => item.text)).toEqual(['on by default']);
+  });
+
+  it('a feature that stays on needs it: left, "<title> uses it"', () => {
+    const model = loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1', OMC_EVENT_WATCH: '1' }));
+    const plan = planBundle(model, ADDON('telegram'), 'off', 'off');
+    expect(plan.left.map((item) => item.text)).toEqual([`${titleOf(model, 'event-watch')} uses it`]);
+    expect(plan.rows).toEqual([]);
+  });
+
+  it('a possibility of a feature that stays on keeps it, even when another possibility also works', () => {
+    const model = loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1', OMC_DISCORD: '1', OMC_EVENT_WATCH: '1' }));
+    const plan = planBundle(model, ADDON('telegram'), 'off', 'off');
+    expect(plan.left.map((item) => item.text)).toEqual([`${titleOf(model, 'event-watch')} uses it`]);
+  });
+
+  it('another bundle with state on, partly or setup uses it: left, "<bundle title> uses it"', () => {
+    const other = bundleOf('other', { title: 'Other bundle', core: [{ feature: 'runtime-v2' }], uses: [{ anyOf: ['telegram'] }] });
+    const cat = catalogOf([bundleOf('off', { addons: [{ feature: 'telegram', without: 'w' }] }), other]);
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1' })), cat, 'off', 'off');
+    expect(plan.left.map((item) => item.text)).toEqual(['Other bundle uses it']);
+  });
+
+  it('removes protection when off and the default is not on: left, "kept: turning it off removes protection"', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_CONTENT_RULES: '1' })), ADDON('content-rules'), 'off', 'off');
+    expect(plan.left.map((item) => item.text)).toEqual(['kept: turning it off removes protection']);
+  });
+
+  it('default on or depends and reset possible: reset with the note; depends: "back to its default", on: "on, set by you -> on by default"', () => {
+    const depends = planBundle(loadPanelWith(depsWith({}, { OMC_DISCIPLINE: '1' })), ADDON('discipline'), 'off', 'off');
+    expect(depends.rows.map((row) => [row.id, row.to, row.note])).toEqual([['discipline', 'reset', 'back to its default']]);
+    const on = planBundle(loadPanelWith(depsWith({}, { OMC_RUNTIME_V2: '1' })), ADDON('runtime-v2'), 'off', 'off');
+    expect(on.rows.map((row) => [row.id, row.to, row.note])).toEqual([['runtime-v2', 'reset', 'on, set by you -> on by default']]);
+  });
+
+  it('off by default and reset possible: reset with no note', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1' })), ADDON('telegram'), 'off', 'off');
+    expect(plan.rows.map((row) => [row.id, row.to, row.note])).toEqual([['telegram', 'reset', undefined]]);
+  });
+
+  it('reset not possible: off, "does not remember that you turned it off"', () => {
+    const adapters = { ...ADAPTERS, hud: { read: () => ({ state: 'on' as const }), apply: async () => ({ ok: true, message: '' }) } };
+    const plan = planBundle(loadPanelWith(depsWith({}, {}, undefined, adapters)), ADDON('hud'), 'off', 'off');
+    expect(plan.rows.map((row) => [row.id, row.to, row.note])).toEqual([['hud', 'off', 'does not remember that you turned it off']]);
+  });
+});
+
+describe('disable examples', () => {
+  it('any state: four resets and no variable left in settings after the write', async () => {
+    const d = depsWith({}, { OMC_TELEGRAM: '1', OMC_NOTIFY: '1', OMC_NOTIFY_COMPACTION: '1', OMC_EVENT_LEDGER: '1' });
+    const plan = planBundle(loadPanelWith(d), CHAT, 'chat-notifications', 'off');
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([
+      ['telegram', 'reset'],
+      ['notify', 'reset'],
+      ['notify-compaction', 'reset'],
+      ['event-ledger', 'reset'],
+    ]);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({});
+  });
+
+  it('with event-watch on: Telegram stays with "<title> uses it", the other three go', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1', OMC_NOTIFY: '1', OMC_NOTIFY_COMPACTION: '1', OMC_EVENT_LEDGER: '1', OMC_EVENT_WATCH: '1' })), CHAT, 'chat-notifications', 'off');
+    expect(plan.rows.map((row) => row.id)).toEqual(['notify', 'notify-compaction', 'event-ledger']);
+    expect(plan.left.map((item) => item.text)).toContain('Watch git, GitHub and tmux events uses it');
+  });
+
+  it('a value saved by hand as 0 stays: no row for it, and the write keeps 0', async () => {
+    const d = depsWith({}, { OMC_TELEGRAM: '1', OMC_NOTIFY: '1', OMC_NOTIFY_COMPACTION: '0', OMC_EVENT_LEDGER: '1' });
+    const plan = planBundle(loadPanelWith(d), CHAT, 'chat-notifications', 'off');
+    expect(plan.rows.map((row) => row.id)).not.toContain('notify-compaction');
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_NOTIFY_COMPACTION: '0' });
+  });
+
+  const CHECKS_ON = { OMC_SECURITY_PATTERNS: 'block', OMC_GENERATED_FILE_GUARD: '1' };
+
+  it('all: both parts stay because turning them off removes protection; nothing to do', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, CHECKS_ON)), ALL_CAT, 'all-parts', 'off');
+    expect(plan.status).toBe('nothing');
+    expect(plan.left.map((item) => item.text)).toEqual([
+      'kept: turning it off removes protection',
+      'kept: turning it off removes protection',
+    ]);
+  });
+
+  it('all with also for both: two resets, and the consent lists both', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, CHECKS_ON)), ALL_CAT, 'all-parts', 'off', { also: ['security-patterns', 'generated-file-guard'] });
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([
+      ['security-patterns', 'reset'],
+      ['generated-file-guard', 'reset'],
+    ]);
+    expect(plan.consent.map((group) => [group.kind, group.items.map((item) => item.id)])).toEqual([
+      ['removes-protection', ['security-patterns', 'generated-file-guard']],
+    ]);
+  });
+
+  it('team worker safety on: two resets; restricted surface and the guard option stay, each with its reason', () => {
+    const cat = catalogOf([
+      bundleOf('team-worker-safety', {
+        choices: [
+          {
+            id: 'safety',
+            title: 'Worker safety',
+            pick: 'all',
+            of: [
+              { feature: 'runtime-v2' },
+              { feature: 'restricted-surface' },
+              { feature: 'worker-binary-attest' },
+              { feature: 'worker-descriptor-trust-check' },
+              {
+                feature: 'team-read-guard',
+                options: [{ name: 'OMC_TEAM_WORKER_PERMISSIONS', mode: 'guarded' }],
+                startsOff: 'Workers that write are also refused calls your rules do not allow, instead of asking you.',
+                without: 'Claude read-only workers can edit files and run any shell command.',
+              },
+            ],
+          },
+        ],
+      }),
+    ]);
+    const plan = planBundle(
+      loadPanelWith(
+        depsWith({}, { OMC_RESTRICTED_SURFACE: '1', OMC_WORKER_BINARY_ATTEST: '1', OMC_WORKER_DESCRIPTOR_TRUST_CHECK: '1', OMC_TEAM_WORKER_PERMISSIONS: 'guarded' }),
+      ),
+      cat,
+      'team-worker-safety',
+      'off',
+    );
+    expect(plan.rows.map((row) => row.id)).toEqual(['worker-binary-attest', 'worker-descriptor-trust-check']);
+    // The order of the left lines is not significant: they are compared as a set.
+    expect(plan.left.map((item) => [item.id, item.text]).sort()).toEqual(
+      [
+        ['runtime-v2', 'on by default'],
+        ['restricted-surface', 'kept: turning it off removes protection'],
+        ['option:OMC_TEAM_WORKER_PERMISSIONS', 'this option stays on; turn it off with: omc features unset team-read-guard OMC_TEAM_WORKER_PERMISSIONS'],
+      ].sort(),
+    );
+  });
+
+  it('permissions allowBash false in the user config: no change', () => {
+    mkdirSync(join(xdg, 'claude-omc'), { recursive: true });
+    writeFileSync(getUserConfigPath(), JSON.stringify({ permissions: { allowBash: false } }));
+    const cat = catalogOf([bundleOf('bash', { addons: [{ feature: 'allow-bash', without: 'w' }] })]);
+    const plan = planBundle(loadPanelWith(depsWith()), cat, 'bash', 'off');
+    expect(plan.status).toBe('nothing');
+    expect(plan.rows).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Consent and warnings
+
+describe('consent', () => {
+  it('on: costs money and removes protection need their own consent; each is listed with its item', () => {
+    const cat = POSITION({ feature: 'channel-github', without: 'w' }, { feature: 'channel', without: 'w' });
+    const plan = planBundle(loadPanelWith(depsWith()), cat, 'pos', 'on');
+    expect(plan.consent.map((group) => [group.kind, group.items.map((item) => item.id)])).toEqual([
+      ['costs-money', ['channel-github']],
+      ['removes-protection', ['channel']],
+    ]);
+  });
+
+  it('off with a feature that cannot be reset: consent for removes protection from its off effects', () => {
+    const adapters = { ...ADAPTERS, 'guard-set': { read: () => ({ state: 'on' as const }), apply: async () => ({ ok: true, message: '' }) } };
+    const cat = POSITION({ feature: 'guard-set', without: 'w' });
+    const plan = planBundle(loadPanelWith(depsWith({}, {}, undefined, adapters)), cat, 'pos', 'off', { also: ['guard-set'] });
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['guard-set', 'off']]);
+    expect(plan.consent.map((group) => [group.kind, group.items.map((item) => item.id)])).toEqual([['removes-protection', ['guard-set']]]);
+  });
+
+  it('reset: removes protection only when the default is not on; a default on reset asks for nothing', () => {
+    const cat = POSITION({ feature: 'content-rules', without: 'w' }, { feature: 'runtime-v2', without: 'w' });
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_CONTENT_RULES: '1', OMC_RUNTIME_V2: '1' })), cat, 'pos', 'off', {
+      also: ['content-rules', 'runtime-v2'],
+    });
+    expect(plan.consent.map((group) => [group.kind, group.items.map((item) => item.id)])).toEqual([['removes-protection', ['content-rules']]]);
+  });
+});
+
+describe('conflict warnings', () => {
+  const PAIR: FeatureConflict[] = [{ a: 'discipline', b: 'finalize', text: 'Only one of them blocks a stop; after a discipline block, finalize lets the turn pass.' }];
+  const CONFLICT_CAT = (...addons: BundleEntry['addons']) => catalogOf([bundleOf('pair', { addons })], PAIR);
+
+  it('discipline on and finalize turned on: a warning with the titles, and the write still goes through', async () => {
+    const d = depsWith({}, { OMC_DISCIPLINE: '1' });
+    const model = loadPanelWith(d);
+    const plan = planBundle(model, CONFLICT_CAT({ feature: 'finalize', without: 'w' }), 'pair', 'on');
+    expect(plan.warnings).toEqual([
+      {
+        a: 'discipline',
+        b: 'finalize',
+        titles: [titleOf(model, 'discipline'), titleOf(model, 'finalize')],
+        text: `${titleOf(model, 'discipline')} and ${titleOf(model, 'finalize')}: ${PAIR[0].text}`,
+      },
+    ]);
+    const result = await applyChangesWith(d, plan.changes);
+    expect(result.map((item) => item.status)).toEqual(['changed']);
+  });
+
+  it('both off, both turned on: a warning', () => {
+    const plan = planBundle(loadPanelWith(depsWith()), CONFLICT_CAT({ feature: 'discipline', without: 'w' }, { feature: 'finalize', without: 'w' }), 'pair', 'on');
+    expect(plan.warnings.length).toBe(1);
+  });
+
+  it('both on and another feature turned on: no warning', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_DISCIPLINE: '1', OMC_FINALIZE: '1' })), CONFLICT_CAT({ feature: 'content-rules', without: 'w' }), 'pair', 'on');
+    expect(changeIds(plan)).toEqual(['content-rules']);
+    expect(plan.warnings).toEqual([]);
+  });
+
+  it('both on and finalize turned off: no warning', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_DISCIPLINE: '1', OMC_FINALIZE: '1' })), CONFLICT_CAT({ feature: 'finalize', without: 'w' }), 'pair', 'off');
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['finalize', 'reset']]);
+    expect(plan.warnings).toEqual([]);
+  });
+
+  it('a depends feature counts as off: finalize turned on with discipline on its default does not warn', () => {
+    const plan = planBundle(loadPanelWith(depsWith()), CONFLICT_CAT({ feature: 'finalize', without: 'w' }), 'pair', 'on');
+    expect(changeIds(plan)).toEqual(['finalize']);
+    expect(plan.warnings).toEqual([]);
+    expect(conflictsAfter(loadPanelWith(depsWith()), CONFLICT_CAT(), plan.changes)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Invalid options, and the code of a plan
+
+describe('plan options and code', () => {
+  it('an unknown bundle is invalid and names the list command', () => {
+    const plan = planBundle(loadPanelWith(depsWith()), catalogOf([]), 'nope', 'on');
+    expect(plan.status).toBe('invalid');
+    expect(plan.problem).toBe('unknown bundle: nope; list them with: omc features bundle list');
+  });
+
+  it('a part given with --with that is a route is invalid; an unknown --also is invalid', () => {
+    const cat = catalogOf([DELIVERY]);
+    expect(planBundle(loadPanelWith(depsWith()), cat, 'delivery', 'on', { with: ['team-pr-flow'] }).problem).toBe(
+      'team-pr-flow is not a part or add-on of this bundle.',
+    );
+    expect(planBundle(loadPanelWith(depsWith()), cat, 'delivery', 'off', { also: ['discord'] }).problem).toBe(
+      'discord is not a feature of this bundle.',
+    );
+  });
+
+  it('the code is twelve hex characters, the same for the same plan, and different for another change', () => {
+    const model = loadPanelWith(depsWith());
+    const first = planBundle(model, POSITION({ feature: 'content-rules', without: 'w' }), 'pos', 'on');
+    const again = planBundle(model, POSITION({ feature: 'content-rules', without: 'w' }), 'pos', 'on');
+    const other = planBundle(model, POSITION({ feature: 'content-rules', without: 'w' }), 'pos', 'on', { without: ['content-rules'] });
+    expect(first.code).toMatch(/^[0-9a-f]{12}$/);
+    expect(again.code).toBe(first.code);
+    expect(other.code).not.toBe(first.code);
+  });
+});
