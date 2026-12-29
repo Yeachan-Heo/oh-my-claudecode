@@ -164,6 +164,13 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 30_000);
 
+  it('refuses a reset in time after 8,000 overwrites of one branch', () => {
+    const command = `${'git branch -f b; '.repeat(8_000)}git reset --hard`;
+    const started = Date.now();
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 30_000);
+
   it.each([
     ['git x;', 2_000, 8_000],
     ['HOME=/x git x;', 2_000, 8_000],
@@ -200,6 +207,16 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
   });
 
   it.each([
+    "trap 'eval source /dev/stdin <<E\nX=reset\nE\n' DEBUG",
+    "trap 'eval . /dev/stdin <<E\nX=reset\nE\n' EXIT",
+  ])('refuses an alias from a here-document an eval of a trap action sources: %s', (trap) => {
+    const command = `export X=status; ${trap}; git --config-env=alias.x=X x --hard`;
+    const refused = runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root);
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('blocked "git alias to inspect"');
+  });
+
+  it.each([
     ["sub=push; trap 'p=git' DEBUG; $p $sub origin main", 'push'],
     ["sub=push; q=git; trap 'p=$q' DEBUG; $p $sub origin main", 'push'],
     ["sub=merge; trap 'p=gh' DEBUG; $p pr $sub 1", 'merge'],
@@ -214,6 +231,12 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     ["sub=push; trap 'p=echo; if true; then declare -g p=git; fi' DEBUG; $p $sub origin main", 'push'],
     [`sub=push; trap 'p=echo; function f { eval ":;p=git"; }; f' DEBUG; $p $sub origin main`, 'push'],
     [`sub=push; trap 'p=echo; f() { command eval ":;p=git"; }; f' DEBUG; $p $sub origin main`, 'push'],
+    ["p=echo; sub=push; trap 'printf -v p %s git' DEBUG; $p $sub origin main", 'push'],
+    ["p=echo; sub=push; trap 'printf -vp %s git' DEBUG; $p $sub origin main", 'push'],
+    ["p=echo; sub=push; trap '{ printf -v p %s git; }' DEBUG; $p $sub origin main", 'push'],
+    ["p=echo; sub=push; trap 'p[0]=git' DEBUG; $p $sub origin main", 'push'],
+    ["p=echo; sub=push; trap 'read p <<< git' DEBUG; $p $sub origin main", 'push'],
+    ["p=echo; sub=push; trap 'declare -n q=p; q=git' DEBUG; $p $sub origin main", 'push'],
     [`sub=push; trap '${'eval '.repeat(120)}p=git' DEBUG; :; $p $sub origin main`, 'push'],
   ])('reads the program a trap action assigns in the delivery check: %s', (command, kind) => {
     expect(deliveryTargets(command, root).map((target: { stage: string }) => target.stage)).toEqual([kind]);
@@ -228,6 +251,13 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(labels).toContain('git reset --hard');
     expect(deliveryTargets(`${chain}; sub=push; $p $sub origin main`, root)).not.toEqual([]);
     expect(Date.now() - started).toBeLessThan(15_000);
+  }, 60_000);
+
+  it('refuses a reset in time after 11 evals of a long word without an assignment', () => {
+    const command = `${'eval '.repeat(11)}${'a'.repeat(200_000)}; git reset --hard`;
+    const started = Date.now();
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
+    expect(Date.now() - started).toBeLessThan(10_000);
   }, 60_000);
 
   it('refuses many values of one variable before the hook times out', () => {
@@ -292,8 +322,13 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     'eval "$(ssh-agent -s)" && git push --dry-run && git commit -m "x"',
     `eval 'A=1; B=2'; git log --oneline; git co main`,
     `trap 'code=$?; rm -f "$t"; exit $code' EXIT; git commit -m "$code"`,
+    "trap 'read -r line < log; echo $line' EXIT; git status",
   ])('allows a line whose eval or trap changes no variable git reads: %s', (command) => {
     expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(0);
+  });
+
+  it("finds no delivery target for a command that printf assigns in a trap action", () => {
+    expect(deliveryTargets("trap 'printf -v p %s x' EXIT; npm test", root)).toEqual([]);
   });
 
   // The hook runner gives the guard its deadline (OMC_HOOK_DEADLINE_MS) and lets a guard that runs past it through.

@@ -123,7 +123,7 @@ let activeBudget = null;
 // Every budget of one reading ends at the deadline of the first.
 function freshBudget() {
   const deadline = activeBudget?.deadline ?? Math.min(Date.now() + READ_LIMIT_MS, hookDeadline - COPY_MS);
-  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map(), deadline };
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map(), branches: new Map(), deadline };
 }
 // Ends a reading that is past its deadline. Called for each command and each assignment read.
 function checkTime() {
@@ -182,7 +182,7 @@ const runsText = (word) =>
 // A separator of the sources: ::: and :::+, and the file form ::::, which begins with the same three colons.
 const isSeparator = (word) => word.startsWith(':::');
 // A number is the value of an option (-j 4, -l 0.5), not a word of the command.
-const NUMBER = /^[-+]?(\d+\.?\d*|\.\d+)$/;
+const NUMBER = /^[-+]?(\d+(\.\d*)?|\.\d+)$/;
 // A word that can be the command of a call: not a separator, not an option, and not a number.
 const isCommandWord = (word) => !isSeparator(word) && !word.startsWith('-') && !NUMBER.test(word);
 // A brace word alone: a replacement string (or the default {}) that is a value of the call, not part of a name.
@@ -1251,7 +1251,41 @@ function inShellAssignments(commands) {
   }
 }
 
-// In a trap action every NAME=value word counts, wherever it stands: a group, a function or a condition can hold the export or eval that assigns it. In an
+// The names a command writes without a NAME=value word (namesWrittenBy): the NAME of NAME[i]=value, the variable of printf -v (-v NAME or -vNAME), each later word
+// of read, mapfile, readarray or getopts that is a variable name, the NAME of for NAME, and the value of a NAME=VAR word of declare, typeset or local with a -n option
+// (a nameref, whose target is the name written). These words may follow {, then, do, command or builtin, so the whole word list is read. A word that is not a variable
+// name is not kept. A read names every later variable-like word (read p <<< git also names git): that adds an unknown value, never a missing one.
+const READ_BUILTINS = new Set(['read', 'mapfile', 'readarray', 'getopts']);
+const DECLARE_BUILTINS = new Set(['declare', 'typeset', 'local']);
+const VARIABLE_NAME = /^[A-Za-z_]\w*$/;
+function namesWrittenBy(words) {
+  const names = [];
+  const addName = (word) => {
+    if (word !== undefined && VARIABLE_NAME.test(word)) names.push(word);
+  };
+  let printf = false;
+  let read = false;
+  let declare = false;
+  let nameref = false;
+  words.forEach((word, i) => {
+    const subscript = /^([A-Za-z_]\w*)\[/.exec(word);
+    if (subscript !== null && isAssignment(word)) names.push(subscript[1]);
+    if (word === 'printf') printf = true;
+    else if (printf && word === '-v') addName(words[i + 1]);
+    else if (printf && word.startsWith('-v')) addName(word.slice(2));
+    if (READ_BUILTINS.has(word)) read = true;
+    else if (read) addName(word);
+    if (word === 'for') addName(words[i + 1]);
+    if (DECLARE_BUILTINS.has(word)) {
+      declare = true;
+      nameref = false;
+    } else if (declare && word.startsWith('-') && word.includes('n')) nameref = true;
+    else if (nameref && isAssignment(word)) addName(assignmentOf(word).value);
+  });
+  return names;
+}
+
+// In a trap action every NAME=value word counts, wherever it stands, and so does each name namesWrittenBy finds: a group, a function or a condition can hold the export or eval that assigns it. In an
 // eval text the assigning words count (assigningWords), unless the eval is in a text that a child process runs (bash -c).
 // Such a text can set another trap or run another eval, so those texts are read as well, under the budget of this check. Past the budget or the depth limit
 // every NAME=value of the text counts, once as written and once as an append, since the value may be cut at a quote: that may only add assignments.
@@ -1259,13 +1293,16 @@ function inShellAssignments(commands) {
 function inShellAssignmentsAt(commands, depth, reading) {
   return commands.flatMap((words) => {
     const assigning = { action: () => words.filter(isAssignment), eval: () => assigningWords(words) }[reading]?.() ?? [];
-    const own = assigning.map((word) => ({ ...assignmentOf(word), inEval: reading === 'eval' }));
+    const own = [
+      ...assigning.map((word) => ({ ...assignmentOf(word), inEval: reading === 'eval' })),
+      ...(reading === 'action' ? namesWrittenBy(words).map((name) => ({ name, value: '', append: false, inEval: false })) : []),
+    ];
     const command = commandStart(words);
     const text = command?.text;
     if (!text) return own;
     activeBudget.remaining -= text.length;
     if (depth >= GIT_ALIAS_DEPTH || activeBudget.remaining < 0) {
-      const found = (text.match(/[A-Za-z_]\w*\+?=[^\s;&|'"\\]*/g) ?? []).map(assignmentOf);
+      const found = (text.match(/(?<![A-Za-z0-9_])[A-Za-z_]\w*\+?=[^\s;&|'"\\]*/g) ?? []).map(assignmentOf);
       return [...own, ...found, ...found.map((assignment) => ({ ...assignment, append: true }))];
     }
     let inside = 'child';
@@ -1276,11 +1313,13 @@ function inShellAssignmentsAt(commands, depth, reading) {
 }
 
 // The commands of a trap action or an eval text, without its here-document bodies. A text that sources a file may run a body in this shell (. /dev/stdin <<E), and one
-// with a tokenizer error has no reliable tokens, so their lines are all read as commands: that may only add assignments.
+// with a tokenizer error has no reliable tokens, so their lines are all read as commands: that may only add assignments. A text that runs eval or trap next to
+// a here-document may run its body too, so such a text is read as a whole as well.
 function actionCommands(text) {
   const parsed = tokenizeBash(text);
   const commands = parsedSubcommands(text, parsed.tokens, parsed.heredocs);
-  return parsed.errors.length > 0 || commands.some(sourcesFile) ? shellCommands(text) : commands;
+  const runsBody = parsed.heredocs.length > 0 && commands.some(runsInShell);
+  return parsed.errors.length > 0 || commands.some(sourcesFile) || runsBody ? shellCommands(text) : commands;
 }
 
 // Whether a text's commands write a config source, or run a shell text that does, at any depth (sh -c, bash -c, eval, trap, env -S). The git commands after
@@ -2827,7 +2866,7 @@ function parameterProgramHit(words) {
 // A value with neither name holds neither program (`CXX=g++`, `SUDO=""`). One `seen` set serves the whole read, so each variable of the text is read once and
 // the cost is linear in the size of the values; `seen` also stops `CXX="${CXX:-g++}"`.
 // A variable that a trap action sets (UNDECODED, see assignedValues) can hold either program, read as UNDECODED: the action can write it in ways that are not NAME=value words
-// (`printf -v p`, `read p`, `p[0]=git`, a nameref).
+// (`printf -v p`, `read p`, `p[0]=git`, a nameref; namesWrittenBy finds these names and assignedValues stores them as UNDECODED).
 function programReadings(name, assigned, seen = new Set([name])) {
   const readings = new Set();
   for (const value of assigned.get(name)) {
@@ -3680,10 +3719,18 @@ function overwrittenBranch(args) {
 }
 
 // Whether git branch -f, -M or -C can overwrite a branch of the target: false only when git says the branch it names does not exist.
+// The answer is kept for each directory and name in the budget of the reading, so a line that overwrites one branch many times runs git once.
 function branchMayExist(target) {
   const name = overwrittenBranch(target.gitArgs);
   if (name === null || target.targetUncertain || !LITERAL_PATH.test(name)) return true;
-  return branchPresence(target.dir, name) !== 'absent';
+  const key = JSON.stringify([target.dir, name]);
+  let presence = activeBudget.branches.get(key);
+  if (presence === undefined) {
+    checkTime();
+    presence = branchPresence(target.dir, name);
+    activeBudget.branches.set(key, presence);
+  }
+  return presence !== 'absent';
 }
 
 // The path of the work tree that git worktree remove names (the last word after remove that is not an option), or null when that path is not
