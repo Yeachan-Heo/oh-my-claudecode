@@ -804,6 +804,7 @@ export async function startMergeOrchestrator(
    * Adopts a rebase that Git has paused in a worker worktree and this process did not start: one left across a
    * hand-off, or one the worker started itself. Its resolution then sets the base as for a rebase this process
    * started. `onto` counts only when it is an ancestor of the leader, because the worker's Git state is not trusted.
+   * A rebase of another branch leaves the worker branch where it is, so its own tip is then the original one.
    */
   function adoptRebase(entry: WorkerEntry, rebaseDir: string): void {
     if (entry.rebase) return;
@@ -813,7 +814,9 @@ export async function startMergeOrchestrator(
     let leaderSha: string | undefined;
     try {
       leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
-      originalSha = readFileSync(join(rebaseDir, 'orig-head'), 'utf-8').trim() || originalSha;
+      if (readFileSync(join(rebaseDir, 'head-name'), 'utf-8').trim() === `refs/heads/${entry.workerBranch}`) {
+        originalSha = readFileSync(join(rebaseDir, 'orig-head'), 'utf-8').trim() || originalSha;
+      }
       const candidate = readFileSync(join(rebaseDir, 'onto'), 'utf-8').trim();
       if (OBJECT_SHA.test(candidate)) target = candidate;
       if (candidate && isAncestor(candidate, leaderSha)) onto = candidate;

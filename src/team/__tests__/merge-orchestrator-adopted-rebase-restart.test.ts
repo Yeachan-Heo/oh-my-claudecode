@@ -204,4 +204,105 @@ describe('a worker-started rebase that finishes between two owners', () => {
     },
     30_000,
   );
+
+  /** An owner sees the worker rebase a temporary branch or a detached HEAD, not its own branch, and stops unless it is kept. */
+  async function stopOwnerDuringOtherRebase(reflogs: 'on' | 'off', head: 'branch' | 'detached', keepOwner: boolean) {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `other-rebase-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    const { leaderBranch } = fixture;
+    const worker = fixture.workers[0]!;
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    if (reflogs === 'off') {
+      git(repoRoot, 'config', 'core.logAllRefUpdates', 'false');
+      for (const cwd of [repoRoot, worker.worktreePath]) {
+        const log = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
+        rmSync(isAbsolute(log) ? log : join(cwd, log), { force: true });
+      }
+    }
+    const base = fixture.getBranchSha(leaderBranch);
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    let owner = await startMergeOrchestrator(config);
+    active = owner;
+    await owner.registerWorker(worker.name, base);
+    const work = await fixture.commitFile(worker.name, 'work.txt', 'worker\n');
+    writeFileSync(join(repoRoot, 'shared.txt'), 'other\n');
+    writeFileSync(join(repoRoot, 'other.txt'), 'other\n');
+    git(repoRoot, 'add', 'shared.txt', 'other.txt');
+    git(repoRoot, 'commit', '-q', '-m', 'other work');
+    git(worker.worktreePath, 'checkout', '-q', ...(head === 'branch' ? ['-b', 'temporary'] : ['--detach']), base);
+    writeFileSync(join(worker.worktreePath, 'shared.txt'), 'temporary\n');
+    git(worker.worktreePath, 'add', 'shared.txt');
+    git(worker.worktreePath, 'commit', '-q', '-m', 'temporary work');
+    expect(() => git(worker.worktreePath, 'rebase', leaderBranch)).toThrow();
+    await owner.pollOnce();
+    expect(git(worker.worktreePath, 'status')).toContain('rebase in progress');
+    expect(fixture.getBranchSha(worker.branch)).toBe(work);
+    if (!keepOwner) {
+      await owner.drainAndStop({ handOff: true });
+      active = undefined;
+    }
+
+    /** Ends the rebase, returns to the worker branch and gives the commit the rebase left. */
+    const end = (how: 'abort' | 'finish'): string => {
+      if (how === 'finish') {
+        writeFileSync(join(worker.worktreePath, 'shared.txt'), 'resolved\n');
+        git(worker.worktreePath, 'add', 'shared.txt');
+      }
+      git(worker.worktreePath, 'rebase', how === 'finish' ? '--continue' : '--abort');
+      const result = git(worker.worktreePath, 'rev-parse', 'HEAD');
+      git(worker.worktreePath, 'checkout', '-q', worker.branch);
+      return result;
+    };
+    const poll = async (): Promise<void> => {
+      if (!keepOwner && !active) {
+        owner = await startMergeOrchestrator(config);
+        active = owner;
+        await owner.registerWorker(worker.name);
+      }
+      for (let count = 0; count < 3; count += 1) await owner.pollOnce();
+    };
+    const inLeader = (sha: string): boolean => git(repoRoot, 'branch', '--contains', sha, '--format=%(refname:short)')
+      .split('\n').includes(leaderBranch);
+    return { repoRoot, worker, base, work, end, poll, inLeader };
+  }
+
+  const otherRebases = (['on', 'off'] as const).flatMap(reflogs => (['branch', 'detached'] as const)
+    .flatMap(head => ([false, true] as const).map(keepOwner => [reflogs, head, keepOwner] as const)));
+
+  it.each(otherRebases.flatMap(row => (['abort', 'finish'] as const).flatMap(how => [false, true].map(commits => [...row, how, commits] as const))))(
+    'merges the worker after a rebase of something else with reflogs %s (%s, same owner: %s, %s, later commit first: %s)',
+    async (reflogs, head, keepOwner, how, commits) => {
+      const { worker, work, end, poll, inLeader } = await stopOwnerDuringOtherRebase(reflogs, head, keepOwner);
+      end(how);
+      const tip = commits ? await fixture.commitFile(worker.name, 'later.txt', 'later\n') : work;
+
+      await poll();
+      expect(inLeader(tip)).toBe(true);
+    },
+    30_000,
+  );
+
+  it.each(otherRebases.flatMap(row => (['reset', 'merge'] as const).map(how => [...row, how] as const)))(
+    'does not bring back removed leader commits from a rebase of something else with reflogs %s (%s, same owner: %s, %s)',
+    async (reflogs, head, keepOwner, how) => {
+      const { repoRoot, worker, base, end, poll } = await stopOwnerDuringOtherRebase(reflogs, head, keepOwner);
+      const result = end('finish');
+      if (how === 'reset') git(worker.worktreePath, 'reset', '-q', '--hard', result);
+      else git(worker.worktreePath, 'merge', '-q', '-m', 'take the other work', result);
+      git(repoRoot, 'reset', '-q', '--hard', base);
+
+      await poll();
+      expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+      expect(existsSync(join(repoRoot, 'other.txt'))).toBe(false);
+    },
+    30_000,
+  );
 });
