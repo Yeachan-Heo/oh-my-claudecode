@@ -33,14 +33,18 @@ export function noulAsBoolean(answer) {
   return probability === undefined ? null : probability >= NOUL_YES_THRESHOLD;
 }
 
-/** A Noul answer as yes: an unreadable value (missing, not finite, or outside 0-1) reads as no. */
-export function noulIsYes(answer) {
-  return noulAsBoolean(answer) === true;
+/**
+ * A Noul answer as yes: an unreadable value (missing, not finite, or outside 0-1) reads as no. The threshold is the
+ * point's own (default NOUL_YES_THRESHOLD).
+ */
+export function noulIsYes(answer, threshold = NOUL_YES_THRESHOLD) {
+  const probability = noulProbability(answer);
+  return probability !== undefined && probability >= threshold;
 }
 
-/** Yes for a probability from noulProbability; undefined is not yes. */
-export function isYesProbability(probability) {
-  return probability !== undefined && probability >= NOUL_YES_THRESHOLD;
+/** Yes for a probability from noulProbability at or above the point's threshold (default NOUL_YES_THRESHOLD); undefined is not yes. */
+export function isYesProbability(probability, threshold = NOUL_YES_THRESHOLD) {
+  return probability !== undefined && probability >= threshold;
 }
 
 /** The choice of an answer in lower case, or undefined when it has none. */

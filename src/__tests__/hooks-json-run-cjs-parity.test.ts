@@ -405,6 +405,9 @@ function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome 
       HOME: home,
       LANG: 'C.UTF-8',
       TMPDIR: tmp,
+      // run.cjs gives the hook a compile cache under HOME (Node 22.1+); the direct run gets none. Both sides run without it, so the
+      // files they leave in HOME are compared like for like. The cache itself is covered by run-cjs-compile-cache.test.ts.
+      NODE_DISABLE_COMPILE_CACHE: '1',
       CLAUDE_PLUGIN_ROOT: REPO_ROOT,
       CLAUDE_PROJECT_DIR: proj,
       CLAUDE_PLUGIN_DATA: join(home, '.claude', 'plugins', 'data', 'oh-my-claudecode-omc'),

@@ -144,9 +144,11 @@ describe("session-start with stale project memory", () => {
       `);
       expect(runHook()).not.toContain("[LLM Wiki:");
       expect(existsSync(join(projectDir, "locked"))).toBe(true);
-      await expect.poll(() => existsSync(join(wiki, ".wiki-lock.lock")), { timeout: 3000 }).toBe(false);
+      // The rebuild holds the lock while it reads the slow page, and a child that starts late holds it longer. Wait for the release
+      // up to a limit well past that; a lock that never goes away still fails here.
+      await expect.poll(() => existsSync(join(wiki, ".wiki-lock.lock")), { timeout: 15_000 }).toBe(false);
       expect(readFileSync(join(wiki, "index.md"), "utf8")).toContain("slow.md");
-    }, { NODE_OPTIONS: "--require=./slow-read.cjs" }));
+    }, { NODE_OPTIONS: "--require=./slow-read.cjs" }), 30_000);
 
   it("shows the wiki index in the same session start", () =>
     withProject((projectDir, runHook) => {

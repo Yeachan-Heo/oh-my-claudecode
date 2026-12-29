@@ -220,6 +220,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'SUBAGENT_QUESTIONS',
     'SUBAGENT_STOP_GATE',
     'SUBAGENT_REPORT_STRICT',
+    'AGENT_REMINDER',
     'HERDR_BRIDGE',
     'MISSION_BOARD_SERVE',
     'CONFLICT_HINT',

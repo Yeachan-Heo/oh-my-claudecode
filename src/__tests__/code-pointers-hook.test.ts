@@ -7,15 +7,15 @@ import { parseFileBatch } from '../lib/code-index/parse.js';
 import { POINTER_HEADER, pointerBlockWithin, promptQuery } from '../lib/code-index/pointers.js';
 import { openCodeIndex, refreshCodeIndex } from '../lib/code-index/refresh.js';
 import { fileStates } from '../lib/code-index/store.js';
-import { runInWorker } from '../tools/run-in-worker.js';
+import { runInChildProcess } from '../tools/run-in-worker.js';
 import { buildToolWorker } from './helpers/tool-worker.js';
 
-// The parse batches run in the tool worker. The tests replace the worker with an in-process parse, or with a batch that
-// never ends on its own, so that the deadline is reached whatever the speed of the machine.
+// The parse batches run in child processes of the tool worker. The tests replace the child with an in-process parse, or with a
+// batch that never ends on its own, so that the deadline is reached whatever the speed of the machine.
 vi.mock('../tools/run-in-worker.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../tools/run-in-worker.js')>()),
   toolWorkerScriptPath: () => 'bridge/tool-worker.cjs',
-  runInWorker: vi.fn(),
+  runInChildProcess: vi.fn(),
 }));
 
 const REPO_ROOT = join(import.meta.dirname, '..', '..');
@@ -41,7 +41,7 @@ function write(rel: string, content: string): void {
   writeFileSync(join(repo, rel), content);
 }
 
-// A committed repository of `count` small files: more than two parse batches of 200 files for count above 400.
+// A committed repository of `count` small files: more than two parse batches of 50 files for count above 100.
 function bigRepo(count: number): string {
   const dir = mkdtempSync(join(tmpdir(), 'omc-code-pointers-big-'));
   created.push(dir);
@@ -67,7 +67,7 @@ function runHost(script: string, payload: Record<string, unknown>, env: Record<s
   return { stdout: result.stdout, status: result.status };
 }
 
-// A parse batch in process: the tool worker runs the same function.
+// A parse batch in process: the child process runs the same function.
 async function parseInProcess(_task: string, payload: unknown): Promise<unknown> {
   const { root, paths } = payload as { root: string; paths: string[] };
   return parseFileBatch(root, paths);
@@ -83,7 +83,7 @@ function holdUntilAborted(signal?: AbortSignal): Promise<never> {
 }
 
 beforeEach(() => {
-  vi.mocked(runInWorker).mockImplementation(parseInProcess);
+  vi.mocked(runInChildProcess).mockImplementation(parseInProcess);
 });
 
 beforeAll(() => {
@@ -217,7 +217,7 @@ describe('pointer deadline', () => {
     const root = bigRepo(401);
     let started = 0;
     let aborted = 0;
-    vi.mocked(runInWorker).mockImplementation(async (_task, _payload, _timeoutMs, signal) => {
+    vi.mocked(runInChildProcess).mockImplementation(async (_task, _payload, _timeoutMs, signal) => {
       started += 1;
       return holdUntilAborted(signal).catch((error: unknown) => {
         aborted += 1;
@@ -235,7 +235,7 @@ describe('pointer deadline', () => {
     const root = bigRepo(401);
     const controller = new AbortController();
     let batches = 0;
-    vi.mocked(runInWorker).mockImplementation(async (task, payload, _timeoutMs, signal) => {
+    vi.mocked(runInChildProcess).mockImplementation(async (task, payload, _timeoutMs, signal) => {
       batches += 1;
       if (batches === 2) {
         controller.abort();

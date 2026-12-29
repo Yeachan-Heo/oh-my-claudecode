@@ -8,10 +8,10 @@
 import { writeFileSync } from 'fs';
 import { isMainThread, parentPort, workerData, Worker } from 'worker_threads';
 import { gunzipSync, inflateRawSync } from 'zlib';
-import { readDocumentPage, type DocumentPageRequest } from '../document/read-page.js';
+import type { DocumentPageRequest } from '../document/read-page.js';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
-import { runSqliteOperation, type SqliteEngine, type SqliteOperation } from './sqlite-task.js';
-import { runJqTask, type JqTaskPayload } from './jq-task.js';
+import type { SqliteEngine, SqliteOperation } from './sqlite-task.js';
+import type { JqTaskPayload } from './jq-task.js';
 
 hardenWindowsExeSearch();
 
@@ -20,7 +20,7 @@ type Task = (payload: unknown) => unknown;
 const TASKS: Record<string, Task> = {
   echo: (payload) => payload,
   // jq run (jq_query and omc jq): the result is jq's stdout, stderr and exit code, returned as a promise.
-  jq: (payload) => runJqTask(payload as JqTaskPayload),
+  jq: async (payload) => (await import('./jq-task.js')).runJqTask(payload as JqTaskPayload),
   // Inflates raw deflate data, or gzip data when payload.gzip is set. Output longer than payload.maxOutputLength is
   // reported as overLimit instead of an error, so the caller can name its own limit.
   inflate: (payload) => {
@@ -50,11 +50,16 @@ const TASKS: Record<string, Task> = {
     return renderMermaidASCII(mermaid, options);
   },
   // Reads one page of a document file (see document/read-page.ts). Resolves to the page text.
-  document: (payload) => readDocumentPage(payload as DocumentPageRequest),
-  // Parses a batch of code index files (src/lib/code-index/parse.ts). Imported on the first batch, so the bundle loads it lazily.
+  document: async (payload) => (await import('../document/read-page.js')).readDocumentPage(payload as DocumentPageRequest),
+  // Parses a batch of code index files, or with `probe` the fixed fragment of that extension (src/lib/code-index/parse.ts).
+  // Imported on the first batch, so the bundle loads it lazily.
   'code-index-parse': async (payload) => {
-    const { root, paths } = payload as { root: string; paths: string[] };
-    const { parseFileBatch } = await import('../../lib/code-index/parse.js');
+    const { root, paths, probe } = payload as { root: string; paths: string[]; probe?: string };
+    const { parseFileBatch, probeFile } = await import('../../lib/code-index/parse.js');
+    if (probe !== undefined) {
+      await probeFile(probe);
+      return [];
+    }
     return parseFileBatch(root, paths);
   },
 };
@@ -64,7 +69,7 @@ const TASKS: Record<string, Task> = {
 if (isMainThread) {
   TASKS.sqlite = (payload) => {
     const { operation, engines } = payload as { operation: SqliteOperation; engines?: SqliteEngine[] };
-    return runSqliteOperation(operation, engines);
+    return import('./sqlite-task.js').then((m) => m.runSqliteOperation(operation, engines));
   };
 }
 
