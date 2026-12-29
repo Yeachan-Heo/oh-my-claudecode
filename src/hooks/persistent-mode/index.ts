@@ -1197,6 +1197,27 @@ function readCodexRunReplies(toolResultText: string, artifactDir: string, spawne
   return replies;
 }
 
+// Non-approval verdicts. REJECT and ITERATE are the critic's template (agents/critic.md, "VERDICT: [REJECT / ITERATE / APPROVE]");
+// REJECTED is the word the Ralph verification prompt asks for ("If APPROVED ... If REJECTED").
+const NON_APPROVAL_VERDICT = '(?:REJECTED|REJECT|ITERATE)';
+const CODEX_VERDICT_LINE = new RegExp(`^VERDICT:[*\\s]*${NON_APPROVAL_VERDICT}\\b|^${NON_APPROVAL_VERDICT}(?:$|[:.,;]| - )`, 'i');
+
+/**
+ * The verdict of a Codex reply, read line by line. A line rejects when it is `VERDICT:` followed by a non-approval verdict,
+ * or starts with one and ends there or continues with `:`, `.`, `,`, `;` or ` - `. Markdown markers, `#`, `>`, `-`, backticks
+ * and spaces are removed from the start and end of the line first. Other prose does not reject, so "No critical issues
+ * found." or "Rejected inputs are handled correctly." do not.
+ */
+function codexReplyVerdict(text: string): { rejected: boolean; feedback: string } {
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/^[\s*#>\-`]+|[\s*#>\-`]+$/g, '');
+    if (CODEX_VERDICT_LINE.test(line)) {
+      return { rejected: true, feedback: line };
+    }
+  }
+  return { rejected: false, feedback: '' };
+}
+
 /**
  * Reviewer-authored tool results and hand-backs in the scanned window, in
  * transcript order. Each output carries the time its reviewer was spawned, so a
@@ -1342,9 +1363,9 @@ function checkReviewerAuthoredApprovalInMessages(
     artifactDir,
     (content) => /verified_complete/i.test(content),
   );
+  // A Codex reply whose verdict rejects does not approve; the rejection check reads the same verdict.
   return outputs.some((output) => detectArchitectApproval(output.text, verificationState)
-    // A Codex reply that also rejects does not approve; the rejection check reads the same reply.
-    && !(output.codex === true && detectArchitectRejection(output.text).rejected));
+    && !(output.codex === true && codexReplyVerdict(output.text).rejected));
 }
 
 type TranscriptUsage = {
@@ -1544,7 +1565,7 @@ function checkArchitectRejectionInTranscript(
         if (sinceMs !== null && (output.spawnedAt === null || output.spawnedAt < sinceMs)) {
           continue;
         }
-        const result = detectArchitectRejection(output.text);
+        const result = output.codex === true ? codexReplyVerdict(output.text) : detectArchitectRejection(output.text);
         if (result.rejected) {
           return result;
         }

@@ -391,20 +391,25 @@ describe('Stop gate regressions', () => {
     });
 
     it('ignores an artifact outside the artifact directory', async () => {
+      // The sidecar beside it is a valid approval, so only the directory check can refuse it.
       const outside = join(testDir, 'outside', 'codex-verify-the-task.md');
       mkdirSync(dirname(outside), { recursive: true });
       writeFileSync(outside, askArtifact('verify the task', codexApproval));
+      writeFileSync(outside.replace(/\.md$/, '.reply.json'), JSON.stringify({ exitCode: 0, stdout: codexApproval }));
       const turn = reviewerTurn('Bash', { command: runCommand }, `${outside}\n`);
       expect(await blocksWith('codex-outside-dir', turn)).toBe(true);
     });
 
-    it('ignores an artifact reached through a symbolic link, even one inside the directory', async () => {
+    it('ignores a reply sidecar reached through a symbolic link, even one inside the directory', async () => {
+      // The target sidecar is a valid approval, so only the refusal of a symbolic link can block it.
       const artifactDir = join(testDir, '.omc', 'artifacts', 'ask');
       mkdirSync(artifactDir, { recursive: true });
       const target = join(artifactDir, 'codex-real.md');
       writeFileSync(target, askArtifact('verify the task', codexApproval));
+      writeFileSync(target.replace(/\.md$/, '.reply.json'), JSON.stringify({ exitCode: 0, stdout: codexApproval }));
       const link = join(artifactDir, 'codex-link.md');
       symlinkSync(target, link);
+      symlinkSync(target.replace(/\.md$/, '.reply.json'), link.replace(/\.md$/, '.reply.json'));
       const turn = reviewerTurn('Bash', { command: runCommand }, `${link}\n`);
       expect(await blocksWith('codex-symlink', turn)).toBe(true);
     });
@@ -543,9 +548,35 @@ describe('Stop gate regressions', () => {
       expect(sidecar.stdout).toBe('Looks complete.\n');
     });
 
+    // Each line is one reply's verdict line, with the reading the hook must give it: true when it rejects.
+    const VERDICT_LINES: Array<[string, boolean]> = [
+      ['No critical or major issues found.', false],
+      ['Issues found: none.', false],
+      ['Critical path: bad input is rejected', false],
+      ['Minor: missing test for X', false],
+      ['Rejected inputs are handled correctly.', false],
+      ['**VERDICT: REJECT**', true],
+      ['REJECTED: tests fail.', true],
+      ['VERDICT: ITERATE', true],
+    ];
+    VERDICT_LINES.forEach(([line, rejects], index) => {
+      it(`with the approval tag, the line ${JSON.stringify(line)} ${rejects ? 'blocks' : 'releases'}`, async () => {
+        const run = await codexRun(`codex-verdict-approved-${index}`, { stdout: `${line}\n${APPROVAL}\n` });
+        expect(run.blocks).toBe(rejects);
+        if (rejects) {
+          expect(run.message).toContain('CODEX CRITIC REJECTED');
+        }
+      });
+
+      it(`without the approval tag, the line ${JSON.stringify(line)} blocks`, async () => {
+        const run = await codexRun(`codex-verdict-open-${index}`, { stdout: `${line}\n` });
+        expect(run.blocks).toBe(true);
+      });
+    });
+
     it('a reply that rejects does not approve, even when it also carries the approval tag', async () => {
       const run = await codexRun('codex-run-reject-and-approve', {
-        stdout: `Codex reviewer found issues: Missing tests.\n${APPROVAL}\n`,
+        stdout: `**VERDICT: REJECT**\nMissing tests.\n${APPROVAL}\n`,
       });
       expect(run.blocks).toBe(true);
       expect(run.message).toContain('CODEX CRITIC REJECTED');
