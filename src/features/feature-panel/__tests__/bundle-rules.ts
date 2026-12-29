@@ -301,7 +301,10 @@ export function ruleEight(input: RuleInput): RuleError[] {
   const check = (bundle: BundleEntry, name: string, sw: Switch | undefined, mode: string | undefined): void => {
     if (sw === undefined) return;
     const modes = modesOf(sw);
-    if (modes.length === 0) return;
+    if (modes.length === 0) {
+      if (mode !== undefined) errors.push(err(8, bundle.id, `${name} has no modes; the bundle must not name mode ${mode}`));
+      return;
+    }
     if (mode === undefined) errors.push(err(8, bundle.id, `${name} has modes (${modes.join(', ')}); the bundle must name one`));
     else if (!modes.includes(mode)) errors.push(err(8, bundle.id, `${name} has no mode ${mode}`));
   };

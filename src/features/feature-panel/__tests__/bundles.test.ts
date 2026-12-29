@@ -70,6 +70,11 @@ describe('rule 1: a feature has one home', () => {
     expect(ruleOne(repo)).toEqual([]);
   });
 
+  it('flags a feature with no home only when the catalog is complete', () => {
+    expect(ruleOne({ ...repo, complete: true, bundles: [] }).map((error) => error.message)).toContain('no home in any bundle or standalone');
+    expect(ruleOne({ ...repo, complete: false, bundles: [] })).toEqual([]);
+  });
+
   it('flags a feature that is in two bundles', () => {
     const copy = { ...base, id: 'copy-of-chat-notifications' };
     expect(ruleOne({ ...repo, bundles: [...repo.bundles, copy] })).not.toEqual([]);
@@ -113,14 +118,19 @@ describe('rule 4: a need of a core feature is met by the core, uses or a choice'
   it('flags a core need that the choice does not meet on every road', () => {
     const input = withFeatures(repo, { 'reply-core': reliesOnReply });
     const bundle = { ...base, core: [{ feature: 'reply-core' }], addons: [], uses: [] };
-    expect(ruleFour({ ...input, bundles: [bundle] })).not.toEqual([]);
+    expect(ruleFour({ ...input, bundles: [bundle] }).map((error) => error.message)).toEqual([
+      'core reply-core needs reply-enabled; neither the core, uses nor a choice meets it',
+    ]);
   });
 
   it('flags a uses list that holds more than the need', () => {
     const input = withFeatures(repo, { 'reply-core': reliesOnReply });
     const uses = [{ anyOf: ['reply-enabled', 'telegram'] }];
     const bundle = { ...base, core: [{ feature: 'reply-core' }], choices: [], addons: [], uses };
-    expect(ruleFour({ ...input, bundles: [bundle] })).not.toEqual([]);
+    // The fit check and the missing-need check both fire; the test asserts the fit message on its own.
+    expect(ruleFour({ ...input, bundles: [bundle] }).map((error) => error.message)).toContain(
+      'uses reply-enabled or telegram does not fit the need of reply-core: reply-enabled',
+    );
   });
 });
 
@@ -191,6 +201,16 @@ describe('rule 8: a switch with modes names an existing mode', () => {
     expect(ruleEight(repo)).toEqual([]);
   });
 
+  it('flags a member that names a mode on a switch with no modes', () => {
+    const input = withFeatures(repo, {
+      'plain-x': { switch: { kind: 'env', env: 'OMC_PLAIN_X', on: '1', off: '0' }, effects: [], title: 'Plain switch', needs: [] },
+    });
+    const bundle = { ...base, core: [{ feature: 'plain-x', mode: '1' }] };
+    expect(ruleEight({ ...input, bundles: [bundle] }).map((error) => error.message)).toEqual([
+      'plain-x has no modes; the bundle must not name mode 1',
+    ]);
+  });
+
   it('flags a member of a switch with modes that names no mode', () => {
     const input = withFeatures(repo, {
       'modes-x': {
@@ -209,12 +229,16 @@ describe('rule 9: a part or add-on with a serious effect has startsOff or onBeca
     expect(ruleNine(repo)).toEqual([]);
   });
 
-  it('flags an add-on that sends data and has neither text', () => {
-    const input = withFeatures(repo, {
-      'sends-x': { switch: manual.switch, effects: [{ kind: 'sends-data', when: 'on', text: 'Sends your text.' }], title: 'Sends text', needs: [] },
-    });
-    expect(ruleNine({ ...input, bundles: [{ ...base, addons: [...base.addons, { feature: 'sends-x', without: 'Nothing is sent.' }] }] })).not.toEqual([]);
-  });
+  it.each(['costs-money', 'sends-data', 'blocks', 'removes-protection'] as const)(
+    'flags an add-on with a %s effect and neither text',
+    (kind) => {
+      const input = withFeatures(repo, {
+        'serious-x': { switch: manual.switch, effects: [{ kind, when: 'on', text: 'A serious effect.' }], title: 'Serious effect', needs: [] },
+      });
+      const addons = [...base.addons, { feature: 'serious-x', without: 'Nothing is lost.' }];
+      expect(ruleNine({ ...input, bundles: [{ ...base, addons }] })).not.toEqual([]);
+    },
+  );
 });
 
 describe('rule 10: onBecause is not on a road, startsOff is not on the core', () => {
@@ -260,13 +284,33 @@ describe('rule 12: a bundle has a member and its texts fit the limits', () => {
   });
 
   it('flags a bundle with an empty core and no choice', () => {
-    expect(ruleTwelve({ ...repo, bundles: [{ ...base, core: [], choices: [] }] })).not.toEqual([]);
+    const messages = ruleTwelve({ ...repo, bundles: [{ ...base, core: [], choices: [] }] }).map((error) => error.message);
+    expect(messages).toEqual(['no member in the core or in a choice']);
+  });
+
+  it('flags a title of 41 characters and a summary of 111, and accepts 40 and 110', () => {
+    const over = ruleTwelve({ ...repo, bundles: [{ ...base, title: 'x'.repeat(41), summary: 'y'.repeat(111) }] }).map((error) => error.message);
+    expect(over).toEqual(['title has 41 characters; at most 40', 'summary has 111 characters; at most 110']);
+    const at = ruleTwelve({ ...repo, bundles: [{ ...base, title: 'x'.repeat(40), summary: 'y'.repeat(110) }] });
+    expect(at).toEqual([]);
+  });
+
+  it('flags a member text over 110 characters, with the feature and the key named', () => {
+    const core = [{ feature: 'notify', without: 'w'.repeat(111) }];
+    expect(ruleTwelve({ ...repo, bundles: [{ ...base, core }] }).map((error) => error.message)).toEqual([
+      'notify without has 111 characters; at most 110',
+    ]);
   });
 });
 
 describe('rule 13: starters are 1 to 8, each used once', () => {
   it('has no errors on the repo catalog', () => {
     expect(ruleThirteen(repo)).toEqual([]);
+  });
+
+  it('flags a starter that no bundle has only when the sets are complete', () => {
+    expect(ruleThirteen({ ...repo, complete: true, bundles: [] }).map((error) => error.message)).toContain('no bundle has it');
+    expect(ruleThirteen({ ...repo, complete: false, bundles: [] })).toEqual([]);
   });
 
   it('flags two bundles with the same starter', () => {
@@ -281,14 +325,40 @@ describe('rule 14: conflict pairs are real, listed once, and one sentence', () =
     expect(ruleFourteen(repo)).toEqual([]);
   });
 
-  it('flags a pair listed in both orders and an unknown id', () => {
+  it('flags a pair that is listed in the reverse order too', () => {
     const conflicts = [
       ...repo.conflicts,
       { a: 'trace-events', b: 'hook-timing', text: 'Duplicate.' },
       { a: 'hook-timing', b: 'trace-events', text: 'Duplicate.' },
-      { a: 'security-*', b: 'trace-events', text: 'Unknown.' },
     ];
-    expect(ruleFourteen({ ...repo, conflicts })).not.toEqual([]);
+    // The catalog may already list this pair; the test counts those too.
+    const listed = repo.conflicts.filter((conflict) => [conflict.a, conflict.b].sort().join('|') === 'hook-timing|trace-events').length;
+    expect(ruleFourteen({ ...repo, conflicts }).map((error) => error.message)).toContain(`listed ${listed + 2} times`);
+  });
+
+  it('flags a conflict with an unknown id, with the id named', () => {
+    const conflicts = [...repo.conflicts, { a: 'security-*', b: 'trace-events', text: 'Unknown.' }];
+    expect(ruleFourteen({ ...repo, conflicts }).map((error) => error.message)).toContain('unknown feature security-*');
+  });
+
+  it('flags a feature that conflicts with itself', () => {
+    const conflicts = [...repo.conflicts, { a: 'trace-events', b: 'trace-events', text: 'Itself.' }];
+    expect(ruleFourteen({ ...repo, conflicts }).map((error) => error.message)).toContain('a feature cannot conflict with itself');
+  });
+
+  it('flags a text of two sentences, and a text without a final full stop', () => {
+    const two = [...repo.conflicts, { a: 'trace-events', b: 'hook-timing', text: 'One. Two.' }];
+    const open = [...repo.conflicts, { a: 'trace-events', b: 'hook-timing', text: 'No full stop' }];
+    const message = 'text is not one sentence ending with a full stop';
+    expect(ruleFourteen({ ...repo, conflicts: two }).map((error) => error.message)).toContain(message);
+    expect(ruleFourteen({ ...repo, conflicts: open }).map((error) => error.message)).toContain(message);
+  });
+
+  it('flags a text of 111 characters and accepts one of 110', () => {
+    const over = [...repo.conflicts, { a: 'trace-events', b: 'hook-timing', text: `${'a'.repeat(110)}.` }];
+    const at = [...repo.conflicts, { a: 'trace-events', b: 'hook-timing', text: `${'a'.repeat(109)}.` }];
+    expect(ruleFourteen({ ...repo, conflicts: over }).map((error) => error.message)).toContain('text has 111 characters; at most 110');
+    expect(ruleFourteen({ ...repo, conflicts: at }).some((error) => error.message.includes('at most 110'))).toBe(false);
   });
 });
 

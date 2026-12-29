@@ -655,7 +655,7 @@ const features: FeatureEntry[] = [
     surface: 'cli',
     needs: [
       { kind: 'program', anyOf: ['docker', 'podman', 'kubectl'] },
-      { kind: 'command', run: 'omc graph target add <name> --kind <kind> --image <image>, then omc graph run <descriptor.json> --target <name>' },
+      { kind: 'command', run: 'omc graph target add <name> --kind <kind> --image <image>' },
     ],
     docs: 'docs/HOOKS.md#graph-run-switches',
   },

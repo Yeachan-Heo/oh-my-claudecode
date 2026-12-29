@@ -60,13 +60,14 @@ const file: GroupFile = {
       needs: [
         // Active counts only OMC_RUN_BUDGET_TOKENS (scripts/budget-guard.mjs), so only that variable meets the need there.
         { kind: 'env', anyOf: ['OMC_RUN_BUDGET_TOKENS'], when: { env: 'OMC_BUDGET_ENFORCE', value: 'active' } },
+        // The USD limit blocks only in hard, so the need is checked there. Off and shadow do not block. A run limit file with the variable unset also means hard; that case is not checked here.
         {
           kind: 'any',
           of: [
             { kind: 'command', run: 'omc budget usd <amount>' },
             { kind: 'env', anyOf: ['OMC_RUN_BUDGET_USD', 'OMC_RUN_BUDGET_TOKENS'] },
           ],
-          when: { env: 'OMC_BUDGET_ENFORCE', value: 'active', not: true },
+          when: { env: 'OMC_BUDGET_ENFORCE', value: 'hard' },
         },
       ],
       docs: 'docs/HOOKS.md',
@@ -239,13 +240,12 @@ const file: GroupFile = {
         {
           kind: 'less-context',
           when: 'on',
-          text: 'The model reads encoded tokens in place of the filter terms in MCP server replies; requests are decoded.',
+          text: 'The model reads encoded tokens in place of the terms in mcp-payload-filter.json in the OMC config folder, in MCP server replies; requests are decoded; with no terms there, traffic is forwarded unchanged.',
         },
       ],
       surface: 'cli',
       needs: [
         { kind: 'command', run: 'omc mcp-filter -- <server command>' },
-        { kind: 'command', run: 'list the terms in mcp-payload-filter.json in the OMC config folder' },
       ],
       docs: 'docs/REFERENCE.md',
     },
@@ -500,7 +500,7 @@ const file: GroupFile = {
       surface: 'session',
       needs: [
         { kind: 'program', anyOf: ['python3'] },
-        { kind: 'command', run: 'keep the OMC status line with rate limits shown, or run omc wait' },
+        { kind: 'feature', anyOf: ['hud', 'wait'] },
       ],
       docs: 'docs/HOOKS.md#five-hour-limit-guard-opt-in-not-part-of-the-plugin-hook-set',
     },

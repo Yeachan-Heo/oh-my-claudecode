@@ -113,9 +113,9 @@ export const guide: GuideFile = {
     },
   },
   options: {
-    'omc-jsonc:autopilot.skipQa': 'For people whose project is tested elsewhere, for example on GitHub. Autopilot saves time, but code that does not build can reach you. It is an instruction that Claude can miss, and it does not apply to named workflows.',
-    'omc-jsonc:autopilot.skipValidation': 'For small changes that you read yourself. It saves the model time of three reviewers, who look at completeness, security and code quality. Claude can miss this instruction. Named workflows ignore it.',
-    'omc-jsonc:autopilot.pauseAfterExpansion': 'For short or vague ideas: you can correct a misunderstanding before any planning. If nobody is there to answer, the run ends and /oh-my-claudecode:autopilot resumes it. Claude can miss this instruction; named workflows ignore it.',
-    'omc-jsonc:autopilot.pauseAfterPlanning': 'For everyone who wants to read the plan before files change. Without someone to answer, the run ends there, and /oh-my-claudecode:autopilot picks it up again. It is an instruction, not a lock, and named workflows ignore it.',
+    'omc-jsonc:autopilot.skipQa': 'For people whose project is tested elsewhere, for example on GitHub. Autopilot saves time, but code that does not build can reach you. A command for Claude that no hook checks; it does not apply to named workflows.',
+    'omc-jsonc:autopilot.skipValidation': 'For small changes that you read yourself. It saves the model time of three reviewers, who look at completeness, security and code quality. A command for Claude that no hook checks. Named workflows ignore it.',
+    'omc-jsonc:autopilot.pauseAfterExpansion': 'For short or vague ideas: you can correct a misunderstanding before any planning. If nobody is there to answer, the run ends and /oh-my-claudecode:autopilot resumes it. With --workflow the pause is skipped; the completion report names it.',
+    'omc-jsonc:autopilot.pauseAfterPlanning': 'For everyone who wants to read the plan before files change. Without someone to answer, the run ends there, and /oh-my-claudecode:autopilot picks it up again. An instruction, not a lock. With --workflow it is skipped; the report names it.',
   },
 };
