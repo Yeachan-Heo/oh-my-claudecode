@@ -2,7 +2,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -435,9 +435,147 @@ describe('a worker-started rebase that finishes between two owners', () => {
         await successor.registerWorker(worker.name);
       }
       for (let poll = 0; poll < 3; poll += 1) await active.pollOnce();
-      expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+      expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
       expect(existsSync(join(repoRoot, 'foreign-only.txt'))).toBe(false);
     },
     30_000,
   );
+
+  /** An owner observes a paused rebase onto the leader and hands off with its saved rebase evidence. */
+  async function adoptRebaseThenHandOff(reflogs: 'on' | 'off') {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `saved-rebase-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    const { leaderBranch } = fixture;
+    const worker = fixture.workers[0]!;
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    if (reflogs === 'off') {
+      git(repoRoot, 'config', 'core.logAllRefUpdates', 'false');
+      for (const cwd of [repoRoot, worker.worktreePath]) {
+        const log = git(cwd, 'rev-parse', '--git-path', 'logs/HEAD');
+        rmSync(isAbsolute(log) ? log : join(cwd, log), { force: true });
+      }
+    }
+    const base = fixture.getBranchSha(leaderBranch);
+    const config = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const owner = await startMergeOrchestrator(config);
+    active = owner;
+    await owner.registerWorker(worker.name, base);
+    const workerSha = await fixture.commitFile(worker.name, 'shared.txt', 'worker\n');
+    writeFileSync(join(repoRoot, 'shared.txt'), 'other\n');
+    writeFileSync(join(repoRoot, 'other.txt'), 'other\n');
+    git(repoRoot, 'add', 'shared.txt', 'other.txt');
+    git(repoRoot, 'commit', '-q', '-m', 'other work');
+    const target = fixture.getBranchSha(leaderBranch);
+    expect(() => git(worker.worktreePath, 'rebase', leaderBranch)).toThrow();
+    await owner.pollOnce();
+    expect(git(worker.worktreePath, 'status')).toContain('rebase in progress');
+    await owner.drainAndStop({ handOff: true });
+    active = undefined;
+    return { repoRoot, worker, base, target, workerSha, config };
+  }
+
+  it('keeps saved rebase evidence when the successor cannot read a rebase file before a leader reset', async () => {
+    const { repoRoot, worker, base, target, config } = await adoptRebaseThenHandOff('off');
+    const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    const restore = hideRebaseFile(worker.worktreePath, 'onto');
+    try {
+      await successor.registerWorker(worker.name);
+    } finally {
+      restore();
+    }
+    const persisted = JSON.parse(readFileSync(statePath, 'utf-8')) as {
+      verified?: { retiredBases?: Record<string, Record<string, unknown>> };
+    };
+    expect(persisted.verified?.retiredBases?.[worker.name]).toMatchObject({
+      kind: 'rebase', ontoSha: target, observed: true, target,
+    });
+
+    git(repoRoot, 'reset', '-q', '--hard', base);
+    await successor.pollOnce();
+    git(worker.worktreePath, 'rebase', '--abort');
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+  }, 30_000);
+
+  it('keeps saved rebase evidence when the leader is reset before the successor adopts the rebase', async () => {
+    const { repoRoot, worker, base, config } = await adoptRebaseThenHandOff('off');
+    git(repoRoot, 'reset', '-q', '--hard', base);
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name);
+    git(worker.worktreePath, 'rebase', '--abort');
+    for (let poll = 0; poll < 3; poll += 1) await successor.pollOnce();
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+  }, 30_000);
+
+  it.each([true, false])('does not re-publish a removed merge after a merge-kind record was replaced by an adopted rebase (published: %s)', async (published) => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `merge-replaced-abort-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    const { leaderBranch } = fixture;
+    const worker = fixture.workers[0]!;
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(leaderBranch);
+    writeFileSync(join(repoRoot, 'shared.txt'), 'other\n');
+    writeFileSync(join(repoRoot, 'other.txt'), 'other\n');
+    git(repoRoot, 'add', 'shared.txt', 'other.txt');
+    git(repoRoot, 'commit', '-q', '-m', 'other work');
+    const target = fixture.getBranchSha(leaderBranch);
+    const workerSha = await fixture.commitFile(worker.name, 'shared.txt', 'worker\n');
+    if (published) {
+      git(repoRoot, 'merge', '-q', '--no-ff', '-s', 'ours', '-m', 'published worker', worker.branch);
+      git(repoRoot, 'reset', '-q', '--hard', target);
+    }
+    expect(() => git(worker.worktreePath, 'rebase', leaderBranch)).toThrow();
+    const instanceId = randomUUID();
+    const stateDir = join(repoRoot, '.omc', 'state', 'team', teamName);
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'auto-merge-state.json'), JSON.stringify({
+      lastShas: { [worker.name]: workerSha },
+      verified: {
+        instanceId,
+        leaderBranch,
+        bases: {},
+        retiredBases: {
+          [worker.name]: { baseSha: base, originalSha: workerSha, ontoSha: target, kind: 'merge' },
+        },
+      },
+    }));
+    const config = {
+      teamName, instanceId, repoRoot, leaderBranch, cwd: repoRoot,
+      pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const owner = await startMergeOrchestrator(config);
+    active = owner;
+    await owner.registerWorker(worker.name);
+    await owner.pollOnce();
+    git(worker.worktreePath, 'rebase', '--abort');
+    // Drop the conflicting leader change so the worker would merge cleanly if its base were restored.
+    git(repoRoot, 'rm', '-q', 'shared.txt');
+    git(repoRoot, 'commit', '-q', '-m', 'drop shared');
+    const leaderAfter = fixture.getBranchSha(leaderBranch);
+    for (let poll = 0; poll < 3; poll += 1) await owner.pollOnce();
+    const containsWorker = git(repoRoot, 'branch', '--contains', workerSha, '--format=%(refname:short)')
+      .split('\n').includes(leaderBranch);
+    if (published) {
+      expect(fixture.getBranchSha(leaderBranch)).toBe(leaderAfter);
+      expect(containsWorker).toBe(false);
+    } else {
+      expect(containsWorker).toBe(true);
+    }
+  }, 30_000);
 });

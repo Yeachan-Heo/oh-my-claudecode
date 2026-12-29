@@ -143,6 +143,8 @@ interface RetiredBaseEvidence {
   observed?: boolean;
   /** The commit the rebase targeted, also when it is not in the leader. Absent when it could not be read. */
   target?: string;
+  /** Scratch merge retired before this rebase: its publication must be checked before any base is restored. */
+  mergeRetired?: { originalSha: string; ontoSha: string };
 }
 
 interface PersistedState {
@@ -211,12 +213,17 @@ function parseRebaseFinishReturn(message: string): string | undefined {
 function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const candidate = value as Partial<RetiredBaseEvidence>;
+  const fence = candidate.mergeRetired as { originalSha?: unknown; ontoSha?: unknown } | undefined;
+  const fenceOk = fence === undefined || (fence !== null && typeof fence === 'object' && !Array.isArray(fence)
+    && typeof fence.originalSha === 'string' && OBJECT_SHA.test(fence.originalSha)
+    && typeof fence.ontoSha === 'string' && OBJECT_SHA.test(fence.ontoSha));
   return typeof candidate.baseSha === 'string' && OBJECT_SHA.test(candidate.baseSha)
     && typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha)
     && typeof candidate.ontoSha === 'string' && OBJECT_SHA.test(candidate.ontoSha)
     && (candidate.kind === undefined || candidate.kind === 'rebase' || candidate.kind === 'merge')
     && (candidate.observed === undefined || typeof candidate.observed === 'boolean')
-    && (candidate.target === undefined || (typeof candidate.target === 'string' && OBJECT_SHA.test(candidate.target)));
+    && (candidate.target === undefined || (typeof candidate.target === 'string' && OBJECT_SHA.test(candidate.target)))
+    && fenceOk;
 }
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
@@ -839,7 +846,8 @@ export async function startMergeOrchestrator(
       }
       incomplete = true;
     }
-    const baseSha = entry.baseSha ?? entry.retiredBase?.baseSha;
+    const saved = entry.retiredBase;
+    const baseSha = entry.baseSha ?? saved?.baseSha;
     const evidence: RetiredBaseEvidence | undefined = baseSha
       ? {
         baseSha,
@@ -851,15 +859,31 @@ export async function startMergeOrchestrator(
         ...(target ? { target } : {}),
       }
       : undefined;
+    let rebaseEvidence = evidence;
+    if (evidence && !entry.baseSha) {
+      // A base retired earlier (for example before a failed scratch merge) has no usable baseSha;
+      // replace that record so another owner validates the adopted rewrite instead of the old retirement.
+      // Saved rebase evidence stays until its rewrite is settled: a later read can be incomplete or see
+      // a leader reset that drops proof the target was removed. Only the incomplete record this owner
+      // wrote for the same rebase can be replaced once the files are readable again.
+      const replaceRetired = !saved
+        || saved.kind === 'merge'
+        || (earlier?.incomplete === true && saved === earlier.evidence);
+      if (replaceRetired) {
+        const fence = saved?.kind === 'merge'
+          ? { originalSha: saved.originalSha, ontoSha: saved.ontoSha }
+          : saved?.mergeRetired;
+        const adopted: RetiredBaseEvidence = fence ? { ...evidence, mergeRetired: fence } : evidence;
+        entry.retiredBase = adopted;
+        rebaseEvidence = adopted;
+      }
+    }
     entry.rebase = {
       originalSha, onto, leaderSha,
       ...(baseSha ? { baseSha } : {}),
-      ...(evidence ? { evidence } : {}),
+      ...(rebaseEvidence ? { evidence: rebaseEvidence } : {}),
       ...(incomplete ? { incomplete } : {}),
     };
-    // A base retired earlier (for example before a failed scratch merge) has no usable baseSha;
-    // replace that record so another owner validates the adopted rewrite instead of the old retirement.
-    if (evidence && !entry.baseSha) entry.retiredBase = evidence;
   }
 
   function isAncestor(ancestor: string, descendant: string): boolean {
@@ -1049,12 +1073,15 @@ export async function startMergeOrchestrator(
       ontoSha?: string;
       observedOnto?: string;
       target?: string;
+      mergeRetired?: { originalSha: string; ontoSha: string };
     },
     workerSha: string,
     leaderSha: string,
     worktreePath: string,
     workerBranch: string,
   ): { base?: string; landedOnto?: string } {
+    // Work published by the merge that was retired before this rebase must not come back through its rewrite.
+    if (evidence.mergeRetired && workerWasPublishedAndRemoved(evidence.mergeRetired, leaderSha)) return {};
     const entries = readHeadReflog(worktreePath);
     if (!entries) return {};
     if (entries.length === 0) {
@@ -1204,7 +1231,7 @@ export async function startMergeOrchestrator(
    * after retirement, so a pruned old tip is normal gc and is skipped. A pruned candidate newer than ontoSha is
    * real doubt and stays inconclusive (throws) so missing evidence never authorizes restoring the base.
    */
-  function workerWasPublishedAndRemoved(evidence: RetiredBaseEvidence, leaderSha: string): boolean {
+  function workerWasPublishedAndRemoved(evidence: { originalSha: string; ontoSha: string }, leaderSha: string): boolean {
     const entries = gitOutput(
       config.repoRoot,
       'reflog',
@@ -1799,6 +1826,7 @@ export async function startMergeOrchestrator(
           ...(recorded ? { ontoSha: recorded.ontoSha } : {}),
           ...(recorded?.target ? { target: recorded.target } : {}),
           ...(rebase.onto ? { observedOnto: rebase.onto } : {}),
+          ...(recorded?.mergeRetired ? { mergeRetired: recorded.mergeRetired } : {}),
         },
         workerSha,
         leaderSha,
@@ -1813,10 +1841,12 @@ export async function startMergeOrchestrator(
       // only the target seen while the rebase ran can prove the outcome. That target may not be in the leader.
       const saved = entry.retiredBase;
       const baseSha = rebase.baseSha ?? saved?.baseSha;
+      const fence = saved?.mergeRetired ?? rebase.evidence?.mergeRetired;
       const kept: RetiredBaseEvidence | undefined = baseSha && rebase.onto
         ? {
           baseSha, originalSha: rebase.originalSha, ontoSha: rebase.onto, kind: 'rebase', observed: true,
           target: rebase.onto,
+          ...(fence ? { mergeRetired: fence } : {}),
         }
         : saved ?? rebase.evidence;
       if (kept && (!saved || saved.originalSha === rebase.originalSha)) {
