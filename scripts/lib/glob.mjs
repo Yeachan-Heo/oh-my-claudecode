@@ -13,7 +13,7 @@ export function globToRegExp(pattern) {
     const ch = pattern[i];
     if (ch === '*') {
       if (pattern[i + 1] === '*') {
-        if (pattern[i + 2] === '/') {
+        if ((i === 0 || pattern[i - 1] === '/') && pattern[i + 2] === '/') {
           out += '(?:.*/)?';
           i += 2;
         } else {

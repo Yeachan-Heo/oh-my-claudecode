@@ -85,6 +85,12 @@ describe('glob matcher shared with read-budget-preflight', () => {
     const trailing = globToRegExp('src/**');
     expect(trailing.test('src/x.ts')).toBe(true);
     expect(trailing.test('src/a/b/x.ts')).toBe(true);
+
+    const embedded = globToRegExp('foo**/bar');
+    expect(embedded.test('foo/bar')).toBe(true);
+    expect(embedded.test('foox/bar')).toBe(true);
+    expect(embedded.test('foox/y/bar')).toBe(true);
+    expect(embedded.test('foobar')).toBe(false);
   });
 });
 
