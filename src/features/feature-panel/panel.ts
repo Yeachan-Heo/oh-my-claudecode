@@ -759,7 +759,7 @@ function heldOf(sw: Switch, ctx: Ctx): string | undefined {
   return undefined;
 }
 
-/** The view of a switch. `ctx` is the session context, so the view shows what a change would refuse. */
+/** The view of a switch. `ctx` is the context of its feature: a project file that the omc commands do not read does not hold a `cli` switch. */
 function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[], ctx: Ctx): SwitchView {
   const held = heldOf(sw, ctx);
   const view: SwitchView = {
@@ -794,7 +794,7 @@ function settingViewOf(setting: SettingEntry, feature: FeatureEntry, ctx: Ctx): 
     setting.switch,
     setting.whenUnset,
     setting.effects,
-    ctx,
+    featureCtx,
   );
   return {
     name: setting.name,
@@ -893,7 +893,7 @@ function buildPanel(deps: PanelDeps): Built {
     const variable = variableOf(feature.switch);
     const gaps = missingGaps(feature.needs, needsOf(feature, featureCtx), deps.registry);
     return {
-      ...switchViewOf(resolved, feature.switch, feature.whenUnset, feature.effects, ctx),
+      ...switchViewOf(resolved, feature.switch, feature.whenUnset, feature.effects, featureCtx),
       id: feature.id,
       title: feature.title,
       summary: feature.summary,
