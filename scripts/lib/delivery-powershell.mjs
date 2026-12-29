@@ -114,8 +114,9 @@ function valueEnd(words, from) {
 // Whether a git or gh call of flat has an expression where its program name or subcommand is: git's subcommand after its flags, or
 // gh's top-level word and its subcommand, each after its flags. An expression in a flag's value or among the arguments is not one of them,
 // so git -C $repo status and gh pr view $n name no push or merge and do not make the text unreadable.
-function assembledName(flat) {
+function assembledName(flat, checkTime = () => {}) {
   for (const match of flat.matchAll(/(?<![\p{L}\p{N}_.-])(git|gh)(?:\.exe)?(?![\p{L}\p{N}_-])/giu)) {
+    checkTime();
     const isGh = match[1].toLowerCase() === 'gh';
     const valueFlags = isGh ? GH_VALUE_FLAGS : GIT_VALUE_FLAGS;
     const words = flat.slice(match.index + match[0].length).split(/[;|\r\n]/)[0].split(/\s+/).filter(Boolean);
@@ -163,7 +164,7 @@ function mayDeliver(command, checkTime = () => {}) {
   const git = SIEVE_GIT.test(flat);
   const gh = SIEVE_GH.test(flat);
   if (!git && !gh) return false;
-  if (assembledName(flat)) return true;
+  if (assembledName(flat, checkTime)) return true;
   return (git && (SIEVE_PUSH.test(flat) || SIEVE_SEND_PACK.test(flat))) || (gh && SIEVE_MERGE.test(flat));
 }
 
@@ -235,7 +236,7 @@ function substitutionCommands(text, depth, checkTime) {
 // (no $, backtick, @ or quote expansion). opener is what the command follows (a separator, '=', '&', '(' or '{', or null); depth is the
 // number of ( and { the command is inside, counted from depth0. Returns { commands, why }: why is the reason the text is not read (a
 // string or here-string that is not closed, a .NET call that starts a process or runs a text, a ${ that is not closed), or '' when it is.
-// checkTime() runs once per segment of the text and may throw to end a reading that takes too long.
+// checkTime() is called per segment and every 4096 steps of the scans; it may throw to end a reading that takes too long.
 function readCommands(command, depth0, checkTime = () => {}) {
   const commands = [];
   let words = [];

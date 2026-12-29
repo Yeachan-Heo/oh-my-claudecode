@@ -340,6 +340,7 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
 
   it.each([
     "REPLY=echo; sub=push; trap 'read <<< git' DEBUG; $REPLY $sub origin main",
+    "REPLY=echo; sub=push; trap 'read -rp Name <<< git' DEBUG; $REPLY $sub origin main",
     "REPLY=echo; sub=push; trap 'read -r < name.txt' DEBUG; $REPLY $sub origin main",
     "MAPFILE=echo; sub=push; trap 'mapfile -t <<< git' DEBUG; $MAPFILE $sub origin main",
     "MAPFILE=echo; sub=push; trap 'readarray -t <<< git' DEBUG; $MAPFILE $sub origin main",

@@ -48,6 +48,7 @@ import {
   type BlockedPane as BlockedPaneType,
 } from './types.js';
 import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/index.js';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import {
   createInitialState,
   getUsageProfileHash,
@@ -258,12 +259,14 @@ function readPidFile(config: Required<DaemonConfig>): DaemonPidRecord | null {
  * Write PID file with secure permissions, in two steps: the PID first, then the start identity.
  * The identity is read synchronously, so it must be read right after spawn; the file holds
  * only the PID until it is read, and stays that way if it cannot be read.
+ * The second write replaces the file atomically (temp file in the same directory, then rename),
+ * so a concurrent reader never sees a truncated PID file.
  */
 function writePidFile(pid: number, config: Required<DaemonConfig>): void {
   ensureStateDir(config);
   writeSecureFile(config.pidFilePath, String(pid));
   const startIdentity = getProcessStartIdentitySync(pid);
-  if (startIdentity !== null) writeSecureFile(config.pidFilePath, `${pid}\n${startIdentity}`);
+  if (startIdentity !== null) atomicWriteFileSync(config.pidFilePath, `${pid}\n${startIdentity}`);
 }
 
 /**

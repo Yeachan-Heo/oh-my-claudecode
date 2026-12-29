@@ -112,8 +112,8 @@ interface Lookup {
 
 /**
  * The layers that decide a variable: the shell, the project files, the user settings. `problem` names the user settings file when it
- * cannot be read, `projectProblem` the first project file that cannot be read; neither quotes the file. `projectProblemFile` is that
- * project file by its name in the project, `.claude/settings.json` or `.claude/settings.local.json`.
+ * cannot be read, `projectProblem` the message of each project file that cannot be read, joined with ` and `; neither quotes the file.
+ * `projectProblemFile` names those project files by their names in the project, `.claude/settings.local.json` first, joined with ` and `.
  */
 interface Layers {
   problem?: string;
@@ -182,7 +182,8 @@ function layersOf(deps: PanelDeps): { session: Layers; command: Layers } {
     return found;
   };
   const problem = userProblem;
-  const projectProblem = local.problem ?? project.problem;
+  const projectProblems = [local.problem, project.problem].filter((message): message is string => message !== undefined);
+  const projectProblem = projectProblems.length === 0 ? undefined : projectProblems.join(' and ');
   const badProjectFiles = [
     ...(local.problem !== undefined ? ['.claude/settings.local.json'] : []),
     ...(project.problem !== undefined ? ['.claude/settings.json'] : []),
@@ -449,7 +450,11 @@ function resolveList(sw: ListSwitch, whenUnset: WhenUnset, reader: ReaderName | 
   }
   if (typeof found.value !== 'string') {
     const note = 'The variable is not a text value; fix it by hand.';
-    return { state: 'custom', source: found.source, note, canToggle: false, howTo: 'Fix it by hand in settings.json.', revision };
+    const howTo =
+      found.source === 'project'
+        ? 'Fix it by hand in .claude/settings.local.json or .claude/settings.json.'
+        : 'Fix it by hand in settings.json.';
+    return { state: 'custom', source: found.source, note, canToggle: false, howTo, revision };
   }
   const own: Resolved = { state: listedIn(sw.env, sw.item, found.value) ? 'on' : 'off', source: found.source, canToggle: true, revision };
   return withSecondSource(own, reader, sw.env, ctx);
@@ -833,6 +838,8 @@ function blockOf(change: Change, label: string, sw: Switch, view: SwitchView, cu
     return view.howTo === undefined ? `${label} cannot be switched from here.` : `${label} is switched by hand: ${view.howTo}`;
   }
   if (change.to === 'reset' && sw.kind === 'command') return `${label} has no reset; switch it on or off.`;
+  // A list in settings.json that is not text is refused for every change: the write refuses it too, and --force does not replace it.
+  if (custom && sw.kind === 'list') return `${label} is switched by hand: Fix it by hand in settings.json.`;
   if (custom && change.force !== true) {
     return `${label} is set to another value; it was not changed. Run again with --force to replace it.`;
   }

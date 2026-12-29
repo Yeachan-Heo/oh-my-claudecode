@@ -139,7 +139,7 @@ function loadModel(): PanelModel | undefined {
     return undefined;
   }
   if (model.projectProblemFile !== undefined) {
-    warn(`Warning: ${model.projectProblemFile} cannot be read, so its values are not seen and the states shown may be wrong.`);
+    warn(`Warning: ${model.projectProblemFile} cannot be read, so the values there are not seen and the states shown may be wrong.`);
   }
   return model;
 }

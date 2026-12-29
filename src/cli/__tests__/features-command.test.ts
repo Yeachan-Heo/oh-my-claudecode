@@ -838,6 +838,7 @@ describe('omc features', () => {
       expect(exitCodeNow()).toBe(0);
       expect(warnings()).toHaveLength(1);
       expect(warnings()[0]).toContain('.claude/settings.local.json');
+      expect(warnings()[0]).toContain('so the values there are not seen');
     });
 
     it('names both files when both cannot be read, and list --json prints only JSON on stdout', async () => {
