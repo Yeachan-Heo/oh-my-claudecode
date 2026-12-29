@@ -23,12 +23,15 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { registerOwned } from ${JSON.stringify(OWNED_MODULE)};
 
 const [mode, kind, group, out] = process.argv.slice(2);
+// The shielded grandchild is a fresh sh that sets the SIGTERM ignore, writes its own pid to $0, then execs sleep, which keeps that pid.
+// The leader passes that script as $1 to the fresh sh.
 const grandchildScript = mode === 'shielded'
-  ? '(trap "" TERM; exec sleep 1000) & echo $! > "$0"; wait'
+  ? 'sh -c "$1" "$0" & wait'
   : 'sleep 1000 & echo $! > "$0"; wait';
+const shieldedGrandchild = 'trap "" TERM; echo $$ > "$0"; exec sleep 1000';
 let pid;
 if (mode === 'detached' || mode === 'shielded') {
-  const leader = spawn('sh', ['-c', grandchildScript, out + '.grandchild'], { detached: true, stdio: 'ignore' });
+  const leader = spawn('sh', ['-c', grandchildScript, out + '.grandchild', shieldedGrandchild], { detached: true, stdio: 'ignore' });
   leader.unref();
   pid = leader.pid;
 } else {
@@ -201,6 +204,21 @@ describe('omc doctor processes', () => {
     expect(endedNow(grandchild!)).toBe(false);
     expect(recordFiles(home)).toHaveLength(1);
     expect(logged.join('\n')).toContain('other members of its process group are still running');
+  }, 15_000);
+
+  it.skipIf(process.platform === 'win32')('refuses a second stop once the group leader has ended, says the members run on, and signals nothing', async () => {
+    const { pid, grandchild } = registerAsOrphan('shielded', 'council', true);
+    expect(await doctorProcessesCommand({ stop: String(pid) })).toBe(0);
+    expect(await waitEnded(pid)).toBe(true);
+    expect(endedNow(grandchild!)).toBe(false);
+    logged.length = 0;
+
+    const code = await doctorProcessesCommand({ stop: String(pid) });
+
+    expect(code).toBe(1);
+    expect(logged.join('\n')).toContain('the group leader has ended, but other members of its process group are still running; OMC does not stop them');
+    expect(endedNow(grandchild!)).toBe(false);
+    expect(recordFiles(home)).toHaveLength(1);
   }, 15_000);
 
   it.skipIf(process.platform === 'win32')('stops an orphan language-server child by its identity and removes the record', async () => {

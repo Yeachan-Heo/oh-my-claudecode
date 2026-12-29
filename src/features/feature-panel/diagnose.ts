@@ -8,7 +8,7 @@
  */
 
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { findOnPath } from '../../../scripts/lib/browser-detect.mjs';
 import { commandInvocation } from '../../../scripts/lib/windows-shim.mjs';
@@ -17,8 +17,8 @@ import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { NOTE as BROWSER_NOTE } from './adapters/browser.js';
 import { readConfigKey } from './config-store.js';
-import { checkResult, envNeedNames, missingNeeds, type NeedContext } from './needs.js';
-import { defaultDeps, loadPanelWith, type PanelDeps } from './panel.js';
+import { activeLeafNeeds, checkResult, envNeedNames, missingNeeds, type NeedContext } from './needs.js';
+import { defaultDeps, loadPanelWith, locationOf, type PanelDeps } from './panel.js';
 import { loadedBySettings, readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
 import {
   leafNeeds,
@@ -152,15 +152,6 @@ function shellOf(env: NodeJS.ProcessEnv, loaded: ReadonlyMap<string, string>): N
     if (shell[name] === value) delete shell[name];
   }
   return shell;
-}
-
-/** The real place of a path, as panel.ts `locationOf` reads it: a link to a file is that file. A path that does not exist is itself. */
-function locationOf(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
-  }
 }
 
 /**
@@ -646,8 +637,9 @@ function valueFindings(run: Run, name: string): Finding[] {
         ),
       ];
     }
-    // A command that the feature's needs run in a plain shell does not see a value that only settings.json holds.
-    const plainShell = run.entry.surface === 'session' && run.entry.needs.flatMap(leafNeeds).some((need) => need.kind === 'command');
+    // A command that the feature's active needs run in a plain shell does not see a value that only settings.json holds.
+    const plainShell =
+      run.entry.surface === 'session' && activeLeafNeeds(run.entry.needs, needContextOf(run)).some((need) => need.kind === 'command');
     if (found.source === 'settings' && plainShell && !HOOK_ONLY_VALUES.includes(name) && !loadedBySettings(run.deps.registry, name, found.value)) {
       return [
         problem(

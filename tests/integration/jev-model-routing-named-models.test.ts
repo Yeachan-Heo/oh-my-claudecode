@@ -659,7 +659,7 @@ describe("pre-tool-enforcer.mjs: Jev model-routing for calls that name a model (
       expect(routed).toEqual({ ...input.tool_input, effort: "medium" });
       return false;
     }
-    const CLAUDE_VALUES = ["opus[1m]", "OPUS[1M]", " sonnet ", "fable[200k]", "Haiku", "Claude-Opus-4-8", "claude-opus-4-8[1m]"];
+    const CLAUDE_VALUES = ["opus[1m]", "OPUS[1M]", " sonnet ", "fable[200k]", "Haiku", "Claude-Opus-4-8", "claude-opus-4-8[1m]", "opusplan", "default", "best"];
     const OTHER_VALUES = [
       "global.anthropic.claude-opus-4-6-v1:0",
       " global.anthropic.claude-opus-4-6-v1:0[1m] ",
@@ -668,7 +668,6 @@ describe("pre-tool-enforcer.mjs: Jev model-routing for calls that name a model (
       "vertex_ai/claude-opus-4-6",
       "GLM-5",
       "glm-5[1m]",
-      "opusplan",
     ];
 
     it.each(TIER_DEFAULT_KEYS)("a suffixed alias in %s is a Claude provider", async (key) => {
@@ -689,13 +688,13 @@ describe("pre-tool-enforcer.mjs: Jev model-routing for calls that name a model (
     }, 15000);
 
     it.each(["CLAUDE_MODEL", "ANTHROPIC_MODEL"])("%s with a suffixed, padded or upper-case alias is a Claude provider", async (key) => {
-      for (const value of ["opus[1m]", " SONNET[200K] ", "fable"]) {
+      for (const value of ["opus[1m]", " SONNET[200K] ", "fable", "opusplan"]) {
         expect(await aliasReplaces({ [key]: value }), value).toBe(true);
       }
     }, 30000);
 
     it.each(["CLAUDE_MODEL", "ANTHROPIC_MODEL"])("%s with a non-Claude name, padded or suffixed, is a non-Claude provider", async (key) => {
-      for (const value of [" deepseek-chat ", "deepseek-chat[1m]", "opusplan"]) {
+      for (const value of [" deepseek-chat ", "deepseek-chat[1m]"]) {
         expect(await aliasReplaces({ [key]: value }), value).toBe(false);
       }
     }, 30000);

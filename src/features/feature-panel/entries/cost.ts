@@ -58,12 +58,15 @@ const file: GroupFile = {
       surface: 'session',
       appliesNow: true,
       needs: [
+        // Active counts only OMC_RUN_BUDGET_TOKENS (scripts/budget-guard.mjs), so only that variable meets the need there.
+        { kind: 'env', anyOf: ['OMC_RUN_BUDGET_TOKENS'], when: { env: 'OMC_BUDGET_ENFORCE', value: 'active' } },
         {
           kind: 'any',
           of: [
             { kind: 'command', run: 'omc budget usd <amount>' },
             { kind: 'env', anyOf: ['OMC_RUN_BUDGET_USD', 'OMC_RUN_BUDGET_TOKENS'] },
           ],
+          when: { env: 'OMC_BUDGET_ENFORCE', value: 'active', not: true },
         },
       ],
       docs: 'docs/HOOKS.md',

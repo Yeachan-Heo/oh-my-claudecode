@@ -375,6 +375,18 @@ describe('prompt prerequisites on the plugin hooks', () => {
     });
   });
 
+  it('saves no requirement on a binary file that Read does not open, and keeps the images Read shows and PDFs', () => {
+    const sb = sandbox(ENABLED);
+    writeFileSync(join(sb.project, 'src', 'app.db'), Buffer.from([0x53, 0x51, 0x4c, 0x00]));
+    writeFileSync(join(sb.project, 'src', 'scan.bmp'), Buffer.from([0x42, 0x4d, 0x00, 0x00]));
+    writeFileSync(join(sb.project, 'src', 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(sb.project, 'src', 'photo.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    writeFileSync(join(sb.project, 'src', 'guide.pdf'), '%PDF-1.4\n');
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `src/app.db`, `src/scan.bmp`, `src/shot.png`, `src/photo.jpg` and `src/guide.pdf` before editing.\n');
+    const required = stateJson(stateOf(sb) as string).required_file_paths.map((path) => basename(path)).sort();
+    expect(required).toEqual(['guide.pdf', 'notes.md', 'photo.jpg', 'shot.png']);
+  });
+
   // OMC_IMAGE_DOWNSCALE: a full Read of a large PNG runs on its copy in <state>/images, named by a hash of the bytes it was made from. PostToolUse
   // gets the copy's path. The copy counts for the PNG it was made from, and for no other picture.
   describe('a Read that OMC_IMAGE_DOWNSCALE copied', () => {

@@ -16,7 +16,7 @@ import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/se
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ProfilesDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ConfigRead } from './config-store.js';
-import type { CheckName, ConfigFile, Need } from './types.js';
+import type { CheckName, ConfigFile, Need, NeedWhen } from './types.js';
 
 export interface NeedContext {
   /** The value a variable has in the first layer that sets it; undefined when no layer does. */
@@ -144,7 +144,7 @@ function visionResult(env: NodeJS.ProcessEnv): CheckResult {
   const tiers = (input as { models?: unknown }).models;
   const idOf = (tier: 'opus' | 'sonnet'): unknown =>
     tiers !== null && typeof tiers === 'object' ? (tiers as Record<string, { id?: unknown } | undefined>)[tier]?.id : undefined;
-  const hasTierIds = typeof idOf('opus') === 'string' && typeof idOf('sonnet') === 'string';
+  const hasTierIds = [idOf('opus'), idOf('sonnet')].every((id) => typeof id === 'string' && id.trim() !== '');
   if (!hasTierIds) return { met: null, text: PROFILE_CONFIG_TEXT };
   const extra = (input as { extraModels?: unknown }).extraModels;
   const entries = extra !== null && typeof extra === 'object' ? Object.entries(extra as Record<string, unknown>) : [];
@@ -247,7 +247,29 @@ export function envNeedNames(need: Extract<Need, { kind: 'env' }>): string[] {
   return need.anyOf.map((name) => (values[name] === undefined ? name : `${name}=${values[name]}`));
 }
 
+/** Whether the condition of a need holds: its variable has the value, or, with `not`, any other value. */
+function whenHolds(when: NeedWhen, context: NeedContext): boolean {
+  const holds = context.envValue(when.env) === when.value;
+  return when.not === true ? !holds : holds;
+}
+
+/** Whether a need's own condition holds: a need without `when` is active. */
+function needActive(need: Need, context: NeedContext): boolean {
+  if ((need.kind === 'env' || need.kind === 'any') && need.when !== undefined) return whenHolds(need.when, context);
+  return true;
+}
+
+/** The leaves of the needs whose conditions hold, with an `any`'s condition applied to its members. */
+export function activeLeafNeeds(needs: readonly Need[], context: NeedContext): Need[] {
+  return needs.flatMap((need) => {
+    if (!needActive(need, context)) return [];
+    return need.kind === 'any' ? activeLeafNeeds(need.of, context) : [need];
+  });
+}
+
 function missingOf(need: Need, context: NeedContext): string[] {
+  // A need with a condition is not checked while the condition does not hold.
+  if (!needActive(need, context)) return [];
   switch (need.kind) {
     case 'program': {
       const found = need.anyOf.some((name) => findOnPath(name, context.processEnv) !== null);

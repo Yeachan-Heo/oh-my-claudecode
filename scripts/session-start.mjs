@@ -49,7 +49,7 @@ import { prWatchConfirm, prWatchPeek } from './lib/pr-watch-inbox.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
 import { referenceContextBlock, startReferenceSyncInBackground } from './lib/references.mjs';
 import { wishSummary } from './lib/wishlist.mjs';
-import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { isNonClaudeModelName, isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, autoMemoryEnabled, autoMemoryProjectOf, draftCount, readSummary, startedToday } from './lib/auto-memory-store.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
@@ -1186,8 +1186,7 @@ function shouldEmitModelRoutingOverride(directory) {
 
   if (isBedrockSession() || isVertexSession()) return true;
 
-  const modelId = getSessionModelId();
-  if (modelId && !modelId.toLowerCase().includes('claude')) return true;
+  if (isNonClaudeModelName(getSessionModelId())) return true;
 
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
   if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl)) return true;

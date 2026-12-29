@@ -377,6 +377,14 @@ describe('Factcheck Guard review findings', () => {
     expect(cutProjectDirs('//serwer/udzial/../w2/a', ['//serwer/udzial'])).toBe('//serwer/udzial/../w2/a');
   });
 
+  it('a // project root matches the same path spelled with single slashes', () => {
+    expect(cutProjectDirs('ls /fileserver/share/app/build', ['//fileserver/share/app'])).toBe(`ls ${sep}/build`);
+  });
+
+  it('a project dir closed by ) in a command substitution is cut', () => {
+    expect(cutProjectDirs('x=$(ls /repo/.omc/app)', ['/repo/.omc/app'])).toBe(`x=$(ls ${sep})`);
+  });
+
   it('a command that spells a // project root (network share) names the project, so its build dir is not forbidden and its .omc/ still is', () => {
     const worktree = '//server/share/.omc/team/w1';
     const claims = baseClaims();

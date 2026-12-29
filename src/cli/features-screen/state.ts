@@ -57,10 +57,12 @@ export type Scope = { kind: 'group'; id: GroupId } | { kind: 'on' } | { kind: 'c
 
 type MenuAction =
   | { kind: 'close' }
-  | { kind: 'choose'; control: Control; to: Change['to']; mode?: string; force: boolean; queue?: Control[] }
+  | { kind: 'choose'; control: Control; to: Change['to']; mode?: string; force: boolean; queue?: Control[]; declined?: string[] }
   | { kind: 'forget'; control: Control }
-  /** Turns on what another change needs, then looks for the next need of the features in `queue`. */
-  | { kind: 'also'; control: Control; queue: Control[] }
+  /** Turns on what another change needs, then looks for the next need of the features in `queue`. `declined` lists the switches the user kept. */
+  | { kind: 'also'; control: Control; queue: Control[]; declined: string[] }
+  /** Keeps a value the panel does not know: that switch stays as it is, and the other needs in `queue` go on. */
+  | { kind: 'keep'; control: Control; queue: Control[]; declined: string[] }
   | { kind: 'review' }
   | { kind: 'quit' };
 
@@ -549,7 +551,7 @@ function forget(state: ScreenState, control: Control): ScreenState {
 }
 
 /** The features that can meet the first open need of a switch. One need may name several features; one of them is enough. */
-function proposals(state: ScreenState, control: Control): FeatureView[] {
+function proposals(state: ScreenState, control: Control, declined: readonly string[]): FeatureView[] {
   const { feature } = control;
   const needs = control.isOption
     ? stateAfterSave(state, feature) === 'off'
@@ -558,13 +560,16 @@ function proposals(state: ScreenState, control: Control): FeatureView[] {
     : feature.missing
         .map((text) => namedFeatures(state.model, text))
         .filter((named) => named.every((other) => stateAfterSave(state, other) !== 'on'));
-  return needs.map((named) => named.filter((other) => other.canToggle && other.state !== 'custom')).find((named) => named.length > 0) ?? [];
+  const open = needs.map((named) =>
+    named.filter((other) => other.canToggle && other.state !== 'custom' && !declined.includes(targetKey({ feature: other.id }))),
+  );
+  return open.find((named) => named.length > 0) ?? [];
 }
 
-/** Proposes to turn on what the changes in `queue` need. The screen never turns on a second feature by itself. */
-function propose(state: ScreenState, queue: Control[]): ScreenState {
+/** Proposes to turn on what the changes in `queue` need. The screen never turns on a second feature by itself. `declined` is skipped. */
+function propose(state: ScreenState, queue: Control[], declined: string[]): ScreenState {
   for (const control of queue) {
-    const others = proposals(state, control);
+    const others = proposals(state, control, declined);
     if (others.length === 0) continue;
     return openMenu(state, {
       title: `${control.title} needs another feature`,
@@ -572,7 +577,7 @@ function propose(state: ScreenState, queue: Control[]): ScreenState {
       options: [
         ...others.map((other): MenuOption => {
           const [needed] = controlsOf(other);
-          return { label: `Also turn on ${other.title}`, action: { kind: 'also', control: needed, queue: [...queue, needed] } };
+          return { label: `Also turn on ${other.title}`, action: { kind: 'also', control: needed, queue: [...queue, needed], declined } };
         }),
         { label: `Only ${control.title}`, action: { kind: 'close' } },
       ],
@@ -587,18 +592,33 @@ function holdsUnknown(control: Control): boolean {
 }
 
 /** Notes a change. A value the panel does not know is replaced only after its own confirmation. `queue` goes on once the change is noted. */
-function choose(state: ScreenState, control: Control, to: Change['to'], mode: string | undefined, force: boolean, queue: Control[] = [control]): ScreenState {
+function choose(
+  state: ScreenState,
+  control: Control,
+  to: Change['to'],
+  mode: string | undefined,
+  force: boolean,
+  queue: Control[] = [control],
+  declined: string[] = [],
+): ScreenState {
   const agreed = force || state.pending.get(control.key)?.force === true;
-  if (holdsUnknown(control) && !agreed) return askReplace(state, control, to, mode, queue);
+  if (holdsUnknown(control) && !agreed) return askReplace(state, control, to, mode, queue, declined);
   // Picking the state the switch already has is no change, so nothing waits for it. Agreeing to replace a stored unknown value always changes the file.
   const unknownStored = control.view.storedCustom === true;
   const sameAsNow = to === control.view.state && mode === control.view.mode && !unknownStored;
   const changed = sameAsNow ? forget(state, control) : put(state, control, to, mode, agreed);
-  return to === 'on' ? propose(changed, queue) : changed;
+  return to === 'on' ? propose(changed, queue, declined) : changed;
 }
 
-/** The question before a value the panel does not know is replaced. Agreeing goes on with `queue`. */
-function askReplace(state: ScreenState, control: Control, to: Change['to'], mode: string | undefined, queue: Control[]): ScreenState {
+/** The question before a value the panel does not know is replaced. Agreeing goes on with `queue`; keeping it skips only this switch. */
+function askReplace(
+  state: ScreenState,
+  control: Control,
+  to: Change['to'],
+  mode: string | undefined,
+  queue: Control[],
+  declined: string[],
+): ScreenState {
   const text =
     control.view.state === 'custom'
       ? 'It is set to a value the panel does not know. The panel does not show that value and cannot bring it back.'
@@ -607,20 +627,25 @@ function askReplace(state: ScreenState, control: Control, to: Change['to'], mode
     title: `Replace the value of ${control.title}?`,
     text: [text],
     options: [
-      { label: 'Keep the value', action: { kind: 'close' } },
+      { label: 'Keep the value', action: { kind: 'keep', control, queue, declined } },
       {
         label: `Replace it with: ${changeText({ control, to, mode })}`,
-        action: { kind: 'choose', control, to, ...(mode === undefined ? {} : { mode }), force: true, queue },
+        action: { kind: 'choose', control, to, ...(mode === undefined ? {} : { mode }), force: true, queue, declined },
       },
     ],
   });
 }
 
 /** Turns on a switch that another change needs. A value the panel does not know is replaced only after the question of choose(). */
-function also(state: ScreenState, control: Control, queue: Control[]): ScreenState {
+function also(state: ScreenState, control: Control, queue: Control[], declined: string[]): ScreenState {
   const agreed = state.pending.get(control.key)?.force === true;
-  if (holdsUnknown(control) && !agreed) return askReplace(state, control, 'on', undefined, queue);
-  return propose(put(state, control, 'on', undefined, agreed), queue);
+  if (holdsUnknown(control) && !agreed) return askReplace(state, control, 'on', undefined, queue, declined);
+  return propose(put(state, control, 'on', undefined, agreed), queue, declined);
+}
+
+/** Keeps a value the panel does not know: this switch stays as it is, and the needs of the others in `queue` go on. */
+function keep(state: ScreenState, control: Control, queue: Control[], declined: string[]): ScreenState {
+  return propose(state, queue.filter((other) => other.key !== control.key), [...declined, control.key]);
 }
 
 const READ_ONLY = 'Read only: nothing can be changed. Fix it, then run omc features again.';
@@ -805,11 +830,13 @@ function act(state: ScreenState, action: MenuAction): Step {
     case 'close':
       return { state: closed };
     case 'choose':
-      return { state: choose(closed, action.control, action.to, action.mode, action.force, action.queue) };
+      return { state: choose(closed, action.control, action.to, action.mode, action.force, action.queue, action.declined) };
     case 'forget':
       return { state: forget(closed, action.control) };
     case 'also':
-      return { state: also(closed, action.control, action.queue) };
+      return { state: also(closed, action.control, action.queue, action.declined) };
+    case 'keep':
+      return { state: keep(closed, action.control, action.queue, action.declined) };
     case 'review':
       return { state: review(closed) };
     case 'quit':

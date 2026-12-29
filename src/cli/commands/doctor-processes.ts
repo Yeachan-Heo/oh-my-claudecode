@@ -93,7 +93,13 @@ async function stopRecord(text: string): Promise<StopResult> {
   let outcome: string;
   if (record.group) {
     const captured = captureOwnedProcessGroup(pid);
-    if (!captured) return refusal(text, 'the start identity or process group cannot be read now');
+    if (!captured) {
+      // The leader has ended and its group still has members: they are not stopped, and the refusal says so.
+      if (hasEnded(pid) && groupAlive(pid)) {
+        return refusal(text, 'the group leader has ended, but other members of its process group are still running; OMC does not stop them');
+      }
+      return refusal(text, 'the start identity or process group cannot be read now');
+    }
     // A council seat leads its own group. Any other group would be the group of unrelated processes, so it is never signalled.
     if (captured.processGroupId !== pid) return refusal(text, 'the process does not lead its own process group');
     if (!stillOrphan(record)) return refusal(text, 'the record changed before the stop; nothing was signalled');

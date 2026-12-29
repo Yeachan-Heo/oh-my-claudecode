@@ -7,7 +7,7 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from 'fs';
 import { createHash } from 'crypto';
 import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, parse, sep } from 'path';
 import { homedir } from 'os';
@@ -25,6 +25,7 @@ import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { planDirectories } from './lib/plan-reminder.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
+import { parseFrontmatter } from './lib/project-registers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from './lib/read-budget-preflight.mjs';
@@ -49,7 +50,7 @@ import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, recordJevApplie
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
 import { agentLimit, agentPoolActive, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
 import { formatSpendReason, invalidCeilingsOf, measureSpend, spendMode, spendPolicy, spendReason } from './lib/spend-admission.mjs';
-import { isTransparentLoopbackProxyUrl, isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { isNonClaudeModelName, isProviderSpecificModelId, isTransparentLoopbackProxyUrl, isTruthyProviderFlag, TIER_ALIASES } from './lib/provider-env-helpers.mjs';
 import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, jevLogContextOf, resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -85,14 +86,6 @@ import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
-// Inlined from src/config/models.ts — avoids a dist/ import so the hook works
-// before a build and stays consistent with the TypeScript source.
-function isProviderSpecificModelId(modelId) {
-  if (/^((us|eu|ap|apac|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) return true;
-  if (/^arn:aws(-[^:]+)?:bedrock:/i.test(modelId)) return true;
-  if (modelId.toLowerCase().startsWith('vertex_ai/')) return true;
-  return false;
-}
 function hasExtendedContextSuffix(modelId) {
   return /\[\d+[mk]\]$/i.test(modelId);
 }
@@ -179,6 +172,12 @@ function isCustomBaseUrlEnv() {
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
   return Boolean(baseUrl) && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxyUrl(baseUrl);
 }
+// The session model (normalizedSessionModelId: CLAUDE_MODEL, then ANTHROPIC_MODEL) names a model that is not Claude's, e.g. a gateway
+// model ID. A Bedrock or Vertex session (flag or provider-specific model ID) keeps the group alias: it is not counted here.
+function isNonClaudeSessionModelEnv() {
+  const model = normalizedSessionModelId();
+  return model !== '' && isNonClaudeModelName(model) && !isCloudProviderEnv(true);
+}
 // The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
 // http://127.0.0.1:<that port> (the same rule as isAccountPoolGateway in scripts/provider/lib/env.cjs).
 function isAccountPoolGateway(baseUrl) {
@@ -193,16 +192,6 @@ function isAccountPoolGateway(baseUrl) {
   } catch {
     return false;
   }
-}
-// A model name is not Claude's when it is a provider-specific ID (Bedrock, Vertex) or does not
-// contain "claude" and is not a native alias. The value is trimmed, a context suffix ([1m],
-// [200k]) is dropped and the case is ignored; a blank value is not a name.
-function isNonClaudeModelName(value) {
-  const name = String(value).trim().replace(/\[\d+[mk]\]$/i, '');
-  if (!name) return false;
-  if (isProviderSpecificModelId(name)) return true;
-  const lower = name.toLowerCase();
-  return !lower.includes('claude') && !TIER_ALIASES.has(lower);
 }
 // The model values that identify the provider: the first non-blank of CLAUDE_MODEL and
 // ANTHROPIC_MODEL; with neither, the first non-blank native default of each tier
@@ -232,7 +221,6 @@ function acceptsProxyAnthropicDefaultTierValue(key, value, forNamedGate = false)
     && isNonClaudeProviderEnv(forNamedGate)
     && !isCloudProviderEnv(forNamedGate);
 }
-const TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable']);
 function isTierAlias(modelId) {
   return TIER_ALIASES.has((modelId || '').toLowerCase());
 }
@@ -1043,23 +1031,151 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
 function resolveGroupAliasModel(subagentType, directory) {
   const group = normalizeToCcAlias(readAgentDefinitionModel(subagentType));
   if (!group) return null;
-  // A bare name with its own definition in the project or the user agents directory is that agent, not the plugin's group.
-  if (hasOwnAgentDefinition(subagentType, directory)) return null;
-  // routing.forceInherit in omc.jsonc, or the automatic forceInherit of a custom ANTHROPIC_BASE_URL, keeps the call on the
-  // model of its definition. OMC_ROUTING_FORCE_INHERIT overrides both.
-  if (process.env.OMC_ROUTING_FORCE_INHERIT !== 'false' && omcJsoncForceInherit(directory)) return null;
-  if (process.env.OMC_ROUTING_FORCE_INHERIT === undefined && isCustomBaseUrlEnv()) return null;
+  // The alias is looked up first; the checks that read files or directories run only for a call that has one.
   const model = resolveConfiguredModelAlias(group, directory);
   if (!model || model === 'inherit' || !isTierAlias(model)) return null;
+  // routing.forceInherit in omc.jsonc, or the automatic forceInherit of a custom ANTHROPIC_BASE_URL or a non-Claude session model,
+  // keeps the call on the model of its definition. OMC_ROUTING_FORCE_INHERIT overrides both.
+  if (process.env.OMC_ROUTING_FORCE_INHERIT !== 'false' && omcJsoncForceInherit(directory)) return null;
+  if (process.env.OMC_ROUTING_FORCE_INHERIT === undefined && (isCustomBaseUrlEnv() || isNonClaudeSessionModelEnv())) return null;
+  // A bare name with its own definition in an agents directory that counts for it (agentDirsOwnDefinitionScope) is that agent, not the plugin's group.
+  if (hasOwnAgentDefinition(subagentType, directory)) return null;
   if ((isBedrockProviderEnv() || isVertexProviderEnv()) && !resolveTierAliasToSafeModel(model, true)) return null;
   return model;
 }
 
-// A bare agent name (no oh-my-claudecode: prefix) with a definition in the project or the user agents directory.
+// A bare agent name (no oh-my-claudecode: prefix) with a definition in an agents directory that counts for it: a file named
+// <name>.md, or a file whose frontmatter `name:` is that name, in that directory or any subdirectory of it.
 function hasOwnAgentDefinition(subagentType, directory) {
   if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return false;
-  return [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]
-    .some((agentsDir) => existsSync(join(agentsDir, `${subagentType}.md`)));
+  const dirs = agentDirsOwnDefinitionScope(directory);
+  // A file <name>.md directly in an agents directory is found first, without the walk, so it never depends on the entry budget.
+  if (dirs.some((agentsDir) => existsSync(join(agentsDir, `${subagentType}.md`)))) return true;
+  const walk = { seen: new Set(), entriesLeft: AGENT_DEFINITION_ENTRY_LIMIT, home: realHomeDirectory(), top: null };
+  return dirs.some((agentsDir) => agentDeclaresName(agentsDir, subagentType, walk));
+}
+
+// The agents directories that count for a bare name: <dir>/.claude/agents in the working directory and in each ancestor up to the
+// repository root, then the user agents directory. Outside a repository only the working directory counts.
+function agentDirsOwnDefinitionScope(directory) {
+  const start = resolve(directory || process.cwd());
+  const root = gitRootOfDirectory(start);
+  const dirs = [join(start, '.claude', 'agents')];
+  let cursor = start;
+  while (root !== null && cursor !== root && dirname(cursor) !== cursor) {
+    cursor = dirname(cursor);
+    dirs.push(join(cursor, '.claude', 'agents'));
+  }
+  dirs.push(join(getClaudeConfigDir(), 'agents'));
+  return dirs;
+}
+
+// The nearest ancestor of start (start itself included) that holds a .git entry, found without spawning git; null outside a repository.
+function gitRootOfDirectory(start) {
+  for (let cursor = start; ; cursor = dirname(cursor)) {
+    if (existsSync(join(cursor, '.git'))) return cursor;
+    if (dirname(cursor) === cursor) return null;
+  }
+}
+
+// Upper bound on the directory entries one agent-definition search reads: one Agent or Task call, across all its agents directories.
+// Once it is reached the search ends and declares nothing.
+const AGENT_DEFINITION_ENTRY_LIMIT = 2000;
+
+// Whether agentsDir, or a subdirectory of it, declares <name>: a file <name>.md, or an .md file whose frontmatter `name:` is <name>.
+// A subdirectory counts when it is a directory, or a symlink or junction that leads to one; enterableDirectory says which links are
+// not entered. walk is shared by the agents directories of one call: seen holds the realpath of each directory searched, so a link back
+// to one already searched is not searched again; entriesLeft is the entry budget; top is the realpath of agentsDir.
+// A directory or file that cannot be read declares nothing.
+function agentDeclaresName(agentsDir, name, walk) {
+  let real;
+  try {
+    real = realpathSync(agentsDir);
+  } catch {
+    return false;
+  }
+  walk.top = real;
+  return searchAgentsDir(agentsDir, real, name, walk);
+}
+
+function searchAgentsDir(agentsDir, real, name, walk) {
+  if (walk.seen.has(real)) return false;
+  walk.seen.add(real);
+  let dir;
+  try {
+    dir = opendirSync(agentsDir);
+  } catch {
+    return false;
+  }
+  try {
+    for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+      walk.entriesLeft -= 1;
+      if (walk.entriesLeft < 0) return false;
+      const path = join(agentsDir, entry.name);
+      if (isDirectoryEntry(path, entry)) {
+        const target = enterableDirectory(path, entry, walk);
+        if (target !== null && searchAgentsDir(path, target, name, walk)) return true;
+      } else if (entry.name.endsWith('.md')) {
+        if (entry.name === `${name}.md` ? existsSync(path) : frontmatterDeclares(path, name)) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    dir.closeSync();
+  }
+}
+
+// Whether an .md file has the frontmatter `name:` <name>; a file that cannot be read does not.
+function frontmatterDeclares(path, name) {
+  try {
+    return frontmatterNameOf(stripLeadingUtf8Bom(readFileSync(path, 'utf-8'))) === name;
+  } catch {
+    return false;
+  }
+}
+
+// The real path of a directory entry the search enters, or null when it is not entered. A plain directory is always entered. A link or
+// junction is not when its real path is the filesystem root, the home directory or a directory above either (isBroadDirectory), or an
+// ancestor of the agents directory searched (walk.top): searching from there reads the whole tree.
+function enterableDirectory(path, entry, walk) {
+  let target;
+  try {
+    target = realpathSync(path);
+  } catch {
+    return null;
+  }
+  if (!entry.isDirectory() && (isBroadDirectory(target, walk.home) || isPathInDirectory(walk.top, target))) return null;
+  return target;
+}
+
+// The real home directory, or null when it is unknown.
+function realHomeDirectory() {
+  const home = homedir();
+  if (!home) return null;
+  try {
+    return realpathSync(home);
+  } catch {
+    return resolve(home);
+  }
+}
+
+// A directory entry, or a symlink or junction (or other entry that is not a plain file) whose target is a directory: statSync follows the link.
+function isDirectoryEntry(path, entry) {
+  if (entry.isDirectory()) return true;
+  if (entry.isFile()) return false;
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// The value of the frontmatter `name:`, without a trailing comment and without one pair of quotes (single or double); '' when absent.
+function frontmatterNameOf(text) {
+  const value = String(parseFrontmatter(text).name ?? '').replace(/\s+#.*$/, '').trim();
+  return value.replace(/^(['"])(.*)\1$/, '$2');
 }
 
 // routing.forceInherit as omc.jsonc sets it: the project file first, then the user file (config.jsonc), and the first file

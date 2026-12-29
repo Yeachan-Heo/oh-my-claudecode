@@ -24,7 +24,7 @@ export interface OwnedProcessList {
   notes: string[];
 }
 
-/** Records a spawned child when OMC_PROCESS_REGISTRY=1. Returns null when nothing was recorded. Never throws. Also removes the records that read as gone. */
+/** Records a spawned child when OMC_PROCESS_REGISTRY=1. Returns null when nothing was recorded. Never throws. Before writing, it removes the records whose pid no longer exists; a group record stays while its group has members. */
 export function registerOwned(options: { pid: number; kind: string; group: boolean }): OwnedRegistration | null;
 
 /** Removes only the record that registerOwned returned for this registration. A group record stays while its group has members. */

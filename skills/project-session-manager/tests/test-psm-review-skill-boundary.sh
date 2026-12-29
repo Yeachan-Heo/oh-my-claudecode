@@ -201,8 +201,6 @@ run_block() {
         echo "repo=\"example/demo\""
         echo "pr_number=1"
         echo "local_path=\"${case_dir}/local\""
-        echo "source \"${SCRIPT_DIR}/../lib/config.sh\""
-        echo "psm_init >/dev/null"
         extract_skill_block "$marker"
     } > "$script"
     BLOCK_RC=0
@@ -249,9 +247,9 @@ for mode in required auto tiered requierd; do
     run_block psm-review-context "$case_dir" "$mode"
     assert_equals "switch ${mode}: step 4 exits 4" "4" "$BLOCK_RC"
     assert_contains "switch ${mode}: step 4 gives the step 2 command with the flags" 'bash "<skill directory>/psm.sh" review "<ref>" <no_claude> <no_tmux>' "$BLOCK_OUT"
-    assert_equals "switch ${mode}: step 4 gives no cd form" "no" "$(case "$BLOCK_OUT" in *'(cd '*) echo yes ;; *) echo no ;; esac)"
+    assert_equals "switch ${mode}: step 4 gives no cd form" "no" "$(case "$BLOCK_OUT" in (*'(cd '*) echo yes ;; *) echo no ;; esac)"
     assert_equals "switch ${mode}: step 4 creates no worktree" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
-    assert_equals "switch ${mode}: step 4 fetches no PR branch" "no" "$(branch_exists "${case_dir}/local" pr-1-review)"
+    assert_equals "switch ${mode}: step 4 fetches no PR branch" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
     assert_equals "switch ${mode}: step 4 calls no gh" "no" "$(exists "${case_dir}/gh.log")"
 
     case_dir="$(new_case "refuse-step7-${mode}")"
@@ -266,7 +264,7 @@ for mode in required auto tiered requierd; do
     run_block psm-review-send "$case_dir" "$mode"
     assert_equals "switch ${mode}: step 8 exits 4" "4" "$BLOCK_RC"
     assert_contains "switch ${mode}: step 8 gives the step 2 command with the flags" 'bash "<skill directory>/psm.sh" review "<ref>" <no_claude> <no_tmux>' "$BLOCK_OUT"
-    assert_equals "switch ${mode}: step 8 gives no cd form" "no" "$(case "$BLOCK_OUT" in *'(cd '*) echo yes ;; *) echo no ;; esac)"
+    assert_equals "switch ${mode}: step 8 gives no cd form" "no" "$(case "$BLOCK_OUT" in (*'(cd '*) echo yes ;; *) echo no ;; esac)"
     assert_equals "switch ${mode}: step 8 sends no prompt" "no" "$(exists "${case_dir}/tmux.log")"
     assert_equals "switch ${mode}: step 8 starts no claude" "no" "$(exists "${case_dir}/claude.log")"
 done
@@ -281,7 +279,7 @@ for mode in unset off required; do
     assert_equals "consent on, switch ${mode}: step 4 exits 4" "4" "$BLOCK_RC"
     assert_contains "consent on, switch ${mode}: step 4 names the consent switch" "OMC_PSM_PR_CONSENT=1" "$BLOCK_OUT"
     assert_equals "consent on, switch ${mode}: step 4 creates no worktree" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
-    assert_equals "consent on, switch ${mode}: step 4 fetches no PR branch" "no" "$(branch_exists "${case_dir}/local" pr-1-review)"
+    assert_equals "consent on, switch ${mode}: step 4 fetches no PR branch" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
     assert_equals "consent on, switch ${mode}: step 4 calls no gh" "no" "$(exists "${case_dir}/gh.log")"
 
     case_dir="$(new_case "refuse-consent-step7-${mode}")"
@@ -533,7 +531,7 @@ out="$(
     psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
 )" || rc=$?
 assert_equals "relative filter: the worktree function fails" "1" "$rc"
-assert_contains "relative filter: the result is the refusal" "error|A git filter uses a relative path and would run code from the PR; review refused." "$out"
+assert_contains "relative filter: the result names the filter key and is the refusal" "error|A git filter (filter.rel.smudge) uses a relative path and would run code from the PR; review refused." "$out"
 assert_equals "relative filter: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
 assert_equals "relative filter: no PR branch is fetched" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
 assert_equals "relative filter: the filter does not run" "no" "$(exists "${case_dir}/filter-ran")"
@@ -557,7 +555,12 @@ echo "=== an interpreter that runs a relative script is refused; an ordinary fil
 
 # The filters with an inline program or an option operand can load a file of the PR tree as well.
 for command in "sh smudge.sh" "python3 filter.py" "python3 -c 'import json'" "python3 -m filter" "sh -c 'sh smudge.sh'" \
-    "perl -I lib -MFoo /opt/filter.pl" "node -r preload /opt/filter.js" "node --env-file env /opt/filter.js"; do
+    "perl -I lib -MFoo /opt/filter.pl" "node -r preload /opt/filter.js" "node --env-file env /opt/filter.js" \
+    "env sh smudge.sh" "VAR=1 sh smudge.sh" "env VAR=1 python3.12 filter.py" "python3.12 filter.py" \
+    "env -i sh smudge.sh" "env -u FOO sh smudge.sh" "env -uFOO python3 filter.py" "env --unset FOO sh smudge.sh" \
+    "env --chdir /opt sh smudge.sh" "env --chdir=/opt sh smudge.sh" "env -- sh smudge.sh" "env -i VAR=1 sh smudge.sh" \
+    "env -S sh smudge.sh" "env --split-string sh smudge.sh" "env --split-string=\"sh smudge.sh\"" \
+    "env --split-string=sh smudge.sh" "env --split=sh smudge.sh"; do
     case_dir="$(new_case "interpreter-${command// /-}")"
     make_pr_repo "$case_dir"
     git -C "${case_dir}/local" config filter.rel.smudge "$command"
@@ -570,20 +573,56 @@ for command in "sh smudge.sh" "python3 filter.py" "python3 -c 'import json'" "py
         psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
     )" || rc=$?
     assert_equals "interpreter '${command}': the worktree function fails" "1" "$rc"
-    assert_contains "interpreter '${command}': the result is the refusal" "error|A git filter uses a relative path" "$out"
+    assert_contains "interpreter '${command}': the result is the refusal" "error|A git filter (filter.rel.smudge) uses a relative path" "$out"
     assert_equals "interpreter '${command}': no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
 done
 
-case_dir="$(new_case "plain-filter")"
+case_dir="$(new_case "multi-line-filter")"
 make_pr_repo "$case_dir"
-git -C "${case_dir}/local" config filter.lfs.smudge "git-lfs smudge -- %f"
+# The relative command is on the second line of the value; only the first line used to be read.
+git -C "${case_dir}/local" config filter.rel.smudge "$(printf 'true\nsh ./smudge.sh')"
 rc=0
-(
+out="$(
     export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/config.sh"
     source "${SCRIPT_DIR}/../lib/worktree.sh"
-    psm_relative_filter "${case_dir}/local"
-) > "${case_dir}/out" 2>&1 || rc=$?
-assert_equals "plain filter 'git-lfs smudge -- %f': no relative filter is found" "1" "$rc"
+    psm_init >/dev/null
+    psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+)" || rc=$?
+assert_equals "multi-line filter: the worktree function fails" "1" "$rc"
+assert_contains "multi-line filter: the refusal names the key" "error|A git filter (filter.rel.smudge) uses a relative path" "$out"
+assert_equals "multi-line filter: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+
+for command in "env VAR=1 sh /bin/cat" "env -i sh /bin/cat" "env -u FOO -- VAR=1 sh /bin/cat" "env -iu FOO sh /bin/cat"; do
+    case_dir="$(new_case "env-absolute-interpreter-${command// /-}")"
+    make_pr_repo "$case_dir"
+    # env options, operands and VAR= words in front of an interpreter that runs an absolute script are not a relative path.
+    git -C "${case_dir}/local" config filter.rel.smudge "$command"
+    rc=0
+    out="$(
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/config.sh"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_init >/dev/null
+        psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
+    )" || rc=$?
+    assert_equals "env absolute interpreter '${command}': the worktree function succeeds" "0" "$rc"
+    assert_contains "env absolute interpreter '${command}': the result is a created record" "created|" "$out"
+done
+
+# Ordinary filters are not refused: the env options before the command are skipped, the command is not an interpreter.
+for command in "git-lfs smudge -- %f" "git-lfs smudge -- '%f'" "env --unset=VAR git-lfs smudge -- %f"; do
+    case_dir="$(new_case "plain-filter-${command// /-}")"
+    make_pr_repo "$case_dir"
+    git -C "${case_dir}/local" config filter.lfs.smudge "$command"
+    rc=0
+    (
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_relative_filter "${case_dir}/local"
+    ) > "${case_dir}/out" 2>&1 || rc=$?
+    assert_equals "plain filter '${command}': no relative filter is found" "1" "$rc"
+done
 
 case_dir="$(new_case "empty-filter")"
 make_pr_repo "$case_dir"
@@ -598,6 +637,33 @@ out="$(
     echo "rc=${rc}"
 )"
 assert_equals "empty filter value under set -u: psm_relative_filter returns 1 and does not stop the shell" "rc=1" "$out"
+
+i=0
+for filter_cmd in "env -i sh smudge.sh" "env -u VAR sh smudge.sh" "env -i -u VAR sh smudge.sh" "env -C 'sub dir' sh smudge.sh" "env VAR=\"a b\" sh smudge.sh" "VAR=\"a b\" sh smudge.sh" "env -C sub\ dir sh smudge.sh"; do
+    i=$((i + 1))
+    case_dir="$(new_case "env-option-filter-${i}")"
+    make_pr_repo "$case_dir"
+    git -C "${case_dir}/local" config filter.rel.smudge "$filter_cmd"
+    rc=0
+    out="$(
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_relative_filter "${case_dir}/local"
+    )" || rc=$?
+    assert_equals "filter '${filter_cmd}': the relative script behind env options is refused" "0" "$rc"
+    assert_equals "filter '${filter_cmd}': the refused key is printed" "filter.rel.smudge" "$out"
+done
+
+case_dir="$(new_case "env-option-absolute")"
+make_pr_repo "$case_dir"
+git -C "${case_dir}/local" config filter.rel.smudge "env -i sh /bin/cat"
+rc=0
+out="$(
+    export HOME="${case_dir}/home"
+    source "${SCRIPT_DIR}/../lib/worktree.sh"
+    psm_relative_filter "${case_dir}/local"
+)" || rc=$?
+assert_equals "filter 'env -i sh /bin/cat': an absolute script behind env options is not a relative filter" "1" "$rc"
 
 echo ""
 echo "=== psm.sh review: #1 from the clone reads example/demo; no_claude decides whether claude is sent ==="

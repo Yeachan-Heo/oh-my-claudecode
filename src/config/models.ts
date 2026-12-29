@@ -42,7 +42,7 @@ export type ClaudeModelFamily = 'HAIKU' | 'SONNET' | 'OPUS' | 'FABLE';
 
 const DIRECT_MODEL_ENV_KEYS = ['CLAUDE_MODEL', 'ANTHROPIC_MODEL'] as const;
 const INHERIT_TIER_PRIORITY: readonly ModelTier[] = ['MEDIUM', 'HIGH', 'LOW'];
-const CLAUDE_TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable']);
+const CLAUDE_TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable', 'opusplan', 'default', 'best']);
 
 const TIER_ENV_KEYS: Record<ModelTier, readonly string[]> = {
   LOW: [
@@ -410,7 +410,8 @@ function hasVertexModelId(modelIds: readonly string[]): boolean {
 
 function hasNonClaudeModelId(modelIds: readonly string[]): boolean {
   for (const modelId of modelIds) {
-    const lower = modelId.toLowerCase();
+    // A context-window suffix ([1m], [200k]) is not part of the model name.
+    const lower = modelId.toLowerCase().replace(/\[\d+[mk]\]$/, '');
     if (!lower.includes('claude') && !CLAUDE_TIER_ALIASES.has(lower)) {
       return true;
     }

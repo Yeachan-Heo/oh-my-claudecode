@@ -123,10 +123,25 @@ psm_set_project() {
         "$PSM_PROJECTS" > "$tmp" && mv "$tmp" "$PSM_PROJECTS"
 }
 
-# Get default worktree root
+# Get default worktree root. A relative value counts from $HOME, the base of the ~ expansion, so every caller gets the same path.
+# A POSIX path, a drive-letter path (D:/psm, C:\psm) and a UNC path are absolute and returned as they are.
+# Returns 1 with an error on stderr when projects.json cannot be read or worktree_root is empty; a missing key gives the default.
 psm_get_worktree_root() {
-    local root=$(jq -r '.defaults.worktree_root // "~/.psm/worktrees"' "$PSM_PROJECTS")
-    echo "${root/#\~/$HOME}"
+    local root
+    root=$(jq -r '.defaults.worktree_root // "~/.psm/worktrees"' "$PSM_PROJECTS") || {
+        echo "error|Cannot read defaults.worktree_root from ${PSM_PROJECTS}" >&2
+        return 1
+    }
+    if [[ -z "$root" ]]; then
+        echo "error|defaults.worktree_root in ${PSM_PROJECTS} is empty" >&2
+        return 1
+    fi
+    root="${root/#\~/$HOME}"
+    case "$root" in
+        /*|[A-Za-z]:[/\\]*|\\\\*) ;;
+        *) root="$HOME/$root" ;;
+    esac
+    echo "$root"
 }
 
 # Get cleanup days setting

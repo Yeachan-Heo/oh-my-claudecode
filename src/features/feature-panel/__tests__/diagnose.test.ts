@@ -8,7 +8,7 @@ import { killProcessTreeSync } from '../../../platform/process-utils.js';
 import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
 import { diagnoseDeps, diagnoseFeature, diagnoseFeatureWith, type DiagnoseDeps } from '../diagnose.js';
 import { defaultDeps, loadPanelWith } from '../panel.js';
-import { FEATURE_REGISTRY } from '../registry.js';
+import { FEATURE_REGISTRY, REGISTRY } from '../registry.js';
 import type { FeatureEntry, Finding, Registry, SettingEntry } from '../types.js';
 
 vi.mock('../../../platform/process-utils.js', async (importOriginal) => ({
@@ -719,6 +719,67 @@ describe('diagnoseFeatureWith', () => {
     expect(problems(findings)).toEqual([
       expect.objectContaining({ message: 'OMC_TEST_PY is set in settings.json only; commands in a plain shell do not see it.' }),
     ]);
+  });
+
+  it('does not warn for a settings-only value when the command need it belongs to is inactive', async () => {
+    userSettings({ env: { OMC_TEST_PY: '/usr/bin/python3' } });
+    const gateway = feature({
+      id: 'gateway-inactive',
+      needs: [
+        {
+          kind: 'any',
+          of: [{ kind: 'command', run: 'omc test gateway start' }, { kind: 'env', anyOf: ['OMC_TEST_PY'] }],
+          when: { env: 'OMC_TEST_MODE', value: 'active', not: true },
+        },
+      ],
+    });
+    const findings = await diagnoseFeatureWith(
+      depsWith({
+        env: { PATH: process.env.PATH ?? '', OMC_TEST_MODE: 'active' },
+        registry: registryOf([gateway], [{ kind: 'value', name: 'OMC_TEST_PY', feature: 'gateway-inactive' }]),
+      }),
+      'gateway-inactive',
+      ctxWith(),
+    );
+    expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
+  });
+
+  it('warns for a settings-only value when the command need it belongs to is active', async () => {
+    userSettings({ env: { OMC_TEST_PY: '/usr/bin/python3' } });
+    const gateway = feature({
+      id: 'gateway-active',
+      needs: [
+        {
+          kind: 'any',
+          of: [{ kind: 'command', run: 'omc test gateway start' }, { kind: 'env', anyOf: ['OMC_TEST_PY'] }],
+          when: { env: 'OMC_TEST_MODE', value: 'active', not: true },
+        },
+      ],
+    });
+    const findings = await diagnoseFeatureWith(
+      depsWith({
+        env: { PATH: process.env.PATH ?? '', OMC_TEST_MODE: 'hard' },
+        registry: registryOf([gateway], [{ kind: 'value', name: 'OMC_TEST_PY', feature: 'gateway-active' }]),
+      }),
+      'gateway-active',
+      ctxWith(),
+    );
+    expect(problems(findings)).toContainEqual(
+      expect.objectContaining({ message: 'OMC_TEST_PY is set in settings.json only; commands in a plain shell do not see it.' }),
+    );
+  });
+
+  it('does not warn for OMC_RUN_BUDGET_TOKENS in settings.json when budget enforcement is active', async () => {
+    userSettings({ env: { OMC_RUN_BUDGET_TOKENS: '1000' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({
+        env: { PATH: process.env.PATH ?? '', OMC_BUDGET_ENFORCE: 'active' },
+        registry: REGISTRY,
+      }),
+      'budget-enforce',
+      ctxWith(),
+    );
+    expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
   });
 
   it('names the value that an env need with values must hold, in the step that sets it', async () => {

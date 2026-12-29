@@ -1074,7 +1074,7 @@ const file: GroupFile = {
       switch: {
         kind: 'manual',
         howTo:
-          'Set the magicKeywords block in the project .claude/omc.jsonc or in the user config (~/.config/claude-omc/config.jsonc), e.g. {"magicKeywords": {"search": ["sift"]}}. Each of search, analyze and ultrathink takes a list of words, matched as whole words. A list in the project file replaces the user list for that mode. A word equal to a default word of its mode adds nothing. The defaults are the words set in the SDK settings (src/config/loader.ts): search, find and locate for search; analyze, investigate and examine for analyze; and ultrathink, think, reason and ponder for ultrathink. The hook has no built-in trigger for those ultrathink words, so it drops them from a custom list.',
+          'Set the magicKeywords block in the project .claude/omc.jsonc or in the user config (~/.config/claude-omc/config.jsonc), e.g. {"magicKeywords": {"search": ["sift"]}}. Each of search, analyze and ultrathink takes a list of words, matched as whole words. A list in the project file replaces the user list for that mode. A word equal to a default word of its mode adds nothing. The defaults are the words set in the SDK settings (src/config/loader.ts): search, find and locate for search; analyze, investigate and examine for analyze; and ultrathink, think, reason and ponder for ultrathink. The hook does not detect these SDK default words of ultrathink; it removes them from your list.',
       },
       whenUnset: { state: 'on' },
       effects: [],
