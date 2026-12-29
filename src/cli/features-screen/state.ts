@@ -12,6 +12,7 @@ import {
   type BundlePlan,
   type ConsentKind,
   type PlanConsent,
+  type PlanLeft,
   type PlanQuestion,
 } from '../../features/feature-panel/bundle-plan.js';
 import type {
@@ -39,7 +40,9 @@ import {
   homeTop,
   isSelectableBundle,
   isSelectableHome,
+  limitedKeysOf,
   pickRows,
+  rowKey,
   searchRows,
   sectionStarts,
   selectableAt,
@@ -846,18 +849,27 @@ function chooser(state: ScreenState, control: Control): ScreenState {
   });
 }
 
+/**
+ * The switch as the files hold it. A control of a list or a search may carry the waiting changes in its view; Space goes on from the
+ * saved state, so a second press on a `depends` switch that was turned on reaches `off` instead of taking the change back.
+ */
+function savedOf(state: ScreenState, control: Control): Control {
+  return controlOfSwitch(state.model, control.isOption ? control.key : control.feature.id) ?? control;
+}
+
 /** Space: the other state, and back to no change. A switch that is neither on nor off goes on, off, no change. */
 function toggle(state: ScreenState, control: Control): ScreenState {
   const blocked = blockedReason(state, control);
   if (blocked !== undefined) return say(state, blocked);
-  const { state: now } = control.view;
+  const saved = savedOf(state, control);
+  const { state: now } = saved.view;
   const waiting = state.pending.get(control.key);
   if (waiting !== undefined) {
     const offIsNext = waiting.to === 'on' && (now === 'depends' || now === 'custom');
     return offIsNext ? choose(state, control, 'off', undefined, false) : forget(state, control);
   }
   if (now === 'on') return choose(state, control, 'off', undefined, false);
-  return (control.view.modes ?? []).length > 0 ? chooser(state, control) : choose(state, control, 'on', undefined, false);
+  return (saved.view.modes ?? []).length > 0 ? chooser(state, control) : choose(state, control, 'on', undefined, false);
 }
 
 // ---- saving, diagnosing, quitting
@@ -1027,11 +1039,16 @@ function flow(state: ScreenState, id: string, answers: Answers): Step {
   if (asked !== undefined) return { state: consentMenu(state, id, answers, asked) };
   if (plan.status === 'nothing') return { state: nothingToDo(state, plan) };
   const pending = new Map(state.pending);
+  const kept: string[] = [];
+  let added = 0;
   for (const change of plan.changes) {
     const control = controlOfTarget(state.model, change.target);
     if (control === undefined) continue;
-    // A change made by hand that waits stays by hand: the plan has already taken it as `with` or `without`.
-    if (state.pending.get(control.key)?.bundle === undefined && state.pending.has(control.key)) continue;
+    // A change made by hand that waits stays by hand, also when the plan names the switch: it is not added, and the message says so.
+    if (state.pending.get(control.key)?.bundle === undefined && state.pending.has(control.key)) {
+      kept.push(control.title);
+      continue;
+    }
     pending.set(control.key, {
       control,
       to: change.to,
@@ -1039,17 +1056,30 @@ function flow(state: ScreenState, id: string, answers: Answers): Step {
       force: change.force === true,
       bundle: id,
     });
+    added += 1;
   }
+  const title = state.catalog.bundles.find((bundle) => bundle.id === id)?.title ?? id;
+  const stays = kept.length === 0 ? '' : ` ${kept.join(', ')} stays as you set it by hand.`;
+  if (added === 0) return { state: say(state, `Nothing more to change for ${title}.${stays}`) };
   const plans = new Map(state.plans);
   plans.set(id, plan);
-  const title = state.catalog.bundles.find((bundle) => bundle.id === id)?.title ?? id;
-  return { state: say({ ...state, pending, plans }, `${plural(plan.changes.length, 'change')} waiting for ${title}. s saves them.`) };
+  return { state: say({ ...state, pending, plans }, `${plural(added, 'change')} waiting for ${title}. s saves them.${stays}`) };
 }
 
 /** A plan without changes. What stays off and what is done by hand is shown with its reason; without either, one line says it. */
+/** Added to the line of a switch that a plan leaves on, when turning it off would remove protection: the way to turn it off anyway. */
+export const PROTECTION_HINT = 'Space on its row turns it off; the confirmation asks about the protection again.';
+
+export function leftLine(model: PanelModel, item: PlanLeft): string {
+  const feature = featureById(model, item.id);
+  const protects =
+    feature !== undefined && feature.state === 'on' && feature.effects.some((effect) => effect.when === 'off' && effect.kind === 'removes-protection');
+  return `${item.title}: ${item.text}${protects ? ` ${PROTECTION_HINT}` : ''}`;
+}
+
 function nothingToDo(state: ScreenState, plan: BundlePlan): ScreenState {
   const message = plan.to === 'on' ? 'Nothing to turn on here.' : 'Nothing to turn off here.';
-  const reasons = [...plan.byHand.map((item) => `${item.title}: ${item.howTo}`), ...plan.left.map((item) => `${item.title}: ${item.text}`)];
+  const reasons = [...plan.byHand.map((item) => `${item.title}: ${item.howTo}`), ...plan.left.map((item) => leftLine(state.model, item))];
   if (reasons.length === 0) return say(state, message);
   // The description of the bundle lists the steps by hand and what stays off.
   if (plan.to === 'on') return say(openBundleDetails(state, plan.bundle), message);
@@ -1126,6 +1156,28 @@ function bundleSpace(state: ScreenState, id: string): ScreenState {
   return flow(state, id, freshAnswers('on')).state;
 }
 
+/** The key of the row under the cursor of a bundle view, so the cursor can find the same row again. */
+function rowKeyAt(rows: ReturnType<typeof bundleRowsOf>, cursor: number): string | undefined {
+  const row = rows[selectableAt(rows, cursor, isSelectableBundle)];
+  return row === undefined ? undefined : rowKey(row);
+}
+
+/**
+ * After a change in a bundle view: every `more` of the bundle opens, so a route that waits or is taken back keeps its row, and the
+ * cursor goes back to the row it was on. A change moves the rows, not the cursor's place among them.
+ */
+function settleBundle(state: ScreenState, id: string, key: string | undefined): ScreenState {
+  const { view } = state;
+  if (view.name !== 'bundle' || view.id !== id || key === undefined) return state;
+  const bundle = state.catalog.bundles.find((candidate) => candidate.id === id);
+  if (bundle === undefined) return state;
+  const expanded = [...new Set([...view.expanded, ...limitedKeysOf(bundle)])];
+  const rows = bundleRowsOf(state, id, expanded);
+  const at = rows.findIndex((row) => rowKey(row) === key);
+  const cursor = at < 0 ? view.cursor : rows.slice(0, at).filter(isSelectableBundle).length;
+  return { ...state, view: { ...view, expanded, cursor } };
+}
+
 /** Space on a member inside a bundle: the same switch as on the feature list, with one more rule for a route of `one`. */
 function memberSpace(state: ScreenState, view: Extract<View, { name: 'bundle' }>, control: Control): ScreenState {
   const { catalog } = state;
@@ -1140,11 +1192,8 @@ function memberSpace(state: ScreenState, view: Extract<View, { name: 'bundle' }>
       .find((other) => other !== undefined && (state.pending.get(`feature:${other.id}`)?.to ?? other.state) === 'on');
     if (rival !== undefined) return say(state, `Turn off ${rival.title} first; only one of these can be on.`);
   }
-  const step = toggle(state, control);
-  const pending = new Map(step.pending);
-  const change = pending.get(control.key);
-  if (change !== undefined) pending.set(control.key, { ...change, bundle: view.id });
-  const next = { ...step, pending };
+  // A switch changed by hand inside the bundle is not the bundle's change: it stays by hand, and `a` leaves it alone.
+  const next = toggle(state, control);
   if (next.message !== undefined) return next;
   // The model before the waiting changes: conflictsAfter takes the change itself as the turn-on.
   const warning = conflictsAfter(next.model, catalog, pendingAsChanges(next))[0];
@@ -1191,7 +1240,7 @@ function onBundle(state: ScreenState, view: Extract<View, { name: 'bundle' }>, i
   const rows = bundleRowsOf(state, view.id, view.expanded);
   const cursor = movedRow(input, view.cursor, rowCount(state), state.layout.page);
   if (cursor !== undefined) return { state: { ...state, view: { ...view, cursor } } };
-  if (input === 'a') return { state: bundleSpace(state, view.id) };
+  if (input === 'a') return { state: settleBundle(bundleSpace(state, view.id), view.id, rowKeyAt(rows, view.cursor)) };
   const row = rows[selectableAt(rows, view.cursor, isSelectableBundle)];
   if (row === undefined) return { state };
   if (row.kind === 'more') {
@@ -1207,7 +1256,7 @@ function onBundle(state: ScreenState, view: Extract<View, { name: 'bundle' }>, i
   if (row.kind !== 'member') return { state };
   const { feature } = row.control;
   if (input === 'd') return diagnose(state, feature.id);
-  if (input === ' ') return { state: memberSpace(state, view, row.control) };
+  if (input === ' ') return { state: settleBundle(memberSpace(state, view, row.control), view.id, rowKey(row)) };
   if (input === 'enter' || input === 'right') {
     const cursorOf = Math.max(0, controlsOf(feature).findIndex((control) => control.key === row.control.key));
     return { state: open(state, { name: 'details', id: feature.id, scroll: 0, cursor: cursorOf }) };

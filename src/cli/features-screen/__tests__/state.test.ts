@@ -16,7 +16,9 @@ import { bundleRows, homeRows, isSelectableBundle, selectableAt, type HomeRow } 
 import {
   exitCodeOf,
   initialState,
+  listItems,
   openConditions,
+  PROTECTION_HINT,
   searchFeatures,
   update,
   withPending,
@@ -889,8 +891,13 @@ const cursorKey = (driver: Driver): string | undefined => {
 
 /** The fixture with `route-dc` on in the files, so that a route can be turned off by hand. */
 function routeDcOn(): PanelModel {
+  return patchedModel({ 'route-dc': { state: 'on', source: 'settings' } });
+}
+
+/** The bundle fixture with some features changed: the patch is merged into each feature it names. */
+function patchedModel(patch: Record<string, Partial<FeatureView>>): PanelModel {
   const model = fixtureModel();
-  return { ...model, features: model.features.map((feature) => (feature.id === 'route-dc' ? { ...feature, state: 'on' as const, source: 'settings' as const } : feature)) };
+  return { ...model, features: model.features.map((feature) => (patch[feature.id] === undefined ? feature : { ...feature, ...patch[feature.id] })) };
 }
 
 describe('features screen: the home list', () => {
@@ -952,14 +959,16 @@ describe('features screen: the home list', () => {
     expect((driver.state.view as { cursor: number }).cursor).toBe(row);
   });
 
-  it('the bundle with changes waiting shows its marker and its counter in the On now count', () => {
+  it('the On now count is the saved count, the same as the list it opens, and the bundle keeps its marker', () => {
     const driver = cursorToBundle(bundleDriver(), 'checks-all');
     expect(rowOf(driver, 'On now')).toContain(' 1');
     driver.press(' ');
     expect(pendingKeys(driver)).toEqual(['feature:gen-guard', 'feature:sec-patterns']);
     expect(driver.state.message).toBe('2 changes waiting for Refuse risky file edits. s saves them.');
-    expect(rowOf(driver, 'On now')).toContain(' 3');
+    expect(rowOf(driver, 'On now')).toContain(' 1');
     expect(rowOf(driver, 'Refuse risky file edits')).toContain('*');
+    const count = homeRows(driver.state).find((row) => row.kind === 'scope' && row.scope === 'on');
+    expect(count).toMatchObject({ count: listItems(driver.state, { name: 'list', scope: { kind: 'on' }, cursor: 0 } as never).length });
   });
 
   it('Space on the same bundle takes back its changes, and a change made by hand stays', () => {
@@ -1030,10 +1039,43 @@ describe('features screen: a bundle', () => {
     expect(driver.text()).toContain('Sends messages to a chat, rhubarb style.');
   });
 
-  it('Space on a member changes it, and the change is tagged with the bundle', () => {
-    const driver = cursorToBundle(bundleDriver(), 'chat').press('enter', 'down', ' ');
-    expect(driver.state.pending.get('feature:chat-core')?.bundle).toBe('chat');
-    expect(driver.state.pending.get('feature:chat-core')?.to).toBe('on');
+  it('Space on a member changes it by hand: the change is not the bundle\'s, so "a" keeps it', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press('enter', 'down', ' ');
+    expect(driver.state.pending.get('feature:sec-patterns')).toMatchObject({ to: 'on' });
+    expect(driver.state.pending.get('feature:sec-patterns')?.bundle).toBeUndefined();
+    driver.press('a');
+    expect(driver.state.pending.get('feature:sec-patterns')).toMatchObject({ to: 'on' });
+    expect(driver.state.pending.get('feature:sec-patterns')?.bundle).toBeUndefined();
+    expect(driver.state.message).not.toContain('Took back');
+  });
+
+  it('Space on a switch that depends turns it on, and the second press turns it off', () => {
+    const driver = new Driver(patchedModel({ 'sec-patterns': { state: 'depends', whenUnset: { state: 'depends', note: 'On in repositories.' } } }), NORMAL, BUNDLE_CATALOG);
+    cursorToBundle(driver, 'checks-all').press('enter', 'down', ' ');
+    expect(driver.state.pending.get('feature:sec-patterns')?.to).toBe('on');
+    driver.press(' ');
+    expect(driver.state.pending.get('feature:sec-patterns')?.to).toBe('off');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+  });
+
+  it('in a search, the second Space on a switch that depends goes on to off', () => {
+    const driver = new Driver(patchedModel({ 'sec-patterns': { state: 'depends', whenUnset: { state: 'depends', note: 'On in repositories.' } } }), NORMAL, BUNDLE_CATALOG);
+    driver.press('/', 'sec-patterns', 'enter', ' ');
+    expect(driver.state.pending.get('feature:sec-patterns')?.to).toBe('on');
+    driver.press(' ');
+    expect(driver.state.pending.get('feature:sec-patterns')?.to).toBe('off');
+  });
+
+  it('a route that waits from the list keeps its row when the bundle takes it back, and the cursor stays on it', () => {
+    const driver = bundleDriver().press('/', 'way-5', 'enter', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:way-5']);
+    cursorToBundle(driver, 'multi', 'area').press('enter', 'down', 'down', 'down', 'down');
+    expect(cursorKey(driver)).toBe('feature:way-5');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(cursorKey(driver)).toBe('feature:way-5');
+    expect(driver.text()).toContain('Way 4');
   });
 
   it('Space on a route of "one" refuses a second route while the first one is on', () => {
@@ -1138,6 +1180,93 @@ describe('features screen: picks and menus', () => {
     driver.press('enter');
     expect(pendingKeys(driver)).toEqual(['feature:extras-core']);
   });
+
+  it('a removed protection asks in its own menu, and the default answer "Leave these out" keeps the switch', () => {
+    const driver = new Driver(patchedModel({ 'gen-guard': { effects: [{ kind: 'removes-protection', when: 'on', text: 'Lets it pass.' }] } }), NORMAL, BUNDLE_CATALOG);
+    cursorToBundle(driver, 'checks-all').press(' ');
+    expect(viewName(driver)).toBe('menu');
+    expect(driver.text()).toContain('Removes protection in Refuse risky file edits?');
+    expect(driver.text()).toContain('› Leave these out');
+    driver.press('enter');
+    expect(viewName(driver)).toBe('groups');
+    expect(pendingKeys(driver)).toEqual(['feature:sec-patterns']);
+  });
+
+  it('a costs-money consent and a protection consent come one after another, and each answer decides its own', () => {
+    const driver = new Driver(
+      patchedModel({
+        'gen-guard': { effects: [{ kind: 'costs-money', when: 'on', text: 'Costs.' }] },
+        'sec-patterns': { effects: [{ kind: 'removes-protection', when: 'on', text: 'Lets it pass.' }] },
+      }),
+      NORMAL,
+      BUNDLE_CATALOG,
+    );
+    cursorToBundle(driver, 'checks-all').press(' ');
+    expect(driver.text()).toContain('Costs money in Refuse risky file edits?');
+    driver.press('down', 'enter');
+    expect(driver.text()).toContain('Removes protection in Refuse risky file edits?');
+    expect(viewName(driver)).toBe('menu');
+    driver.press('enter');
+    expect(viewName(driver)).toBe('groups');
+    expect(pendingKeys(driver)).toEqual(['feature:gen-guard']);
+  });
+});
+
+describe('features screen: a bundle and the save', () => {
+  it('a save that fails for one switch says so, and after the results the bundle prepares that switch again', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press(' ', 's', 'y');
+    const saved = patchedModel({ 'sec-patterns': { state: 'on', source: 'settings' } });
+    driver.send({
+      type: 'saved',
+      results: [
+        { target: { feature: 'sec-patterns' }, status: 'changed', message: '' },
+        { target: { feature: 'gen-guard' }, status: 'failed', message: 'The file could not be written.' },
+      ],
+      model: saved,
+    });
+    expect(exitCodeOf(driver.state)).toBe(1);
+    expect(driver.text()).toContain('The file could not be written.');
+    driver.press('enter');
+    expect(driver.state.plans.size).toBe(0);
+    expect(viewName(driver)).toBe('groups');
+    // One part is on in the files, so Space asks first: "Turn on the rest" prepares the failed switch again.
+    cursorToBundle(driver, 'checks-all').press(' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:gen-guard']);
+  });
+
+  it('Space on an add-on the bundle adds leaves it out of the save, and the confirmation says so', () => {
+    const driver = cursorToBundle(bundleDriver(), 'paid').press(' ', 'down', 'down', 'enter');
+    driver.press('enter', 'down', 'down', ' ');
+    expect(pendingKeys(driver)).toEqual(['feature:paid-core']);
+    const confirm = driver.press('s').wholeText();
+    expect(confirm).toContain('Paid extra: you left it out');
+    driver.press('y');
+    expect(driver.saves()[0].changes.map((change) => change.target)).toEqual([{ feature: 'paid-core' }]);
+  });
+
+  it('when every switch of a bundle is kept, the menu says so and how to turn a protecting switch off', () => {
+    const both = patchedModel({
+      'sec-patterns': { state: 'on', source: 'settings', effects: [{ kind: 'removes-protection', when: 'off', text: 'Lets it pass.' }] },
+      'gen-guard': { state: 'on', source: 'settings', effects: [{ kind: 'removes-protection', when: 'off', text: 'Lets it pass when off.' }] },
+    });
+    const driver = cursorToBundle(new Driver(both, NORMAL, BUNDLE_CATALOG), 'checks-all').press(' ', 'down', 'enter');
+    expect(viewName(driver)).toBe('menu');
+    expect(driver.state.view).toMatchObject({ title: 'Nothing to turn off here' });
+    expect(flat(driver.text())).toContain(`Gen guard: kept: turning it off removes protection ${PROTECTION_HINT}`);
+  });
+
+  it('turning a bundle off keeps a protecting part, says how to turn it off, and that takes its own confirmation', () => {
+    const protecting = patchedModel({
+      'sec-patterns': { state: 'on', source: 'settings' },
+      'gen-guard': { state: 'on', source: 'settings', effects: [{ kind: 'removes-protection', when: 'off', text: 'Lets it pass when off.' }] },
+    });
+    const off = cursorToBundle(new Driver(protecting, NORMAL, BUNDLE_CATALOG), 'checks-all').press(' ', 'down', 'enter');
+    expect(off.state.message).toBe('1 change waiting for Refuse risky file edits. s saves them.');
+    expect(flat(off.press('s').wholeText())).toContain(`Gen guard: kept: turning it off removes protection ${PROTECTION_HINT}`);
+    const own = cursorToBundle(new Driver(protecting, NORMAL, BUNDLE_CATALOG), 'checks-all').press('enter', 'down', 'down', ' ', 's');
+    expect(pendingKeys(own)).toEqual(['feature:gen-guard']);
+    expect(own.wholeText()).toContain('! Removes protection');
+  });
 });
 
 describe('features screen: waiting changes and the confirmation', () => {
@@ -1162,6 +1291,25 @@ describe('features screen: waiting changes and the confirmation', () => {
 });
 
 describe('features screen: a change made by hand while a bundle is planned', () => {
+  it('a route turned off by hand stays off when the question picks it, and the message says so', () => {
+    const driver = new Driver(routeDcOn(), NORMAL, BUNDLE_CATALOG);
+    driver.find('route-dc').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:route-dc']);
+    cursorToBundle(driver, 'chat').press(' ', ' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'feature:route-dc']);
+    expect(driver.state.pending.get('feature:route-dc')?.bundle).toBeUndefined();
+    expect(driver.state.message).toBe('1 change waiting for Chat notifications. s saves them. Route dc stays as you set it by hand.');
+  });
+
+  it('a core switch changed by hand is not counted as waiting for the bundle, and the message says it stays by hand', () => {
+    const driver = new Driver(patchedModel({ 'chat-core': { state: 'on', source: 'settings' }, 'route-dc': { state: 'on', source: 'settings' } }), NORMAL, BUNDLE_CATALOG);
+    driver.find('chat-core').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core']);
+    cursorToBundle(driver, 'chat').press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core']);
+    expect(driver.state.message).toBe('Nothing more to change for Chat notifications. Chat core stays as you set it by hand.');
+  });
+
   it('a route turned on by hand is seen by its bundle, and does not block the bundle', () => {
     const driver = cursorToArea(bundleDriver(), 'messages').press('enter', 'down', ' ', 'escape');
     expect(pendingKeys(driver)).toEqual(['feature:route-tg']);

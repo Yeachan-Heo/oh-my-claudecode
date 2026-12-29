@@ -28,6 +28,7 @@ import {
   effectsOf,
   effectsWhen,
   featureById,
+  featuresIn,
   gapText,
   listItems,
   modelNow,
@@ -184,12 +185,13 @@ export function isSelectableHome(row: HomeRow): boolean {
 export function homeRows(state: ScreenState): HomeRow[] {
   const { now, catalog, views } = boardOf(state);
   const rows: HomeRow[] = [];
-  rows.push({ kind: 'scope', scope: 'on', title: 'On now', count: now.features.filter((f) => f.state === 'on').length });
+  // The two counters count the saved features, as the lists they open do; waiting changes show in the lists with their marks.
+  rows.push({ kind: 'scope', scope: 'on', title: 'On now', count: featuresIn(state.model, { kind: 'on' }).length });
   rows.push({
     kind: 'scope',
     scope: 'check',
     title: 'On, but check the setup',
-    count: now.features.filter(needsCheck).length,
+    count: featuresIn(state.model, { kind: 'check' }).length,
   });
   rows.push({ kind: 'starter', title: 'Good to start with' });
   const starters = catalog.bundles
@@ -366,6 +368,25 @@ export function bundleRows(state: ScreenState): BundleRow[] {
   const { view } = state;
   if (view.name !== 'bundle') return [];
   return bundleRowsOf(state, view.id, view.expanded);
+}
+
+/** The keys of the lists in a bundle that show `more`: a route list or a `uses` list, named the way `more` names them. */
+export function limitedKeysOf(bundle: BundleEntry): string[] {
+  return [...bundle.choices.filter((choice) => choice.pick !== 'all').map((choice) => choice.id), ...bundle.uses.map((_, index) => `uses-${index + 1}`)];
+}
+
+/** A row's identity inside its bundle view: the same row keeps its key while the rows around it change. */
+export function rowKey(row: BundleRow): string {
+  switch (row.kind) {
+    case 'about':
+      return 'about';
+    case 'heading':
+      return `heading:${row.text}`;
+    case 'member':
+      return row.control.key;
+    case 'more':
+      return `more:${row.choice}`;
+  }
 }
 
 export function bundleTop(rows: readonly BundleRow[], cursor: number, top: number, height: number): number {

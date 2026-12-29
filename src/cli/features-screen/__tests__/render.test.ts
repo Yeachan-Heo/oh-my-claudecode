@@ -130,9 +130,20 @@ describe('features screen: how a bundle looks in the list', () => {
     expect(screen.row('Refuse risky file edits')).toMatch(/› +\* Refuse risky file edits +turn on +2 of 3 parts/);
     screen.press('enter', 'down', ' ', 'escape');
     expect(screen.row('Refuse risky file edits')).toMatch(/\* .* turn on +1 of 3 parts/);
+    // A switch changed by hand inside a bundle is shown by its own mark; the bundle row keeps no undo mark for it, as "a" keeps it.
     const [on, catalog] = changed(CHAT_ON);
-    const edited = new Screen(on, catalog).at('chat').press('enter').on('chat-ledger').press(' ', 'escape');
-    expect(edited.row('Chat notifications')).toMatch(/\* Chat notifications +edited/);
+    const edited = new Screen(on, catalog).at('chat').press('enter').on('chat-ledger').press(' ');
+    expect(edited.row('Chat ledger')).toMatch(/\* /);
+    expect(edited.press('escape').row('Chat notifications')).not.toMatch(/\* Chat notifications/);
+  });
+
+  it('in a search, a bundle keeps its word beside its title and its title stays whole in the list at every size from 110 columns', () => {
+    for (const size of [{ columns: 110, rows: 20 }, SIDE, NORMAL]) {
+      const list = new Screen(fixtureModel(), fixtureCatalog(), size).press('/', 'chat', 'enter').row('Chat notifications').split('│')[0] ?? '';
+      expect(list).toContain('bundle');
+      expect(list).toContain('Chat notifications');
+      expect(list).not.toContain('…');
+    }
   });
 
   it('says in which area the cursor is, and counts the bundles above the areas', () => {

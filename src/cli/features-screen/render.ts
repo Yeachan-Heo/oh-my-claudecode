@@ -46,6 +46,7 @@ import {
   modeText,
   needsCheck,
   openConditions,
+  leftLine,
   pendingChanges,
   plural,
   SOURCE_TEXT,
@@ -395,15 +396,22 @@ function bundleLine(state: ScreenState, view: BundleView, selected: boolean, wid
   ];
 }
 
-/** A bundle among the results of a search: the columns of the features around it. */
-function foundBundleLine(state: ScreenState, view: BundleView, selected: boolean, wide: boolean): Line {
+/**
+ * A bundle among the results of a search, in a list of `width` columns: the state, the title, then the word `bundle` when the title
+ * and the word both fit beside the state. The title takes what is left, so the word never runs past the edge of the list.
+ */
+function foundBundleLine(state: ScreenState, view: BundleView, selected: boolean, width: number): Line {
   const { sign, short, tones } = bundleLook(state, view);
-  const width = wide ? STATE_WIDTH : SHORT_STATE_WIDTH;
+  const stateWidth = isWide(width) ? STATE_WIDTH : SHORT_STATE_WIDTH;
+  const left = Math.max(0, width - 2 - stateWidth);
+  const word = 'bundle';
+  const withWord = left >= 12 + 2 + word.length;
+  const titleWidth = withWord ? Math.min(TITLE_WIDTH + 2, left - 2 - word.length) : left;
   return [
     pointer(selected),
-    [padToWidth(truncateToWidth(`${sign} ${short}`, width - 1, '…'), width), ...tones],
-    titleSpan(padToWidth(view.title, wide ? TITLE_WIDTH + 2 : 0), selected),
-    ...(wide ? [['bundle', 'dim'] as const] : []),
+    [padToWidth(truncateToWidth(`${sign} ${short}`, stateWidth - 1, '…'), stateWidth), ...tones],
+    titleSpan(padToWidth(truncateToWidth(view.title, titleWidth - 1, '…'), titleWidth), selected),
+    ...(withWord ? [[`  ${word}`, 'dim'] as const] : []),
   ];
 }
 
@@ -538,7 +546,7 @@ function featuresBody(state: ScreenState, view: Extract<View, { name: 'list' }>,
     const selected = index === view.cursor;
     if (item.kind === 'bundle') {
       const bundle = views.get(item.id);
-      return bundle === undefined ? [] : foundBundleLine(state, bundle, selected, wide);
+      return bundle === undefined ? [] : foundBundleLine(state, bundle, selected, width);
     }
     const { feature } = item;
     const [control] = controlsOf(feature);
@@ -878,7 +886,7 @@ function planSections(page: Page, state: ScreenState, changed: ReadonlySet<strin
     'Left as they are',
     plans.flatMap((plan) => [
       ...(removed ? plan.rows.filter((row) => !isChanged(row.id)).map((row) => `${row.title}: you left it out`) : []),
-      ...plan.left.filter((item) => !isChanged(item.id)).map((item) => `${item.title}: ${item.text}`),
+      ...plan.left.filter((item) => !isChanged(item.id)).map((item) => leftLine(state.model, item)),
     ]),
     'dim',
   );
