@@ -29,8 +29,8 @@ describe('a worker-started rebase that finishes between two owners', () => {
     }).trim();
   }
 
-  /** An owner sees the worker's paused rebase onto `target` and stops. */
-  async function stopOwnerDuringRebase(reflogs: 'on' | 'off', target: 'leader' | 'foreign') {
+  /** An owner sees the worker's paused rebase onto `target` and stops, unless it is kept. */
+  async function stopOwnerDuringRebase(reflogs: 'on' | 'off', target: 'leader' | 'foreign', keepOwner = false) {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -66,8 +66,10 @@ describe('a worker-started rebase that finishes between two owners', () => {
     expect(() => git(worker.worktreePath, 'rebase', target === 'foreign' ? 'foreign' : leaderBranch)).toThrow();
     await owner.pollOnce();
     expect(git(worker.worktreePath, 'status')).toContain('rebase in progress');
-    await owner.drainAndStop({ handOff: true });
-    active = undefined;
+    if (!keepOwner) {
+      await owner.drainAndStop({ handOff: true });
+      active = undefined;
+    }
 
     const finish = (): string => {
       writeFileSync(join(worker.worktreePath, 'shared.txt'), 'resolved\n');
@@ -84,7 +86,7 @@ describe('a worker-started rebase that finishes between two owners', () => {
     };
     const inLeader = (sha: string): boolean => git(repoRoot, 'branch', '--contains', sha, '--format=%(refname:short)')
       .split('\n').includes(leaderBranch);
-    return { repoRoot, worker, base, finish, startSuccessor, inLeader };
+    return { repoRoot, worker, base, owner, finish, startSuccessor, inLeader };
   }
 
   it.each(['on', 'off'] as const)('does not bring back removed leader commits with reflogs %s', async (reflogs) => {
@@ -149,12 +151,57 @@ describe('a worker-started rebase that finishes between two owners', () => {
     30_000,
   );
 
-  it('does not restore the base of an aborted rebase without reflogs after the leader dropped the target', async () => {
-    const { repoRoot, worker, base, startSuccessor } = await stopOwnerDuringRebase('off', 'leader');
+  it.each([
+    ['leader', 'the next owner'], ['foreign', 'the next owner'], ['pruned', 'the next owner'],
+    ['leader', 'the same owner'], ['foreign', 'the same owner'],
+  ] as const)('merges work committed after an abort of a rebase onto the %s without reflogs before %s looks', async (target, next) => {
+    const same = next === 'the same owner';
+    const { repoRoot, worker, owner, startSuccessor, inLeader } =
+      await stopOwnerDuringRebase('off', target === 'leader' ? 'leader' : 'foreign', same);
     git(worker.worktreePath, 'rebase', '--abort');
-    git(repoRoot, 'reset', '-q', '--hard', base);
+    if (target === 'leader') {
+      git(repoRoot, 'rm', '-q', 'shared.txt');
+      git(repoRoot, 'commit', '-q', '-m', 'drop shared');
+    }
+    if (target === 'pruned') {
+      const foreign = git(repoRoot, 'rev-parse', 'foreign');
+      git(repoRoot, 'branch', '-q', '-D', 'foreign');
+      git(repoRoot, 'prune', '--expire=now');
+      expect(() => git(repoRoot, 'cat-file', '-e', foreign)).toThrow();
+    }
+    const later = await fixture.commitFile(worker.name, 'later.txt', 'later\n');
 
-    await startSuccessor();
-    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+    if (same) await owner.pollOnce();
+    else await startSuccessor();
+    expect(inLeader(later)).toBe(true);
   }, 30_000);
+
+  it.each(['leader', 'foreign'] as const)(
+    'does not publish the %s target after the worker merged its old tip into the rebased branch without reflogs',
+    async (target) => {
+      const { repoRoot, worker, base, finish, startSuccessor } = await stopOwnerDuringRebase('off', target);
+      const original = fixture.getBranchSha(worker.branch);
+      finish();
+      git(worker.worktreePath, 'merge', '-q', '-s', 'ours', '-m', 'keep the old tip', original);
+      if (target === 'leader') git(repoRoot, 'reset', '-q', '--hard', base);
+
+      await startSuccessor();
+      expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+    },
+    30_000,
+  );
+
+  it.each([false, true])(
+    'does not restore the base of an aborted rebase without reflogs after the leader dropped the target (later commit: %s)',
+    async (commits) => {
+      const { repoRoot, worker, base, startSuccessor } = await stopOwnerDuringRebase('off', 'leader');
+      git(worker.worktreePath, 'rebase', '--abort');
+      git(repoRoot, 'reset', '-q', '--hard', base);
+      if (commits) await fixture.commitFile(worker.name, 'later.txt', 'later\n');
+
+      await startSuccessor();
+      expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+    },
+    30_000,
+  );
 });
