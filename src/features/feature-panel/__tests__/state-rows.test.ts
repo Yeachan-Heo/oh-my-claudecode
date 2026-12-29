@@ -333,6 +333,18 @@ describe('notifications.enabled need: the file state is read through the context
       'The config key notifications.enabled cannot be read.',
     ]);
   });
+
+  it('a section off with a legacy stopHookCallbacks entry on gives no answer: the need is met as with no section, by the environment alone', () => {
+    const given = withConfig({ notifications: { enabled: false }, stopHookCallbacks: { telegram: { enabled: true } } });
+    expect(missingNeeds([need], given, REGISTRY)).toEqual([]);
+  });
+
+  it('a file that is not valid JSON, with a comment, gives the not-valid-JSON sentence, not the values the context reads', () => {
+    writeFileSync(join(config, '.omc-config.json'), '{\n  // kept by hand\n  "notifications": { "enabled": true }\n}\n');
+    expect(missingNeeds([need], withConfig({ notifications: { enabled: true } }), REGISTRY)).toEqual([
+      'The config file .omc-config.json is not valid JSON, so OMC does not read it: remove comments and trailing commas.',
+    ]);
+  });
 });
 
 describe('a tool group that the old OMC_DISABLE_TOOLS of the session names', () => {

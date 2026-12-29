@@ -59,8 +59,9 @@ export const READERS: Partial<Record<ReaderName, Reader>> = {
   AUTO_CHECK: () => fileOutcome(hasAutoCheckEntries(), 'config-file'),
   AUTO_CHECKPOINT: ({ env, cwd }) => ({ on: autoCheckpointsOn(cwd, env), source: 'default' }),
   REPLY_ENABLED: ({ env }) => fileOutcome(replyEnabledFromConfig(env), 'config-file'),
-  // The config file only: on when a section or profile of it is on, off when none is. With several sections that differ, the profile
-  // in use decides whether notices go out, so the view says so. No section gives no answer. OMC_NOTIFY is read by the switch itself.
+  // The config file only: on when a section or profile of it is on; off only when the section is off with no profile and no legacy
+  // stopHookCallbacks entry on; any other layout gives no answer. With several sections that differ, the profile in use decides whether
+  // notices go out, so the view says so. OMC_NOTIFY is read by the switch itself.
   NOTIFY: () => {
     const state = notificationsFileState();
     if (state === undefined) return null;

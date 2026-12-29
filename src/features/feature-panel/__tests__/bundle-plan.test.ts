@@ -1099,9 +1099,24 @@ describe('notify and notifications.enabled in the config file', () => {
     expect(missing.some((text) => text.includes('notifications.enabled'))).toBe(false);
   });
 
-  it('a notifications section without a boolean enabled gives no config to OMC, so it counts as off', () => {
+  it('a notifications section without a boolean enabled gives no answer: the state stays depends', () => {
     writeOmcConfig({ notifications: { telegram: {} } });
-    expect(viewOf(loadPanelWith(depsWith()), 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+    expect(viewOf(loadPanelWith(depsWith()), 'notify').state).toBe('depends');
+  });
+
+  it('profiles that are all off, and no section: the file gives no answer, so the state stays depends', () => {
+    writeOmcConfig({ notificationProfiles: { desk: { enabled: false }, phone: { enabled: false } } });
+    expect(viewOf(loadPanelWith(depsWith()), 'notify').state).toBe('depends');
+  });
+
+  it('a section that is off with a legacy stopHookCallbacks entry on: the file gives no answer, so the state stays depends', () => {
+    writeOmcConfig({ notifications: { enabled: false }, stopHookCallbacks: { telegram: { enabled: true, botToken: '1:abc', chatId: '1' } } });
+    expect(viewOf(loadPanelWith(depsWith()), 'notify').state).toBe('depends');
+  });
+
+  it('a section that is off and nothing else on: off from the file, even with OMC_NOTIFY=1 in the shell', () => {
+    writeOmcConfig({ notifications: { enabled: false } });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1' })), 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
   });
 
   it('OMC_NOTIFY=0 in the shell turns it off even when the config file turns notifications on', () => {
@@ -1116,8 +1131,20 @@ describe('notify and notifications.enabled in the config file', () => {
     const plan = planBundle(loadPanelWith(d), cat, 'notes', 'off');
     expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['notify', 'off']]);
     expect(plan.rows[0].effects.map((effect) => effect.text)).toContain(
-      'Off stops session notices only: omc notify send, the Telegram file and channel tools, mail triggers and the reply and relay adapters still send, since they read the config file and not OMC_NOTIFY.',
+      'Off stops session notices only: omc notify send, the Telegram file and channel tools, mail triggers and the reply and relay adapters still send, since they read the config file and not OMC_NOTIFY. An enabled stopHookCallbacks chat entry still sends a message at session end, whatever this switch says.',
     );
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_NOTIFY: '0' });
+    expect(viewOf(loadPanelWith(d), 'notify').state).toBe('off');
+  });
+
+  it('turning a bundle off while notify is depends writes OMC_NOTIFY=0, not a skip', async () => {
+    writeOmcConfig({});
+    const cat = catalogOf([bundleOf('notes', { addons: [{ feature: 'notify', without: 'w' }] })]);
+    const d = depsWith();
+    expect(viewOf(loadPanelWith(d), 'notify').state).toBe('depends');
+    const plan = planBundle(loadPanelWith(d), cat, 'notes', 'off');
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['notify', 'off']]);
     await applyChangesWith(d, plan.changes);
     expect(userEnv()).toEqual({ OMC_NOTIFY: '0' });
     expect(viewOf(loadPanelWith(d), 'notify').state).toBe('off');

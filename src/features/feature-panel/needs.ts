@@ -15,6 +15,7 @@ import { REGISTRY } from './registry.js';
 import {
   getNotificationConfig,
   getReplyListenerPlatformConfig,
+  notificationsFileIsJson,
   notificationsFileState,
   replyEnabledOf,
   type FileNotificationState,
@@ -255,15 +256,19 @@ export function envNeedNames(need: Extract<Need, { kind: 'env' }>): string[] {
 }
 
 /**
- * The notification state of a config file, read through the context: the `notifications` section and `notificationProfiles`. A read that
- * fails or has no key counts as no key. Undefined when the file has neither, so the caller falls back to the plain key check.
+ * The notification state of a config file, read through the context: the `notifications` section, `notificationProfiles` and the legacy
+ * `stopHookCallbacks`. A read that fails or has no key counts as no key. Undefined when the file gives no answer (see notificationsFileState).
  */
 function notificationsFileOf(context: NeedContext, file: ConfigFile): FileNotificationState | undefined {
   const keyOf = (path: string): unknown => {
     const read = context.config(file, path);
     return read.ok && read.present ? read.value : undefined;
   };
-  return notificationsFileState({ notifications: keyOf('notifications'), notificationProfiles: keyOf('notificationProfiles') });
+  return notificationsFileState({
+    notifications: keyOf('notifications'),
+    notificationProfiles: keyOf('notificationProfiles'),
+    stopHookCallbacks: keyOf('stopHookCallbacks'),
+  });
 }
 
 /** The sentence for a file with notifications off: the key of the section, and of each profile the file holds. */
@@ -324,15 +329,18 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
     case 'listed':
       return listed(context.envValue(need.env), need.item, need.unsetItems) ? [] : [`Add ${need.item} to ${need.env}.`];
     case 'config': {
+      // The sender reads this file with JSON.parse and reads a file that fails it as if it had no sections, so the key values do not decide.
+      if (need.file === 'omc-config' && need.path === 'notifications.enabled' && !notificationsFileIsJson()) {
+        return ['The config file .omc-config.json is not valid JSON, so OMC does not read it: remove comments and trailing commas.'];
+      }
       const read = context.config(need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
-      // The file's sections and profiles, read through the same context as the key above, so the answer follows the file the panel reads.
-      const state = need.path === 'notifications.enabled' ? notificationsFileOf(context, need.file) : undefined;
-      if (state !== undefined) return state.on ? [] : [notificationsOffSentence(state)];
-      if (need.path === 'notifications.enabled' && need.blockRequired !== true) {
-        // getNotificationConfig reads the notifications block first; without one, the environment alone turns notifications on.
-        const block = context.config(need.file, 'notifications');
-        if (block.ok && (!block.present || !block.value)) return [];
+      if (need.path === 'notifications.enabled') {
+        // The file's sections and profiles, read through the same context as the key above, so the answer follows the file the panel reads.
+        const state = notificationsFileOf(context, need.file);
+        if (state !== undefined) return state.on ? [] : [notificationsOffSentence(state)];
+        // No answer from the file: the need works as if the file had no notifications section, so the environment alone meets it unless blockRequired asks for the key.
+        return need.blockRequired === true ? [`Set ${need.path} in the config file.`] : [];
       }
       return read.present && !holdsNothing(read.value) ? [] : [`Set ${need.path} in the config file.`];
     }

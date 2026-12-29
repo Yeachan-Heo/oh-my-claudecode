@@ -232,7 +232,7 @@ const group: GroupFile = {
       onDefersToReader: true,
       effects: [
         { kind: 'sends-data', when: 'on', text: 'Session notices go to the enabled chat platforms; in tmux, idle and end notices carry terminal lines unless verbosity is minimal.' },
-        { kind: 'sends-data', when: 'off', text: 'Off stops session notices only: omc notify send, the Telegram file and channel tools, mail triggers and the reply and relay adapters still send, since they read the config file and not OMC_NOTIFY.' },
+        { kind: 'sends-data', when: 'off', text: 'Off stops session notices only: omc notify send, the Telegram file and channel tools, mail triggers and the reply and relay adapters still send, since they read the config file and not OMC_NOTIFY. An enabled stopHookCallbacks chat entry still sends a message at session end, whatever this switch says.' },
       ],
       surface: 'session',
       needs: [

@@ -94,6 +94,7 @@ export interface BundlePlan {
 
 const SESSION_OLD_NOTE = 'This session still holds an earlier value; start a new session. If your shell sets it, change it there.';
 const SECOND_SOURCE_OFF_NOTE = 'Reset would leave it on through another place, so it is set off.';
+const READER_DEPENDS_OFF_NOTE = 'Nothing in the config file decides it, so it is set off.';
 const CUSTOM_TEXT = 'holds a value the panel does not know';
 const ON_BY_DEFAULT = 'on by default';
 const NOT_REMEMBERED = 'does not remember that you turned it off';
@@ -186,6 +187,11 @@ function optionsOf(m: Member): NonNullable<BundleMember['options']> {
 /** A manual feature with options: its state is the state of its options, and the panel cannot switch it. */
 function manualWithOptions(m: Member): boolean {
   return entryOf(m.feature)?.switch.kind === 'manual' && optionsOf(m).length > 0;
+}
+
+/** A switch with a reader that cannot tell (depends) is not off for the feature: another source may still send, so it is written off. */
+function readerCannotTell(model: PanelModel, m: Member): boolean {
+  return viewOf(model, m.feature).state === 'depends' && entryOf(m.feature)?.reader !== undefined;
 }
 
 /** A manual feature with options is never `hand` by its own switch: its options are the switches. */
@@ -867,7 +873,7 @@ function planOff(model: PanelModel, catalog: Catalog, b: BundleEntry, options: P
     left.push(...optionLeft(model, m));
     const view = viewOf(model, m.feature);
     const state = memberState(model, m);
-    if (state === 'off') continue;
+    if (state === 'off' && !readerCannotTell(model, m)) continue;
     if (state === 'custom' || view.storedCustom === true) {
       left.push(leftOf(model, m, CUSTOM_TEXT));
       continue;
@@ -951,12 +957,14 @@ function planOff(model: PanelModel, catalog: Catalog, b: BundleEntry, options: P
     }
     // A reset that leaves the feature on through another place is replaced by `off`, which turns it off; a default that is on still resets.
     const viaOff = view.secondSource !== undefined && view.whenUnset.state !== 'on';
-    if (view.canReset && !viaOff) {
+    const readerDepends = readerCannotTell(model, m);
+    if (view.canReset && !viaOff && !readerDepends) {
       const note = view.whenUnset.state === 'on' ? SET_BY_YOU_NOTE : view.whenUnset.state === 'depends' ? DEPENDS_NOTE : undefined;
       drafts.push(withNote(memberDraft(model, m, 'reset', order++), note));
       continue;
     }
-    drafts.push(withNote(memberDraft(model, m, 'off', order++), viaOff ? SECOND_SOURCE_OFF_NOTE : NOT_REMEMBERED));
+    const offNote = readerDepends ? READER_DEPENDS_OFF_NOTE : viaOff ? SECOND_SOURCE_OFF_NOTE : NOT_REMEMBERED;
+    drafts.push(withNote(memberDraft(model, m, 'off', order++), offNote));
   }
 
   return assemble({

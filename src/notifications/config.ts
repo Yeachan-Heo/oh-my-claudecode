@@ -52,9 +52,9 @@ function readRawConfig(): Record<string, unknown> | null {
   }
 }
 
-/** What the config file says about notifications. Only the file: no environment, and no profile is chosen. */
+/** What the config file says about whether notifications are on. Only the file: no environment, and no profile is chosen. */
 export interface FileNotificationState {
-  /** True when at least one section or profile of the file is on. */
+  /** True when the `notifications` section or a profile of `notificationProfiles` is on. */
   on: boolean;
   /** The names of the profiles in `notificationProfiles`, in the file's order. */
   profiles: string[];
@@ -63,24 +63,47 @@ export interface FileNotificationState {
 }
 
 /**
- * The notification sections of the file: `notifications` and each object of `notificationProfiles`. A value that is not an object (null,
- * a text, a list) is no section. A section without a boolean `enabled` gives no config to OMC, so it counts as off. Undefined when the
- * file has no section at all: then the file gives no answer.
+ * What the file says about notifications. Only two layouts give an answer:
+ * - on: the `notifications` section, or a profile of `notificationProfiles`, has `enabled: true`;
+ * - off: the `notifications` section has `enabled: false`, no profile is on, and no `stopHookCallbacks` entry is on.
+ * Any other layout gives no answer (undefined), so the file counts as if it had no section.
  */
 export function notificationsFileState(raw: Record<string, unknown> | null = readRawConfig()): FileNotificationState | undefined {
   const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
-  const states: boolean[] = [];
   const notifications = raw?.notifications;
-  if (isObject(notifications)) states.push(notifications.enabled === true);
   const profilesRaw = raw?.notificationProfiles;
-  const profiles = isObject(profilesRaw) ? Object.entries(profilesRaw).filter(([, value]) => isObject(value)) : [];
-  for (const [, profile] of profiles) states.push((profile as Record<string, unknown>).enabled === true);
-  if (states.length === 0) return undefined;
+  const profiles = isObject(profilesRaw) ? Object.entries(profilesRaw).filter((entry): entry is [string, Record<string, unknown>] => isObject(entry[1])) : [];
+  const legacyRaw = raw?.stopHookCallbacks;
+  const legacy = isObject(legacyRaw) ? Object.values(legacyRaw) : [];
+
+  const sectionOn = isObject(notifications) && notifications.enabled === true;
+  const sectionOff = isObject(notifications) && notifications.enabled === false;
+  const profileOn = profiles.some(([, profile]) => profile.enabled === true);
+  const legacyOn = legacy.some((entry) => isObject(entry) && entry.enabled === true);
+  const on = sectionOn || profileOn;
+  if (!on && !(sectionOff && !legacyOn)) return undefined;
+
+  const states = [...(isObject(notifications) ? [notifications.enabled === true] : []), ...profiles.map(([, profile]) => profile.enabled === true)];
   return {
-    on: states.includes(true),
+    on,
     profiles: profiles.map(([name]) => name),
     mixed: profiles.length > 0 && states.includes(true) && states.includes(false),
   };
+}
+
+/**
+ * Whether the notifications file passes JSON.parse, the way the sender reads it: a file that does not is read as if it had no sections.
+ * A missing file passes. A file that cannot be read passes too, since it has no text to fail; its read problem is reported elsewhere.
+ */
+export function notificationsFileIsJson(): boolean {
+  const file = configFilePath();
+  if (!existsSync(file)) return true;
+  try {
+    JSON.parse(readFileSync(file, "utf-8"));
+    return true;
+  } catch (error) {
+    return !(error instanceof SyntaxError);
+  }
 }
 
 /** The legacy tagList of a stopHookCallbacks block, kept on the migrated platform config so the send still tags it. */
