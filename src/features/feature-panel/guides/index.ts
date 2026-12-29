@@ -6,6 +6,7 @@ import { guide as code2 } from './code-2.js';
 import { guide as cost1 } from './cost-1.js';
 import { guide as git1 } from './git-1.js';
 import { guide as longRunning1 } from './long-running-1.js';
+import { guide as longRunning2 } from './long-running-2.js';
 import { guide as memory1 } from './memory-1.js';
 import { guide as messages1 } from './messages-1.js';
 import { guide as messages2 } from './messages-2.js';
@@ -15,6 +16,7 @@ import { guide as models1 } from './models-1.js';
 import { guide as models2 } from './models-2.js';
 import { guide as models3 } from './models-3.js';
 import { guide as models4 } from './models-4.js';
+import { guide as models5 } from './models-5.js';
 import { guide as planning1 } from './planning-1.js';
 import { guide as planning2 } from './planning-2.js';
 import { guide as safety1 } from './safety-1.js';
@@ -33,6 +35,7 @@ export const guides: readonly GuideFile[] = [
   cost1,
   git1,
   longRunning1,
+  longRunning2,
   memory1,
   messages1,
   messages2,
@@ -42,6 +45,7 @@ export const guides: readonly GuideFile[] = [
   models2,
   models3,
   models4,
+  models5,
   planning1,
   planning2,
   safety1,
