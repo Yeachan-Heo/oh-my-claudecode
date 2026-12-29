@@ -72,7 +72,7 @@ Reply listening is off by default. It is enabled by `OMC_REPLY_ENABLED=true` or 
   injected. `always` injects every message. The first id in `allowFrom` changes the mode with `/activation mention` or
   `/activation always` until the daemon restarts.
 
-Example for ntfy, in `.omc-config.json` in the Claude config directory (start with `OMC_REPLY_ROUTES=1`). For ntfy the chat and the sender are both the topic. `target` takes exactly one of `pane` (a tmux pane id) or `session` (a Claude session id):
+Example for ntfy, in `.omc-config.json` in the Claude config directory. Start with `OMC_REPLY_ROUTES=1`, and also set `OMC_NTFY=1`, `OMC_NTFY_TOPIC` and `OMC_NTFY_TOKEN` (inbound does not start without the token). Put the topic in `OMC_NTFY_ALLOWED_USERS` too: the sender of an ntfy message is its topic, and that list is checked before any route. The route's `allowFrom` does not replace it. For ntfy the chat and the sender are both the topic. `target` takes exactly one of `pane` (a tmux pane id) or `session` (a Claude session id):
 
 ```json
 {
