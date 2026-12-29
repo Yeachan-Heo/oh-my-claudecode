@@ -134,7 +134,8 @@ describe('part 5: state in a Claude Code session (CLAUDECODE=1)', () => {
     const view = featureOf(model, 'codex-discovery');
     expect(view.held).toBeUndefined();
     const option = model.features.flatMap((feature) => feature.settings).find((setting) => setting.name === 'OMC_GRAPH_REPAIR_TORN_WAL');
-    expect(option?.kind === 'option' ? option.control.held : 'no option').toBeUndefined();
+    expect(option?.control).toBeDefined();
+    expect(option?.control?.held).toBeUndefined();
     expect(featureOf(model, 'telegram').held).toBe('.claude/settings.json sets it; change it there.');
     const [result] = await applyChangesWith(deps, [{ target: { feature: 'codex-discovery' }, to: 'on', expected: view.revision }]);
     expect(result.status).toBe('changed');
