@@ -9,7 +9,7 @@ import { isAlive, startTimeOf } from '../lib/browser-session.mjs';
 import { HUB_PROTOCOL, readHubState, readLine, sendLine, writeHubState } from '../lib/firefox-hub-protocol.mjs';
 import { firefoxRunning } from '../lib/firefox-running.mjs';
 import { compareStartIdentity } from '../lib/state-lock.mjs';
-import { adoptFirefox, launchFirefox } from './firefox.mjs';
+import { adoptFirefox, launchFirefox, limited, SESSION_LIMIT_MS } from './firefox.mjs';
 import { Lanes } from './lanes.mjs';
 import { serveMarionette } from './marionette.mjs';
 
@@ -77,6 +77,7 @@ export async function startHub({
   statePath,
   idleMs = 60000,
   userTabPollMs = 5000,
+  sessionLimitMs = SESSION_LIMIT_MS,
   adopt = adoptFirefox,
   launch = launchFirefox,
   onExit,
@@ -330,8 +331,31 @@ export async function startHub({
     return fx;
   }
 
+  // The steps that take the tab tree of a Firefox before the lanes start on it.
+  async function prepare(fx, launched) {
+    await fx.send('session.subscribe', { events: LANE_EVENTS });
+    try {
+      await fx.send('session.subscribe', { events: DOWNLOAD_EVENTS });
+    } catch (error) {
+      console.error(`omc-browser: download events are not reported: ${error.message}`);
+    }
+    let tree = await fx.send('browsingContext.getTree', {});
+    if (!launched && fx.headless) {
+      // An adopted headless Firefox has no window of its own. Open one in the background and close the old tabs.
+      await fx.send('browsingContext.create', { type: 'window', background: true });
+      for (const info of tree.contexts) {
+        await fx.send('browsingContext.close', { context: info.context, promptUnload: false }).catch((error) => {
+          console.error(`omc-browser: could not close an old tab: ${error.message}`);
+        });
+      }
+      tree = await fx.send('browsingContext.getTree', {});
+    }
+    return tree;
+  }
+
   // Subscribes to the Firefox events, takes the tab tree and only then starts the lanes. Events that arrive before the tree is
-  // taken are kept and replayed after the start, so none is lost and no tab is left without an owner.
+  // taken are kept and replayed after the start, so none is lost and no tab is left without an owner. The steps share one limit;
+  // when they miss it, the connections of this Firefox are closed and the error reaches the agent that waits for it.
   async function setUp(fx, launched) {
     const queued = [];
     let live = false;
@@ -343,23 +367,7 @@ export async function startHub({
       if (firefox === fx) lost();
     });
     try {
-      await fx.send('session.subscribe', { events: LANE_EVENTS });
-      try {
-        await fx.send('session.subscribe', { events: DOWNLOAD_EVENTS });
-      } catch (error) {
-        console.error(`omc-browser: download events are not reported: ${error.message}`);
-      }
-      let tree = await fx.send('browsingContext.getTree', {});
-      if (!launched && fx.headless) {
-        // An adopted headless Firefox has no window of its own. Open one in the background and close the old tabs.
-        await fx.send('browsingContext.create', { type: 'window', background: true });
-        for (const info of tree.contexts) {
-          await fx.send('browsingContext.close', { context: info.context, promptUnload: false }).catch((error) => {
-            console.error(`omc-browser: could not close an old tab: ${error.message}`);
-          });
-        }
-        tree = await fx.send('browsingContext.getTree', {});
-      }
+      const tree = await limited(prepare(fx, launched), sessionLimitMs);
       live = true;
       firefox = fx;
       lanes.start({ contexts: tree.contexts, headless: fx.headless, launched });
@@ -369,6 +377,7 @@ export async function startHub({
       // its window and loses this session.
       if (launched || fx.headless) await fx.quit();
       else await fx.endSession();
+      fx.close();
       throw error;
     }
   }

@@ -43,6 +43,7 @@ type BootOptions = {
   launchDelayMs?: number;
   holdQuit?: boolean;
   launchError?: Error;
+  sessionLimitMs?: number;
   answersQuit?: boolean;
   launchedTabs?: Tab[];
 };
@@ -62,6 +63,8 @@ class FakeFirefox {
   failSubscribe = false;
   failTrees = 0;
   endedSessions = 0;
+  closed = 0;
+  hangMethods: string[] = [];
   beforeTree: (() => void) | null = null;
   private counter = 0;
   private eventHandlers: Array<(message: any) => void> = [];
@@ -108,6 +111,7 @@ class FakeFirefox {
   async send(method: string, params: any = {}): Promise<any> {
     if (!this.alive) throw Object.assign(new Error('omc-browser: the connection to Firefox was lost'), { code: 'unknown error' });
     this.log.push({ method, params });
+    if (this.hangMethods.includes(method)) return new Promise(() => {});
     switch (method) {
       case 'session.subscribe':
         if (this.failSubscribe) throw new Error('omc-browser: subscribe refused');
@@ -148,6 +152,10 @@ class FakeFirefox {
 
   async endSession(): Promise<void> {
     this.endedSessions++;
+  }
+
+  close() {
+    this.closed++;
   }
 
   async quit(): Promise<boolean> {
@@ -243,6 +251,7 @@ function bootHub(options: BootOptions = {}): Promise<Hub> {
     statePath,
     idleMs: options.idleMs ?? 60000,
     userTabPollMs: 50,
+    sessionLimitMs: options.sessionLimitMs,
     adopt: async () => options.adopt ?? null,
     launch: async ({ headless, firefoxPath }) => {
       hub.launchArgs.push({ headless, firefoxPath });
@@ -763,6 +772,20 @@ describe('takeover and failures', () => {
     adopted.userCloses('user-1');
     await waitFor(() => hub.exitCode !== undefined, 2000);
     expect(adopted.quits).toBe(1);
+  });
+
+  it('closes the connections of an adopted Firefox whose set up misses the limit, and keeps serving agents', async () => {
+    const adopted = new FakeFirefox(false);
+    adopted.hangMethods.push('session.subscribe');
+    const hub = await bootHub({ adopt: adopted, sessionLimitMs: 100 });
+    await waitFor(() => adopted.endedSessions === 1, 2000);
+    expect(adopted.closed).toBe(1);
+    expect(adopted.quits).toBe(0);
+    expect(adopted.alive).toBe(true);
+    expect(hub.exitCode).toBe(undefined);
+    const agent = await startAgent(hub);
+    expect(agent.id).not.toBe('');
+    expect(hub.launches.length).toBe(1);
   });
 
   it('ends only the session of an adopted Firefox with a window when its set up fails', async () => {

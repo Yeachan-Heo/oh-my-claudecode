@@ -12,7 +12,7 @@ import { adoptFirefox, launchFirefox } from '../../scripts/firefox-hub/firefox.m
 
 // A stand-in for Firefox: a Marionette server on a random port that writes MarionetteActivePort, a lock link like the real one, and a
 // BiDi WebSocket per session. Modes: normal, ignoreQuit (Marionette:Quit does nothing), wrongProfile (the session names another
-// profile), silent (no Marionette at all). It keeps a journal in the profile folder. The script gets ws through FAKE_FIREFOX_WS.
+// profile), silent (no Marionette at all), mute (NewSession gets no answer), busy (NewSession is refused as held by another client). It keeps a journal in the profile folder. The script gets ws through FAKE_FIREFOX_WS.
 const FAKE_FIREFOX = `'use strict';
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -94,6 +94,11 @@ function onCommand(socket, request) {
   const name = request[2];
   if (name === 'WebDriver:NewSession') {
     note('NewSession ' + JSON.stringify(request[3]));
+    if (mode === 'mute') return;
+    if (mode === 'busy') {
+      reply(socket, [1, id, { error: 'session not created', message: 'Maximum number of active sessions', stacktrace: '' }, null]);
+      return;
+    }
     newSession(socket, id);
   } else if (name === 'WebDriver:DeleteSession') {
     note('DeleteSession');
@@ -388,7 +393,7 @@ describe('launchFirefox', () => {
     await waitGone(pid);
   }, 20000);
 
-  it.skipIf(process.platform !== 'linux')('refuses the port of another user after its own launch, before connecting', async () => {
+  it.skipIf(process.platform !== 'linux')('refuses the port of another user after its own launch, before connecting, and ends its own Firefox', async () => {
     const dataDir = dataDirOf('launch-foreign');
     const profile = profileOf(dataDir);
     const foreign = (process.getuid?.() ?? 0) + 1;
@@ -399,6 +404,41 @@ describe('launchFirefox', () => {
     const error = await pending;
     expect(error.message).toContain('is held by another user');
     expect(journal(profile).some((line) => line.startsWith('NewSession'))).toBe(false);
+    await waitGone(pid);
+  }, 20000);
+
+  it('ends a headless Firefox whose port answers but whose session never comes up, and says its pid', async () => {
+    process.env.FAKE_FIREFOX_MODE = 'mute';
+    const dataDir = dataDirOf('mute-session');
+    const pending = failureOf(launchFirefox({ dataDir, firefoxPath: fake, headless: true, timeoutMs: 400, rescueSessionMs: 300 }));
+    const pid = await lockPid(profileOf(dataDir));
+    if (pid > 0) pids.push(pid);
+    const error = await pending;
+    expect(error.message).toBe(`omc-browser: Firefox pid ${pid} did not start within 0.4 s`);
+    await error.rescue;
+    await waitGone(pid);
+  }, 20000);
+
+  it('leaves a headless Firefox alone when its session belongs to another client', async () => {
+    process.env.FAKE_FIREFOX_MODE = 'busy';
+    const dataDir = dataDirOf('busy-session');
+    const pending = failureOf(launchFirefox({ dataDir, firefoxPath: fake, headless: true, timeoutMs: 400 }));
+    const pid = await lockPid(profileOf(dataDir));
+    if (pid > 0) pids.push(pid);
+    const error = await pending;
+    await error.rescue;
+    expect(isAlive(pid)).toBe(true);
+  }, 20000);
+
+  it('ends a headless Firefox that does not quit when asked through its session', async () => {
+    process.env.FAKE_FIREFOX_MODE = 'ignoreQuit';
+    const dataDir = dataDirOf('quit-refused');
+    const pending = failureOf(launchFirefox({ dataDir, firefoxPath: fake, headless: true, timeoutMs: 0, rescueQuitMs: 300 }));
+    const pid = await lockPid(profileOf(dataDir));
+    if (pid > 0) pids.push(pid);
+    const error = await pending;
+    await error.rescue;
+    await waitGone(pid);
   }, 20000);
 
   it('says so when the profile has no Firefox executable', async () => {
@@ -580,6 +620,23 @@ describe('adoptFirefox', () => {
     expect(error.message).toBe(`omc-browser: port ${port} is held by another user; Firefox is not taken over`);
     expect(journal(profile).some((line) => line.startsWith('NewSession'))).toBe(false);
   }, 20000);
+
+  it.skipIf(process.platform !== 'linux')('stops a takeover when a port of another user takes over during the busy wait, before connecting', async () => {
+    const dataDir = dataDirOf('handover');
+    let connections = 0;
+    const port = await serve((socket) => {
+      connections += 1;
+      socket.destroy();
+    });
+    liveLock(profileOf(dataDir));
+    pointPortFile(profileOf(dataDir), port);
+    const own = process.getuid?.() ?? 0;
+    let asked = 0;
+    const listeners = () => (asked++ === 0 ? [own] : [own + 1]);
+    const error = await failureOf(adoptFirefox({ dataDir, listeners }));
+    expect(error.message).toBe(`omc-browser: port ${port} is held by another user; Firefox is not taken over`);
+    expect(connections).toBe(1);
+  }, 15000);
 
   it('ends a takeover that Firefox does not answer within the limit, closing its connections', async () => {
     const dataDir = dataDirOf('mute');

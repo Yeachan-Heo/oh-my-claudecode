@@ -20,7 +20,7 @@ const BUSY_WAIT_MS = 5000;
 const START_STEP_MS = 250;
 const RUNNING_WAIT_MS = 10000;
 const QUIT_STEP_MS = 100;
-const SESSION_MS = 10000;
+export const SESSION_LIMIT_MS = 10000;
 const RESCUE_MS = 60000;
 const RESCUE_QUIT_MS = 30000;
 const LOST = 'omc-browser: the connection to Firefox was lost';
@@ -97,16 +97,24 @@ function sameFolder(a, b) {
   }
 }
 
-// Starts the session on a Marionette connection and opens the BiDi socket of that session. The whole takeover has one limit. When it
-// passes, the Marionette connection and the socket are closed and the error says that Firefox did not answer.
-async function takeSession(marionette, timeoutMs) {
-  let socket = null;
+/**
+ * Runs `work` under the session limit. When it has not settled within `timeoutMs`, the result is the error that Firefox did not
+ * answer. The work itself is not cancelled here; the caller closes what it holds.
+ */
+export function limited(work, timeoutMs = SESSION_LIMIT_MS) {
   let timer = null;
   const limit = new Promise((_, reject) => {
     timer = setTimeout(() => {
       reject(coded('unknown error', `omc-browser: Firefox did not answer within ${timeoutMs / 1000} s`));
     }, timeoutMs);
   });
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
+}
+
+// Starts the session on a Marionette connection and opens the BiDi socket of that session, within one limit. On failure the
+// connection and the socket are closed.
+async function takeSession(marionette, timeoutMs) {
+  let socket = null;
   const take = async () => {
     const session = await marionette.call('WebDriver:NewSession', SESSION);
     socket = new WebSocket(session.capabilities.webSocketUrl, { perMessageDeflate: false, maxPayload: MAX_PAYLOAD });
@@ -117,14 +125,27 @@ async function takeSession(marionette, timeoutMs) {
     return { session, socket };
   };
   try {
-    return await Promise.race([take(), limit]);
+    return await limited(take(), timeoutMs);
   } catch (error) {
     marionette.close();
     socket?.terminate();
     throw error;
-  } finally {
-    clearTimeout(timer);
   }
+}
+
+// Ends the session on a Marionette connection. A failure, or a session that never answers, does not stop the caller.
+async function deleteSession(marionette) {
+  await limited(marionette.call('WebDriver:DeleteSession', {}).catch(() => {})).catch(() => {});
+}
+
+// Whether a child that this process started has not exited. Node sets exitCode or signalCode once it has.
+function running(child) {
+  return child.exitCode === null && child.signalCode === null;
+}
+
+// Sends SIGTERM to a child that this process started, unless it has exited.
+function terminate(child) {
+  if (running(child)) child.kill('SIGTERM');
 }
 
 // Builds the Firefox object over a session. Every send that waits is rejected once the Marionette connection or the socket closes.
@@ -200,9 +221,10 @@ function wrapFirefox({ marionette, socket, session, launched }) {
     },
     // Ends the session and closes its connections. Firefox keeps running.
     async endSession() {
-      await marionette.call('WebDriver:DeleteSession', {}).catch(() => {});
+      await deleteSession(marionette);
       close();
     },
+    close,
   };
 }
 
@@ -217,7 +239,7 @@ async function adoptOnce(port, dataDir, timeoutMs) {
   }
   const { session, socket } = await takeSession(marionette, timeoutMs);
   if (!sameFolder(session.capabilities['moz:profile'], profileDir(dataDir))) {
-    await marionette.call('WebDriver:DeleteSession', {}).catch(() => {});
+    await deleteSession(marionette);
     socket.terminate();
     marionette.close();
     return null;
@@ -232,12 +254,14 @@ async function adoptOnce(port, dataDir, timeoutMs) {
  * or when Firefox does not answer the session within `timeoutMs`. macOS has no check of the running Firefox here: its lock is not
  * readable from Node.
  */
-export async function adoptFirefox({ dataDir, timeoutMs = SESSION_MS, listeners = listenerUids }) {
+export async function adoptFirefox({ dataDir, timeoutMs = SESSION_LIMIT_MS, listeners = listenerUids }) {
   if (process.platform !== 'darwin' && !firefoxRunning(dataDir)) return null;
   const port = readPort(dataDir);
-  if (port === null || !portOwnedHere(port, listeners)) return null;
+  if (port === null) return null;
   const deadline = Date.now() + BUSY_WAIT_MS;
   for (;;) {
+    // The owner of the port is checked before every connection, so a port that changes owner while we wait is not connected to.
+    if (!portOwnedHere(port, listeners)) return null;
     const result = await adoptOnce(port, dataDir, timeoutMs);
     if (result !== BUSY) return result;
     if (Date.now() >= deadline) {
@@ -274,37 +298,45 @@ async function waitForExit(dataDir) {
   }
 }
 
-// Finishes a Firefox that did not start in time, in the background. It waits up to `rescueMs` for the port of that Firefox, then opens a
-// session and quits Firefox through it: Firefox does not act on Marionette:Quit without a session. When the port never came, a Firefox
-// without a window is ended with SIGTERM. Never rejects.
-async function rescue(pid, dataDir, headless, rescueMs, listeners) {
+// Asks the Firefox on `port` to quit through a session of its own, since Firefox does not act on Marionette:Quit without one.
+// Resolves with whether it quit. Throws when the port is not ours to use, or when the session cannot be taken.
+async function quitThrough(port, { rescueSessionMs, rescueQuitMs, listeners }) {
+  if (!portOwnedHere(port, listeners)) throw new Error('omc-browser: nothing listens on the Firefox port');
+  const marionette = await connectMarionette(port);
+  const { session, socket } = await takeSession(marionette, rescueSessionMs);
+  const firefox = wrapFirefox({ marionette, socket, session, launched: true });
+  const quit = await firefox.quit({ timeoutMs: rescueQuitMs });
+  firefox.close();
+  return quit;
+}
+
+// Finishes a launch that did not start in time, in the background. It never rejects. A window is left to the next takeover, since the
+// user may already see it. A headless Firefox is quit through a session; when that cannot be done it is ended with SIGTERM, unless the
+// session belongs to another client.
+async function rescue(child, dataDir, headless, { rescueMs, rescueSessionMs, rescueQuitMs, listeners }) {
+  if (!headless) return;
   try {
     const deadline = Date.now() + rescueMs;
     let port = readPort(dataDir);
-    while (port === null && isAlive(pid) && Date.now() < deadline) {
+    while (port === null && running(child) && Date.now() < deadline) {
       await sleep(START_STEP_MS);
       port = readPort(dataDir);
     }
     if (port === null) {
-      if (headless && isAlive(pid)) process.kill(pid, 'SIGTERM');
+      terminate(child);
       return;
     }
-    if (!portOwnedHere(port, listeners)) return;
-    const marionette = await connectMarionette(port);
-    const { session, socket } = await takeSession(marionette, SESSION_MS);
-    await wrapFirefox({ marionette, socket, session, launched: true }).quit({ timeoutMs: RESCUE_QUIT_MS });
-    marionette.close();
-    socket.terminate();
-  } catch {
-    // The Firefox is left as it is when the rescue cannot reach it.
+    if (!(await quitThrough(port, { rescueSessionMs, rescueQuitMs, listeners }))) terminate(child);
+  } catch (error) {
+    if (error.code !== 'session not created') terminate(child);
   }
 }
 
 /**
  * Starts a Firefox for the profile and resolves once its session is up. Throws when no executable is given, when another Firefox
  * still runs on the profile, when the spawn fails, when a program of another user listens on the port, or when the session is not up
- * within `timeoutMs`. That last error names the pid and carries `rescue`, a promise that never rejects and settles when the
- * background rescue of that Firefox has ended; the hub waits for it before it leaves.
+ * within `timeoutMs`. A Firefox that a failed launch started is ended. The timeout error names the pid and carries `rescue`, a promise
+ * that never rejects and settles when the background rescue of that Firefox has ended; the hub waits for it before it leaves.
  */
 export async function launchFirefox({
   dataDir,
@@ -312,6 +344,8 @@ export async function launchFirefox({
   headless,
   timeoutMs = 40000,
   rescueMs = RESCUE_MS,
+  rescueSessionMs = SESSION_LIMIT_MS,
+  rescueQuitMs = RESCUE_QUIT_MS,
   listeners = listenerUids,
 }) {
   if (firefoxPath === null) {
@@ -344,13 +378,20 @@ export async function launchFirefox({
   });
 
   const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const firefox = await startOnce(dataDir, deadline - Date.now(), listeners);
-    if (firefox) return firefox;
-    if (Date.now() >= deadline) break;
-    await sleep(START_STEP_MS);
+  try {
+    for (;;) {
+      const firefox = await startOnce(dataDir, deadline - Date.now(), listeners);
+      if (firefox) return firefox;
+      if (Date.now() >= deadline) break;
+      await sleep(START_STEP_MS);
+    }
+  } catch (error) {
+    // The port is not ours to use, so the Firefox this launch started is ended and the error is passed on.
+    terminate(child);
+    throw error;
   }
+  const rescueOptions = { rescueMs, rescueSessionMs, rescueQuitMs, listeners };
   throw Object.assign(new Error(`omc-browser: Firefox pid ${child.pid} did not start within ${timeoutMs / 1000} s`), {
-    rescue: rescue(child.pid, dataDir, headless, rescueMs, listeners),
+    rescue: rescue(child, dataDir, headless, rescueOptions),
   });
 }
