@@ -695,6 +695,32 @@ The note is a fixed block of at most 520 bytes. It names the agent roles to use 
 
 Exit codes: 0 when the change was made or was already set; 2 for an unknown id, group, mode or value, or a refused change; 1 for an unreadable user settings file, a failed or skipped change, or a doctor problem.
 
+**Bundles (`omc features bundle`).** A bundle is a named set of features that work together. `bundle show <id>` tells what it does, its parts and add-ons, the features it uses and the features that get in its way. A bundle has these kinds of place:
+
+- core: a feature the bundle is built around; enabling the bundle turns it on, and there is no route to choose;
+- route: one feature of a choice. `pick` `one` takes exactly one route, `any` takes one or more, and `all` means that every feature of the choice is needed;
+- part: a feature the bundle turns on with it, which you can leave out with `--without <id>`;
+- add-on: a feature that starts off and is turned on only when you name it with `--with <id>`;
+- uses: a feature, or one of several with `anyOf`, that the bundle needs. Enabling the bundle turns it on; disabling the bundle leaves it as it is.
+
+| Command | What it does |
+|---------|--------------|
+| `omc features bundle list [--group <id>] [--json]` | Lists the bundles with their state. Without `--group` the list starts with the bundles to start with. |
+| `omc features bundle show <id> [--json]` | Shows the bundle: its guide, its places with their missing parts, its routes and its conflicts. |
+| `omc features bundle enable <id> [--pick <id>] [--with <id>] [--without <id>]` | Plans turning the bundle on. Saves nothing without `--yes`. |
+| `omc features bundle disable <id> [--also <id>]` | Plans turning the bundle off. `--also` turns off a feature that the plan keeps. Saves nothing without `--yes`. |
+| `--yes`, `--plan <code>`, `--allow <kind>`, `--json` | On `enable` and `disable`. |
+
+A command without `--yes` prints the plan (what changes, what is left as it is, what is set by hand, the questions and the warnings) and saves nothing. `--yes` prints the same plan and then saves it. The switches of `settings.json` go in one write: when that write fails, nothing is saved and the commands of the plan are skipped. A switch that runs a command gets its own result line after the write, and a failure there does not undo the switches already written. `--plan <code>` names the plan that you read: the code is a short hash of the plan's content, and when the plan now differs, the command refuses and prints the new plan. Use the code from the plan you read. `--allow` agrees to a kind of consent: `costs-money` for a switch that costs money, `removes-protection` for a change that takes away a protection. A save that needs a kind you did not agree to is refused and names the `--allow` to add. The plan's warnings (two features that get in each other's way) never block a save.
+
+States of a bundle: `on` (every place it needs is on, and nothing blocks), `partly N of M` (some places are on), `setup` (a switch is on, but a part it needs is missing or holds a value the panel does not know), `hand` (its places are set by hand, so the panel cannot switch them), `off` (nothing is on).
+
+Exit codes of `bundle`: 0 for a printed plan, a save, or a plan with nothing to change. 2 for an unknown bundle, group, route, `--allow` kind or feature; for a bundle that needs a route with `--pick`; for an invalid `--pick` or `--without`; for a `--plan` code that is not the current plan; for a consent kind you did not agree to; and for a save where every change was refused. 1 for a settings file that cannot be read or written, for a change that failed or was skipped, and for a command the parser does not know, such as `omc features bundle remove`.
+
+What disabling a bundle does not take away by itself. The plan turns off only the switches of its own places. It leaves alone: a feature that another switched-on feature or bundle still uses (`<title> uses it`); a feature whose turning off removes a protection, unless you name it with `--also` and agree to `removes-protection`; a value that the panel does not know; a switch that the project's file or the shell sets, with a note that says where to change it; a part or add-on that you left out; and any value that is not a switch, such as a token, a chat id, an address or a key in a config file, which the panel never writes. A feature whose default is on goes back to that default and stays on. Undo is printed after each save as a list of commands that put each switch back as it was.
+
+Inside a Claude Code session, a bundle command uses the settings file and not a value that the shell sets differently. A session that started before the change still holds the old value; start a new session, and if your shell sets the switch, change it in the shell.
+
 **Doctor.** It checks the settings and config files it reads, the value of each switch and where that value comes from, the hook kill switches and the hook file, the required programs and their versions, the keys, the features a feature needs, and the system. It changes nothing and makes no network call. A program it starts has a 3 s limit; no answer is reported as `unknown`. When a value that a command needs is set only in `settings.json`, doctor asks you to set it in the shell and does not print it.
 
 **Screen.** Keys: arrows or `j`/`k` move, `Tab` goes to the next group, `Enter` opens the details (which hold the sub-switches), `Space` changes a switch, `/` searches by id, title, description and search names, `d` runs doctor, `s` saves, `?` shows help, `Esc` goes back, `q` or `Ctrl+C` quits. The screen suggests enabling a feature's required feature together with it and never does so itself. A `custom` value needs a separate confirmation. Below 60 columns the descriptions are hidden; below 40x10 the screen asks you to enlarge the window. `NO_COLOR` is respected, and `TERM=dumb` gives plain text.
@@ -707,7 +733,7 @@ Exit codes: 0 when the change was made or was already set; 2 for an unknown id, 
 
 Each change gets its own result: changed, already set, refused, skipped or failed. A failed write stops the batch before its commands run. Nothing is switched on by the panel itself: listing, showing and doctor change nothing, and a switch is written only by `enable`, `disable`, `set`, `unset` or `reset`, or by a save on the screen after you confirm it. The panel sets no default of its own.
 
-**How omc reads these switches.** `omc` commands read the switches saved in the `env` block of the user's `settings.json` when they start. A variable set in the shell wins over that file, even when it is empty. Only the user's file is read for this: a project file cannot switch a command on. Only values the registry knows are loaded. Claude Code passes the same `env` to sessions and hooks when they start, so a change reaches them in the next session.
+**How omc reads these switches.** `omc` commands read the switches saved in the `env` block of the user's `settings.json` when they start. A variable set in the shell wins over that file, even when it is empty. Only the user's file is read for this: a project file cannot switch a command on. Only values the registry knows are loaded, and a few variables that the registry marks as read by omc (a limit, a timeout, a path, a container image) take any text that is not blank. Claude Code passes the same `env` to sessions and hooks when they start, so a change reaches them in the next session.
 
 **Keys.** The panel never prints or stores a key. A value from `settings.json` or a config file is shown only as `set` or `not set`. The panel writes no value item; keys are set in the shell or in your own files.
 

@@ -11,8 +11,17 @@ const STEP_START = '## Step 2.9: Optional Features';
 const SAVE_PROGRESS = '## Save Progress';
 const QUESTION = 'AskUserQuestion';
 const NO_DEFAULT = '**No (default)**';
-const SETUP_SUBCOMMANDS = ['list', 'show', 'enable', 'doctor'];
-const SKILL_SUBCOMMANDS = ['list', 'show', 'enable', 'disable', 'doctor'];
+const SETUP_SUBCOMMANDS = ['list', 'show', 'enable', 'doctor', 'bundle list', 'bundle show', 'bundle enable'];
+const SKILL_SUBCOMMANDS = ['list', 'show', 'enable', 'disable', 'doctor', 'bundle list', 'bundle show', 'bundle enable', 'bundle disable'];
+const CHANGE_SUBCOMMANDS = ['enable', 'disable', 'bundle enable', 'bundle disable'];
+const CONSENT_KINDS = ['costs-money', 'removes-protection'];
+
+// Short bad texts. Each one breaks one rule of a bundle change, and every check must reject it.
+const BAD_SAVE_WITHOUT_QUESTION = 'Run `omc features bundle enable chat-notifications --pick telegram --plan 3ec7eb03e86b --yes` now.';
+const BAD_SAVE_WITHOUT_PLAN = 'AskUserQuestion: "Save?" **No (default)** - Nothing is saved. **Yes** - Save.\nRun `omc features bundle enable chat-notifications --pick telegram --yes`.';
+const BAD_ALLOW_WITHOUT_MONEY_QUESTION =
+  'AskUserQuestion: "Save?" **No (default)** - Nothing is saved. **Yes** - Save.\nRun `omc features bundle enable chat-notifications --pick telegram --plan 3ec7eb03e86b --yes --allow costs-money`.';
+const BAD_BUNDLE_REMOVE = 'Run `omc features bundle remove chat-notifications` to drop it.';
 
 function setupStep(): string {
   const start = SETUP.indexOf(STEP_START);
@@ -36,12 +45,31 @@ function lineAt(text: string, at: number): string {
   return text.slice(at, end === -1 ? text.length : end);
 }
 
-/** Every `omc features <sub>` and `cli.cjs" features <sub>` call with its subcommand, index and rest of line. */
-function featureCalls(text: string): { sub: string; index: number; command: string }[] {
-  return [...text.matchAll(/(?:\bomc|cli\.cjs"?)\s+features\s+([a-z][a-z-]*)/g)].map((match) => {
+interface FeatureCall {
+  /** `list`, `show`, `enable`, ... or `bundle` followed by its action, such as `bundle remove`. */
+  sub: string;
+  index: number;
+  command: string;
+  /** The code span of the call: its text up to the closing backtick. */
+  span: string;
+}
+
+/** Every `omc features <sub>` and `cli.cjs" features <sub>` call. A `bundle` call keeps its action in `sub`. */
+function featureCalls(text: string): FeatureCall[] {
+  return [...text.matchAll(/(?:\bomc|cli\.cjs"?)\s+features\s+(bundle\s+[a-z-]+|[a-z][a-z-]*)/g)].map((match) => {
     const index = match.index!;
-    return { sub: match[1]!, index, command: lineAt(text, index) };
+    const command = lineAt(text, index);
+    return { sub: match[1]!.replace(/\s+/g, ' '), index, command, span: command.split('`')[0]! };
   });
+}
+
+/** Every question line that starts before `at`. */
+function questionsBefore(text: string, at: number): string[] {
+  const lines: string[] = [];
+  for (let q = text.indexOf(QUESTION); q !== -1 && q < at; q = text.indexOf(QUESTION, q + QUESTION.length)) {
+    lines.push(lineAt(text, q));
+  }
+  return lines;
 }
 
 /**
@@ -54,19 +82,24 @@ function evidenceStart(text: string, at: number, previousEnd: number): number {
   return Math.max(previousEnd, itemStart);
 }
 
-/** Every question that offers a change (it has the No default) must have a `features show` before it in its item. */
+/** A call that shows the effects of a switch: `features show`, `features bundle show`, or a bundle plan (enable or disable without `--yes`). */
+function showsEffects(call: FeatureCall): boolean {
+  if (call.sub === 'show' || call.sub === 'bundle show') return true;
+  return (call.sub === 'bundle enable' || call.sub === 'bundle disable') && !/--yes\b/.test(call.span);
+}
+
+/** Every question that offers a change (it has the No default) must have a `features show` or a bundle plan before it in its item. */
 function expectEffectsBeforeChangeQuestions(text: string, label: string): void {
+  const calls = featureCalls(text);
   let previousEnd = 0;
   let changeQuestions = 0;
   for (let at = text.indexOf(QUESTION); at !== -1; at = text.indexOf(QUESTION, at + QUESTION.length)) {
     const line = lineAt(text, at);
     if (line.includes(NO_DEFAULT)) {
       changeQuestions += 1;
-      const since = text.slice(evidenceStart(text, at, previousEnd), at);
-      expect(
-        /features show\s/.test(since),
-        `${label}: a question that can change a switch comes before any \`features show\` for its effects`,
-      ).toBe(true);
+      const start = evidenceStart(text, at, previousEnd);
+      const shown = calls.some((call) => call.index >= start && call.index < at && showsEffects(call));
+      expect(shown, `${label}: a question that can change a switch comes before any \`features show\` for its effects`).toBe(true);
     }
     previousEnd = at + line.length;
   }
@@ -74,18 +107,30 @@ function expectEffectsBeforeChangeQuestions(text: string, label: string): void {
 }
 
 /**
- * Every `enable` and `disable` call must come after a question that has the No default. A plain switch needs a
- * Yes option in that question; an enable with `--mode` needs the question to offer the modes.
+ * Every enable and disable that changes a switch needs a question before it. A plain switch needs a Yes option in
+ * that question; an enable with `--mode` needs the question to offer the modes. A bundle change (`--yes`) needs
+ * the same Yes question, a `--plan` code, and a question about each `--allow` kind before it. A bundle call
+ * without `--yes` is a plan and changes nothing.
  */
 function expectChangesAnswered(text: string, label: string): void {
-  const changes = featureCalls(text).filter((call) => call.sub === 'enable' || call.sub === 'disable');
+  const changes = featureCalls(text).filter((call) => CHANGE_SUBCOMMANDS.includes(call.sub));
   expect(changes.length, `${label} must show how a switch is changed`).toBeGreaterThan(0);
   for (const call of changes) {
+    const isBundle = call.sub.startsWith('bundle ');
+    if (isBundle && !/--yes\b/.test(call.span)) continue;
     const question = text.lastIndexOf(QUESTION, call.index);
     expect(question, `${label}: \`${call.command}\` runs with no question before it`).toBeGreaterThan(-1);
     const line = lineAt(text, question);
     expect(line, `${label}: the question for \`${call.command}\` has no ${NO_DEFAULT} answer`).toContain(NO_DEFAULT);
-    if (call.command.includes('--mode')) {
+    if (isBundle) {
+      expect(call.span, `${label}: \`${call.command}\` saves with no --plan code`).toMatch(/--plan\s+\S+/);
+      expect(line, `${label}: the question for \`${call.command}\` has no Yes answer`).toContain('**Yes**');
+      for (const [, kind] of call.span.matchAll(/--allow\s+([a-z-]+)/g)) {
+        expect(CONSENT_KINDS, `${label}: \`--allow ${kind}\` is not a consent kind`).toContain(kind);
+        const asked = questionsBefore(text, call.index).some((q) => q.includes(NO_DEFAULT) && q.includes(kind!));
+        expect(asked, `${label}: \`--allow ${kind}\` has no question about ${kind} before it`).toBe(true);
+      }
+    } else if (call.command.includes('--mode')) {
       expect(line, `${label}: \`${call.command}\` is not asked among the modes`).toContain('`modes`');
     } else {
       expect(line, `${label}: \`${call.command}\` runs without a Yes answer in its question`).toContain('**Yes**');
@@ -100,10 +145,10 @@ function expectOnlySubcommands(text: string, allowed: readonly string[], label: 
 }
 
 function expectListWithGroup(text: string, label: string): void {
-  const lists = featureCalls(text).filter((call) => call.sub === 'list');
+  const lists = featureCalls(text).filter((call) => call.sub === 'list' || call.sub === 'bundle list');
   expect(lists.length, `${label} must list a feature group`).toBeGreaterThan(0);
   for (const call of lists) {
-    expect(call.command, `${label}: \`${call.command}\` has no --group`).toMatch(/--group\s+\S+/);
+    expect(call.span, `${label}: \`${call.command}\` has no --group`).toMatch(/--group\s+\S+/);
   }
 }
 
@@ -165,6 +210,38 @@ describe('setup step 2.9: optional features', () => {
       expect(step, `setup step 2.9 must offer the area \`${id}\``).toContain(`\`${id}\``);
     }
   });
+
+  it('plans a bundle before it saves, and asks each consent kind by name with the No default', () => {
+    const step = setupStep();
+    expect(step).toContain('omc features bundle enable <id> [--pick <id>] [--without <id>]` without `--yes`');
+    expect(step).toContain('Use AskUserQuestion once: "Save this bundle plan?"');
+    const questions = questionsBefore(step, step.length);
+    for (const kind of CONSENT_KINDS) {
+      expect(
+        questions.some((q) => q.includes(kind) && q.includes(NO_DEFAULT)),
+        `setup step 2.9 must ask about ${kind} with the No default`,
+      ).toBe(true);
+    }
+  });
+});
+
+describe('setup step 2.9: short bad texts that the checks must reject', () => {
+  it('rejects a bundle save with no question before it', () => {
+    expect(() => expectChangesAnswered(BAD_SAVE_WITHOUT_QUESTION, 'bad text')).toThrow();
+  });
+
+  it('rejects a bundle save with no --plan code', () => {
+    expect(() => expectChangesAnswered(BAD_SAVE_WITHOUT_PLAN, 'bad text')).toThrow();
+  });
+
+  it('rejects --allow costs-money with no question about money', () => {
+    expect(() => expectChangesAnswered(BAD_ALLOW_WITHOUT_MONEY_QUESTION, 'bad text')).toThrow();
+  });
+
+  it('rejects bundle remove, which is not a command', () => {
+    expect(() => expectOnlySubcommands(BAD_BUNDLE_REMOVE, SETUP_SUBCOMMANDS, 'bad text')).toThrow();
+    expect(() => expectOnlySubcommands(BAD_BUNDLE_REMOVE, SKILL_SUBCOMMANDS, 'bad text')).toThrow();
+  });
 });
 
 describe('features skill', () => {
@@ -181,11 +258,12 @@ describe('features skill', () => {
     expect(registry).toMatch(/entry\(\{ name: 'features', kind: 'skill'/);
   });
 
-  it('describes the five commands before its steps, including disable and --mode', () => {
+  it('describes the nine commands before its steps, including disable, --mode and the bundle commands', () => {
     const commands = SKILL.slice(0, SKILL.indexOf('## Steps'));
-    expect(commands).toContain('Use only these five commands');
+    expect(commands).toContain('Use only these nine commands');
     expect(commands).toContain('`omc features disable <id>`');
     expect(commands).toContain('`omc features enable <id> --mode <value>`');
+    expect(commands).toContain('`omc features bundle disable <id> [--also <id>]`');
   });
 
   it('shows effects before every question that can change a switch', () => {
@@ -220,5 +298,23 @@ describe('features skill', () => {
   it('never asks for a secret and never prints a settings value', () => {
     expect(SKILL).toContain('Never ask the user to paste a key, token or secret');
     expect(SKILL).toContain('Never print a value read from a settings or config file');
+  });
+});
+
+describe('features skill: short bad texts that the checks must reject', () => {
+  it('rejects a bundle save with no question before it', () => {
+    expect(() => expectChangesAnswered(BAD_SAVE_WITHOUT_QUESTION, 'bad text')).toThrow();
+  });
+
+  it('rejects a bundle save with no --plan code', () => {
+    expect(() => expectChangesAnswered(BAD_SAVE_WITHOUT_PLAN, 'bad text')).toThrow();
+  });
+
+  it('rejects --allow costs-money with no question about money', () => {
+    expect(() => expectChangesAnswered(BAD_ALLOW_WITHOUT_MONEY_QUESTION, 'bad text')).toThrow();
+  });
+
+  it('rejects bundle remove, which is not a command', () => {
+    expect(() => expectOnlySubcommands(BAD_BUNDLE_REMOVE, SKILL_SUBCOMMANDS, 'bad text')).toThrow();
   });
 });
