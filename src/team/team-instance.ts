@@ -894,6 +894,13 @@ async function resumeCleanupUnderLock(
     await publishCleanupReceipt(receipt, options.io);
   }
 
+  // The team state root holding auto-merge state has been removed for good. Remove its
+  // merged-tip refs before releasing the shared name; a replacement same-name instance
+  // keeping its own state root keeps its own refs.
+  if (await pathKind(binding.state_root) === 'missing') {
+    removeMergedTipRefs(binding.cwd, binding.team_name);
+  }
+
   // Once the original root is durably detached, the shared name is safe for a
   // replacement instance.  Release only the matching reservation; a newer
   // reservation is never touched.
@@ -917,11 +924,6 @@ async function resumeCleanupUnderLock(
     }
   }
 
-  // The team state root holding auto-merge state has been removed for good. A replacement
-  // same-name instance keeps its own refs when its state root is present.
-  if (await pathKind(binding.state_root) === 'missing') {
-    removeMergedTipRefs(binding.cwd, binding.team_name);
-  }
   const completed = transitionCleanupRecord(receipt, 'completed');
   await publishCleanupReceipt(completed, options.io);
   return { outcome: 'cleaned', binding, receipt: completed };

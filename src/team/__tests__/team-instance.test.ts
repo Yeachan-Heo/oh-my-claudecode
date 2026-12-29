@@ -223,6 +223,47 @@ describe('team instance reservation and cleanup contract', () => {
     }).trim()).toBe('');
   });
 
+  it('removes old merged-tip refs before a same-name replacement instance starts', async () => {
+    execFileSync('git', ['init', '-q'], { cwd });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd });
+    writeFileSync(join(cwd, 'work.txt'), 'work\n');
+    execFileSync('git', ['add', 'work.txt'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd });
+    const oldSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
+    writeFileSync(join(cwd, 'more.txt'), 'more\n');
+    execFileSync('git', ['add', 'more.txt'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'second'], { cwd });
+    const newSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
+
+    const prefix = 'refs/omc/team-merge/replaced-refs/';
+    const oldRef = `${prefix}${oldSha}`;
+    const newRef = `${prefix}${newSha}`;
+    execFileSync('git', ['update-ref', oldRef, oldSha], { cwd });
+    const old = await reserveTeamInstance({ teamName: 'replaced-refs', cwd, instanceId: id('a') });
+    writeBoundConfig(old);
+    await activate(old);
+
+    const failRemoval: TeamInstanceIo = {
+      removeTree: async () => { throw new Error('injected_partial_remove'); },
+    };
+    await expect(disposeTeamInstance(old, AUTHORIZATION, { io: failRemoval }))
+      .rejects.toMatchObject({ code: 'team_instance_remove_failed' });
+    expect(execFileSync('git', ['for-each-ref', '--format=%(refname)', prefix], {
+      cwd, encoding: 'utf-8',
+    }).trim()).toBe('');
+
+    const replacement = await reserveTeamInstance({ teamName: 'replaced-refs', cwd, instanceId: id('b') });
+    writeBoundConfig(replacement);
+    await activate(replacement);
+    execFileSync('git', ['update-ref', newRef, newSha], { cwd });
+    await expect(retryTeamInstanceDisposal(old, AUTHORIZATION)).resolves.toMatchObject({ outcome: 'cleaned' });
+    expect(existsSync(replacement.state_root)).toBe(true);
+    expect(execFileSync('git', ['for-each-ref', '--format=%(refname)', prefix], {
+      cwd, encoding: 'utf-8',
+    }).trim()).toBe(newRef);
+  });
+
   it('preserves a newer same-name instance when retrying stale detached cleanup', async () => {
     const old = await reserveTeamInstance({ teamName: 'same-name', cwd, instanceId: id('1') });
     writeBoundConfig(old);

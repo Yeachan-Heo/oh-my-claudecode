@@ -25,6 +25,31 @@ import { atomicWriteJson } from '../fs-utils.js';
 import { createWorkerWorktree } from '../git-worktree.js';
 import { leaderInboxPath } from '../leader-inbox.js';
 
+const stateWriteFailure = vi.hoisted(() => ({ fail: false }));
+const refListFailure = vi.hoisted(() => ({ fail: false }));
+vi.mock('../merge-tip-refs.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../merge-tip-refs.js')>();
+  return {
+    ...actual,
+    listMergedTips: (...args: Parameters<typeof actual.listMergedTips>) => {
+      if (refListFailure.fail) throw new Error('injected merged tip ref list failure');
+      return actual.listMergedTips(...args);
+    },
+  };
+});
+vi.mock('../fs-utils.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../fs-utils.js')>();
+  return {
+    ...actual,
+    atomicWriteJson: (...args: Parameters<typeof actual.atomicWriteJson>) => {
+      if (stateWriteFailure.fail && args[0].endsWith('auto-merge-state.json')) {
+        throw new Error('injected auto-merge state write failure');
+      }
+      return actual.atomicWriteJson(...args);
+    },
+  };
+});
+
 describe('M6: restart recovery', () => {
   let fixture: GitFixture;
   let config: OrchestratorConfig;
@@ -66,7 +91,6 @@ describe('M6: restart recovery', () => {
   function savedState() {
     return JSON.parse(readFileSync(persistedPath, 'utf-8')) as {
       lastShas: Record<string, string>;
-      mergedShas?: unknown;
     };
   }
 
@@ -109,6 +133,8 @@ describe('M6: restart recovery', () => {
       await active?.drainAndStop();
     } finally {
       active = undefined;
+      stateWriteFailure.fail = false;
+      refListFailure.fail = false;
       vi.unstubAllEnvs();
       await fixture.cleanup();
     }
@@ -585,7 +611,7 @@ describe('M6: restart recovery', () => {
     const reset = fixture.getBranchSha(config.leaderBranch);
     const sha = await fixture.commitFile(worker.name, 'observed.txt', 'observed worker work\n');
     // State written with lastShas but no merged tip, including an older state file.
-    atomicWriteJson(persistedPath, { lastShas: { [worker.name]: sha }, mergedShas: [] });
+    atomicWriteJson(persistedPath, { lastShas: { [worker.name]: sha } });
 
     const restarted = await start();
     await restarted.registerWorker(worker.name, reset);
@@ -655,6 +681,24 @@ describe('M6: restart recovery', () => {
 
   function mergedTipRef(sha: string): string {
     return `refs/omc/team-merge/${fixture.teamName}/${sha}`;
+  }
+
+  function mergedTipShas(): string[] {
+    const prefix = `refs/omc/team-merge/${fixture.teamName}/`;
+    return git(config.repoRoot, 'for-each-ref', '--format=%(refname)', prefix)
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((ref) => ref.startsWith(prefix))
+      .map((ref) => ref.slice(prefix.length))
+      .filter((sha) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha));
+  }
+
+  function writeMissingMergedTipRef(sha: string): string {
+    const dir = join(config.repoRoot, '.git', 'refs', 'omc', 'team-merge', fixture.teamName);
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, sha);
+    writeFileSync(path, `${sha}\n`);
+    return path;
   }
 
   // Git keeps objects reachable from each worktree's HEAD and reflog. The merger stays detached at the leader
@@ -986,10 +1030,8 @@ describe('M6: restart recovery', () => {
   it('merges new worker work when a persisted merged tip no longer exists', async () => {
     const worker = fixture.workers[0];
     const reset = fixture.getBranchSha(config.leaderBranch);
-    atomicWriteJson(persistedPath, {
-      lastShas: {},
-      mergedShas: ['a'.repeat(40)],
-    });
+    atomicWriteJson(persistedPath, { lastShas: {} });
+    const missingRef = writeMissingMergedTipRef('a'.repeat(40));
 
     const restarted = await start();
     await restarted.registerWorker(worker.name, reset);
@@ -997,9 +1039,9 @@ describe('M6: restart recovery', () => {
     await restarted.pollOnce();
     expect(ancestryStatus(sha)).toBe(0);
     expect(await drain(restarted)).toEqual({ unmerged: [] });
-    expect(JSON.parse(readFileSync(persistedPath, 'utf-8'))).toMatchObject({
-      mergedShas: [sha],
-    });
+    expect(existsSync(missingRef)).toBe(false);
+    expect(mergedTipShas()).toEqual([sha]);
+    expect(savedState()).not.toHaveProperty('mergedShas');
   });
 
   it('drops a merged tip pruned by Git garbage collection and keeps merging', async () => {
@@ -1012,9 +1054,7 @@ describe('M6: restart recovery', () => {
     await initial.pollOnce();
     expect(ancestryStatus(merged)).toBe(0);
     expect(await drain(initial)).toEqual({ unmerged: [] });
-    expect(JSON.parse(readFileSync(persistedPath, 'utf-8'))).toMatchObject({
-      mergedShas: [merged],
-    });
+    expect(mergedTipShas()).toEqual([merged]);
 
     git(repoRoot, 'reset', '--hard', reset);
     git(worker.worktreePath, 'reset', '--hard', reset);
@@ -1030,9 +1070,7 @@ describe('M6: restart recovery', () => {
     await restarted.pollOnce();
     expect(ancestryStatus(sha)).toBe(0);
     expect(await drain(restarted)).toEqual({ unmerged: [] });
-    expect(JSON.parse(readFileSync(persistedPath, 'utf-8'))).toMatchObject({
-      mergedShas: [sha],
-    });
+    expect(mergedTipShas()).toEqual([sha]);
   });
 
   it('keeps a worker withdrawn after it is rewound to an earlier merged tip', async () => {
@@ -1079,7 +1117,7 @@ describe('M6: restart recovery', () => {
     await initial.pollOnce();
     expect(ancestryStatus(second)).toBe(0);
     expect(await drain(initial)).toEqual({ unmerged: [] });
-    expect(savedState().mergedShas).toEqual([second]);
+    expect(mergedTipShas()).toEqual([second]);
 
     // Rewind the leader past both merges and the worker to the earlier merged
     // tip plus new work, then let Git garbage collect the later merged tip.
@@ -1116,7 +1154,7 @@ describe('M6: restart recovery', () => {
     git(config.repoRoot, 'update-ref', `${mergedTipRef(second)}/blocker`, first);
     await handle.pollOnce();
     expect(ancestryStatus(second)).toBe(0);
-    expect(savedState().mergedShas).toEqual([first, second]);
+    expect(mergedTipShas()).toEqual([first]);
     expect(git(config.repoRoot, 'rev-parse', mergedTipRef(first))).toBe(first);
 
     git(config.repoRoot, 'reset', '--hard', reset);
@@ -1136,6 +1174,93 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(worker.branch)).toBe(rewound);
     expect(ancestryStatus(first)).toBe(1);
     expect(ancestryStatus(rewound)).toBe(1);
+  });
+
+  it('keeps a merged tip guarded after restart when the state write fails after the merge', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first accepted work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(first)).toBe(0);
+    const leaderAfterFirst = fixture.getBranchSha(config.leaderBranch);
+
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'second accepted work\n');
+    stateWriteFailure.fail = true;
+    try {
+      await handle.pollOnce();
+    } finally {
+      stateWriteFailure.fail = false;
+    }
+    expect(ancestryStatus(second)).toBe(0);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(second))).toBe(second);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+
+    git(config.repoRoot, 'reset', '--hard', leaderAfterFirst);
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    await restarted.pollOnce();
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(leaderAfterFirst);
+    expect(ancestryStatus(second)).toBe(1);
+  });
+
+  it('keeps a tip guarded in memory and retries its ref after ref creation fails', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first accepted work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(first)).toBe(0);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(first))).toBe(first);
+    const leaderAfterFirst = fixture.getBranchSha(config.leaderBranch);
+
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'second accepted work\n');
+    git(config.repoRoot, 'update-ref', `${mergedTipRef(second)}/blocker`, first);
+    await handle.pollOnce();
+    expect(ancestryStatus(second)).toBe(0);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(first))).toBe(first);
+    expect(mergedTipShas()).toEqual([first]);
+    expect(spawnSync('git', ['rev-parse', '--verify', '--quiet', mergedTipRef(second)], {
+      cwd: config.repoRoot,
+    }).status).not.toBe(0);
+
+    // The unpinned tip still guards a leader reset in memory during this run.
+    git(config.repoRoot, 'reset', '--hard', leaderAfterFirst);
+    await handle.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(leaderAfterFirst);
+    expect(ancestryStatus(second)).toBe(1);
+
+    // A later poll retries the ref and compacts the older ref it supersedes.
+    git(config.repoRoot, 'update-ref', '-d', `${mergedTipRef(second)}/blocker`);
+    await handle.pollOnce();
+    expect(mergedTipShas()).toEqual([second]);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(second))).toBe(second);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    await restarted.pollOnce();
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(leaderAfterFirst);
+    expect(ancestryStatus(second)).toBe(1);
+  });
+
+  it('fails closed at start when merged tip refs cannot be listed', async () => {
+    refListFailure.fail = true;
+    try {
+      await expect(startMergeOrchestrator(config)).rejects.toThrow('injected merged tip ref list failure');
+    } finally {
+      refListFailure.fail = false;
+    }
   });
 
   it('keeps merged tip refs private from branches, tags, and a normal push', async () => {
@@ -1243,9 +1368,9 @@ describe('M6: restart recovery', () => {
       await handle.pollOnce();
       await fixture.commitFile(second.name, `second-${round}.txt`, `second round ${round}\n`);
       await handle.pollOnce();
-      const tips = savedState().mergedShas;
+      const tips = mergedTipShas();
       expect(Array.isArray(tips)).toBe(true);
-      expect((tips as string[]).length).toBeLessThanOrEqual(1);
+      expect(tips.length).toBeLessThanOrEqual(1);
     }
     expect(await drain(handle)).toEqual({ unmerged: [] });
   });

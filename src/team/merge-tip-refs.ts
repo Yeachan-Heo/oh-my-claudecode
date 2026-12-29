@@ -6,9 +6,10 @@
 
 import { execFileSync } from 'node:child_process';
 
-import { sanitizeName } from './tmux-session.js';
+import { sanitizeName } from './team-name.js';
 
 const MERGED_TIP_REF_PREFIX = 'refs/omc/team-merge/';
+const MERGED_TIP_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 function gitOutput(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
@@ -25,6 +26,44 @@ function mergedTipRefPrefix(teamName: string): string {
 
 export function mergedTipRef(teamName: string, sha: string): string {
   return `${mergedTipRefPrefix(teamName)}${sha}`;
+}
+
+/**
+ * Lists recorded merged tip SHAs from their private refs. Throws when Git cannot list
+ * or inspect them, so callers fail closed. A ref whose object is missing drops only that record.
+ */
+export function listMergedTips(repoRoot: string, teamName: string): string[] {
+  const prefix = mergedTipRefPrefix(teamName);
+  const refs = gitOutput(repoRoot, 'for-each-ref', '--format=%(refname)', prefix)
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const shas: string[] = [];
+  for (const ref of refs) {
+    if (!ref.startsWith(prefix)) continue;
+    const sha = ref.slice(prefix.length);
+    if (MERGED_TIP_SHA.test(sha)) shas.push(sha);
+  }
+  if (shas.length === 0) return [];
+  const checked = execFileSync('git', ['cat-file', '--batch-check'], {
+    cwd: repoRoot,
+    input: shas.map((sha) => `${sha}\n`).join(''),
+    encoding: 'utf-8',
+    stdio: 'pipe',
+    windowsHide: true,
+  }).trim().split('\n');
+  const present: string[] = [];
+  for (let i = 0; i < shas.length; i += 1) {
+    const sha = shas[i]!;
+    const parts = (checked[i] ?? '').split(' ');
+    if (parts[0] !== sha) throw new Error(`merged_tip_object_check_failed:${sha}`);
+    if (parts[1] === 'missing') {
+      unpinMergedTip(repoRoot, teamName, sha);
+      continue;
+    }
+    present.push(sha);
+  }
+  return present;
 }
 
 /** Returns false when Git refuses the ref; the caller keeps the record rather than dropping protection. */

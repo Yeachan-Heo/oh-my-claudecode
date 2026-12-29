@@ -80,7 +80,7 @@ import {
   pauseHookViaSentinel,
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
-import { pinMergedTip, unpinMergedTip } from './merge-tip-refs.js';
+import { listMergedTips, pinMergedTip, unpinMergedTip } from './merge-tip-refs.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -128,13 +128,6 @@ export interface OrchestratorHandle {
 
 interface PersistedState {
   lastShas: Record<string, string>;
-  /**
-   * Worker tips that reached the leader through auto-merge, as an ancestry antichain:
-   * no recorded tip is an ancestor of another. Kept separately from observed tips so a
-   * later leader reset can keep their commits out. A tip is dropped only when another
-   * recorded tip contains it or its object is missing.
-   */
-  mergedShas?: string[];
   service?: { generation: number; attemptId: string };
 }
 
@@ -566,6 +559,9 @@ export async function startMergeOrchestrator(
   ensureMergerWorktree(config.repoRoot, mergerPath, leaderBranchName);
   await ensureLeaderInbox(config.teamName, config.cwd);
 
+  // Merged tips are recorded only as private refs; load them before taking service ownership.
+  const mergedTips = new Set<string>(listMergedTips(config.repoRoot, config.teamName));
+  const unpinnedMergedTips = new Set<string>();
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
     ? undefined : { generation: config.serviceGeneration, attemptId: config.serviceAttemptId };
@@ -578,24 +574,6 @@ export async function startMergeOrchestrator(
     && liveServiceOwners.get(config.teamName)?.attemptId === service.attemptId;
 
   const workers = new Map<string, WorkerEntry>();
-  // Merged tips loaded from disk and updated as this service lands merges.
-  const mergedShas = new Set<string>();
-  try {
-    if (existsSync(persistedPath)) {
-      const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as Partial<PersistedState> | null;
-      const saved = persisted?.mergedShas;
-      if (Array.isArray(saved)) {
-        for (const sha of saved) {
-          if (typeof sha === 'string' && OBJECT_SHA.test(sha)) {
-            mergedShas.add(sha);
-            pinMergedTip(config.repoRoot, config.teamName, sha);
-          }
-        }
-      }
-    }
-  } catch {
-    // Unreadable or legacy state is treated as absent.
-  }
   const mutex = createMutex();
   let stopped = false;
   let polling = false;
@@ -606,7 +584,6 @@ export async function startMergeOrchestrator(
       lastShas: Object.fromEntries(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
       ),
-      mergedShas: Array.from(mergedShas),
       ...(service ? { service } : {}),
     };
     try {
@@ -735,16 +712,16 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Record a tip that reached the leader. The set stays an ancestry antichain: an existing
-   * tip is dropped when the new tip contains it, and a missing object drops only its record.
-   * Each recorded tip has a private ref so Git GC keeps it while the record exists.
+   * Record a tip that reached the leader. Its private ref is the only durable record; the
+   * in-memory set stays an ancestry antichain: an existing tip is dropped when the new tip
+   * contains it, and a missing object drops only its record.
    */
   function recordMergedTip(tip: string): void {
     let keepTip = true;
     let pruneError: unknown;
     const superseded: string[] = [];
     const missing: string[] = [];
-    for (const existing of Array.from(mergedShas)) {
+    for (const existing of Array.from(mergedTips)) {
       if (existing === tip) continue;
       try {
         if (isAncestor(existing, tip)) {
@@ -761,31 +738,53 @@ export async function startMergeOrchestrator(
       }
     }
     if (pruneError !== undefined) {
-      pinMergedTip(config.repoRoot, config.teamName, tip);
-      mergedShas.add(tip);
-      persistState();
+      addMergedTip(tip);
       throw pruneError;
     }
     if (!keepTip) {
-      for (const sha of missing) {
-        mergedShas.delete(sha);
-        unpinMergedTip(config.repoRoot, config.teamName, sha);
-      }
-      persistState();
+      for (const sha of missing) dropMergedTip(sha);
       return;
     }
     if (!pinMergedTip(config.repoRoot, config.teamName, tip)) {
       // The new tip is not protected from GC, so keep the older records it would replace.
-      mergedShas.add(tip);
-      persistState();
+      mergedTips.add(tip);
+      unpinnedMergedTips.add(tip);
       return;
     }
-    for (const sha of [...superseded, ...missing]) {
-      mergedShas.delete(sha);
-      unpinMergedTip(config.repoRoot, config.teamName, sha);
+    unpinnedMergedTips.delete(tip);
+    for (const sha of [...superseded, ...missing]) dropMergedTip(sha);
+    mergedTips.add(tip);
+  }
+
+  function addMergedTip(tip: string): void {
+    mergedTips.add(tip);
+    if (!pinMergedTip(config.repoRoot, config.teamName, tip)) unpinnedMergedTips.add(tip);
+    else unpinnedMergedTips.delete(tip);
+  }
+
+  function dropMergedTip(sha: string): void {
+    mergedTips.delete(sha);
+    unpinnedMergedTips.delete(sha);
+    unpinMergedTip(config.repoRoot, config.teamName, sha);
+  }
+
+  function retryUnpinnedMergedTips(): void {
+    for (const sha of Array.from(unpinnedMergedTips)) {
+      if (!mergedTips.has(sha)) {
+        unpinnedMergedTips.delete(sha);
+        continue;
+      }
+      if (!pinMergedTip(config.repoRoot, config.teamName, sha)) continue;
+      unpinnedMergedTips.delete(sha);
+      for (const existing of Array.from(mergedTips)) {
+        if (existing === sha) continue;
+        try {
+          if (isAncestor(existing, sha)) dropMergedTip(existing);
+        } catch {
+          // Keep records whose ancestry cannot be checked for the normal status check.
+        }
+      }
     }
-    mergedShas.add(tip);
-    persistState();
   }
 
   function workerStatus(
@@ -799,7 +798,7 @@ export async function startMergeOrchestrator(
       entry.consecutiveFailures = 0;
       return 'integrated';
     }
-    for (const mergedSha of Array.from(mergedShas)) {
+    for (const mergedSha of Array.from(mergedTips)) {
       let mergedInLeader: boolean;
       try {
         mergedInLeader = isAncestor(mergedSha, leaderSha);
@@ -807,9 +806,7 @@ export async function startMergeOrchestrator(
         // A rewritten branch and Git GC can remove a recorded tip; no live worker can carry it.
         // Only delete the record when the object is really gone; other Git failures stop the check.
         if (!isMissingObject(mergedSha)) throw err;
-        mergedShas.delete(mergedSha);
-        unpinMergedTip(config.repoRoot, config.teamName, mergedSha);
-        persistState();
+        dropMergedTip(mergedSha);
         continue;
       }
       if (mergedInLeader) continue;
@@ -818,9 +815,7 @@ export async function startMergeOrchestrator(
         bases = mergeBases(mergedSha, workerSha);
       } catch (err) {
         if (!isMissingObject(mergedSha)) throw err;
-        mergedShas.delete(mergedSha);
-        unpinMergedTip(config.repoRoot, config.teamName, mergedSha);
-        persistState();
+        dropMergedTip(mergedSha);
         continue;
       }
       // Every commit reachable from a recorded tip was merged, so a shared commit outside the
@@ -1196,6 +1191,7 @@ export async function startMergeOrchestrator(
     if (stopped || paused || polling || !ownsService()) return;
     polling = true;
     try {
+      retryUnpinnedMergedTips();
       for (const entry of workers.values()) {
         if (stopped || !ownsService()) break;
         // Cap per-worker exponential backoff so failures never starve a worker.
@@ -1288,6 +1284,7 @@ export async function startMergeOrchestrator(
       clearInterval(interval);
       if (!ownsService()) return { unmerged: [] };
 
+      retryUnpinnedMergedTips();
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
       for (const entry of workers.values()) {
