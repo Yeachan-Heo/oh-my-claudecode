@@ -1,9 +1,10 @@
 'use strict';
-// Switches that the user sets in the env block of settings.json, read by the provider programs that a shell starts
-// (provider-launch.cjs, provider-accounts-launch.cjs, provider-proxy.mjs). Claude Code passes that env block to sessions and
-// hooks, not to these programs, so a switch set in the panel never reached them. The rules are those of src/cli/settings-env.ts
-// for the omc commands: a value the shell sets wins (also an empty one), only the names listed here are read, a value the code
-// that reads the switch does not accept is skipped, and project settings files are never read.
+// Switches that the user sets in the env block of settings.json, read by the provider programs that a terminal starts
+// (see the callers in scripts/provider: launchers, provider-team, provider-task, provider-proxy and the other commands).
+// Claude Code passes that env block to sessions and hooks, not to these programs, so a switch set in the panel never
+// reached them. The rules are those of src/cli/settings-env.ts for the omc commands: a value the shell sets wins (also
+// an empty one), only the names listed here are read, a value the code that reads the switch does not accept is
+// skipped, and project settings files are never read.
 
 const { readFileSync, statSync } = require('node:fs');
 const { homedir } = require('node:os');
@@ -11,6 +12,7 @@ const { join } = require('node:path');
 const { configDirOf } = require('./env.cjs');
 
 const isOneOrZero = (value) => value === '1' || value === '0';
+const RESCUE_MODE_VALUES = new Set(['off', 'shadow', 'active']);
 // The catalog address is used only when it is https (refreshProviderCatalog in lib/model-catalog.cjs).
 const isHttpsUrl = (value) => {
   try {
@@ -20,16 +22,20 @@ const isHttpsUrl = (value) => {
   }
 };
 
-// Each name with the test of the values its reader accepts. OMC_PROVIDER_RESCUE and OMC_PROVIDER_DENIAL_NOTICE are not here: they are read
-// by provider-hook-rescue.cjs and by provider-task.cjs / provider-task-log.cjs, which none of the three programs starts.
+// Each name with the test of the values its reader accepts. The test-only variables of the programs (OMC_PROVIDER_API_KEY_FILE,
+// OMC_PROVIDER_BASE_URL, OMC_PROVIDER_CLAUDE_BIN, OMC_PROVIDER_MODEL_CATALOG_URL, OMC_PROVIDER_QUOTA_URL) are not here.
 const SWITCHES = new Map([
-  ['OMC_KIRO', isOneOrZero], // lib/profile.cjs (loadProfile), lib/kiro-credits.cjs
+  ['OMC_KIRO', isOneOrZero], // lib/profile.cjs (loadProfile: every program that loads a profile), lib/kiro-credits.cjs
   ['OMC_MOA', isOneOrZero], // provider-proxy.mjs (main), lib/moa.cjs
-  ['OMC_PROVIDER_MODEL_CATALOG', isOneOrZero], // lib/model-catalog.cjs (startCatalogRefresh)
-  ['OMC_PROVIDER_MODEL_CATALOG_REFRESH', isOneOrZero], // lib/model-catalog.cjs (startCatalogRefresh)
-  ['OMC_PROVIDER_CATALOG_AUTO_UPDATE', isOneOrZero], // lib/model-catalog.cjs (startCatalogRefresh)
-  ['OMC_PROVIDER_CATALOG_URL', isHttpsUrl], // lib/model-catalog.cjs (startCatalogRefresh)
-  ['OMC_PROVIDER_TRANSLATED_MAIN', isOneOrZero], // provider-launch.cjs
+  ['OMC_PROVIDER_MODEL_CATALOG', isOneOrZero], // lib/model-catalog.cjs (catalogEnabled, startCatalogRefresh in provider-launch.cjs)
+  ['OMC_PROVIDER_MODEL_CATALOG_REFRESH', isOneOrZero], // lib/model-catalog.cjs (refreshEnabled)
+  ['OMC_PROVIDER_CATALOG_AUTO_UPDATE', isOneOrZero], // lib/model-catalog.cjs (providerRefreshEnabled)
+  ['OMC_PROVIDER_CATALOG_URL', isHttpsUrl], // lib/model-catalog.cjs (providerRefreshEnabled, refreshProviderCatalog), provider-catalog.cjs
+  ['OMC_PROVIDER_TRANSLATED_MAIN', isOneOrZero], // provider-launch.cjs (the refusal of a translated main session)
+  // Rescue modes of lib/hook-rescue.cjs (rescueParams). provider-worker.cjs copies the value into the rescue settings of a worker
+  // (rescueEnv: a value in its environment wins over the profile), so a switch set here reaches the workers through the pane environment.
+  ['OMC_PROVIDER_RESCUE', (value) => RESCUE_MODE_VALUES.has(value)],
+  ['OMC_PROVIDER_DENIAL_NOTICE', isOneOrZero], // lib/task-result.cjs (denialNoticeOn), provider-task-log.cjs (denialNoticeOn)
 ]);
 
 function isRecord(value) {

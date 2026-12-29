@@ -19,8 +19,11 @@ const { loadProfile, ProfileError, statePath } = require('./lib/profile.cjs');
 const { mask } = require('./lib/redact.cjs');
 const { holdSlots, POLL_MS, sessionLimit } = require('./lib/slots.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
 
 hardenWindowsExeSearch();
+// The switches of the user's settings.json go into the environment before the first read of process.env.
+loadUserSwitches(process.env);
 
 const NAME = 'provider-slot-hold';
 const fail = (code, text) => { console.error(`${NAME}: ${mask(text)}`); process.exit(code); };

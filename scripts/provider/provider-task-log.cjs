@@ -45,6 +45,7 @@ const { loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
 const { liveChange } = require('./lib/git-integrity.cjs');
 const { mask } = require('./lib/redact.cjs');
 const { EXIT, FAILURE_CLASSES, TASK_WARNINGS, taskSubject } = require('./lib/vocab.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
 
 const ROTATE_BYTES = 8 * 1024 * 1024; // bytes; rotation threshold of tasks.jsonl (tests change it with OMC_PROVIDER_TASK_LOG_ROTATE_BYTES)
 const SHORT_RUN_S = 45;
@@ -889,5 +890,9 @@ function main() {
   }
 }
 
-if (require.main === module) main();
+if (require.main === module) {
+  // The switches of the user's settings.json go into the environment before main reads it.
+  loadUserSwitches(process.env);
+  main();
+}
 module.exports = { taskRow, writeRow, resultHeader };

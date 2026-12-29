@@ -880,9 +880,10 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     it('(U3) names outside the list, test-only names, and values the reader does not accept are skipped', () => {
       const env = {};
       load(env, homeWith('u3', {
-        OMC_PROVIDER_RESCUE: 'active', OMC_PROVIDER_DENIAL_NOTICE: '1', OMC_PROVIDER_API_KEY_FILE: '/nonexistent/key', OMC_PROVIDER_BASE_URL: 'http://127.0.0.1:9',
+        OMC_PROVIDER_RESCUE_THRESHOLD: '2', OMC_PROVIDER_RESCUE_ADVISOR_LIMIT: '2', OMC_PROVIDER_ADVISOR_MODEL: 'opus', OMC_PROVIDER_API_KEY_FILE: '/nonexistent/key', OMC_PROVIDER_BASE_URL: 'http://127.0.0.1:9',
         OMC_PROVIDER_CLAUDE_BIN: '/bin/false', OMC_PROVIDER_MODEL_CATALOG_URL: 'http://127.0.0.1:9/x', OMC_FOO: '1', OTHER: 'x',
         OMC_KIRO: 'yes', OMC_MOA: '', OMC_PROVIDER_TRANSLATED_MAIN: 1, OMC_PROVIDER_CATALOG_URL: 'http://catalog.acme.example/x', OMC_PROVIDER_CATALOG_AUTO_UPDATE: 'true',
+        OMC_PROVIDER_RESCUE: 'TURBO', OMC_PROVIDER_DENIAL_NOTICE: 'yes',
       }));
       expect(env).toEqual({});
     });
@@ -935,6 +936,102 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
       delete requireCjs.cache[requireCjs.resolve(USER_SWITCHES)];
       requireCjs(USER_SWITCHES);
       expect({ ...process.env }).toEqual(before);
+    });
+  });
+
+  // The other programs a terminal starts (provider-team, provider-task, provider-accounts, provider-catalog, provider-local-service,
+  // provider-task-log, provider-quota-guard) read the same switches of settings.json. provider-team starts `omc team` through PATH: a fake omc records its environment.
+  describe('switches of settings.json in the other programs', () => {
+    const KIRO_MODELS = { opus: { id: 'kiro-large', wireApi: 'kiro' }, sonnet: { id: 'kiro-large', wireApi: 'kiro' }, haiku: { id: 'kiro-small', wireApi: 'kiro' } };
+    const program = (name) => fileURLToPath(new URL(`../../../scripts/provider/${name}`, import.meta.url));
+    // Runs a program with the fixture environment; `settings` writes the env block of the user's settings.json, `shell` adds to the environment.
+    const runIn = (f, name, args, { settings, shell = {}, path } = {}) => {
+      if (settings !== undefined) {
+        mkdirSync(join(f.env.HOME, '.claude'), { recursive: true });
+        writeFileSync(join(f.env.HOME, '.claude', 'settings.json'), json({ env: settings }));
+      }
+      const env = { ...f.env, ...shell };
+      if (path !== undefined) env.PATH = path;
+      return spawnSync(process.execPath, [program(name), ...args], { env, encoding: 'utf8', cwd: f.dir, timeout: 20000 });
+    };
+    // A fake `omc` on PATH that writes its environment to a file: the record of what provider-team passes to `omc team`.
+    const fakeOmc = (f) => {
+      const bin = join(f.dir, 'omc-bin');
+      mkdirSync(bin, { recursive: true });
+      const record = join(f.dir, 'omc-env.json');
+      writeFileSync(join(bin, 'omc'), `#!${process.execPath}\nrequire('node:fs').writeFileSync(${json(record)}, JSON.stringify(process.env));\n`, { mode: 0o755 });
+      return { path: `${bin}:${dirname(process.execPath)}:/bin`, record };
+    };
+
+    it('(O1) provider-team: RESCUE and DENIAL_NOTICE of settings.json reach the omc team call and its worker passthrough; the shell value wins over the file', () => {
+      const f = fixture();
+      const omc = fakeOmc(f);
+      const r = runIn(f, 'provider-team.cjs', ['1:claude:executor', 'task'], { settings: { OMC_PROVIDER_RESCUE: 'active', OMC_PROVIDER_DENIAL_NOTICE: '1' }, path: omc.path });
+      expect(r.status, r.stderr).toBe(0);
+      const seen = JSON.parse(readFileSync(omc.record, 'utf8'));
+      expect(seen.OMC_PROVIDER_RESCUE).toBe('active');
+      expect(seen.OMC_PROVIDER_DENIAL_NOTICE).toBe('1');
+      expect(seen.OMC_TEAM_WORKER_ENV_PASSTHROUGH.split(',')).toContain('OMC_PROVIDER_RESCUE');
+      const shell = runIn(f, 'provider-team.cjs', ['1:claude:executor', 'task'], { settings: { OMC_PROVIDER_RESCUE: 'active' }, shell: { OMC_PROVIDER_RESCUE: 'off' }, path: omc.path });
+      expect(shell.status, shell.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(omc.record, 'utf8')).OMC_PROVIDER_RESCUE).toBe('off');
+    });
+
+    it('(O2) provider-team without the switches: neither RESCUE nor DENIAL_NOTICE reaches omc team', () => {
+      const f = fixture();
+      const omc = fakeOmc(f);
+      const r = runIn(f, 'provider-team.cjs', ['1:claude:executor', 'task'], { path: omc.path });
+      expect(r.status, r.stderr).toBe(0);
+      const seen = JSON.parse(readFileSync(omc.record, 'utf8'));
+      expect(seen.OMC_PROVIDER_RESCUE).toBeUndefined();
+      expect(seen.OMC_PROVIDER_DENIAL_NOTICE).toBeUndefined();
+    });
+
+    it('(O3) provider-team with OMC_KIRO=1 in settings.json passes the kiro check and starts omc (exit 0); without it the kiro profile is refused (exit 2)', () => {
+      const f = fixture({ models: KIRO_MODELS });
+      const omc = fakeOmc(f);
+      const without = runIn(f, 'provider-team.cjs', ['1:claude:executor', 'task'], { path: omc.path });
+      expect(without.status).toBe(2);
+      expect(without.stderr).toContain('set OMC_KIRO=1');
+      const withSwitch = runIn(f, 'provider-team.cjs', ['1:claude:executor', 'task'], { settings: { OMC_KIRO: '1' }, path: omc.path });
+      expect(withSwitch.status, withSwitch.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(omc.record, 'utf8')).OMC_KIRO).toBe('1');
+    });
+
+    it('(O4) provider-task list with OMC_KIRO=1 in settings.json: the kiro profile loads (exit 0); an empty shell value wins over the file (exit 2)', () => {
+      const f = fixture({ models: KIRO_MODELS });
+      const r = runIn(f, 'provider-task.cjs', ['list'], { settings: { OMC_KIRO: '1' } });
+      expect(r.status, r.stderr).toBe(0);
+      const empty = runIn(f, 'provider-task.cjs', ['list'], { settings: { OMC_KIRO: '1' }, shell: { OMC_KIRO: '' } });
+      expect(empty.status).toBe(2);
+      expect(empty.stderr).toContain('set OMC_KIRO=1');
+    });
+
+    it('(O5) provider-accounts list with OMC_KIRO=1 in settings.json: the kiro check passes (exit 0)', () => {
+      const f = fixture({ models: KIRO_MODELS });
+      const r = runIn(f, 'provider-accounts.cjs', ['list'], { settings: { OMC_KIRO: '1' } });
+      expect(r.status, r.stderr).toBe(0);
+    });
+
+    it('(O6) provider-catalog update reads OMC_PROVIDER_CATALOG_URL from settings.json: no "needs a URL" refusal (loopback port 1, refused at once)', () => {
+      const f = fixture();
+      const without = runIn(f, 'provider-catalog.cjs', ['update']);
+      expect(without.status).toBe(2);
+      const r = runIn(f, 'provider-catalog.cjs', ['update'], { settings: { OMC_PROVIDER_CATALOG_URL: 'https://127.0.0.1:1/providers.json' } });
+      expect(r.stderr).not.toContain('needs a URL');
+      expect(r.status).not.toBe(2);
+    });
+
+    it('(O7) provider-local-service status, provider-task-log and provider-quota-guard --once: the kiro refusal is gone with OMC_KIRO=1 in settings.json', () => {
+      const f = fixture({ models: KIRO_MODELS });
+      const refused = runIn(f, 'provider-local-service.cjs', ['status']);
+      expect(refused.stderr).toContain('set OMC_KIRO=1');
+      const status = runIn(f, 'provider-local-service.cjs', ['status'], { settings: { OMC_KIRO: '1' } });
+      expect(status.stderr).not.toContain('set OMC_KIRO=1');
+      const log = runIn(f, 'provider-task-log.cjs', ['no-such-task'], { settings: { OMC_KIRO: '1' } });
+      expect(log.stderr).not.toContain('set OMC_KIRO=1');
+      const guard = runIn(f, 'provider-quota-guard.cjs', ['--once'], { settings: { OMC_KIRO: '1' } });
+      expect(guard.stderr).not.toContain('set OMC_KIRO=1');
     });
   });
 });

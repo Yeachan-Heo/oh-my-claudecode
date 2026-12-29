@@ -19,6 +19,10 @@ const { isForeignProvider } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { gate } = require('./lib/quota.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
+
+// The switches of the user's settings.json go into the environment before the first read of process.env.
+loadUserSwitches(process.env);
 
 const fail = (code, text) => { console.error(`provider-team: ${mask(text)}`); process.exit(code); };
 if (process.env.OMC_PROVIDER || isForeignProvider(process.env)) {

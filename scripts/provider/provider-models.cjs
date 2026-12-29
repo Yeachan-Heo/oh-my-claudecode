@@ -18,6 +18,7 @@ const { isKeyless, loadProfile, ProfileError, stateDirOf } = require('./lib/prof
 const { readKey } = require('./lib/settings.cjs');
 const clawrouter = require('./lib/clawrouter.cjs');
 const kiro = require('./lib/kiro-wire.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
@@ -293,6 +294,8 @@ async function main(argv, env) {
 }
 
 if (require.main === module) {
+  // The switches of the user's settings.json go into the environment before main reads it.
+  loadUserSwitches(process.env);
   main(process.argv.slice(2), process.env).then((code) => {
     process.exitCode = code;
   });

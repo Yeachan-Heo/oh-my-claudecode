@@ -8,8 +8,11 @@
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 const { ProfileError, loadProfile } = require('./lib/profile.cjs');
 const service = require('./lib/local-service.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
 
 hardenWindowsExeSearch();
+// The switches of the user's settings.json go into the environment before the first read of process.env.
+loadUserSwitches(process.env);
 
 const fail = (code, text) => { console.error(`provider-local-service: ${text}`); process.exit(code); };
 const command = process.argv[2];
