@@ -138,7 +138,7 @@ const group: GroupFile = {
           text: 'Programs and destructive git commands run without a copy of the uncommitted work, also in an unattended run.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [
         { kind: 'program', anyOf: ['git'] },
         { kind: 'feature', anyOf: ['auto-checkpoint'] },
