@@ -294,13 +294,14 @@ describe('applyLoopContinuationShadow active mode reads Noul as a probability', 
     return applyLoopContinuationShadow({ result: TWIN, sessionId: 'sess-1', fetchFn: noulFetch(noul) });
   }
 
-  it.each([0.5, 0.9, 1, true])('releases the stop when the answer is %s', async (noul) => {
+  // loop-continuation reads a Noul probability at or above LOOP_CONTINUATION_NOUL_YES_THRESHOLD (0.33) as task complete.
+  it.each([0.33, 0.4, 0.49, 0.5, 0.9, 1, true])('releases the stop when the answer is %s', async (noul) => {
     const result = await activeResult(noul);
     expect(result.shouldBlock).toBe(false);
     expect(result.message).toContain('[jev-completion]');
   });
 
-  it.each([0, 0.49, 0.1, false])('keeps the twin decision when the answer is %s', async (noul) => {
+  it.each([0, 0.1, 0.3, 0.32, false])('keeps the twin decision when the answer is %s', async (noul) => {
     const result = await activeResult(noul);
     expect(result).toEqual(TWIN);
   });

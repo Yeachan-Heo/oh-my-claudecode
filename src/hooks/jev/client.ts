@@ -10,8 +10,9 @@
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import type { JevAnswer, JevQuestionDef, JevQuestions, JevResponse } from './types.js';
 import { NOUL_YES_THRESHOLD, noulIsYes } from '../../../scripts/lib/jev-answers.mjs';
+import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD } from '../../../scripts/lib/jev-points.mjs';
 
-export { NOUL_YES_THRESHOLD };
+export { NOUL_YES_THRESHOLD, LOOP_CONTINUATION_NOUL_YES_THRESHOLD };
 
 /** What a failed request tells about the endpoint (read by the opt-in shared breaker). */
 export interface JevFailureDetails {
@@ -202,7 +203,9 @@ export function validateJevResponse(body: unknown): JevResponse {
  * "yes" (0-1), not as a boolean, so `noul === true` never matches a real
  * answer. A boolean is still accepted; a missing, non-finite or out-of-range
  * (outside 0-1) value reads as "no". The rule lives in scripts/lib/jev-answers.mjs.
+ * The threshold is the point's own: pass LOOP_CONTINUATION_NOUL_YES_THRESHOLD for loop-continuation,
+ * the default NOUL_YES_THRESHOLD otherwise.
  */
-export function noulAnswerIsYes(answer: JevAnswer | undefined): boolean {
-  return noulIsYes(answer);
+export function noulAnswerIsYes(answer: JevAnswer | undefined, threshold: number = NOUL_YES_THRESHOLD): boolean {
+  return noulIsYes(answer, threshold);
 }

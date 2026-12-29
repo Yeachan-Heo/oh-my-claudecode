@@ -14,7 +14,7 @@
  * share the same twin decision and iteration state.
  */
 
-import { isJevStateOmitIdsEnabled, noulAnswerIsYes, recordJudgment } from '../jev/index.js';
+import { isJevStateOmitIdsEnabled, LOOP_CONTINUATION_NOUL_YES_THRESHOLD, noulAnswerIsYes, recordJudgment } from '../jev/index.js';
 import type { JevAnswer } from '../jev/index.js';
 import type { PersistentModeResult } from './index.js';
 
@@ -67,7 +67,7 @@ export async function applyLoopContinuationShadow(args: LoopContinuationShadowAr
   // For active mode, map Jev's Noul answer (task complete?) to the continuation decision
   const mapTaskCompletionAnswer = (answer: JevAnswer): PersistentModeResult => {
     // Jev Noul answer: noul is the probability of "yes" (0-1); "yes" means the task is complete
-    const taskComplete = noulAnswerIsYes(answer);
+    const taskComplete = noulAnswerIsYes(answer, LOOP_CONTINUATION_NOUL_YES_THRESHOLD);
     if (!taskComplete) return result;
     // Off by default (OMC_JEV_LOOP_RELEASE_TEXT unset): the released Stop reads "exiting loop", as before.
     if (process.env.OMC_JEV_LOOP_RELEASE_TEXT !== '1') {

@@ -824,6 +824,23 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(JSON.parse(readFileSync(path, 'utf8')).active).toBe(true);
   }, 60_000);
 
+  it('loop-continuation: a task-complete answer of 0.4 releases the Stop; the yes threshold of this point is 0.33', async () => {
+    stubAnswers = { task_complete: { type: 'noul', noul: 0.4 } };
+    const context = makeContext();
+    const path = ralphState(context, 'jev-session');
+    await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'The task is complete.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1' });
+    expect(readLog(context, 'applied.jsonl')).toMatchObject([{ point: 'loop-continuation', applied: { mode: 'ralph', block: { from: true, to: false }, noul: 0.4 } }]);
+    expect(JSON.parse(readFileSync(path, 'utf8')).active).toBe(true);
+  }, 60_000);
+
+  it('loop-continuation: a task-complete answer of 0.32 keeps the Stop, below the yes threshold of this point', async () => {
+    stubAnswers = { task_complete: { type: 'noul', noul: 0.32 } };
+    const context = makeContext();
+    ralphState(context, 'jev-session');
+    await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'Work continues.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1' });
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
+  }, 60_000);
+
   it('loop-continuation: a release at the autopilot reinforcement cap writes no row (the fallback already releases)', async () => {
     stubAnswers = { task_complete: { type: 'noul', noul: 0.9 } };
     const context = makeContext();

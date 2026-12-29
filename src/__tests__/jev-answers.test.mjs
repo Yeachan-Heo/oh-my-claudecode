@@ -14,8 +14,8 @@ import { describe, expect, it } from 'vitest';
 import { comparePair } from '../../scripts/jev-eval.mjs';
 import { NOUL_YES_THRESHOLD, choiceOf, isYesProbability, noulAsBoolean, noulIsYes, noulProbability, scoreOf } from '../../scripts/lib/jev-answers.mjs';
 import { jevNoulOf } from '../../scripts/lib/jev-shadow.mjs';
-import { NOUL_YES_THRESHOLD as REGISTRY_NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
-import { noulAnswerIsYes } from '../hooks/jev/client.ts';
+import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD as REGISTRY_LOOP_NOUL_YES_THRESHOLD, NOUL_YES_THRESHOLD as REGISTRY_NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
+import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD as TS_LOOP_NOUL_YES_THRESHOLD, noulAnswerIsYes } from '../hooks/jev/client.ts';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -32,15 +32,31 @@ describe('Noul threshold', () => {
     expect(REGISTRY_NOUL_YES_THRESHOLD).toBe(NOUL_YES_THRESHOLD);
   });
 
-  it('reads a missing probability as not yes', () => {
+  it('reads a missing probability as not yes, at any threshold', () => {
     expect(isYesProbability(undefined)).toBe(false);
+    expect(isYesProbability(undefined, REGISTRY_LOOP_NOUL_YES_THRESHOLD)).toBe(false);
+  });
+
+  it('gives the loop-continuation threshold to the script reader and the TypeScript client in the same value', () => {
+    expect(REGISTRY_LOOP_NOUL_YES_THRESHOLD).toBe(TS_LOOP_NOUL_YES_THRESHOLD);
+    expect(REGISTRY_LOOP_NOUL_YES_THRESHOLD).toBeLessThan(REGISTRY_NOUL_YES_THRESHOLD);
+  });
+
+  it('reads a probability at or above the loop-continuation threshold as yes only for that point', () => {
+    expect(isYesProbability(0.33, REGISTRY_LOOP_NOUL_YES_THRESHOLD)).toBe(true);
+    expect(isYesProbability(0.32, REGISTRY_LOOP_NOUL_YES_THRESHOLD)).toBe(false);
+    expect(isYesProbability(0.4)).toBe(false);
+    expect(noulIsYes(noulAnswer(0.4), REGISTRY_LOOP_NOUL_YES_THRESHOLD)).toBe(true);
+    expect(noulIsYes(noulAnswer(0.4))).toBe(false);
+    expect(noulAnswerIsYes(noulAnswer(0.4), TS_LOOP_NOUL_YES_THRESHOLD)).toBe(true);
+    expect(noulAnswerIsYes(noulAnswer(0.4))).toBe(false);
   });
 });
 
 describe('script call sites of the yes decisions', () => {
   it('persistent-mode reads the task-complete answer through isYesProbability and keeps no copy of the threshold', () => {
     const source = readFileSync(join(ROOT, 'scripts', 'persistent-mode.mjs'), 'utf8');
-    expect(source).toMatch(/isYesProbability\(jevNoulOf\(result, "task_complete"\)\)/);
+    expect(source).toMatch(/isYesProbability\(jevNoulOf\(result, "task_complete"\), LOOP_CONTINUATION_NOUL_YES_THRESHOLD\)/);
     expect(source).not.toMatch(/(?:>=|>)\s*0\.5\b/);
   });
 

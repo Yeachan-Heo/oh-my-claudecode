@@ -81,6 +81,13 @@ export const BREAKER_MAX_SECONDS = 1800;
 /** A Noul probability at or above this value reads as "yes". */
 export const NOUL_YES_THRESHOLD = 0.5;
 
+/**
+ * The "yes" threshold of loop-continuation's "task complete" question, lower than
+ * NOUL_YES_THRESHOLD. Measured on 80 labelled cases (see docs/JEV.md, loop-continuation).
+ * Used by persistent-mode.mjs and the TypeScript persistent-mode Jev point; no other point uses it.
+ */
+export const LOOP_CONTINUATION_NOUL_YES_THRESHOLD = 0.33;
+
 // --- question sets, one literal per distinct definition ---
 
 const INTENT_QUESTIONS = {

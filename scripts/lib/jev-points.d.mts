@@ -67,6 +67,7 @@ export const PRIORITY_SHARE: Record<'high' | 'medium' | 'low', number>;
 export const BREAKER_SECONDS: { transient: number; account: number; noResponse: number };
 export const BREAKER_MAX_SECONDS: number;
 export const NOUL_YES_THRESHOLD: number;
+export const LOOP_CONTINUATION_NOUL_YES_THRESHOLD: number;
 export const JEV_POINTS: Record<string, JevPoint>;
 export const JEV_POINT_NAMES: string[];
 /** The OMC_JEV_PROFILE names. */

@@ -34,7 +34,7 @@ import { isJevShadowOptedIn, jevLastModel, jevLastRequestId, jevNoulOf, jevState
 import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCKS_WITHOUT_PROGRESS } from "./lib/jev-progress.mjs";
 import { CADENCE_WINDOW, cadenceHint, trailingThinStreak } from "./lib/cadence-hint.mjs";
 import { currentBlockerClassification, hasPlanId, isCappedReviewRefusalCurrent, ultragoalPlanDir, ultragoalPlanTerminal } from "./lib/ultragoal-plan.mjs";
-import { JEV_POINTS } from "./lib/jev-points.mjs";
+import { JEV_POINTS, LOOP_CONTINUATION_NOUL_YES_THRESHOLD } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort, stopReasonValues } from './lib/stop-reasons.mjs';
@@ -319,7 +319,7 @@ function isStateUnchangedSinceJevRequest(originalState, statePath) {
 
 function jevSaysTaskComplete(result) {
   // jevNoulOf() requires an active result, a Noul answer to this question and a value in 0-1.
-  return isYesProbability(jevNoulOf(result, "task_complete"));
+  return isYesProbability(jevNoulOf(result, "task_complete"), LOOP_CONTINUATION_NOUL_YES_THRESHOLD);
 }
 
 /**
