@@ -450,6 +450,15 @@ describe('omc features', () => {
     expect(settingsEnv().OMC_LOOP_GUARD).toBe('warn');
   });
 
+  it('set of a setting to on keeps the mode that settings.json holds', async () => {
+    const sample = modeSettingSample();
+    const last = sample.modes[sample.modes.length - 1];
+    await run('set', sample.feature, sample.name, last);
+    const saved = settingsEnv()[sample.name];
+    await run('set', sample.feature, sample.name, 'on');
+    expect(settingsEnv()[sample.name]).toBe(saved);
+  });
+
   it('a repeated enable of a feature with an adapter, whose switch has no modes, is not refused', async () => {
     await run('enable', 'guard-set');
     expect(exitCodeNow()).toBe(0);

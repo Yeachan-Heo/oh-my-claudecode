@@ -613,12 +613,14 @@ interface FeatureChangeOptions {
 }
 
 /**
- * The mode that the user's settings.json already holds for a switch, so that a repeated enable does not turn a stricter mode into the
- * first one. A mode from the shell or a project file is not taken: it can be older than the file, and the write is for every project.
+ * The mode that the user's settings.json already holds for a switch, so that a repeated enable (or `set … on`) does not turn a stricter
+ * mode into the first one. A mode from the shell or a project file is not taken: it can be older than the file, and the write is for every project.
  */
 function savedModeOf(view: SwitchView, sw: Switch | undefined): string | undefined {
   const saved = savedValueOf(variableOfSwitch(sw));
-  return view.modes?.find((mode) => mode.value === saved)?.value;
+  // A switch can list its off value as a mode; that is not a mode to keep.
+  const off = sw?.kind === 'env' ? sw.off : undefined;
+  return view.modes?.find((mode) => mode.value === saved && mode.value !== off)?.value;
 }
 
 async function switchFeature(id: string, to: Change['to'], options: FeatureChangeOptions): Promise<void> {
@@ -677,14 +679,17 @@ async function setSetting(id: string, name: string, value: string, options: { fo
     fail(`${name} takes one of: ${choices.join(', ')}`, 2);
     return;
   }
-  const mode = value === 'on' || value === 'off' ? undefined : value;
+  const sw = optionSwitchOf(name);
+  let mode: string | undefined;
+  if (value === 'on') mode = savedModeOf(control, sw);
+  else if (value !== 'off') mode = value;
   await change({
     label: name,
     target: { option: name },
     view: control,
     appliesAfter: view.appliesAfter,
     missing: view.missing,
-    sw: optionSwitchOf(name),
+    sw,
     to: value === 'off' ? 'off' : 'on',
     ...(mode === undefined ? {} : { mode }),
     force: options.force === true,
