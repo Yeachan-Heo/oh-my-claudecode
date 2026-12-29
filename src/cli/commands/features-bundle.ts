@@ -1,0 +1,569 @@
+/**
+ * `omc features bundle`: the bundles of the catalog with their state, and the plan of turning one on or off. The plan is printed
+ * first; `--yes` saves it through `applyChangesWith`, the one write path. The catalog is loaded with `await import` in these actions
+ * only, so the single-feature commands never load the bundle data or the guides.
+ */
+
+import { Command } from 'commander';
+import {
+  bundleView,
+  planBundle,
+  type BundlePlan,
+  type ConsentKind,
+  type PlanOptions,
+  type PlanRow,
+} from '../../features/feature-panel/bundle-plan.js';
+import { applyChangesWith, loadBundlePanelWith, type PanelDeps, withoutOldSessionValues } from '../../features/feature-panel/panel.js';
+import type {
+  BundleGuide,
+  BundleMember,
+  BundleView,
+  Catalog,
+  ChangeResult,
+  FeatureView,
+  OptionalTexts,
+  PanelModel,
+  ViewState,
+} from '../../features/feature-panel/types.js';
+
+/** What the bundle commands take from `features.ts`: the same deps and the same printing as the single-feature commands. */
+export interface BundleHost {
+  commandDeps(): PanelDeps;
+  say(text?: string): void;
+  warn(text: string): void;
+  fail(text: string, exitCode: number): void;
+  exit(code: number): void;
+  run(action: () => Promise<void> | void): Promise<void>;
+}
+
+type CatalogBundle = Catalog['bundles'][number];
+
+const CONSENT_KINDS: readonly ConsentKind[] = ['costs-money', 'removes-protection'];
+const CONSENT_TITLE: Record<ConsentKind, string> = {
+  'costs-money': 'This bundle costs money:',
+  'removes-protection': 'This change removes protection:',
+};
+const ROLE_LABEL: Record<PlanRow['role'], string> = {
+  uses: 'uses',
+  core: 'core',
+  route: 'route',
+  part: 'part',
+  addon: 'add-on',
+  option: 'option',
+};
+
+interface ListOptions {
+  json?: boolean;
+  group?: string;
+}
+
+interface PlanCommandOptions {
+  pick?: string[];
+  with?: string[];
+  without?: string[];
+  also?: string[];
+  allow?: string[];
+  plan?: string;
+  yes?: boolean;
+  json?: boolean;
+}
+
+interface MemberRow {
+  feature: string;
+  title: string;
+  role: 'core' | 'route' | 'part' | 'addon';
+  choice?: string;
+  state: ViewState;
+  mode?: string;
+  missing: string[];
+  without?: string;
+  startsOff?: string;
+  onBecause?: string;
+}
+
+interface ConflictRow {
+  feature: string;
+  other: string;
+  text: string;
+}
+
+function featureOf(model: PanelModel, id: string): FeatureView {
+  const view = model.features.find((candidate) => candidate.id === id);
+  if (view === undefined) throw new Error(`internal: no feature view for ${id}`);
+  return view;
+}
+
+function unknownBundle(id: string): string {
+  return `unknown bundle: ${id}; list them with: omc features bundle list`;
+}
+
+/** The catalog. `await import` keeps the bundle data out of every other command. */
+async function loadCatalog(): Promise<Catalog> {
+  const { catalog } = await import('../../features/feature-panel/catalog.js');
+  return catalog;
+}
+
+function loadModel(host: BundleHost): PanelModel | undefined {
+  const model = loadBundlePanelWith(host.commandDeps());
+  if (model.problem !== undefined) {
+    host.fail(model.problem, 1);
+    return undefined;
+  }
+  if (model.projectProblemFile !== undefined) {
+    host.warn(`Warning: ${model.projectProblemFile} cannot be read, so the values there are not seen and the states shown may be wrong.`);
+  }
+  return model;
+}
+
+function stateText(view: BundleView): string {
+  return view.state === 'partly' ? `partly ${view.places.on} of ${view.places.total}` : view.state;
+}
+
+function counterText(view: BundleView): string {
+  if (view.counter === undefined) return '';
+  const unit = view.counter.kind === 'parts' ? 'parts' : 'add-ons';
+  return `${view.counter.on} of ${view.counter.total} ${unit}`;
+}
+
+function plural(count: number, word: string): string {
+  return `${count} ${word}${count === 1 ? '' : 's'}`;
+}
+
+// ---- list
+
+function listRow(view: BundleView, idWidth: number, titleWidth: number): string[] {
+  const extras = [counterText(view), view.byHand > 0 ? `${view.byHand} by hand` : ''].filter((part) => part !== '').join(', ');
+  const head = `  ${view.id.padEnd(idWidth)}  ${view.title.padEnd(titleWidth)}  ${stateText(view).padEnd(14)}  ${extras}`;
+  return [head.trimEnd(), ...view.notes.map((note) => `      ${note}`)];
+}
+
+function listLines(views: BundleView[], model: PanelModel, starters: boolean): string[] {
+  const idWidth = Math.max(...views.map((view) => view.id.length));
+  const titleWidth = Math.max(...views.map((view) => view.title.length));
+  const lines: string[] = [];
+  if (starters) {
+    const picked = views.filter((view) => view.starter !== undefined).sort((a, b) => (a.starter ?? 0) - (b.starter ?? 0));
+    if (picked.length > 0) {
+      lines.push('Good to start with');
+      for (const view of picked) lines.push(...listRow(view, idWidth, titleWidth));
+      lines.push('');
+    }
+  }
+  for (const group of model.groups) {
+    const inGroup = views.filter((view) => view.group === group.id);
+    if (inGroup.length === 0) continue;
+    const on = inGroup.filter((view) => view.state === 'on').length;
+    lines.push(`${group.title}  ${on} of ${inGroup.length} on`);
+    for (const view of inGroup) lines.push(...listRow(view, idWidth, titleWidth));
+    lines.push('');
+  }
+  return lines;
+}
+
+async function list(host: BundleHost, options: ListOptions): Promise<void> {
+  const model = loadModel(host);
+  if (model === undefined) return;
+  if (options.group !== undefined && !model.groups.some((group) => group.id === options.group)) {
+    host.fail(`unknown group; the groups are: ${model.groups.map((group) => group.id).join(', ')}`, 2);
+    return;
+  }
+  const catalog = await loadCatalog();
+  const views = catalog.bundles
+    .filter((bundle) => options.group === undefined || bundle.group === options.group)
+    .map((bundle) => bundleView(model, catalog, bundle.id));
+  if (options.json === true) {
+    host.say(JSON.stringify({ bundles: views }, null, 2));
+    return;
+  }
+  if (views.length === 0) {
+    host.say('No bundle matches.');
+    return;
+  }
+  host.say(listLines(views, model, options.group === undefined).join('\n').trimEnd());
+}
+
+// ---- show
+
+function memberOf(model: PanelModel, item: BundleMember & Partial<OptionalTexts>, role: MemberRow['role'], choice?: string): MemberRow {
+  const view = featureOf(model, item.feature);
+  return {
+    feature: item.feature,
+    title: view.title,
+    role,
+    ...(choice === undefined ? {} : { choice }),
+    state: view.state,
+    ...(item.mode === undefined ? {} : { mode: item.mode }),
+    missing: view.missing,
+    ...(item.without === undefined ? {} : { without: item.without }),
+    ...(item.startsOff === undefined ? {} : { startsOff: item.startsOff }),
+    ...(item.onBecause === undefined ? {} : { onBecause: item.onBecause }),
+  };
+}
+
+function membersOf(model: PanelModel, bundle: CatalogBundle): MemberRow[] {
+  return [
+    ...bundle.core.map((item) => memberOf(model, item, 'core')),
+    ...bundle.choices.flatMap((choice) =>
+      choice.of.map((item) => memberOf(model, item, choice.pick === 'all' ? 'part' : 'route', choice.id)),
+    ),
+    ...bundle.addons.map((item) => memberOf(model, item, 'addon')),
+  ];
+}
+
+function memberLines(member: MemberRow): string[] {
+  const mode = member.mode === undefined ? '' : ` (mode ${member.mode})`;
+  const lines = [`  ${member.state.padEnd(8)} ${member.title}${mode}`];
+  if (member.missing.length > 0) lines.push(`      Missing: ${member.missing.join(' ')}`);
+  if (member.without !== undefined) lines.push(`      Without it: ${member.without}`);
+  if (member.startsOff !== undefined) lines.push(`      Starts off: ${member.startsOff}`);
+  if (member.onBecause !== undefined) lines.push(`      On because: ${member.onBecause}`);
+  return lines;
+}
+
+function pickHeading(pick: string, title: string): string {
+  if (pick === 'one') return `Pick one: ${title}`;
+  if (pick === 'any') return `Pick at least one: ${title}`;
+  return `Parts: ${title}`;
+}
+
+function conflictsOf(catalog: Catalog, members: MemberRow[]): ConflictRow[] {
+  const ids = new Set(members.map((member) => member.feature));
+  return catalog.conflicts.flatMap((pair) => {
+    const rows: ConflictRow[] = [];
+    if (ids.has(pair.a)) rows.push({ feature: pair.a, other: pair.b, text: pair.text });
+    if (ids.has(pair.b)) rows.push({ feature: pair.b, other: pair.a, text: pair.text });
+    return rows;
+  });
+}
+
+function showLines(
+  model: PanelModel,
+  view: BundleView,
+  bundle: CatalogBundle,
+  guide: BundleGuide | undefined,
+  members: MemberRow[],
+  conflicts: ConflictRow[],
+): string[] {
+  const lines = [view.title, `${view.id} (group ${view.group})`, view.summary, '', `State: ${stateText(view)}`];
+  if (counterText(view) !== '') lines.push(`Parts and add-ons: ${counterText(view)}`);
+  if (guide !== undefined) lines.push(`Does: ${guide.does}`, `When: ${guide.when}`, `After: ${guide.after}`, `You need: ${guide.youNeed}`);
+  if (bundle.skills.length > 0) lines.push(`Used with: ${bundle.skills.map((skill) => `/${skill}`).join(', ')}`);
+
+  const core = members.filter((member) => member.role === 'core');
+  if (core.length > 0) lines.push('', 'Core', ...core.flatMap(memberLines));
+  for (const choice of bundle.choices) {
+    const picked = members.filter((member) => member.choice === choice.id);
+    lines.push('', pickHeading(choice.pick, choice.title), ...picked.flatMap(memberLines));
+  }
+  const addons = members.filter((member) => member.role === 'addon');
+  if (addons.length > 0) lines.push('', 'Add-ons', ...addons.flatMap(memberLines));
+  for (const use of bundle.uses) {
+    const heading = use.anyOf.length > 1 ? 'Also needs (one of):' : 'Also needs:';
+    lines.push('', heading, ...use.anyOf.map((feature) => `  ${featureOf(model, feature).state.padEnd(8)} ${featureOf(model, feature).title}`));
+  }
+  if (conflicts.length > 0) {
+    lines.push('', 'Conflicts:', ...conflicts.map((row) => `  Gets in the way of ${featureOf(model, row.other).title}: ${row.text}`));
+  }
+  lines.push('', `Turn on: omc features bundle enable ${view.id}`, `Turn off: omc features bundle disable ${view.id}`);
+  return lines;
+}
+
+async function show(host: BundleHost, id: string, options: { json?: boolean }): Promise<void> {
+  const model = loadModel(host);
+  if (model === undefined) return;
+  const catalog = await loadCatalog();
+  const bundle = catalog.bundles.find((candidate) => candidate.id === id);
+  if (bundle === undefined) {
+    host.fail(unknownBundle(id), 2);
+    return;
+  }
+  const view = bundleView(model, catalog, id);
+  const members = membersOf(model, bundle);
+  const guide: BundleGuide | undefined = catalog.guides.bundles[id];
+  const conflicts = conflictsOf(catalog, members);
+  if (options.json === true) {
+    const uses = bundle.uses.map((use) => ({
+      anyOf: use.anyOf,
+      on: use.anyOf.filter((feature) => featureOf(model, feature).state === 'on'),
+    }));
+    host.say(
+      JSON.stringify(
+        {
+          bundle: view,
+          guide: guide ?? null,
+          skills: bundle.skills,
+          members,
+          choices: bundle.choices.map((choice) => ({ id: choice.id, title: choice.title, pick: choice.pick })),
+          uses,
+          conflicts,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+  host.say(showLines(model, view, bundle, guide, members, conflicts).join('\n'));
+}
+
+// ---- enable and disable
+
+function saveCommand(plan: BundlePlan, options: PlanCommandOptions): string {
+  const flags = [
+    ...(options.pick ?? []).flatMap((id) => ['--pick', id]),
+    ...(options.with ?? []).flatMap((id) => ['--with', id]),
+    ...(options.without ?? []).flatMap((id) => ['--without', id]),
+    ...(options.also ?? []).flatMap((id) => ['--also', id]),
+    ...plan.consent.flatMap((group) => ['--allow', group.kind]),
+  ];
+  const verb = plan.to === 'on' ? 'enable' : 'disable';
+  return ['omc features bundle', verb, plan.bundle, ...flags, '--plan', plan.code, '--yes'].join(' ');
+}
+
+/** The effect kinds of a row's effects, as the titles of the rows that have one. */
+function titlesWithEffect(plan: BundlePlan, kind: string): string[] {
+  return plan.rows.filter((row) => row.effects.some((effect) => effect.kind === kind)).map((row) => row.title);
+}
+
+function rowLines(rows: PlanRow[]): string[] {
+  const width = Math.max(...rows.map((row) => row.id.length));
+  return rows.flatMap((row) => {
+    const mode = row.mode === undefined ? '' : ` (mode ${row.mode})`;
+    const lines = [`  ${row.id.padEnd(width)}  ${ROLE_LABEL[row.role].padEnd(6)}  ${row.from} -> ${row.to}${mode}`];
+    for (const effect of row.effects) lines.push(`      - ${effect.text}`);
+    for (const missing of row.missing) lines.push(`      Missing: ${missing}`);
+    if (row.onBecause !== undefined) lines.push(`      Starts on: ${row.onBecause}`);
+    if (row.note !== undefined) lines.push(`      Note: ${row.note}`);
+    return lines;
+  });
+}
+
+function previewLines(plan: BundlePlan, title: string, options: PlanCommandOptions): string[] {
+  const lines: string[] = [];
+  if (plan.status === 'invalid') lines.push(`${title}: ${plan.problem ?? 'the plan is not valid.'}`);
+  else if (plan.status === 'needs-pick') lines.push(`${title}: a choice is needed first. Nothing is saved yet.`);
+  else if (plan.status === 'nothing') lines.push(plan.to === 'on' ? 'Nothing to turn on here.' : 'Nothing to turn off here.');
+  else lines.push(`${title}: ${plural(plan.changes.length, 'change')}. Nothing is saved yet.`);
+
+  const sends = titlesWithEffect(plan, 'sends-data');
+  if (sends.length > 0) lines.push(`Sends data: ${sends.join(', ')}`);
+  const runs = titlesWithEffect(plan, 'runs-program');
+  if (runs.length > 0) lines.push(`Runs in the background: ${runs.join(', ')}`);
+
+  const groups: Array<[PlanRow['to'], string]> = [
+    ['on', 'Turn on:'],
+    ['off', 'Turn off:'],
+    ['reset', 'Reset:'],
+  ];
+  for (const [to, heading] of groups) {
+    const rows = plan.rows.filter((row) => row.to === to);
+    if (rows.length > 0) lines.push('', heading, ...rowLines(rows));
+  }
+  if (plan.left.length > 0) {
+    const width = Math.max(...plan.left.map((item) => item.id.length));
+    lines.push('', 'Left as they are:', ...plan.left.map((item) => `  ${item.id.padEnd(width)}  ${item.text}`));
+  }
+  if (plan.byHand.length > 0) {
+    const width = Math.max(...plan.byHand.map((item) => item.id.length));
+    lines.push('', 'Set by hand:', ...plan.byHand.map((item) => `  ${item.id.padEnd(width)}  ${item.howTo}`));
+  }
+  for (const question of plan.questions) {
+    const choose = question.pick === 'one' ? 'Pick one' : 'Pick at least one';
+    lines.push('', `${choose}: ${question.title}. Choose with --pick <id>:`);
+    for (const option of question.options) {
+      const missing = option.ready ? '' : `  (missing: ${option.missing.join(' ')})`;
+      lines.push(`  ${option.feature}  ${option.title}${missing}`);
+    }
+  }
+  for (const group of plan.consent) {
+    lines.push('', CONSENT_TITLE[group.kind], ...group.items.map((item) => `  ${item.id}: ${item.text}`));
+    lines.push(`To agree, add: --allow ${group.kind}`);
+  }
+  if (plan.warnings.length > 0) {
+    lines.push('', "Get in each other's way:", ...plan.warnings.map((warning) => `  ${warning.text}`));
+  }
+  lines.push('', `Plan: ${plan.code}`);
+  if (plan.changes.length > 0) lines.push(`To save: ${saveCommand(plan, options)}`);
+  return lines;
+}
+
+/** The command that puts a switch back as the row found it: the state in `from`, with its mode. */
+function undoOf(model: PanelModel, row: PlanRow): string {
+  const state = row.from.split(',')[0] ?? '';
+  const modeIndex = row.from.indexOf(', ');
+  const mode = modeIndex === -1 ? undefined : row.from.slice(modeIndex + 2);
+  if (row.id.startsWith('option:')) {
+    const name = row.id.slice('option:'.length);
+    const owner = model.features.find((feature) => feature.settings.some((setting) => setting.name === name))?.id ?? '<feature>';
+    if (state === 'on') return `omc features set ${owner} ${name} ${mode ?? 'on'}`;
+    if (state === 'off') return `omc features set ${owner} ${name} off`;
+    return `omc features unset ${owner} ${name}`;
+  }
+  if (state === 'on') return `omc features enable ${row.id}${mode === undefined ? '' : ` --mode ${mode}`}`;
+  if (state === 'off') return `omc features disable ${row.id}`;
+  return `omc features reset ${row.id}`;
+}
+
+function resultLine(row: PlanRow | undefined, result: ChangeResult): string {
+  const title = row?.title ?? ('feature' in result.target ? result.target.feature : result.target.option);
+  if (result.status === 'changed') return `${title}: saved`;
+  if (result.status === 'unchanged') return `${title}: already as planned`;
+  return `${title}: ${result.status}.${result.message === '' ? '' : ` ${result.message}`}`;
+}
+
+/**
+ * The exit code of a save. 0: every change saved or was already in place. 2: every change was refused. 1: a change failed or was
+ * skipped, or some were refused while others were not.
+ */
+function resultExitCode(results: ChangeResult[]): number {
+  if (results.every((result) => result.status === 'refused')) return 2;
+  if (results.some((result) => result.status === 'refused' || result.status === 'failed' || result.status === 'skipped')) return 1;
+  return 0;
+}
+
+function planJson(plan: BundlePlan, results: ChangeResult[], undo: string[]): Record<string, unknown> {
+  return {
+    bundle: plan.bundle,
+    to: plan.to,
+    status: plan.status,
+    ...(plan.problem === undefined ? {} : { problem: plan.problem }),
+    saved: results.some((result) => result.status === 'changed'),
+    code: plan.code,
+    rows: plan.rows,
+    left: plan.left,
+    byHand: plan.byHand,
+    questions: plan.questions,
+    consent: plan.consent,
+    warnings: plan.warnings,
+    results,
+    undo,
+  };
+}
+
+async function planCommand(host: BundleHost, id: string, to: 'on' | 'off', options: PlanCommandOptions): Promise<void> {
+  const allowed = options.allow ?? [];
+  const unknownKind = allowed.find((kind) => !(CONSENT_KINDS as readonly string[]).includes(kind));
+  if (unknownKind !== undefined) {
+    host.fail(`--allow takes costs-money or removes-protection, not ${unknownKind}`, 2);
+    return;
+  }
+  const model = loadModel(host);
+  if (model === undefined) return;
+  const catalog = await loadCatalog();
+  const bundle = catalog.bundles.find((candidate) => candidate.id === id);
+  if (bundle === undefined) {
+    host.fail(unknownBundle(id), 2);
+    return;
+  }
+  const planOptions: PlanOptions = {
+    picks: options.pick ?? [],
+    with: options.with ?? [],
+    without: options.without ?? [],
+    also: options.also ?? [],
+  };
+  const plan = planBundle(model, catalog, id, to, planOptions);
+  const json = options.json === true;
+
+  if (plan.status === 'invalid') {
+    if (json) host.say(JSON.stringify(planJson(plan, [], []), null, 2));
+    host.fail(plan.problem ?? 'The plan is not valid.', 2);
+    return;
+  }
+  if (!json) host.say(previewLines(plan, bundle.title, options).join('\n'));
+
+  const uncovered = plan.consent.filter((group) => !allowed.includes(group.kind));
+  const wrongPlan = options.plan !== undefined && options.plan !== plan.code;
+  let problem: string | undefined;
+  let exitCode = 0;
+  if (plan.status === 'needs-pick') {
+    problem = 'Nothing was saved: choose a route first with --pick.';
+    exitCode = 2;
+  } else if (wrongPlan) {
+    problem = `The plan is now ${plan.code}, not ${options.plan}; check it above, then run again with --plan ${plan.code} --yes.`;
+    exitCode = 2;
+  } else if (options.yes === true && uncovered.length > 0) {
+    problem = `Nothing was saved. To agree, add: ${uncovered.map((group) => `--allow ${group.kind}`).join(' ')}`;
+    exitCode = 2;
+  }
+
+  let results: ChangeResult[] = [];
+  if (options.yes === true && problem === undefined && plan.changes.length > 0) {
+    results = await applyChangesWith(withoutOldSessionValues(host.commandDeps()).deps, plan.changes);
+  }
+  const undo = results.flatMap((result, index) => {
+    const row = plan.rows[index];
+    return result.status === 'changed' && row !== undefined ? [undoOf(model, row)] : [];
+  });
+
+  if (json) {
+    host.say(JSON.stringify(planJson(plan, results, undo), null, 2));
+  } else if (results.length > 0) {
+    results.forEach((result, index) => {
+      const line = resultLine(plan.rows[index], result);
+      if (result.status === 'changed' || result.status === 'unchanged') host.say(line);
+      else host.warn(line);
+    });
+    host.say(`Saved ${results.filter((result) => result.status === 'changed').length} of ${plan.changes.length} changes.`);
+    if (undo.length > 0) host.say(['To undo:', ...undo.map((command) => `  ${command}`)].join('\n'));
+  }
+
+  if (problem !== undefined) {
+    host.fail(problem, exitCode);
+    return;
+  }
+  if (results.length > 0) {
+    const code = resultExitCode(results);
+    if (code !== 0) host.exit(code);
+  }
+}
+
+// ---- commands
+
+function collect(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
+
+/** The `bundle` command with its four actions. `host` gives the same deps and printing as the other `omc features` commands. */
+export function bundleCommand(host: BundleHost): Command {
+  const bundle = new Command('bundle').description(
+    'Bundles: sets of features that work together. List them, show one, or plan turning one on or off',
+  );
+
+  bundle
+    .command('list')
+    .description('List the bundles with their state; without --group the list starts with the bundles to start with')
+    .option('--group <id>', 'Only the bundles of one group')
+    .option('--json', 'Output as JSON')
+    .action((options: ListOptions) => host.run(() => list(host, options)));
+
+  bundle
+    .command('show <id>')
+    .description('Show one bundle: what it does, its parts and add-ons, the features it uses, and what gets in its way')
+    .option('--json', 'Output as JSON')
+    .action((id: string, options: { json?: boolean }) => host.run(() => show(host, id, options)));
+
+  bundle
+    .command('enable <id>')
+    .description('Plan turning a bundle on; --yes saves the plan')
+    .option('--pick <id>', 'A route of a choice that the panel asks; repeatable', collect, [] as string[])
+    .option('--with <id>', 'A part or add-on that stays off by default; repeatable', collect, [] as string[])
+    .option('--without <id>', 'A part or add-on to leave out; repeatable', collect, [] as string[])
+    .option('--allow <kind>', 'Agree to costs-money or removes-protection; repeatable', collect, [] as string[])
+    .option('--plan <code>', 'Save only the plan with this code')
+    .option('--yes', 'Save the plan')
+    .option('--json', 'Output as JSON')
+    .action((id: string, options: PlanCommandOptions) => host.run(() => planCommand(host, id, 'on', options)));
+
+  bundle
+    .command('disable <id>')
+    .description('Plan turning a bundle off; --yes saves the plan')
+    .option('--also <id>', 'Turn off a feature that the plan keeps; repeatable', collect, [] as string[])
+    .option('--allow <kind>', 'Agree to costs-money or removes-protection; repeatable', collect, [] as string[])
+    .option('--plan <code>', 'Save only the plan with this code')
+    .option('--yes', 'Save the plan')
+    .option('--json', 'Output as JSON')
+    .action((id: string, options: PlanCommandOptions) => host.run(() => planCommand(host, id, 'off', options)));
+
+  for (const sub of bundle.commands) sub.allowExcessArguments(false);
+  return bundle;
+}

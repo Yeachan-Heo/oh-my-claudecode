@@ -37,6 +37,7 @@ import type {
 } from '../../features/feature-panel/types.js';
 import { readUserSettingsEnv, TOOL_GROUP_VARIABLES } from '../../features/whats-new/index.js';
 import { loadedFromSettings } from '../settings-env.js';
+import { bundleCommand } from './features-bundle.js';
 
 /** `on` and `off` are the state; `not set` leaves the code default; `other` is a value the registry does not know. */
 type StateWord = 'on' | 'off' | 'not set' | 'other';
@@ -784,6 +785,19 @@ export function featuresCommand(): Command {
     .description('Check a feature, or every feature that is on, and say what to do about a problem')
     .option('--json', 'Output as JSON')
     .action((id: string | undefined, options: { json?: boolean }) => run(() => doctor(id, options)));
+
+  cmd.addCommand(
+    bundleCommand({
+      commandDeps,
+      say,
+      warn,
+      fail,
+      exit: (code) => {
+        process.exitCode = code;
+      },
+      run,
+    }),
+  );
 
   // Set after the subcommands, which keep the defaults. The options of `omc features` stop at a subcommand name, so
   // `omc features list --json` reaches list. An operand that is no subcommand is refused, and does not open the screen.
