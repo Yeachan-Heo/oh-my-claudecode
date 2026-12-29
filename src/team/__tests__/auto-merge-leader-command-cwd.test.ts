@@ -305,6 +305,9 @@ describe('auto-merge leader command working directory', () => {
     ["sh -c 'true | cat; echo {path}'", true],
     ["F=${NONE:-{path}}; true | cat; echo ${NONE:-{path}}", true],
     ['(F={path}; true); F={path} true; test -z "$F" || cat "$F"', true],
+    ['F={path}; if true; then F=0-marker.txt; else F=/dev/null; fi; cat "$F"; :', true],
+    ['F={path}; case a in a) F=0-marker.txt;; *) F=/dev/null;; esac; cat "$F"; :', true],
+    ['F={path}; true && F=0-marker.txt && cat "$F"; :', true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -419,6 +422,16 @@ describe('auto-merge leader command working directory', () => {
     ['a variable another command gets a value for', 'cat; F=.git/extra; F=unused true; cat "$F"'],
     ['a variable the command itself gets a value for', 'cat; F=.git/extra; F=unused cat "$F"'],
     ['a variable a shell gets a value for', `cat; F=.git/extra sh -c 'cat "$F"'`],
+    ['a variable a skipped branch changes', 'cat; F=.git/extra; if false; then F=unused; fi; cat "$F"'],
+    ['a variable the other branch changes', 'cat; F=.git/extra; if true; then :; else F=unused; fi; cat "$F"'],
+    ['a variable only the first branch sets', 'cat; if true; then F=.git/extra; elif false; then F=unused; else F=other; fi; cat "$F"'],
+    ['a variable a skipped case changes', 'cat; F=.git/extra; case a in b|c) F=unused;; (d) F=other;; esac; cat "$F"'],
+    ['a variable the first case sets', 'cat; case a in a) F=.git/extra;; *) F=unused;; esac; cat "$F"'],
+    ['a variable a loop that never runs changes', 'cat; F=.git/extra; while false; do F=unused; done; cat "$F"'],
+    ['a variable a skipped command after && changes', 'cat; F=.git/extra; false &&\nF=unused; cat "$F"'],
+    ['a variable a skipped group after || changes', 'cat; F=.git/extra; true || { F=unused; }; cat "$F"'],
+    ['a variable a function that is not called changes', 'cat; F=.git/extra; change() { F=unused; }; cat "$F"'],
+    ['a variable a background list changes', 'cat; F=.git/extra; F=unused && true & wait; cat "$F"'],
     ['a variable set in the same subshell', 'cat; (F=.git/extra; cat "$F")'],
     ['a variable set in a group', 'cat; { F=.git/extra; }; if true; then G=$F; fi; cat "$G"'],
     ['a variable set in front of a special command', 'cat; F=.git/extra :; cat "${F:-.git/extra}"'],

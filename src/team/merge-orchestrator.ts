@@ -980,21 +980,41 @@ interface ShellSegment {
 }
 
 /**
- * What an operator or group does to variables: `open` and `close` a group, `leave` a subshell, `pipe` the command before
- * it, put it into the `background`, or `end` it.
+ * What an operator or group does to variables: `open` and `close` a group, `define` a function, `leave` a subshell, `pipe`
+ * the command before it, put it into the `background`, or `end` it, also with `and` or `or` before the next one. A `branch`
+ * or the `default` one starts a part of a group that may not run, `next` ends it, and `else` starts the last one.
  */
-type ShellScopeChange = 'open' | 'close' | 'leave' | 'pipe' | 'background' | 'end';
+type ShellScopeChange = 'open' | 'define' | 'close' | 'leave' | 'pipe' | 'background' | 'end' | 'and' | 'or'
+  | 'branch' | 'default' | 'next' | 'else';
 
 interface ShellFlow {
   passesOn: (index: number) => boolean;
   scopeChanges: Map<number, ShellScopeChange>;
 }
 
-/** Variables when a group and its current command started. `piped` tells whether a pipe leads into that command. */
+/** Variables when a group, its current list of commands and its current command started, and what decides if they run. */
 interface ShellScope {
   entry: ReadonlyMap<string, string>;
+  listStart: ReadonlyMap<string, string>;
   commandStart: ReadonlyMap<string, string>;
+  /** Whether a pipe leads into the current command. */
   piped: boolean;
+  /** The `&&` or `||` before the current command, the result it depends on if known, and whether it is skipped for that. */
+  operator?: 'and' | 'or';
+  result?: 'ok' | 'failed';
+  skipped: boolean;
+  /** Variables when no branch runs, those after each finished branch, and whether one of the branches always runs. */
+  base?: ReadonlyMap<string, string>;
+  outcomes: Array<ReadonlyMap<string, string>>;
+  inBranch: boolean;
+  complete: boolean;
+}
+
+/** How many combinations of branches that change variables are read in one command. */
+const SHELL_BRANCH_LIMIT = 64;
+
+function sameVariables(first: ReadonlyMap<string, string>, second: ReadonlyMap<string, string>): boolean {
+  return first.size === second.size && [...first].every(([name, value]) => second.get(name) === value);
 }
 
 /** Special built-in commands: an assignment in front of them stays, and in front of any other command it does not. */
@@ -1033,10 +1053,14 @@ function shellFlow(command: string): ShellFlow {
     if (passesOn) anyPassesOn = true;
     switchTo(end, { passesOn, outer: current });
   };
+  let patternNext = false;
+  let functionNext = false;
   const close = (end: number, closer: string): void => {
     // The `)` of a case pattern closes nothing.
     if (groups.at(-1)?.closer !== closer) {
-      scopeChanges.set(end - closer.length, 'end');
+      const matchesAll = /(?:^|[\s|(;])\*\s*$/.test(command.slice(0, end - 1));
+      scopeChanges.set(end - closer.length, !patternNext ? 'end' : matchesAll ? 'default' : 'branch');
+      patternNext = false;
       switchTo(end, { passesOn: false, outer: current.outer });
       return;
     }
@@ -1044,15 +1068,17 @@ function shellFlow(command: string): ShellFlow {
     switchTo(end, groups.pop()!.outer);
     commandPosition = false;
   };
-  const token = /\\[\s\S]|'[^']*'|"|`|\$\(|\$\{|<<<|[<>]\(|>\s*\/dev\/null(?![^\s;|&<>()])|>&[0-9-]|<&|&?>[>|&]?|<>?|\|\||&&|\|&?|[;&\n()]|[^\s\\'"`$<>|&;()]+|\S/g;
+  const token = /\\[\s\S]|'[^']*'|"|`|\$\(|\$\{|<<<|[<>]\(|>\s*\/dev\/null(?![^\s;|&<>()])|>&[0-9-]|<&|&?>[>|&]?|<>?|\|\||&&|\|&?|;;&?|[;&\n()]|[^\s\\'"`$<>|&;()]+|\S/g;
   let doubleQuoted = false;
-  let afterPipe = false;
+  let afterConnector = false;
   for (let match = token.exec(command); match; match = token.exec(command)) {
     const text = match[0];
     const end = token.lastIndex;
-    // A command may start on a line after the pipe.
-    const continuesPipe: boolean = afterPipe && text === '\n';
-    afterPipe = continuesPipe || (!doubleQuoted && (text === '|' || text === '|&'));
+    // A command may start on a line after the pipe, `&&` or `||`, and a function body after its name.
+    const continuesList: boolean = afterConnector && text === '\n';
+    afterConnector = continuesList || (!doubleQuoted && /^(?:\|&?|\|\||&&)$/.test(text));
+    const definesFunction: boolean = functionNext;
+    functionNext = definesFunction && text === '\n';
     if (text === '`' || text === '$(' || text === '${') {
       const last = text === '${' ? parameterEnd(command, match.index, doubleQuoted) : substitutionAt(command, match.index)?.end;
       if (last === undefined) {
@@ -1079,23 +1105,41 @@ function shellFlow(command: string): ShellFlow {
       scopeChanges.set(match.index, 'pipe');
       switchTo(end, { passesOn: false, outer: current.outer });
     } else if (text === '(') {
-      if (/^\(\s*\)/.test(command.slice(match.index))) separable = false;
-      scopeChanges.set(match.index, 'open');
-      open(end, ')');
+      const functionParentheses = /^\(\s*\)/.exec(command.slice(match.index));
+      if (functionParentheses) {
+        separable = false;
+        functionNext = true;
+        commandPosition = true;
+        token.lastIndex = match.index + functionParentheses[0].length;
+      } else if (!patternNext) {
+        scopeChanges.set(match.index, 'open');
+        open(end, ')');
+      }
     } else if (text === ')') {
       close(end, ')');
-    } else if (/^(?:;|&&?|\|\||\n)$/.test(text)) {
-      if (!continuesPipe) scopeChanges.set(match.index, text === '&' ? 'background' : 'end');
+    } else if (/^(?:;;&?|;|&&?|\|\||\n)$/.test(text)) {
+      if (text.startsWith(';;') && groups.at(-1)?.closer === 'esac') {
+        scopeChanges.set(match.index, 'next');
+        patternNext = true;
+      } else if (!continuesList) {
+        scopeChanges.set(match.index, text === '&' ? 'background' : text === '&&' ? 'and' : text === '||' ? 'or' : 'end');
+      }
       switchTo(end, { passesOn: false, outer: current.outer });
     } else if (commandPosition && !text.startsWith('<')) {
       if (text === 'exec' || text === 'function' || text === 'coproc') separable = false;
       if (Object.hasOwn(SHELL_GROUP_ENDS, text)) {
-        scopeChanges.set(match.index, 'open');
+        scopeChanges.set(match.index, definesFunction ? 'define' : 'open');
         open(end, SHELL_GROUP_ENDS[text]!);
+        patternNext = text === 'case';
         commandPosition = text === '{' || text === 'if' || text === 'while' || text === 'until';
       } else if (Object.values(SHELL_GROUP_ENDS).includes(text)) {
+        patternNext = false;
         close(end, text);
       } else {
+        const closer = groups.at(-1)?.closer;
+        if ((text === 'then' && closer === 'fi') || (text === 'do' && closer === 'done')) scopeChanges.set(match.index, 'branch');
+        else if (text === 'elif' && closer === 'fi') scopeChanges.set(match.index, 'next');
+        else if (text === 'else' && closer === 'fi') scopeChanges.set(match.index, 'else');
         commandPosition = SHELL_PREFIX_WORDS.has(text) || SHELL_ASSIGNMENT.test(text);
       }
     }
@@ -1126,6 +1170,7 @@ function shellFlow(command: string): ShellFlow {
  * `$PWD`, `$(pwd)`, the directories `git rev-parse` prints, environment
  * variables and variables the command itself assigns are expanded first, also with a default value (`${NAME:-word}`).
  * An assignment in a subshell, a pipeline or the background, or in front of a command, does not reach later commands.
+ * One in a branch, a loop, a function or after `&&` or `||` may not run, so the command is read again for each outcome.
  */
 function commandMentionsLeaderPath(
   cwd: string,
@@ -1133,6 +1178,31 @@ function commandMentionsLeaderPath(
   incomingTree?: string,
   outputIsShown = true,
   inherited: ReadonlyMap<string, string> = new Map([...Object.entries(process.env) as Array<[string, string]>, ['PWD', '.']]),
+): boolean {
+  const choices: Array<{ taken: number; count: number }> = [];
+  for (let run = 0; run < SHELL_BRANCH_LIMIT; run += 1) {
+    let next = 0;
+    const choose = (count: number): number => {
+      if (next === choices.length) choices.push({ taken: 0, count });
+      next += 1;
+      return choices[next - 1]!.taken;
+    };
+    if (shellRunMentionsLeaderPath(cwd, commandText, incomingTree, outputIsShown, inherited, choose)) return true;
+    while (choices.length > 0 && choices.at(-1)!.taken + 1 === choices.at(-1)!.count) choices.pop();
+    if (choices.length === 0) return false;
+    choices.at(-1)!.taken += 1;
+  }
+  return false;
+}
+
+/** commandMentionsLeaderPath for one run of the command. `choose` picks one of several possible outcomes of a branch. */
+function shellRunMentionsLeaderPath(
+  cwd: string,
+  commandText: string,
+  incomingTree: string | undefined,
+  outputIsShown: boolean,
+  inherited: ReadonlyMap<string, string>,
+  choose: (count: number) => number,
 ): boolean {
   const variables = new Map(inherited);
   const { command: splitCommand, documents } = splitShellText(commandText);
@@ -1154,7 +1224,11 @@ function commandMentionsLeaderPath(
   let optionArgumentNext = false;
   let position = 0;
   let flow = shellFlow(command);
-  const scopes: ShellScope[] = [{ entry: new Map(variables), commandStart: new Map(variables), piped: false }];
+  const newScope = (): ShellScope => {
+    const entry = new Map(variables);
+    return { entry, listStart: entry, commandStart: entry, piped: false, skipped: false, outcomes: [], inBranch: false, complete: false };
+  };
+  const scopes: ShellScope[] = [newScope()];
   // Assignments in front of the current command: the values they replaced, and what the command gets in its environment.
   const replacedValues = new Map<string, string | undefined>();
   const commandEnvironment = new Map<string, string>();
@@ -1162,23 +1236,65 @@ function commandMentionsLeaderPath(
     variables.clear();
     for (const [name, value] of saved) variables.set(name, value);
   };
+  const finishCommand = (scope: ShellScope): void => {
+    if (scope.piped || scope.skipped) restoreVariables(scope.commandStart);
+    if (scope.skipped) return;
+    scope.result = undefined;
+    if (scope.operator && !sameVariables(variables, scope.commandStart) && choose(2) === 1) {
+      // The command did not run, which tells the result of the one before it.
+      restoreVariables(scope.commandStart);
+      scope.result = scope.operator === 'and' ? 'failed' : 'ok';
+    }
+  };
+  const startCommand = (scope: ShellScope, operator?: 'and' | 'or'): void => {
+    scope.commandStart = new Map(variables);
+    if (!operator) {
+      scope.listStart = scope.commandStart;
+      scope.result = undefined;
+    }
+    scope.operator = operator;
+    scope.skipped = (operator === 'and' && scope.result === 'failed') || (operator === 'or' && scope.result === 'ok');
+    scope.piped = false;
+  };
+  const finishBranches = (scope: ShellScope): void => {
+    if (!scope.base) return;
+    const outcomes = [...scope.outcomes, ...(scope.inBranch ? [new Map(variables)] : []), ...(scope.complete ? [] : [scope.base])];
+    const different = outcomes.filter((outcome, index) => outcomes.findIndex(other => sameVariables(other, outcome)) === index);
+    if (different.length > 0) restoreVariables(different[different.length > 1 ? choose(different.length) : 0]!);
+  };
   const changeScope = (change: ShellScopeChange | undefined): void => {
+    if (!change) return;
     const scope = scopes.at(-1)!;
-    if (change === 'open') {
-      scopes.push({ entry: new Map(variables), commandStart: new Map(variables), piped: false });
-    } else if (change === 'close' || change === 'leave') {
-      if (scopes.length === 1) return;
-      scopes.pop();
-      if (change === 'leave') restoreVariables(scope.entry);
-      else if (scope.piped) restoreVariables(scope.commandStart);
-    } else if (change === 'pipe') {
+    if (change === 'open' || change === 'define') {
+      const opened = newScope();
+      if (change === 'define') Object.assign(opened, { base: opened.entry, inBranch: true });
+      scopes.push(opened);
+      return;
+    }
+    if (change === 'pipe') {
       restoreVariables(scope.commandStart);
       scope.piped = true;
-    } else if (change) {
-      if (scope.piped || change === 'background') restoreVariables(scope.commandStart);
-      scope.commandStart = new Map(variables);
-      scope.piped = false;
+      return;
     }
+    if ((change === 'close' || change === 'leave') && scopes.length === 1) return;
+    finishCommand(scope);
+    if (change === 'close' || change === 'leave') {
+      scopes.pop();
+      if (change === 'leave') restoreVariables(scope.entry);
+      else finishBranches(scope);
+      return;
+    }
+    if (change === 'background') restoreVariables(scope.listStart);
+    if (change === 'next' || change === 'else') {
+      if (scope.inBranch) scope.outcomes.push(new Map(variables));
+      if (scope.base) restoreVariables(scope.base);
+      scope.inBranch = change === 'else';
+    } else if (change === 'branch' || change === 'default') {
+      scope.base = new Map(variables);
+      scope.inBranch = true;
+    }
+    if (change === 'else' || change === 'default') scope.complete = true;
+    startCommand(scope, change === 'and' || change === 'or' ? change : undefined);
   };
   const printedTextIsData = (): boolean => outputIsShown && !flow.passesOn(position);
   const isShellCommandText = (): boolean => {
@@ -1287,8 +1403,8 @@ function commandMentionsLeaderPath(
     if (program === 'cat' && printedTextIsData()) return false;
     return documentNamesPath(body);
   };
-  const mentionsFile = (): boolean => opensPath || (mentionsPath && !(printedTextIsData() && stringOnlyCommand()))
-    || commandDocuments.some(documentMentionsPath);
+  const mentionsFile = (): boolean => !scopes.some(({ skipped }) => skipped)
+    && (opensPath || (mentionsPath && !(printedTextIsData() && stringOnlyCommand())) || commandDocuments.some(documentMentionsPath));
   const expansion = new RegExp(SHELL_EXPANSION, 'y');
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
@@ -1371,6 +1487,7 @@ function commandMentionsLeaderPath(
         commandEnvironment.clear();
         changeScope(flow.scopeChanges.get(index));
         commandDocuments = [];
+        opensPath = false;
         program = undefined;
         runner = undefined;
         runnerArgumentNext = false;
@@ -1395,7 +1512,7 @@ function commandMentionsLeaderPath(
       }
       continue;
     }
-    // A word such as `{` or `done` that opens or closes a group.
+    // A word such as `{`, `then` or `done` that opens, divides or closes a group.
     if (!started) changeScope(flow.scopeChanges.get(index));
     word += char;
     started = true;
@@ -4136,6 +4253,13 @@ export async function startMergeOrchestrator(
 
     async unregisterWorker(workerName: string): Promise<void> {
       if (!ownsService()) return;
+      // Receivers may already hold this publication, and nothing else records it. It blocks them only while the leader
+      // lacks a part of it that they have, so it is remembered without asking Git, also for a reset that comes later.
+      const pendingPublication = pendingFanOut.get(workerName);
+      for (const receiverName of Object.keys(pendingPublication?.receiverBases ?? {})) {
+        const { leaderSha, workerSha } = pendingPublication!;
+        rememberLostParts(receiverName, [leaderSha, workerSha], leaderSha);
+      }
       pendingFanOut.delete(workerName);
       for (const pending of pendingFanOut.values()) {
         if (pending.receiverBases) delete pending.receiverBases[workerName];

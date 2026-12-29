@@ -303,6 +303,43 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
   }, 30_000);
 
+  it.each(
+    (['before', 'after'] as const).flatMap(when => [false, true].map(restart => [when, restart] as const)),
+  )('does not replay a delivery whose sender is unregistered %s the leader drops it (restart: %s)', async (when, restart) => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    let handle = await start();
+    await handle.registerWorker(sender.name, base);
+    await handle.registerWorker(receiver.name, base);
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    const senderSha = await fixture.commitFile(sender.name, 'withdrawn.txt', 'withdrawn\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(senderSha)).toBe(0);
+    rmSync(hook, { force: true });
+    git(receiver.worktreePath, 'rebase', leaderBranch);
+    await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver\n');
+
+    if (when === 'before') await handle.unregisterWorker(sender.name);
+    git(repoRoot, 'checkout', leaderBranch);
+    git(repoRoot, 'reset', '--hard', base);
+    if (when === 'after') await handle.unregisterWorker(sender.name);
+    if (restart) {
+      await drain(handle);
+      handle = await start();
+      await handle.registerWorker(receiver.name, base);
+    }
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+
+    // Without the delivery its commits are published.
+    git(receiver.worktreePath, 'reset', '--hard', base);
+    const fresh = await fixture.commitFile(receiver.name, 'fresh.txt', 'fresh\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(fresh)).toBe(0);
+    expect(existsSync(join(repoRoot, 'withdrawn.txt'))).toBe(false);
+  }, 30_000);
+
   it('does not replay the kept commit of a rewritten publication after a restart', async () => {
     const { repoRoot, leaderBranch } = config;
     const [worker] = fixture.workers;
