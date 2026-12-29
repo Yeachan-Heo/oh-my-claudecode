@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -23,7 +24,15 @@ import {
   rollbackToCheckpoint,
   type CheckpointEntry,
 } from '../../src/features/checkpoint/index.js';
-import { AUTO_CHECKPOINT_FILTER_NOTICE, AUTO_CHECKPOINT_TIMEOUT_NOTICE, onPreTool, onTurn, saveWork, WORK_POINT_FAILED_NOTICE } from '../../scripts/lib/auto-checkpoint.mjs';
+import {
+  AUTO_CHECKPOINT_FILTER_NOTICE,
+  AUTO_CHECKPOINT_TIMEOUT_NOTICE,
+  onPreTool,
+  onTurn,
+  saveWork,
+  WORK_POINT_FAILED_BRIEF_NOTICE,
+  WORK_POINT_FAILED_NOTICE,
+} from '../../scripts/lib/auto-checkpoint.mjs';
 import { autoCheckpointsOn } from '../../scripts/lib/auto-checkpoint-switch.mjs';
 import { bashOnlyReads } from '../../scripts/lib/effect-guard.mjs';
 
@@ -595,6 +604,69 @@ exec '${realGit}' "$@"
       expect([count(third), count(other)]).toEqual([0, 1]);
       expect(await saveWork(inThird)).toBeUndefined();
       expect([count(third), count(other)]).toEqual([0, 1]);
+    });
+
+    it('tells the user of the filter of each repository, in the order the calls reach them', async () => {
+      const { call } = dirtyRepo();
+      const first = gitRepo();
+      const second = gitRepo();
+      git(first, ['config', 'filter.x.clean', 'cat']);
+      git(second, ['config', 'filter.x.clean', 'cat']);
+      // The program runs in `first` and the shell is in `second`: the call saves both, and the notice is the one of `first`.
+      expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: first }, cwd: second })).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+      // `second` was not told yet, so the next call in it says so; then both are told and stay silent.
+      expect(await saveWork({ ...call, cwd: second })).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+      expect(await saveWork({ ...call, cwd: second })).toBeUndefined();
+      expect(await saveWork({ ...call, cwd: first })).toBeUndefined();
+    });
+
+    it.skipIf(process.platform === 'win32')('gives a failure with little time left the short notice, and sets no pause', async () => {
+      const { dir, call } = dirtyRepo();
+      const other = gitRepo();
+      writeFileSync(join(other, 'a.txt'), 'other work\n');
+      const path = process.env.PATH ?? '';
+      const bin = tempDir('omc-auto-bin-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      // The program's repository takes 4.2 s of the 8 s limit and then saves, which leaves 3.8 s, under half of the limit. The filter search
+      // of the other one fails at once, so its failure gets the short notice and no pause. The test timeout is 30 s (vitest.config.ts).
+      writeFileSync(join(bin, 'git'), `#!/bin/sh
+case " $* " in
+  *" config --includes "*)
+    case "$(pwd -P)" in
+      '${realpathSync(dir)}') sleep 4.2 ;;
+      '${realpathSync(other)}') exit 2 ;;
+    esac ;;
+esac
+exec '${realGit}' "$@"
+`, { mode: 0o755 });
+      const count = (repo: string) => listCheckpoints(repo).filter((entry) => entry.label.startsWith('work ')).length;
+      vi.stubEnv('PATH', `${bin}:${path}`);
+      const notice = await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: dir }, cwd: other, timeoutMs: 8000 });
+      vi.stubEnv('PATH', path);
+
+      expect(notice).toContain(WORK_POINT_FAILED_BRIEF_NOTICE);
+      expect(notice).not.toContain('does not try again');
+      expect([count(dir), count(other)]).toEqual([1, 0]);
+      // No pause was set for `other`: its next call takes the point.
+      expect(await saveWork({ ...call, cwd: other })).toBeUndefined();
+      expect([count(dir), count(other)]).toEqual([1, 1]);
+    });
+
+    it.skipIf(process.platform === 'win32')('takes one work point for a repository the program names through a link to it', async () => {
+      const { dir, call } = dirtyRepo();
+      const link = join(tempDir('omc-auto-link-'), 'repo');
+      symlinkSync(dir, link);
+      const bin = tempDir('omc-auto-bin-');
+      const log = join(bin, 'filters.log');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      // Every filter search, one per directory of the call, appends a line to the log.
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" config --includes "*) echo x >> '${log}' ;; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+      vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+      expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: link } })).toBeUndefined();
+      vi.unstubAllEnvs();
+
+      expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(1);
+      expect(listCheckpoints(dir).filter((entry) => entry.label.startsWith('work '))).toHaveLength(1);
     });
 
     it('saves the session repository when the program runs outside git, where automatic points are off', async () => {
