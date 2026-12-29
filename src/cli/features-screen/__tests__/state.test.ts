@@ -1049,7 +1049,7 @@ describe('features screen: a bundle', () => {
     driver.press('a');
     expect(driver.state.pending.get('feature:sec-patterns')).toMatchObject({ to: 'on' });
     expect(driver.state.pending.get('feature:sec-patterns')?.bundle).toBeUndefined();
-    expect(driver.state.message).not.toContain('Took back');
+    expect(driver.state.message ?? '').not.toContain('Took back');
   });
 
   it('Space on a switch that depends turns it on, and the second press turns it off', () => {

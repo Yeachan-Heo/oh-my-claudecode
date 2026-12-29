@@ -386,7 +386,7 @@ describe('a tool group that the old OMC_DISABLE_TOOLS of the session names', () 
   it('gets no note for a tool group that the old OMC_DISABLE_TOOLS does not name', () => {
     writeUserEnv({ OMC_ENABLE_TOOLS: 'mem,hindsight' });
     const model = loadBundlePanelWith(depsWith({ CLAUDECODE: '1', OMC_DISABLE_TOOLS: 'hindsight' }));
-    expect(featureOf(model, 'tools-mem')).toMatchObject({ oldInSession: undefined });
+    expect(featureOf(model, 'tools-mem').oldInSession).toBeUndefined();
     expect(featureOf(model, 'tools-mem').note).toBeUndefined();
     expect(featureOf(model, 'tools-hindsight')).toMatchObject({ oldInSession: true });
   });
