@@ -718,7 +718,10 @@ function releaseGenericChild(child) {
 // that Worker or child, never in run.cjs's own process.env. Programs the hook starts inherit it (git and claude ignore it; a user's
 // `node` script uses it). A value the user set, NODE_COMPILE_CACHE or NODE_DISABLE_COMPILE_CACHE, is kept as it is. Node 20 ignores
 // the variable. Node creates the directory itself; when it cannot, the hook runs without a cache and nothing is printed.
+// Under the integrity check (warn or enforce) the cache is off for the hook even when the user set NODE_COMPILE_CACHE: the check reads
+// and hashes the source, while Node would run compiled code from the cache, which the check does not cover.
 function hookCompileCacheEnv(env = process.env) {
+  if (hookIntegrityMode(env) !== null) return { NODE_DISABLE_COMPILE_CACHE: '1' };
   if ('NODE_COMPILE_CACHE' in env || 'NODE_DISABLE_COMPILE_CACHE' in env) return {};
   const { homedir } = require('os');
   return { NODE_COMPILE_CACHE: join(homedir(), '.omc', 'compile-cache') };
@@ -1392,17 +1395,27 @@ function hookEventOf(pluginRoot, entryPath) {
   return null;
 }
 
+// The checker runs without the compile cache even when the user set one (this runs only under warn or enforce): it decides the integrity,
+// and a cache entry is compiled code that the check does not read.
 function gateVerdict(pluginRoot, entryPath) {
   const gate = spawnSync(process.execPath, [join(__dirname, 'lib', 'hook-integrity.mjs'), '--gate', pluginRoot, entryPath], {
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
+    env: { ...process.env, NODE_DISABLE_COMPILE_CACHE: '1' },
   });
   if (gate.status !== 0) return null;
   try { return JSON.parse(gate.stdout); } catch { return null; }
 }
 
+// The mode of the hook integrity check: 'warn', 'enforce', or null for any other value (the same rule as hookIntegrityMode in
+// scripts/lib/hook-integrity.mjs, which run.cjs cannot import: that module is ESM).
+function hookIntegrityMode(env = process.env) {
+  const value = String(env.OMC_HOOK_INTEGRITY ?? '').trim();
+  return value === 'warn' || value === 'enforce' ? value : null;
+}
+
 function hookIntegrityOutcome(entryPath) {
-  const mode = String(process.env.OMC_HOOK_INTEGRITY ?? '').trim();
-  if (mode !== 'warn' && mode !== 'enforce') return null;
+  const mode = hookIntegrityMode();
+  if (mode === null) return null;
   const pluginRoot = dirname(dirname(entryPath));
   const tampered = closureTampered(pluginRoot);
   const verdict = tampered
