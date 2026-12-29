@@ -366,7 +366,7 @@ const group: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [],
+      needs: [{ kind: 'feature', anyOf: ['notify'] }],
       docs: 'docs/REFERENCE.md',
     },
     {
@@ -1001,7 +1001,7 @@ const group: GroupFile = {
         { kind: 'writes-files', when: 'on', text: 'Identifiers and labels of chats and people the listener sees are saved to a file.' },
       ],
       surface: 'both',
-      needs: [],
+      needs: [{ kind: 'feature', anyOf: ['reply-enabled'] }],
       docs: 'docs/REFERENCE.md',
     },
     {

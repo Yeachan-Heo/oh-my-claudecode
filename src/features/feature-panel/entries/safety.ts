@@ -139,7 +139,10 @@ const group: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'program', anyOf: ['git'] }],
+      needs: [
+        { kind: 'program', anyOf: ['git'] },
+        { kind: 'feature', anyOf: ['auto-checkpoint'] },
+      ],
       docs: 'docs/HOOKS.md#git-guardrails-git-guardrailsmjs',
       hooks: ['git-guardrails'],
     },

@@ -158,7 +158,10 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'feature', anyOf: ['channel'] }],
+      needs: [
+        { kind: 'feature', anyOf: ['channel'] },
+        { kind: 'feature', anyOf: ['watch'] },
+      ],
       docs: 'docs/REFERENCE.md',
     },
     {

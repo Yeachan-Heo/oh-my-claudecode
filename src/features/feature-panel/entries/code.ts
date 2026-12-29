@@ -181,7 +181,7 @@ const file: GroupFile = {
       whenUnset: { state: 'off' },
       effects: [],
       surface: 'session',
-      needs: [],
+      needs: [{ kind: 'feature', anyOf: ['tools-edit'] }],
       docs: 'docs/HOOKS.md',
     },
     {

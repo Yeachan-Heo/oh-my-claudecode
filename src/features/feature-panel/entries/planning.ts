@@ -266,6 +266,7 @@ const file: GroupFile = {
       needs: [
         { kind: 'config', file: 'omc-config', path: 'notifications.followThrough.ownerId' },
         { kind: 'config', file: 'omc-config', path: 'notifications.followThrough.sources' },
+        { kind: 'feature', anyOf: ['reply-enabled'] },
       ],
       docs: 'skills/follow-through/SKILL.md',
     },

@@ -123,7 +123,7 @@ const features: FeatureEntry[] = [
       },
     ],
     surface: 'both',
-    needs: [],
+    needs: [{ kind: 'feature', anyOf: ['notify'] }],
     docs: 'docs/REFERENCE.md',
   },
   {

@@ -71,7 +71,7 @@ const file: GroupFile = {
         },
       ],
       surface: 'cli',
-      needs: [],
+      needs: [{ kind: 'config', file: 'omc-jsonc', path: 'finalize.commands' }],
       docs: 'docs/REFERENCE.md#omc-ci-evidence',
     },
     {

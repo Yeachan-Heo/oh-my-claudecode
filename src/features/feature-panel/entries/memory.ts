@@ -286,7 +286,10 @@ const memory: GroupFile = {
         },
       ],
       surface: 'cli',
-      needs: [{ kind: 'program', anyOf: ['git'] }],
+      needs: [
+        { kind: 'program', anyOf: ['git'] },
+        { kind: 'feature', anyOf: ['wishlist'] },
+      ],
       docs: 'docs/FEATURES.md',
     },
     {
