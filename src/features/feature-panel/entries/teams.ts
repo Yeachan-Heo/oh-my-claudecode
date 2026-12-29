@@ -572,6 +572,18 @@ const features: FeatureEntry[] = [
     docs: 'docs/HOOKS.md',
   },
   {
+    id: 'agent-reminder',
+    group: 'teams',
+    title: 'Agent for wide searches',
+    summary: 'Shows once per session, after more than ten searches, that a wider search can go to an agent.',
+    switch: { kind: 'env', env: 'OMC_AGENT_REMINDER', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
     id: 'herdr-bridge',
     group: 'teams',
     title: 'Herdr status bridge',

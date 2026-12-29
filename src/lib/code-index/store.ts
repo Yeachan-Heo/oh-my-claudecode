@@ -18,8 +18,14 @@ CREATE TABLE IF NOT EXISTS files (
   path TEXT PRIMARY KEY,
   sha256 TEXT NOT NULL,
   mtime_ms REAL NOT NULL,
-  size INTEGER NOT NULL,
-  lang TEXT
+  size INTEGER NOT NULL
+);
+-- A file whose parse child died. It has no rows but this one until its content changes.
+CREATE TABLE IF NOT EXISTS skipped_files (
+  path TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL,
+  mtime_ms REAL NOT NULL,
+  size INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS chunks (
   id INTEGER PRIMARY KEY,
@@ -104,7 +110,16 @@ export interface FileState {
 }
 
 export function fileStates(db: Database): Map<string, FileState> {
-  const rows = db.prepare('SELECT path, sha256, mtime_ms AS mtimeMs, size FROM files').all() as Array<
+  return statesOf(db, 'files');
+}
+
+/** The files whose parse child died, with the state they had when they were skipped. */
+export function skippedFileStates(db: Database): Map<string, FileState> {
+  return statesOf(db, 'skipped_files');
+}
+
+function statesOf(db: Database, table: 'files' | 'skipped_files'): Map<string, FileState> {
+  const rows = db.prepare(`SELECT path, sha256, mtime_ms AS mtimeMs, size FROM ${table}`).all() as Array<
     FileState & { path: string }
   >;
   return new Map(rows.map((row) => [row.path, { mtimeMs: row.mtimeMs, size: row.size, sha256: row.sha256 }]));
@@ -113,6 +128,8 @@ export function fileStates(db: Database): Map<string, FileState> {
 const DELETE_CHUNKS = 'DELETE FROM chunks WHERE path = ?';
 const DELETE_REFS = 'DELETE FROM refs WHERE path = ?';
 const DELETE_DOC_REFS = 'DELETE FROM doc_refs WHERE path = ?';
+const DELETE_FILE = 'DELETE FROM files WHERE path = ?';
+const DELETE_SKIPPED = 'DELETE FROM skipped_files WHERE path = ?';
 
 /**
  * Stores parsed files. A file whose sha256 did not change only gets its stat; a changed file replaces its rows.
@@ -121,8 +138,9 @@ const DELETE_DOC_REFS = 'DELETE FROM doc_refs WHERE path = ?';
 export function applyParsed(db: Database, files: ParsedFile[]): void {
   const states = fileStates(db);
   const upsertFile = db.prepare(
-    'INSERT INTO files (path, sha256, mtime_ms, size, lang) VALUES (?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, mtime_ms = excluded.mtime_ms, size = excluded.size, lang = excluded.lang',
+    'INSERT INTO files (path, sha256, mtime_ms, size) VALUES (?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, mtime_ms = excluded.mtime_ms, size = excluded.size',
   );
+  const deleteSkipped = db.prepare(DELETE_SKIPPED);
   const touchFile = db.prepare('UPDATE files SET mtime_ms = ?, size = ? WHERE path = ?');
   const insertChunk = db.prepare(
     'INSERT INTO chunks (path, kind, start_line, end_line, name, signature, parent, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -143,7 +161,8 @@ export function applyParsed(db: Database, files: ParsedFile[]): void {
       deleteChunks.run(file.path);
       deleteRefs.run(file.path);
       deleteDocRefs.run(file.path);
-      upsertFile.run(file.path, file.sha256, file.mtimeMs, file.size, file.lang);
+      deleteSkipped.run(file.path);
+      upsertFile.run(file.path, file.sha256, file.mtimeMs, file.size);
       for (const def of file.defs) {
         insertChunk.run(
           file.path,
@@ -166,17 +185,56 @@ export function applyParsed(db: Database, files: ParsedFile[]): void {
   apply(files);
 }
 
-/** Drops the rows of files that are gone from the repository or from the index scope. */
+/** A file whose parse child died, with the content it had: the content decides when it is parsed again. */
+export interface SkippedFile {
+  path: string;
+  sha256: string;
+  mtimeMs: number;
+  size: number;
+}
+
+/** Drops the rows of files that are gone from the repository or from the index scope, skipped ones included. */
 export function removeFiles(db: Database, paths: string[]): void {
   const remove = db.transaction((batch: string[]) => {
     for (const path of batch) {
-      db.prepare(DELETE_CHUNKS).run(path);
-      db.prepare(DELETE_REFS).run(path);
-      db.prepare(DELETE_DOC_REFS).run(path);
-      db.prepare('DELETE FROM files WHERE path = ?').run(path);
+      dropRows(db, path);
+      db.prepare(DELETE_SKIPPED).run(path);
     }
   });
   remove(paths);
+}
+
+/**
+ * Records files whose parse child died. Their rows are dropped, so a changed file does not keep answering with its old
+ * definitions, and each is stored as skipped with the content it had.
+ */
+export function markSkipped(db: Database, files: SkippedFile[]): void {
+  const upsertSkipped = db.prepare(
+    'INSERT INTO skipped_files (path, sha256, mtime_ms, size) VALUES (?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, mtime_ms = excluded.mtime_ms, size = excluded.size',
+  );
+  const mark = db.transaction((batch: SkippedFile[]) => {
+    for (const file of batch) {
+      dropRows(db, file.path);
+      upsertSkipped.run(file.path, file.sha256, file.mtimeMs, file.size);
+    }
+  });
+  mark(files);
+}
+
+/** Stores the stat of skipped files whose content did not change, so they are not stat-ed as changed again. */
+export function touchSkipped(db: Database, files: SkippedFile[]): void {
+  const touch = db.prepare('UPDATE skipped_files SET mtime_ms = ?, size = ? WHERE path = ?');
+  const apply = db.transaction((batch: SkippedFile[]) => {
+    for (const file of batch) touch.run(file.mtimeMs, file.size, file.path);
+  });
+  apply(files);
+}
+
+function dropRows(db: Database, path: string): void {
+  db.prepare(DELETE_CHUNKS).run(path);
+  db.prepare(DELETE_REFS).run(path);
+  db.prepare(DELETE_DOC_REFS).run(path);
+  db.prepare(DELETE_FILE).run(path);
 }
 
 /** A definition or a text window. name, signature and parent are null for a window. */

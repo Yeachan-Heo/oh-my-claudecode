@@ -24,10 +24,27 @@ function fail(text: string): CodeToolResult {
   return { content: [{ type: 'text', text }], isError: true };
 }
 
-/** The answer capped to OUTPUT_MAX_BYTES with the frame included. A string is sent as it is; anything else as JSON. */
-function answer(tool: string, payload: unknown): CodeToolResult {
+/** Paths of skipped files that the note names; the note says how many there are in all. */
+const SKIPPED_NOTE_PATHS = 5;
+
+/** One sentence: how many files the refresh skipped because the parser crashed on them or ran too long, and some of their paths. */
+function skippedNote(skipped: string[]): string {
+  const count = skipped.length;
+  const shown = skipped.slice(0, SKIPPED_NOTE_PATHS).join(', ');
+  const more = count > SKIPPED_NOTE_PATHS ? `, and ${count - SKIPPED_NOTE_PATHS} more` : '';
+  return count === 1
+    ? `1 file was skipped because the parser crashed on it or ran past its time limit: ${shown}.`
+    : `${count} files were skipped because the parser crashed on them or ran past its time limit: ${shown}${more}.`;
+}
+
+/**
+ * The answer capped to OUTPUT_MAX_BYTES with the frame included. A string is sent as it is; anything else as JSON. Files the
+ * refresh skipped add their note as the first line, inside the frame, since their paths are untrusted too.
+ */
+function answer(tool: string, payload: unknown, skipped: string[]): CodeToolResult {
   const meta = { tool, source: 'code-index' };
-  const text = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
+  const body = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
+  const text = skipped.length === 0 ? body : `${skippedNote(skipped)}\n${body}`;
   const overhead = Buffer.byteLength(frameUntrusted('', meta));
   return { content: [{ type: 'text', text: frameUntrusted(capToolText(text, OUTPUT_MAX_BYTES - overhead), meta) }] };
 }
@@ -57,10 +74,10 @@ function defineCodeTool<S extends z.ZodRawShape>(spec: ToolSpec<S>) {
       if (refusal !== undefined) return fail(refusal);
       try {
         const root = validateWorkingDirectory();
-        await refreshCodeIndex(root);
+        const refreshed = await refreshCodeIndex(root);
         const db = openCodeIndex(root);
         try {
-          return answer(spec.name, await spec.run(parsed.data, root, db));
+          return answer(spec.name, await spec.run(parsed.data, root, db), refreshed.skipped);
         } finally {
           db.close();
         }
