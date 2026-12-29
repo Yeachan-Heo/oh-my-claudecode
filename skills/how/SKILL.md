@@ -1,6 +1,6 @@
 ---
 name: how
-description: "Explain how X works, read-only; for onboarding or before changing unfamiliar code."
+description: "Explain how a subsystem, module or flow works with a code walkthrough, read-only; for onboarding or before changing unfamiliar code."
 aliases: []
 metadata:
   credits:
@@ -10,6 +10,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # How
@@ -56,6 +58,6 @@ gap instead of substituting a lead-written answer.
 - Every behavioral claim cites code the explanation subagent read this session;
   an uncited claim is labeled a guess.
 - The walkthrough explains the code as it is, not as it should be; design
-  critique belongs to `why` and `review`.
+  critique belongs to `why` (load it through `skill-router`) and `review`.
 - Size the depth to the ask: a routing question gets one paragraph plus the
   relevant slice, not the full walkthrough.

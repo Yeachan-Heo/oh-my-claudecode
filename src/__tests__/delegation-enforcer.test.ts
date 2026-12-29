@@ -237,24 +237,35 @@ describe('delegation-enforcer', () => {
 
       // Ungated in 5.0.0: remember/verify/debug are suggested for every user.
       it.each(['remember', 'verify', 'debug'])(
-        'adds Skill guidance for the %s skill regardless of USER_TYPE',
+        'adds invocation guidance for the %s skill regardless of USER_TYPE',
         (skillName) => {
           delete process.env.USER_TYPE;
           clearSkillsCache();
           const thrown = thrownFor(`oh-my-claudecode:${skillName}`);
           expect(thrown).toBeDefined();
-          expect(thrown!.message).toContain(`Skill(skill="oh-my-claudecode:${skillName}")`);
+          if (skillName === 'remember') {
+            expect(thrown!.message).toContain('skill-router');
+            expect(thrown!.message).toContain('--load remember');
+            expect(thrown!.message).not.toContain('Skill(skill="oh-my-claudecode:remember")');
+          } else {
+            expect(thrown!.message).toContain(`Skill(skill="oh-my-claudecode:${skillName}")`);
+          }
         },
       );
 
       it.each(['remember', 'verify', 'debug'])(
-        'adds Skill guidance for the %s skill when USER_TYPE=ant',
+        'adds invocation guidance for the %s skill when USER_TYPE=ant',
         (hiddenSkill) => {
           process.env.USER_TYPE = 'ant';
           clearSkillsCache();
           const thrown = thrownFor(`oh-my-claudecode:${hiddenSkill}`);
           expect(thrown).toBeDefined();
-          expect(thrown!.message).toContain(`Skill(skill="oh-my-claudecode:${hiddenSkill}")`);
+          if (hiddenSkill === 'remember') {
+            expect(thrown!.message).toContain('skill-router');
+            expect(thrown!.message).toContain('--load remember');
+          } else {
+            expect(thrown!.message).toContain(`Skill(skill="oh-my-claudecode:${hiddenSkill}")`);
+          }
         },
       );
 
@@ -264,14 +275,15 @@ describe('delegation-enforcer', () => {
         const visible = thrownFor('oh-my-claudecode:ai-slop-cleaner');
         const ungated = thrownFor('oh-my-claudecode:remember');
         expect(visible!.message).toContain('Skill(skill="oh-my-claudecode:ai-slop-cleaner")');
-        expect(ungated!.message).toContain('Skill(skill="oh-my-claudecode:remember")');
+        expect(ungated!.message).toContain('--load remember');
       });
 
       it('case-folds identifiers before visibility and resolution (Windows/macOS semantics, issue #3667)', () => {
         delete process.env.USER_TYPE;
         clearSkillsCache();
         const ungatedMixedCase = thrownFor('oh-my-claudecode:Remember');
-        expect(ungatedMixedCase!.message).toContain('Skill(skill="oh-my-claudecode:remember")');
+        expect(ungatedMixedCase!.message).toContain('--load remember');
+        expect(ungatedMixedCase!.message).not.toContain('Skill(skill="oh-my-claudecode:remember")');
 
         const visibleMixedCase = thrownFor('oh-my-claudecode:Plan');
         expect(visibleMixedCase!.message).toContain('Skill(skill="oh-my-claudecode:omc-plan")');
@@ -282,7 +294,8 @@ describe('delegation-enforcer', () => {
         process.env.USER_TYPE = 'ant';
         clearSkillsCache();
         const hiddenMixedCase = thrownFor('oh-my-claudecode:Remember');
-        expect(hiddenMixedCase!.message).toContain('Skill(skill="oh-my-claudecode:remember")');
+        expect(hiddenMixedCase!.message).toContain('--load remember');
+        expect(hiddenMixedCase!.message).not.toContain('Skill(skill="oh-my-claudecode:remember")');
         const omcPrefix = thrownFor('OMC:ai-slop-cleaner');
         expect(omcPrefix!.message).toContain('Skill(skill="oh-my-claudecode:ai-slop-cleaner")');
       });

@@ -2625,10 +2625,13 @@ const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
   'shell-options.mjs',
   'shell-parse.mjs',
   'shell-wrappers.mjs',
+  'skill-state-gates.mjs',
+  'skill-states.mjs',
   'state-lock.mjs',
   'state-root.mjs',
   'tdd-guard.mjs',
   'transcript-reader.mjs',
+  'utf8-bom.mjs',
   'windows-search.mjs',
 ] as const;
 

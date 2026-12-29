@@ -1,6 +1,6 @@
 ---
 name: technical-writing
-description: "Write docs, RFCs, readmes, PR descriptions, commit messages: outcome first. --unslop for AI prose."
+description: "Write or edit documentation, docs, READMEs, RFCs, PR descriptions or commit messages: outcome first. --unslop for AI prose."
 aliases: []
 metadata:
   credits:
@@ -11,6 +11,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Technical Writing
@@ -98,11 +100,11 @@ One document, one mode. Don't mix modes; split and link instead.
 - **Commit message**: subject says what changed in one line ≤72 chars; body
   says why, and the constraint that made the change necessary.
 - **PR description**: claim, evidence (before/after), reversibility — the
-  `pr` skill owns the full template.
+  `pr` skill (load it through `skill-router`) owns the full template.
 - **README**: what it is, who it is for, the shortest working example, then
   everything else.
 - **RFC/design doc**: problem, constraints, options considered with why the
-  losers lost (feeds from `architect`), decision, migration.
+  losers lost (load `architect` through `skill-router`), decision, migration.
 
 ## Rules
 
@@ -110,4 +112,4 @@ One document, one mode. Don't mix modes; split and link instead.
   these patterns.
 - Every claim carries its evidence or its label in the same sentence.
 - Delete more than you add; the reader's time is the budget
-  (`principles` skill, Minimize reader load).
+  (`principles` skill via `skill-router`, Minimize reader load).

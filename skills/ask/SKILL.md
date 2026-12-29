@@ -1,6 +1,8 @@
 ---
 name: ask
-description: "Process-first advisor routing: ask Claude, Codex, Gemini, Grok, Cursor, Muse, Antigravity."
+description: "Process-first advisor routing: ask another AI model (Claude, Codex, Gemini, Grok, Cursor, Muse, Antigravity) for advice or a second opinion."
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Ask

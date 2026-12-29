@@ -3154,7 +3154,13 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
       const output = runTask(`oh-my-claudecode:${skill}`, 'Task', {}, { USER_TYPE: '' });
       expect(output.continue).toBe(true);
       expect((output.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
-      expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${skill}")`);
+      if (skill === 'remember') {
+        expect(denyReason(output)).toContain('skill-router');
+        expect(denyReason(output)).toContain('--load remember');
+        expect(denyReason(output)).not.toContain('Skill(skill="oh-my-claudecode:remember")');
+      } else {
+        expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${skill}")`);
+      }
     },
   );
 
@@ -3165,7 +3171,12 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
       const hookOutput = output.hookSpecificOutput as Record<string, unknown>;
 
       expect(hookOutput.permissionDecision).toBe('deny');
-      expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${hiddenSkill}")`);
+      if (hiddenSkill === 'remember') {
+        expect(denyReason(output)).toContain('--load remember');
+        expect(denyReason(output)).not.toContain('Skill(skill="oh-my-claudecode:remember")');
+      } else {
+        expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${hiddenSkill}")`);
+      }
     },
   );
 
@@ -3217,7 +3228,6 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
       ['oh-my-claudecode:Plan', 'oh-my-claudecode:omc-plan'],
       ['oh-my-claudecode:AI-Slop-Cleaner', 'oh-my-claudecode:ai-slop-cleaner'],
       ['oh-my-claudecode:Cancel-Ralph', 'oh-my-claudecode:cancel'],
-      ['oh-my-claudecode:PSM', 'oh-my-claudecode:project-session-manager'],
     ])('denies mixed-case %s with the canonical namespaced identifier %s', (input, expected) => {
       const output = runTask(input, 'Task', {}, { USER_TYPE: '' });
       const hookOutput = output.hookSpecificOutput as Record<string, unknown>;
@@ -3225,12 +3235,26 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
       expect(denyReason(output)).toContain(`Skill(skill="${expected}")`);
     });
 
+    it('denies mixed-case oh-my-claudecode:PSM through skill-router', () => {
+      const output = runTask('oh-my-claudecode:PSM', 'Task', {}, { USER_TYPE: '' });
+      const hookOutput = output.hookSpecificOutput as Record<string, unknown>;
+      expect(hookOutput.permissionDecision).toBe('deny');
+      expect(denyReason(output)).toContain('--load project-session-manager');
+      expect(denyReason(output)).toContain('skill-router');
+      expect(denyReason(output)).not.toContain('Skill(skill="oh-my-claudecode:project-session-manager")');
+    });
+
     it.each(['Remember', 'VERIFY', 'Debug'])(
       'denies the mixed-case visible %s skill for a non-ant user',
       (skill) => {
         const output = runTask(`oh-my-claudecode:${skill}`, 'Task', {}, { USER_TYPE: '' });
         expect((output.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
-        expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${skill.toLowerCase()}")`);
+        if (skill.toLowerCase() === 'remember') {
+          expect(denyReason(output)).toContain('--load remember');
+          expect(denyReason(output)).not.toContain('Skill(skill="oh-my-claudecode:remember")');
+        } else {
+          expect(denyReason(output)).toContain(`Skill(skill="oh-my-claudecode:${skill.toLowerCase()}")`);
+        }
       },
     );
 
@@ -3241,7 +3265,8 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
       expect((omcUpper.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
       expect(denyReason(omcUpper)).toContain('Skill(skill="oh-my-claudecode:ai-slop-cleaner")');
       expect((fullUpper.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
-      expect(denyReason(fullUpper)).toContain('Skill(skill="oh-my-claudecode:remember")');
+      expect(denyReason(fullUpper)).toContain('--load remember');
+      expect(denyReason(fullUpper)).not.toContain('Skill(skill="oh-my-claudecode:remember")');
     });
 
     it('applies case folding before explicit-model and force-inherit routing', () => {
@@ -3265,7 +3290,7 @@ describe('pre-tool-enforcer skill vs agent namespace guard (issue #3667)', () =>
         { USER_TYPE: '', OMC_ROUTING_FORCE_INHERIT: 'true' },
       );
       expect((forceInheritRemember.hookSpecificOutput as Record<string, unknown>).permissionDecision).toBe('deny');
-      expect(denyReason(forceInheritRemember)).toContain('Skill(skill="oh-my-claudecode:remember")');
+      expect(denyReason(forceInheritRemember)).toContain('--load remember');
     });
   });
   describe('native/session-defined bare agent boundary (issue #3667 P1)', () => {

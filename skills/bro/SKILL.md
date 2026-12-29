@@ -1,6 +1,6 @@
 ---
 name: bro
-description: "Restate the last technical message in plain language, keeping every fact. For 'say it plainly'."
+description: "Restate or simplify the last technical message or explanation in plain English or simple words, keeping every fact and detail. For 'say it plainly'."
 aliases: []
 metadata:
   credits:
@@ -10,6 +10,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Bro

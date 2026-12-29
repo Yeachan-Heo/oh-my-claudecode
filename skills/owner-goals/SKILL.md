@@ -72,7 +72,7 @@ Write the map, names, asks, rules and titles in the language of the owner's prom
    `--carried-before` run keeps their status and takes the `--since` minute. The result is `.omc/owner-goals/owner-goals.json`.
 
 4. Rules are never stored automatically. The save writes `rules-suggested.md`. Take the lines one at a time: for each line the owner
-   approves, save it with the remember skill (the owner's corrections first). A rule the owner rejects is recorded with
+   approves, load the `remember` skill through `skill-router` and save it (the owner's corrections first). A rule the owner rejects is recorded with
    `--dismiss-rule ID`; the save drops it everywhere, including from `rules-suggested.md`:
 
    ```bash

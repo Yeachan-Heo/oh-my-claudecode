@@ -11,11 +11,13 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Babysit
 
-> **Deprecated.** This skill is removed in the next major release; see [docs/MIGRATION.md](../../docs/MIGRATION.md). Use the replacements instead: `fix-ci` for red checks, `get-pr-comments` for review threads, `fix-merge-conflicts` for conflicts, and `stacked-delivery` for queued stacks. The observation and verdict code stays in `src/features/watch-pr`.
+> **Deprecated.** This skill is removed in the next major release; see [docs/MIGRATION.md](../../docs/MIGRATION.md). Load the replacements through `skill-router`: `fix-ci` for red checks, `get-pr-comments` for review threads, `fix-merge-conflicts` for conflicts, and `stacked-delivery` for queued stacks. The observation and verdict code stays in `src/features/watch-pr`.
 
 Move the requested PR or stack toward merge-readiness using complete, identity-pinned observations. A clear verdict is readiness, not permission to merge or evidence that the change was verified.
 
@@ -88,9 +90,9 @@ Exit codes are 0 for clear or allMerged, 1 for invalid input, 2 for conflicts, 3
 
 Verify the exact repository, PR, base, head branch, and SHA before any mutation. Pass that identity to each fix lane. Use one fix lane at a time and wait for its result before accepting another observation.
 
-- CI blocker. Use `fix-ci` to classify real, flaky, or environmental failures and run the relevant checks.
-- Review blocker. Use `get-pr-comments` on the explicit repository and PR. Triage each in-scope thread, then `execute` makes the fixes. Dismiss non-issues with a concrete reason. Reply in a thread or resolve it only when the PR owner authorizes it. Approval does not resolve threads.
-- Conflict. Use `fix-merge-conflicts` in its no-rebase mode on an owned checkout. Resolve through a merge commit only. Report to the owner if the branch is not yours.
+- CI blocker. Load `fix-ci` through `skill-router` and use it to classify real, flaky, or environmental failures and run the relevant checks.
+- Review blocker. Load `get-pr-comments` through `skill-router` and use it on the explicit repository and PR. Triage each in-scope thread, then `execute` makes the fixes. Dismiss non-issues with a concrete reason. Reply in a thread or resolve it only when the PR owner authorizes it. Approval does not resolve threads.
+- Conflict. Load `fix-merge-conflicts` through `skill-router` and use it in its no-rebase mode on an owned checkout. Resolve through a merge commit only. Report to the owner if the branch is not yours.
 - Waiting. Report the missing gate and return control for the next authorized external observation. Do not self-approve or start a watcher other than the opt-in `omc pr-watch`.
 - Clear. Report merge-readiness and stop. The user retains the merge decision.
 

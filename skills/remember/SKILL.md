@@ -1,6 +1,8 @@
 ---
 name: remember
 description: "Route knowledge to auto memory, project memory, notepad, CLAUDE.md, or durable docs."
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Remember
@@ -44,7 +46,7 @@ Promote durable, reusable knowledge into the right memory surface instead of lea
   with a quote of the user's words, otherwise `agent` or `inferred`), set
   `metadata.expires` for dated state, and set `metadata.lastVerified` when
   you checked the note against the repository or system. For a repeated
-  user correction, record the `count` field as described in `correct`.
+  user correction, record the `count` field as described in `correct` (load it through `skill-router`).
   The `metadata.*` fields and `count` are a convention for the note; the agent
   that reads the note follows it, and no OMC code reads these fields.
 - Do not store failures that are environment-dependent, such as a missing binary or absent credentials. They describe the machine at that moment, not the project.

@@ -10,6 +10,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Create a formal verification skill
@@ -55,7 +57,7 @@ Run the exact check on the current implementation or its explicitly mapped model
 
 For each counterexample, translate the trace into steps using the code's function and state names. Replay those steps against the real implementation. If a step cannot occur, correct the abstraction and explain the modeling error. If every step can occur, report the product bug and its harm before changing the model. Do not weaken a promise to make current code pass. Product fixes require a separate task.
 
-After the safe prerequisite checks above, invoke the canonical [`statechart`](../statechart/SKILL.md) skill to interpret every TLA+ result, including successful checks. Refer to `statechart` by name in generated skills and follow its installed instructions within that boundary. Copy no machine-specific statechart commands, options, or script paths into generated skills or helpers.
+After the safe prerequisite checks above, invoke the canonical [`statechart`](../statechart/SKILL.md) skill through `skill-router` to interpret every TLA+ result, including successful checks. Refer to `statechart` by name in generated skills and follow its installed instructions within that boundary. Copy no machine-specific statechart commands, options, or script paths into generated skills or helpers.
 
 ## 4. Write the rerunnable project skill
 
@@ -67,7 +69,7 @@ Include frontmatter with the property name and when to use the check. From this 
 - The exact repo-specific run command, prerequisites, expected pass criteria, and retained evidence location.
 - Counterexample replay instructions and how to distinguish a modeling error from a product bug.
 - The actual-code breaking change used to validate detection, how to restore it safely, and the baseline result after restoration.
-- When to use `maintain-formal-verification-skill` and when the synchronization commit can advance.
+- When to use `maintain-formal-verification-skill` (load it through `skill-router`) and when the synchronization commit can advance.
 
 For generated-input fallback checks, state the tested cases, seed, and limits. They never earn `formally-verified` merely because they pass.
 
@@ -83,4 +85,4 @@ Use the locked ledger writer. Import `appendLedgerEntry` and `defaultLedgerPath`
 
 Record `formally-verified` only for a green formal rerun within the declared scope after the detection check. Record `verifier-failed` with a real counterexample and `verifier-blocked` for an unmet prerequisite. Generated-input testing can earn `unit-test-verified` when its actual-code tests ran, not a formal verdict. No positive row conceals an unresolved finding.
 
-Tell the user what was checked, why the tool fits, the bounds and assumptions, the result in plain words, the reproduction and rerun command, and what remains outside coverage. A loaded skill or a unit test of its instructions proves only the loaded contract. It does not prove a generated formal check ran or detected an actual-code break. Hand later drift to `maintain-formal-verification-skill`.
+Tell the user what was checked, why the tool fits, the bounds and assumptions, the result in plain words, the reproduction and rerun command, and what remains outside coverage. A loaded skill or a unit test of its instructions proves only the loaded contract. It does not prove a generated formal check ran or detected an actual-code break. Load `maintain-formal-verification-skill` through `skill-router` and hand later drift to it.

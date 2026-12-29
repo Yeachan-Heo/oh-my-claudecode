@@ -1,10 +1,12 @@
 ---
 name: mem-search
-description: "Answer a question about an earlier session of this project: a decision, command or error."
+description: "Search earlier sessions or past conversations of this project to answer a question about a decision, command or error."
 argument-hint: "<what to find in past sessions>"
 context: fork
 background: false
 allowed-tools: mcp__plugin_oh-my-claudecode_t__session_search
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Mem Search

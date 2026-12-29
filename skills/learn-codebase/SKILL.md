@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 # Learn Codebase
 
-Learn the codebase by reading EVERY text source file in full, however many there are. The goal is an understanding you can build on for the rest of the session. This skill reads sources; `deepinit` writes the AGENTS.md hierarchy and does not read them.
+Learn the codebase by reading EVERY text source file in full, however many there are. The goal is an understanding you can build on for the rest of the session. This skill reads sources; `deepinit` (load it through `skill-router`) writes the AGENTS.md hierarchy and does not read them.
 
 ## Procedure
 

@@ -1,0 +1,63 @@
+# On-demand skill catalog
+
+Generated from `skills/*/SKILL.md` frontmatter entries with `omc-on-demand: true`. Do not edit by hand; the skill-router tests compare this file with the frontmatter.
+
+- `accounts` — Manage the provider account pool: list, status, pin, auto, reset or next; inspect active accounts.
+- `architect` — Shape types and modules before cross-boundary code; for a large or contested design use arena.
+- `arena` — Run parallel candidates on one brief, then synthesize one artifact. Explicit opt-in only.
+- `ask` — Process-first advisor routing: ask another AI model (Claude, Codex, Gemini, Grok, Cursor, Muse, Antigravity) for advice or a second opinion.
+- `babysit` — Watch one repo/PR, fix reported blockers, stop at merge-readiness. Never merges or force-pushes.
+- `benchmark-checklist` — Vet a benchmark or performance measurement before running, reporting or acting on it: claim, threshold, repeats, limiter.
+- `blast-radius` — Find what real code a change could break beyond the diff: pinned deps, timing, format consumers.
+- `bro` — Restate or simplify the last technical message or explanation in plain English or simple words, keeping every fact and detail. For 'say it plainly'.
+- `configure-notifications` — Configure notification integrations (Telegram, Discord, Slack) via natural language
+- `correct` — Eliminate recurring agent mistakes: architecture first, then types, lint, tests, prose.
+- `create-formal-verification-skill` — Create a project-local formal check for one high-risk code promise that catches actual code breaks.
+- `create-verification-skill` — Generate the project's verify skill and feature map from executed commands, real user journeys.
+- `deepinit` — Deep codebase initialization with hierarchical AGENTS.md documentation
+- `diagram` — Show control flow as tree, Mermaid diagram, flowchart or diff. Skip it when prose already answers the question
+- `external-context` — Invoke parallel document-specialist agents for external web searches and documentation lookup
+- `figure-it-out` — Design a bespoke playbook for a task no bundled skill fits. For recurring unusual task shapes.
+- `fix-ci` — Use when CI is red or PR checks fail: read logs, classify, fix real ones, rerun to green.
+- `fix-merge-conflicts` — Resolve merge conflicts non-interactively, keeping both intents; never force-pushes.
+- `get-pr-comments` — Use before addressing PR review comments: fetch and triage threads, fix/dismiss/ask each.
+- `graph` — Deterministic orchestration graph runtime: declarative DAG pipelines, journal crash recovery.
+- `hillclimb` — Sustained single-metric improvement loop, measured before and after. Not for one-off fixes.
+- `how` — Explain how a subsystem, module or flow works with a code walkthrough, read-only; for onboarding or before changing unfamiliar code.
+- `hud` — Configure the status bar HUD (statusline layout, presets, display elements)
+- `in-your-own-words` — Restate the user's goal, problem and success check in your own words. Honor explicit requests.
+- `interrogate` — Adversarial review of a design or the working-tree diff, with real runs; reports, no fixes.
+- `ketchup` — Read-only catch-up since the last real message: open human decisions. For 'catch me up'.
+- `ketchup-video` — Catch up like /ketchup, as a short subtitled slide video. Use for /ketchup-video.
+- `maintain-formal-verification-skill` — Re-sync formal checks after promise changes: replay, update bindings, report bugs, blocked checks.
+- `maintain-verification-skill` — Keep the verification skill and feature map live; split drift, regressions, blocked checks.
+- `mem-search` — Search earlier sessions or past conversations of this project to answer a question about a decision, command or error.
+- `models` — Set model routing per role (team.roleRouting): provider, tier, effort; check panel diversity.
+- `omc-doctor` — Diagnose and fix oh-my-claudecode installation issues
+- `omc-setup` — Install or refresh oh-my-claudecode for plugin, npm, or local-dev setups.
+- `personal-mode` — Draft or update an opt-in working-style profile from transcripts; cross-project needs a grant.
+- `pr` — Draft a PR body or description from OMC paper trail: proof visual, reversibility, glossary.
+- `principles` — Twenty-four engineering principles and design guidelines for design, debugging, or delegation briefs.
+- `project-session-manager` — Worktree-first dev environment manager for issues, PRs, and features with optional tmux sessions
+- `recall` — Reconstruct working context from artifacts after a break, crash or lost session, then name the next action. Use to resume where you left off.
+- `reflect` — Mine the session transcript for durable lessons; propose skill edits or new skills via skillify.
+- `reframe` — Teach the expert words for what the user builds, then rewrite their description. For 'name this'.
+- `release` — Release assistant: caches repo release rules in .omc/RELEASE_RULE.md, then guides release.
+- `remember` — Route knowledge to auto memory, project memory, notepad, CLAUDE.md, or durable docs.
+- `sdd` — Spec-Driven Development: interview, spec, plan, test-first. `/sdd full` runs 6 phases.
+- `self-improve` — Autonomous evolutionary code improvement engine with tournament selection
+- `sharpen` — Aim a vague task at its real target: name consumer, observable change, done-check, non-goals.
+- `show-me-your-work` — Append-only decision trail for long or autonomous work: one TSV row per non-obvious decision.
+- `skill` — Manage local skills - list, add, remove, search, edit, setup wizard
+- `skillify` — Turn a repeatable workflow from the current session into a reusable OMC skill draft
+- `stacked-delivery` — Deliver dependent changes as a stack of linked pull requests (PRs); receipts bound to base/head SHA; human lands bottom-up.
+- `statechart` — Check a TLA+ model and draw its state graph, or inspect a Lean theorem. Use for /statechart.
+- `task-list` — Show, edit, export or import the task list.
+- `teach` — Explain to a learner what, how and why at their level, smallest complete explanation first.
+- `technical-writing` — Write or edit documentation, docs, READMEs, RFCs, PR descriptions or commit messages: outcome first. --unslop for AI prose.
+- `trace` — Hunt down a bug, failure or surprising result to its root cause with competing hypotheses; evidence-driven tracing in team mode.
+- `typescript-best-practices` — TypeScript type discipline: schema-first boundaries, derived types, exhaustive unions.
+- `undo` — Show agent changes since a checkpoint; restore chosen files, or the whole tree after confirmation
+- `visual-verdict` — Structured visual QA verdict for screenshot-to-reference comparisons
+- `what-did-i-get-done` — Summarize my commits over a period, grouped by theme. For standups and 'what did I get done'.
+- `why` — Explain why code is this way, from evidence and git history. For 'why was this built this way'.

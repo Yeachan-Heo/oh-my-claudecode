@@ -2,6 +2,8 @@
 name: self-improve
 description: Autonomous evolutionary code improvement engine with tournament selection
 level: 4
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Self-Improvement Orchestrator

@@ -1,6 +1,6 @@
 ---
 name: stacked-delivery
-description: "Deliver dependent changes as a PR stack; receipts bound to base/head SHA; human lands bottom-up."
+description: "Deliver dependent changes as a stack of linked pull requests (PRs); receipts bound to base/head SHA; human lands bottom-up."
 aliases: []
 metadata:
   credits:
@@ -10,6 +10,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Stacked delivery

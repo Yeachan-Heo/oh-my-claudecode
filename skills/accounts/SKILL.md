@@ -1,8 +1,10 @@
 ---
 name: accounts
-description: Provider account pool
+description: "Manage the provider account pool: list, status, pin, auto, reset or next; inspect active accounts."
 argument-hint: "[list | status | pin <id> [--strict] | auto | reset <id> | next]"
 level: 2
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Accounts Skill

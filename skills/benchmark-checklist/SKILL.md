@@ -1,6 +1,6 @@
 ---
 name: benchmark-checklist
-description: "Vet a measurement before running, reporting or acting on it: claim, threshold, repeats, limiter."
+description: "Vet a benchmark or performance measurement before running, reporting or acting on it: claim, threshold, repeats, limiter."
 aliases: []
 metadata:
   credits:
@@ -10,6 +10,8 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Benchmark checklist
