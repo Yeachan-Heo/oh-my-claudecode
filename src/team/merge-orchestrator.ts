@@ -516,7 +516,10 @@ const TEST_FILE_OPERATORS = new Set([
 ]);
 
 // Words that can stand before the program of a simple command.
-const SHELL_PREFIX_WORDS = new Set(['!', '{', 'if', 'then', 'elif', 'else', 'while', 'until', 'do']);
+const SHELL_PREFIX_WORDS = new Set([
+  '!', '{', 'if', 'then', 'elif', 'else', 'while', 'until', 'do', 'command', 'builtin', 'exec', 'env',
+]);
+const SHELL_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 
 type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'filter-command' | 'merge-driver' | 'default-key-command';
 
@@ -627,7 +630,7 @@ function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: 
       if (leaderPath) opensPath = true;
       inputRedirection = false;
     } else if (program === undefined) {
-      if (!SHELL_PREFIX_WORDS.has(word)) program = word;
+      if (!SHELL_PREFIX_WORDS.has(word) && !SHELL_ASSIGNMENT.test(word)) program = word;
     } else if ((program === 'test' || program === '[') && TEST_FILE_OPERATORS.has(word)) {
       testFileOperator = true;
     }
@@ -2738,7 +2741,9 @@ export async function startMergeOrchestrator(
           : entry.lastObservedSha === tips.workerSha;
         promoteBase = workerContainsTip && baseIsOlder;
       } catch {
-        promoteBase = false;
+        // Retiring the publication with the older base would let a later poll merge it again after a leader reset.
+        // Only a base whose commit is gone cannot be read later either.
+        if (!entry.baseSha || !isMissingObject(entry.baseSha)) return 'worker-base-unknown';
       }
       if (promoteBase) setWorkerBase(entry, tips.workerSha);
     }

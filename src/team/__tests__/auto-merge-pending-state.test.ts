@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { git, useMergeFixture } from './helpers/merge-fixture.js';
+import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 import { atomicWriteJson } from '../fs-utils.js';
 
 describe('auto-merge pending receiver bases', () => {
@@ -201,7 +201,10 @@ describe('auto-merge pending checkout confirmation', () => {
     expect(cleared.pendingFanOut?.workers?.[sender.name]?.checkoutRequired).toBe(false);
   });
 
-  it('promotes an older fan-out base to the confirmed publication tip before retiring it', async () => {
+  it.skipIf(process.platform === 'win32').each([
+    ['at once', false],
+    ['after an unreadable confirmation', true],
+  ])('promotes an older fan-out base to the confirmed publication tip before retiring it: %s', async (_name, unreadable) => {
     const { repoRoot, leaderBranch } = config;
     const [sender, receiver] = fixture.workers;
     const handle = await start();
@@ -224,7 +227,8 @@ describe('auto-merge pending checkout confirmation', () => {
     // Newer receiver work conflicts with the sender publication while confirmation runs.
     const newer = await fixture.commitFile(receiver.name, 'sender.txt', 'newer receiver work\n');
     git(repoRoot, 'checkout', leaderBranch);
-    await handle.pollOnce();
+    if (unreadable) await withFailingGit(repoRoot, `merge-base --is-ancestor -- ${receiverSha} ${newer}`, () => handle.pollOnce());
+    else await handle.pollOnce();
     expect(fixture.getBranchSha(receiver.branch)).toBe(newer);
     expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict', worker: receiver.name }));
 

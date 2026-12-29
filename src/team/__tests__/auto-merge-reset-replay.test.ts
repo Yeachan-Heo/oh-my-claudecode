@@ -1,8 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { git, useMergeFixture } from './helpers/merge-fixture.js';
+import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 import { atomicWriteJson } from '../fs-utils.js';
 
 describe('auto-merge reset after a receiver publication', () => {
@@ -419,28 +418,6 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(await drain(restarted)).toEqual({ unmerged: [] });
   });
 
-  /** Runs `action` while every Git command that starts with these arguments fails like an unreadable repository. */
-  async function withFailingGit(prefix: string, action: () => Promise<void>): Promise<void> {
-    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
-    const shimDir = join(config.repoRoot, '..', 'failing-git');
-    const failed = join(shimDir, 'failed');
-    mkdirSync(shimDir);
-    writeFileSync(join(shimDir, 'git'), [
-      '#!/bin/sh',
-      `case "$*" in ${prefix.replace(/ /g, '\\ ')}*) : > '${failed}'; echo 'simulated read failure' >&2; exit 128;; esac`,
-      `exec '${realGit}' "$@"`,
-      '',
-    ].join('\n'), { mode: 0o755 });
-    const originalPath = process.env.PATH ?? '';
-    vi.stubEnv('PATH', `${shimDir}:${originalPath}`);
-    try {
-      await action();
-    } finally {
-      vi.stubEnv('PATH', originalPath);
-    }
-    expect(existsSync(failed)).toBe(true);
-  }
-
   it.skipIf(process.platform === 'win32').each([
     'no command', 'merge-base --is-ancestor', 'rev-parse refs/heads/',
   ])('publishes newer sender work after a restart with a pending publication when registration cannot run: %s', async (failing) => {
@@ -461,7 +438,7 @@ describe('auto-merge reset after a receiver publication', () => {
 
     const restarted = await start();
     const register = () => restarted.registerWorker(sender.name, base);
-    await (failing === 'no command' ? register() : withFailingGit(failing, register));
+    await (failing === 'no command' ? register() : withFailingGit(config.repoRoot, failing, register));
     await restarted.registerWorker(receiver.name);
     rmSync(hook, { force: true });
     for (let poll = 0; poll < 5; poll += 1) await restarted.pollOnce();
@@ -478,7 +455,7 @@ describe('auto-merge reset after a receiver publication', () => {
     const after = await fixture.commitFile(receiver.name, 'after-replacement.txt', 'replacement work\n');
 
     const restarted = await start();
-    await withFailingGit(`merge-base -- ${after} ${leader2}`, async () => {
+    await withFailingGit(config.repoRoot, `merge-base -- ${after} ${leader2}`, async () => {
       await restarted.registerWorker(receiver.name, base);
       await restarted.registerWorker(fixture.workers[0].name);
     });

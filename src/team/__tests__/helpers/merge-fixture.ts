@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, vi } from 'vitest';
+import { afterEach, beforeEach, vi, expect } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createGitFixture, orchestratorEventLogPath, readEventLog, type GitFixture } from './git-fixture.js';
 import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../../merge-orchestrator.js';
@@ -89,4 +89,26 @@ export function useMergeFixture(options: { objectFormat?: 'sha1' | 'sha256'; wor
     get config() { return config; },
     start, drain, ancestryStatus, events, commit, leaderPolicy, installGitHook,
   };
+}
+
+/** Runs `action` while every Git command that starts with these arguments fails like an unreadable repository. */
+export async function withFailingGit(repoRoot: string, prefix: string, action: () => Promise<void>): Promise<void> {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+  const shimDir = join(repoRoot, '..', 'failing-git');
+  const failed = join(shimDir, 'failed');
+  mkdirSync(shimDir);
+  writeFileSync(join(shimDir, 'git'), [
+    '#!/bin/sh',
+    `case "$*" in ${prefix.replace(/ /g, '\\ ')}*) : > '${failed}'; echo 'simulated read failure' >&2; exit 128;; esac`,
+    `exec '${realGit}' "$@"`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const originalPath = process.env.PATH ?? '';
+  vi.stubEnv('PATH', `${shimDir}:${originalPath}`);
+  try {
+    await action();
+  } finally {
+    vi.stubEnv('PATH', originalPath);
+  }
+  expect(existsSync(failed)).toBe(true);
 }
