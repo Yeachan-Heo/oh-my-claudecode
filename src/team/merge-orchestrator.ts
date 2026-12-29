@@ -865,10 +865,11 @@ export async function startMergeOrchestrator(
       // replace that record so another owner validates the adopted rewrite instead of the old retirement.
       // Saved rebase evidence stays until its rewrite is settled: a later read can be incomplete or see
       // a leader reset that drops proof the target was removed. Only the incomplete record this owner
-      // wrote for the same rebase can be replaced once the files are readable again.
+      // wrote for the same rebase, or an unobserved one that now has a readable target, can be replaced.
       const replaceRetired = !saved
         || saved.kind === 'merge'
-        || (earlier?.incomplete === true && saved === earlier.evidence);
+        || (earlier?.incomplete === true && saved === earlier.evidence)
+        || (!saved.observed && evidence.observed === true && saved.originalSha === originalSha);
       if (replaceRetired) {
         const fence = saved?.kind === 'merge'
           ? { originalSha: saved.originalSha, ontoSha: saved.ontoSha }
@@ -1408,6 +1409,20 @@ export async function startMergeOrchestrator(
               if (OBJECT_SHA.test(candidateOnto) && originalSha === tips.workerSha) {
                 onto = candidateOnto;
                 other.rebase.onto = candidateOnto;
+                const saved = other.retiredBase ?? other.rebase.evidence;
+                const fence = saved?.kind === 'merge'
+                  ? { originalSha: saved.originalSha, ontoSha: saved.ontoSha }
+                  : saved?.mergeRetired;
+                if (pendingBase) {
+                  const observed: RetiredBaseEvidence = {
+                    baseSha: pendingBase, originalSha: tips.workerSha, ontoSha: candidateOnto, kind: 'rebase',
+                    observed: true, target: candidateOnto,
+                    ...(fence ? { mergeRetired: fence } : {}),
+                  };
+                  other.retiredBase = observed;
+                  other.rebase.evidence = observed;
+                  if (config.instanceId) persistState();
+                }
               }
             } catch {
               // A failed or incomplete rebase may not have written both files.
