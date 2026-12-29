@@ -4613,13 +4613,30 @@ function agentDisallowedTools(subagentType) {
   return line.split(',').map((name) => name.trim()).filter(Boolean);
 }
 
-// The planOutput.directory copy target (src/config/plan-output.ts): the first omc config file that sets a non-blank value wins. A value
-// that getPlanOutputDirectory rejects (absolute, `~`, or with `..`) gives no root. The root is the real path of the directory, and it is a
-// root only when it lies strictly inside the project: a link that leads out of the project, or the project itself, gives none.
+// planOutput.directory as the config loader (src/config/loader.ts) merges the files: the project layer overrides the user
+// layer. A planOutput section that is not an object replaces the whole section, and the first layer that sets directory
+// decides its value even when it is blank or not a string. A lower layer's value then never applies.
+function effectivePlanOutputDirectory(cwd) {
+  for (const path of omcJsoncFiles(cwd)) {
+    const config = readJsoncObject(path);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
+    if (!Object.hasOwn(config, 'planOutput')) continue;
+    const planOutput = config.planOutput;
+    if (planOutput === null || typeof planOutput !== 'object' || Array.isArray(planOutput)) return undefined;
+    if (!Object.hasOwn(planOutput, 'directory')) continue;
+    return planOutput.directory;
+  }
+  return undefined;
+}
+
+// The planOutput.directory copy target (src/config/plan-output.ts): a value that is not text or that getPlanOutputDirectory
+// rejects (absolute, `~`, or with `..`) gives no root. The root is the real path of the directory, and it is a root only when
+// it lies strictly inside the project: a link that leads out of the project, or the project itself, gives none.
 function planOutputRoots(cwd) {
-  const value = omcJsoncFiles(cwd).map((path) => readJsoncObject(path)?.planOutput?.directory)
-    .find((candidate) => typeof candidate === 'string' && candidate.trim() !== '')?.trim();
-  if (value === undefined || value.includes('..') || value.startsWith('~') || isAbsolute(value)) return [];
+  const raw = effectivePlanOutputDirectory(cwd);
+  if (typeof raw !== 'string') return [];
+  const value = raw.trim();
+  if (value === '' || value.includes('..') || value.startsWith('~') || isAbsolute(value)) return [];
   const project = walkKernelPath(cwd, cwd);
   const real = walkKernelPath(resolve(cwd, value), cwd);
   return project !== null && real !== null && insideRoot(real, project) ? [real] : [];
