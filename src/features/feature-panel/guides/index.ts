@@ -2,6 +2,7 @@ import type { GuideFile } from '../types.js';
 import { guide as browser2 } from './browser-2.js';
 import { guide as code1 } from './code-1.js';
 import { guide as code2 } from './code-2.js';
+import { guide as cost1 } from './cost-1.js';
 import { guide as git1 } from './git-1.js';
 import { guide as longRunning1 } from './long-running-1.js';
 import { guide as memory1 } from './memory-1.js';
@@ -26,6 +27,7 @@ export const guides: readonly GuideFile[] = [
   browser2,
   code1,
   code2,
+  cost1,
   git1,
   longRunning1,
   memory1,
