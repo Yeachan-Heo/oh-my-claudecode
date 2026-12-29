@@ -61,6 +61,25 @@ export function targetWithTag(targets, tag) {
 }
 
 /**
+ * The ids of the page targets that the pages in `roots` opened (their popups, and the popups of those), among `targets`, by the
+ * openerId each target reports. The roots themselves are not in the result.
+ */
+export function popupsOf(targets, roots) {
+  const found = [];
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const opener = queue.shift();
+    for (const target of targets) {
+      if (target.openerId !== opener || target.type !== 'page') continue;
+      if (roots.includes(target.targetId) || found.includes(target.targetId)) continue;
+      found.push(target.targetId);
+      queue.push(target.targetId);
+    }
+  }
+  return found;
+}
+
+/**
  * Runs window.open on the page of the window `targetId`, as a user gesture, so the page it opens joins that window. The new page
  * gets the about:blank URL with `tag` as its fragment, which is how the caller finds it. Rejects when the script fails.
  */

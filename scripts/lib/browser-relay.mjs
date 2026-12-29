@@ -4,20 +4,24 @@
  * client and the server, in order, as newline-delimited JSON. Two results change, and nothing else does:
  *   - new_page without isolatedContext opens its page in the session's window (openTabInWindow). The page is found in
  *     Target.getTargets by its tag and recorded in `sessionWindow.tabs`, then its number is read from list_pages and
- *     navigate_page moves it to the URL. When the number is not found, or the new_page is cancelled, the marked page is closed;
- *     a new_page that failed goes to the server unchanged.
+ *     navigate_page moves it to the URL, keeping the request's _meta. When the number is not found, or the new_page is cancelled,
+ *     the marked page is closed.
+ *   - When the window cannot be used, the new_page goes to the server unchanged. The page the server opens is recorded in
+ *     `sessionWindow.tabs` only when it is the one new page of that call (recordFallbackPage).
+ *   - A window that was closed by someone else is opened again, and that is reported on stderr.
  *   - list_pages names the pages this session opened.
- * While a new_page is being opened, tools/call messages from the client wait behind it. Everything else passes at once.
+ * While a new_page is being opened, tools/call messages from the client wait behind it. A waiting call the client cancelled is
+ * dropped, and so is a waiting new_page once the client's input has ended. Everything else passes at once.
  * Answers to the relay's own requests never reach the client.
  */
 import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { closeTarget, listTargets, openTabInWindow, targetWithTag } from './browser-window.mjs';
+import { closeTarget, listTargets, openSessionWindow, openTabInWindow, targetWithTag } from './browser-window.mjs';
 
 const OWN_ID_PREFIX = 'omc-relay:';
-// How long the page of window.open is looked for in Target.getTargets.
+// A wait for the browser (the target of window.open, or the tag in list_pages) ends only after LIST_MISS_LIMIT answers and
+// TARGET_WAIT_MS, both: see patienceOver.
 const TARGET_WAIT_MS = 5_000;
-// list_pages is asked again after PAGE_POLL_MS when its answer has no tag. After LIST_MISS_LIMIT such answers the search ends.
 const PAGE_POLL_MS = 250;
 const LIST_MISS_LIMIT = 5;
 
@@ -74,6 +78,9 @@ function pageWithTag(result, tag) {
 // A pause that ends early when the signal aborts; the caller looks at the signal itself.
 const pause = (ms, signal) => sleep(ms, undefined, { signal }).catch(() => {});
 
+// A wait ends when `answers` answers have come and TARGET_WAIT_MS has passed since `startedAt`, both.
+const patienceOver = (answers, startedAt) => answers >= LIST_MISS_LIMIT && Date.now() - startedAt >= TARGET_WAIT_MS;
+
 // A tools/call that asks for a new page in this session's window.
 function isOpenable(message) {
   const args = message.params?.arguments ?? {};
@@ -106,6 +113,8 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
   let inputEnded = false;
   let serverInputEnded = false;
   let clientGone = false;
+  // Work that settles after the answers (recordFallbackPage); the drain waits for it.
+  const background = new Set();
 
   // A write to a server that has exited fails; the exit ends the session, so the failure is not reported here.
   server.stdin.on('error', () => {});
@@ -160,22 +169,42 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     }
   };
 
-  // The target of the page that window.open made, or null when no target with the tag shows within TARGET_WAIT_MS.
+  // The ids of the page targets of the browser now, or null when they cannot be listed.
+  const pageIds = async () => {
+    try {
+      return new Set((await listTargets(sessionWindow.wsUrl)).filter((target) => target.type === 'page').map((target) => target.targetId));
+    } catch {
+      return null;
+    }
+  };
+
+  // The session window is opened again when its page is gone, as when the user closed it. The new window is reported on stderr.
+  const ensureWindow = async () => {
+    const targets = await listTargets(sessionWindow.wsUrl);
+    if (targets.some((target) => target.targetId === sessionWindow.targetId)) return;
+    console.error('omc-browser: the window of this session was closed; opening a new window for this session');
+    sessionWindow.targetId = await openSessionWindow(sessionWindow.wsUrl);
+  };
+
+  // The target of the page that window.open made, or null when no target with the tag shows in time (see patienceOver).
   const waitForTab = async (tag, signal) => {
-    const deadline = Date.now() + TARGET_WAIT_MS;
+    const startedAt = Date.now();
+    let answers = 0;
     while (!signal.aborted) {
       const targetId = targetWithTag(await listTargets(sessionWindow.wsUrl), tag);
+      answers += 1;
       if (targetId !== null) return targetId;
-      if (Date.now() >= deadline) break;
+      if (patienceOver(answers, startedAt)) break;
       await pause(PAGE_POLL_MS, signal);
     }
     return null;
   };
 
   // The page number of the tagged page in list_pages, or null. The search ends with null when the page closes, when list_pages
-  // fails (an error answer or an isError result, which throws), when LIST_MISS_LIMIT answers do not show the tag, or when the
-  // signal aborts. A long answer of the server is waited for; only the count of answers limits the search.
+  // fails (an error answer or an isError result, which throws), when the tag is missing from LIST_MISS_LIMIT answers and
+  // TARGET_WAIT_MS has passed (see patienceOver), or when the signal aborts. A long answer of the server is waited for.
   const findPage = async (tag, targetId, signal) => {
+    const startedAt = Date.now();
     let misses = 0;
     while (!signal.aborted) {
       const targets = await listTargets(sessionWindow.wsUrl);
@@ -185,19 +214,28 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       const pageId = pageWithTag(result, tag);
       if (pageId !== null) return pageId;
       misses += 1;
-      if (misses >= LIST_MISS_LIMIT) return null;
+      if (patienceOver(misses, startedAt)) return null;
       await pause(PAGE_POLL_MS, signal);
     }
     return null;
   };
 
-  // Opens the new_page in the session's window and moves that page to the URL. A new_page that failed goes on to the server
-  // unchanged. A cancelled or ended one is not sent, and its page is closed.
+  // The new_page goes to the server unchanged. Its answer is recorded by fromServer, which then calls recordFallbackPage.
+  const passOn = async (line, message, signal) => {
+    const before = await pageIds();
+    if (signal.aborted) return;
+    clientPending.set(keyOf(message.id), { fallback: before });
+    toServer(line);
+  };
+
+  // Opens the new_page in the session's window and moves that page to the URL. A new_page that cannot use the window goes on
+  // unchanged (passOn). A cancelled or ended one is not sent, and its page is closed.
   const openPage = async (line, message, signal) => {
     const args = message.params.arguments;
     const tag = randomBytes(8).toString('hex');
     let targetId = null;
     try {
+      await ensureWindow();
       await openTabInWindow(sessionWindow.wsUrl, sessionWindow.targetId, tag);
       targetId = await waitForTab(tag, signal);
     } catch {
@@ -208,7 +246,7 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       return;
     }
     if (targetId === null) {
-      toServer(line);
+      await passOn(line, message, signal);
       return;
     }
     sessionWindow.tabs.push(targetId);
@@ -224,7 +262,8 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     }
     if (pageId === null) {
       await closeTab(targetId);
-      toServer(line);
+      if (signal.aborted) return;
+      await passOn(line, message, signal);
       return;
     }
     openedPages.push(pageId);
@@ -233,8 +272,27 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       jsonrpc: '2.0',
       id: message.id,
       method: 'tools/call',
-      params: { name: 'navigate_page', arguments: { type: 'url', url: args.url, pageId, timeout: args.timeout } },
+      params: {
+        name: 'navigate_page',
+        arguments: { type: 'url', url: args.url, pageId, timeout: args.timeout },
+        ...(message.params._meta === undefined ? {} : { _meta: message.params._meta }),
+      },
     }));
+  };
+
+  // The page that a fallback new_page opened is this session's only when exactly one page appeared between the listing before the
+  // request and the listing after its successful answer. With two or more new pages, or none, nothing is recorded and the page
+  // stays open.
+  const recordFallbackPage = (before) => {
+    if (before === null) return;
+    const job = (async () => {
+      const after = await pageIds();
+      if (after === null) return;
+      const fresh = [...after].filter((targetId) => !before.has(targetId));
+      if (fresh.length === 1) sessionWindow.tabs.push(fresh[0]);
+    })();
+    background.add(job);
+    job.finally(() => background.delete(job));
   };
 
   const idle = () => opening === null && waiting.length === 0;
@@ -260,16 +318,17 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     if (inputEnded) finishServerInput();
   };
 
-  // A tools/call that is not waiting: a new_page is opened in the background, anything else goes to the server now.
+  // A tools/call that is not waiting: a new_page is opened in the background, anything else goes to the server now. A call the
+  // client cancelled while it waited is dropped, and so is a new_page that waited after the client's input ended: nobody reads it.
   const dispatch = (line, message) => {
-    const wasCancelled = cancelled.delete(keyOf(message.id));
+    if (cancelled.delete(keyOf(message.id))) return;
     if (serverClosed) return;
     if (!isOpenable(message)) {
       if (message.params?.name === 'list_pages') clientPending.set(keyOf(message.id), {});
       toServer(line);
       return;
     }
-    if (wasCancelled) return;
+    if (inputEnded) return;
     const controller = new AbortController();
     opening = { key: keyOf(message.id), controller };
     openPage(line, message, controller.signal)
@@ -330,6 +389,11 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       return;
     }
     clientPending.delete(id);
+    if ('fallback' in pending) {
+      toClient(line);
+      if (message.result !== undefined && !message.result.isError) recordFallbackPage(pending.fallback);
+      return;
+    }
     if (message.result === undefined || message.result.isError) {
       toClient(line);
       return;
@@ -352,7 +416,7 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       serverClosed = true;
       for (const settle of ownPending.values()) settle({ error: { message: 'the server exited' } });
       ownPending.clear();
-      whenIdle().then(resolveDrained);
+      whenIdle().then(() => Promise.all(background)).then(() => resolveDrained());
     });
   });
 

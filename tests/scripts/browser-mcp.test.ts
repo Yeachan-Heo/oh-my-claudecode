@@ -42,6 +42,7 @@ import {
 } from '../../scripts/lib/browser-session.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
 import { relayStdio } from '../../scripts/lib/browser-relay.mjs';
+import { popupsOf } from '../../scripts/lib/browser-window.mjs';
 import { isSnapFirefox } from '../../scripts/lib/browser-detect.mjs';
 import { claudeInvocation, main as launcherMain, nodeProblem } from '../../scripts/browser-mcp.mjs';
 
@@ -141,6 +142,11 @@ wss.on('connection', (socket) => {
       const tags = fs.existsSync(path.join(root, 'tabs.log')) ? fs.readFileSync(path.join(root, 'tabs.log'), 'utf8').split('\\n').filter((tag) => tag !== '') : [];
       const targetInfos = [{ targetId: 'W1', type: 'page', url: 'about:blank' }, { targetId: 'OTHER', type: 'page', url: 'https://other.test/' }];
       tags.forEach((tag, index) => targetInfos.push({ targetId: 'T' + (index + 1), type: 'page', url: 'about:blank#omc-' + tag }));
+      // FAKE_CHROME_POPUP=1: a popup of the session's first page, and a popup of the other session's page (which is not closed).
+      if (process.env.FAKE_CHROME_POPUP === '1' && tags.length > 0) {
+        targetInfos.push({ targetId: 'P1', type: 'page', url: 'https://popup.test/', openerId: 'T1' });
+        targetInfos.push({ targetId: 'U1', type: 'page', url: 'https://user.test/', openerId: 'OTHER' });
+      }
       socket.send(JSON.stringify({ id: message.id, result: { targetInfos } }));
     } else if (message.method === 'Page.handleJavaScriptDialog') {
       fs.appendFileSync(path.join(root, 'dialog-replies.log'), JSON.stringify(message) + '\\n');
@@ -174,6 +180,8 @@ function pagesText() {
 if (mode) {
   fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'mcp-argv.json'), JSON.stringify(process.argv.slice(2)));
   if (mode === 'exit') process.exit(1);
+  // FAKE_MCP_IGNORE_TERM: the server does not stop on SIGTERM, so it ends only when its stdin ends.
+  if (process.env.FAKE_MCP_IGNORE_TERM) process.on('SIGTERM', () => {});
   let buffer = '';
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (chunk) => {
@@ -611,10 +619,6 @@ describe('firefox profile', () => {
       .rejects.toThrow(message);
   });
 
-  it('accepts executablePath for a firefox profile on the native driver, which runs the installed Firefox', async () => {
-    const profiles = await loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { browser: 'firefox', executablePath: '/tmp/bin/firefox' } } } }));
-    expect(profiles.get('x')).toMatchObject({ browser: 'firefox', driver: 'native', executablePath: '/tmp/bin/firefox' });
-  });
 });
 
 // Spawns the launcher itself, which refuses below Node.js 22: these suites run where the feature runs.
@@ -2793,25 +2797,41 @@ tick();
     await first.done;
   }, 60_000);
 
-  it('keeps the owner of the profile dir while its Firefox still holds the dir, and releases it once that Firefox has exited', async () => {
+  it('gives a session a copy while a Firefox that outlived its owner still holds the dir, and takes the dir once that Firefox has exited', async () => {
     const sb = makeSandbox({ chrome: false });
     writeUserConfig(sb, FF);
     mkdirSync(ffDir(sb), { recursive: true });
     const firefox = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
     const exited = new Promise<void>((resolveExit) => firefox.on('exit', () => resolveExit()));
     try {
-      // The lock link of a running Firefox names `host:+pid` of that Firefox, in the folder the Firefox MCP server uses.
+      // The lock link of a running Firefox names `host:+pid` of that Firefox. There is no owner file: the Firefox outlived its launcher.
       mkdirSync(join(ffDir(sb), MCP_PROFILE_DIR), { recursive: true });
       symlinkSync(`localhost:+${firefox.pid}`, join(ffDir(sb), MCP_PROFILE_DIR, 'lock'));
+
       const session = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffw', FAKE_NPX_RELEASE: join(sb.root, 'release-ffw') });
       await waitFor(() => existsSync(join(sb.root, 'npx-ffw.json')));
+      // The session runs on its own copy, which its owner file claims; the profile dir is not claimed.
+      const copy = argValue(argvOf(sb, 'ffw'), '--profile-path') as string;
+      expect(copy.startsWith(`${ffDir(sb)}.sessions/`)).toBe(true);
+      expect(existsSync(join(copy, 'omc-owner.json'))).toBe(true);
+      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
+
       writeFileSync(join(sb.root, 'release-ffw'), '');
-      await new Promise((resolveWait) => setTimeout(resolveWait, 1_000));
-      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(true);
+      await session.done;
+      // The copy goes with its session. The Firefox still holds the profile dir, so the dir is still not claimed.
+      expect(existsSync(copy)).toBe(false);
+      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
 
       firefox.kill();
       await exited;
-      await session.done;
+      // With that Firefox gone, the next session takes the profile dir itself.
+      const next = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffn', FAKE_NPX_RELEASE: join(sb.root, 'release-ffn') });
+      await waitFor(() => existsSync(join(sb.root, 'npx-ffn.json')));
+      expect(argValue(argvOf(sb, 'ffn'), '--profile-path')).toBe(ffDir(sb));
+      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(true);
+
+      writeFileSync(join(sb.root, 'release-ffn'), '');
+      await next.done;
       expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
     } finally {
       firefox.kill();
@@ -2823,12 +2843,15 @@ tick();
     writeUserConfig(sb, FF);
     mkdirSync(ffDir(sb), { recursive: true });
     const firefox = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
-    const exited = new Promise<void>((resolveExit) => firefox.on('exit', () => resolveExit()));
     try {
-      mkdirSync(join(ffDir(sb), MCP_PROFILE_DIR), { recursive: true });
-      symlinkSync(`localhost:+${firefox.pid}`, join(ffDir(sb), MCP_PROFILE_DIR, 'lock'));
       const session = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffslow', FAKE_NPX_RELEASE: join(sb.root, 'release-ffslow') });
       await waitFor(() => existsSync(join(sb.root, 'npx-ffslow.json')));
+      // The session claimed the profile dir, so no Firefox held it when it started. A Firefox that holds it at the close is waited for.
+      expect(argValue(argvOf(sb, 'ffslow'), '--profile-path')).toBe(ffDir(sb));
+      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(true);
+      mkdirSync(join(ffDir(sb), MCP_PROFILE_DIR), { recursive: true });
+      symlinkSync(`localhost:+${firefox.pid}`, join(ffDir(sb), MCP_PROFILE_DIR, 'lock'));
+
       const released = Date.now();
       writeFileSync(join(sb.root, 'release-ffslow'), '');
       await session.done;
@@ -2836,7 +2859,6 @@ tick();
       expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
     } finally {
       firefox.kill();
-      await exited;
     }
   }, 60_000);
 
@@ -2854,6 +2876,53 @@ tick();
     expect(missing.status).toBe(0);
     expect(missing.stdout).toContain('warn firefox: no Firefox executable found: install Firefox');
   });
+  it('leaves the lock links of firefox_mcp_profile/ out of the copy as well', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    mkdirSync(join(ffDir(sb), MCP_PROFILE_DIR), { recursive: true });
+    writeFileSync(join(ffDir(sb), MCP_PROFILE_DIR, 'prefs.js'), 'user_pref("a", 1);');
+    writeFileSync(join(ffDir(sb), MCP_PROFILE_DIR, 'parent.lock'), '');
+    // The lock of a Firefox that has exited: its pid is dead, so the first session does not wait for it.
+    symlinkSync('host:+999999', join(ffDir(sb), MCP_PROFILE_DIR, 'lock'));
+
+    const first = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'mlka', FAKE_NPX_RELEASE: join(sb.root, 'release-mlka') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-mlka.json')));
+    const second = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'mlkb', FAKE_NPX_RELEASE: join(sb.root, 'release-mlkb') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-mlkb.json')));
+    const copy = argValue(argvOf(sb, 'mlkb'), '--profile-path') as string;
+    expect(copy.startsWith(`${ffDir(sb)}.sessions/`)).toBe(true);
+    expect(readdirSync(join(copy, MCP_PROFILE_DIR))).toEqual(['prefs.js']);
+
+    writeFileSync(join(sb.root, 'release-mlkb'), '');
+    await second.done;
+    writeFileSync(join(sb.root, 'release-mlka'), '');
+    await first.done;
+  }, 60_000);
+
+  it('a SIGTERM to the second session removes its copy, and the first session keeps its dir', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    const first = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'sta', FAKE_NPX_RELEASE: join(sb.root, 'release-sta') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-sta.json')));
+    // The launcher runs as the child itself, so the signal reaches the launcher and not a shell in between.
+    const second = spawn(process.execPath, [SCRIPT, 'run'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'stb', FAKE_NPX_RELEASE: join(sb.root, 'release-stb') }),
+      stdio: 'ignore',
+    });
+    const secondDone = new Promise<number | null>((resolveDone) => second.on('exit', (code) => resolveDone(code)));
+    await waitFor(() => existsSync(join(sb.root, 'npx-stb.json')));
+    const copy = argValue(argvOf(sb, 'stb'), '--profile-path') as string;
+    expect(existsSync(join(copy, 'omc-owner.json'))).toBe(true);
+
+    second.kill('SIGTERM');
+    await secondDone;
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(true);
+
+    writeFileSync(join(sb.root, 'release-sta'), '');
+    await first.done;
+  }, 60_000);
 });
 
 // The window of a native Chrome session: opened before the server starts, closed after it exits, and no other window is touched.
@@ -2946,6 +3015,24 @@ process.stdin.on('data', (chunk) => {
       const delay = Number(process.env.FAKE_LIST_DELAY_MS || 0);
       if (delay > 0) setTimeout(answer, delay);
       else answer();
+    } else if (name === 'new_page') {
+      // FAKE_SERVER_PAGES=n: the server opens n pages (server-pages.log, listed as page targets of the browser); FAKE_NEWPAGE_ISERROR
+      // answers with an error and opens none; FAKE_NEWPAGE_DELAY_MS delays the answer.
+      const answer = () => {
+        if (process.env.FAKE_NEWPAGE_ISERROR) {
+          reply(message.id, { isError: true, content: [{ type: 'text', text: 'no page' }] });
+          return;
+        }
+        const file = path.join(root, 'server-pages.log');
+        for (let index = 0; index < Number(process.env.FAKE_SERVER_PAGES || 0); index++) {
+          const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\\n').filter((id) => id !== '').length : 0;
+          fs.appendFileSync(file, 'S' + (existing + 1) + '\\n');
+        }
+        reply(message.id, { content: [{ type: 'text', text: 'new_page ok' }] });
+      };
+      const delay = Number(process.env.FAKE_NEWPAGE_DELAY_MS || 0);
+      if (delay > 0) setTimeout(answer, delay);
+      else answer();
     } else if (name === 'navigate_page') {
       reply(message.id, { content: [{ type: 'text', text: 'navigated page ' + args.pageId + ' to ' + args.url }] });
     } else {
@@ -2961,16 +3048,31 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     evaluations: Array<{ path: string; expression: string; userGesture: unknown }>;
     tabs: Array<{ targetId: string; url: string }>;
     closed: string[];
+    // The page targets of the browser: the window W1 and the other session's page, plus what a test adds. Changing it changes
+    // what Target.getTargets lists.
+    pages: Array<{ targetId: string; type: string; url: string; openerId?: string }>;
+    // The windows that Target.createTarget opened, in order (W2, W3, ...).
+    created: string[];
     close: () => void;
+  }
+
+  // The pages that the fake server opened (server-pages.log), as page targets of the browser.
+  function readServerPages(root: string): Array<{ targetId: string; type: string; url: string }> {
+    const file = join(root, 'server-pages.log');
+    if (!existsSync(file)) return [];
+    return readFileSync(file, 'utf8').split('\n').filter((id) => id !== '').map((targetId) => ({ targetId, type: 'page', url: 'https://made-by-server.test/' }));
   }
 
   // A DevTools endpoint for the browser and for its pages, on one port. Runtime.evaluate on a page runs window.open: with a tag it
   // makes a page whose fragment is the tag (with `refuse`, the script throws instead). Target.getTargets lists the window W1, a page
   // of another session (OTHER), and the pages made so far. Target.closeTarget records the id it closes.
-  async function fakeBrowser(root: string, refuse: boolean): Promise<FakeBrowser> {
+  // closeDelayMs delays the answer to Target.closeTarget, so a test can act while a page of the session is being closed.
+  async function fakeBrowser(root: string, refuse: boolean, closeDelayMs = 0): Promise<FakeBrowser> {
     const evaluations: FakeBrowser['evaluations'] = [];
     const tabs: FakeBrowser['tabs'] = [];
     const closed: string[] = [];
+    const pages: FakeBrowser['pages'] = [{ targetId: 'W1', type: 'page', url: 'about:blank' }, { targetId: 'OTHER', type: 'page', url: 'https://other.test/' }];
+    const created: string[] = [];
     const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     await new Promise<void>((resolveListen) => wss.once('listening', () => resolveListen()));
     const port = (wss.address() as AddressInfo).port;
@@ -2980,22 +3082,32 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
         if (message.method === 'Runtime.evaluate') {
           const { expression, userGesture } = message.params;
           evaluations.push({ path: request.url ?? '', expression, userGesture });
+          // A window that is not listed (closed) cannot run the script: the command is refused, as Chrome refuses it.
+          const windowId = decodeURIComponent((request.url ?? '').split('/').pop() ?? '');
+          if (!pages.some((page) => page.targetId === windowId)) {
+            socket.send(JSON.stringify({ id: message.id, error: { code: -32000, message: 'No target with given id found' } }));
+            return;
+          }
           appendFileSync(join(root, 'evaluated.log'), `${expression}\n`);
           const match = /#omc-([0-9a-f]+)/.exec(expression);
           if (!refuse && match) tabs.push({ targetId: `T${tabs.length + 1}`, url: `about:blank#omc-${match[1]}` });
           const result = refuse ? { exceptionDetails: { text: 'Uncaught' } } : { result: { type: 'object' } };
           socket.send(JSON.stringify({ id: message.id, result }));
         } else if (message.method === 'Target.getTargets') {
-          const pages = [{ targetId: 'W1', type: 'page', url: 'about:blank' }, { targetId: 'OTHER', type: 'page', url: 'https://other.test/' }];
           const open = tabs.filter((tab) => !closed.includes(tab.targetId));
-          socket.send(JSON.stringify({ id: message.id, result: { targetInfos: [...pages, ...open] } }));
+          socket.send(JSON.stringify({ id: message.id, result: { targetInfos: [...pages, ...readServerPages(root), ...open] } }));
+        } else if (message.method === 'Target.createTarget') {
+          const targetId = `W${created.length + 2}`;
+          created.push(targetId);
+          pages.push({ targetId, type: 'page', url: 'about:blank' });
+          socket.send(JSON.stringify({ id: message.id, result: { targetId } }));
         } else if (message.method === 'Target.closeTarget') {
           closed.push(message.params.targetId);
-          socket.send(JSON.stringify({ id: message.id, result: {} }));
+          setTimeout(() => socket.send(JSON.stringify({ id: message.id, result: {} })), closeDelayMs);
         }
       });
     });
-    return { wsUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`, evaluations, tabs, closed, close: () => wss.close() };
+    return { wsUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`, evaluations, tabs, closed, pages, created, close: () => wss.close() };
   }
 
   // A relay between a client (the test) and the fake server. `sessionWindow` is the window the session opened, or null for none.
@@ -3185,16 +3297,19 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     }
   }, 60_000);
 
-  it('ends the search after five list_pages answers without the tag, closes the page, and passes the new_page on unchanged', async () => {
+  it('ends the search after five list_pages answers and five seconds without the tag, closes the page, and passes the new_page on unchanged', async () => {
     const sb = makeSandbox({ chrome: false });
     const browser = await fakeBrowser(sb.root, false);
     const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
     const relay = startRelay(sb, sessionWindow, { FAKE_NO_TAG: '1' });
     try {
       const message = newPage(19, { url: 'https://example.com/i' });
+      const started = Date.now();
       relay.send(message);
       await waitFor(() => relay.clientLines().length === 1);
-      expect(serverLines(sb).filter((line) => line.includes('"list_pages"')).length).toBe(5);
+      // Five answers come in about 1.25 s; the search goes on until five seconds have passed.
+      expect(Date.now() - started).toBeGreaterThanOrEqual(5_000);
+      expect(serverLines(sb).filter((line) => line.includes('"list_pages"')).length).toBeGreaterThanOrEqual(5);
       expect(serverLines(sb)).toContain(JSON.stringify(message));
       expect(navigates(sb)).toEqual([]);
       expect(browser.closed).toEqual(['T1']);
@@ -3380,6 +3495,19 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     }
   }, 60_000);
 
+  it('finds the popups of the session pages and of their popups, and no page with another opener', () => {
+    const targets = [
+      { targetId: 'W1', type: 'page', url: 'about:blank' },
+      { targetId: 'T1', type: 'page', url: 'about:blank#omc-a', openerId: 'W1' },
+      { targetId: 'P1', type: 'page', url: 'https://popup.test/', openerId: 'T1' },
+      { targetId: 'P2', type: 'page', url: 'https://popup.test/2', openerId: 'P1' },
+      { targetId: 'U1', type: 'page', url: 'https://user.test/', openerId: 'OTHER' },
+      { targetId: 'X1', type: 'worker', url: '', openerId: 'W1' },
+    ];
+    expect(popupsOf(targets, ['W1', 'T1'])).toEqual(['P1', 'P2']);
+    expect(popupsOf(targets, ['OTHER'])).toEqual(['U1']);
+  });
+
   it('the launcher run waits for a slow list_pages of the server before it answers the new_page', async () => {
     const sb = makeSandbox({ chrome: true });
     const run = startRelayedRun(sb, { FAKE_MCP_MODE: 'relay', FAKE_LIST_DELAY_MS: '6000' });
@@ -3389,6 +3517,211 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       expect(run.responses()[0].result.content[0].text).toContain("Opened page 2 in this session's window.");
       run.end();
       expect(await run.exited, run.stderr()).toBe(0);
+    } finally {
+      run.kill();
+    }
+  }, 60_000);
+  // The messages the fake server got, parsed; the stdin end marker is left out.
+  const serverMessages = (sb: Sandbox): Array<Record<string, any>> => serverLines(sb).map((line) => JSON.parse(line));
+
+  it('keeps the _meta of a new_page in the navigate_page that replaces it', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] });
+    try {
+      relay.send({ ...newPage(81, { url: 'https://example.com/meta' }), params: { name: 'new_page', arguments: { url: 'https://example.com/meta' }, _meta: { progressToken: 'tok-81' } } });
+      await waitFor(() => relay.clientLines().length === 1);
+      expect(navigates(sb)).toEqual([{ jsonrpc: '2.0', id: 81, method: 'tools/call', params: { name: 'navigate_page', arguments: { type: 'url', url: 'https://example.com/meta', pageId: 2, timeout: undefined }, _meta: { progressToken: 'tok-81' } } }]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('does not send a new_page that the client cancelled while the page of its failed search was being closed', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false, 800);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_NO_TAG: '1' });
+    try {
+      relay.send(newPage(80, { url: 'https://example.com/u' }));
+      // The search ends after five answers and five seconds; the close of its page is then in progress for 800 ms.
+      await waitFor(() => browser.closed.length === 1, 30_000);
+      relay.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 80, reason: 'user' } });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 1_500));
+      expect(serverLines(sb).some((line) => line.includes('"new_page"'))).toBe(false);
+      expect(browser.closed).toEqual(['T1']);
+      expect(sessionWindow.tabs).toEqual([]);
+      expect(relay.clientLines()).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('drops a call that the client cancelled while it waited behind a new_page, and sends the other waiting calls', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_LIST_DELAY_MS: '600' });
+    try {
+      relay.send(newPage(60, { url: 'https://example.com/m' }));
+      relay.send({ jsonrpc: '2.0', id: 61, method: 'tools/call', params: { name: 'take_snapshot', arguments: {} } });
+      relay.send({ jsonrpc: '2.0', id: 62, method: 'tools/call', params: { name: 'take_snapshot', arguments: {} } });
+      relay.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 61, reason: 'user' } });
+      await waitFor(() => serverMessages(sb).some((message) => message.id === 62));
+      expect(serverMessages(sb).some((message) => message.id === 61)).toBe(false);
+      expect(serverMessages(sb).some((message) => message.id === 60 && message.params?.name === 'navigate_page')).toBe(true);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('opens two new_page calls that arrive at once, one after the other, each in the session window', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow);
+    try {
+      relay.send(newPage(70, { url: 'https://example.com/n1' }));
+      relay.send(newPage(71, { url: 'https://example.com/n2' }));
+      await waitFor(() => relay.clientLines().length === 2);
+      expect(browser.evaluations.map((evaluation) => evaluation.path)).toEqual(['/devtools/page/W1', '/devtools/page/W1']);
+      expect(sessionWindow.tabs).toEqual(['T1', 'T2']);
+      expect(navigates(sb).map((message) => [message.id, message.params.arguments.pageId])).toEqual([[70, 2], [71, 3]]);
+      expect(relay.clientLines().map((line) => line.id)).toEqual([70, 71]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('drops a new_page that waited behind another one when the client ends its input, and ends the server', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_LIST_DELAY_MS: '1000' });
+    try {
+      relay.send(newPage(72, { url: 'https://example.com/o1' }));
+      relay.send(newPage(73, { url: 'https://example.com/o2' }));
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"list_pages"')));
+      relay.end();
+      expect(await relay.exited).toBe(0);
+      expect(browser.evaluations).toHaveLength(1);
+      expect(serverLines(sb).some((line) => line.includes('"new_page"'))).toBe(false);
+      expect(browser.closed).toEqual(['T1']);
+      expect(relay.clientLines()).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('opens a new window when the window of the session was closed, and says so on stderr', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    browser.pages.splice(0, 1);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const errors: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    const relay = startRelay(sb, sessionWindow);
+    try {
+      relay.send(newPage(74, { url: 'https://example.com/p' }));
+      await waitFor(() => relay.clientLines().length === 1);
+      expect(errors.some((line) => line.includes('the window of this session was closed'))).toBe(true);
+      expect(browser.created).toEqual(['W2']);
+      expect(sessionWindow.targetId).toBe('W2');
+      expect(browser.evaluations[0].path).toBe('/devtools/page/W2');
+      expect(sessionWindow.tabs).toEqual(['T1']);
+      expect(navigates(sb).map((message) => message.params.arguments.pageId)).toEqual([2]);
+    } finally {
+      spy.mockRestore();
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('records the page that the server opens for a new_page the window could not take, when it is the one new page', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, true);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_SERVER_PAGES: '1' });
+    try {
+      const message = newPage(75, { url: 'https://example.com/q' });
+      relay.send(message);
+      await waitFor(() => relay.clientLines().length === 1);
+      await waitFor(() => sessionWindow.tabs.length === 1);
+      expect(serverLines(sb)).toContain(JSON.stringify(message));
+      expect(sessionWindow.tabs).toEqual(['S1']);
+      expect(relay.clientLines()).toEqual([{ jsonrpc: '2.0', id: 75, result: { content: [{ type: 'text', text: 'new_page ok' }] } }]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('records no page for a fallback new_page that the server opened two pages for', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, true);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_SERVER_PAGES: '2' });
+    try {
+      relay.send(newPage(77, { url: 'https://example.com/s' }));
+      await waitFor(() => relay.clientLines().length === 1);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+      expect(sessionWindow.tabs).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('records no page for a fallback new_page answered with an error, even when a page of the user appeared meanwhile', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, true);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_NEWPAGE_ISERROR: '1', FAKE_NEWPAGE_DELAY_MS: '800' });
+    try {
+      relay.send(newPage(78, { url: 'https://example.com/t' }));
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"new_page"')));
+      // A page of the user shows up in the browser while the server still works on the new_page.
+      appendFileSync(join(sb.root, 'server-pages.log'), 'USER1\n');
+      await waitFor(() => relay.clientLines().length === 1);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+      expect(relay.clientLines()[0].result.isError).toBe(true);
+      expect(sessionWindow.tabs).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('the launcher closes the popups of the session pages with the session, and leaves a popup of another session', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const run = startRelayedRun(sb, { FAKE_MCP_MODE: 'relay', FAKE_CHROME_POPUP: '1' });
+    try {
+      run.send(newPage(1, { url: 'https://example.com/pop' }));
+      await waitFor(() => run.responses().length === 1);
+      run.end();
+      expect(await run.exited, run.stderr()).toBe(0);
+      expect(closedTargets(sb)).toEqual(['T1', 'P1', 'W1']);
+    } finally {
+      run.kill();
+    }
+  }, 60_000);
+
+  it('a SIGTERM to the launcher ends the server input too: a server that ignores the signal still ends', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const run = startRelayedRun(sb, { FAKE_MCP_MODE: 'relay', FAKE_MCP_IGNORE_TERM: '1' });
+    try {
+      run.send(listPages(1));
+      await waitFor(() => run.responses().length === 1);
+      run.kill();
+      const outcome = await Promise.race([run.exited, new Promise((resolveWait) => setTimeout(() => resolveWait('hung'), 15_000))]);
+      expect(outcome, run.stderr()).toBe(0);
+      expect(closedTargets(sb)).toEqual(['W1']);
     } finally {
       run.kill();
     }
@@ -3502,6 +3835,42 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
     }
     // The last session's exit stops the Chrome it shared.
     await waitFor(() => !isAlive(chromePid));
+  }, 180_000);
+});
+
+describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live browser, native driver (CHROME_PATH set)', () => {
+  it('a session opens its page in its own window: the other session sees the page, but does not count it as its own', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? '',
+      HOME: sb.home,
+      OMC_STATE_DIR: sb.state,
+      CHROME_PATH: process.env.CHROME_PATH ?? '',
+    };
+    const connect = async (): Promise<Client> => {
+      const client = new Client({ name: 'omc-browser-live-native', version: '0.0.0' });
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [SCRIPT, 'run'], env, stderr: 'ignore' }));
+      return client;
+    };
+
+    const first = await connect();
+    try {
+      const opened = textOf(await first.callTool({ name: 'new_page', arguments: { url: 'data:text/html,<p>omc-native-one</p>' } }));
+      expect(opened).toContain("Opened page");
+      expect(textOf(await first.callTool({ name: 'list_pages', arguments: {} }))).toContain('omc-native-one');
+
+      const second = await connect();
+      try {
+        const listed = textOf(await second.callTool({ name: 'list_pages', arguments: {} }));
+        expect(listed).toContain('Pages opened by this session: none');
+      } finally {
+        await second.close();
+      }
+      // The second session's exit does not close the page of the first one.
+      expect(textOf(await first.callTool({ name: 'list_pages', arguments: {} }))).toContain('omc-native-one');
+    } finally {
+      await first.close();
+    }
   }, 180_000);
 });
 

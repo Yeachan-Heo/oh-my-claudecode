@@ -32,7 +32,7 @@ import {
 } from './lib/browser-profiles.mjs';
 import { findFirefox, findPlaywrightFirefox, isSnapFirefox, profileExecutable, snapFirefoxAdvice } from './lib/browser-detect.mjs';
 import { openFirefoxSession } from './lib/firefox-sessions.mjs';
-import { closeTarget, openSessionWindow } from './lib/browser-window.mjs';
+import { closeTarget, listTargets, openSessionWindow, popupsOf } from './lib/browser-window.mjs';
 import { relayStdio } from './lib/browser-relay.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
 import { loadBrowserPackage } from './lib/browser-packages.mjs';
@@ -106,10 +106,17 @@ async function openWindow(wsUrl) {
   }
 }
 
-// Closes the pages the session opened, then its window: each target on its own, so a failure is reported and the rest are still
-// closed. Nothing else is closed.
+// Closes the pages the session opened, then its window. The popups of the session's pages are the session's too: they are found by
+// their opener among the targets now, and join the pages. Each target is closed on its own, so a failure is reported and the rest
+// are still closed. Nothing else is closed: a page that another session or the user opened has another opener.
 async function closeWindow(sessionWindow) {
   if (sessionWindow === null) return;
+  try {
+    const popups = popupsOf(await listTargets(sessionWindow.wsUrl), [sessionWindow.targetId, ...sessionWindow.tabs]);
+    for (const targetId of popups) if (!sessionWindow.tabs.includes(targetId)) sessionWindow.tabs.push(targetId);
+  } catch (error) {
+    console.error(`omc-browser: cannot look for the popups of this session: ${redactUrl(error.message)}`);
+  }
   for (const targetId of sessionWindow.tabs) {
     try {
       await closeTarget(sessionWindow.wsUrl, targetId);
