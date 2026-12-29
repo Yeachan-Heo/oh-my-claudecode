@@ -1784,4 +1784,35 @@ describe('features screen: a switch that another place decides', () => {
     expect(pendingKeys(driver)).toEqual([]);
     expect(driver.state.message).toBe(`Turn off ${rival} first; only one of these can be on. The shell sets it; change it there.`);
   });
+
+  it('a strict mode that settings.json sets, and a waiting change that turns security off: the save comes first', () => {
+    const config = mkdtempSync(join(tmpdir(), 'omc-features-screen-strict-user-'));
+    try {
+      writeFileSync(join(config, 'settings.json'), JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+      process.env.CLAUDE_CONFIG_DIR = config;
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: config, CLAUDE_CONFIG_DIR: config }, home: config, cwd: config });
+      const driver = new Driver(model, NORMAL).find('security').press(' ').find('security-restrict-tool-paths').press(' ');
+      expect(pendingKeys(driver)).toEqual(['feature:security']);
+      expect(driver.state.message).toBe('Save the change that turns security off first, then change this switch.');
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+      rmSync(config, { recursive: true, force: true });
+    }
+  });
+
+  it('the same strict mode without a waiting change still says that settings.json decides it, and names OMC_SECURITY', () => {
+    const config = mkdtempSync(join(tmpdir(), 'omc-features-screen-strict-plain-'));
+    try {
+      writeFileSync(join(config, 'settings.json'), JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+      process.env.CLAUDE_CONFIG_DIR = config;
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: config, CLAUDE_CONFIG_DIR: config }, home: config, cwd: config });
+      const driver = new Driver(model, NORMAL).find('security-restrict-tool-paths').press(' ');
+      expect(pendingKeys(driver)).toEqual([]);
+      expect(driver.state.message).toBe('OMC_SECURITY=strict in settings.json forces this on; change OMC_SECURITY there. A change here would do nothing.');
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+      rmSync(config, { recursive: true, force: true });
+    }
+  });
 });
+

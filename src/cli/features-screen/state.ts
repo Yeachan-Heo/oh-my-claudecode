@@ -866,7 +866,7 @@ const READ_ONLY = 'Read only: nothing can be changed. Fix it, then run omc featu
 /** Why a switch cannot be changed here, or undefined when it can. */
 function blockedReason(state: ScreenState, control: Control): string | undefined {
   if (state.model.problem !== undefined) return READ_ONLY;
-  if (control.view.held !== undefined) return heldBlock(control);
+  if (control.view.held !== undefined) return heldBlock(state, control);
   const held = heldByHand(control.view);
   if (held !== undefined) return held;
   if (control.view.canToggle) return undefined;
@@ -877,10 +877,15 @@ function blockedReason(state: ScreenState, control: Control): string | undefined
 /**
  * A switch that the shell or the project file decides: a change here would not change it. The sentence says who decides and where to
  * change it. A switch by hand gets its instruction instead of a command. A project file's variable also gets the command that writes the
- * user's own setting, except when OMC_SECURITY=strict forces the switch: the command writes a setting that strict overrides.
+ * user's own setting, except when OMC_SECURITY=strict forces the switch: the command writes a setting that strict overrides. Strict that
+ * settings.json sets is undone by turning `security` off, so a waiting change of it is named as the step to save first.
  */
-function heldBlock(control: Control): string {
+function heldBlock(state: ScreenState, control: Control): string {
   const { view, feature } = control;
+  const securityChange = state.pending.get('feature:security');
+  if (view.forcedByStrict === true && view.source === 'settings' && securityChange !== undefined && endStates(securityChange).includes('off')) {
+    return 'Save the change that turns security off first, then change this switch.';
+  }
   const nothing = `${view.held} A change here would do nothing.`;
   if (!view.canToggle) return view.howTo === undefined ? nothing : `${nothing} ${view.howTo}`;
   if (view.source !== 'project' || control.isOption || view.forcedByStrict === true) return nothing;
