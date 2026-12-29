@@ -111,7 +111,20 @@ describe('PreToolUse guard for acp_run', () => {
     );
 
     expect(output?.hookSpecificOutput?.permissionDecision).toBe('deny');
-    expect(output?.hookSpecificOutput?.permissionDecisionReason).toContain('could not be read');
+    expect(output?.hookSpecificOutput?.permissionDecisionReason).toContain('has no readable header');
+  });
+
+  it('denies acp_run for an agent definition file that has no header block', () => {
+    const pluginRoot = join(tmp, 'plugin-no-header');
+    mkdirSync(join(pluginRoot, 'agents'), { recursive: true });
+    writeFileSync(join(pluginRoot, 'agents', 'acp-no-header.md'), ['Body text.', ''].join('\n'));
+    const output = runHook(
+      { tool_name: ACP_RUN, tool_input: { agent: 'claude', task: 'x' }, permission_mode: 'default', agent_type: 'acp-no-header' },
+      { ...ACP_ON, CLAUDE_PLUGIN_ROOT: pluginRoot },
+    );
+
+    expect(output?.hookSpecificOutput?.permissionDecision).toBe('deny');
+    expect(output?.hookSpecificOutput?.permissionDecisionReason).toContain('has no readable header');
   });
 
   // runHook has a 60 s spawn timeout: a hook that blocks on the FIFO is killed there and the status check fails.

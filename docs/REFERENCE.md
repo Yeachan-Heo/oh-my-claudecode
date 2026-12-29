@@ -3174,7 +3174,7 @@ Sessions: `omc acp spawn [alias] --cwd <dir> --task <text> [--mode run|session] 
 - `omc acp doctor [alias]` prints each adapter command with its `--version` and the session the target resolves to.
 - `omc acp doctor --reap` stops the adapters of orphaned records: status running, owner process gone, not updated for 15 minutes. The records are closed. Nothing else is probed.
 
-MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. Under `disableExternalLLM`, `acp_run` refuses every agent except `claude`. The PreToolUse hook refuses `acp_run` in plan mode and for an agent type whose definition disallows both `Write` and `Edit`, because an ACP run works with the agent's own permissions.
+MCP tool `acp_run {agent, task, cwd?, mode?, resume?}` is in the `acp` group: it is registered only with `OMC_ACP=1` and `OMC_ENABLE_TOOLS=acp`. Its reply is plain text, clipped to 8000 bytes; the full stream stays in `.omc/state/acp/<id>.jsonl`. Under `disableExternalLLM`, `acp_run` refuses every agent except `claude`. The PreToolUse hook refuses `acp_run` in plan mode, for an agent type whose definition disallows both `Write` and `Edit`, and for an agent type whose definition file exists but has no readable header, because an ACP run works with the agent's own permissions.
 
 ## Session advisor (`omc advisor`)
 

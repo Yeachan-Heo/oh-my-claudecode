@@ -4576,13 +4576,13 @@ function claudeMemoryDirectories() {
 }
 
 // acp_run (the MCP tool of the acp group) runs an external agent with that agent's own permissions. It is refused in plan
-// mode, for an agent type whose definition disallows both Write and Edit, and for an agent type whose definition cannot be read, so
+// mode, for an agent type whose definition disallows both Write and Edit, and for an agent type whose definition has no readable header, so
 // such an agent cannot write through ACP.
 const ACP_RUN_TOOL_RE = /(?:^|__)acp_run$/;
 
 // The disallowedTools of an agent type: [] when it has no definition file, null when the definition exists but its frontmatter cannot be
-// read (a FIFO, an unreadable file, or a header that does not close within FRONTMATTER_READ_LIMIT). readAgentFrontmatter reads only a
-// regular file, so a FIFO in place of the definition cannot block the hook.
+// read (a FIFO, an unreadable file, a file with no header block, or a header that does not close within FRONTMATTER_READ_LIMIT).
+// readAgentFrontmatter reads only a regular file, so a FIFO in place of the definition cannot block the hook.
 function agentDisallowedTools(subagentType) {
   const agentType = String(subagentType ?? '').trim().replace(/^oh-my-claudecode:/, '');
   if (!/^[a-zA-Z0-9_-]+$/.test(agentType)) return [];
@@ -4671,7 +4671,7 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
     const agentType = data?.agent_type ?? data?.agentType;
     const disallowed = agentDisallowedTools(agentType);
     if (disallowed === null) {
-      reason = `the definition of agent type "${agentType}" could not be read`;
+      reason = `the definition of agent type "${agentType}" has no readable header`;
     } else if (disallowed.includes('Write') && disallowed.includes('Edit')) {
       reason = `agent type "${agentType}" disallows Write and Edit`;
     }
