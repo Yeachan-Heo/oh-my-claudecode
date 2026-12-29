@@ -720,9 +720,10 @@ describe('disable examples', () => {
   });
 
   it('with event-watch on: Telegram stays with "<title> uses it", the other three go', () => {
-    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1', OMC_NOTIFY: '1', OMC_NOTIFY_COMPACTION: '1', OMC_EVENT_LEDGER: '1', OMC_EVENT_WATCH: '1' })), CHAT, 'chat-notifications', 'off');
+    const model = loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1', OMC_NOTIFY: '1', OMC_NOTIFY_COMPACTION: '1', OMC_EVENT_LEDGER: '1', OMC_EVENT_WATCH: '1' }));
+    const plan = planBundle(model, CHAT, 'chat-notifications', 'off');
     expect(plan.rows.map((row) => row.id)).toEqual(['notify', 'notify-compaction', 'event-ledger']);
-    expect(plan.left.map((item) => item.text)).toContain('Watch git, GitHub and terminals uses it');
+    expect(plan.left.map((item) => item.text)).toContain(`${titleOf(model, 'event-watch')} uses it`);
   });
 
   it('a value saved by hand as 0 stays: no row for it, and the write keeps 0', async () => {
@@ -833,6 +834,123 @@ describe('consent', () => {
     });
     expect(plan.consent.map((group) => [group.kind, group.items.map((item) => item.id)])).toEqual([['removes-protection', ['content-rules']]]);
   });
+
+  it('a route picked in a question: its consent item says it is a route', () => {
+    const cat = catalogOf([bundleOf('route', { choices: [{ id: 'pick', title: 'Pick a channel', pick: 'one', of: [{ feature: 'channel-github', without: 'w' }, { feature: 'channel', without: 'w' }] }] })]);
+    const plan = planBundle(loadPanelWith(depsWith()), cat, 'route', 'on', { picks: ['channel-github'] });
+    expect(plan.consent).toEqual([expect.objectContaining({ kind: 'costs-money', items: [expect.objectContaining({ id: 'channel-github', role: 'route' })] })]);
+  });
+
+  it('a feature the bundle uses alone: its consent item says it is a uses', () => {
+    const cat = catalogOf([bundleOf('uses-only', { uses: [{ anyOf: ['channel-github'] }] })]);
+    const plan = planBundle(loadPanelWith(depsWith()), cat, 'uses-only', 'on');
+    expect(plan.consent).toEqual([expect.objectContaining({ kind: 'costs-money', items: [expect.objectContaining({ id: 'channel-github', role: 'uses' })] })]);
+  });
+
+  it('a part of a bundle turned on: its consent item says it is a part', () => {
+    const cat = catalogOf([bundleOf('parts', { choices: [{ id: 'all-parts', title: 'Parts', pick: 'all', of: [{ feature: 'channel', without: 'w' }] }] })]);
+    const plan = planBundle(loadPanelWith(depsWith()), cat, 'parts', 'on');
+    expect(plan.consent).toEqual([expect.objectContaining({ kind: 'removes-protection', items: [expect.objectContaining({ id: 'channel', role: 'part' })] })]);
+  });
+
+  it('an option that turns protection back on is changed and asks for no consent', () => {
+    const cat = catalogOf([bundleOf('guard', { addons: [{ feature: 'team-read-guard', without: 'w', options: [{ name: 'OMC_TEAM_WORKER_PERMISSIONS', mode: 'guarded' }] }] })]);
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_TEAM_WORKER_PERMISSIONS: 'bypass' })), cat, 'guard', 'on');
+    expect(changeIds(plan)).toContain('option:OMC_TEAM_WORKER_PERMISSIONS');
+    expect(plan.consent.flatMap((group) => group.items.map((item) => item.id))).not.toContain('option:OMC_TEAM_WORKER_PERMISSIONS');
+  });
+
+  it('a feature turned on in a mode: its consent comes from the effects that are on, not from the off ones', () => {
+    const cat = catalogOf([bundleOf('judge', { addons: [{ feature: 'role-bash-guard', mode: 'shadow', without: 'w' }] })]);
+    const plan = planBundle(loadPanelWith(depsWith()), cat, 'judge', 'on');
+    expect(plan.consent).toEqual([
+      expect.objectContaining({
+        kind: 'removes-protection',
+        items: [expect.objectContaining({ id: 'role-bash-guard', text: 'The verify profile (verifier, scientist) lets test runners and scripts run, so a file they write is not refused.' })],
+      }),
+    ]);
+  });
+
+  it('allow-bash: turning it on asks for consent; turning it off, a reset of a default that is on, asks for none', () => {
+    mkdirSync(join(xdg, 'claude-omc'), { recursive: true });
+    const cat = catalogOf([bundleOf('bash', { addons: [{ feature: 'allow-bash', without: 'w' }] })]);
+    writeFileSync(getUserConfigPath(), JSON.stringify({ permissions: { allowBash: false } }));
+    const on = planBundle(loadPanelWith(depsWith()), cat, 'bash', 'on', { with: ['allow-bash'] });
+    expect(on.consent).toEqual([expect.objectContaining({ kind: 'removes-protection', items: [expect.objectContaining({ id: 'allow-bash', role: 'addon' })] })]);
+    writeFileSync(getUserConfigPath(), JSON.stringify({ permissions: { allowBash: true } }));
+    const off = planBundle(loadPanelWith(depsWith()), cat, 'bash', 'off');
+    expect(off.rows.map((row) => [row.id, row.to])).toEqual([['allow-bash', 'reset']]);
+    expect(off.consent).toEqual([]);
+  });
+
+  it('reset of a feature whose default depends on the setup: removes protection, asked with its off effects', () => {
+    const cat = catalogOf([bundleOf('judge', { addons: [{ feature: 'role-bash-guard', without: 'w' }] })]);
+    // Turning it off removes protection, so the plan keeps it unless `also` names it: that is the consent asked here.
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_ROLE_BASH_GUARD: 'deny' })), cat, 'judge', 'off', { also: ['role-bash-guard'] });
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['role-bash-guard', 'reset']]);
+    expect(plan.consent).toEqual([
+      expect.objectContaining({
+        kind: 'removes-protection',
+        items: [expect.objectContaining({ id: 'role-bash-guard', text: 'Judging stops and no rows are logged, except for guarded read-only team workers, which stay judged. The default shadow mode refused nothing either.' })],
+      }),
+    ]);
+  });
+});
+
+describe('a core member and an option the user set', () => {
+  it('a core member on in another mode than the bundle uses is left as it is, and the row says so', () => {
+    const cat = catalogOf([bundleOf('core-mode', { core: [{ feature: 'budget-enforce', mode: 'hard' }] })]);
+    const plan = planBundle(loadPanelWith(depsWith({ OMC_BUDGET_ENFORCE: 'shadow' })), cat, 'core-mode', 'on');
+    expect(plan.rows.map((row) => row.id)).not.toContain('budget-enforce');
+    expect(plan.left).toContainEqual(expect.objectContaining({ id: 'budget-enforce', text: 'on, shadow; the bundle uses hard' }));
+  });
+
+  it('an option the user turned off is turned on by the bundle, and its row says it was set off by the user', () => {
+    const cat = catalogOf([bundleOf('guard', { addons: [{ feature: 'team-read-guard', without: 'w', options: [{ name: 'OMC_TEAM_WORKER_PERMISSIONS', mode: 'guarded' }] }] })]);
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_TEAM_WORKER_PERMISSIONS: 'bypass' })), cat, 'guard', 'on');
+    expect(plan.rows).toContainEqual(expect.objectContaining({ id: 'option:OMC_TEAM_WORKER_PERMISSIONS', note: 'off, set by you; the bundle turns it on' }));
+  });
+});
+
+describe('notify and notifications.enabled in the config file', () => {
+  it('the panel shows it on when the config file turns notifications on, and names the file', () => {
+    writeOmcConfig({ notifications: { enabled: true } });
+    expect(viewOf(loadPanelWith(depsWith()), 'notify')).toMatchObject({ state: 'on', source: 'config-file' });
+  });
+
+  it('the panel shows it off, from the config file, when the config file turns notifications off', () => {
+    writeOmcConfig({ notifications: { enabled: false } });
+    expect(viewOf(loadPanelWith(depsWith()), 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+  });
+
+  it('without a notifications section the file gives no answer: the state stays depends', () => {
+    writeOmcConfig({ notifyOther: true });
+    expect(viewOf(loadPanelWith(depsWith()), 'notify').state).toBe('depends');
+  });
+
+  it('a notifications section without a boolean enabled gives no config to OMC, so it counts as off', () => {
+    writeOmcConfig({ notifications: { telegram: {} } });
+    expect(viewOf(loadPanelWith(depsWith()), 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+  });
+
+  it('OMC_NOTIFY=0 in the shell turns it off even when the config file turns notifications on', () => {
+    writeOmcConfig({ notifications: { enabled: true } });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '0' })), 'notify').state).toBe('off');
+  });
+
+  it('turning it off writes OMC_NOTIFY=0, which the switch reads, and the panel then shows it off', async () => {
+    writeOmcConfig({ notifications: { enabled: true } });
+    const cat = catalogOf([bundleOf('notes', { addons: [{ feature: 'notify', without: 'w' }] })]);
+    const d = depsWith();
+    const plan = planBundle(loadPanelWith(d), cat, 'notes', 'off');
+    expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['notify', 'off']]);
+    expect(plan.rows[0].effects.map((effect) => effect.text)).toContain(
+      'Off stops session notices only: omc notify send, the Telegram file and channel tools, mail triggers and the reply and relay adapters still send, since they read the config file and not OMC_NOTIFY.',
+    );
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_NOTIFY: '0' });
+    expect(viewOf(loadPanelWith(d), 'notify').state).toBe('off');
+  });
 });
 
 describe('conflict warnings', () => {
@@ -934,7 +1052,7 @@ const GIT_ADDON = bundleOf('git-check', { addons: [{ feature: 'auto-checkpoint',
 
 const AUTO_CHECK_REPOS = { autoCheck: { repos: { '/work/repo': { lint: { '.ts': { argv: ['true'] } } } } } };
 const HOME_ASSISTANT_HELD =
-  'Also on through another variable: OMC_HOMEASSISTANT=1, or homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Turn those off too.';
+  'Also on through another variable: homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this bundle off again. Its own switch, OMC_HOMEASSISTANT, is set off too.';
 
 function writeOmcConfig(value: unknown): void {
   writeFileSync(join(config, '.omc-config.json'), JSON.stringify(value));
