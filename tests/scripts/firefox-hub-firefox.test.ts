@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -199,13 +199,14 @@ beforeEach(() => {
 afterEach(async () => {
   for (const server of servers) server.close();
   for (const pid of pids) {
+    if (pid <= 0) continue;
     try {
       process.kill(pid, 'SIGKILL');
     } catch {
       // already gone
     }
   }
-  for (const pid of pids) await waitGone(pid);
+  for (const pid of pids.filter((pid) => pid > 0)) await waitGone(pid);
   delete process.env.FAKE_FIREFOX_MODE;
   delete process.env.FAKE_FIREFOX_WS;
   if (savedHome === undefined) delete process.env.HOME;
@@ -234,11 +235,11 @@ function journal(profile: string): string[] {
   }
 }
 
-async function failureOf(promise: Promise<unknown>): Promise<Error & { code?: string }> {
+async function failureOf(promise: Promise<unknown>): Promise<Error & { code?: string; rescue?: Promise<void> }> {
   try {
     await promise;
   } catch (error) {
-    return error as Error & { code?: string };
+    return error as Error & { code?: string; rescue?: Promise<void> };
   }
   throw new Error('expected a rejection');
 }
@@ -282,6 +283,40 @@ function pointPortFile(profile: string, port: number): void {
   writeFileSync(join(profile, 'MarionetteActivePort'), String(port));
 }
 
+/** A lock link that names this process, as a running Firefox leaves it on Linux. */
+function liveLock(profile: string): void {
+  mkdirSync(profile, { recursive: true });
+  symlinkSync(`host:+${process.pid}`, join(profile, 'lock'));
+}
+
+/** A Marionette frame: the UTF-8 byte count, a colon, then the JSON text. */
+function frame(value: unknown): string {
+  const text = JSON.stringify(value);
+  return `${Buffer.byteLength(text)}:${text}`;
+}
+
+/** The pid of the stand-in that links `lock` into the profile. Waits up to 5 s for the link; returns 0 when it never appeared. */
+async function lockPid(profile: string): Promise<number> {
+  for (let i = 0; i < 50; i++) {
+    try {
+      return Number(readlinkSync(join(profile, 'lock')).split('+')[1]);
+    } catch {
+      await sleep(100);
+    }
+  }
+  return 0;
+}
+
+/** The pid that a stand-in wrote after `prefix` in its journal. Waits up to 5 s for that line; returns 0 when it never came. */
+async function journalPid(profile: string, prefix: string): Promise<number> {
+  for (let i = 0; i < 50; i++) {
+    const line = journal(profile).find((entry) => entry.startsWith(prefix));
+    if (line) return Number(line.slice(prefix.length));
+    await sleep(100);
+  }
+  return 0;
+}
+
 describe('launchFirefox', () => {
   it('starts Firefox with the arguments, prefs and environment of the hub, and quits it', async () => {
     const dataDir = dataDirOf('work');
@@ -319,13 +354,51 @@ describe('launchFirefox', () => {
     expect(await firefox.quit()).toBe(true);
   }, 20000);
 
-  it('gives up with the start limit when no session comes up in time', async () => {
+  it('names the pid when no session comes up in time, and ends that Firefox without a window in the background', async () => {
     process.env.FAKE_FIREFOX_MODE = 'silent';
     const dataDir = dataDirOf('silent');
-    const error = await failureOf(launchFirefox({ dataDir, firefoxPath: fake, headless: true, timeoutMs: 1000 }));
-    expect(error.message).toBe('omc-browser: Firefox did not start within 1 s');
-    const silent = journal(profileOf(dataDir)).find((line) => line.startsWith('silent ')) ?? '';
-    pids.push(Number(silent.slice('silent '.length)));
+    const error = await failureOf(launchFirefox({ dataDir, firefoxPath: fake, headless: true, timeoutMs: 1000, rescueMs: 300 }));
+    const pid = await journalPid(profileOf(dataDir), 'silent ');
+    if (pid > 0) pids.push(pid);
+    expect(error.message).toBe(`omc-browser: Firefox pid ${pid} did not start within 1 s`);
+    await error.rescue;
+    await waitGone(pid);
+  }, 20000);
+
+  it('leaves a Firefox with a window running when no session comes up in time', async () => {
+    process.env.FAKE_FIREFOX_MODE = 'silent';
+    const dataDir = dataDirOf('silent-window');
+    const error = await failureOf(launchFirefox({ dataDir, firefoxPath: fake, headless: false, timeoutMs: 1000, rescueMs: 300 }));
+    const pid = await journalPid(profileOf(dataDir), 'silent ');
+    if (pid > 0) pids.push(pid);
+    await error.rescue;
+    expect(isAlive(pid)).toBe(true);
+  }, 20000);
+
+  it('quits a Firefox whose port comes after the start limit, through Marionette', async () => {
+    const dataDir = dataDirOf('late');
+    const pending = failureOf(launchFirefox({ dataDir, firefoxPath: fake, headless: true, timeoutMs: 0, rescueMs: 10000 }));
+    pending.catch(() => {});
+    const pid = await lockPid(profileOf(dataDir));
+    if (pid > 0) pids.push(pid);
+    const error = await pending;
+    expect(error.message).toBe(`omc-browser: Firefox pid ${pid} did not start within 0 s`);
+    await error.rescue;
+    expect(journal(profileOf(dataDir))).toContain('quit');
+    await waitGone(pid);
+  }, 20000);
+
+  it.skipIf(process.platform !== 'linux')('refuses the port of another user after its own launch, before connecting', async () => {
+    const dataDir = dataDirOf('launch-foreign');
+    const profile = profileOf(dataDir);
+    const foreign = (process.getuid?.() ?? 0) + 1;
+    const pending = failureOf(launchFirefox({ dataDir, firefoxPath: fake, headless: true, listeners: () => [foreign] }));
+    pending.catch(() => {});
+    const pid = await lockPid(profile);
+    if (pid > 0) pids.push(pid);
+    const error = await pending;
+    expect(error.message).toContain('is held by another user');
+    expect(journal(profile).some((line) => line.startsWith('NewSession'))).toBe(false);
   }, 20000);
 
   it('says so when the profile has no Firefox executable', async () => {
@@ -427,12 +500,14 @@ describe('adoptFirefox', () => {
 
   it('returns null when the port file names a port that nothing listens on', async () => {
     const dataDir = dataDirOf('closed');
+    liveLock(profileOf(dataDir));
     pointPortFile(profileOf(dataDir), await closedPort());
     expect(await adoptFirefox({ dataDir })).toBe(null);
   });
 
   it('returns null when a program that is not Marionette answers on the port', async () => {
     const dataDir = dataDirOf('foreign');
+    liveLock(profileOf(dataDir));
     const port = await serve((socket) => socket.end('HTTP/1.1 200 OK\r\n\r\n'));
     pointPortFile(profileOf(dataDir), port);
     expect(await adoptFirefox({ dataDir })).toBe(null);
@@ -440,6 +515,7 @@ describe('adoptFirefox', () => {
 
   it('returns null when the port answers with no greeting in time', async () => {
     const dataDir = dataDirOf('silent-port');
+    liveLock(profileOf(dataDir));
     const port = await serve(() => {});
     pointPortFile(profileOf(dataDir), port);
     expect(await adoptFirefox({ dataDir })).toBe(null);
@@ -447,6 +523,7 @@ describe('adoptFirefox', () => {
 
   it('waits while another client keeps the port, then says so', async () => {
     const dataDir = dataDirOf('held');
+    liveLock(profileOf(dataDir));
     const port = await serve((socket) => socket.destroy());
     pointPortFile(profileOf(dataDir), port);
     const error = await failureOf(adoptFirefox({ dataDir }));
@@ -465,6 +542,7 @@ describe('adoptFirefox', () => {
         socket.write(body([1, 1, { error: 'session not created', message: 'Maximum number of active sessions', stacktrace: '' }, null]));
       });
     });
+    liveLock(profileOf(dataDir));
     pointPortFile(profileOf(dataDir), port);
     const started = Date.now();
     const error = await failureOf(adoptFirefox({ dataDir }));
@@ -480,4 +558,45 @@ describe('adoptFirefox', () => {
     expect(await adoptFirefox({ dataDir })).toBe(null);
     expect(journal(profile)).toContain('DeleteSession');
   }, 20000);
+
+  it.skipIf(process.platform === 'darwin')('does not connect to a port file when no Firefox runs on the profile', async () => {
+    const dataDir = dataDirOf('stale-port');
+    let connections = 0;
+    const port = await serve(() => {
+      connections += 1;
+    });
+    pointPortFile(profileOf(dataDir), port);
+    expect(await adoptFirefox({ dataDir })).toBe(null);
+    expect(connections).toBe(0);
+  });
+
+  it.skipIf(process.platform !== 'linux')('refuses a port that a program of another user listens on, without connecting', async () => {
+    const dataDir = dataDirOf('foreign-uid');
+    const profile = profileOf(dataDir);
+    startFake(profile, 'normal');
+    await untilPort(profile);
+    const port = Number(readFileSync(join(profile, 'MarionetteActivePort'), 'utf8'));
+    const error = await failureOf(adoptFirefox({ dataDir, listeners: () => [(process.getuid?.() ?? 0) + 1] }));
+    expect(error.message).toBe(`omc-browser: port ${port} is held by another user; Firefox is not taken over`);
+    expect(journal(profile).some((line) => line.startsWith('NewSession'))).toBe(false);
+  }, 20000);
+
+  it('ends a takeover that Firefox does not answer within the limit, closing its connections', async () => {
+    const dataDir = dataDirOf('mute');
+    let closed = 0;
+    const port = await serve((socket) => {
+      socket.on('error', () => {});
+      socket.on('close', () => {
+        closed += 1;
+      });
+      socket.write(frame({ applicationType: 'gecko', marionetteProtocol: 3 }));
+      socket.resume();
+    });
+    liveLock(profileOf(dataDir));
+    pointPortFile(profileOf(dataDir), port);
+    const error = await failureOf(adoptFirefox({ dataDir, timeoutMs: 300 }));
+    expect(error.message).toBe('omc-browser: Firefox did not answer within 0.3 s');
+    for (let i = 0; i < 50 && closed === 0; i++) await sleep(20);
+    expect(closed).toBe(1);
+  }, 15000);
 });

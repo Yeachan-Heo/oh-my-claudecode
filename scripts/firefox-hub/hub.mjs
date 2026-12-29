@@ -5,8 +5,10 @@ import { existsSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { WebSocket, WebSocketServer } from 'ws';
-import { startTimeOf } from '../lib/browser-session.mjs';
+import { isAlive, startTimeOf } from '../lib/browser-session.mjs';
 import { HUB_PROTOCOL, readHubState, readLine, sendLine, writeHubState } from '../lib/firefox-hub-protocol.mjs';
+import { firefoxRunning } from '../lib/firefox-running.mjs';
+import { compareStartIdentity } from '../lib/state-lock.mjs';
 import { adoptFirefox, launchFirefox } from './firefox.mjs';
 import { Lanes } from './lanes.mjs';
 import { serveMarionette } from './marionette.mjs';
@@ -20,6 +22,7 @@ const LANE_EVENTS = [
 ];
 const DOWNLOAD_EVENTS = ['browsingContext.downloadWillBegin', 'browsingContext.downloadEnd'];
 const STATE_CHECK_MS = 5000;
+const CLOSE_MS = 2000;
 const MAX_PAYLOAD = 536870912;
 const LOST = 'omc-browser: the connection to Firefox was lost';
 const SESSION_BUSY = 'Maximum number of active sessions';
@@ -29,6 +32,11 @@ const settled = (promise) => (promise ? promise.then(() => {}, () => {}) : undef
 
 function lostError() {
   return Object.assign(new Error(LOST), { code: 'unknown error' });
+}
+
+// Whether the state file of another hub names a hub that still runs. A pid that now belongs to another process is not that hub.
+function liveHub(state) {
+  return isAlive(state.pid) && compareStartIdentity(state.pid, state.start) !== 'other';
 }
 
 function notAnswering(pid) {
@@ -83,6 +91,8 @@ export async function startHub({
     send: (method, params) => (firefox ? firefox.send(method, params) : Promise.reject(lostError())),
   });
   let starting = null; // promise of the Firefox that is being started or set up; resolves to it
+  let startingHeadless = null; // headless mode that the start in progress asks for; null when no start is in progress
+  const rescues = new Set(); // background rescues of Firefox processes whose start timed out; the hub waits for them
   let closing = null; // promise of the quit of Firefox; resolves to whether Firefox answered
   let closingPid = null;
   let idleTimer = null;
@@ -126,6 +136,15 @@ export async function startHub({
   function reject(socket, error) {
     sendLine(socket, { ok: false, error });
     socket.end();
+    closeAfterReply(socket);
+  }
+
+  // The line reader left bytes in the socket. Resuming drains them so that its end arrives, and a peer that never closes is cut.
+  function closeAfterReply(socket) {
+    socket.resume();
+    const timer = setTimeout(() => socket.destroy(), CLOSE_MS);
+    timer.unref();
+    socket.once('close', () => clearTimeout(timer));
   }
 
   function route(socket, line, rest) {
@@ -164,16 +183,19 @@ export async function startHub({
     };
     agents.set(agent.id, agent);
     lanes.addAgent(agent.id);
+    // The mode of the Firefox that runs or is being started. A Firefox that is being quit is not compared: it is going away.
+    const known = closing ? null : firefox ? Boolean(firefox.headless) : startingHeadless;
     const warning =
-      firefox && Boolean(firefox.headless) !== agent.headless
-        ? `Firefox already runs for this profile with headless=${Boolean(firefox.headless)}; this session uses it as it is`
+      known !== null && known !== agent.headless
+        ? `Firefox already runs for this profile with headless=${known}; this session uses it as it is`
         : null;
     sendLine(socket, { ok: true, agent: agent.id, warning });
     socket.on('close', () => dropAgent(agent));
+    socket.resume();
   }
 
   function shutdown(socket) {
-    if (agents.size > 0 || closing) return reject(socket, 'busy');
+    if (agents.size > 0 || closing || starting || rescues.size > 0) return reject(socket, 'busy');
     stop(socket);
     socket.end(`${JSON.stringify({ ok: true })}\n`, () => onExit(0));
   }
@@ -279,8 +301,31 @@ export async function startHub({
     return run;
   }
 
+  // A launch that timed out leaves its rescue running in the background; the hub waits for the rescue before it leaves.
+  function track(task) {
+    rescues.add(task);
+    void task.then(() => rescues.delete(task));
+  }
+
   async function bringUp(agent) {
-    const fx = await launch({ dataDir, firefoxPath: agent.firefoxPath, headless: agent.headless });
+    // A Firefox that runs on the profile without this hub is taken over before a new one is started.
+    if (firefoxRunning(dataDir)) {
+      const taken = await adopt({ dataDir });
+      if (taken) {
+        await setUp(taken, false);
+        return taken;
+      }
+    }
+    startingHeadless = agent.headless;
+    let fx;
+    try {
+      fx = await launch({ dataDir, firefoxPath: agent.firefoxPath, headless: agent.headless });
+    } catch (error) {
+      if (error.rescue) track(error.rescue);
+      throw error;
+    } finally {
+      startingHeadless = null;
+    }
     await setUp(fx, true);
     return fx;
   }
@@ -320,7 +365,10 @@ export async function startHub({
       lanes.start({ contexts: tree.contexts, headless: fx.headless, launched });
       for (const message of queued) lanes.event(message);
     } catch (error) {
-      await fx.quit();
+      // A Firefox that this hub started, or one without a window, is quit. A Firefox with a window that this hub only took over keeps
+      // its window and loses this session.
+      if (launched || fx.headless) await fx.quit();
+      else await fx.endSession();
       throw error;
     }
   }
@@ -349,14 +397,15 @@ export async function startHub({
 
   async function checkIdle(epoch) {
     await settled(starting);
-    await Promise.all([...drops]);
+    await Promise.all([...drops, ...rescues]);
     const stale = () => epoch !== idleEpoch || agents.size > 0 || closing !== null || stopped;
     if (stale()) return;
     const fx = firefox;
     if (fx) {
       const tree = await fx.send('browsingContext.getTree', {}).catch(() => null);
       if (stale()) return;
-      if (lanes.userTabs(tree?.contexts ?? []).length > 0) {
+      // A failed read says nothing about the user's tabs, so nothing is closed; a Firefox that is no longer this one is checked again too.
+      if (firefox !== fx || tree === null || lanes.userTabs(tree.contexts).length > 0) {
         scheduleIdle(userTabPollMs);
         return;
       }
@@ -407,19 +456,29 @@ export async function startHub({
     port: 0,
     token,
   };
+  const previous = readHubState(statePath);
+  if (previous && liveHub(previous)) {
+    throw new Error(`omc-browser: another Firefox hub (pid ${previous.pid}) serves ${dataDir}`);
+  }
   await listen(server);
   state.port = server.address().port;
+  server.on('error', (error) => console.error(`omc-browser: the Firefox hub listener failed: ${error.message}`));
 
+  // A Firefox that cannot be taken over does not stop the hub. The hub serves the agents, which start a Firefox of their own.
   let adopted = null;
   try {
     adopted = await adopt({ dataDir });
   } catch (error) {
-    server.close();
-    throw error;
+    console.error(`omc-browser: the running Firefox was not taken over: ${error.message}`);
   }
   writeHubState(statePath, state);
   stateTimer = setInterval(() => {
-    if (!existsSync(statePath)) writeHubState(statePath, state);
+    if (existsSync(statePath)) return;
+    try {
+      writeHubState(statePath, state);
+    } catch (error) {
+      console.error(`omc-browser: could not write the Firefox hub state: ${error.message}`);
+    }
   }, STATE_CHECK_MS);
   if (adopted) {
     begin(() =>

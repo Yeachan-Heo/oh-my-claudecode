@@ -4,10 +4,13 @@
 // shut down there, so no process or state file is left behind.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import net from 'node:net';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
+import { startTimeOf } from '../../scripts/lib/browser-session.mjs';
+import { FIREFOX_PROFILE_DIR, writeHubState } from '../../scripts/lib/firefox-hub-protocol.mjs';
+import { adoptFirefox } from '../../scripts/firefox-hub/firefox.mjs';
 import { startHub } from '../../scripts/firefox-hub/hub.mjs';
 import { connectMarionette } from '../../scripts/firefox-hub/marionette.mjs';
 
@@ -38,7 +41,8 @@ type BootOptions = {
   idleMs?: number;
   adopt?: FakeFirefox | null;
   launchDelayMs?: number;
-  quitDelayMs?: number;
+  holdQuit?: boolean;
+  launchError?: Error;
   answersQuit?: boolean;
   launchedTabs?: Tab[];
 };
@@ -53,17 +57,21 @@ class FakeFirefox {
   quits = 0;
   alive = true;
   answersQuit: boolean;
-  quitDelayMs: number;
+  quitGate: Promise<void> = Promise.resolve();
+  releaseQuit: () => void = () => {};
+  failSubscribe = false;
+  failTrees = 0;
+  endedSessions = 0;
   beforeTree: (() => void) | null = null;
   private counter = 0;
   private eventHandlers: Array<(message: any) => void> = [];
   private closeHandlers: Array<() => void> = [];
 
-  constructor(headless: boolean, tabs: Tab[] = [], options: { answersQuit?: boolean; quitDelayMs?: number } = {}) {
+  constructor(headless: boolean, tabs: Tab[] = [], options: { answersQuit?: boolean; holdQuit?: boolean } = {}) {
     this.headless = headless;
     this.tabs = [...tabs];
     this.answersQuit = options.answersQuit ?? true;
-    this.quitDelayMs = options.quitDelayMs ?? 0;
+    if (options.holdQuit) this.quitGate = new Promise<void>((resolve) => (this.releaseQuit = resolve));
     this.capabilities = {
       'moz:processID': this.pid,
       'moz:headless': headless,
@@ -102,8 +110,13 @@ class FakeFirefox {
     this.log.push({ method, params });
     switch (method) {
       case 'session.subscribe':
+        if (this.failSubscribe) throw new Error('omc-browser: subscribe refused');
         return { subscription: 'fake' };
       case 'browsingContext.getTree': {
+        if (this.failTrees > 0) {
+          this.failTrees--;
+          throw new Error('omc-browser: tree refused');
+        }
         this.beforeTree?.();
         this.beforeTree = null;
         const contexts = this.tabs.map((tab) => ({ ...tab, children: [] }));
@@ -133,9 +146,13 @@ class FakeFirefox {
     }
   }
 
+  async endSession(): Promise<void> {
+    this.endedSessions++;
+  }
+
   async quit(): Promise<boolean> {
     this.quits++;
-    await sleep(this.quitDelayMs);
+    await this.quitGate;
     if (!this.answersQuit) return false;
     this.kill();
     return true;
@@ -229,10 +246,11 @@ function bootHub(options: BootOptions = {}): Promise<Hub> {
     adopt: async () => options.adopt ?? null,
     launch: async ({ headless, firefoxPath }) => {
       hub.launchArgs.push({ headless, firefoxPath });
+      if (options.launchError) throw options.launchError;
       await sleep(options.launchDelayMs ?? 0);
       const fx = new FakeFirefox(headless, options.launchedTabs ?? [], {
         answersQuit: options.answersQuit,
-        quitDelayMs: options.quitDelayMs,
+        holdQuit: options.holdQuit,
       });
       hub.launches.push(fx);
       return fx;
@@ -328,6 +346,16 @@ async function newSession(agent: Agent) {
   const session = await agent.marionette.call('WebDriver:NewSession', { webSocketUrl: true, unhandledPromptBehavior: 'ignore' });
   agent.wsUrl = session.capabilities.webSocketUrl;
   return session;
+}
+
+// Sends NewSession without waiting for its answer. The hub answers frames in order, so the reply to the unknown command that follows
+// comes only after the hub has taken NewSession and is waiting for the Firefox.
+async function startSession(agent: Agent): Promise<{ session: Promise<any> }> {
+  agent.marionette = await connectMarionette(agent.marionettePort);
+  const session = agent.marionette.call('WebDriver:NewSession', { webSocketUrl: true, unhandledPromptBehavior: 'ignore' });
+  session.catch(() => {}); // a failure is seen where the caller awaits the session, not as an unhandled rejection
+  await agent.marionette.call('test.ordering').catch(() => {});
+  return { session };
 }
 
 function openSocket(url: string, headers: Record<string, string> = {}): Promise<WebSocket> {
@@ -438,24 +466,6 @@ describe('refusals', () => {
     expect(same.reply.warning).toBe(null);
   });
 
-  it('writes no state file and returns the error when the adopt step fails', async () => {
-    const statePath = join(dir, 'no-state.json');
-    let message = '';
-    try {
-      await startHub({
-        dataDir: join(dir, 'data'),
-        statePath,
-        adopt: async () => {
-          throw new Error('omc-browser: controlled by another program');
-        },
-        onExit: () => {},
-      });
-    } catch (error) {
-      message = sessionError(error);
-    }
-    expect(message).toBe('omc-browser: controlled by another program');
-    expect(existsSync(statePath)).toBe(false);
-  });
 });
 
 describe('ownership', () => {
@@ -596,26 +606,30 @@ describe('idle exit', () => {
   });
 
   it('gives an agent that arrives during the quit a new Firefox and keeps the hub', async () => {
-    const hub = await bootHub({ idleMs: 50, quitDelayMs: 200 });
+    const hub = await bootHub({ idleMs: 50, holdQuit: true });
     const a = await startAgent(hub);
     a.register.destroy();
     await waitFor(() => hub.launches[0]?.quits === 1, 2000);
     const b = await registerAgent(hub);
-    await newSession(b);
+    const { session } = await startSession(b);
+    hub.launches[0].releaseQuit();
+    await session;
     expect(hub.launches.length).toBe(2);
     expect(hub.exitCode).toBe(undefined);
     expect(hub.launches[0].alive).toBe(false);
   });
 
   it('rejects the session of an agent that arrives during a quit that does not answer, and keeps the hub', async () => {
-    const hub = await bootHub({ idleMs: 50, quitDelayMs: 200, answersQuit: false });
+    const hub = await bootHub({ idleMs: 50, holdQuit: true, answersQuit: false });
     const a = await startAgent(hub);
     a.register.destroy();
     await waitFor(() => hub.launches[0]?.quits === 1, 2000);
     const b = await registerAgent(hub);
+    const { session } = await startSession(b);
+    hub.launches[0].releaseQuit();
     let message = '';
     try {
-      await newSession(b);
+      await session;
     } catch (error) {
       message = sessionError(error);
     }
@@ -658,6 +672,182 @@ describe('adopted Firefox', () => {
     await connectBidi(agent);
     expect(hub.launches.length).toBe(2);
     expect((await bidi(agent, 'browsingContext.getTree', {})).type).toBe('success');
+  });
+});
+
+describe('takeover and failures', () => {
+  it('writes the state file and serves agents when the adopt step fails', async () => {
+    const statePath = join(dir, 'adopt-failed.json');
+    const hub = { port: 0, token: '', statePath, exitCode: undefined, launches: [], launchArgs: [] } as Hub;
+    hubs.push(hub);
+    const started = await startHub({
+      dataDir: join(dir, 'data'),
+      statePath,
+      idleMs: 60000,
+      userTabPollMs: 50,
+      adopt: async () => {
+        throw new Error('omc-browser: controlled by another program');
+      },
+      onExit: (code) => {
+        hub.exitCode = code;
+      },
+    });
+    hub.port = started.port;
+    hub.token = started.token;
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).token).toBe(hub.token);
+    const { reply, socket } = await request(hub.port, registerLine(hub, { headless: true }));
+    socket.destroy();
+    expect(reply.ok).toBe(true);
+  });
+
+  it('ends a takeover that Firefox does not answer within the limit, and serves agents', async () => {
+    const dataDir = join(dir, 'stalled');
+    const profile = join(dataDir, FIREFOX_PROFILE_DIR);
+    mkdirSync(profile, { recursive: true });
+    symlinkSync(`host:+${process.pid}`, join(profile, 'lock'));
+    let closed = 0;
+    const stub = net.createServer((socket) => {
+      const greeting = JSON.stringify({ applicationType: 'gecko', marionetteProtocol: 3 });
+      socket.on('error', () => {});
+      socket.on('close', () => {
+        closed += 1;
+      });
+      socket.write(`${Buffer.byteLength(greeting)}:${greeting}`);
+      socket.resume();
+    });
+    servers.push(stub);
+    await new Promise<void>((resolve) => stub.listen(0, '127.0.0.1', resolve));
+    writeFileSync(join(profile, 'MarionetteActivePort'), String((stub.address() as net.AddressInfo).port));
+    const statePath = join(dir, 'stalled.json');
+    const hub = { port: 0, token: '', statePath, exitCode: undefined, launches: [], launchArgs: [] } as Hub;
+    hubs.push(hub);
+    const started = await startHub({
+      dataDir,
+      statePath,
+      idleMs: 60000,
+      userTabPollMs: 50,
+      adopt: (options: { dataDir: string }) => adoptFirefox({ ...options, timeoutMs: 300 }),
+      onExit: (code) => {
+        hub.exitCode = code;
+      },
+    });
+    hub.port = started.port;
+    hub.token = started.token;
+    await waitFor(() => closed === 1, 3000);
+    const agent = await registerAgent(hub);
+    expect(agent.id).not.toBe('');
+  });
+
+  it('refuses to start over the state file of a hub that still runs', async () => {
+    const statePath = join(dir, 'live.json');
+    writeHubState(statePath, { protocol: 1, pid: process.pid, start: startTimeOf(process.pid) ?? '', port: 1, token: 'other' });
+    let message = '';
+    try {
+      await startHub({ dataDir: join(dir, 'data'), statePath, adopt: async () => null, onExit: () => {} });
+    } catch (error) {
+      message = sessionError(error);
+    }
+    expect(message).toBe(`omc-browser: another Firefox hub (pid ${process.pid}) serves ${join(dir, 'data')}`);
+    expect(readFileSync(statePath, 'utf8')).toContain('"token":"other"');
+  });
+
+  it('keeps the user tabs of an adopted Firefox when one tab check fails, and checks again', async () => {
+    const adopted = new FakeFirefox(false, [{ context: 'user-1', url: 'https://example.org/', clientWindow: 'user-win' }]);
+    const hub = await bootHub({ idleMs: 50, adopt: adopted });
+    await waitForSetUp(adopted);
+    adopted.failTrees = 1;
+    await sleep(300);
+    expect(adopted.failTrees).toBe(0);
+    expect(adopted.quits).toBe(0);
+    expect(hub.exitCode).toBe(undefined);
+    adopted.userCloses('user-1');
+    await waitFor(() => hub.exitCode !== undefined, 2000);
+    expect(adopted.quits).toBe(1);
+  });
+
+  it('ends only the session of an adopted Firefox with a window when its set up fails', async () => {
+    const adopted = new FakeFirefox(false);
+    adopted.failSubscribe = true;
+    const hub = await bootHub({ adopt: adopted });
+    await waitFor(() => adopted.endedSessions === 1);
+    expect(adopted.quits).toBe(0);
+    expect(adopted.alive).toBe(true);
+    expect(hub.exitCode).toBe(undefined);
+  });
+
+  it('quits an adopted headless Firefox when its set up fails', async () => {
+    const adopted = new FakeFirefox(true);
+    adopted.failSubscribe = true;
+    await bootHub({ adopt: adopted });
+    await waitFor(() => adopted.quits === 1);
+    expect(adopted.alive).toBe(false);
+  });
+
+  it('warns an agent that asks for another headless mode than the Firefox being started', async () => {
+    const hub = await bootHub({ launchDelayMs: 2000 });
+    const a = await registerAgent(hub, { headless: true });
+    const { session } = await startSession(a);
+    const { reply, socket } = await request(hub.port, registerLine(hub, { headless: false }));
+    socket.destroy();
+    expect(reply.warning).toBe('Firefox already runs for this profile with headless=true; this session uses it as it is');
+    await session;
+  });
+});
+
+describe('background rescue and takeover before a start', () => {
+  it('leaves only after the background rescue of a Firefox that did not start has ended', async () => {
+    let rescued = false;
+    const rescue = sleep(300).then(() => {
+      rescued = true;
+    });
+    const hub = await bootHub({
+      idleMs: 50,
+      launchError: Object.assign(new Error('omc-browser: Firefox pid 1 did not start within 1 s'), { rescue }),
+    });
+    const agent = await registerAgent(hub);
+    let message = '';
+    try {
+      await newSession(agent);
+    } catch (error) {
+      message = sessionError(error);
+    }
+    expect(message).toBe('omc-browser: Firefox pid 1 did not start within 1 s');
+    agent.register.destroy();
+    await waitFor(() => hub.exitCode !== undefined, 2000);
+    expect(rescued).toBe(true);
+  });
+
+  it('takes over a Firefox that still runs on the profile before it starts another', async () => {
+    const dataDir = join(dir, 'data');
+    const profile = join(dataDir, FIREFOX_PROFILE_DIR);
+    mkdirSync(profile, { recursive: true });
+    symlinkSync(`host:+${process.pid}`, join(profile, 'lock'));
+    const adopted = new FakeFirefox(true);
+    let adoptCalls = 0;
+    const statePath = join(dir, 'lost-state.json');
+    const hub = { port: 0, token: '', statePath, exitCode: undefined, launches: [], launchArgs: [] } as Hub;
+    hubs.push(hub);
+    const started = await startHub({
+      dataDir,
+      statePath,
+      idleMs: 60000,
+      userTabPollMs: 50,
+      adopt: async () => {
+        adoptCalls += 1;
+        return adoptCalls === 1 ? null : adopted;
+      },
+      launch: async () => {
+        throw new Error('omc-browser: launch is not expected while a Firefox runs on the profile');
+      },
+      onExit: (code) => {
+        hub.exitCode = code;
+      },
+    });
+    hub.port = started.port;
+    hub.token = started.token;
+    await startAgent(hub);
+    expect(adoptCalls).toBe(2);
+    expect(adopted.tabs.map((tab) => tab.context)).toEqual(['fx-1']);
   });
 });
 
