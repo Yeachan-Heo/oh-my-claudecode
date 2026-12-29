@@ -17,9 +17,10 @@ import {
 import { getProcessStartIdentitySync } from '../../platform/index.js';
 import type { DaemonConfig } from '../../features/rate-limit-wait/types.js';
 
-const { mockSpawn, identityOverride } = vi.hoisted(() => ({
+const { mockSpawn, identityOverride, atomicWriteOverride } = vi.hoisted(() => ({
   mockSpawn: vi.fn(),
   identityOverride: { read: null as ((pid: number) => string | null) | null },
+  atomicWriteOverride: { fail: false },
 }));
 
 vi.mock('child_process', async (importOriginal) => {
@@ -33,6 +34,17 @@ vi.mock('../../platform/index.js', async (importOriginal) => {
     ...actual,
     getProcessStartIdentitySync: (pid: number) =>
       identityOverride.read ? identityOverride.read(pid) : actual.getProcessStartIdentitySync(pid),
+  };
+});
+
+vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      if (atomicWriteOverride.fail) throw new Error('simulated atomic replace failure');
+      actual.atomicWriteFileSync(...args);
+    },
   };
 });
 
@@ -77,6 +89,7 @@ beforeEach(() => {
 
 afterEach(() => {
   identityOverride.read = null;
+  atomicWriteOverride.fail = false;
   for (const child of children.splice(0)) {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   }
@@ -154,5 +167,18 @@ describe('startDaemon writes the PID file with the start identity', () => {
 
     expect(startDaemon(cfg).success).toBe(true);
     expect(readFileSync(pidFile, 'utf-8')).toBe(String(pid));
+  });
+
+  it('starts and keeps the PID-only record when the atomic identity write fails', () => {
+    const { pid } = startSleeper();
+    mockSpawn.mockReturnValue({ pid, unref: vi.fn(), on: vi.fn() });
+    atomicWriteOverride.fail = true;
+
+    expect(startDaemon(cfg).success).toBe(true);
+    expect(readFileSync(pidFile, 'utf-8')).toBe(String(pid));
+    expect(isDaemonRunning(cfg)).toBe(true);
+    expect(readFileSync(join(testDir, 'daemon.log'), 'utf-8')).toContain(
+      `Could not record the start identity of PID ${pid}: simulated atomic replace failure`,
+    );
   });
 });
