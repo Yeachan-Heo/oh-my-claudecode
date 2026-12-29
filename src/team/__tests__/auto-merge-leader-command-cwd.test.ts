@@ -265,6 +265,9 @@ describe('auto-merge leader command working directory', () => {
     ['true; : done #', true],
     ["printf '%s' '#' # a | b", true],
     ['cat /dev/null #', true],
+    [`awk 'BEGIN { getline line < "/dev/null"; print "{path}" }'`, true],
+    ["cat 0-mark*.txt [0-9]-marker.t?t '0-mark'*; : {path}", true],
+    ['case {path} in .git/l*) :;; .git/*|{path}) :;; esac', true],
     [": <<'END'\nit's {path}\nEND", true],
     [": <<-END; : # note\n\tcat {path} > out | cat\n\tEND\n:", true],
     ["cat <<'END'\n$(cat {path})\nEND", true],
@@ -437,6 +440,13 @@ describe('auto-merge leader command working directory', () => {
     ['a name with brackets in a here-document', "cat; xargs cat <<'END'\n.git/filter[1]\nEND"],
     ['a quoted untracked name with braces', "cat; cat 'notes{1}'"],
     ['a file name pattern', 'cat; cat .git/extr[a]'],
+    ['a pattern for untracked files', 'cat; cat local-filter/*.tail'],
+    ['a pattern with a directory and quoted parts', `cat; cat loc*-filter/"b [x]"?t[!b-s]il`],
+    ['a pattern from a variable', 'cat; F="local-filter/*.tail"; cat $F'],
+    ['a pattern from a default value', 'cat; cat ${OMC_TEST_UNSET:-local-filter/*.tail}'],
+    ['a pattern in a shell command string', "sh -c 'cat; cat local-filter/a.*'"],
+    ['a pattern in a loop', 'cat; for f in local-filter/*.tail; do cat "$f"; done'],
+    ['a pattern in a case', 'cat; case a in b) ;; a) cat local-filter/*.tail;; esac'],
     ['a path inside a shell command string', "sh -c 'cat; cat .git/extra'"],
     ['a path inside a command string after more shell options', "env sh -c -e -- \"cat; cat .git/extra\""],
     ['a path inside nested command strings', "sh -ec 'cat; sh -c \"cat .git/extra; :\"'"],
@@ -470,6 +480,8 @@ describe('auto-merge leader command working directory', () => {
     const names = process.platform === 'win32' ? ['filter[1]', 'a=b'] : ['filter[1]', 'a=b', 'a;b|c(d)&<e>', 'a$b`c`{d}'];
     for (const name of names) writeFileSync(join(repoRoot, '.git', name), 'private\n');
     writeFileSync(join(repoRoot, 'notes{1}'), 'private\n');
+    mkdirSync(join(repoRoot, 'local-filter'));
+    for (const name of ['a.tail', 'b [x].tail']) writeFileSync(join(repoRoot, 'local-filter', name), 'private\n');
     mkdirSync(join(repoRoot, '.git', 'tools'));
     writeFileSync(join(repoRoot, '.git', 'tools', 'printf'), '#!/bin/sh\ncat "$1"\n', { mode: 0o755 });
     vi.stubEnv('OMC_TEST_FILTER_TAIL', '.git/extra');

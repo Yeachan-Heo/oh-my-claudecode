@@ -57,7 +57,7 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -68,6 +68,7 @@ import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName, keptCommitRefs, listKeptCommits } from './git-worktree.js';
 import { awkProgramNames, sedScriptNames } from './inline-programs.js';
+import { expandShellGlob } from './shell-glob.js';
 import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { asciiLowerCase, canonicalConfigKey, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, postMergeHookConfigOverrides } from './merge-config.js';
 import { appendToInbox } from './worker-bootstrap.js';
@@ -1089,6 +1090,8 @@ type ShellScopeChange = 'open' | 'define' | 'close' | 'leave' | 'pipe' | 'backgr
 interface ShellFlow {
   passesOn: (index: number) => boolean;
   scopeChanges: Map<number, ShellScopeChange>;
+  /** Whether the word that ends there is the subject or a pattern of `case`, which the shell only compares. */
+  isCompared: (index: number) => boolean;
 }
 
 /** Variables when a group, its current list of commands and its current command started, and what decides if they run. */
@@ -1156,13 +1159,19 @@ function shellFlow(command: string): ShellFlow {
     switchTo(end, { passesOn, outer: current });
   };
   let patternNext = false;
+  let patternStart = 0;
+  const comparedParts: Array<{ start: number; end: number }> = [];
+  const endPattern = (end: number): void => {
+    if (patternNext) comparedParts.push({ start: patternStart, end });
+    patternNext = false;
+  };
   let functionNext = false;
   const close = (end: number, closer: string): void => {
     // The `)` of a case pattern closes nothing.
     if (groups.at(-1)?.closer !== closer) {
       const matchesAll = /(?:^|[\s|(;])\*\s*$/.test(command.slice(0, end - 1));
       scopeChanges.set(end - closer.length, !patternNext ? 'end' : matchesAll ? 'default' : 'branch');
-      patternNext = false;
+      endPattern(end - closer.length);
       switchTo(end, { passesOn: false, outer: current.outer });
       return;
     }
@@ -1223,6 +1232,7 @@ function shellFlow(command: string): ShellFlow {
       if (text.startsWith(';;') && groups.at(-1)?.closer === 'esac') {
         scopeChanges.set(match.index, 'next');
         patternNext = true;
+        patternStart = end;
       } else if (!continuesList) {
         scopeChanges.set(match.index, text === '&' ? 'background' : text === '&&' ? 'and' : text === '||' ? 'or' : 'end');
       }
@@ -1233,9 +1243,10 @@ function shellFlow(command: string): ShellFlow {
         scopeChanges.set(match.index, definesFunction ? 'define' : 'open');
         open(end, SHELL_GROUP_ENDS[text]!);
         patternNext = text === 'case';
+        patternStart = end;
         commandPosition = text === '{' || text === 'if' || text === 'while' || text === 'until';
       } else if (Object.values(SHELL_GROUP_ENDS).includes(text)) {
-        patternNext = false;
+        endPattern(match.index);
         close(end, text);
       } else {
         const closer = groups.at(-1)?.closer;
@@ -1255,7 +1266,8 @@ function shellFlow(command: string): ShellFlow {
     }
     return false;
   };
-  return { passesOn, scopeChanges };
+  const isCompared = (index: number): boolean => comparedParts.some(({ start, end }) => start < index && index <= end);
+  return { passesOn, scopeChanges, isCompared };
 }
 
 /**
@@ -1273,6 +1285,7 @@ function shellFlow(command: string): ShellFlow {
  * for commands that do not read it, and may name files for any other program.
  * `$PWD`, `$(pwd)`, the directories `git rev-parse` prints, environment
  * variables and variables the command itself assigns are expanded first, also with a default value (`${NAME:-word}`).
+ * File name patterns outside quotes stand for the files in the leader checkout that they match.
  * An assignment in a subshell, a pipeline or the background, or in front of a command, does not reach later commands.
  * One in a branch, a loop, a function or after `&&` or `||` may not run, so the command is read again for each outcome.
  */
@@ -1314,7 +1327,14 @@ function shellRunMentionsLeaderPath(
   let nextDocument = 0;
   let commandDocuments: HereDocument[] = [];
   let word = '';
+  // The word with a backslash before each quoted character, so that the others can form a file name pattern.
+  let pattern = '';
   let started = false;
+  const add = (text: string, quoted: boolean): void => {
+    word += text;
+    pattern += quoted ? text.replace(/[^\w/.]/gu, '\\$&') : text;
+  };
+  const trackedNames = new Set<string>();
   let quote = '';
   let program: string | undefined;
   let runner: string | undefined;
@@ -1482,11 +1502,39 @@ function shellRunMentionsLeaderPath(
   const startedShellVariables = (): ReadonlyMap<string, string> => new Map(
     [...variables, ...commandEnvironment].filter(([name]) => !removedFromEnvironment.has(name)),
   );
-  const namesLeaderPath = (name: string, isOperand = true): boolean => isLeaderCommandPath(name)
+  const namesLeaderPath = (name: string, isOperand = true): boolean => isLeaderCommandPath(name) && !trackedNames.has(name)
     && (hasPathSeparator(name) || (isOperand && existsSync(join(cwd, name))))
     && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined;
+  /** The files that the shell puts in place of the word. None for a redirection, where `sh` takes the name as it is. */
+  const matchedFiles = (): string[] => {
+    if (inputRedirection || !/[*?[]/.test(pattern) || (program === undefined && SHELL_ASSIGNMENT.test(word))) return [];
+    const files = expandShellGlob(cwd, pattern);
+    if (files.length === 0) return files;
+    try {
+      // One call answers for most files what would otherwise take several calls for each.
+      for (const name of gitOutput(cwd, 'ls-files', '-z', '--', `:(glob)${pattern}`).split('\0')) {
+        if (name && lstatSync(join(cwd, name)).isFile()) trackedNames.add(name);
+      }
+    } catch {
+      // Each name is looked up on its own.
+    }
+    return files;
+  };
   const check = (): void => {
     if (!started) return;
+    // The shell only compares the subject and the patterns of `case`, so they open no file.
+    if (!flow.isCompared(position)) {
+      const files = matchedFiles();
+      for (const name of files.length > 0 ? files : [word]) {
+        word = name;
+        checkWord();
+      }
+    }
+    word = '';
+    pattern = '';
+    started = false;
+  };
+  const checkWord = (): void => {
     if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData(), startedShellVariables())) opensPath = true;
     // A bare word is a file or directory only as an operand or a redirection (`python3 filter.py`, `cd .git`): as the
     // program it is looked up in PATH.
@@ -1519,8 +1567,6 @@ function shellRunMentionsLeaderPath(
       expressionArguments.push(word);
     }
     if (!takesExpression && program !== 'unset' && (leaderPath || attachedPath)) mentionsPath = true;
-    word = '';
-    started = false;
   };
   const documentNamesPath = (body: string): boolean => body.split(/[\s'"`$(){};|&<>=,]+/).some(name => isLeaderCommandPath(name)
     && (hasPathSeparator(name) || existsSync(join(cwd, name)))
@@ -1567,7 +1613,7 @@ function shellRunMentionsLeaderPath(
         const splits = !quote && !assigns;
         for (const [position, part] of (splits ? value.split(/[ \t\n]+/) : [value]).entries()) {
           if (position > 0) check();
-          word += part;
+          add(part, !splits);
           if (part || !splits) started = true;
         }
         index += match[0].length - 1;
@@ -1579,7 +1625,7 @@ function shellRunMentionsLeaderPath(
         // Arithmetic runs only the substitutions inside it.
         const script = body.startsWith('(') && body.endsWith(')') ? `: "${body}"` : body;
         if (commandMentionsLeaderPath(cwd, script, incomingTree, false, variables)) opensPath = true;
-        word += command.slice(index, end + 1);
+        add(command.slice(index, end + 1), true);
         started = true;
         index = end;
         continue;
@@ -1590,7 +1636,7 @@ function shellRunMentionsLeaderPath(
         quote = '';
         continue;
       }
-      word += char;
+      add(char, true);
       started = true;
       continue;
     }
@@ -1603,12 +1649,12 @@ function shellRunMentionsLeaderPath(
         const next = command[index + 1]!;
         if (next === '"' || next === '\\' || next === '$' || next === '`') {
           index += 1;
-          word += next;
+          add(next, true);
           started = true;
           continue;
         }
       }
-      word += char;
+      add(char, true);
       started = true;
       continue;
     }
@@ -1652,14 +1698,14 @@ function shellRunMentionsLeaderPath(
     if (char === '\\') {
       if (index + 1 < command.length) {
         index += 1;
-        word += command[index]!;
+        add(command[index]!, true);
         started = true;
       }
       continue;
     }
     // A word such as `{`, `then` or `done` that opens, divides or closes a group.
     if (!started) changeScope(flow.scopeChanges.get(index));
-    word += char;
+    add(char, false);
     started = true;
   }
   position = command.length;
@@ -2800,16 +2846,16 @@ function advanceLeader(
   } catch (err) {
     return { status: 'blocked', detail: gitErrorText(err) };
   }
-  const keepsHistory = (tip: string): boolean => {
-    for (const base of workerSha ? [leaderSha, workerSha] : [leaderSha]) {
-      try {
-        gitOutput(repoRoot, 'merge-base', '--is-ancestor', '--', base, tip);
-      } catch {
-        return false;
-      }
+  /** Throws when Git cannot tell, which is no reason to drop the commit of a hook. */
+  const keepsHistory = (tip: string): boolean => (workerSha ? [leaderSha, workerSha] : [leaderSha]).every((base) => {
+    try {
+      gitOutput(repoRoot, 'merge-base', '--is-ancestor', '--', base, tip);
+      return true;
+    } catch (err) {
+      if ((err as { status?: number }).status === 1) return false;
+      throw err;
     }
-    return true;
-  };
+  });
   // The signature check runs a configured program, so the worker is read after it.
   const revalidateSource = (): LeaderAdvance | undefined =>
     verifyBeforePublish?.() ? { status: 'signature-rejected' } : revalidateWorker?.();
@@ -2852,17 +2898,17 @@ function advanceLeader(
   // Verification runs a configured gpg program; the leader can change under it.
   const afterVerify = revalidatePinnedLeader(repoRoot, leaderBranch, leaderSha, { path: leaderWtAfter });
   if (afterVerify) return afterVerify;
-  let hookTip: string | undefined;
-  try {
-    hookTip = gitOutput(publishedTree, 'rev-parse', '--verify', 'HEAD^{commit}');
-  } catch {
-    hookTip = undefined;
-  }
   let finalTip = mergeCommit;
   let rejectedHookTip: string | undefined;
-  if (hookTip !== undefined && hookTip !== mergeCommit) {
-    if (keepsHistory(hookTip)) finalTip = hookTip;
-    else rejectedHookTip = hookTip;
+  try {
+    const hookTip = gitOutput(publishedTree, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}');
+    if (hookTip !== mergeCommit) {
+      if (keepsHistory(hookTip)) finalTip = hookTip;
+      else rejectedHookTip = hookTip;
+    }
+  } catch (err) {
+    // Status 1 means that the hook left HEAD without a commit. After any other error the hook may have made one.
+    if ((err as { status?: number }).status !== 1) return { status: 'blocked', detail: gitErrorText(err) };
   }
 
   const advanced: LeaderAdvance = rejectedHookTip === undefined

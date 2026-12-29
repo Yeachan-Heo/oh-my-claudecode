@@ -11,6 +11,19 @@ describe('names in inline programs', () => {
     ['$0 == ".git/extra" || /".git\\/extra"/ { print ".git/extra" }', []],
     ['{ print $1 / 2 } # getline < ".git/extra"', []],
     ['{ x = $1 / 2; getline y < ".git/extra"; print x / y }', ['.git/extra']],
+    ['BEGIN { getline line < "/dev/null"; print ".git/local" }', ['/dev/null']],
+    ['BEGIN { while ((getline line < "/dev/null") > 0) x = ".git/local"; print x }', ['/dev/null']],
+    ['BEGIN { print ".git/local" | "cat"; print(".git/a") > "/dev/stderr" }', ['cat', '/dev/stderr']],
+    ['BEGIN { x = ".git/local"; "date" | getline; system("true"); print x, (1 > 2) }', ['date', 'true']],
+    ['BEGIN { d = ".git"; f = d "/extra"; getline < f }', ['.git', '/extra']],
+    ['BEGIN { f = 1 ? ".git/a" : ".git/b"; getline x[1] < f }', ['.git/a', '.git/b']],
+    ['BEGIN { a[".git/extra"]; for (f in a) while ((getline line < f) > 0) print line }', ['.git/extra']],
+    ['BEGIN { n = split(".git/a .git/b", a, " "); getline line < a[1] }', ['.git/a .git/b', ' ']],
+    ['function show(f) { getline line < f; print line } BEGIN { show(".git/extra"); print ".git/local" }', ['.git/extra']],
+    ['function name() { return ".git/extra" } BEGIN { getline line < name() }', ['.git/extra']],
+    ['BEGIN { ARGV[1] = ".git/extra"; ARGC = 2 } { print }', ['.git/extra']],
+    ['BEGIN { getline line < \\\n".git/extra" }', ['.git/extra']],
+    ['@include ".git/lib.awk"\nBEGIN { print ".git/local" }', ['.git/lib.awk']],
   ])('reads the awk program %s', (program, names) => {
     expect(awkProgramNames(program)).toEqual(names);
   });

@@ -196,6 +196,40 @@ describe('auto-merge post-merge hooks', () => {
     expect(events()).toContainEqual(expect.objectContaining({ type: 'hook_commit_rejected' }));
   });
 
+  it.skipIf(process.platform === 'win32').each(['--is-ancestor', 'HEAD^{commit}'])(
+    'keeps a ref-only post-merge hook commit when git fails once to read %s',
+    async (failing) => {
+      const { repoRoot, leaderBranch } = config;
+      git(repoRoot, 'checkout', '--detach');
+      const handle = await start();
+      await handle.registerWorker('worker-1');
+      await fixture.commitFile('worker-1', 'result.txt', 'worker');
+      const bin = join(repoRoot, '..', 'failing-git');
+      const fault = join(bin, 'fault');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      mkdirSync(bin);
+      writeFileSync(join(bin, 'git'), [
+        '#!/bin/sh',
+        `case "$*" in *'${failing}'*) if [ -f '${fault}' ]; then rm '${fault}'; echo 'fatal: read error' >&2; exit 128; fi;; esac`,
+        `exec '${realGit}' "$@"`,
+        '',
+      ].join('\n'), { mode: 0o755 });
+      installGitHook('post-merge', [
+        'echo 1 > generated.txt',
+        'git add generated.txt',
+        'git commit -m "hook commit"',
+        `[ -f "$0.failed" ] || { touch "$0.failed"; : > '${fault}'; }`,
+      ].join('\n'));
+      vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+
+      for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+      expect(existsSync(fault)).toBe(false);
+      expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:generated.txt`)).toBe('1');
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      expect(events()).not.toContainEqual(expect.objectContaining({ type: 'hook_commit_rejected' }));
+    },
+  );
+
   it('retries a ref-only post-merge hook commit after a ref lock clears', async () => {
     const { repoRoot, leaderBranch } = config;
     commit(repoRoot, 'counter.txt', '0\n');
