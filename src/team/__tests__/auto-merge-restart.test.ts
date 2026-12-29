@@ -378,6 +378,233 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_succeeded')).toHaveLength(1);
   });
 
+  it('does not restore a previously accepted worker commit after a leader reset and restart with the worktree base', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    const sha = await fixture.commitFile(worker.name, 'worker.txt', 'previously accepted work\n');
+    await initial.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(savedState().lastShas[worker.name]).toBe(sha);
+
+    git(config.repoRoot, 'reset', '--hard', reset);
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+    expect(fixture.getBranchSha(worker.branch)).toBe(sha);
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(events().filter((event) => event.type === 'merge_succeeded')).toHaveLength(1);
+  });
+
+  it.each(['before-stop', 'while-down'])('keeps a merged worker out after a leader reset %s and across two restarts', async (timing) => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    const sha = await fixture.commitFile(worker.name, 'worker.txt', 'previously accepted work\n');
+    await initial.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+
+    if (timing === 'before-stop') {
+      git(config.repoRoot, 'reset', '--hard', reset);
+      expect(await drain(initial)).toEqual({
+        unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+      });
+    } else {
+      expect(await drain(initial)).toEqual({ unmerged: [] });
+      git(config.repoRoot, 'reset', '--hard', reset);
+    }
+
+    for (let restart = 0; restart < 2; restart += 1) {
+      const restarted = await start();
+      await restarted.registerWorker(worker.name, reset);
+      await restarted.pollOnce();
+      expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+      expect(fixture.getBranchSha(worker.branch)).toBe(sha);
+      expect(await drain(restarted)).toEqual({
+        unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+      });
+      expect(ancestryStatus(sha)).toBe(1);
+    }
+    expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
+    expect(events().filter((event) => event.type === 'merge_succeeded')).toHaveLength(1);
+  });
+
+  it('keeps merged work out after a partial leader reset and a worker commit on top', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first accepted work\n');
+    await initial.pollOnce();
+    const afterFirstMerge = fixture.getBranchSha(config.leaderBranch);
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'second accepted work\n');
+    await initial.pollOnce();
+    expect(ancestryStatus(first)).toBe(0);
+    expect(ancestryStatus(second)).toBe(0);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    // Rewind only the second merge: the first worker commit stays in the leader.
+    git(config.repoRoot, 'reset', '--hard', afterFirstMerge);
+    expect(ancestryStatus(first, afterFirstMerge)).toBe(0);
+    expect(ancestryStatus(second, afterFirstMerge)).toBe(1);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    await restarted.pollOnce();
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(afterFirstMerge);
+    expect(fixture.getBranchSha(worker.branch)).toBe(second);
+    expect(ancestryStatus(second)).toBe(1);
+  });
+
+  it('keeps merged work out after the worker adds commits on top and the leader resets', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    const merged = await fixture.commitFile(worker.name, 'merged.txt', 'accepted work\n');
+    await initial.pollOnce();
+    expect(ancestryStatus(merged)).toBe(0);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    git(config.repoRoot, 'reset', '--hard', reset);
+    const newer = await fixture.commitFile(worker.name, 'newer.txt', 'follow-up work\n');
+    expect(ancestryStatus(merged, newer)).toBe(0);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    await restarted.pollOnce();
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+    expect(fixture.getBranchSha(worker.branch)).toBe(newer);
+    expect(ancestryStatus(newer)).toBe(1);
+  });
+
+  it('keeps a post-merge-hook leader reset out after a restart with the worktree base', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    const sha = await fixture.commitFile(worker.name, 'discarded.txt', 'withdrawn work\n');
+    installGitHook('post-merge', [
+      'if test "$(git symbolic-ref -q HEAD)" = "refs/heads/' + config.leaderBranch + '" && test ! -f "$0.merged"; then',
+      '  git reset --hard ' + reset,
+      'fi',
+    ].join('\n'));
+
+    await initial.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+    expect(await drain(initial)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+    expect(fixture.getBranchSha(worker.branch)).toBe(sha);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
+  it('resumes merging new worker work after the user brings merged commits back into the leader', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    const sha = await fixture.commitFile(worker.name, 'worker.txt', 'accepted work\n');
+    await initial.pollOnce();
+    const mergedHead = fixture.getBranchSha(config.leaderBranch);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    git(config.repoRoot, 'reset', '--hard', reset);
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    await restarted.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+
+    // The user restores the merged commits, then the worker commits more work.
+    git(config.repoRoot, 'reset', '--hard', mergedHead);
+    const next = await fixture.commitFile(worker.name, 'next.txt', 'new work\n');
+    await restarted.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(ancestryStatus(next)).toBe(0);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(next)).toBe(0);
+  });
+
+  it('still attempts never-merged conflicting work after a restart with the worktree base', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    const sha = await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
+    commit(config.repoRoot, 'README.md', '# leader edit\n');
+    const leaderSha = fixture.getBranchSha(config.leaderBranch);
+    expect(await drain(initial)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'merge-conflict' }],
+    });
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'merge-conflict' }],
+    });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(leaderSha);
+    expect(fixture.getBranchSha(worker.branch)).toBe(sha);
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(2);
+  });
+
+  it('merges observed work after a restart when no merged tip is recorded', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const sha = await fixture.commitFile(worker.name, 'observed.txt', 'observed worker work\n');
+    // State written with lastShas but no merged tip, including an older state file.
+    atomicWriteJson(persistedPath, { lastShas: { [worker.name]: sha }, mergedShas: {} });
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it('merges observed work after a restart with state from an older version', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const sha = await fixture.commitFile(worker.name, 'observed.txt', 'observed worker work\n');
+    atomicWriteJson(persistedPath, { lastShas: { [worker.name]: sha } });
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
+  it('does not crash on unreadable persisted state', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    rmSync(persistedPath, { force: true, recursive: true });
+    mkdirSync(persistedPath);
+    const sha = await fixture.commitFile(worker.name, 'work.txt', 'worker work\n');
+
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
   it.each(['poll', 'drain', 'restart'])(
     'preserves worker work and a discarded leader prefix when reconciled by %s',
     async (route) => {

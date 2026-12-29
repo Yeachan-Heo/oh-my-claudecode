@@ -126,8 +126,15 @@ export interface OrchestratorHandle {
 
 interface PersistedState {
   lastShas: Record<string, string>;
+  /**
+   * The latest worker tip that reached the leader through auto-merge, per worker.
+   * Kept separately from observed tips so a later leader reset can keep a merged tip out.
+   */
+  mergedShas?: Record<string, string>;
   service?: { generation: number; attemptId: string };
 }
+
+const OBJECT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
 
@@ -542,6 +549,21 @@ export async function startMergeOrchestrator(
     && liveServiceOwners.get(config.teamName)?.attemptId === service.attemptId;
 
   const workers = new Map<string, WorkerEntry>();
+  // Merged tips loaded from disk and updated as this service lands merges.
+  const mergedShas = new Map<string, string>();
+  try {
+    if (existsSync(persistedPath)) {
+      const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as Partial<PersistedState> | null;
+      const saved = persisted?.mergedShas;
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+        for (const [name, sha] of Object.entries(saved)) {
+          if (typeof sha === 'string' && OBJECT_SHA.test(sha)) mergedShas.set(name, sha);
+        }
+      }
+    }
+  } catch {
+    // Older versions lack mergedShas and unreadable state is treated as absent.
+  }
   const mutex = createMutex();
   let stopped = false;
   let polling = false;
@@ -552,6 +574,7 @@ export async function startMergeOrchestrator(
       lastShas: Object.fromEntries(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
       ),
+      mergedShas: Object.fromEntries(mergedShas),
       ...(service ? { service } : {}),
     };
     try {
@@ -647,12 +670,15 @@ export async function startMergeOrchestrator(
     entry: WorkerEntry,
     tips: WorkerTips,
     freshWorktreeBaseSha?: string,
-  ): 'integrated' | 'inherited' | 'eligible' | 'unknown' {
+  ): 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown' {
     const { workerSha, leaderSha } = tips;
     if (isAncestor(workerSha, leaderSha)) {
       entry.baseSha = workerSha;
       entry.consecutiveFailures = 0;
       return 'integrated';
+    }
+    for (const mergedSha of mergedShas.values()) {
+      if (isAncestor(mergedSha, workerSha) && !isAncestor(mergedSha, leaderSha)) return 'withdrawn';
     }
     if (isInheritedTip(entry, workerSha)) return 'inherited';
     const baseSha = freshWorktreeBaseSha ?? entry.baseSha;
@@ -861,6 +887,10 @@ export async function startMergeOrchestrator(
         }
 
         const status = workerStatus(entry, tips);
+        if (status === 'withdrawn') {
+          entry.lastCheckedLeaderSha = tips.leaderSha;
+          return 'worker-base-unknown';
+        }
         if (status === 'integrated' || status === 'inherited' || (status === 'unknown' && !draining)) {
           entry.lastCheckedLeaderSha = tips.leaderSha;
           return status === 'unknown' ? 'worker-base-unknown' : undefined;
@@ -935,6 +965,9 @@ export async function startMergeOrchestrator(
           return 'leader-blocked';
         }
         entry.leaderBlockedKey = undefined;
+        // The merge reached the leader. Record the worker tip even if a post-merge hook resets it now.
+        mergedShas.set(entry.workerName, workerSha);
+        persistState();
 
         // A post-merge hook can undo the merge before Git returns.
         entry.baseSha = undefined;
@@ -1067,7 +1100,11 @@ export async function startMergeOrchestrator(
             freshWorktreeBaseSha,
           );
           // Leave any eligible work observed during registration for the first poll.
-          if (status !== 'eligible') entry.lastCheckedLeaderSha = leaderSha;
+          if (status !== 'eligible') {
+            entry.lastCheckedLeaderSha = leaderSha;
+            // Keep the creation base for when a withdraw-before-restart is later restored to the leader.
+            if (status === 'withdrawn' && freshWorktreeBaseSha) entry.baseSha = freshWorktreeBaseSha;
+          }
         }
       } catch {
         // A live tip can be reconciled on a later poll or drain when Git is readable.
@@ -1078,7 +1115,8 @@ export async function startMergeOrchestrator(
 
     async unregisterWorker(workerName: string): Promise<void> {
       if (!ownsService()) return;
-      if (workers.delete(workerName)) persistState();
+      const removedMerged = mergedShas.delete(workerName);
+      if (workers.delete(workerName) || removedMerged) persistState();
     },
 
     setPaused(value: boolean): void {
