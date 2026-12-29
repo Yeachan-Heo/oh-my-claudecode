@@ -556,8 +556,11 @@ export function needCycles(features: readonly FeatureEntry[]): string[][] {
   return cycles;
 }
 
-/** A variable name that looks like a credential. Setting entries have no secret marker, so the name is the test. */
-const SECRET_NAME = /TOKEN|KEY|SECRET|PASSWORD|WEBHOOK/;
+/**
+ * A variable name that looks like a credential: it ends in the word (`..._TOKEN`, `..._API_KEY`, `..._WEBHOOK_URL`). Entries have no
+ * secret marker, so the name is the test. A plural such as `..._TOKENS` is a count, not a credential.
+ */
+const SECRET_NAME = /(TOKEN|KEY|SECRET|PASSWORD|WEBHOOK)(_URL)?$/;
 
 /**
  * Problems in the loaded entries: duplicate ids or variables (buildRegistry throws on the first), missing `effects`,
@@ -594,6 +597,9 @@ export function entryProblems(
     }
   };
   for (const feature of features) {
+    if (feature.switch.kind === 'manual' && feature.switch.readByOmc === true && feature.switch.env !== undefined && SECRET_NAME.test(feature.switch.env)) {
+      problems.push(`${feature.id}: a secret cannot be read by the omc commands from settings.json (readByOmc)`);
+    }
     checkEffects(feature.id, feature.effects);
     checkText(feature.id, feature.title, feature.summary);
     if (!options.docExists(feature.docs.split('#')[0])) problems.push(`${feature.id}: docs ${feature.docs} does not exist`);

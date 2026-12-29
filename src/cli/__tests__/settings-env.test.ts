@@ -283,6 +283,22 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     },
   );
 
+  it('loads the spend ceiling from settings.json for omc team, and a shell value wins', () => {
+    // OMC_SPEND_CEILING_TOKENS is a manual switch of spend-ceiling; the others are values of the same feature.
+    const tokens = 'OMC_SPEND_CEILING_TOKENS';
+    const dir = configDir('spend-ceiling-settings', { env: { [tokens]: '1000', OMC_SPEND_LAUNCH_BOUND_TOKENS: '5000', OMC_PRICING_FILE: '/invented/pricing.json' } });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = loadRegistry(env, dir);
+    expect(loaded.get(tokens)).toBe('1000');
+    expect(loaded.get('OMC_SPEND_LAUNCH_BOUND_TOKENS')).toBe('5000');
+    expect(loaded.get('OMC_PRICING_FILE')).toBe('/invented/pricing.json');
+    expect(env[tokens]).toBe('1000');
+
+    const shell: NodeJS.ProcessEnv = { [tokens]: '100000' };
+    expect(loadRegistry(shell, dir).has(tokens)).toBe(false);
+    expect(shell[tokens]).toBe('100000');
+  });
+
   it('loads the permission option of team-read-guard in each of its values, and a shell value wins', () => {
     const name = 'OMC_TEAM_WORKER_PERMISSIONS';
     for (const value of ['guarded', 'probe', 'bypass']) {

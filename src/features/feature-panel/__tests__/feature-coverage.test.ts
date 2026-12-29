@@ -254,6 +254,24 @@ describe('the checks on sample data', () => {
     ]);
   });
 
+  it('reads a count ending in TOKENS as a count, not as a secret, and refuses a manual switch named as one', () => {
+    const counted: GroupFile = {
+      features: [feature('a')],
+      settings: [{ kind: 'value', name: 'OMC_SPEND_LAUNCH_BOUND_TOKENS', feature: 'a', readByOmc: true }],
+      internal: [],
+    };
+    expect(entryProblems(new Map<EntryFile, GroupFile>([['code', counted]]), { complete: false, docExists: () => true })).toEqual([]);
+
+    const secretSwitch: GroupFile = {
+      features: [{ ...feature('b'), switch: { kind: 'manual', env: 'OMC_TEST_WEBHOOK_URL', howTo: 'Set it.', readByOmc: true } }],
+      settings: [],
+      internal: [],
+    };
+    expect(entryProblems(new Map<EntryFile, GroupFile>([['code', secretSwitch]]), { complete: false, docExists: () => true })).toEqual([
+      'b: a secret cannot be read by the omc commands from settings.json (readByOmc)',
+    ]);
+  });
+
   it('does not count a command item as a place of its adapter', () => {
     const policy = (item: string): SettingEntry => ({
       kind: 'option',

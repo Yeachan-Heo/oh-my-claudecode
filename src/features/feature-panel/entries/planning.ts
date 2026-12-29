@@ -713,11 +713,6 @@ const file: GroupFile = {
     },
     {
       kind: 'value',
-      name: 'OMC_PRICING_FILE',
-      feature: 'budget-enforce',
-    },
-    {
-      kind: 'value',
       name: 'OMC_PYTHON_LSP',
       feature: 'lsp-tools',
     },

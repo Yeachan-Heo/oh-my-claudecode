@@ -80,8 +80,12 @@ export type Switch =
       /** A variable written before the command runs. */
       env?: { env: string } & OnOff;
     }
-  /** For a value the user must set by hand, e.g. `OMC_JEV`. The panel shows the state and the instruction. */
-  | { kind: 'manual'; env?: string; off?: string; howTo: string };
+  /**
+   * For a value the user must set by hand, e.g. `OMC_JEV`. The panel shows the state and the instruction.
+   * `readByOmc`: the omc commands also read `env` from settings.json, so any text that is not blank there is loaded (see
+   * loadableVariables). Not for a secret: entryProblems refuses it.
+   */
+  | { kind: 'manual'; env?: string; off?: string; howTo: string; readByOmc?: true };
 
 export type WhenUnset = { state: 'on' | 'off' } | { state: 'depends'; note: string };
 
