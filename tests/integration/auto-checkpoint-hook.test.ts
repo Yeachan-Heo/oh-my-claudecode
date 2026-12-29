@@ -652,6 +652,35 @@ exec '${realGit}' "$@"
       expect([count(dir), count(other)]).toEqual([1, 1]);
     });
 
+    it.skipIf(process.platform === 'win32')('reports the failure of both repositories in one notice', async () => {
+      const { dir, call } = dirtyRepo();
+      const other = gitRepo();
+      writeFileSync(join(other, 'a.txt'), 'other work\n');
+      const path = process.env.PATH ?? '';
+      const bin = tempDir('omc-auto-bin-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      // The filter search fails in both repositories. Each failure writes its own first line to stderr, which becomes the reason in the
+      // notice. The program's repository comes first in the notice, then the session's.
+      writeFileSync(join(bin, 'git'), `#!/bin/sh
+case " $* " in
+  *" config --includes "*)
+    case "$(pwd -P)" in
+      '${realpathSync(dir)}') echo 'stub failed in the program repository' >&2; exit 2 ;;
+      '${realpathSync(other)}') echo 'stub failed in the session repository' >&2; exit 3 ;;
+    esac ;;
+esac
+exec '${realGit}' "$@"
+`, { mode: 0o755 });
+      vi.stubEnv('PATH', `${bin}:${path}`);
+      const notice = await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: dir }, cwd: other });
+      vi.stubEnv('PATH', path);
+
+      const parts = (notice ?? '').split(WORK_POINT_FAILED_NOTICE);
+      expect(parts).toHaveLength(3);
+      expect(parts[1].trim()).toBe('git config failed: stub failed in the program repository');
+      expect(parts[2].trim()).toBe('git config failed: stub failed in the session repository');
+    });
+
     it.skipIf(process.platform === 'win32')('takes one work point for a repository the program names through a link to it', async () => {
       const { dir, call } = dirtyRepo();
       const link = join(tempDir('omc-auto-link-'), 'repo');

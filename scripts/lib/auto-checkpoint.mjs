@@ -280,7 +280,7 @@ function workDirectories(tool, input, cwd) {
 
 /**
  * The work point of one directory of a program call. A pause (pausedUntil) is written at once, so it never drops the change of another
- * directory. The notice comes with the state change it needs (filterNotified); saveWork saves that change only for the notice it returns.
+ * directory. The filter notice comes with the state change it needs (filterNotified); saveWork saves that change only for the filter notice it returns.
  */
 async function workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause }) {
   const repository = gitRoot(directory) ?? directory;
@@ -308,8 +308,9 @@ async function workPointIn(directory, { sessionId, tool, agentId, states, path, 
 
 /**
  * PreToolUse with OMC_PRESERVE_DIRTY: before a tool runs a program, record the work tree, whatever the call says it does. A failed
- * snapshot never blocks the tool. Returns the notice for the user, if any. The directories are those of workDirectories; they share one
- * time limit, the program directory first. A failure in one of them does not stop the work point of the other.
+ * snapshot never blocks the tool. Returns the notices for the user, one per line, if any. The directories are those of workDirectories; they
+ * share one time limit, the program directory first. A failure in one of them does not stop the work point of the other, and each failure is
+ * reported.
  */
 export async function saveWork({ sessionId, toolName, agentId, command, input, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS }) {
   if (preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' || !SESSION_ID.test(sessionId) || typeof toolName !== 'string') return undefined;
@@ -330,22 +331,32 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
     const states = readState(path) ?? {};
     const checkpoint = await loadCheckpoints();
     const deadline = Date.now() + timeoutMs;
-    let told;
+    const results = [];
     for (const [index, directory] of directories.entries()) {
       const left = deadline - Date.now();
       // The first directory may have taken the whole time limit. Then the second gets no attempt. A failure of the second with little time
       // left sets no pause and gets the short notice.
       if (index > 0 && left <= 0) break;
       const mayPause = index === 0 || left > timeoutMs / 2;
-      // Every directory gets its point. The user hears only the first notice of the call, so only that notice's state change is saved.
-      const found = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause });
-      told ??= found;
+      // Every directory gets its point, and each failure is reported. The filter notice is shown once per call: the first one in directory
+      // order, and only its state change is saved.
+      const result = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause });
+      if (result) results.push(result);
     }
-    if (told?.change) {
-      states[told.repository] = { ...states[told.repository], ...told.change };
+    const notices = [];
+    let filter;
+    for (const result of results) {
+      if (result.change) {
+        if (filter) continue;
+        filter = result;
+      }
+      if (!notices.includes(result.notice)) notices.push(result.notice);
+    }
+    if (filter) {
+      states[filter.repository] = { ...states[filter.repository], ...filter.change };
       writeState(path, states);
     }
-    return told?.notice;
+    return notices.length > 0 ? notices.join('\n') : undefined;
   });
 }
 
