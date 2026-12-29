@@ -33,6 +33,9 @@ export function uniquePids(pids: number[]): number[] {
 /** Environment entry a scale-up or scale-down operation puts on its process and that Git/hook descendants inherit. */
 export const SCALE_UP_DESCENDANT_ENV_KEY = 'OMC_TEAM_SCALE_UP_OPERATION';
 
+/** Names the team instance of a runtime that the MCP server started, so a forced shutdown can recognize it as the owner. */
+export const RESIDENT_RUNTIME_INSTANCE_ENV_KEY = 'OMC_TEAM_RUNTIME_INSTANCE_ID';
+
 let descendantMarkerTurn: Promise<unknown> = Promise.resolve();
 
 /**

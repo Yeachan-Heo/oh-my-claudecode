@@ -478,6 +478,8 @@ export interface TeamScaleDownAttempt {
   phase: 'draining' | 'effects' | 'failed';
   pid: number;
   process_started_at: string;
+  /** Start of the process that made the first attempt, once another process resumed it. Children of that attempt can be older than `process_started_at`. */
+  first_process_started_at?: string;
   /** Token inherited by this operation's child processes (Git/hooks) and read from their environment. */
   descendant_marker?: string;
   workers: Array<{

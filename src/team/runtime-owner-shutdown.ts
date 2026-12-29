@@ -4,7 +4,9 @@ import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { atomicWriteJson } from './fs-utils.js';
-import { inspectScaleUpDescendants, startIdentityProvesReboot, type ScaleOperationKind } from './scale-up-descendants.js';
+import {
+  inspectScaleUpDescendants, RESIDENT_RUNTIME_INSTANCE_ENV_KEY, startIdentityProvesReboot, type ScaleOperationKind,
+} from './scale-up-descendants.js';
 import { inspectServiceOwnerGroup, ownerTeamTreePaths, terminateServiceOwnerProcessGroup } from './runtime-owner-process-tree.js';
 import type { ShutdownOptionsV2, ShutdownTeamV2Result } from './runtime-v2.js';
 import { assertTeamStatePathSafeSync, canonicalTeamStatePath, TeamPaths } from './state-paths.js';
@@ -65,9 +67,21 @@ function isFenceProcessStopped(record: { pid: number; process_started_at: string
   return isProcessIdentityDead(record);
 }
 
+type ScaleFenceRecord = Pick<NonNullable<TeamConfig['active_scale_up']>, 'process_started_at' | 'pid' | 'descendant_marker'>
+  & Pick<NonNullable<TeamConfig['active_scale_down']>, 'first_process_started_at'>;
+
+/** The earliest process start a child of this operation can follow. Children of an attempt before a reboot are gone. */
+function scaleOperationStart(record: ScaleFenceRecord): string {
+  const first = record.first_process_started_at;
+  if (!first || startIdentityProvesReboot(first)) return record.process_started_at;
+  const ticks = (identity: string): number => Number(/:(\d+)$/.exec(identity)?.[1] ?? Number.NaN);
+  // Without a boot id, a later start than the resuming process can only come from an earlier boot.
+  return ticks(first) > ticks(record.process_started_at) ? record.process_started_at : first;
+}
+
 /** The one descendant check shared by the dead-owner and owner-group shutdown paths. */
 function inspectScaleFenceDescendants(
-  record: Pick<NonNullable<TeamConfig['active_scale_up']>, 'process_started_at' | 'pid' | 'descendant_marker'>,
+  record: ScaleFenceRecord,
   kind: ScaleOperationKind,
 ): ReturnType<typeof inspectScaleUpDescendants> {
   if (!record.descendant_marker) {
@@ -75,7 +89,7 @@ function inspectScaleFenceDescendants(
     if (startIdentityProvesReboot(record.process_started_at)) return { status: 'stopped' };
     return { status: 'unknown', reason: `${kind}_descendant_marker_missing` };
   }
-  return inspectScaleUpDescendants(record.descendant_marker, record.process_started_at, record.pid, kind);
+  return inspectScaleUpDescendants(record.descendant_marker, scaleOperationStart(record), record.pid, kind);
 }
 
 function scaleFenceDescendantDetail(
@@ -94,7 +108,7 @@ interface ScaleFenceDecision {
 }
 
 function decideUnfinishedScaleFence(
-  record: Pick<NonNullable<TeamConfig['active_scale_up']>, 'process_started_at' | 'pid' | 'descendant_marker'>,
+  record: ScaleFenceRecord,
   processGone: boolean,
   force: boolean,
   kind: ScaleOperationKind,
@@ -190,7 +204,9 @@ export function decideDeadOwnerActiveFences(
 /**
  * A detached owner is launched either as the initial service owner (mode in
  * argv) or as a recovery successor (only the runtime path in argv, mode in
- * OMC_RECOVERY_OWNER_INPUT). Bind either launch form to this instance.
+ * OMC_RECOVERY_OWNER_INPUT). A runtime that the MCP server started can become
+ * the owner during recovery; it has only the runtime path in argv and its
+ * instance in OMC_TEAM_RUNTIME_INSTANCE_ID. Bind each launch form to this instance.
  */
 function ownedServiceOwnerLaunchMatches(pid: number, instanceId: string): boolean {
   let argv: string[];
@@ -208,7 +224,9 @@ function ownedServiceOwnerLaunchMatches(pid: number, instanceId: string): boolea
   } catch {
     return false;
   }
-  for (const entry of environ.split('\0')) {
+  const entries = environ.split('\0');
+  // A successor started by an MCP runtime inherits that runtime's instance, so its own input decides.
+  for (const entry of entries) {
     if (!entry.startsWith('OMC_RECOVERY_OWNER_INPUT=')) continue;
     try {
       const input = JSON.parse(entry.slice('OMC_RECOVERY_OWNER_INPUT='.length)) as { instanceId?: unknown };
@@ -218,7 +236,7 @@ function ownedServiceOwnerLaunchMatches(pid: number, instanceId: string): boolea
       return false;
     }
   }
-  return false;
+  return entries.includes(`${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${instanceId}`);
 }
 
 /** Caller must hold the team instance lifecycle lock. */

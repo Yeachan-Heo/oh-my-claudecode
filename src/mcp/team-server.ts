@@ -47,6 +47,7 @@ import type { OmcTeamJob, TeamPaneArtifact } from './team-job-convergence.js';
 import { isValidTeamInstanceId, isValidTmuxServerIdentity, type TeamConfig } from '../team/types.js';
 import { providerForTeamTarget, sendToWorker, type WorkerPaneOwnership } from '../team/tmux-session.js';
 import { readTeamConfig } from '../team/monitor.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from '../team/scale-up-descendants.js';
 import { getWorkerProviderLiveness } from '../team/worker-provider-liveness.js';
 import {
   assertTeamInstanceUnderLock,
@@ -543,7 +544,7 @@ async function handleStart(args: unknown): Promise<TeamToolResponse> {
   let child: ChildProcessWithoutNullStreams;
   try {
     child = spawn(process.execPath, [runtimeCliPath], {
-      env: { ...process.env, OMC_JOB_ID: jobId, OMC_JOBS_DIR },
+      env: { ...process.env, OMC_JOB_ID: jobId, OMC_JOBS_DIR, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: instanceId },
       stdio: ['pipe', 'pipe', 'pipe'],
       // Recovery can make this runtime the team's owner. Its Git and hook children are found by its process group,
       // so it must not share the group of this server. Windows finds them through parent links instead.

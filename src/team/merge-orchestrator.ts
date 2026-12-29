@@ -902,7 +902,7 @@ export async function startMergeOrchestrator(
       startedFrom: string;
       target: string;
       aborted: boolean;
-      headsSinceReset?: string[];
+      resets: Array<{ to: string; headsSince: string[] }>;
       finished?: boolean;
       finishReturn?: string;
       leftForWorker?: boolean;
@@ -911,15 +911,13 @@ export async function startMergeOrchestrator(
       const latest = attempts[attempts.length - 1];
       const phase = parseRebaseReflogPhase(entry.message);
       if (phase === 'ambiguous') return undefined;
-      for (const attempt of attempts) attempt.headsSinceReset?.push(entry.newSha);
+      for (const attempt of attempts) for (const reset of attempt.resets) reset.headsSince.push(entry.newSha);
       if (phase === 'start') {
-        attempts.push({ startedFrom: entry.oldSha, target: entry.newSha, aborted: false });
+        attempts.push({ startedFrom: entry.oldSha, target: entry.newSha, aborted: false, resets: [] });
       } else if (phase === 'abort' && latest && entry.newSha === latest.startedFrom) {
         latest.aborted = true;
       } else if (phase === 'reset') {
-        for (const attempt of attempts) {
-          if (attempt.startedFrom === entry.newSha) attempt.headsSinceReset = [];
-        }
+        for (const attempt of attempts) attempt.resets.push({ to: entry.newSha, headsSince: [entry.newSha] });
       } else if (phase === 'finish' && latest) {
         latest.finished = true;
         latest.finishReturn = parseRebaseFinishReturn(entry.message);
@@ -935,11 +933,12 @@ export async function startMergeOrchestrator(
       for (let index = 0; index < attempts.length; index += 1) {
         const attempt = attempts[index]!;
         if (attempt.aborted) continue;
-        // Everything an attempt rewrote descends from its target. A reset to the attempt's start
-        // discarded it only if HEAD never contained that target again: a later rebase could have
-        // copied its commits under new names.
-        const { headsSinceReset, target } = attempt;
-        if (headsSinceReset && ![...headsSinceReset, workerSha].some((head) => isAncestor(target, head))) continue;
+        // Everything an attempt rewrote descends from its target. A reset to the attempt's start, or to
+        // a commit before it, discarded it only if HEAD never contained that target again: a later rebase
+        // could have copied its commits under new names.
+        const { resets, startedFrom, target } = attempt;
+        if (resets.some((reset) => isAncestor(reset.to, startedFrom)
+          && ![...reset.headsSince, workerSha].some((head) => isAncestor(target, head)))) continue;
         // A rebase of another branch or of a detached HEAD says nothing about the worker's, unless the worker's history or
         // the start of a later rebase contains its target: then its commits may have come along.
         const otherBranch = attempt.leftForWorker

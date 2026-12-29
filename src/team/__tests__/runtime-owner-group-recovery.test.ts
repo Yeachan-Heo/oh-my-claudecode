@@ -214,20 +214,15 @@ async function spawnOrphanGroupMember(): Promise<{ leaderPid: number; memberPid:
 
 
 
-async function spawnRecoverySuccessor(cwd: string, instanceId: string): Promise<ChildProcess> {
+async function spawnRuntimeOwner(cwd: string, env: NodeJS.ProcessEnv): Promise<ChildProcess> {
   const scriptPath = join(cwd, 'recovery-successor.cjs');
   writeFileSync(scriptPath, 'setInterval(() => {}, 1000);\n', 'utf8');
   const child = spawn(process.execPath, [scriptPath], {
     detached: true,
     stdio: 'ignore',
-    env: {
-      ...process.env,
-      OMC_RECOVERY_OWNER_INPUT: JSON.stringify({
-        teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'successor-request', instanceId,
-      }),
-    },
+    env: { ...process.env, ...env },
   });
-  if (!child.pid) throw new Error('recovery successor did not start');
+  if (!child.pid) throw new Error('runtime owner did not start');
   return child;
 }
 
@@ -299,13 +294,17 @@ describe('service owner group classification and recovery', () => {
     },
   );
 
-  it.skipIf(process.platform !== 'linux')(
-    'retires a Linux recovery successor launched through OMC_RECOVERY_OWNER_INPUT',
-    async () => {
+  it.skipIf(process.platform !== 'linux').each([
+    ['a recovery successor', { OMC_RECOVERY_OWNER_INPUT: JSON.stringify({ instanceId: INSTANCE_ID }) }, true],
+    ['a runtime started by the MCP server', { OMC_TEAM_RUNTIME_INSTANCE_ID: INSTANCE_ID }, true],
+    ['a runtime of another instance', { OMC_TEAM_RUNTIME_INSTANCE_ID: '00000000-0000-4000-8000-000000000000' }, false],
+  ])(
+    'retires a Linux owner only when its launch names this instance: %s',
+    async (_name, env, retired) => {
       const cwd = mkdtempSync(join(tmpdir(), 'omc-recovery-successor-'));
       dirs.push(cwd);
       seedServiceTeam(cwd);
-      const child = await spawnRecoverySuccessor(cwd, INSTANCE_ID);
+      const child = await spawnRuntimeOwner(cwd, env);
       children.push(child);
       const liveStart = currentProcessStartIdentity(child.pid!);
       const liveStrict = currentStrictProcessStartIdentity(child.pid!);
@@ -318,8 +317,10 @@ describe('service owner group classification and recovery', () => {
       });
       writeOwnerIntoConfig(cwd, TEAM, owner);
       const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
-      await expect(retireServiceOwnerGroupUnderLock(binding, owner, false)).resolves.toBe(true);
-      expect(isProcessIdentityDead(owner)).toBe(true);
+      const retirement = retireServiceOwnerGroupUnderLock(binding, owner, false);
+      if (retired) await expect(retirement).resolves.toBe(true);
+      else await expect(retirement).rejects.toThrow('runtime_owner_fence_lost');
+      expect(isProcessIdentityDead(owner)).toBe(retired);
     },
   );
 

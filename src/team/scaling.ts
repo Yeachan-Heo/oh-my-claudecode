@@ -2168,6 +2168,7 @@ export async function scaleDownOwned(
                   phase: "draining" as const,
                   pid: process.pid,
                   process_started_at: processStartedAt,
+                  first_process_started_at: resumeFailed.first_process_started_at ?? resumeFailed.process_started_at,
                   workers: resumeWorkers,
                   state_revision: nextRevision,
                   updated_at: now,

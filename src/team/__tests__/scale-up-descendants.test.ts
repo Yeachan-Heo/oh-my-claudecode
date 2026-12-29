@@ -46,6 +46,7 @@ vi.mock('node:fs', async (importOriginal) => {
 import {
   inspectScaleUpDescendants, readLinuxProcStat, SCALE_UP_DESCENDANT_ENV_KEY,
 } from '../scale-up-descendants.js';
+import { decideDeadOwnerActiveFences } from '../runtime-owner-shutdown.js';
 
 const children: ChildProcess[] = [];
 
@@ -110,6 +111,26 @@ describe('scale-up descendant inspection', () => {
       // process forked is not in the snapshot.
       fault.procEntries = ['2147483647'];
       expect(inspectScaleUpDescendants(marker, testStartIdentity())).toEqual({ status: 'alive', pids: [pid] });
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'keeps a resumed scale-down blocked while a child of its first attempt cannot be read',
+    () => {
+      const marker = `scale-down-resumed-${process.pid}`;
+      fault.environPid = spawnChild(marker);
+      const now = new Date().toISOString();
+      const fence = {
+        operation_id: 'resumed', phase: 'effects', pid: 2_147_483_647, process_started_at: 'linux:999999999999',
+        first_process_started_at: testStartIdentity(), descendant_marker: marker, workers: [], state_revision: 3,
+        created_at: now, updated_at: now,
+      };
+      const decision = decideDeadOwnerActiveFences(
+        { active_scale_down: fence as never },
+        { epoch: 1, nonce: 'owner', pid: 2_147_483_647, process_started_at: 'linux:1' },
+      );
+      expect(decision.block.active_scale_down).toBe(true);
+      expect(decision.detail?.active_scale_down).toContain(`proc_environ_unreadable:${fault.environPid}`);
     },
   );
 

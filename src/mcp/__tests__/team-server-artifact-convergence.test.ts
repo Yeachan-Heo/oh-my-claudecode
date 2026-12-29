@@ -1043,23 +1043,26 @@ describe('team-server artifact convergence + scoped cleanup', () => {
     const { spawn } = await vi.importActual<typeof import('child_process')>('child_process');
     let group: string | undefined;
     let pid: number | undefined;
+    let instance: string | undefined;
     childMocks.spawn.mockImplementation((_command: string, _args: string[], options: import('child_process').SpawnOptions) => {
       const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], options);
       pid = child.pid;
+      instance = options.env?.OMC_TEAM_RUNTIME_INSTANCE_ID;
       group = execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf-8' }).trim();
       child.kill('SIGKILL');
       return child;
     });
 
-    await callCapturedTool({
+    const response = await callCapturedTool({
       teamName: 'process-group-team',
       agentTypes: ['claude'],
       tasks: [{ subject: 'one', description: 'desc' }],
       cwd: join(testRoot, 'process-group-workspace'),
-    }, 'omc_run_team_start');
+    }, 'omc_run_team_start') as { content: Array<{ text: string }> };
 
     expect(pid).toBeGreaterThan(0);
     expect(group).toBe(String(pid));
+    expect(instance).toBe(parseResponseText(response.content[0].text).instanceId);
   });
 
   it('marks a code-zero child with empty stdout failed without terminal proof', async () => {

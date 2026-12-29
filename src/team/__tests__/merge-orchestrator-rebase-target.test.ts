@@ -292,11 +292,15 @@ describe('auto-merge rebase target proof', () => {
     expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, rebasedWorker2Sha)).toBe(true);
   }, 30_000);
 
-  it('merges after a foreign rebase is discarded by reset and a fan-out rebase succeeds', async () => {
+  it.each([
+    ['its start', false],
+    ['a commit before its start', true],
+  ])('merges after a foreign rebase is discarded by a reset to %s and a fan-out rebase succeeds', async (_name, extraCommit) => {
     const teamName = `rebase-reset-foreign-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, handle, worker1Sha, worker2Sha } = await setupFanOut(teamName);
     const foreign = createForeignCommit(repoRoot, base, 'foreign.txt', 'foreign\n');
     const worker2Wt = fixture.workers[1].worktreePath;
+    if (extraCommit) await fixture.commitFile(fixture.workers[1].name, 'extra.txt', 'discarded\n');
     // A clean rebase onto a non-leader commit, then discarded back to the original worker tip.
     git(worker2Wt, 'rebase', foreign);
     expect(isAncestor(repoRoot, foreign, git(worker2Wt, 'rev-parse', 'HEAD'))).toBe(true);

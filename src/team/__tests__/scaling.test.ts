@@ -1713,6 +1713,7 @@ describe('scaleUp duplicate worker guard', () => {
     const resumed = saved.find((c: any) => c?.active_scale_down?.operation_id === 'failed-dead-owner');
     expect(resumed).toBeTruthy();
     expect(resumed.active_scale_down.workers).toEqual([{ name: 'worker-2', pane_id: '%2' }]);
+    expect(resumed.active_scale_down).toMatchObject({ process_started_at: 'linux:live', first_process_started_at: 'dead-process' });
   });
 
   it('reclaims a failed scale-down fence for the same live owner (resumable cleanup)', async () => {

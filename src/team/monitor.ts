@@ -230,6 +230,7 @@ function isScaleDownAttempt(value: unknown): boolean {
   return isRecord(value) && isNonEmptyString(value.operation_id) && ['draining', 'effects', 'failed'].includes(value.phase as string)
     && (value.instance_id === undefined || isValidTeamInstanceId(value.instance_id))
     && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.process_started_at)
+    && (value.first_process_started_at === undefined || isNonEmptyString(value.first_process_started_at))
     && (value.descendant_marker === undefined || (typeof value.descendant_marker === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value.descendant_marker)))
     && Array.isArray(value.workers)
     && value.workers.every(worker => isRecord(worker) && isNonEmptyString(worker.name)
