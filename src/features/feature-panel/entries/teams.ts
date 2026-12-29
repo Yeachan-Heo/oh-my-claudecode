@@ -292,7 +292,7 @@ const features: FeatureEntry[] = [
         text: 'Each reference model receives the user and assistant text, with tool calls and tool results cut to 2000 characters each.',
       },
     ],
-    surface: 'session',
+    surface: 'both',
     needs: [
       { kind: 'feature', anyOf: ['provider-proxy'] },
       { kind: 'command', run: 'omc moa list' },
