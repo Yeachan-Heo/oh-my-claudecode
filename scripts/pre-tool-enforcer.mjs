@@ -5416,10 +5416,11 @@ async function main() {
         const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
         const input = data.tool_input || data.toolInput || {};
         const call = { sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: input.command, input, cwd: directory, stateDir };
-        const saved = await saveWork(call);
+        // The work point's notice is kept before the turn point runs: if the turn point throws, its notice still reaches the user.
+        checkpointNotice = (await saveWork(call)) ?? '';
         const notice = await onPreTool(call);
         // Both notices stay: each on its own line, and a line that repeats an earlier one is shown once.
-        checkpointNotice = [...new Set([saved, notice].filter(Boolean).flatMap((text) => text.split('\n')))].join('\n');
+        if (notice) checkpointNotice = [...new Set([checkpointNotice, notice].filter(Boolean).flatMap((text) => text.split('\n')))].join('\n');
       } catch { /* fail-open */ }
     }
 

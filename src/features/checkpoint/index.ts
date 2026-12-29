@@ -445,23 +445,48 @@ function indexRecords(output: Buffer): Map<string, IndexRecord> {
  * Brings the snapshot index to the tracked entries of the real index (mode and blob). An entry that differs is replaced, and one the
  * real index lacks is removed, so a file committed or staged since the last snapshot is taken as it is now. An entry that matches
  * keeps its stat data, so `git add` re-reads only the files whose stat data changed.
+ *
+ * The real index lacks the untracked files too, but a snapshot's earlier untracked entries are kept (see untrackedKept): removing them
+ * would make `git add` hash every untracked file again on each snapshot. `untracked` lists the untracked files, raw names, on demand.
  */
-function syncSnapshotIndex(repo: Repo, indexEnv: NodeJS.ProcessEnv, scope: readonly string[]): void {
+function syncSnapshotIndex(repo: Repo, indexEnv: NodeJS.ProcessEnv, scope: readonly string[], untracked: () => Buffer[]): void {
   const real = indexRecords(gitBytes(repo, ["ls-files", "--stage", "-z", "--", ...scope]));
   const snapshot = indexRecords(gitBytes(repo, ["ls-files", "--stage", "-z", "--", ...scope], { env: indexEnv }));
+  const kept = untrackedKept(repo, untracked, [...snapshot.values()].filter((entry) => !real.has(entry.path.toString("latin1"))));
   const changes: Buffer[] = [];
   for (const [path, entry] of real) {
     if (snapshot.get(path)?.key !== entry.key) changes.push(entry.line);
   }
   for (const [path, entry] of snapshot) {
     // Mode 0 removes the entry.
-    if (!real.has(path)) changes.push(Buffer.concat([Buffer.from(`0 ${"0".repeat(entry.sha.length)} 0\t`), entry.path]));
+    if (!real.has(path) && !kept.has(path)) changes.push(Buffer.concat([Buffer.from(`0 ${"0".repeat(entry.sha.length)} 0\t`), entry.path]));
   }
   if (changes.length === 0) return;
   gitBytes(repo, ["update-index", "-z", "--index-info"], {
     env: indexEnv,
     input: Buffer.concat(changes.flatMap((line) => [line, Buffer.from([0])])),
   });
+}
+
+/**
+ * The paths among `candidates` (snapshot entries the real index lacks) that stay in the snapshot index: the ones still untracked and not
+ * ignored, whose blob the object store has. The blob check keeps the index from naming an object a prune removed; such a path is hashed
+ * again. A candidate that is gone from the worktree, or now ignored, is not kept, so the snapshot drops it as before.
+ */
+function untrackedKept(repo: Repo, untracked: () => Buffer[], candidates: readonly IndexRecord[]): Set<string> {
+  if (candidates.length === 0) return new Set();
+  const listed = new Set(untracked().map((path) => path.toString("latin1")));
+  const present = candidates.filter((entry) => listed.has(entry.path.toString("latin1")));
+  if (present.length === 0) return new Set();
+  const missing = missingObjects(repo, [...new Set(present.map((entry) => entry.sha))]);
+  return new Set(present.filter((entry) => !missing.has(entry.sha)).map((entry) => entry.path.toString("latin1")));
+}
+
+/** The object ids among `shas` that the object store of the repository lacks. */
+function missingObjects(repo: Repo, shas: readonly string[]): Set<string> {
+  // The format names the id only: the default one reads every object's header, which costs five times as much for a loose object.
+  const listed = git(repo, ["cat-file", "--batch-check=%(objectname)"], { input: Buffer.from(shas.map((sha) => `${sha}\n`).join("")) });
+  return new Set(listed.split("\n").filter((line) => line.endsWith(" missing")).map((line) => line.slice(0, -" missing".length)));
 }
 
 /**
@@ -482,7 +507,13 @@ function snapshotTreeOn(
   }
   // The OMC state directory is left out of the sync and of the staging unless the caller keeps it; both share this scope.
   const scope = includeOmcState ? ["."] : [".", OMC_STATE_EXCLUDE];
-  syncSnapshotIndex(repo, indexEnv, scope);
+  // One listing of the untracked files serves the sync, the secret names and the size limit: each listing walks the worktree.
+  let listing: Buffer[] | undefined;
+  const untrackedListing = (): Buffer[] => {
+    listing ??= nulRecords(gitBytes(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...scope]));
+    return listing;
+  };
+  syncSnapshotIndex(repo, indexEnv, scope, untrackedListing);
   // A sparse checkout's cone refuses a path outside it, and the sandbox's own files sit outside the cone whenever `.omc/` is not part
   // of it. Staging with `--sparse` allows them, and the exclusions are applied while staging so an excluded path is never visited at
   // all: a sandbox worktree with no commit checked out would otherwise fail the add. The files the checkout leaves out are then put
@@ -493,11 +524,7 @@ function snapshotTreeOn(
   // with the caller's excludes unless the caller records it: `git add` would record each as a gitlink, and a nested repository without a
   // commit fails the whole snapshot. Only the sandbox records one, so it can refuse what a fork cannot restore.
   // Untracked files that look like secrets (the pointer expansion's list of secret paths) stay out of every snapshot.
-  // One listing of the untracked files serves the secret names and, with a size limit, the files over it: the copy reads it anyway.
-  const untracked =
-    excludeSecrets || oversized !== undefined
-      ? nulRecords(gitBytes(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...scope])).map((record) => record.toString("utf8"))
-      : [];
+  const untracked = excludeSecrets || oversized !== undefined ? untrackedListing().map((record) => record.toString("utf8")) : [];
   const secrets = excludeSecrets ? untracked.filter((path) => snapshotSecretPath(path)) : [];
   if (oversized !== undefined) oversized.omitted.push(...oversizedFiles(repo, untracked, oversized.maxBytes));
   const excluded = [
@@ -1404,9 +1431,13 @@ function identicalToCheckpoint(
  * ancestors again with lstat and unlinks the entry itself, never through a link, so a link's target stays.
  */
 function applyRestore(repo: Repo, plan: RestorePlan, restore: () => void): void {
-  if (plan.remove.length > 0) {
+  const dropFromIndex = [...plan.remove, ...plan.kept];
+  if (dropFromIndex.length > 0) {
+    // The kept files leave the index too, with the removed ones: a staged or committed kept file would otherwise be deleted by the restore,
+    // which takes the index to the checkpoint's tree and, without overlay, deletes what that tree lacks. Only the index entry goes; the
+    // file stays on disk with its bytes.
     gitBytes(repo, ["update-index", "--force-remove", "-z", "--stdin"], {
-      input: Buffer.from(plan.remove.map((file) => `${file}\0`).join("")),
+      input: Buffer.from(dropFromIndex.map((file) => `${file}\0`).join("")),
       detached: false,
     });
   }
@@ -1568,23 +1599,29 @@ function collectShadowGarbage(repo: Repo): void {
   if (gitDir === undefined) return;
   // A gc that cannot start, because the time limit of the snapshot has passed, writes nothing: it has nothing to clean up after.
   gitTimeout(repo);
+  const started = Date.now();
   try {
     // LC_ALL=C: the message that names a running gc is matched in English.
     git({ ...repo, env: { ...repo.env, LC_ALL: "C" } }, ["gc", "--prune=1.hour.ago", "--quiet"]);
   } catch (error) {
-    if (/gc is already running/.test(String(error instanceof Error ? error.message : error))) return;
-    removeGcLeftovers(gitDir, Date.now());
+    const message = String(error instanceof Error ? error.message : error);
+    if (/gc is already running/.test(message)) return;
+    // A gc that ran out of its time limit was stopped by a signal, and git removes its lock on that signal. This gc held the lock, so
+    // the packs it wrote since it started are its own.
+    removeGcLeftovers(gitDir, { since: /timed out after/.test(message) ? started : undefined, ended: Date.now() });
     throw error;
   }
 }
 
 /**
- * Removes what a gc left when it was killed: its lock and the temporary packs it wrote up to `ended`. A lock that names a live process
- * belongs to a running gc, and a repository without a lock was never taken by a gc: then nothing is removed.
+ * Removes what a gc left behind: its lock, and the temporary packs it wrote in the window (from `since` when given, up to `ended`). A lock
+ * that names a live process belongs to a gc that runs now: nothing is removed. Without `since` (the gc failed for another reason) a
+ * repository without a lock was never taken by a gc: then nothing is removed either.
  */
-function removeGcLeftovers(gitDir: string, ended: number): void {
+function removeGcLeftovers(gitDir: string, window: { since?: number; ended: number }): void {
   const lock = join(gitDir, "gc.pid");
-  if (!existsSync(lock) || gcLockHeld(lock)) return;
+  if (existsSync(lock) && gcLockHeld(lock)) return;
+  if (!existsSync(lock) && window.since === undefined) return;
   rmSync(lock, { force: true });
   const pack = join(gitDir, "objects", "pack");
   if (!existsSync(pack)) return;
@@ -1592,7 +1629,8 @@ function removeGcLeftovers(gitDir: string, ended: number): void {
     if (!name.startsWith("tmp_pack_")) continue;
     const file = join(pack, name);
     const written = lstatSync(file, { throwIfNoEntry: false })?.mtimeMs ?? Number.NaN;
-    if (written <= ended) rmSync(file, { force: true });
+    // The file times come from the kernel's coarse clock, which can read up to a second before `since` for a pack written at its start.
+    if (written <= window.ended && (window.since === undefined || written >= window.since - 1000)) rmSync(file, { force: true });
   }
 }
 

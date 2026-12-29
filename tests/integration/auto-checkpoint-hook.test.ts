@@ -6,9 +6,11 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  statSync,
   readFileSync,
   realpathSync,
   rmSync,
+  utimesSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -452,6 +454,24 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       expect(() => rollbackToCheckpoint(dir, point.id, false, { paths: ['big.bin'] })).toThrow('is not in the checkpoint');
       expect(rollbackToCheckpoint(dir, point.id, true).kept).toEqual(['big.bin']);
       expect(readFileSync(join(dir, 'big.bin'), 'utf8')).toBe('x'.repeat(4096));
+    });
+
+    it('keeps a left-out file that git tracks (staged, or committed) on disk, byte for byte, for a directory and the whole tree', async () => {
+      const body = 'y'.repeat(4096);
+      for (const committed of [false, true]) {
+        const { dir, call } = dirtyRepo();
+        vi.stubEnv('OMC_PRESERVE_MAX_BYTES', '1024');
+        mkdirSync(join(dir, 'data'));
+        writeFileSync(join(dir, 'data', 'big.bin'), body);
+        expect(await saveWork(call)).toContain('data/big.bin');
+        git(dir, ['add', 'data/big.bin']);
+        if (committed) git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'big']);
+        const [point] = listCheckpoints(dir);
+        rollbackToCheckpoint(dir, point.id, false, { paths: ['data'] });
+        expect(readFileSync(join(dir, 'data', 'big.bin'), 'utf8')).toBe(body);
+        rollbackToCheckpoint(dir, point.id, true);
+        expect(readFileSync(join(dir, 'data', 'big.bin'), 'utf8')).toBe(body);
+      }
     });
 
     it('names a file a later point leaves out once, and the newest point keeps both files on a rollback', async () => {
@@ -914,6 +934,21 @@ exec '${realGit}' "$@"
       expect(new Set(lines).size).toBe(lines.length);
     }, 30_000);
 
+    it.skipIf(process.platform === 'win32')('keeps the work point notice when the turn point of the same call throws', async () => {
+      const dir = gitRepo();
+      const home = tempDir('omc-auto-home-');
+      const bin = tempDir('omc-auto-bin-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      // Every write-tree fails, as on an unreadable file: the work point fails, and so does the turn point of the same call.
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" write-tree "*) echo 'fatal: unreadable file' >&2; exit 128 ;; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+      const env = { OMC_PRESERVE_DIRTY: '1', PATH: `${bin}:${process.env.PATH ?? ''}` };
+      await userTurn(dir, home, env, 'tidy the data folder', []);
+      writeFileSync(join(dir, 'a.txt'), 'later work\n');
+      const hook = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Bash', tool_input: { command: 'make' } }, dir, hookEnv(home, env));
+      expect(hook.code).toBe(0);
+      expect(String(JSON.parse(hook.stdout).systemMessage)).toContain(WORK_POINT_FAILED_NOTICE);
+    }, 30_000);
+
     it('covers a program of the project that has the name of a read command', async () => {
       const { dir, call } = dirtyRepo();
       expect(await saveWork({ ...call, command: 'ls' })).toBeUndefined();
@@ -1258,6 +1293,65 @@ describe('automatic checkpoints: whole-tree rollback, index, merges, filters, se
   });
 });
 
+describe('turn points and the snapshot index of untracked files', () => {
+  /** The `ls-files --stage` line of `path` in the snapshot index that automatic points keep in the repository. */
+  function snapshotIndexLine(dir: string, path: string): string {
+    const index = join(dir, git(dir, ['rev-parse', '--git-path', 'omc-checkpoint-index']));
+    return execFileSync('git', ['ls-files', '--stage', '--', path], { cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_INDEX_FILE: index } }).trim();
+  }
+
+  it('keeps an untracked file in the snapshot index, so a later point does not hash it again', async () => {
+    const dir = gitRepo();
+    writeFileSync(join(dir, 'big.bin'), 'x'.repeat(4096));
+    // git re-reads a file written in the same second as the index (its stat data is racy). The file is older than the index here.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    recordTurnPoint(dir, 's1', 1, 'auto t1 s1/main: x');
+    const blob = snapshotIndexLine(dir, 'big.bin').split(/\s+/)[1];
+    const object = join(dir, '.git', 'objects', blob.slice(0, 2), blob.slice(2));
+    // Writing a blob again renews its mtime, so an unchanged mtime means the point did not hash the file.
+    const old = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+    utimesSync(object, old, old);
+    writeFileSync(join(dir, 'a.txt'), 'edit\n');
+    recordTurnPoint(dir, 's1', 2, 'auto t2 s1/main: y');
+    expect(snapshotIndexLine(dir, 'big.bin')).toBe(`100644 ${blob} 0\tbig.bin`);
+    expect(Math.abs(statSync(object).mtimeMs - old.getTime())).toBeLessThan(1000);
+  });
+
+  it('takes a same-size edit made in the same second as the point; the next point holds the new bytes', () => {
+    for (let round = 0; round < 20; round++) {
+      const dir = gitRepo();
+      writeFileSync(join(dir, 'same.txt'), 'aaaa');
+      recordTurnPoint(dir, 's1', 1, 'auto t1 s1/main: x');
+      writeFileSync(join(dir, 'same.txt'), 'bbbb');
+      const id = recordTurnPoint(dir, 's1', 2, 'auto t2 s1/main: y');
+      expect(git(dir, ['show', `${id}:same.txt`])).toBe('bbbb');
+    }
+  });
+
+  it('hashes again an untracked file whose blob the object store lost, and the point holds it', () => {
+    const dir = gitRepo();
+    writeFileSync(join(dir, 'lost.txt'), 'lost\n');
+    recordTurnPoint(dir, 's1', 1, 'auto t1 s1/main: x');
+    const sha = snapshotIndexLine(dir, 'lost.txt').split(/\s+/)[1];
+    rmSync(join(dir, '.git', 'objects', sha.slice(0, 2), sha.slice(2)));
+    writeFileSync(join(dir, 'a.txt'), 'edit\n');
+    const id = recordTurnPoint(dir, 's1', 2, 'auto t2 s1/main: y');
+    expect(git(dir, ['show', `${id}:lost.txt`])).toBe('lost');
+    expect(() => git(dir, ['cat-file', '-e', sha])).not.toThrow();
+  });
+
+  it('drops an untracked file the ignore rules now cover, and one that was deleted', () => {
+    const dir = gitRepo();
+    writeFileSync(join(dir, 'kept.txt'), 'k\n');
+    writeFileSync(join(dir, 'gone.txt'), 'g\n');
+    recordTurnPoint(dir, 's1', 1, 'auto t1 s1/main: x');
+    writeFileSync(join(dir, '.gitignore'), 'kept.txt\n');
+    rmSync(join(dir, 'gone.txt'));
+    const id = recordTurnPoint(dir, 's1', 2, 'auto t2 s1/main: y');
+    expect(git(dir, ['ls-tree', '-r', '--name-only', id]).split('\n').sort()).toEqual(['.gitignore', 'a.txt']);
+  });
+});
+
 describe('auto checkpoints outside git (shadow repository)', () => {
   it('snapshots into a shadow repository under the OMC home and leaves the directory without .git', async () => {
     const dir = tempDir('omc-auto-nogit-');
@@ -1288,6 +1382,60 @@ describe('auto checkpoints outside git (shadow repository)', () => {
       else process.env.OMC_HOME = previousHome;
     }
     expect(readFileSync(join(dir, 'x.txt'), 'utf8')).toBe('original\n');
+  });
+
+  /** A git wrapper for the gc of a shadow repository: `gcBody` runs in place of gc; every other call reaches the real git. */
+  function gcWrapper(gcBody: string): { bin: string; log: string } {
+    const bin = tempDir('omc-auto-gc-bin-');
+    const log = join(bin, 'gc-git-dir');
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(
+      join(bin, 'git'),
+      `#!/bin/sh\ncase " $* " in *" gc "*)\n  echo "$GIT_DIR" > '${log}'\n${gcBody}\n  ;;\nesac\nexec '${realGit}' "$@"\n`,
+      { mode: 0o755 },
+    );
+    return { bin, log };
+  }
+
+  it.skipIf(process.platform === 'win32')('removes the temporary packs of a gc that ran out of its time limit, though git had removed its lock', async () => {
+    const home = tempDir('omc-auto-home-');
+    vi.stubEnv('OMC_HOME', join(home, 'omc-home'));
+    const dir = tempDir('omc-auto-gc-dir-');
+    writeFileSync(join(dir, 'f.txt'), 'one\n');
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 60_000 });
+    writeFileSync(join(dir, 'f.txt'), 'two\n');
+    // The gc takes the lock, writes a temporary pack, and then stops on SIGTERM as git does: it removes its lock on the way out.
+    const { bin, log } = gcWrapper([
+      `  echo "$$ ${hostname()}" > "$GIT_DIR/gc.pid"`,
+      `  : > "$GIT_DIR/objects/pack/tmp_pack_killed"`,
+      `  trap 'rm -f "$GIT_DIR/gc.pid"; exit 143' TERM`,
+      `  sleep 30 & wait $!`,
+    ].join('\n'));
+    // Old points are pruned with the new one (OMC_AUTO_CHECKPOINT_DAYS=0): that starts the gc.
+    vi.stubEnv('OMC_AUTO_CHECKPOINT_DAYS', '0');
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 1500 });
+    const gitDir = readFileSync(log, 'utf8').trim();
+    expect(existsSync(join(gitDir, 'gc.pid'))).toBe(false);
+    expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_killed'))).toBe(false);
+  }, 30_000);
+
+  it('keeps the temporary packs of a gc that failed for another reason, when no lock was left', async () => {
+    const home = tempDir('omc-auto-home-');
+    vi.stubEnv('OMC_HOME', join(home, 'omc-home'));
+    const dir = tempDir('omc-auto-gc-dir-');
+    writeFileSync(join(dir, 'f.txt'), 'one\n');
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 60_000 });
+    writeFileSync(join(dir, 'f.txt'), 'two\n');
+    const { bin, log } = gcWrapper([
+      `  : > "$GIT_DIR/objects/pack/tmp_pack_failed"`,
+      `  echo 'fatal: simulated gc failure' >&2; exit 128`,
+    ].join('\n'));
+    vi.stubEnv('OMC_AUTO_CHECKPOINT_DAYS', '0');
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    recordWorkPoint(dir, 'work s1/main in d: before Bash', { shadowFallback: true, timeoutMs: 60_000 });
+    const gitDir = readFileSync(log, 'utf8').trim();
+    expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_failed'))).toBe(true);
   });
 
   it('creates nothing outside git while the switch is off', async () => {
