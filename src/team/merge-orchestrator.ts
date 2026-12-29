@@ -67,7 +67,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName, keptCommitRefs, listKeptCommits } from './git-worktree.js';
-import { awkProgramNames, sedScriptNames } from './inline-programs.js';
+import { awkAssignment, awkProgramNames, sedScriptNames } from './inline-programs.js';
 import { usesText } from './inline-code.js';
 import { expandShellGlob } from './shell-glob.js';
 import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
@@ -679,9 +679,9 @@ const COMMAND_RUNNERS: Record<string, { flags: RegExp; withArgument?: string }> 
 const TEXT_COMMANDS = new Set(['printf', 'echo', 'expr', 'basename', 'dirname', ':', 'true', 'false']);
 /**
  * What the value of an option is. An 'expression' or an 'expressionFile' replaces the expression operand. The value of
- * an 'optional' one is never the next word.
+ * an 'optional' one is never the next word. An 'assignment' sets a variable of the expression, as operands can do then.
  */
-type ExpressionOption = 'expression' | 'expressionFile' | 'file' | 'text' | 'optional';
+type ExpressionOption = 'expression' | 'expressionFile' | 'file' | 'text' | 'optional' | 'assignment';
 interface ExpressionCommand {
   short: Record<string, ExpressionOption>;
   long: Record<string, ExpressionOption>;
@@ -697,9 +697,8 @@ const GREP_COMMAND: ExpressionCommand = {
   },
 };
 const AWK_COMMAND: ExpressionCommand = {
-  // A variable can hold the name of a file that the program reads.
-  short: { e: 'expression', f: 'expressionFile', E: 'expressionFile', v: 'file', i: 'file', F: 'text' },
-  long: { source: 'expression', file: 'expressionFile', exec: 'expressionFile', assign: 'file', include: 'file', 'field-separator': 'text' },
+  short: { e: 'expression', f: 'expressionFile', E: 'expressionFile', v: 'assignment', i: 'file', F: 'text' },
+  long: { source: 'expression', file: 'expressionFile', exec: 'expressionFile', assign: 'assignment', include: 'file', 'field-separator': 'text' },
   expressionNames: awkProgramNames,
 };
 /** Commands whose first operand is a pattern or a script, unless an option gives it. The other operands are files. */
@@ -722,14 +721,16 @@ const INTERPRETER = /^(?:python|perl|ruby|node|bun|php|lua)[\d.]*$/;
 const INLINE_CODE_OPTION = /^(?:-[A-Za-z]*[ceEpr]|--(?:eval|print))$/;
 
 /**
- * The arguments of an EXPRESSION_COMMANDS program that may name files, and its expression. An unknown option may carry
- * a file too.
+ * The arguments of an EXPRESSION_COMMANDS program that may name files, and its expression, with the variables that the
+ * arguments set. An unknown option may carry a file too.
  */
 function expressionFileOperands({ short, long }: ExpressionCommand, args: string[]): { files: string[]; expression: string } {
   const files: string[] = [];
   const expressions: string[] = [];
-  const operands: string[] = [];
+  let operands: string[] = [];
+  let assignments: string[] = [];
   let hasExpression = false;
+  let hasExpressionFile = false;
   for (let at = 0; at < args.length; at += 1) {
     const arg = args[at]!;
     if (arg === '--') {
@@ -767,10 +768,19 @@ function expressionFileOperands({ short, long }: ExpressionCommand, args: string
       value = args[at];
     }
     if (option === 'expression' || option === 'expressionFile') hasExpression = true;
+    if (option === 'expressionFile' || option === 'file') hasExpressionFile = true;
+    if (option === 'assignment' && value !== undefined) assignments.push(value);
     if (option === 'expression' && value !== undefined) expressions.push(value);
     if ((option === 'file' || option === 'expressionFile') && value !== undefined) files.push(value);
   }
   if (!hasExpression) expressions.push(...operands.splice(0, 1));
+  if (Object.values(short).includes('assignment')) {
+    assignments = [...assignments, ...operands.filter(operand => SHELL_ASSIGNMENT.test(operand))];
+    operands = operands.filter(operand => !SHELL_ASSIGNMENT.test(operand));
+    // A variable can hold the name of a file that the program reads. Code from a file is not read here, so it may do that.
+    if (hasExpressionFile) files.push(...assignments);
+    else expressions.unshift(...assignments.map(awkAssignment));
+  }
   return { files: [...files, ...operands], expression: expressions.join('\n') };
 }
 /** Only system directories: a program of the same name elsewhere may open its operands. */
@@ -1093,6 +1103,20 @@ interface ShellFlow {
   scopeChanges: Map<number, ShellScopeChange>;
   /** Whether the word that ends there is the subject or a pattern of `case`, which the shell only compares. */
   isCompared: (index: number) => boolean;
+  /** The functions the command defines, at the index where the body starts. */
+  functions: Map<number, { name: string; body: string }>;
+}
+
+/** The body of a function and the here-documents in it. */
+interface ShellFunction {
+  body: string;
+  documents: HereDocument[];
+}
+
+/** The functions that a command can call, and how many command substitutions are around it. */
+interface ShellFunctions {
+  known: ReadonlyMap<string, ShellFunction>;
+  depth: number;
 }
 
 /** Variables when a group, its current list of commands and its current command started, and what decides if they run. */
@@ -1115,6 +1139,9 @@ interface ShellScope {
 
 /** How many combinations of branches that change variables are read in one command. */
 const SHELL_BRANCH_LIMIT = 64;
+/** How many function calls are read in one run of a command, and in how many substitutions inside each other. */
+const SHELL_CALL_LIMIT = 64;
+const SHELL_CALL_DEPTH = 8;
 
 function sameVariables(first: ReadonlyMap<string, string>, second: ReadonlyMap<string, string>): boolean {
   return first.size === second.size && [...first].every(([name, value]) => second.get(name) === value);
@@ -1140,7 +1167,8 @@ const SHELL_GROUP_ENDS: Record<string, string> = { '{': '}', if: 'fi', case: 'es
 function shellFlow(command: string): ShellFlow {
   const scopeChanges = new Map<number, ShellScopeChange>();
   const segments: Array<{ end: number; segment: ShellSegment }> = [];
-  const groups: Array<{ closer: string; outer: ShellSegment }> = [];
+  const functions: ShellFlow['functions'] = new Map();
+  const groups: Array<{ closer: string; outer: ShellSegment; defines?: { name: string; start: number } }> = [];
   let current: ShellSegment = { passesOn: false };
   let anyPassesOn = false;
   let separable = true;
@@ -1154,8 +1182,9 @@ function shellFlow(command: string): ShellFlow {
     current = next;
     commandPosition = true;
   };
-  const open = (end: number, closer: string, passesOn = false): void => {
-    groups.push({ closer, outer: current });
+  let functionName = '';
+  const open = (end: number, closer: string, passesOn = false, functionStart?: number): void => {
+    groups.push({ closer, outer: current, ...(functionStart === undefined ? {} : { defines: { name: functionName, start: functionStart } }) });
     if (passesOn) anyPassesOn = true;
     switchTo(end, { passesOn, outer: current });
   };
@@ -1177,7 +1206,9 @@ function shellFlow(command: string): ShellFlow {
       return;
     }
     scopeChanges.set(end - closer.length, closer === ')' ? 'leave' : 'close');
-    switchTo(end, groups.pop()!.outer);
+    const { outer, defines } = groups.pop()!;
+    if (defines) functions.set(defines.start, { name: defines.name, body: command.slice(defines.start, end) });
+    switchTo(end, outer);
     commandPosition = false;
   };
   const token = /\\[\s\S]|'[^']*'|"|`|\$\(|\$\{|<<<|[<>]\(|>\s*\/dev\/null(?![^\s;|&<>()])|>&[0-9-]|<&|&?>[>|&]?|<>?|\|\||&&|\|&?|;;&?|[;&\n()]|[^\s\\'"`$<>|&;()]+|\S/g;
@@ -1221,11 +1252,12 @@ function shellFlow(command: string): ShellFlow {
       if (functionParentheses) {
         separable = false;
         functionNext = true;
+        functionName = /[^\s;|&<>()]*(?=\s*$)/.exec(command.slice(0, match.index))![0];
         commandPosition = true;
         token.lastIndex = match.index + functionParentheses[0].length;
       } else if (!patternNext) {
         scopeChanges.set(match.index, 'open');
-        open(end, ')');
+        open(end, ')', false, definesFunction ? match.index : undefined);
       }
     } else if (text === ')') {
       close(end, ')');
@@ -1242,7 +1274,7 @@ function shellFlow(command: string): ShellFlow {
       if (text === 'exec' || text === 'function' || text === 'coproc') separable = false;
       if (Object.hasOwn(SHELL_GROUP_ENDS, text)) {
         scopeChanges.set(match.index, definesFunction ? 'define' : 'open');
-        open(end, SHELL_GROUP_ENDS[text]!);
+        open(end, SHELL_GROUP_ENDS[text]!, false, definesFunction ? match.index : undefined);
         patternNext = text === 'case';
         patternStart = end;
         commandPosition = text === '{' || text === 'if' || text === 'while' || text === 'until';
@@ -1268,7 +1300,7 @@ function shellFlow(command: string): ShellFlow {
     return false;
   };
   const isCompared = (index: number): boolean => comparedParts.some(({ start, end }) => start < index && index <= end);
-  return { passesOn, scopeChanges, isCompared };
+  return { passesOn, scopeChanges, isCompared, functions };
 }
 
 /**
@@ -1289,6 +1321,7 @@ function shellFlow(command: string): ShellFlow {
  * File name patterns outside quotes stand for the files in the leader checkout that they match.
  * An assignment in a subshell, a pipeline or the background, or in front of a command, does not reach later commands.
  * One in a branch, a loop, a function or after `&&` or `||` may not run, so the command is read again for each outcome.
+ * The body of a function is read where it is defined and again at each call, with the variables of that place.
  */
 function commandMentionsLeaderPath(
   cwd: string,
@@ -1296,6 +1329,7 @@ function commandMentionsLeaderPath(
   incomingTree?: string,
   outputIsShown = true,
   inherited: ReadonlyMap<string, string> = new Map([...Object.entries(process.env) as Array<[string, string]>, ['PWD', '.']]),
+  functions: ShellFunctions = { known: new Map(), depth: 0 },
 ): boolean {
   const choices: Array<{ taken: number; count: number }> = [];
   const seen = new Set<string>();
@@ -1305,6 +1339,7 @@ function commandMentionsLeaderPath(
     const search: ShellSearch = {
       values,
       stopped: false,
+      exhausted: false,
       choose: (count, state) => {
         if (search.stopped) return 0;
         if (next === choices.length) {
@@ -1321,12 +1356,13 @@ function commandMentionsLeaderPath(
         return choices[next - 1]!.taken;
       },
     };
-    if (shellRunMentionsLeaderPath(cwd, commandText, incomingTree, outputIsShown, inherited, search)) return true;
+    if (shellRunMentionsLeaderPath(cwd, commandText, incomingTree, outputIsShown, inherited, functions, search)) return true;
+    if (search.exhausted) break;
     while (choices.length > 0 && choices.at(-1)!.taken + 1 === choices.at(-1)!.count) choices.pop();
     if (choices.length === 0) return false;
     choices.at(-1)!.taken += 1;
   }
-  // Too many combinations to read them all, so any value that a variable can have counts as if the command opened it.
+  // Too many combinations or calls to read them all, so any value that a variable can have counts as if the command opened it.
   for (const [, value] of commandText.matchAll(/\$\{\w+:?[-=+]([^}]*)\}/g)) values.add(value!);
   return [...values].some(value => leaderPathWords(cwd, value, incomingTree).length > 0);
 }
@@ -1344,6 +1380,8 @@ interface ShellSearch {
   choose: (count: number, state: () => string) => number;
   /** An earlier run has read the rest from here. */
   stopped: boolean;
+  /** The run has more function calls than are read. */
+  exhausted: boolean;
   /** Every value that a variable got. */
   values: Set<string>;
 }
@@ -1355,9 +1393,11 @@ function shellRunMentionsLeaderPath(
   incomingTree: string | undefined,
   outputIsShown: boolean,
   inherited: ReadonlyMap<string, string>,
+  { known, depth }: ShellFunctions,
   search: ShellSearch,
 ): boolean {
   const variables = new Map(inherited);
+  const functions = new Map(known);
   const { command: splitCommand, documents } = splitShellText(commandText);
   let command = splitCommand;
   let nextDocument = 0;
@@ -1385,6 +1425,13 @@ function shellRunMentionsLeaderPath(
   let optionArgumentNext = false;
   let position = 0;
   let flow = shellFlow(command);
+  if (functions.size > 0 || flow.functions.size > 0) {
+    // A call in the last word is read like any other.
+    command += '\n';
+    flow = shellFlow(command);
+  }
+  let wordStart = 0;
+  let calls = 0;
   const newScope = (): ShellScope => {
     const entry = new Map(variables);
     return { entry, listStart: entry, commandStart: entry, piped: false, skipped: false, outcomes: [], inBranch: false, complete: false };
@@ -1567,6 +1614,30 @@ function shellRunMentionsLeaderPath(
     }
     return files;
   };
+  /**
+   * If the word calls a function, puts the body in front of the call and reads on from there. The body may not run, and
+   * the arguments still count as operands of an unknown program.
+   */
+  const readCall = (): boolean => {
+    if (!started || program !== undefined || runner !== undefined || inputRedirection || flow.isCompared(position)) return false;
+    const called = functions.get(word);
+    if (!called || /^\s*\(\s*\)/.test(command.slice(position))) return false;
+    calls += 1;
+    if (calls > SHELL_CALL_LIMIT) {
+      search.exhausted = true;
+      return false;
+    }
+    // An assignment in front of the call holds for the body only.
+    const restored = [...replacedValues].map(([name, value]) => (value === undefined ? `unset ${name}\n` : `${name}=${shellQuotePath(value)}\n`));
+    replacedValues.clear();
+    command = `${command.slice(0, wordStart)}if :\nthen\n${called.body}\nfi\n${restored.join('')}called_function${command.slice(position)}`;
+    documents.splice(nextDocument, 0, ...called.documents);
+    flow = shellFlow(command);
+    word = '';
+    pattern = '';
+    started = false;
+    return true;
+  };
   const check = (): void => {
     if (!started) return;
     // The shell only compares the subject and the patterns of `case`, so they open no file.
@@ -1582,7 +1653,9 @@ function shellRunMentionsLeaderPath(
     started = false;
   };
   const checkWord = (): void => {
-    if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData(), startedShellVariables())) opensPath = true;
+    const callable = program === 'eval' && depth < SHELL_CALL_DEPTH ? { known: functions, depth: depth + 1 } : undefined;
+    if (isShellCommandText()
+      && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData(), startedShellVariables(), callable)) opensPath = true;
     // A bare word is a file or directory only as an operand or a redirection (`python3 filter.py`, `cd .git`): as the
     // program it is looked up in PATH.
     const leaderPath = namesLeaderPath(word, inputRedirection || program !== undefined);
@@ -1644,6 +1717,16 @@ function shellRunMentionsLeaderPath(
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
     position = index;
+    if (!started) wordStart = index;
+    const defined = quote || started ? undefined : flow.functions.get(index);
+    if (defined) {
+      const count = defined.body.split(HERE_DOCUMENT_MARK).length - 1;
+      functions.set(defined.name, { body: defined.body, documents: documents.slice(nextDocument, nextDocument + count) });
+    }
+    if (!quote && (char === HERE_DOCUMENT_MARK || isGitSpace(char) || ';|&<>()'.includes(char)) && readCall()) {
+      index = wordStart - 1;
+      continue;
+    }
     if (quote !== "'" && (char === '$' || char === '`')) {
       const assigns = program === undefined && SHELL_ASSIGNMENT.test(word);
       const resolved = resolveDefaultValue(command, index, variables, quote ? 'quoted' : assigns ? 'assignment' : 'words');
@@ -1672,7 +1755,8 @@ function shellRunMentionsLeaderPath(
         const { body, end } = substitution;
         // Arithmetic runs only the substitutions inside it.
         const script = body.startsWith('(') && body.endsWith(')') ? `: "${body}"` : body;
-        if (commandMentionsLeaderPath(cwd, script, incomingTree, false, variables)) opensPath = true;
+        const callable = depth < SHELL_CALL_DEPTH ? { known: functions, depth: depth + 1 } : undefined;
+        if (commandMentionsLeaderPath(cwd, script, incomingTree, false, variables, callable)) opensPath = true;
         add(command.slice(index, end + 1), true);
         started = true;
         index = end;

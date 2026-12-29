@@ -120,6 +120,14 @@ export function awkProgramNames(program: string, passesOn = false): string[] {
   return strings.filter((_text, index) => used.has(index));
 }
 
+/** Code for awkProgramNames that sets a variable as the argument `name=value` does. */
+export function awkAssignment(argument: string): string {
+  const [, name, value] = /^(\w+)\+?=([\s\S]*)$/.exec(argument)!;
+  // Awk reads escapes in the value like those in a string.
+  const text = value!.replace(/\\[\s\S]|["\n\\]/g, match => (match.length > 1 ? match : `\\${match}`));
+  return `BEGIN { ${name} = "${text}" }`;
+}
+
 /** The files a sed script reads or writes (`r`, `R`, `w`, `W`, `s///w`) and the commands it runs (`e`, `s///e`). */
 export function sedScriptNames(script: string): string[] {
   const names: string[] = [];
