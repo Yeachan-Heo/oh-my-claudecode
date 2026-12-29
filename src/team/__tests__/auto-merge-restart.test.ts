@@ -653,6 +653,10 @@ describe('M6: restart recovery', () => {
     },
   );
 
+  function mergedTipRef(sha: string): string {
+    return `refs/omc/team-merge/${fixture.teamName}/${sha}`;
+  }
+
   // Git keeps objects reachable from each worktree's HEAD and reflog. The merger stays detached at the leader
   // commit it checked out, and a merge moves it to the leader before merging; the prune starts from that state.
   function pruneSuperseded(repoRoot: string, leaderSha: string): void {
@@ -1014,6 +1018,8 @@ describe('M6: restart recovery', () => {
 
     git(repoRoot, 'reset', '--hard', reset);
     git(worker.worktreePath, 'reset', '--hard', reset);
+    // Delete the private ref first to simulate a recorded tip whose object is really gone.
+    git(repoRoot, 'update-ref', '-d', mergedTipRef(merged));
     pruneSuperseded(repoRoot, reset);
     expect(spawnSync('git', ['cat-file', '-e', merged], { cwd: repoRoot, stdio: 'pipe' }).status)
       .toBeGreaterThan(0);
@@ -1059,6 +1065,99 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(worker.branch)).toBe(rewound);
     expect(ancestryStatus(first)).toBe(1);
     expect(ancestryStatus(rewound)).toBe(1);
+  });
+
+  it('keeps an earlier merged tip out after Git prunes a later merged tip', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first accepted work\n');
+    await initial.pollOnce();
+    expect(ancestryStatus(first)).toBe(0);
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'second accepted work\n');
+    await initial.pollOnce();
+    expect(ancestryStatus(second)).toBe(0);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(savedState().mergedShas).toEqual([second]);
+
+    // Rewind the leader past both merges and the worker to the earlier merged
+    // tip plus new work, then let Git garbage collect the later merged tip.
+    git(config.repoRoot, 'reset', '--hard', reset);
+    git(worker.worktreePath, 'reset', '--hard', first);
+    const rewound = commit(worker.worktreePath, 'rewound.txt', 'new work on the earlier merged tip\n');
+    pruneSuperseded(config.repoRoot, reset);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(second))).toBe(second);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    await restarted.pollOnce();
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+    expect(fixture.getBranchSha(worker.branch)).toBe(rewound);
+    expect(ancestryStatus(first)).toBe(1);
+    expect(ancestryStatus(rewound)).toBe(1);
+  });
+
+  it('keeps an earlier merged tip out when a new tip ref cannot be created', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first accepted work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(first)).toBe(0);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(first))).toBe(first);
+
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'second accepted work\n');
+    // A ref below the new tip's path blocks creating its ref without disturbing the first one.
+    git(config.repoRoot, 'update-ref', `${mergedTipRef(second)}/blocker`, first);
+    await handle.pollOnce();
+    expect(ancestryStatus(second)).toBe(0);
+    expect(savedState().mergedShas).toEqual([first, second]);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(first))).toBe(first);
+
+    git(config.repoRoot, 'reset', '--hard', reset);
+    git(worker.worktreePath, 'reset', '--hard', first);
+    const rewound = commit(worker.worktreePath, 'rewound.txt', 'new work on the earlier merged tip\n');
+    pruneSuperseded(config.repoRoot, reset);
+    expect(spawnSync('git', ['cat-file', '-e', second], { cwd: config.repoRoot, stdio: 'pipe' }).status)
+      .toBeGreaterThan(0);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    await restarted.pollOnce();
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+    expect(fixture.getBranchSha(worker.branch)).toBe(rewound);
+    expect(ancestryStatus(first)).toBe(1);
+    expect(ancestryStatus(rewound)).toBe(1);
+  });
+
+  it('keeps merged tip refs private from branches, tags, and a normal push', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, reset);
+    const merged = await fixture.commitFile(worker.name, 'private.txt', 'worker work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(merged)).toBe(0);
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(merged))).toBe(merged);
+    expect(git(config.repoRoot, 'branch', '--format=%(refname)')).not.toContain('refs/omc');
+    expect(git(config.repoRoot, 'tag', '--list')).toBe('');
+
+    const remote = join(config.repoRoot, '..', 'remote.git');
+    git(config.repoRoot, 'init', '--bare', remote);
+    git(config.repoRoot, 'remote', 'add', 'origin', remote);
+    git(config.repoRoot, 'push', 'origin', fixture.leaderBranch);
+    expect(git(remote, 'for-each-ref', '--format=%(refname)')).not.toContain('refs/omc');
+
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(git(config.repoRoot, 'rev-parse', mergedTipRef(merged))).toBe(merged);
   });
 
   it('keeps an undone merged tip recorded when another worker merges unrelated work without a restart', async () => {

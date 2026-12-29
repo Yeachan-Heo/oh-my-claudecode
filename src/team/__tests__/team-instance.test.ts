@@ -202,6 +202,27 @@ describe('team instance reservation and cleanup contract', () => {
     expect(existsSync(reservation.state_root)).toBe(false);
   });
 
+  it('removes private merged-tip refs when the team state root is disposed', async () => {
+    execFileSync('git', ['init', '-q'], { cwd });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd });
+    writeFileSync(join(cwd, 'work.txt'), 'work\n');
+    execFileSync('git', ['add', 'work.txt'], { cwd });
+    execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd });
+    const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf-8' }).trim();
+    const ref = `refs/omc/team-merge/dispose-refs/${sha}`;
+    execFileSync('git', ['update-ref', ref, sha], { cwd });
+    const binding = await reserveTeamInstance({ teamName: 'dispose-refs', cwd, instanceId: id('e') });
+    writeBoundConfig(binding);
+    await activate(binding);
+
+    await expect(disposeTeamInstance(binding, AUTHORIZATION)).resolves.toMatchObject({ outcome: 'cleaned' });
+    expect(existsSync(binding.state_root)).toBe(false);
+    expect(execFileSync('git', ['for-each-ref', '--format=%(refname)', 'refs/omc/team-merge/dispose-refs/'], {
+      cwd, encoding: 'utf-8',
+    }).trim()).toBe('');
+  });
+
   it('preserves a newer same-name instance when retrying stale detached cleanup', async () => {
     const old = await reserveTeamInstance({ teamName: 'same-name', cwd, instanceId: id('1') });
     writeBoundConfig(old);

@@ -14,6 +14,7 @@ import {
   TeamPaths,
 } from './state-paths.js';
 import { removeTeamStateTree } from './external-push-guard.js';
+import { removeMergedTipRefs } from './merge-tip-refs.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import {
   currentProcessStartIdentity,
@@ -753,6 +754,9 @@ export async function releaseFailedStartupReservationUnderLock(
       fail('team_instance_remove_failed', 'empty_startup_root_remove_unverified');
     }
   }
+  if (await pathKind(binding.state_root) === 'missing') {
+    removeMergedTipRefs(binding.cwd, binding.team_name);
+  }
   try {
     await unlink(reservation.reservation_path);
   } catch (error: unknown) {
@@ -913,6 +917,11 @@ async function resumeCleanupUnderLock(
     }
   }
 
+  // The team state root holding auto-merge state has been removed for good. A replacement
+  // same-name instance keeps its own refs when its state root is present.
+  if (await pathKind(binding.state_root) === 'missing') {
+    removeMergedTipRefs(binding.cwd, binding.team_name);
+  }
   const completed = transitionCleanupRecord(receipt, 'completed');
   await publishCleanupReceipt(completed, options.io);
   return { outcome: 'cleaned', binding, receipt: completed };

@@ -80,6 +80,7 @@ import {
   pauseHookViaSentinel,
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
+import { pinMergedTip, unpinMergedTip } from './merge-tip-refs.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -303,6 +304,7 @@ function gitRevParseHead(repoRoot: string, branch: string): string {
   if (!sha) throw new Error(`Could not resolve branch ${branch}`);
   return sha;
 }
+
 
 function rebaseStateDir(worktreePath: string): string | undefined {
   const gitDir = gitOutput(worktreePath, 'rev-parse', '--absolute-git-dir');
@@ -584,7 +586,10 @@ export async function startMergeOrchestrator(
       const saved = persisted?.mergedShas;
       if (Array.isArray(saved)) {
         for (const sha of saved) {
-          if (typeof sha === 'string' && OBJECT_SHA.test(sha)) mergedShas.add(sha);
+          if (typeof sha === 'string' && OBJECT_SHA.test(sha)) {
+            mergedShas.add(sha);
+            pinMergedTip(config.repoRoot, config.teamName, sha);
+          }
         }
       }
     }
@@ -732,15 +737,18 @@ export async function startMergeOrchestrator(
   /**
    * Record a tip that reached the leader. The set stays an ancestry antichain: an existing
    * tip is dropped when the new tip contains it, and a missing object drops only its record.
+   * Each recorded tip has a private ref so Git GC keeps it while the record exists.
    */
   function recordMergedTip(tip: string): void {
     let keepTip = true;
     let pruneError: unknown;
+    const superseded: string[] = [];
+    const missing: string[] = [];
     for (const existing of Array.from(mergedShas)) {
       if (existing === tip) continue;
       try {
         if (isAncestor(existing, tip)) {
-          mergedShas.delete(existing);
+          superseded.push(existing);
           continue;
         }
         if (keepTip && isAncestor(tip, existing)) keepTip = false;
@@ -749,15 +757,34 @@ export async function startMergeOrchestrator(
           pruneError = err;
           break;
         }
-        mergedShas.delete(existing);
+        missing.push(existing);
       }
     }
     if (pruneError !== undefined) {
+      pinMergedTip(config.repoRoot, config.teamName, tip);
       mergedShas.add(tip);
       persistState();
       throw pruneError;
     }
-    if (keepTip) mergedShas.add(tip);
+    if (!keepTip) {
+      for (const sha of missing) {
+        mergedShas.delete(sha);
+        unpinMergedTip(config.repoRoot, config.teamName, sha);
+      }
+      persistState();
+      return;
+    }
+    if (!pinMergedTip(config.repoRoot, config.teamName, tip)) {
+      // The new tip is not protected from GC, so keep the older records it would replace.
+      mergedShas.add(tip);
+      persistState();
+      return;
+    }
+    for (const sha of [...superseded, ...missing]) {
+      mergedShas.delete(sha);
+      unpinMergedTip(config.repoRoot, config.teamName, sha);
+    }
+    mergedShas.add(tip);
     persistState();
   }
 
@@ -781,6 +808,7 @@ export async function startMergeOrchestrator(
         // Only delete the record when the object is really gone; other Git failures stop the check.
         if (!isMissingObject(mergedSha)) throw err;
         mergedShas.delete(mergedSha);
+        unpinMergedTip(config.repoRoot, config.teamName, mergedSha);
         persistState();
         continue;
       }
@@ -791,6 +819,7 @@ export async function startMergeOrchestrator(
       } catch (err) {
         if (!isMissingObject(mergedSha)) throw err;
         mergedShas.delete(mergedSha);
+        unpinMergedTip(config.repoRoot, config.teamName, mergedSha);
         persistState();
         continue;
       }
