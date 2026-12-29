@@ -62,6 +62,30 @@ describe('glob matcher shared with read-budget-preflight', () => {
     expect(skill.test('skills/foo/SKILL.md')).toBe(true);
     expect(skill.test('skills/foo/bar/SKILL.md')).toBe(false);
   });
+
+  it('preserves path-segment boundaries for **/ patterns', () => {
+    const nested = globToRegExp('src/**/x.ts');
+    expect(nested.test('src/x.ts')).toBe(true);
+    expect(nested.test('src/a/b/x.ts')).toBe(true);
+    expect(nested.test('src/foox.ts')).toBe(false);
+    expect(nested.test('src/a/foox.ts')).toBe(false);
+
+    const root = globToRegExp('**/SKILL.md');
+    expect(root.test('SKILL.md')).toBe(true);
+    expect(root.test('skills/foo/SKILL.md')).toBe(true);
+    expect(root.test('mySKILL.md')).toBe(false);
+    expect(root.test('skills/foo/mySKILL.md')).toBe(false);
+
+    const chained = globToRegExp('a/**/b/**/c.ts');
+    expect(chained.test('a/b/c.ts')).toBe(true);
+    expect(chained.test('a/x/b/y/z/c.ts')).toBe(true);
+    expect(chained.test('a/xb/c.ts')).toBe(false);
+    expect(chained.test('a/b/xc.ts')).toBe(false);
+
+    const trailing = globToRegExp('src/**');
+    expect(trailing.test('src/x.ts')).toBe(true);
+    expect(trailing.test('src/a/b/x.ts')).toBe(true);
+  });
 });
 
 describe('co-change rule table', () => {

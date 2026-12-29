@@ -13,9 +13,13 @@ export function globToRegExp(pattern) {
     const ch = pattern[i];
     if (ch === '*') {
       if (pattern[i + 1] === '*') {
-        out += '.*';
-        i++;
-        if (pattern[i + 1] === '/') i++;
+        if (pattern[i + 2] === '/') {
+          out += '(?:.*/)?';
+          i += 2;
+        } else {
+          out += '.*';
+          i++;
+        }
       } else {
         out += '[^/]*';
       }
