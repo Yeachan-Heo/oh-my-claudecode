@@ -554,6 +554,15 @@ function isLeaderCommandPath(value: string): boolean {
     && !/[$`*?\[\]{}()<>&;|=]/.test(value);
 }
 
+/** False too for text that cannot name a file, such as an inline script longer than a file name may be. */
+function isExistingFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function shellQuotePath(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
@@ -611,7 +620,7 @@ function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: 
     if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData)) opensPath = true;
     // A bare word is a file only as an operand or a redirection (`python3 filter.py`): as the program it is looked up in PATH.
     const namesFile = hasPathSeparator(word)
-      || ((inputRedirection || program !== undefined) && statSync(join(cwd, word), { throwIfNoEntry: false })?.isFile() === true);
+      || ((inputRedirection || program !== undefined) && isExistingFile(join(cwd, word)));
     const leaderPath = isLeaderCommandPath(word) && namesFile && absoluteLeaderTreePath(cwd, word, incomingTree) !== undefined;
     if (inputRedirection) {
       // The shell opens an input redirection, whatever the program is.

@@ -103,6 +103,25 @@ describe('auto-merge leader command working directory', () => {
     return { sha, base };
   }
 
+  it('merges with a filter whose inline script is longer than a file name may be', async () => {
+    const { repoRoot, leaderBranch } = config;
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=inline\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const command = `node -e 'process.stdin.pipe(process.stdout); "${'x'.repeat(5000)}"'`;
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.inline.clean', command);
+    git(repoRoot, 'config', '--file', policy, 'filter.inline.smudge', command);
+    git(repoRoot, 'config', '--file', policy, 'filter.inline.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
   it('runs a .git-private filter executable from the leader checkout', async () => {
     const { repoRoot, leaderBranch } = config;
     writeFileSync(join(repoRoot, '.git', 'private-pattern'), '^.git/private-line$\n');
