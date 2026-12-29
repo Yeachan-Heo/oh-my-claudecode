@@ -13,7 +13,9 @@ import {
   type PlanOptions,
   type PlanRow,
 } from '../../features/feature-panel/bundle-plan.js';
+import { REGISTRY, variableOf } from '../../features/feature-panel/registry.js';
 import { applyChangesWith, loadBundlePanelWith, type PanelDeps, withoutOldSessionValues } from '../../features/feature-panel/panel.js';
+import { readUserSettingsEnv } from '../../features/whats-new/index.js';
 import type {
   BundleGuide,
   BundleMember,
@@ -342,16 +344,17 @@ function rowLines(rows: PlanRow[]): string[] {
 
 /**
  * The features that the plan keeps because turning them off removes protection. Each one is named with `--also`, with the consent for
- * it; each one can also be turned off alone with `omc features disable`. Empty for an `on` plan and when nothing is kept that way.
+ * it; each one can also be turned off alone with `omc features disable`. The `--also` the user gave come first, then the rest. Empty
+ * for an `on` plan and when nothing is kept that way.
  */
-function protectionLines(model: PanelModel, catalog: Catalog, plan: BundlePlan): string[] {
+function protectionLines(model: PanelModel, catalog: Catalog, plan: BundlePlan, given: string[]): string[] {
   if (plan.to !== 'off') return [];
   const ids = [...new Set(plan.left.map((item) => item.id))].filter((id) => {
     const alone = planBundle(model, catalog, plan.bundle, 'off', { also: [id] });
     return alone.consent.some((group) => group.kind === 'removes-protection' && group.items.some((item) => item.id === id));
   });
   if (ids.length === 0) return [];
-  const also = ids.flatMap((id) => ['--also', id]).join(' ');
+  const also = [...new Set([...given, ...ids])].flatMap((id) => ['--also', id]).join(' ');
   return [
     '',
     'Turning them off removes protection. To turn them off with this bundle, name them and agree:',
@@ -418,26 +421,50 @@ function previewLines(plan: BundlePlan, title: string, options: PlanCommandOptio
   return lines;
 }
 
+/** The variable that a row's switch reads from settings.json, or undefined when it names none (a config key, a command). */
+function variableOfRow(row: PlanRow): string | undefined {
+  if (row.id.startsWith('option:')) return row.id.slice('option:'.length);
+  const sw = REGISTRY.features.find((feature) => feature.id === row.id)?.switch;
+  return sw === undefined || sw.kind === 'config' ? undefined : variableOf(sw);
+}
+
+/** The variables of the plan that settings.json holds. Read before a save, so the undo knows what the save added. */
+function settingsHadOf(plan: BundlePlan): Set<string> {
+  const names = plan.rows.flatMap((row) => {
+    const name = variableOfRow(row);
+    return name === undefined ? [] : [name];
+  });
+  try {
+    return new Set(names.filter((name) => readUserSettingsEnv(name) !== undefined));
+  } catch {
+    // An unreadable settings.json refuses the save; treating every variable as present keeps the undo the view gives.
+    return new Set(names);
+  }
+}
+
 /**
- * The command that puts a switch back as the row found it: the state in `from`, with its mode. A switch that was not set in
- * settings.json (its source is the code default) goes back to that: `reset` removes its variable, where `disable` would write 0.
+ * The command that puts a switch back as the row found it: the state in `from`, with its mode. A variable that settings.json did not
+ * hold before the save (`settingsHad`) goes back to unset: `reset` or `unset` removes it, where `disable` would write 0. Without that
+ * the code default goes back the same way. Other variables go back to their state.
  */
-function undoOf(model: PanelModel, row: PlanRow): string {
+function undoOf(model: PanelModel, row: PlanRow, settingsHad: ReadonlySet<string>): string {
   const state = row.from.split(',')[0] ?? '';
   const modeIndex = row.from.indexOf(', ');
   const mode = modeIndex === -1 ? undefined : row.from.slice(modeIndex + 2);
+  const variable = variableOfRow(row);
+  const absentBefore = variable !== undefined && !settingsHad.has(variable);
   if (row.id.startsWith('option:')) {
     const name = row.id.slice('option:'.length);
     const owner = model.features.find((feature) => feature.settings.some((setting) => setting.name === name));
     const control = owner?.settings.find((setting) => setting.name === name)?.control;
     const ownerId = owner?.id ?? '<feature>';
-    if (control?.source === 'default' && control.canReset) return `omc features unset ${ownerId} ${name}`;
+    if (control?.canReset && (control.source === 'default' || absentBefore)) return `omc features unset ${ownerId} ${name}`;
     if (state === 'on') return `omc features set ${ownerId} ${name} ${mode ?? 'on'}`;
     if (state === 'off') return `omc features set ${ownerId} ${name} off`;
     return `omc features unset ${ownerId} ${name}`;
   }
   const view = model.features.find((feature) => feature.id === row.id);
-  if (view?.source === 'default' && view.canReset) return `omc features reset ${row.id}`;
+  if (view?.canReset && (view.source === 'default' || absentBefore)) return `omc features reset ${row.id}`;
   if (state === 'on') return `omc features enable ${row.id}${mode === undefined ? '' : ` --mode ${mode}`}`;
   if (state === 'off') return `omc features disable ${row.id}`;
   return `omc features reset ${row.id}`;
@@ -509,7 +536,7 @@ async function planCommand(host: BundleHost, id: string, to: 'on' | 'off', optio
     return;
   }
   if (!json) {
-    host.say(previewLines(plan, bundle.title, options, notesNotInRows(model, catalog, id, plan), protectionLines(model, catalog, plan)).join('\n'));
+    host.say(previewLines(plan, bundle.title, options, notesNotInRows(model, catalog, id, plan), protectionLines(model, catalog, plan, options.also ?? [])).join('\n'));
   }
 
   const uncovered = plan.consent.filter((group) => !allowed.includes(group.kind));
@@ -528,7 +555,9 @@ async function planCommand(host: BundleHost, id: string, to: 'on' | 'off', optio
   }
 
   let results: ChangeResult[] = [];
+  let settingsHad = new Set<string>();
   if (options.yes === true && problem === undefined && plan.changes.length > 0) {
+    settingsHad = settingsHadOf(plan);
     results = await applyChangesWith(withoutOldSessionValues(host.commandDeps()).deps, plan.changes);
   }
   // A failed or skipped change may have written its variable before it stopped (a command runs after its variable is written), so
@@ -536,7 +565,7 @@ async function planCommand(host: BundleHost, id: string, to: 'on' | 'off', optio
   const undo = results.flatMap((result, index) => {
     const row = plan.rows[index];
     const written = result.status === 'changed' || result.status === 'failed' || result.status === 'skipped';
-    return written && row !== undefined ? [undoOf(model, row)] : [];
+    return written && row !== undefined ? [undoOf(model, row, settingsHad)] : [];
   });
 
   if (json) {

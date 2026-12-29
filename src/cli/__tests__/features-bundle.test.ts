@@ -274,6 +274,55 @@ describe('omc features bundle enable', () => {
     expect(savedSettings()?.env).toEqual({});
   });
 
+  it('a switch that the config file turns off: its undo is a reset, and running it leaves no OMC_NOTIFY in settings', async () => {
+    writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: false } }));
+    await run('bundle', 'enable', 'chat-notifications', '--pick', 'telegram', '--yes', '--json');
+    expect(exitCodeNow()).toBe(0);
+    expect(savedSettings()?.env?.OMC_NOTIFY).toBe('1');
+    const { undo } = JSON.parse(output()) as { undo: string[] };
+    expect(undo).toContain('omc features reset notify');
+    expect(undo).not.toContain('omc features disable notify');
+    for (const command of undo) {
+      stdout = [];
+      process.exitCode = undefined;
+      await run(...command.slice('omc features '.length).split(' '));
+      expect(exitCodeNow()).toBe(0);
+    }
+    expect(savedSettings()?.env?.OMC_NOTIFY).toBeUndefined();
+  });
+
+  it('a switch that the config file turns on: disabling it and running its undo leaves no OMC_NOTIFY in settings', async () => {
+    writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: true } }));
+    await run('bundle', 'disable', 'chat-notifications', '--yes', '--json');
+    expect(exitCodeNow()).toBe(0);
+    expect(savedSettings()?.env?.OMC_NOTIFY).toBe('0');
+    const { undo } = JSON.parse(output()) as { undo: string[] };
+    expect(undo).toContain('omc features reset notify');
+    for (const command of undo) {
+      stdout = [];
+      process.exitCode = undefined;
+      await run(...command.slice('omc features '.length).split(' '));
+      expect(exitCodeNow()).toBe(0);
+    }
+    expect(savedSettings()?.env?.OMC_NOTIFY).toBeUndefined();
+  });
+
+  it('a switch that settings.json set before the save: its undo puts back the value the user set', async () => {
+    writeSettings({ OMC_NOTIFY: '0' });
+    await run('bundle', 'enable', 'chat-notifications', '--pick', 'telegram', '--yes', '--json');
+    expect(savedSettings()?.env?.OMC_NOTIFY).toBe('1');
+    const { undo } = JSON.parse(output()) as { undo: string[] };
+    expect(undo).toContain('omc features disable notify');
+    expect(undo).not.toContain('omc features reset notify');
+    for (const command of undo) {
+      stdout = [];
+      process.exitCode = undefined;
+      await run(...command.slice('omc features '.length).split(' '));
+      expect(exitCodeNow()).toBe(0);
+    }
+    expect(savedSettings()?.env?.OMC_NOTIFY).toBe('0');
+  });
+
   it('a change that fails still prints its undo, since the variable of a command may already be written', async () => {
     vi.mocked(applyChangesWith).mockResolvedValueOnce([
       { target: { feature: 'telegram' }, status: 'failed', message: 'The write failed.' },
@@ -381,6 +430,23 @@ describe('omc features bundle disable', () => {
     await run('disable', 'preserve-dirty');
     expect(exitCodeNow()).toBe(0);
     expect(savedSettings()?.env).toEqual({ OMC_PRESERVE_DIRTY: '0' });
+  });
+
+  it('the printed command names the --also the user gave first, then the features still kept, and runs as printed', async () => {
+    writeSettings({ OMC_AUTO_CHECKPOINT: '1', OMC_PRESERVE_DIRTY: '1' });
+    await run('bundle', 'disable', 'git-safety', '--also', 'preserve-dirty');
+    const printed =
+      output()
+        .split('\n')
+        .map((line) => line.trim())
+        .find((line) => line.startsWith('omc features bundle disable git-safety')) ?? '';
+    expect(printed).toBe('omc features bundle disable git-safety --also preserve-dirty --also auto-checkpoint --allow removes-protection');
+    expect(savedSettings()?.env).toEqual({ OMC_AUTO_CHECKPOINT: '1', OMC_PRESERVE_DIRTY: '1' });
+    stdout = [];
+    process.exitCode = undefined;
+    await run(...`${printed} --yes`.slice('omc features '.length).split(' '));
+    expect(exitCodeNow()).toBe(0);
+    expect(savedSettings()?.env).toEqual({});
   });
 
   it('a disable plan without a protection to name prints no --allow line', async () => {
