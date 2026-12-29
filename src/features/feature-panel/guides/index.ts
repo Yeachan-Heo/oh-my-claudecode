@@ -7,6 +7,7 @@ import { guide as longRunning1 } from './long-running-1.js';
 import { guide as memory1 } from './memory-1.js';
 import { guide as messages1 } from './messages-1.js';
 import { guide as messages2 } from './messages-2.js';
+import { guide as messages3 } from './messages-3.js';
 import { guide as messages4 } from './messages-4.js';
 import { guide as models1 } from './models-1.js';
 import { guide as models2 } from './models-2.js';
@@ -30,6 +31,7 @@ export const guides: readonly GuideFile[] = [
   memory1,
   messages1,
   messages2,
+  messages3,
   messages4,
   models1,
   models2,
