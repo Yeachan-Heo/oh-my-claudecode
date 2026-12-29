@@ -976,9 +976,9 @@ export function withoutOldSessionValues(deps: PanelDeps): { deps: PanelDeps; old
   const env: NodeJS.ProcessEnv = { ...deps.env };
   const old = new Map<string, string>();
   for (const name of sessionNamesOf(deps.registry)) {
-    if (!Object.hasOwn(deps.env, name)) continue;
-    if (readUserSettingsEnv(name) === deps.env[name]) continue;
-    old.set(name, deps.env[name]);
+    const value = deps.env[name];
+    if (value === undefined || readUserSettingsEnv(name) === value) continue;
+    old.set(name, value);
     delete env[name];
   }
   return { deps: { ...deps, env }, old };
