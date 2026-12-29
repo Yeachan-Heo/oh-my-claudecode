@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
@@ -324,6 +324,36 @@ describe('auto-merge rebase target proof', () => {
     expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, rebasedWorker2Sha)).toBe(true);
     expect(isAncestor(repoRoot, foreign, rebasedWorker2Sha)).toBe(false);
   }, 30_000);
+
+  it.each([
+    ['the saved tip', false, false],
+    ['a commit below the saved tip', true, false],
+    ['the saved tip, and then to the foreign commit and back', false, true],
+  ])('handles a finished foreign rebase that a reset discarded to %s', async (_name, below, foreignAgain) => {
+    const teamName = `rebase-reset-saved-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, handle, worker2Sha } = await setupFanOut(teamName);
+    const foreign = createForeignCommit(repoRoot, base, 'foreign.txt', 'foreign\n');
+    const { name, worktreePath, branch } = fixture.workers[1];
+    let saved = await fixture.commitFile(name, 'saved.txt', 'saved\n');
+    if (below) await fixture.commitFile(name, 'later.txt', 'later\n');
+    git(worktreePath, 'reset', '--hard', worker2Sha);
+    git(worktreePath, 'rebase', foreign);
+    git(worktreePath, 'reset', '--hard', saved);
+    if (foreignAgain) {
+      // HEAD had the foreign commit again after the first reset; only the last reset discarded it.
+      git(worktreePath, 'reset', '--hard', foreign);
+      git(worktreePath, 'reset', '--hard', saved);
+    }
+    saved = git(worktreePath, 'rev-parse', 'HEAD');
+
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    handles = handles.filter(entry => entry !== handle);
+    expect(drained.unmerged).toEqual([]);
+    expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, git(repoRoot, 'rev-parse', `refs/heads/${branch}`))).toBe(true);
+    expect(existsSync(join(repoRoot, 'saved.txt'))).toBe(true);
+    expect(isAncestorOfLeader(repoRoot, fixture.leaderBranch, foreign)).toBe(false);
+  });
 
   it.each([
     ['directly', false],

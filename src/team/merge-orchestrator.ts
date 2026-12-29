@@ -877,6 +877,19 @@ export async function startMergeOrchestrator(
     return 'unknown';
   }
 
+  /** Whether one of these reflog entries had `sha` in its history. Commits Git has pruned since then are skipped. */
+  function wasInEarlierHead(sha: string, entries: HeadReflogEntry[]): boolean {
+    const heads = new Set(entries.flatMap((entry) => [entry.oldSha, entry.newSha]).filter((head) => !/^0+$/.test(head)));
+    if (heads.has(sha)) return true;
+    return execFileSync('git', ['rev-list', '--max-count=1', '--ignore-missing', '--stdin'], {
+      cwd: config.repoRoot,
+      input: [sha, ...Array.from(heads, (head) => `^${head}`), ''].join('\n'),
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    }).trim() === '';
+  }
+
   /**
    * The rebase targets Git checked out in the worker worktree after `originalSha` was its tip,
    * without the attempts Git aborted. An attempt that neither finished nor aborted still counts:
@@ -904,6 +917,7 @@ export async function startMergeOrchestrator(
     const first = entries[boundary]!;
     const originalWasFirst = first.oldSha === originalSha || parseRebaseReflogPhase(first.message) !== 'start';
     const attempts: Array<{
+      startIndex: number;
       startedFrom: string;
       target: string;
       aborted: boolean;
@@ -912,13 +926,13 @@ export async function startMergeOrchestrator(
       finishReturn?: string;
       leftForWorker?: boolean;
     }> = [];
-    for (const entry of entries.slice(boundary)) {
+    for (const [offset, entry] of entries.slice(boundary).entries()) {
       const latest = attempts[attempts.length - 1];
       const phase = parseRebaseReflogPhase(entry.message);
       if (phase === 'ambiguous') return undefined;
       for (const attempt of attempts) for (const reset of attempt.resets) reset.headsSince.push(entry.newSha);
       if (phase === 'start') {
-        attempts.push({ startedFrom: entry.oldSha, target: entry.newSha, aborted: false, resets: [] });
+        attempts.push({ startIndex: boundary + offset, startedFrom: entry.oldSha, target: entry.newSha, aborted: false, resets: [] });
       } else if (phase === 'abort' && latest && entry.newSha === latest.startedFrom) {
         latest.aborted = true;
       } else if (phase === 'reset') {
@@ -940,11 +954,11 @@ export async function startMergeOrchestrator(
     for (let index = 0; index < attempts.length; index += 1) {
       const attempt = attempts[index]!;
       if (attempt.aborted) continue;
-      // Everything an attempt rewrote descends from its target. A reset of the worker branch to the attempt's
-      // start, or to a commit before it, discarded it only if HEAD never contained that target again: a later rebase
-      // could have copied its commits under new names.
-      const { resets, startedFrom, target } = attempt;
-      if (resets.some((reset) => isAncestor(reset.to, startedFrom)
+      // Everything an attempt rewrote descends from its target. A reset of the worker branch to a commit HEAD already
+      // had before the attempt, such as its start or a saved tip, discarded it only if HEAD never contained that
+      // target again: a later rebase could have copied its commits under new names.
+      const { resets, startIndex, startedFrom, target } = attempt;
+      if (resets.some((reset) => (isAncestor(reset.to, startedFrom) || wasInEarlierHead(reset.to, entries.slice(0, startIndex)))
         && ![...reset.headsSince, workerSha].some((head) => isAncestor(target, head)))) continue;
       // A rebase of another branch or of a detached HEAD says nothing about the worker's, unless the worker's history or
       // the start of a later rebase contains its target: then its commits may have come along.
