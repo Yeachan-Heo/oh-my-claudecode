@@ -16,6 +16,23 @@ const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.
 const SERVICE_CLI = fileURLToPath(new URL('../../../scripts/provider/provider-local-service.cjs', import.meta.url));
 const WORKER = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
 
+// The leader of a server that ends its main thread with a raw exit syscall: it stays a zombie while its other thread sleeps. Linux, python3,
+// and the exit syscall numbers of x86_64 or aarch64 only.
+const ZOMBIE_LEADER = [
+  'import ctypes, platform, threading, time',
+  'threading.Thread(target=lambda: time.sleep(30)).start()',
+  "ctypes.CDLL(None).syscall({'x86_64': 60, 'aarch64': 93}[platform.machine()], 0)",
+].join('\n');
+const canLeaveZombieLeader = process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch) && spawnSync('python3', ['-c', ''], { stdio: 'ignore' }).status === 0;
+const isZombie = (pid) => {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+  } catch {
+    return false;
+  }
+};
+
 // Replaces a record file whole (a temp file, then rename), as the supervisor does: a reader never sees a half-written record.
 function writeRecord(file, record) {
   const tmp = `${file}.test.tmp`;
@@ -282,6 +299,22 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(stop.status, stop.stderr).toBe(0);
     expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
   });
+
+  it.skipIf(!canLeaveZombieLeader)('(15) a server whose leader is a zombie while another thread runs counts as running in status', async () => {
+    const f = await fixture({ idleStopMs: 0 });
+    const leader = spawn('python3', ['-c', ZOMBIE_LEADER], { detached: true, stdio: 'ignore' });
+    const pid = leader.pid;
+    try {
+      await waitUntil(() => isZombie(pid));
+      // A record that names the server by its pid alone (no start identity): status judges it by the pid and then by its group.
+      const pidFile = join(f.dir, 'state', 'local-service', 'service.pid');
+      mkdirSync(dirname(pidFile), { recursive: true });
+      writeFileSync(pidFile, JSON.stringify({ runner: null, server: { pid }, ready: true, ts: Date.now() }));
+      expect(JSON.parse(cli(f, 'status').stdout)).toMatchObject({ server: 'running' });
+    } finally {
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* the group has already ended */ }
+    }
+  }, 30000);
 
   it('(5) a relative command: exit 2 before any start, the service is not started', async () => {
     const f = await fixture({ localService: { command: 'stub-llm' } });
