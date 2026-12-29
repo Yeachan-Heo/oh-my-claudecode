@@ -9,11 +9,15 @@ import {
   ruleEight,
   ruleEleven,
   ruleFifteen,
+  ruleFive,
+  ruleFour,
   ruleFourteen,
   ruleInput,
   ruleNine,
   ruleOne,
+  ruleSeven,
   ruleSeventeen,
+  ruleSix,
   ruleSixteen,
   ruleTen,
   ruleThirteen,
@@ -33,7 +37,21 @@ const repo = ruleInput(REGISTRY, catalog, (name) => existsSync(join(SKILLS, name
 const [base] = repo.bundles;
 if (base === undefined) throw new Error('the repo catalog has no bundle');
 
-const manual: Lookup = { switch: { kind: 'manual', howTo: 'Set it by hand.' }, effects: [] };
+const manual: Lookup = { switch: { kind: 'manual', howTo: 'Set it by hand.' }, effects: [], title: 'Manual test feature', needs: [] };
+/** Needs the reply feature, which no chat platform of the repo bundle provides. */
+const reliesOnReply: Lookup = {
+  switch: { kind: 'env', env: 'OMC_RELIES_ON_REPLY', on: '1', off: '0' },
+  effects: [],
+  title: 'Relies on reply',
+  needs: [{ kind: 'feature', anyOf: ['reply-enabled'] }],
+};
+/** Needs the room event option of reply-enabled, which the need meets alone. */
+const needsRooms: Lookup = {
+  switch: { kind: 'env', env: 'OMC_NEEDS_ROOMS', on: '1', off: '0' },
+  effects: [],
+  title: 'Needs rooms',
+  needs: [{ kind: 'env', anyOf: ['OMC_ROOM_EVENTS'], values: { OMC_ROOM_EVENTS: '1' } }],
+};
 
 /** The repo input with extra registry entries, for bad data that names features the repo does not have. */
 function withFeatures(input: RuleInput, extra: Record<string, Lookup>): RuleInput {
@@ -80,6 +98,93 @@ describe('rule 3: uses creates no loop between bundles', () => {
   });
 });
 
+describe('rule 4: a need of a core feature is met by the core, uses or a choice', () => {
+  it('has no errors on the repo catalog', () => {
+    expect(ruleFour(repo)).toEqual([]);
+  });
+
+  it('accepts a uses list that fits the need', () => {
+    const input = withFeatures(repo, { 'reply-core': reliesOnReply });
+    const bundle = { ...base, core: [{ feature: 'reply-core' }], choices: [], addons: [], uses: [{ anyOf: ['reply-enabled'] }] };
+    expect(ruleFour({ ...input, bundles: [bundle] })).toEqual([]);
+  });
+
+  it('flags a core need that the choice does not meet on every road', () => {
+    const input = withFeatures(repo, { 'reply-core': reliesOnReply });
+    const bundle = { ...base, core: [{ feature: 'reply-core' }], addons: [], uses: [] };
+    expect(ruleFour({ ...input, bundles: [bundle] })).not.toEqual([]);
+  });
+
+  it('flags a uses list that holds more than the need', () => {
+    const input = withFeatures(repo, { 'reply-core': reliesOnReply });
+    const uses = [{ anyOf: ['reply-enabled', 'telegram'] }];
+    const bundle = { ...base, core: [{ feature: 'reply-core' }], choices: [], addons: [], uses };
+    expect(ruleFour({ ...input, bundles: [bundle] })).not.toEqual([]);
+  });
+});
+
+describe('rule 5: a road of a one or any choice has its needs met', () => {
+  it('has no errors on the repo catalog', () => {
+    expect(ruleFive(repo)).toEqual([]);
+  });
+
+  it('flags a road whose startsOff does not name the feature it needs', () => {
+    const choices = base.choices.map((choice) => ({
+      ...choice,
+      of: choice.of.map((item) => (item.feature === 'dingtalk' ? { ...item, startsOff: 'Set it up first.' } : item)),
+    }));
+    expect(ruleFive({ ...repo, bundles: [{ ...base, choices }] })).not.toEqual([]);
+  });
+});
+
+describe('rule 6: a part or add-on has its needs met', () => {
+  it('has no errors on the repo catalog', () => {
+    expect(ruleSix(repo)).toEqual([]);
+  });
+
+  it('flags an add-on that needs a feature the bundle does not turn on', () => {
+    const addons = [...base.addons, { feature: 'pressure-output', without: 'Output is not cut.', startsOff: 'Set it up first.' }];
+    expect(ruleSix({ ...repo, bundles: [{ ...base, addons }] })).not.toEqual([]);
+  });
+
+  it('accepts a startsOff that names the feature it needs by its title', () => {
+    const addons = [
+      ...base.addons,
+      { feature: 'pressure-output', without: 'Output is not cut.', startsOff: 'Turn on OMC status line (HUD) first.' },
+    ];
+    expect(ruleSix({ ...repo, bundles: [{ ...base, addons }] })).toEqual([]);
+  });
+});
+
+describe('rule 7: an option that a need meets alone is listed on the member', () => {
+  it('has no errors on the repo catalog', () => {
+    expect(ruleSeven(repo)).toEqual([]);
+  });
+
+  it('flags a member that leaves out the option its need meets alone', () => {
+    const input = withFeatures(repo, { 'needs-rooms': needsRooms });
+    const addons = [...base.addons, { feature: 'needs-rooms', without: 'Rooms are not read.' }];
+    expect(ruleSeven({ ...input, bundles: [{ ...base, addons }] })).not.toEqual([]);
+  });
+
+  it('flags an option that no need of the feature meets', () => {
+    const input = withFeatures(repo, { 'needs-rooms': needsRooms });
+    const options = [{ name: 'OMC_ROOM_EVENTS' }, { name: 'OMC_EMAIL_TRUST_FROM' }];
+    const addons = [...base.addons, { feature: 'needs-rooms', without: 'Rooms are not read.', options }];
+    expect(ruleSeven({ ...input, bundles: [{ ...base, addons }] })).not.toEqual([]);
+  });
+
+  it('accepts the option that the need meets, and the option of a manual feature', () => {
+    const input = withFeatures(repo, { 'needs-rooms': needsRooms });
+    const addons = [
+      ...base.addons,
+      { feature: 'needs-rooms', without: 'Rooms are not read.', options: [{ name: 'OMC_ROOM_EVENTS' }] },
+      { feature: 'team-read-guard', without: 'Workers are not read-only.', options: [{ name: 'OMC_TEAM_WORKER_PERMISSIONS', mode: 'guarded' }] },
+    ];
+    expect(ruleSeven({ ...input, bundles: [{ ...base, addons }] })).toEqual([]);
+  });
+});
+
 describe('rule 8: a switch with modes names an existing mode', () => {
   it('has no errors on the repo catalog', () => {
     expect(ruleEight(repo)).toEqual([]);
@@ -87,7 +192,12 @@ describe('rule 8: a switch with modes names an existing mode', () => {
 
   it('flags a member of a switch with modes that names no mode', () => {
     const input = withFeatures(repo, {
-      'modes-x': { switch: { kind: 'env', env: 'OMC_MODES_X', on: '1', off: '0', modes: [{ value: 'deep', label: 'Deep' }] }, effects: [] },
+      'modes-x': {
+        switch: { kind: 'env', env: 'OMC_MODES_X', on: '1', off: '0', modes: [{ value: 'deep', label: 'Deep' }] },
+        effects: [],
+        title: 'Modes test feature',
+        needs: [],
+      },
     });
     expect(ruleEight({ ...input, bundles: [{ ...base, core: [{ feature: 'modes-x' }] }] })).not.toEqual([]);
   });
@@ -100,7 +210,7 @@ describe('rule 9: a part or add-on with a serious effect has startsOff or onBeca
 
   it('flags an add-on that sends data and has neither text', () => {
     const input = withFeatures(repo, {
-      'sends-x': { switch: manual, effects: [{ kind: 'sends-data', when: 'on', text: 'Sends your text.' }] },
+      'sends-x': { switch: manual.switch, effects: [{ kind: 'sends-data', when: 'on', text: 'Sends your text.' }], title: 'Sends text', needs: [] },
     });
     expect(ruleNine({ ...input, bundles: [{ ...base, addons: [...base.addons, { feature: 'sends-x', without: 'Nothing is sent.' }] }] })).not.toEqual([]);
   });
@@ -198,7 +308,7 @@ describe('rule 15: features that a bundle turns on together are not a conflict p
   });
 });
 
-describe('rule 16: a standalone entry has a kind, a reason, and a pair when it is CONFLICT', () => {
+describe('rule 16: a standalone entry has a kind, a reason, a pair when it is CONFLICT, and no member needs it', () => {
   it('has no errors on the repo catalog', () => {
     expect(ruleSixteen(repo)).toEqual([]);
   });
@@ -207,6 +317,26 @@ describe('rule 16: a standalone entry has a kind, a reason, and a pair when it i
     const input = withFeatures(repo, { 'lone-x': manual });
     const standalone = [...repo.standalone, { feature: 'lone-x', kind: 'CONFLICT' as const, reason: 'A reason of enough length.' }];
     expect(ruleSixteen({ ...input, standalone })).not.toEqual([]);
+  });
+
+  it('flags a standalone feature that a member needs without startsOff or uses', () => {
+    const input = withFeatures(repo, {
+      'lone-y': manual,
+      'needs-lone': { switch: manual.switch, effects: [], title: 'Needs lone', needs: [{ kind: 'feature', anyOf: ['lone-y'] }] },
+    });
+    const standalone = [...repo.standalone, { feature: 'lone-y', kind: 'OWN_SERVICE' as const, reason: 'A reason of enough length.' }];
+    const bundle = { ...base, core: [{ feature: 'needs-lone' }], choices: [], addons: [], uses: [] };
+    expect(ruleSixteen({ ...input, standalone, bundles: [bundle] })).not.toEqual([]);
+  });
+
+  it('accepts a member that needs it only with a startsOff', () => {
+    const input = withFeatures(repo, {
+      'lone-y': manual,
+      'needs-lone': { switch: manual.switch, effects: [], title: 'Needs lone', needs: [{ kind: 'feature', anyOf: ['lone-y'] }] },
+    });
+    const standalone = [...repo.standalone, { feature: 'lone-y', kind: 'OWN_SERVICE' as const, reason: 'A reason of enough length.' }];
+    const addons = [{ feature: 'needs-lone', without: 'Nothing is lost.', startsOff: 'Set lone-y up first.' }];
+    expect(ruleSixteen({ ...input, standalone, bundles: [{ ...base, addons, choices: [], uses: [] }] })).toEqual([]);
   });
 });
 

@@ -1,9 +1,23 @@
 /**
  * Rules for the bundle data (plan part 4, table "Reguły danych"). `bundles.test.ts` runs them on the repo catalog and
  * the one-off script runs them on katalog.json. Every rule returns its errors and changes nothing.
- * Rules 4–7 need `switchesOf` (FP/needs.ts), which is not in the repo yet, so they are not here.
+ * Rules 4–7 and the needs part of rule 16 use `switchesOf` (FP/needs.ts) through `RuleInput.switchesOf`. A need that no
+ * switch can meet is not checked here: the panel shows it as missing text.
  */
-import type { BundleEntry, BundleMember, Effect, EffectKind, FeatureConflict, OptionalTexts, Registry, StandaloneEntry, Switch } from '../types.js';
+import { switchesOf } from '../needs.js';
+import type {
+  BundleEntry,
+  BundleMember,
+  Effect,
+  EffectKind,
+  FeatureConflict,
+  Need,
+  OptionalTexts,
+  Registry,
+  StandaloneEntry,
+  Switch,
+  SwitchId,
+} from '../types.js';
 import { STANDALONE_REASONS } from '../types.js';
 
 export interface RuleError {
@@ -13,10 +27,13 @@ export interface RuleError {
   message: string;
 }
 
-/** What the rules need from a registry entry: its switch and its effects. */
+/** What the rules need from a registry entry: its switch, effects, title and needs. An option also names its feature. */
 export interface Lookup {
   switch: Switch;
   effects: readonly Effect[];
+  title: string;
+  needs: readonly Need[];
+  feature?: string;
 }
 
 export interface RuleData {
@@ -33,19 +50,22 @@ export interface RuleInput extends RuleData {
   skillExists: (name: string) => boolean;
   /** Rules 1 and 13 also check the whole catalog: every feature has a home, and all eight starters are used. */
   complete: boolean;
+  /** The switch ids that can meet a need, by `switchesOf`. */
+  switchesOf: (need: Need) => SwitchId[];
 }
-
-/** Rules 4–7 are not checked: they need `switchesOf`. */
-export const NOT_CHECKED: readonly number[] = [4, 5, 6, 7];
 
 export function ruleInput(registry: Registry, data: RuleData, skillExists: (name: string) => boolean, complete: boolean): RuleInput {
   const features = new Map<string, Lookup>();
-  for (const feature of registry.features) features.set(feature.id, { switch: feature.switch, effects: feature.effects });
+  for (const feature of registry.features) {
+    features.set(feature.id, { switch: feature.switch, effects: feature.effects, title: feature.title, needs: feature.needs });
+  }
   const options = new Map<string, Lookup>();
   for (const setting of registry.settings) {
-    if (setting.kind === 'option') options.set(setting.name, { switch: setting.switch, effects: setting.effects });
+    if (setting.kind === 'option') {
+      options.set(setting.name, { switch: setting.switch, effects: setting.effects, title: setting.title, needs: [], feature: setting.feature });
+    }
   }
-  return { ...data, features, options, skillExists, complete };
+  return { ...data, features, options, skillExists, complete, switchesOf: (need) => switchesOf(need, registry) };
 }
 
 type Slot = 'core' | 'road' | 'part' | 'addon';
@@ -161,6 +181,118 @@ export function ruleThree(input: RuleInput): RuleError[] {
   };
   for (const bundle of input.bundles) visit(bundle.id, []);
   return [...cyclic].map((id) => err(3, id, 'uses a bundle that leads back to this one'));
+}
+
+const OPTION = 'option:';
+
+/** The ids that a bundle member gives its bundle: its feature, and the options listed on it. */
+function givesOf(member: BundleMember): SwitchId[] {
+  return [member.feature, ...(member.options ?? []).map((option) => `${OPTION}${option.name}`)];
+}
+
+/** One list per need of a feature that a switch can meet: the ids that meet that need. */
+function switchNeedsOf(feature: string, input: RuleInput): SwitchId[][] {
+  const lookup = input.features.get(feature);
+  if (lookup === undefined) return [];
+  return lookup.needs.map((need) => input.switchesOf(need)).filter((ids) => ids.length > 0);
+}
+
+/** The entry of a switch id: a feature, or an option by its `option:<name>` id. */
+function lookupOf(id: SwitchId, input: RuleInput): Lookup | undefined {
+  return id.startsWith(OPTION) ? input.options.get(id.slice(OPTION.length)) : input.features.get(id);
+}
+
+/** Rule 4: a need of a core feature is met by the core, by a `uses` list that fits the need, or by a one or any choice whose every road meets it. */
+export function ruleFour(input: RuleInput): RuleError[] {
+  const errors: RuleError[] = [];
+  for (const bundle of input.bundles) {
+    const core = seatsOf(bundle).filter((seat) => seat.slot === 'core');
+    const coreGives = core.flatMap((seat) => givesOf(seat.member));
+    for (const seat of core) {
+      for (const ids of switchNeedsOf(seat.member.feature, input)) {
+        for (const use of bundle.uses) {
+          if (use.anyOf.some((id) => ids.includes(id)) && !use.anyOf.every((id) => ids.includes(id))) {
+            errors.push(err(4, bundle.id, `uses ${use.anyOf.join(' or ')} does not fit the need of ${seat.member.feature}: ${ids.join(' or ')}`));
+          }
+        }
+        const byCore = ids.some((id) => coreGives.includes(id));
+        const byUses = bundle.uses.some((use) => use.anyOf.length > 0 && use.anyOf.every((id) => ids.includes(id)));
+        const byChoice = bundle.choices.some(
+          (choice) => choice.pick !== 'all' && choice.of.length > 0 && choice.of.every((road) => givesOf(road).some((id) => ids.includes(id))),
+        );
+        if (!byCore && !byUses && !byChoice) {
+          errors.push(err(4, bundle.id, `core ${seat.member.feature} needs ${ids.join(' or ')}; neither the core, uses nor a choice meets it`));
+        }
+      }
+    }
+  }
+  return errors;
+}
+
+/** Whether a bundle meets one need of a member: another member gives it, a `uses` list holds it, or the startsOff of the member names a feature with it by title. */
+function meetsFromBundle(bundle: BundleEntry, ids: SwitchId[], member: BundleMember & OptionalTexts, input: RuleInput): boolean {
+  const given = seatsOf(bundle).flatMap((seat) => givesOf(seat.member));
+  if (given.some((id) => ids.includes(id))) return true;
+  if (bundle.uses.some((use) => use.anyOf.some((id) => ids.includes(id)))) return true;
+  const text = member.startsOff?.toLowerCase();
+  if (text === undefined) return false;
+  return ids.some((id) => {
+    const title = lookupOf(id, input)?.title.toLowerCase();
+    return title !== undefined && text.includes(title);
+  });
+}
+
+function optionalNeedErrors(input: RuleInput, rule: 5 | 6, takes: (seat: Seat) => boolean): RuleError[] {
+  const errors: RuleError[] = [];
+  for (const bundle of input.bundles) {
+    for (const seat of seatsOf(bundle)) {
+      if (!takes(seat)) continue;
+      for (const ids of switchNeedsOf(seat.member.feature, input)) {
+        if (!meetsFromBundle(bundle, ids, seat.member, input)) {
+          errors.push(err(rule, bundle.id, `${seat.member.feature} needs ${ids.join(' or ')}; the bundle does not turn it on, no uses lists it and its startsOff does not name it`));
+        }
+      }
+    }
+  }
+  return errors;
+}
+
+/** Rule 5: a road of a one or any choice has its needs met by its bundle, a `uses` list, or a feature whose title its startsOff names. */
+export function ruleFive(input: RuleInput): RuleError[] {
+  return optionalNeedErrors(input, 5, (seat) => seat.slot === 'road');
+}
+
+/** Rule 6: a part of an all choice or an add-on has its needs met in the same ways as a road (rule 5). */
+export function ruleSix(input: RuleInput): RuleError[] {
+  return optionalNeedErrors(input, 6, (seat) => seat.slot === 'part' || seat.slot === 'addon');
+}
+
+/** Rule 7: an option that one need meets alone is listed on the member. Any other listed option is needed by the feature, or, on a manual member, belongs to its feature. */
+export function ruleSeven(input: RuleInput): RuleError[] {
+  const errors: RuleError[] = [];
+  for (const bundle of input.bundles) {
+    for (const seat of seatsOf(bundle)) {
+      const { feature } = seat.member;
+      const lookup = input.features.get(feature);
+      if (lookup === undefined) continue;
+      const listed = new Set((seat.member.options ?? []).map((option) => option.name));
+      const allowed = new Set<string>();
+      for (const ids of switchNeedsOf(feature, input)) {
+        for (const id of ids) if (id.startsWith(OPTION)) allowed.add(id.slice(OPTION.length));
+        const [only] = ids;
+        if (ids.length === 1 && only !== undefined && only.startsWith(OPTION) && !listed.has(only.slice(OPTION.length))) {
+          errors.push(err(7, bundle.id, `${feature} needs only ${only}; list it in its options`));
+        }
+      }
+      if (lookup.switch.kind === 'manual') {
+        for (const [name, setting] of input.options) if (setting.feature === feature) allowed.add(name);
+      }
+      for (const name of listed) {
+        if (!allowed.has(name)) errors.push(err(7, bundle.id, `${feature}: option ${name} is not needed by it`));
+      }
+    }
+  }
+  return errors;
 }
 
 /** Rule 8: a switch with modes names a mode that exists, for the feature and for each option of a member. */
@@ -316,7 +448,10 @@ export function ruleFifteen(input: RuleInput): RuleError[] {
   return errors;
 }
 
-/** Rule 16: a standalone entry has a listed kind and a reason of 20 to 110 characters; kind CONFLICT needs a pair. */
+/**
+ * Rule 16: a standalone entry has a listed kind and a reason of 20 to 110 characters; kind CONFLICT needs a pair. A member of a
+ * bundle does not need it, unless the member has a startsOff or the bundle lists it in `uses`.
+ */
 export function ruleSixteen(input: RuleInput): RuleError[] {
   const errors: RuleError[] = [];
   const kinds: readonly string[] = STANDALONE_REASONS;
@@ -326,6 +461,15 @@ export function ruleSixteen(input: RuleInput): RuleError[] {
     if (size < 20 || size > 110) errors.push(err(16, entry.feature, `reason has ${size} characters; 20 to 110`));
     if (entry.kind === 'CONFLICT' && !input.conflicts.some((conflict) => conflict.a === entry.feature || conflict.b === entry.feature)) {
       errors.push(err(16, entry.feature, 'kind CONFLICT but no pair in conflicts'));
+    }
+    for (const bundle of input.bundles) {
+      if (bundle.uses.some((use) => use.anyOf.includes(entry.feature))) continue;
+      for (const seat of seatsOf(bundle)) {
+        if (seat.member.startsOff !== undefined) continue;
+        if (switchNeedsOf(seat.member.feature, input).some((ids) => ids.includes(entry.feature))) {
+          errors.push(err(16, entry.feature, `needed by ${seat.member.feature} in ${bundle.id} without startsOff or uses`));
+        }
+      }
     }
   }
   return errors;
@@ -346,6 +490,10 @@ export const RULES: ReadonlyArray<readonly [number, (input: RuleInput) => RuleEr
   [1, ruleOne],
   [2, ruleTwo],
   [3, ruleThree],
+  [4, ruleFour],
+  [5, ruleFive],
+  [6, ruleSix],
+  [7, ruleSeven],
   [8, ruleEight],
   [9, ruleNine],
   [10, ruleTen],
