@@ -1081,6 +1081,8 @@ export async function startMergeOrchestrator(
         entry.baseSha = resolved.base;
         if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
         entry.retiredBase = undefined;
+        // This outcome also settles the rebase: a second check could only lose the base to a failed read.
+        entry.rebase = undefined;
         if (config.instanceId) persistState();
         return true;
       }
@@ -1719,7 +1721,14 @@ export async function startMergeOrchestrator(
       if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
       if (resolved.base) entry.baseSha = resolved.base;
     } catch {
-      // Leave the base unknown when its ancestry cannot be verified.
+      // Leave the base unknown when its ancestry cannot be verified, and keep the evidence for the next poll,
+      // drain or owner. A rebase that was adopted, not started here, has none saved yet.
+      if (!entry.retiredBase && rebase.baseSha && rebase.onto) {
+        entry.baseSha = undefined;
+        entry.retiredBase = {
+          baseSha: rebase.baseSha, originalSha: rebase.originalSha, ontoSha: rebase.onto, kind: 'rebase',
+        };
+      }
     }
   }
 
