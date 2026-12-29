@@ -1,6 +1,6 @@
 ---
 name: technical-writing
-description: "Write or edit documentation, docs, READMEs, RFCs, pull request descriptions or commit messages: outcome first. --unslop for AI prose."
+description: "Write or edit documentation, docs, READMEs, RFCs, PR descriptions or commit messages: outcome first. --unslop for AI prose."
 aliases: []
 metadata:
   credits:

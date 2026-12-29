@@ -54,7 +54,7 @@ Generated from `skills/*/SKILL.md` frontmatter entries with `omc-on-demand: true
 - `statechart` — Check a TLA+ model and draw its state graph, or inspect a Lean theorem. Use for /statechart.
 - `task-list` — Show, edit, export or import the task list.
 - `teach` — Explain to a learner what, how and why at their level, smallest complete explanation first.
-- `technical-writing` — Write or edit documentation, docs, READMEs, RFCs, pull request descriptions or commit messages: outcome first. --unslop for AI prose.
+- `technical-writing` — Write or edit documentation, docs, READMEs, RFCs, PR descriptions or commit messages: outcome first. --unslop for AI prose.
 - `trace` — Hunt down a bug, failure or surprising result to its root cause with competing hypotheses; evidence-driven tracing in team mode.
 - `typescript-best-practices` — TypeScript type discipline: schema-first boundaries, derived types, exhaustive unions.
 - `undo` — Show agent changes since a checkpoint; restore chosen files, or the whole tree after confirmation
