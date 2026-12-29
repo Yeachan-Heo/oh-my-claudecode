@@ -35,7 +35,7 @@ import { readAndConsumeWorkerLaunchDescriptor, runWorkerLaunchBootstrap } from '
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { checkOwnerFence, currentProcessStartIdentity, requireOwnerProcessIdentity, type OwnerFence } from './team-owner-epoch.js';
 import type { ServiceOwnershipStatus } from './merge-orchestrator.js';
-import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
+import { assertTeamInstanceUnderLock, createTeamInstanceBinding, TeamInstanceError, type TeamInstanceErrorCode, withTeamInstanceLifecycleLock } from './team-instance.js';
 import { observeTeamSessionTargetPresence, runTmuxServerIdentityGuard } from './tmux-session.js';
 export { runTmuxServerIdentityGuard } from './tmux-session.js';
 
@@ -57,7 +57,15 @@ function runtimeInstanceBinding(teamName: string, cwd: string, instanceId: strin
   return createTeamInstanceBinding({ teamName, cwd, instanceId: normalized });
 }
 
-/** Preflight an instance binding without retaining the lifecycle lock. */
+/** Errors that prove the team was removed or replaced. Any other failure may be a read that works on the next try. */
+const LOST_INSTANCE_CODES: ReadonlySet<TeamInstanceErrorCode> = new Set<TeamInstanceErrorCode>([
+  'team_instance_authority_missing', 'team_instance_mismatch', 'team_instance_newer_instance',
+]);
+
+/**
+ * Preflight an instance binding without retaining the lifecycle lock. False means the instance is confirmed lost.
+ * Throws when that cannot be told (a busy lock, an unreadable or malformed file), so the owner's maintenance loop retries.
+ */
 async function assertRuntimeInstance(
   teamName: string,
   cwd: string,
@@ -72,10 +80,8 @@ async function assertRuntimeInstance(
     );
     return true;
   } catch (error) {
-    // Contention is transient. Let the owner's maintenance loop retry without
-    // treating a busy lifecycle lock as proof that the team was replaced.
-    if (error instanceof Error && error.message === 'process_identity_lock_timeout') throw error;
-    return false;
+    if (error instanceof TeamInstanceError && LOST_INSTANCE_CODES.has(error.code)) return false;
+    throw error;
   }
 }
 
@@ -175,9 +181,11 @@ export async function handleRecoverDeadWorkerV2Owner(
   if (intent.request_id !== input.requestId || intent.worker_name !== input.workerName
     || reservation.instance_id.toLowerCase() !== normalizedInstanceId
     || intent.instance_id.toLowerCase() !== normalizedInstanceId) throw new Error('invalid_persisted_state');
-  if (!await assertRuntimeInstance(input.teamName, input.cwd, normalizedInstanceId)) {
-    throw new Error('invalid_persisted_state');
-  }
+  const owned = await assertRuntimeInstance(input.teamName, input.cwd, normalizedInstanceId).catch((error: unknown) => {
+    if (error instanceof TeamInstanceError) throw new Error('invalid_persisted_state', { cause: error });
+    throw error;
+  });
+  if (!owned) throw new Error('invalid_persisted_state');
   return execute(input);
 }
 
