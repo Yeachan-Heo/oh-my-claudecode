@@ -1618,8 +1618,9 @@ function readInputBeforeSkeleton(toolInput, directory, omcRoot) {
 }
 
 // OMC_IMAGE_DOWNSCALE: a Read of a large PNG runs on its copy in <state>/images (PreToolUse updatedInput), and PostToolUse gets the copy's path.
-// PreToolUse remembers the source path of each rewrite beside the copy, so a copy counts for the file that Read was made from. The source still
-// has to be a downscale source of at most MAX_SOURCE_BYTES and still hash to the copy: a picture changed after the read does not count.
+// PreToolUse remembers the source path of each rewrite in a session state file (image-source-*-state.json), so a copy counts for the file
+// that Read was made from. The source still has to be a downscale source of at most MAX_SOURCE_BYTES and still hash to the copy: a picture
+// changed after the read does not count.
 async function readInputBeforeImageCopy(toolInput, directory, omcRoot, sessionId, toolUseId) {
   if (typeof toolInput?.file_path !== 'string') return toolInput;
   const file = resolve(directory, toolInput.file_path);

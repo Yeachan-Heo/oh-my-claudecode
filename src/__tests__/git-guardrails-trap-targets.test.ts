@@ -354,6 +354,32 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(deliveryTargets("p=echo; sub=push; trap '{ echo x; read p; } <<< git' DEBUG; $p $sub origin main", root).map((target: { stage: string }) => target.stage)).toEqual(['push']);
   });
 
+  it('reads a clean that the command line runs itself, after a clean of a trap action', () => {
+    expect(destructiveCommandTargets("trap 'git clean -f build' EXIT; >/dev/null git clean -fdx", root)).toContainEqual(
+      expect.objectContaining({ label: 'git clean -f', gitArgs: null }),
+    );
+  });
+
+  it('reads the here-document of a trap action that a function sources, when the line defines the function', () => {
+    const command = "export X=status; f(){ . /dev/stdin; }; trap 'f <<E\nX=reset\nE\n' DEBUG; git --config-env=alias.x=X x --hard";
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
+  });
+
+  it('does not read the here-document of a trap action as an assignment when no function is defined', () => {
+    const command = "export X=status; trap 'cat <<E\nX=reset\nE\n' EXIT; git --config-env=alias.x=X x --hard";
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(0);
+  });
+
+  it('refuses an alias that a trap action sets before a function runs it', () => {
+    expect(runGuard("export X=status; f() { git --config-env=alias.x=X x; }; trap 'X=reset; f' EXIT", { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
+  });
+
+  it('refuses a shell text too large to read as unread, with its reason', () => {
+    expect(deliveryTargets(`bash -c '${'a'.repeat(2_000_001)}'`, root)).toContainEqual(
+      expect.objectContaining({ stage: 'push', unread: true, why: 'shell text too large to inspect' }),
+    );
+  }, 30_000);
+
   // The hook runner gives the guard its deadline (OMC_HOOK_DEADLINE_MS) and lets a guard that runs past it through.
   describe('when the time to read the command is over', () => {
     const late = { OMC_HOOK_DEADLINE_MS: '1' };

@@ -123,7 +123,16 @@ let activeBudget = null;
 // Every budget of one reading ends at the deadline of the first.
 function freshBudget() {
   const deadline = activeBudget?.deadline ?? Math.min(Date.now() + READ_LIMIT_MS, hookDeadline - COPY_MS);
-  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map(), branches: new Map(), deadline };
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map(), branches: new Map(), deadline, functions: activeBudget?.functions ?? false };
+}
+// Whether a command line defines a shell function: f() or function f. A function may source a here-document of a trap action (. /dev/stdin <<E), so
+// such a line reads every trap action with a here-document whole (actionCommands). A word of the line that only looks like a definition gives the same reading: it may only add assignments.
+const FUNCTION_DEFINITION = /(?:^|[\s;&|({])function\s+[^\s;&|(){}]|[^\s;&|(){}]\s*\(\s*\)/;
+// The budget of the reading of one command line: it records whether the line defines a function (functions), and the readings inside it inherit that.
+function commandBudget(command) {
+  const budget = freshBudget();
+  budget.functions = FUNCTION_DEFINITION.test(command);
+  return budget;
 }
 // Ends a reading that is past its deadline. Called for each command and each assignment read.
 function checkTime() {
@@ -1341,11 +1350,11 @@ function inShellAssignmentsAt(commands, depth, reading) {
 
 // The commands of a trap action or an eval text, without its here-document bodies. A text that sources a file may run a body in this shell (. /dev/stdin <<E), and one
 // with a tokenizer error has no reliable tokens, so their lines are all read as commands: that may only add assignments. A text that runs eval or trap next to
-// a here-document may run its body too, so such a text is read as a whole as well.
+// a here-document may run its body too, so such a text is read as a whole as well, and so is every such text of a command line that defines a function (commandBudget).
 function actionCommands(text) {
   const parsed = tokenizeBash(text);
   const commands = parsedSubcommands(text, parsed.tokens, parsed.heredocs);
-  const runsBody = parsed.heredocs.length > 0 && commands.some(runsInShell);
+  const runsBody = parsed.heredocs.length > 0 && (activeBudget?.functions === true || commands.some(runsInShell));
   return parsed.errors.length > 0 || commands.some(sourcesFile) || runsBody ? shellCommands(text) : commands;
 }
 
@@ -2210,7 +2219,7 @@ function fedTexts(source, tokens) {
 // that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
 export function destructiveCommandTargets(command, cwd) {
   const previousBudget = activeBudget;
-  activeBudget = freshBudget();
+  activeBudget = commandBudget(command);
   try {
     const commands = shellCommands(command);
     const topLevel = commands.length;
@@ -2323,7 +2332,8 @@ export function destructiveCommandTargets(command, cwd) {
     const addParsedTarget = (skipped) => {
       activeBudget = freshBudget();
       const previousSkip = skippedLabels;
-      const trapLabels = targets.filter((target) => fromTrap.has(target)).map((target) => target.label);
+      // A clean of a trap action is not skipped: a clean the command line runs itself (`>/dev/null git clean -fdx`) has its own arguments, so it is a target too.
+      const trapLabels = targets.filter((target) => fromTrap.has(target) && target.label !== LABELS.clean).map((target) => target.label);
       skippedLabels = new Set([...skipped, ...trapLabels]);
       let label;
       try {
@@ -2496,7 +2506,7 @@ export function commandLabels(command) {
     if (label && !labels.includes(label)) labels.push(label);
   };
   const previousBudget = activeBudget;
-  activeBudget = freshBudget();
+  activeBudget = commandBudget(command);
   try {
     const commands = shellCommands(command);
     for (let index = 0; index < commands.length; index += 1) {
@@ -2961,11 +2971,11 @@ function refusedAliasExpansion(subcommand, words) {
   return words !== subcommand && (shellCommand(words) !== null || words.includes(GIT_ALIAS_UNKNOWN));
 }
 
-// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows the shell texts a command runs itself (sh -c), not alias texts: an alias text the check does not read is marked 'alias' at every level (refusedAliasExpansion), and deliveryTargets refuses the call for that mark. A text
+// The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows the shell texts a command runs itself (sh -c), not alias texts: an alias text the check does not read is marked 'alias' at every level (refusedAliasExpansion), and deliveryTargets refuses the call for that mark. A text too large to read is marked 'oversized' and reported with its reason. A text
 // the parser cannot read gives none here; commandLabels reports it as an unknown label.
 export function parsedDeliveryStages(command) {
   const previousBudget = activeBudget;
-  activeBudget ??= freshBudget();
+  activeBudget ??= commandBudget(command);
   try {
     return deliveryStages(command, new Map(), []);
   } finally {
@@ -2975,7 +2985,7 @@ export function parsedDeliveryStages(command) {
 
 function deliveryStages(command, inherited, out) {
   if (inheritedSpent()) {
-    out.push('alias');
+    out.push('oversized');
     return out;
   }
   const parsed = tokenizeBash(command);
@@ -3000,7 +3010,7 @@ function deliveryStages(command, inherited, out) {
       const nestedCommand = words === subcommand ? shellCommand(words) : null;
       // One too large to read gets the mark of an unread alias, which the delivery check refuses.
       if (nestedCommand === null) continue;
-      if (nestedCommand.includes(OVERSIZED)) out.push('alias');
+      if (nestedCommand.includes(OVERSIZED)) out.push('oversized');
       else deliveryStages(nestedCommand, assigned, out);
     }
   }
@@ -3088,7 +3098,7 @@ function blankRanges(text, ranges) {
 export function deliveryTargets(command, cwd) {
   const found = [];
   const previousBudget = activeBudget;
-  activeBudget = freshBudget();
+  activeBudget = commandBudget(command);
   try {
     // The data bodies of here-documents are blanked first: their words are not commands, as the second reading (parsedDeliveryStages) does not read them.
     const commands = shellCommands(blankRanges(command, dataHeredocRanges(command)));
@@ -3150,6 +3160,8 @@ export function deliveryTargets(command, cwd) {
       if (marker.startsWith('hidden-')) unreadStages.add(marker.slice('hidden-'.length));
     }
     // One alias target refuses the call, whichever reading finds the alias first; the counts above do not include it.
+    // A text too large to read, or the inherited variables that are too large, is refused as unread with its reason, not as an alias.
+    if (read.includes('oversized')) found.push({ stage: 'push', dir: cwd, targetUncertain: true, unread: true, why: OVERSIZED_LABEL });
     if (read.includes('alias') && !found.some((target) => target.alias)) found.push({ stage: 'push', dir: cwd, targetUncertain: true, unread: true, alias: true });
     for (const stage of unreadStages) found.push({ stage, dir: cwd, targetUncertain: true, unread: true });
     return found;

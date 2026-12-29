@@ -612,6 +612,16 @@ describe('omc features', () => {
         absent: ['the shell'],
       },
       {
+        name: 'group: a stored item in capitals is removed, and the report names the item as removed',
+        run: 'disable',
+        feature: GROUP,
+        settings: { OMC_ENABLE_TOOLS: 'HOMEASSISTANT,other' },
+        items: { OMC_ENABLE_TOOLS: ['other'] },
+        state: ['off', 'not set'],
+        says: ['saved to settings.json: homeassistant removed from OMC_ENABLE_TOOLS.'],
+        absent: ['OMC_ENABLE_TOOLS set'],
+      },
+      {
         name: 'group: disabled, its item is removed and nothing keeps it on',
         run: 'disable',
         feature: GROUP,
@@ -828,6 +838,18 @@ describe('omc features', () => {
       expect(exitCodeNow()).toBe(0);
       expect(warnings()).toHaveLength(1);
       expect(warnings()[0]).toContain('.claude/settings.local.json');
+    });
+
+    it('names both files when both cannot be read, and list --json prints only JSON on stdout', async () => {
+      mkdirSync(projectDir(), { recursive: true });
+      writeFileSync(join(projectDir(), 'settings.json'), '{"env": {');
+      writeFileSync(join(projectDir(), 'settings.local.json'), '{"env": [');
+
+      await run('list', '--json');
+      expect(exitCodeNow()).toBe(0);
+      expect(warnings()).toHaveLength(1);
+      expect(warnings()[0]).toContain('.claude/settings.local.json and .claude/settings.json');
+      expect(() => JSON.parse(stdout.join('\n'))).not.toThrow();
     });
 
     it('a readable project settings file gives no warning', async () => {

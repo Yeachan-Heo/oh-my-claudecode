@@ -377,7 +377,14 @@ function prePushShim(
     "  input=$(cat; printf x)",
     "  input=${input%x}",
     "  refuse=1",
-    // $2 is the URL git pushes to, after pushInsteadOf and pushurl. With several push URLs, --all prints more than one line.
+    // With several push URLs, --all prints more than one line, so the comparison below never matches; this branch names the cause.
+    "  urls=$(git remote get-url --push --all origin 2>/dev/null)",
+    '  case $urls in *"\n"*) several=1 ;; *) several= ;; esac',
+    '  if [ -n "$own" ] && [ "$1" = origin ] && [ -n "$several" ]; then',
+    "    echo 'omc: origin has several push URLs; the worker push guard allows exactly one.' >&2",
+    "    exit 1",
+    "  fi",
+    // $2 is the URL git pushes to, after pushInsteadOf and pushurl.
     '  if [ -n "$own" ] && [ "$1" = origin ] && [ "$(git remote get-url --push --all origin)" = "$2" ] && [ "$(printf %s "$2" | git hash-object --stdin)" = "$urlhash" ]; then',
     "    refuse=0",
     "    while read -r local_ref local_sha remote_ref remote_sha; do",

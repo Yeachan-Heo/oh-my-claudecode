@@ -59,14 +59,46 @@ function pidExists(pid) {
 }
 
 // Whether a process group still has a member, probed with signal 0. Windows has no such groups here, so the probe is never made there.
+// On Linux a successful probe is checked against /proc: a group whose members are all zombies (or dead) has ended and reads as not alive.
+// A group that /proc does not show at all keeps the probe's answer: alive.
 export function groupAlive(pid) {
   if (process.platform === 'win32') return false;
   try {
     process.kill(-pid, 0);
-    return true;
   } catch (error) {
     return error?.code === 'EPERM';
   }
+  return process.platform !== 'linux' || procGroupHasLiveMember(pid);
+}
+
+// Reads /proc for the members of a group (process group id = pid). True when a member is not a zombie (Z) or dead (X), and also when
+// no member is found at all: the probe succeeded, so the table may simply not show the group. False only when at least one member is
+// found and every member is Z or X. A process that ends during the scan (ENOENT or ESRCH) is not a member; any other read error means
+// the group counts as alive, and so does an unreadable /proc.
+function procGroupHasLiveMember(pid) {
+  let names;
+  try {
+    names = readdirSync('/proc');
+  } catch {
+    return true;
+  }
+  let members = 0;
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat;
+    try {
+      stat = readFileSync(`/proc/${name}/stat`, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ESRCH') continue;
+      return true;
+    }
+    // Fields after the command name: state, parent pid, process group.
+    const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (group !== String(pid)) continue;
+    members += 1;
+    if (state !== 'Z' && state !== 'X') return true;
+  }
+  return members === 0;
 }
 
 // running: the process and the one that registered it are alive. orphan: the process lives on, its registering process is gone,

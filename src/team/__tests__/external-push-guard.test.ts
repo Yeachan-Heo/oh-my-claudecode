@@ -315,7 +315,7 @@ describe("external worker push guard", () => {
   it("builds no guard for a Claude worker outside the PR flow", () => {
     const f = fixture();
     expect(claudeWorkerEnv(f, false)).toEqual({});
-    expect(existsSync(join(f.root, ".omc"))).toBe(false);
+    expect(existsSync(join(f.work, ".omc"))).toBe(false);
   });
 
   // The PreToolUse guard reads the text of a command, so it cannot know what these push. git does.
@@ -566,6 +566,7 @@ describe("external worker push guard", () => {
     git(f.work, ["config", "--add", "remote.origin.pushurl", f.origin]);
     const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], guardFor(f, OWN));
     expect(pushed.status).not.toBe(0);
+    expect(pushed.stderr).toContain("origin has several push URLs; the worker push guard allows exactly one.");
     expect(remoteRefs(other)).toBe("");
     expect(remoteRefs(f.origin)).toBe("");
   });

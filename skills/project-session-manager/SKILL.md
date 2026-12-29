@@ -299,6 +299,7 @@ Parse `{{ARGUMENTS}}` to determine:
      # With the precheck on, the fetched head must be the commit it assessed. Replace <head_sha> with the value printed in step 2.
      local assessed_sha=""
      if [[ "$OMC_PSM_PR_PRECHECK" == 1 ]]; then assessed_sha="<head_sha>"; fi
+     if [[ "$OMC_PSM_PR_PRECHECK" == 1 && -z "$assessed_sha" ]]; then echo "error|PR precheck returned no head SHA; review stopped."; return 1; fi
      psm_create_pr_worktree "$local_path" "$project_alias" "$pr_number" "$head_branch" "$assessed_sha" 1 || return 1
      created=1
 

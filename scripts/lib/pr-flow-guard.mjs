@@ -178,15 +178,35 @@ export function pushAllowed(args, ctx) {
   return positional.length === 2 && positional[0] === PUSH_REMOTE && refspecTargetsOwn(positional[1], ctx.ownBranch);
 }
 
+// The value of a $'...' text (the text between the quotes): \n and \t are read as the newline and the tab, as bash reads them; the other
+// escapes are read by ansiValue. The pairs are taken left to right, so \\n stays a backslash and an n. null when an escape does not decode.
+function ansiText(text) {
+  const escaped = text.replace(/\\([\s\S])/g, (escape, c) => (c === 'n' ? '\n' : c === 't' ? '\t' : escape));
+  let value = '';
+  for (const piece of escaped.split(/([\n\t])/)) {
+    if (piece === '\n' || piece === '\t') {
+      value += piece;
+      continue;
+    }
+    const decoded = ansiValue(piece);
+    if (decoded === null) return null;
+    value += decoded;
+  }
+  return value;
+}
+
 // The text of a word and whether it is known. A $'...' escape that does not decode and an expansion (a variable, a substitution)
-// make the text unknown; the literal text stands in for it.
+// make the text unknown; the literal text stands in for it. undecoded marks the $'...' case: the word is then not read at all, so the
+// caller refuses the command that holds it.
 function valueOf(word, src) {
   let unknown = false;
+  let undecoded = false;
   const text = word.parts.map((part) => {
     if (part.kind === 'ansi') {
-      const decoded = ansiValue(part.text);
+      const decoded = ansiText(part.text);
       if (decoded === null) {
         unknown = true;
+        undecoded = true;
         return '';
       }
       return decoded;
@@ -196,7 +216,7 @@ function valueOf(word, src) {
     unknown = true;
     return wordValue({ parts: [part] }, src);
   }).join('');
-  return { text, unknown };
+  return { text, unknown, undecoded };
 }
 
 // True for a git global option that names another repository or configuration (`-C dir`, `-c key=value`, `--git-dir=dir`).
@@ -351,13 +371,21 @@ function checkWords(tokens, src, ctx, out, depth) {
   const repoWrapped = words.slice(0, i).some((w) => DIRECTORY_WRAPPER_OPTION.test(w.text));
   if (name === 'git') checkGit(rest, ctx, out, repoWrapped);
   else if (name === 'gh') checkGh(rest, ctx, out);
-  else if (name === 'eval') scanText(rest.map((w) => w.text).join(' '), ctx, out, depth + 1);
-  else if (name === 'trap') {
+  else if (name === 'eval') {
+    if (rest.some((w) => w.undecoded)) out.push(UNREADABLE);
+    else scanText(rest.map((w) => w.text).join(' '), ctx, out, depth + 1);
+  } else if (name === 'trap') {
     const action = trapActionIndex(rest.map((w) => w.text));
-    if (action !== -1) scanText(rest[action].text, ctx, out, depth + 1);
+    if (action !== -1) {
+      if (rest[action].undecoded) out.push(UNREADABLE);
+      else scanText(rest[action].text, ctx, out, depth + 1);
+    }
   } else if (SHELLS.has(name)) {
     const option = rest.findIndex((w) => SHELL_TEXT_OPTION.test(w.text));
-    if (option !== -1 && rest[option + 1] !== undefined) scanText(rest[option + 1].text, ctx, out, depth + 1);
+    if (option !== -1 && rest[option + 1] !== undefined) {
+      if (rest[option + 1].undecoded) out.push(UNREADABLE);
+      else scanText(rest[option + 1].text, ctx, out, depth + 1);
+    }
   } else scanArgs(rest, ctx, out);
 }
 

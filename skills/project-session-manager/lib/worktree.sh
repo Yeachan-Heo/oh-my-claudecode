@@ -8,7 +8,7 @@ validate_worktree_path() {
     # Not named `path`: zsh binds that name to PATH, and this library is sourced by bash only.
     local wt_path="$1"
     local worktree_root
-    worktree_root=$(psm_get_worktree_root 2>/dev/null) || return 1
+    worktree_root=$(psm_get_worktree_root) || return 1
 
     # Path must exist and be a directory
     if [[ ! -d "$wt_path" ]]; then
@@ -186,15 +186,16 @@ psm_option_takes_operand() {
 }
 
 # Returns 0 when word $1 of a command is a relative path. A plain word is relative when it has a '/' and does not start with '/' or '~'.
-# The one exception is PATH=/... made of plain characters in front of the command (argument $2 is 1: an assignment, or a word after env):
-# it is relative when one of its ':' entries is empty or does not start with '/'. Any other word, and PATH=/... given to the command
-# as an operand (. PATH=/x/f, nice PATH=/x/f), is checked by the plain rule. So PYTHONPATH=/opt/x is relative.
+# The one exception is PATH=... in front of the command (argument $2 is 1: an assignment, or a word after env): it is relative when one of its
+# ':' entries is empty or does not start with '/'. A PATH with a character outside [A-Za-z0-9_./:=+-] also goes to the plain rule.
+# Any other word, and PATH=... given to the command as an operand (. PATH=/x/f, nice PATH=/x/f), is checked by the plain rule.
+# So PYTHONPATH=/opt/x is relative.
 psm_word_is_relative() {
     local word="$1" prefix="$2" rest
-    if [[ "$prefix" == 1 && "$word" == PATH=/* && "$word" != *[!A-Za-z0-9_./:=+-]* ]]; then
+    if [[ "$prefix" == 1 && "$word" == PATH=* ]]; then
         rest=":${word#PATH=}:"
-        [[ "$rest" == *:[!/]* ]]
-        return
+        [[ "$rest" == *:[!/]* ]] && return 0
+        [[ "$word" != *[!A-Za-z0-9_./:=+-]* ]] && return 1
     fi
     [[ "$word" == */* && "$word" != /* && "$word" != '~'* ]]
 }
@@ -249,7 +250,7 @@ psm_relative_filter() {
                 arg="${words[first]}"
                 case "$arg" in
                     -) first=$((first + 1)) ;;
-                    --) first=$((first + 1)); break ;;
+                    --) first=$((first + 1)); [[ "${words[first]-}" == - ]] && first=$((first + 1)); break ;;
                     --ignore-environment|--null|--debug|--list-signal-handling|--block-signal|--default-signal|--ignore-signal|--help|--version)
                         first=$((first + 1)) ;;
                     --unset|--chdir)

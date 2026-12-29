@@ -946,6 +946,14 @@ jq -n '{aliases: {}, defaults: {worktree_root: "D:/psm"}}' > "${home}/.psm/proje
 root_drive="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
 assert_equals "drive-letter root D:/psm is absolute and unchanged" "D:/psm" "$root_drive"
 
+jq -n --arg root 'C:\psm' '{aliases: {}, defaults: {worktree_root: $root}}' > "${home}/.psm/projects.json"
+root_backslash_drive="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
+assert_equals "drive-letter root C:\\psm is absolute and unchanged" 'C:\psm' "$root_backslash_drive"
+
+jq -n --arg root '\\server\share\psm' '{aliases: {}, defaults: {worktree_root: $root}}' > "${home}/.psm/projects.json"
+root_unc="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
+assert_equals "UNC root \\\\server\\share\\psm is absolute and unchanged" '\\server\share\psm' "$root_unc"
+
 echo ""
 echo "=== an unreadable or empty defaults.worktree_root is refused; a missing key keeps the default ==="
 
@@ -982,6 +990,22 @@ rc=0
 root_default="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)" || rc=$?
 assert_equals "missing worktree_root: psm_get_worktree_root exits 0" "0" "$rc"
 assert_equals "missing worktree_root: the default is HOME/.psm/worktrees" "${home}/.psm/worktrees" "$root_default"
+
+echo ""
+echo "=== psm status with a broken projects.json: a readable error and no root from an empty value ==="
+
+case_dir="$(new_case "status-broken-root")"
+home="${case_dir}/home"
+mkdir -p "${home}/.psm"
+printf '{ broken' > "${home}/.psm/projects.json"
+echo '{"version":1,"sessions":{},"stats":{"total_created":0,"total_cleaned":0}}' > "${home}/.psm/sessions.json"
+printf '{"marker":"status-session-of-empty-root"}\n' > "${case_dir}/.psm-session.json"
+status_rc=0
+status_out="$(cd "$case_dir" && HOME="$home" bash "$PSM_SH" status 2>"${home}/stderr")" || status_rc=$?
+status_err="$(cat "${home}/stderr")"
+assert_equals "psm status with broken projects.json exits 1" "1" "$status_rc"
+assert_contains "psm status with broken projects.json names defaults.worktree_root" "Cannot read defaults.worktree_root" "$status_err"
+assert_equals "psm status with broken projects.json prints no session" "" "$status_out"
 
 echo "Results: ${PASS} passed, ${FAIL} failed"
 

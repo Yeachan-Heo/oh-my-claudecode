@@ -701,7 +701,7 @@ export async function diagnoseFeatureWith(deps: DiagnoseDeps, id: string, ctx: D
     return [
       problem(
         'A settings file cannot be read, so the feature cannot be diagnosed yet.',
-        'Check that the user settings.json and the project .claude/settings.json and .claude/settings.local.json are valid JSON.',
+        'Check that the user settings.json and the project .claude/settings.json and .claude/settings.local.json each hold a JSON object.',
       ),
     ];
   }

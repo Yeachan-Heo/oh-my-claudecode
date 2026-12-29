@@ -32,7 +32,7 @@ import type {
   SwitchView,
   WhenUnset,
 } from '../../features/feature-panel/types.js';
-import { readUserSettingsEnv } from '../../features/whats-new/index.js';
+import { readUserSettingsEnv, TOOL_GROUP_VARIABLES } from '../../features/whats-new/index.js';
 import { loadedFromSettings } from '../settings-env.js';
 
 /** `on` and `off` are the state; `not set` leaves the code default; `other` is a value the registry does not know. */
@@ -430,10 +430,13 @@ function savedValueOf(name: string | undefined): unknown {
   }
 }
 
-/** Whether an item is listed in a list variable value; an unset variable lists the items of unsetItems. */
-function listedIn(value: unknown, item: string, unsetItems: readonly string[]): boolean {
+/** Whether an item is listed in a list variable value; an unset variable lists the items of unsetItems. A tool group is matched without case. */
+function listedIn(variable: string, item: string, value: unknown, unsetItems: readonly string[]): boolean {
   if (value === undefined) return unsetItems.includes(item);
-  return typeof value === 'string' && value.split(',').some((token) => token.trim() === item);
+  if (typeof value !== 'string') return false;
+  const fold = TOOL_GROUP_VARIABLES.includes(variable);
+  const wanted = fold ? item.toLowerCase() : item;
+  return value.split(',').some((token) => (fold ? token.trim().toLowerCase() : token.trim()) === wanted);
 }
 
 /** The value of an on/off switch that the registry names, or undefined: a value the user typed is never printed. */
@@ -451,8 +454,8 @@ function fileChangeOf(sw: Switch | undefined, before: unknown, after: unknown): 
   if (after === undefined) return { kind: 'wrote', text: `${name} removed` };
   if (sw.kind === 'list') {
     const unsetItems = sw.unsetItems ?? [];
-    const was = listedIn(before, sw.item, unsetItems);
-    const now = listedIn(after, sw.item, unsetItems);
+    const was = listedIn(name, sw.item, before, unsetItems);
+    const now = listedIn(name, sw.item, after, unsetItems);
     return { kind: 'wrote', text: was === now ? `${name} set` : `${sw.item} ${now ? 'added to' : 'removed from'} ${name}` };
   }
   let onOff: OnOff | undefined;
