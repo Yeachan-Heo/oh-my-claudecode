@@ -105,8 +105,8 @@ function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
  *
  * A hook can clear its environment (`env -i`) but stays in the process group of the operation. A process in one of
  * `processGroups` that started after the operation is therefore unknown without the marker, not stopped. Its parent
- * does not tell more: a subreaper, also one in the same session, adopts the orphans below it. Only the parents
- * of the inspecting process, which wait for it, and its own children are known to be no leftover hooks.
+ * does not tell more: a subreaper, also one in the same session, adopts the orphans below it. The inspecting
+ * process can be that subreaper, so its children count too. Only its parents, which wait for it, are ruled out.
  *
  * A process can fork a child after the PID list is read and exit before it is inspected, so the child is in
  * no list. A scan that meets such an exit is repeated. A repeat skips the processes that an earlier scan ruled
@@ -250,7 +250,7 @@ function scanScaleUpDescendants(
     try {
       const inspectorAncestors = linuxAncestors(process.pid);
       if (!inspectorAncestors) exited = true;
-      else if (current.ppid === process.pid || inspectorAncestors.includes(pid)) unrelated.add(pid);
+      else if (inspectorAncestors.includes(pid)) unrelated.add(pid);
       else unknown.push({ pid, reason: `proc_unmarked_in_operation_group:${pid}` });
     } catch {
       unknown.push({ pid, reason: `proc_parent_unreadable:${pid}` });

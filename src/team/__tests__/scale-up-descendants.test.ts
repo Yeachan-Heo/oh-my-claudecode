@@ -317,7 +317,7 @@ describe('scale-up descendant inspection', () => {
   );
 
   it.skipIf(process.platform !== 'linux')(
-    'does not hold the inspecting process, its parents or its children against an operation in the same group',
+    'holds a child of the inspecting process, but not its parents, against an operation in the same group',
     async () => {
       const stat = (pid: number) => readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1)!.split(' ');
       const child = spawn('sleep', ['60'], { stdio: 'ignore' });
@@ -328,7 +328,10 @@ describe('scale-up descendant inspection', () => {
       const groups = [Number(stat(process.pid)[2]), Number(stat(process.ppid)[2])];
       const state = inspectScaleUpDescendants(`scale-up-own-${process.pid}`, undefined, undefined, 'scale_up', groups);
       const reported = state.status === 'stopped' ? [] : state.pids ?? [];
-      expect(reported).not.toContain(child.pid);
+      // The child could be a hook that this process adopted as a subreaper.
+      expect(state.status).toBe('unknown');
+      expect(reported).toContain(child.pid);
+      expect(reported).not.toContain(process.pid);
       expect(reported).not.toContain(process.ppid);
     },
   );
