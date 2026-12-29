@@ -276,6 +276,12 @@ describe('auto-merge leader command working directory', () => {
     [`T="$(cat 0-marker.txt # it's one
 )" || exit 1; : '$(cat {path})' "\\$(cat {path})"`, true],
     ['test "$((1 + (2)))" = 3 && T="`cat "$PWD/0-marker.txt"`"; : \'$(cat {path})\'', true],
+    ['test -n a -a -n {path}', true],
+    ['test {path} -a a', true],
+    ['test ! {path} = -f', true],
+    ['test -f = -f -o -n {path}', true],
+    ['[ -n {path} -a -f 0-marker.txt ]', true],
+    ['test \\( {path} != a \\) -a -e 0-marker.txt', true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -309,6 +315,10 @@ describe('auto-merge leader command working directory', () => {
     ['a path from a variable', 'cat; D=.git; F="$D/extra"; cat "$F"'],
     ['a path from an exported variable', `cat; export F="$PWD/.git/extra"; sh -c 'cat "$F"'`],
     ['a path after $PWD in a here-document', 'cat; xargs cat <<END\n$PWD/.git/extra\nEND'],
+    ['a file test after -a', 'cat; test -n a -a -f .git/extra && echo private'],
+    ['a negated file test before -a', 'cat; [ ! -d .git/extra -a -s .git/extra ] && test ! -d .git/extra && echo private'],
+    ['a file test after a group', 'cat; test \\( -n a -o -n b \\) -a -r .git/extra && echo private'],
+    ['a file comparison after -a', 'cat; test a = a -a .git/extra -ef .git/extra && echo private'],
     ['a path in a quoted command substitution', 'cat; tail="$(cat .git/extra)" || exit 1; echo "$tail"'],
     ['a path in a quoted substitution with its own quotes', 'cat; tail="$(cat "$PWD/.git/extra")" || exit 1; echo "$tail"'],
     ['a path in quoted backquotes', 'cat; tail="`cat .git/extra`" || exit 1; echo "$tail"'],

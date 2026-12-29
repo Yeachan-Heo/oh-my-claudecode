@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 describe('auto-merge of a receiver that holds both sides of a removed delivery', () => {
@@ -92,5 +92,82 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     expect(ancestryStatus(kept)).toBe(0);
     expect(existsSync(join(config.repoRoot, 'sender.txt'))).toBe(false);
     expect(existsSync(join(config.repoRoot, 'leader.txt'))).toBe(false);
+  });
+
+  it.each(
+    (['first', 'second'] as const).flatMap(restored => [false, true].map(restart => [restored, restart] as const)),
+  )('waits for both parents of an amended merge when only the %s is restored (restart: %s)', async (restored, restart) => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    let handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'second\n');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first\n');
+    git(worker.worktreePath, 'merge', '--no-edit', second);
+    const published = fixture.getBranchSha(worker.branch);
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    await handle.pollOnce();
+    expect(ancestryStatus(published)).toBe(0);
+    rmSync(hook, { force: true });
+
+    // The worker amends its merge while the checkout is still to be confirmed, and the amended merge is refused.
+    git(worker.worktreePath, 'commit', '--amend', '-m', 'amended merge');
+    const amended = fixture.getBranchSha(worker.branch);
+    git(repoRoot, 'checkout', leaderBranch);
+    const refusal = join(dirname(hook), 'pre-merge-commit');
+    writeFileSync(refusal, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(amended)).toBe(1);
+    const state = JSON.parse(readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json'), 'utf-8'));
+    expect(state.pendingFanOut?.workers?.[worker.name]).toBeUndefined();
+    git(repoRoot, 'reset', '--hard', base);
+    rmSync(refusal, { force: true });
+    if (restart) {
+      await drain(handle);
+      handle = await start();
+      await handle.registerWorker(worker.name, base);
+    }
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+
+    const [back, other] = restored === 'first' ? [first, second] : [second, first];
+    git(repoRoot, 'reset', '--hard', back);
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(back);
+
+    git(repoRoot, 'merge', '--no-edit', other);
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(amended)).toBe(0);
+  }, 30_000);
+
+  it('does not replay the kept commit of a rewritten publication after a restart', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    const kept = await fixture.commitFile(worker.name, 'kept.txt', 'kept\n');
+    await fixture.commitFile(worker.name, 'dropped.txt', 'dropped\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(kept)).toBe(0);
+    rmSync(hook, { force: true });
+
+    git(worker.worktreePath, 'reset', '--hard', kept);
+    await fixture.commitFile(worker.name, 'newer.txt', 'newer\n');
+    git(repoRoot, 'checkout', leaderBranch);
+    const refusal = join(dirname(hook), 'pre-merge-commit');
+    writeFileSync(refusal, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    git(repoRoot, 'reset', '--hard', base);
+    rmSync(refusal, { force: true });
+    await drain(handle);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, base);
+    for (let poll = 0; poll < 6; poll += 1) await restarted.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
   });
 });

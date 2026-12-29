@@ -512,10 +512,66 @@ function absoluteLeaderTreePath(cwd: string, path: string, incomingTree?: string
   return undefined;
 }
 
-const TEST_FILE_OPERATORS = new Set([
-  '-a', '-b', '-c', '-d', '-e', '-f', '-g', '-h', '-k', '-L', '-N', '-O', '-p', '-r', '-s', '-S', '-u', '-w', '-x', '-G',
-  '-nt', '-ot', '-ef',
+const TEST_UNARY_FILE_OPERATOR = /^-[abcdefghkLNOprsSuwxG]$/;
+const TEST_BINARY_FILE_OPERATORS = new Set(['-nt', '-ot', '-ef']);
+const TEST_BINARY_OPERATORS = new Set([
+  ...TEST_BINARY_FILE_OPERATORS, '=', '==', '!=', '=~', '<', '>', '-eq', '-ne', '-lt', '-le', '-gt', '-ge',
 ]);
+
+/**
+ * The positions of the arguments of `test` that it looks up as files. As in the
+ * shell, the position decides what a word is: `-a` joins two expressions, tests
+ * a file or is plain text. Up to four arguments have rules of their own.
+ */
+function testFileOperands(args: string[]): Set<number> {
+  const files = new Set<number>();
+  let at = 0;
+  const readTerm = (): boolean => {
+    while (args[at] === '!') at += 1;
+    if (at >= args.length) return false;
+    if (args[at] === '(') {
+      at += 1;
+      if (!readExpression() || args[at] !== ')') return false;
+      at += 1;
+    } else if (at + 2 < args.length && TEST_BINARY_OPERATORS.has(args[at + 1]!)) {
+      if (TEST_BINARY_FILE_OPERATORS.has(args[at + 1]!)) files.add(at).add(at + 2);
+      at += 3;
+    } else if (at + 1 < args.length && /^-[A-Za-z]$/.test(args[at]!)) {
+      if (TEST_UNARY_FILE_OPERATOR.test(args[at]!)) files.add(at + 1);
+      at += 2;
+    } else {
+      at += 1;
+    }
+    return true;
+  };
+  const readExpression = (): boolean => {
+    if (!readTerm()) return false;
+    while (args[at] === '-a' || args[at] === '-o') {
+      at += 1;
+      if (!readTerm()) return false;
+    }
+    return true;
+  };
+  const readShort = (from: number, to: number): boolean => {
+    const count = to - from;
+    if (count < 2) return true;
+    const operator = args[from + 1]!;
+    if (count === 3 && (operator === '-a' || operator === '-o' || TEST_BINARY_OPERATORS.has(operator))) {
+      if (TEST_BINARY_FILE_OPERATORS.has(operator)) files.add(from).add(from + 2);
+      return true;
+    }
+    if (count > 4) return false;
+    if (args[from] === '!') return readShort(from + 1, to);
+    if (count > 2 && args[from] === '(' && args[to - 1] === ')') return readShort(from + 1, to - 1);
+    if (count > 2) return false;
+    if (TEST_UNARY_FILE_OPERATOR.test(args[from]!)) files.add(from + 1);
+    return true;
+  };
+  if (readShort(0, args.length) || (readExpression() && at === args.length)) return files;
+  // Not a valid expression as written, so any argument may be the file.
+  const testsFile = args.some(word => TEST_UNARY_FILE_OPERATOR.test(word) || TEST_BINARY_FILE_OPERATORS.has(word));
+  return new Set(testsFile ? args.keys() : []);
+}
 
 // Words that can stand before the program of a simple command.
 const SHELL_PREFIX_WORDS = new Set([
@@ -755,9 +811,8 @@ function shellExpansionValue(cwd: string, match: RegExpExecArray, variables: Map
  * leader checkout. This is only a yes/no trigger: the command itself is never
  * rewritten. A path that only appears as an operand to a command that treats
  * its operands as strings is data, so it does not count: TEXT_COMMANDS, also
- * with the path of a system directory or after env, and test/[ when its simple command has no file test
- * operator (-a as unary, -b -c -d -e -f -g -h -k -L -N -O -p -r -s -S -u -w -x
- * -G and the binary -nt -ot -ef). A command with a pipe, a substitution or an
+ * with the path of a system directory or after env, and the arguments of test/[
+ * that it does not look up as files (testFileOperands). A command with a pipe, a substitution or an
  * output redirection may pass printed text on to something that opens it, so
  * there every path counts. The command string of `sh -c` and of `eval` and the
  * commands of a command substitution are read the same way. A here-document is a script for a shell, text for `cat` and
@@ -783,7 +838,7 @@ function commandMentionsLeaderPath(
   let runner: string | undefined;
   let runnerArgumentNext = false;
   let mentionsPath = false;
-  let testFileOperator = false;
+  let testArguments: Array<{ word: string; leaderPath: boolean }> = [];
   let inputRedirection = false;
   let opensPath = false;
   let shellOptions = false;
@@ -812,7 +867,10 @@ function commandMentionsLeaderPath(
   const stringOnlyCommand = (): boolean => {
     if (program === undefined) return false;
     if (TEXT_COMMANDS.has(program)) return true;
-    return (program === 'test' || program === '[') && !testFileOperator;
+    if (program !== 'test' && program !== '[') return false;
+    const args = program === '[' && testArguments.at(-1)?.word === ']' ? testArguments.slice(0, -1) : testArguments;
+    const files = testFileOperands(args.map(argument => argument.word));
+    return !args.some((argument, position) => argument.leaderPath && files.has(position));
   };
   const rememberAssignment = (): void => {
     const assignment = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=([\s\S]*)$/.exec(word);
@@ -856,8 +914,8 @@ function commandMentionsLeaderPath(
       readProgram();
     } else if (program === 'export' || program === 'readonly') {
       rememberAssignment();
-    } else if ((program === 'test' || program === '[') && TEST_FILE_OPERATORS.has(word)) {
-      testFileOperator = true;
+    } else if (program === 'test' || program === '[') {
+      testArguments.push({ word, leaderPath });
     }
     if (leaderPath) mentionsPath = true;
     word = '';
@@ -952,7 +1010,7 @@ function commandMentionsLeaderPath(
         runner = undefined;
         runnerArgumentNext = false;
         mentionsPath = false;
-        testFileOperator = false;
+        testArguments = [];
         shellOptions = false;
         shellCommandNext = false;
         optionArgumentNext = false;
@@ -2258,7 +2316,8 @@ export async function startMergeOrchestrator(
   const workerBaseShas = new Map<string, string>();
   // Withdrawn worker tips stay ineligible on their old history until a reset or rebase onto the leader.
   const withdrawnTips = new Map<string, WithdrawnRecord>();
-  // Tips a worker received from others in a delivery the leader then lost. One base cannot cover two unrelated tips.
+  // Published tips in a worker's history that its base may not cover: the sides of a delivery the leader lost, and what a
+  // rewritten branch kept of its own publication. One base cannot cover two unrelated tips.
   const lostDeliveries = new Map<string, string[]>();
   if (existsSync(persistedPath)) {
     try {
@@ -2459,19 +2518,11 @@ export async function startMergeOrchestrator(
     persistState();
   }
 
-  // The worker's base covers only one side of a lost delivery, so nothing of it merges until the leader has every side
-  // again. A side is forgotten once the worker's base contains all that the worker has of it. Throws when Git cannot tell.
+  // The worker's base covers only one of these tips, so nothing of the worker merges while the leader lacks any of them.
+  // They are forgotten only once the leader has the whole worker branch: a restart can bring an older base back.
+  // Throws when Git cannot tell.
   function lostDeliveryBlocks(entry: WorkerEntry, tips: WorkerTips): boolean {
-    const parts = lostDeliveries.get(entry.workerName);
-    if (!parts) return false;
-    if (parts.some((part) => holdsLostPart(part, tips.workerSha, tips.leaderSha))) return true;
-    const { baseSha } = entry;
-    const kept = parts.filter((part) => sharedTips(part, tips.workerSha).some((sha) => !baseSha || !isAncestor(sha, baseSha)));
-    if (kept.length === parts.length) return false;
-    if (kept.length) lostDeliveries.set(entry.workerName, kept);
-    else lostDeliveries.delete(entry.workerName);
-    persistState();
-    return false;
+    return (lostDeliveries.get(entry.workerName) ?? []).some((part) => holdsLostPart(part, tips.workerSha, tips.leaderSha));
   }
 
   // A receiver can already hold a publication, for example when a post-merge hook rebased it. Its baseline moves to what it
@@ -3084,9 +3135,13 @@ export async function startMergeOrchestrator(
     return 'leader-blocked';
   }
 
-  /** The newest published commit that a rewritten worker branch still contains, preferring one this publication added. */
-  function retainedPublication(tips: WorkerTips, liveWorkerSha: string): string | undefined {
+  /**
+   * The newest published commit that a rewritten worker branch still contains, preferring one this publication added.
+   * An amended merge keeps several unrelated ones, and the base covers one and is not saved, so all are remembered.
+   */
+  function retainedPublication(entry: WorkerEntry, tips: WorkerTips, liveWorkerSha: string): string | undefined {
     const shared = sharedTips(tips.workerSha, liveWorkerSha);
+    rememberLostParts(entry.workerName, shared);
     return shared.find(sha => !isAncestor(sha, tips.leaderSha)) ?? shared[0];
   }
 
@@ -3117,7 +3172,7 @@ export async function startMergeOrchestrator(
         const liveWorkerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
         const retained = isAncestor(tips.workerSha, liveWorkerSha)
           ? tips.workerSha
-          : retainedPublication(tips, liveWorkerSha);
+          : retainedPublication(entry, tips, liveWorkerSha);
         // Without a base, commits this process first saw after a restart may have been published and removed before.
         const baseIsOlder = retained !== undefined && (entry.baseSha
           ? isAncestor(entry.baseSha, retained)
