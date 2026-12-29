@@ -1974,6 +1974,19 @@ async function pruneCompileCacheAtStart() {
 }
 
 /**
+ * Retention of the once-per-session advisory marks (scripts/lib/advisory-marks.mjs): the sessions not written for 30 days, once a day.
+ * The starting session is never removed. A failure leaves session start unchanged.
+ */
+async function sweepSessionAdvisoriesAtStart(configDir, sessionId) {
+  try {
+    const { sweepSessionAdvisories } = await import(pathToFileURL(join(__dirname, 'lib', 'advisory-marks.mjs')).href);
+    sweepSessionAdvisories(configDir, sessionId);
+  } catch {
+    // Retention is advisory: session start goes on.
+  }
+}
+
+/**
  * Retired-point notice for OMC_JEV=intent and OMC_JEV_INTENT_APPLY (scripts/lib/jev-shadow.mjs).
  * Printed once per session here; per-prompt hooks and the HUD do not print it.
  * Returns the notice text or null; any failure leaves session start unchanged.
@@ -2724,6 +2737,7 @@ async function main() {
     // Retention of the session journal (scripts/lib/session-journal.mjs): the files of sessions idle for 30 days; loaded only when a journal exists.
     await pruneSessionJournalsAtStart(omcRoot);
     await pruneCompileCacheAtStart();
+    await sweepSessionAdvisoriesAtStart(configDir, sessionId);
     // Hook integrity (OMC_HOOK_INTEGRITY): store the baseline of this plugin version when none exists or the version changed. The baseline
     // lives in integrityStateDir() (OMC_STATE_DIR, else ~/.omc), so it does not depend on the project.
     if (hookIntegrityMode(process.env)) {

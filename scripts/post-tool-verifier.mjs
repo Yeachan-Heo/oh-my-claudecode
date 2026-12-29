@@ -328,6 +328,7 @@ function updateStats(toolName, sessionId, projectRoot, agentReminderMain = false
   }
 
   const sessionEntries = Object.entries(stats.sessions);
+  const dropped = [];
   if (sessionEntries.length > MAX_SESSION_STATS) {
     sessionEntries
       .filter(([id]) => id !== sessionId)
@@ -337,11 +338,16 @@ function updateStats(toolName, sessionId, projectRoot, agentReminderMain = false
       .slice(MAX_SESSION_STATS - 1)
       .forEach(([id]) => {
         delete stats.sessions[id];
-        try { removeSessionMarks(cfgDir, id); } catch { /* the marks of a dropped session are left in place */ }
+        dropped.push(id);
       });
   }
 
+  // The statistics go first: a marks directory removed before a failed save would leave the session counted with no marks.
   saveStats(stats);
+  // A marks directory that survives this (a failed removal) is left to the age sweep at session start.
+  for (const id of dropped) {
+    try { removeSessionMarks(cfgDir, id); } catch { /* see above */ }
+  }
   return session.tool_counts[toolName];
 }
 

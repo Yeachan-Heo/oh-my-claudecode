@@ -6,11 +6,14 @@
 import { describe, it, expect } from 'vitest';
 import { execFileSync, execSync, spawn } from 'child_process';
 import { delimiter, isAbsolute, join } from 'path';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync } from 'fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync, utimesSync } from 'fs';
+import { createHash } from 'crypto';
+import { pathToFileURL } from 'url';
 import { tmpdir } from 'os';
 import process from 'process';
 import { detectAnnouncedBackgroundLaunch, detectBashFailure, detectWriteFailure, isBackgroundToolInvocation, isClaudeCodeWriteSuccess, isNonZeroExitWithOutput, summarizeAgentResult } from '../../scripts/post-tool-verifier.mjs';
 import { acquireStateFileLockAtPathSync, releaseStateFileLockSync } from '../../scripts/lib/state-lock.mjs';
+import { claimAdvisoryMark, sweepSessionAdvisories } from '../../scripts/lib/advisory-marks.mjs';
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'post-tool-template-'));
 const TEMPLATE_HOOK_PATH = join(TEMPLATE_ROOT, 'hooks', 'post-tool-use.mjs');
 cpSync(join(process.cwd(), 'scripts', 'lib'), join(TEMPLATE_ROOT, 'hooks', 'lib'), { recursive: true });
@@ -2304,21 +2307,78 @@ describe('advisory marks (once-per-session advisories shown by hook processes)',
     }
   }, 120_000);
 
-  it('writes the mark without starting a child process', () => {
+  it('writes the mark without starting a child process other than git', () => {
     withTempDir((tempDir) => {
-      // Stand-ins that record a call: a claim that starts a process to read a start time would leave a line here.
-      const bin = join(tempDir, 'bin');
+      // A --import hook wraps the child_process functions before the script runs, and records each process the script starts.
+      const recorder = join(tempDir, 'record-child.mjs');
       const record = join(tempDir, 'started.txt');
-      mkdirSync(bin);
-      for (const name of ['powershell', 'pwsh', 'ps', 'wmic']) {
-        writeFileSync(join(bin, name), `#!/bin/sh\necho ${name} >> "${record}"\n`, { mode: 0o755 });
-      }
+      writeFileSync(recorder, [
+        "import cp from 'node:child_process';",
+        "import { appendFileSync } from 'node:fs';",
+        "import { syncBuiltinESMExports } from 'node:module';",
+        "for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {",
+        '  const original = cp[name];',
+        '  cp[name] = function (...args) {',
+        "    appendFileSync(process.env.RECORD_CHILD_FILE, JSON.stringify([name, args[0], args[1]]) + '\\n');",
+        '    return original.apply(this, args);',
+        '  };',
+        '}',
+        'syncBuiltinESMExports();',
+      ].join('\n'));
       const output = runPostToolVerifier(
         editInput(tempDir, 'marks-no-child'),
-        hookEnv(tempDir, { PATH: `${bin}${delimiter}${process.env.PATH}` }),
+        hookEnv(tempDir, { NODE_OPTIONS: `--import ${pathToFileURL(recorder).href}`, RECORD_CHILD_FILE: record }),
       );
       expect(contextOf(output)).toContain('Code modified');
-      expect(existsSync(record)).toBe(false);
+      const started = existsSync(record) ? readFileSync(record, 'utf-8').trim().split('\n').map((line) => JSON.parse(line)) : [];
+      // The recorder is in place when git runs; any other process would show up here.
+      expect(started.length).toBeGreaterThan(0);
+      expect(started.filter(([name, file]) => !(name === 'execFileSync' && file === 'git'))).toEqual([]);
+    });
+  });
+
+  describe('sweep of the session directories', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const dirOf = (configDir, sessionId) => join(configDir, '.session-advisories', createHash('sha256').update(sessionId).digest('hex'));
+    const ageDir = (path, when) => utimesSync(path, when, when);
+
+    it('removes the directories not written for 30 days and keeps the fresh and the current session', () => {
+      withTempDir((configDir) => {
+        const now = Date.now();
+        for (const id of ['sweep-old', 'sweep-fresh', 'sweep-current']) claimAdvisoryMark(configDir, id, '', 'edit-verify');
+        ageDir(dirOf(configDir, 'sweep-old'), new Date(now - 31 * DAY_MS));
+        ageDir(dirOf(configDir, 'sweep-current'), new Date(now - 31 * DAY_MS));
+        ageDir(dirOf(configDir, 'sweep-fresh'), new Date(now - 29 * DAY_MS));
+
+        expect(sweepSessionAdvisories(configDir, 'sweep-current', now)).toBe(1);
+        expect(existsSync(dirOf(configDir, 'sweep-old'))).toBe(false);
+        expect(existsSync(dirOf(configDir, 'sweep-fresh'))).toBe(true);
+        expect(existsSync(dirOf(configDir, 'sweep-current'))).toBe(true);
+      });
+    });
+
+    it('runs once a day: a second sweep within the day removes nothing', () => {
+      withTempDir((configDir) => {
+        const now = Date.now();
+        claimAdvisoryMark(configDir, 'sweep-day-one', '', 'edit-verify');
+        ageDir(dirOf(configDir, 'sweep-day-one'), new Date(now - 31 * DAY_MS));
+        expect(sweepSessionAdvisories(configDir, 'other', now)).toBe(1);
+
+        claimAdvisoryMark(configDir, 'sweep-day-same', '', 'edit-verify');
+        ageDir(dirOf(configDir, 'sweep-day-same'), new Date(now - 31 * DAY_MS));
+        expect(sweepSessionAdvisories(configDir, 'other', now + 1000)).toBe(0);
+        expect(existsSync(dirOf(configDir, 'sweep-day-same'))).toBe(true);
+
+        expect(sweepSessionAdvisories(configDir, 'other', now + 2 * DAY_MS)).toBe(1);
+        expect(existsSync(dirOf(configDir, 'sweep-day-same'))).toBe(false);
+      });
+    });
+
+    it('returns 0 and throws nothing when the marks directory cannot be read', () => {
+      withTempDir((configDir) => {
+        writeFileSync(join(configDir, '.session-advisories'), 'not a directory');
+        expect(sweepSessionAdvisories(configDir, 'any', Date.now())).toBe(0);
+      });
     });
   });
 });

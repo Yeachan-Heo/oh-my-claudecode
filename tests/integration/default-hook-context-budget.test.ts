@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -237,13 +237,13 @@ function advisoryMarks(home: string, sessionId: string): string[] {
   const sessionDir = join(home, '.claude', '.session-advisories', createHash('sha256').update(sessionId).digest('hex'));
   let entries: string[];
   try {
-    entries = readdirSync(sessionDir, { recursive: true }) as string[];
+    entries = readdirSync(sessionDir);
   } catch {
     return [];
   }
   const marks: string[] = [];
   for (const entry of entries) {
-    if (!entry.endsWith('.json') || entry.startsWith('flags')) continue;
+    if (!entry.startsWith('m-')) continue;
     const body = JSON.parse(readFileSync(join(sessionDir, entry), 'utf-8')) as { agent: string | null; key: string };
     marks.push(body.agent ? `${body.agent}:${body.key}` : body.key);
   }
@@ -633,6 +633,31 @@ describe('default hook context budget', () => {
     expect(post('hook-budget-newest')).toContain('Code modified.');
     expect(readSessionStats(home).sessions['hook-budget-evicted']).toBeUndefined();
     expect(advisoryMarks(home, 'hook-budget-evicted')).toEqual([]);
+  }, 120_000);
+
+  it('removes the marks of a session idle for 30 days at a session start, once a day', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const edit = editFixture(project, 'return a + b; // sweep');
+    const post = (sessionId: string) => runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response);
+    const dirOf = (sessionId: string) => join(home, '.claude', '.session-advisories', createHash('sha256').update(sessionId).digest('hex'));
+    const idle = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+
+    expect(post('hook-budget-idle')).toContain('Code modified.');
+    expect(post('hook-budget-fresh')).toContain('Code modified.');
+    utimesSync(dirOf('hook-budget-idle'), idle, idle);
+    runSessionStart(home, project, 'hook-budget-start', 'startup');
+    expect(existsSync(dirOf('hook-budget-idle'))).toBe(false);
+    expect(existsSync(dirOf('hook-budget-fresh'))).toBe(true);
+
+    // A second start on the same day sweeps nothing.
+    expect(post('hook-budget-idle')).toContain('Code modified.');
+    utimesSync(dirOf('hook-budget-idle'), idle, idle);
+    runSessionStart(home, project, 'hook-budget-start', 'startup');
+    expect(existsSync(dirOf('hook-budget-idle'))).toBe(true);
   }, 120_000);
 
   it('keeps the agent reminder once per session across a compact start', () => {
