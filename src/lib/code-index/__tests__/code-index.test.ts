@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync, symlinkSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync, existsSync, symlinkSync, utimesSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,7 +18,7 @@ import {
 } from '../pointers.js';
 import { parseFileBatch } from '../parse.js';
 import { listCodeFiles } from '../files.js';
-import { codeIndexDbPath, fileStates, nameWords } from '../store.js';
+import { codeIndexDbPath, fileStates, nameWords, skippedFileStates } from '../store.js';
 import { isTestPath } from '../test-paths.js';
 import { chunkSource } from '../../../features/semantic-index/chunker.js';
 import type { SemanticSearchResult } from '../../../features/semantic-index/search.js';
@@ -595,7 +595,6 @@ describe('prompt pointers', () => {
 describe('parse batch', () => {
   it('returns text windows and a sha256 key for a file without symbol rules', async () => {
     const [parsed] = await parseFileBatch(root, ['notes/backoff.txt']);
-    expect(parsed.lang).toBeNull();
     expect(parsed.windows[0]).toMatchObject({ startLine: 1, endLine: 1 });
     expect(parsed.sha256).toMatch(/^[0-9a-f]{64}$/);
   });
@@ -606,22 +605,25 @@ describe('parse batch', () => {
   });
 });
 
-// A parse child that the native parser of a file can stop: the child kills itself on a file named CRASH, as a runtime
-// abort would. Every other file gets a valid parse result, so the test checks the isolation, not the parser.
+// A parse child that the native parser of a file can stop: the child kills itself on a file whose text holds BOOM, as a
+// runtime abort would. Every other file gets a valid parse result, so the test checks the isolation, not the parser. With
+// OMC_TEST_CHILD_LOG set, the child appends the paths it was started for, one line per child.
 const CRASHING_CHILD = `
 const { createHash } = require('crypto');
-const { readFileSync, statSync } = require('fs');
+const { appendFileSync, readFileSync, statSync } = require('fs');
 const { join } = require('path');
 let text = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => (text += chunk));
 process.stdin.on('end', () => {
   const { payload } = JSON.parse(text);
-  if (payload.paths.some((path) => path.includes('CRASH'))) process.kill(process.pid, 'SIGKILL');
+  if (process.env.OMC_TEST_CHILD_LOG) appendFileSync(process.env.OMC_TEST_CHILD_LOG, JSON.stringify(payload.paths) + '\\n');
+  const crashes = payload.paths.some((path) => readFileSync(join(payload.root, path), 'utf8').includes('BOOM'));
+  if (crashes) process.kill(process.pid, 'SIGKILL');
   const value = payload.paths.map((path) => {
     const bytes = readFileSync(join(payload.root, path));
     const stats = statSync(join(payload.root, path));
-    return { path, sha256: createHash('sha256').update(bytes).digest('hex'), mtimeMs: stats.mtimeMs, size: stats.size, lang: null, binary: false, defs: [], refs: [], docRefs: [], windows: [] };
+    return { path, sha256: createHash('sha256').update(bytes).digest('hex'), mtimeMs: stats.mtimeMs, size: stats.size, binary: false, defs: [], refs: [], docRefs: [], windows: [] };
   });
   process.stdout.write(JSON.stringify({ ok: true, value }));
 });
@@ -636,7 +638,9 @@ describe('a parse child that dies on one file', () => {
     const child = join(childDir, 'crashing-child.cjs');
     writeFileSync(child, CRASHING_CHILD);
     git(repo, ['init', '-q', '-b', 'main']);
-    for (let i = 0; i < 120; i += 1) write(repo, i === 37 ? 'CRASH-b.ts' : `file-${i}.ts`, `export const v${i} = ${i};\n`);
+    for (let i = 0; i < 120; i += 1) {
+      write(repo, i === 37 ? 'CRASH-b.ts' : `file-${i}.ts`, i === 37 ? `export const v${i} = ${i}; // BOOM\n` : `export const v${i} = ${i};\n`);
+    }
     git(repo, ['add', '-A']);
     git(repo, ['commit', '-q', '-m', 'many files']);
 
@@ -655,8 +659,93 @@ describe('a parse child that dies on one file', () => {
       const states = fileStates(stored);
       expect(states.size).toBe(119);
       expect(states.has('CRASH-b.ts')).toBe(false);
+      expect(skippedFileStates(stored).has('CRASH-b.ts')).toBe(true);
     } finally {
       stored.close();
+    }
+  }, 60_000);
+
+  it('starts no child for the skipped file until its content changes, and then parses it', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-skip-'));
+    roots.push(repo);
+    const childDir = mkdtempSync(join(tmpdir(), 'omc-code-index-child-'));
+    roots.push(childDir);
+    const child = join(childDir, 'crashing-child.cjs');
+    const log = join(childDir, 'children.log');
+    writeFileSync(child, CRASHING_CHILD);
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'CRASH-b.ts', 'export const boom = 1; // BOOM\n');
+    write(repo, 'ok-a.ts', 'export const a = 1;\n');
+    write(repo, 'ok-b.ts', 'export const b = 1;\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'files']);
+    // The paths each child was started for, from the log of the children.
+    const started = (): string[] =>
+      existsSync(log)
+        ? readFileSync(log, 'utf8').trim().split('\n').filter((line) => line !== '').flatMap((line) => JSON.parse(line) as string[])
+        : [];
+
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', child);
+    vi.stubEnv('OMC_TEST_CHILD_LOG', log);
+    try {
+      const first = await refreshCodeIndex(repo);
+      expect(first).toMatchObject({ parsed: 2, skipped: ['CRASH-b.ts'] });
+      expect(started()).toContain('CRASH-b.ts');
+
+      rmSync(log, { force: true });
+      const again = await refreshCodeIndex(repo);
+      expect(again).toMatchObject({ parsed: 0, skipped: ['CRASH-b.ts'] });
+      expect(started()).toEqual([]);
+
+      // A new mtime with the same content is not a change of content: the file stays skipped and no child starts.
+      const later = new Date(Date.now() + 60_000);
+      utimesSync(join(repo, 'CRASH-b.ts'), later, later);
+      const touched = await refreshCodeIndex(repo);
+      expect(touched).toMatchObject({ parsed: 0, skipped: ['CRASH-b.ts'] });
+      expect(started()).toEqual([]);
+
+      write(repo, 'CRASH-b.ts', 'export const boom = 2;\n');
+      const fixed = await refreshCodeIndex(repo);
+      expect(fixed).toMatchObject({ parsed: 1, skipped: [] });
+      expect(started()).toContain('CRASH-b.ts');
+      const stored = openCodeIndex(repo);
+      try {
+        expect(fileStates(stored).has('CRASH-b.ts')).toBe(true);
+        expect(skippedFileStates(stored).size).toBe(0);
+      } finally {
+        stored.close();
+      }
+    } finally {
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
+      vi.stubEnv('OMC_TEST_CHILD_LOG', '');
+    }
+  }, 60_000);
+
+  it('forgets a skipped file that is deleted from the repository', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-gone-'));
+    roots.push(repo);
+    const childDir = mkdtempSync(join(tmpdir(), 'omc-code-index-child-'));
+    roots.push(childDir);
+    const child = join(childDir, 'crashing-child.cjs');
+    writeFileSync(child, CRASHING_CHILD);
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'CRASH-b.ts', 'export const boom = 1; // BOOM\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'file']);
+
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', child);
+    try {
+      expect(await refreshCodeIndex(repo)).toMatchObject({ skipped: ['CRASH-b.ts'] });
+      rmSync(join(repo, 'CRASH-b.ts'));
+      expect(await refreshCodeIndex(repo)).toMatchObject({ parsed: 0, removed: 1, skipped: [] });
+      const stored = openCodeIndex(repo);
+      try {
+        expect(skippedFileStates(stored).size).toBe(0);
+      } finally {
+        stored.close();
+      }
+    } finally {
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
     }
   }, 60_000);
 });

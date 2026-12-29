@@ -41,8 +41,6 @@ export interface ParsedFile {
   sha256: string;
   mtimeMs: number;
   size: number;
-  /** Symbol language, or null for a file without symbol rules. */
-  lang: string | null;
   binary: boolean;
   defs: ParsedDef[];
   refs: ParsedRef[];
@@ -77,7 +75,7 @@ async function parseOne(root: string, path: string): Promise<ParsedFile> {
     size: stats.size,
   };
   if (bytes.subarray(0, BINARY_PROBE_BYTES).includes(0)) {
-    return { ...base, lang: null, binary: true, defs: [], refs: [], docRefs: [], windows: [] };
+    return { ...base, binary: true, defs: [], refs: [], docRefs: [], windows: [] };
   }
 
   const content = bytes.toString('utf-8');
@@ -88,7 +86,6 @@ async function parseOne(root: string, path: string): Promise<ParsedFile> {
     if (symbols !== null) {
       return {
         ...base,
-        lang,
         binary: false,
         defs: symbols.defs.map((def) => ({
           name: def.name,
@@ -107,7 +104,6 @@ async function parseOne(root: string, path: string): Promise<ParsedFile> {
 
   return {
     ...base,
-    lang: null,
     binary: false,
     defs: [],
     refs: [],
