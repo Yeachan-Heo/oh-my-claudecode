@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   checkpointIdForTurn,
@@ -362,6 +363,7 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
 
     function dirtyRepo() {
       vi.stubEnv('OMC_PRESERVE_DIRTY', '1');
+      vi.stubEnv('CLAUDE_PROJECT_DIR', '');
       const dir = gitRepo();
       writeFileSync(join(dir, 'a.txt'), 'later work\n');
       return { dir, call: { sessionId: 's1', cwd: dir, stateDir: join(tempDir('omc-auto-state-'), 'state'), toolName: 'Bash', command: 'npm test' } };
@@ -432,6 +434,25 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       expect(listCheckpoints(dir).filter((entry) => entry.label.startsWith('work '))).toHaveLength(1);
     });
 
+    it.each([
+      ['Bash', 'shell'],
+      ['Monitor', 'shell'],
+      ['PowerShell', 'shell'],
+      ['mcp__t__sandbox_run', 'project'],
+      ['mcp__t__sandbox_batch', 'project'],
+      ['mcp__t__research_exec', 'project'],
+      ['mcp__t__debug', 'project'],
+      ['mcp__t__acp_run', 'project'],
+      ['mcp__t__python_repl', 'project'],
+    ])('after a cd to another repository, %s saves the one of the %s', async (toolName, saved) => {
+      const { dir: project } = dirtyRepo();
+      const { dir: shell } = dirtyRepo();
+      const env = hookEnv(tempDir('omc-auto-home-'), { OMC_PRESERVE_DIRTY: '1', CLAUDE_PROJECT_DIR: project });
+      await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: shell, tool_name: toolName, tool_input: { command: 'npm test' } }, shell, env);
+      const points = (dir: string) => listCheckpoints(dir).filter((entry) => entry.label.startsWith('work ')).length;
+      expect({ project: points(project), shell: points(shell) }).toEqual({ project: 0, shell: 0, [saved]: 1 });
+    });
+
     it.each(['no-such-directory', 'a.txt', 'x'.repeat(300)])('saves the repository of the session when a call names %s as its directory', async (cwd) => {
       const { dir, call } = dirtyRepo();
       expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: join(dir, cwd) } })).toBeUndefined();
@@ -469,6 +490,66 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       const id = createCheckpoint(dir, 'after', { shadowFallback: true });
       const [state] = readdirSync(process.env.HOME!, { recursive: true, encoding: 'utf8' }).filter((name) => /checkpoints[\\/][0-9a-f]{32}\.git$/.test(name));
       expect(git(join(process.env.HOME!, state), ['ls-tree', '-r', '--name-only', id])).toBe('a.txt');
+    });
+
+    it('saves the repository of the shell when the project directory is gone', async () => {
+      const { dir, call } = dirtyRepo();
+      vi.stubEnv('CLAUDE_PROJECT_DIR', join(dir, 'removed-worktree'));
+      expect(await saveWork({ ...call, toolName: 'mcp__t__sandbox_run' })).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(1);
+    });
+
+    it('completes a shadow repository that was left without HEAD', () => {
+      const dir = tempDir('omc-auto-plain-');
+      vi.stubEnv('OMC_STATE_DIR', '');
+      vi.stubEnv('OMC_HOME', join(tempDir('omc-auto-home-'), 'omc-home'));
+      mkdirSync(join(dir, 'node_modules'));
+      writeFileSync(join(dir, 'node_modules', 'm.js'), 'm\n');
+      writeFileSync(join(dir, 'a.txt'), 'a\n');
+      const save = () => createCheckpoint(dir, 'point', { shadowFallback: true });
+      save();
+      const states = join(process.env.OMC_HOME!, 'state', 'checkpoints');
+      const [name] = readdirSync(states);
+      const shadow = join(states, name);
+      rmSync(shadow, { recursive: true });
+      mkdirSync(join(shadow, 'hooks'), { recursive: true });
+      writeFileSync(join(shadow, 'description'), 'left by a killed git init\n');
+
+      expect(git(shadow, ['ls-tree', '-r', '--name-only', save()])).toBe('a.txt');
+      expect(readdirSync(states)).toEqual([name]);
+    });
+
+    it.skipIf(process.platform === 'win32').each([
+      ['fails', 'exit 1'],
+      ['goes on', ''],
+    ])('keeps the points of both sessions when the creation of the shadow repository %s after another one was first', (_name, end) => {
+      const dir = tempDir('omc-auto-plain-');
+      vi.stubEnv('OMC_STATE_DIR', '');
+      vi.stubEnv('HOME', tempDir('omc-auto-home-'));
+      mkdirSync(join(dir, 'node_modules'));
+      writeFileSync(join(dir, 'node_modules', 'm.js'), 'm\n');
+      writeFileSync(join(dir, 'a.txt'), 'a\n');
+      const bin = tempDir('omc-auto-bin-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      const path = process.env.PATH ?? '';
+      // The other session saves its point, and the file changes again, while this one is between `git init` and the end of the creation.
+      const other = join(bin, 'other.mjs');
+      writeFileSync(other, `import { recordWorkPoint } from ${JSON.stringify(pathToFileURL(join(root, 'dist', 'features', 'checkpoint', 'index.js')).href)};
+recordWorkPoint(${JSON.stringify(dir)}, 'work s2/main: before Bash', { shadowFallback: true });
+`);
+      writeFileSync(join(bin, 'git'), `#!/bin/sh
+case " $* " in *" config core.bare false "*) PATH='${path}' '${process.execPath}' '${other}' || exit 3; echo b > '${join(dir, 'a.txt')}'; ${end || ':'} ;; esac
+exec '${realGit}' "$@"
+`, { mode: 0o755 });
+      vi.stubEnv('PATH', `${bin}:${path}`);
+      recordWorkPoint(dir, 'work s1/main: before Bash', { shadowFallback: true });
+      vi.stubEnv('PATH', path);
+
+      const points = listCheckpoints(dir, { shadowFallback: true });
+      expect(points.map((entry) => entry.label).sort()).toEqual(['work s1/main: before Bash', 'work s2/main: before Bash']);
+      const states = readdirSync(process.env.HOME!, { recursive: true, encoding: 'utf8' }).filter((name) => /[0-9a-f]{32}\.git[^\\/]*$/.test(name));
+      expect(states).toHaveLength(1);
+      for (const { id } of points) expect(git(join(process.env.HOME!, states[0]), ['ls-tree', '-r', '--name-only', id])).toBe('a.txt');
     });
 
     it('keeps the pause after a failure and the filter notice apart for each repository', async () => {
