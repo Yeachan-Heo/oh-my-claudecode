@@ -259,7 +259,7 @@ function needActive(need: Need, context: NeedContext): boolean {
   return true;
 }
 
-/** The leaves of the needs whose conditions hold, with an `any`'s condition applied to its members. */
+/** The leaves of the needs whose conditions hold. An `any` is left out while its own condition does not hold, and each of its members is left out while the member's own condition does not hold. */
 export function activeLeafNeeds(needs: readonly Need[], context: NeedContext): Need[] {
   return needs.flatMap((need) => {
     if (!needActive(need, context)) return [];
