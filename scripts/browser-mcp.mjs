@@ -31,7 +31,8 @@ import {
   PLAYWRIGHT_MCP_VERSION,
 } from './lib/browser-profiles.mjs';
 import { findFirefox, findPlaywrightFirefox, isSnapFirefox, profileExecutable, snapFirefoxAdvice } from './lib/browser-detect.mjs';
-import { openFirefoxSession } from './lib/firefox-sessions.mjs';
+import { openFirefoxHubSession } from './lib/firefox-hub-client.mjs';
+import { openGeckodriverCache } from './lib/geckodriver-cache.mjs';
 import { closeTarget, listTargets, openSessionWindow, popupsOf } from './lib/browser-window.mjs';
 import { relayStdio } from './lib/browser-relay.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
@@ -161,7 +162,8 @@ async function runSession({ profile, env }) {
   let guard = null;
   let child = null;
   let requestedSignal = null;
-  let firefoxSession = null;
+  let firefoxHub = null;
+  let geckodriverCache = null;
   let sessionWindow = null;
   let relay = null;
   const controller = new AbortController();
@@ -206,18 +208,23 @@ async function runSession({ profile, env }) {
       if (requestedSignal !== null) return signalExitCode(requestedSignal);
     }
 
-    let dataDir;
+    // A native Firefox session talks to the Firefox hub that serves the profile: the hub gives it a Marionette port of its own.
+    // Each session has its own geckodriver cache folder, so two sessions do not download the program into one folder at once.
+    let marionettePort;
+    let childEnv = serverEnv(profile, env);
     if (profile.browser === 'firefox' && profile.driver === 'native') {
-      firefoxSession = await openFirefoxSession({ profile, env });
-      dataDir = firefoxSession.dataDir;
+      firefoxHub = await openFirefoxHubSession({ profile, env, firefoxPath });
+      marionettePort = firefoxHub.marionettePort;
+      geckodriverCache = openGeckodriverCache();
+      childEnv = { ...childEnv, ...geckodriverCache.env };
       if (requestedSignal !== null) return signalExitCode(requestedSignal);
     }
 
     // A native Chrome server talks to the client through this launcher, which relays the messages (browser-relay.mjs).
     const relayed = opensWindow(profile);
-    child = spawn(npx.command, [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, dataDir, firefoxPath })], {
+    child = spawn(npx.command, [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, marionettePort })], {
       stdio: relayed ? ['pipe', 'pipe', 'inherit'] : 'inherit',
-      env: serverEnv(profile, env),
+      env: childEnv,
     });
     if (relayed) relay = relayStdio({ server: child, input: process.stdin, output: process.stdout, sessionWindow });
     const code = await new Promise((resolveExit) => {
@@ -233,7 +240,8 @@ async function runSession({ profile, env }) {
   } finally {
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigterm);
-    await firefoxSession?.close();
+    await firefoxHub?.close();
+    await geckodriverCache?.close();
     const guardClosed = guard ? guard.close() : Promise.resolve();
     try {
       await closeWindow(sessionWindow, { withPopups: profile.mode !== 'attach' });
@@ -371,13 +379,15 @@ async function deepCheck({ profile, env, out, npx }) {
   const firefox = profile.browser === 'firefox';
   const wsEndpoint = firefox ? undefined : (await acquireBrowser({ profile, ownerPid, env })).wsEndpoint;
   const sessionWindow = opensWindow(profile) ? await openWindow(wsEndpoint) : null;
-  const session = firefox && profile.driver === 'native' ? await openFirefoxSession({ profile, env }) : null;
+  const native = firefox && profile.driver === 'native';
+  const hub = native ? await openFirefoxHubSession({ profile, env, firefoxPath: nativeFirefoxPath(profile, env) }) : null;
+  const cache = native ? openGeckodriverCache() : null;
   const client = new Client({ name: 'omc-browser-doctor', version: '1' });
   try {
     await client.connect(new StdioClientTransport({
       command: npx.command,
-      args: [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, dataDir: session?.dataDir, firefoxPath: nativeFirefoxPath(profile, env) })],
-      env: serverEnv(profile, env),
+      args: [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, marionettePort: hub?.marionettePort })],
+      env: { ...serverEnv(profile, env), ...(cache?.env ?? {}) },
       stderr: 'ignore',
     }));
     const { tools } = await client.listTools();
@@ -390,7 +400,8 @@ async function deepCheck({ profile, env, out, npx }) {
     out(`ok tools/list: ${tools.length} tools, ${total} bytes of input schemas`);
   } finally {
     await client.close().catch(() => {});
-    await session?.close();
+    await hub?.close();
+    await cache?.close();
     await closeWindow(sessionWindow, { withPopups: profile.mode !== 'attach' });
     if (!firefox) reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
   }

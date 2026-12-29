@@ -71,7 +71,7 @@ function normalizeProfile(name, raw, source) {
     throw new Error(`browser.profiles.${name}.browser must be "chrome" or "firefox"`);
   }
   if (browser === 'firefox' && mode === 'attach') {
-    throw new Error(`browser.profiles.${name}.browser "firefox" is not allowed with mode "attach": Firefox is started by its MCP server and cannot attach to a running browser`);
+    throw new Error(`browser.profiles.${name}.browser "firefox" is not allowed with mode "attach": Firefox is started by OMC and cannot attach to a running browser`);
   }
   // allowedOrigins and storageState are Playwright MCP options, so a profile that sets either runs on Playwright unless it says otherwise.
   const playwrightOnly = (Array.isArray(raw.allowedOrigins) && raw.allowedOrigins.length > 0) || raw.storageState !== undefined;
@@ -224,16 +224,21 @@ export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_
 
 /**
  * The MCP server argv of a profile. The playwright driver gets buildPlaywrightArgs. The native driver gets the browser maker's
- * server: chrome-devtools-mcp attaches to the DevTools endpoint of the managed Chrome, and @mozilla/firefox-mcp starts Firefox on
- * `dataDir` (the profile's own data dir unless a session copy is given). `firefoxPath` is the Firefox the launcher found for it.
+ * server: chrome-devtools-mcp attaches to the DevTools endpoint of the managed Chrome, and @mozilla/firefox-mcp attaches to the
+ * Marionette port of the Firefox hub that serves the profile (`marionettePort`).
  */
-export function buildMcpArgs({ profile, wsEndpoint, dataDir = browserDataDir(profile.name), firefoxPath = null }) {
+export function buildMcpArgs({ profile, wsEndpoint, marionettePort }) {
   if (profile.driver === 'playwright') return buildPlaywrightArgs({ profile, wsEndpoint });
   if (profile.browser === 'firefox') {
-    const args = ['-y', `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`, '--profile-path', dataDir];
-    if (profile.headless) args.push('--headless');
-    if (firefoxPath !== null) args.push('--firefox-path', firefoxPath);
-    return args;
+    return [
+      '-y',
+      `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`,
+      '--connect-existing',
+      '--marionette-port',
+      String(marionettePort),
+      '--tools',
+      'pages,snapshot,input,screenshot,downloads,print,script,utilities,management,screencast',
+    ];
   }
   return [
     '-y',

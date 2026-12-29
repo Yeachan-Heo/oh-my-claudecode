@@ -1,17 +1,16 @@
 /**
  * The Firefox launch checks of the native driver: isSnapFirefox (scripts/lib/browser-detect.mjs), and the running-Firefox
- * check and the data dir of a session (scripts/lib/firefox-sessions.mjs).
+ * check (scripts/lib/firefox-running.mjs).
  *
  * HOME is a temporary folder, so the profiles and their state never touch the real ~/.omc.
  */
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isSnapFirefox } from '../../scripts/lib/browser-detect.mjs';
 import { firefoxRunning } from '../../scripts/lib/firefox-running.mjs';
-import { openFirefoxSession } from '../../scripts/lib/firefox-sessions.mjs';
 
 // Cases that make symbolic links: creating one needs a privilege on Windows.
 const LINKS = process.platform !== 'win32';
@@ -147,65 +146,5 @@ describe('firefoxRunning', () => {
     const dataDir = sandbox();
     symlinkSync('parent.lock', join(profileOf(dataDir), 'parent.lock'));
     expect(firefoxRunning(dataDir, 'win32')).toBe(true);
-  });
-});
-
-describe('openFirefoxSession', () => {
-  const profile = { name: 'work' };
-
-  function profileDir(): string {
-    return join(process.env.HOME as string, '.omc', 'browser', 'work');
-  }
-
-  function writeOwner(dir: string, pid: number): void {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'omc-owner.json'), JSON.stringify({ pid, start: '' }));
-  }
-
-  function ownerPidOf(dir: string): number {
-    return JSON.parse(readFileSync(join(dir, 'omc-owner.json'), 'utf8')).pid;
-  }
-
-  it.skipIf(!LINKS)('gives a copy, not the profile dir, when its owner is gone and a Firefox still runs on it', async () => {
-    const dataDir = profileDir();
-    const dead = deadPid();
-    writeOwner(dataDir, dead);
-    mkdirSync(join(dataDir, 'firefox_mcp_profile'), { recursive: true });
-    symlinkSync(`host:+${process.pid}`, join(dataDir, 'firefox_mcp_profile', 'lock'));
-
-    const session = await openFirefoxSession({ profile, env: {}, pid: 4242 });
-    expect(session.dataDir).toBe(`${dataDir}.sessions/4242`);
-    // The profile dir keeps the owner it had: the session took no claim on the running Firefox's dir.
-    expect(ownerPidOf(dataDir)).toBe(dead);
-    await session.close();
-    expect(existsSync(session.dataDir)).toBe(false);
-  });
-
-  it.skipIf(!LINKS)('takes over the profile dir when its owner is gone and no Firefox runs on it', async () => {
-    const dataDir = profileDir();
-    writeOwner(dataDir, deadPid());
-    mkdirSync(join(dataDir, 'firefox_mcp_profile'), { recursive: true });
-    symlinkSync(`host:+${deadPid()}`, join(dataDir, 'firefox_mcp_profile', 'lock'));
-
-    const session = await openFirefoxSession({ profile, env: {}, pid: 4242 });
-    expect(session.dataDir).toBe(dataDir);
-    expect(ownerPidOf(dataDir)).toBe(4242);
-  });
-
-  it('gives a second session that starts while the first one holds the dir a copy without the lock files', async () => {
-    const dataDir = profileDir();
-    const first = await openFirefoxSession({ profile, env: {}, pid: process.pid });
-    expect(first.dataDir).toBe(dataDir);
-    file(join(dataDir, 'prefs.js'), 'user_pref("a", 1);');
-    file(join(dataDir, 'parent.lock'));
-    file(join(dataDir, '.parentlock'));
-
-    const second = await openFirefoxSession({ profile, env: {}, pid: 4242 });
-    expect(second.dataDir).toBe(`${dataDir}.sessions/4242`);
-    expect(readFileSync(join(second.dataDir, 'prefs.js'), 'utf8')).toBe('user_pref("a", 1);');
-    expect(existsSync(join(second.dataDir, 'parent.lock'))).toBe(false);
-    expect(existsSync(join(second.dataDir, '.parentlock'))).toBe(false);
-    await second.close();
-    expect(existsSync(second.dataDir)).toBe(false);
   });
 });

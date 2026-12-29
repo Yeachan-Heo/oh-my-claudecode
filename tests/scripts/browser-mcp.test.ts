@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
-import { createServer as createNetServer, type AddressInfo } from 'node:net';
+import { connect as connectNet, createServer as createNetServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -237,6 +237,7 @@ if (mode) {
   fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-pid-' + process.env.FAKE_NPX_ID + '.txt'), String(process.pid));
   fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-' + process.env.FAKE_NPX_ID + '.json'), JSON.stringify(process.argv.slice(2)));
   fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-env-' + process.env.FAKE_NPX_ID + '.txt'), process.env.CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS || '');
+  fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'npx-gd-' + process.env.FAKE_NPX_ID + '.txt'), process.env.GECKODRIVER_CACHE_DIR || '');
   const release = process.env.FAKE_NPX_RELEASE;
   if (!release) process.exit(0);
   const timer = setInterval(() => { if (fs.existsSync(release)) process.exit(0); }, 50);
@@ -2598,77 +2599,154 @@ describe('driver field and MCP server argv', () => {
       '--no-usage-statistics',
       '--no-performance-crux',
     ]);
-    expect(buildMcpArgs({ profile: { name: 'ff', browser: 'firefox', driver: 'native', headless: false }, dataDir: '/d/ff' })).toEqual([
+    expect(buildMcpArgs({ profile: { name: 'ff', browser: 'firefox', driver: 'native', headless: true }, marionettePort: 2828 })).toEqual([
       '-y',
       `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`,
-      '--profile-path',
-      '/d/ff',
-    ]);
-    expect(buildMcpArgs({ profile: { name: 'ff', browser: 'firefox', driver: 'native', headless: true, executablePath: '/opt/ff/firefox' }, dataDir: '/d/ff', firefoxPath: '/opt/ff/firefox' })).toEqual([
-      '-y',
-      `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`,
-      '--profile-path',
-      '/d/ff',
-      '--headless',
-      '--firefox-path',
-      '/opt/ff/firefox',
-    ]);
-    expect(buildMcpArgs({ profile: { name: 'ff', browser: 'firefox', driver: 'native', headless: false } })).toEqual([
-      '-y',
-      `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`,
-      '--profile-path',
-      browserDataDir('ff'),
+      '--connect-existing',
+      '--marionette-port',
+      '2828',
+      '--tools',
+      'pages,snapshot,input,screenshot,downloads,print,script,utilities,management,screencast',
     ]);
     const playwright = { name: 'omc', browser: 'chrome', driver: 'playwright', headless: true, allowedOrigins: [] };
     expect(buildMcpArgs({ profile: playwright, wsEndpoint: ws })).toEqual(buildPlaywrightArgs({ profile: playwright, wsEndpoint: ws }));
   });
 });
 
-// Firefox native: the first session runs on the profile dir; a session that starts while a live one holds it gets a copy.
-// The fake npx records the argv of each session, so the --profile-path it was given is the data dir that session ran on.
-describe.runIf(NODE_22_OR_NEWER && process.platform !== 'win32')('native firefox data dir and sessions', () => {
+// Firefox native: every session of a profile reaches one Firefox hub, which gives each session a Marionette port of its own. The hub
+// is the bundle built here, with a 300 ms idle time, so it leaves as soon as the last session ends. The fake npx records the argv
+// and the geckodriver cache folder of each session.
+describe.runIf(NODE_22_OR_NEWER && process.platform !== 'win32')('native firefox hub sessions', () => {
   const FF = { browser: { profiles: { ff: { browser: 'firefox', headless: true } } } };
-  // The folder of the data dir that the Firefox MCP server keeps its profile in, and holds the `lock` link.
-  const MCP_PROFILE_DIR = 'firefox_mcp_profile';
+  let bundleDir = '';
+  let hubEnv: Record<string, string> = {};
+
+  beforeAll(() => {
+    bundleDir = mkdtempSync(join(tmpdir(), 'omc-firefox-hub-bundle-'));
+    const bundle = join(bundleDir, 'firefox-hub.cjs');
+    const built = spawnSync(process.execPath, [join(REPO, 'scripts', 'build-firefox-hub.mjs'), bundle], { cwd: REPO, encoding: 'utf8' });
+    if (built.status !== 0) throw new Error(`build failed: ${built.stderr}`);
+    hubEnv = { OMC_FIREFOX_HUB_SCRIPT: bundle, OMC_FIREFOX_HUB_IDLE_MS: '300' };
+  }, 60_000);
+
+  afterAll(() => {
+    rmSync(bundleDir, { recursive: true, force: true });
+  });
+
   const ffDir = (sb: Sandbox): string => join(sb.home, '.omc', 'browser', 'ff');
+  const hubStateOf = (sb: Sandbox): string => join(browserStateDir(sb), 'ff.firefox.json');
   const argvOf = (sb: Sandbox, id: string): string[] => JSON.parse(readFileSync(join(sb.root, `npx-${id}.json`), 'utf8'));
 
-  it('creates the profile dir 0700 and runs the first session on it, then releases it', () => {
+  // Whether something accepts connections on a loopback port.
+  function accepts(port: number): Promise<boolean> {
+    return new Promise((resolveAccept) => {
+      const socket = connectNet(port, '127.0.0.1');
+      socket.once('connect', () => {
+        socket.destroy();
+        resolveAccept(true);
+      });
+      socket.once('error', () => resolveAccept(false));
+    });
+  }
+
+  // A session that stays until its release file appears. The fake npx records its argv under the id.
+  function holdSession(sb: Sandbox, id: string) {
+    return startSession(sb, { ...hubEnv, OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: id, FAKE_NPX_RELEASE: join(sb.root, `release-${id}`) });
+  }
+
+  async function releaseSession(sb: Sandbox, session: { done: Promise<number | null> }, id: string): Promise<void> {
+    writeFileSync(join(sb.root, `release-${id}`), '');
+    await session.done;
+  }
+
+  it('starts one hub for two sessions of a profile, gives each session its own Marionette port, and keeps no copy folder', async () => {
     const sb = makeSandbox({ chrome: false });
     writeUserConfig(sb, FF);
-    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ff1' });
-    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
-    expect(statSync(ffDir(sb)).mode & 0o777).toBe(0o700);
-    expect(argValue(argvOf(sb, 'ff1'), '--profile-path')).toBe(ffDir(sb));
-    expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
+    const first = holdSession(sb, 'hub1');
+    await waitFor(() => existsSync(join(sb.root, 'npx-hub1.json')));
+    const second = holdSession(sb, 'hub2');
+    await waitFor(() => existsSync(join(sb.root, 'npx-hub2.json')));
+    const portOf = (id: string) => Number(argValue(argvOf(sb, id), '--marionette-port'));
+    expect(portOf('hub1')).not.toBe(portOf('hub2'));
+    expect(await accepts(portOf('hub1'))).toBe(true);
+    expect(await accepts(portOf('hub2'))).toBe(true);
+    const { pid } = JSON.parse(readFileSync(hubStateOf(sb), 'utf8'));
+    expect(isAlive(pid)).toBe(true);
+    expect(existsSync(`${ffDir(sb)}.sessions`)).toBe(false);
+    await releaseSession(sb, first, 'hub1');
+    await releaseSession(sb, second, 'hub2');
+    await waitFor(() => !isAlive(pid), 10_000);
+    expect(existsSync(hubStateOf(sb))).toBe(false);
   }, 60_000);
 
-  it('starts @mozilla/firefox-mcp with --headless and --firefox-path for a native profile that names an executable', () => {
+  it('starts @mozilla/firefox-mcp to connect to the Marionette port of its session, with the plugin tool list', async () => {
     const sb = makeSandbox({ chrome: false });
-    const firefoxExe = join(sb.root, 'firefox-bin');
-    writeExecutable(firefoxExe, '');
-    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox', headless: true, executablePath: firefoxExe } } } });
-    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffargs' });
-    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
-    expect(argvOf(sb, 'ffargs')).toEqual([
+    writeUserConfig(sb, FF);
+    const session = holdSession(sb, 'argv');
+    await waitFor(() => existsSync(join(sb.root, 'npx-argv.json')));
+    const port = Number(argValue(argvOf(sb, 'argv'), '--marionette-port'));
+    expect(argvOf(sb, 'argv')).toEqual([
       '-y',
       `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`,
-      '--profile-path',
-      ffDir(sb),
-      '--headless',
-      '--firefox-path',
-      firefoxExe,
+      '--connect-existing',
+      '--marionette-port',
+      String(port),
+      '--tools',
+      'pages,snapshot,input,screenshot,downloads,print,script,utilities,management,screencast',
     ]);
+    expect(await accepts(port)).toBe(true);
+    await releaseSession(sb, session, 'argv');
   }, 60_000);
 
-  it('passes the Firefox found on PATH as --firefox-path when the profile names no executable', () => {
+  it('gives each session its own geckodriver cache folder under the shared root', async () => {
     const sb = makeSandbox({ chrome: false });
-    writeExecutable(join(sb.bin, 'firefox'), '');
     writeUserConfig(sb, FF);
-    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffpath' });
-    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
-    expect(argValue(argvOf(sb, 'ffpath'), '--firefox-path')).toBe(join(sb.bin, 'firefox'));
+    const first = holdSession(sb, 'gda');
+    await waitFor(() => existsSync(join(sb.root, 'npx-gd-gda.txt')));
+    const second = holdSession(sb, 'gdb');
+    await waitFor(() => existsSync(join(sb.root, 'npx-gd-gdb.txt')));
+    const root = join(sb.home, '.omc', 'browser', '.geckodriver');
+    const cacheA = readFileSync(join(sb.root, 'npx-gd-gda.txt'), 'utf8');
+    const cacheB = readFileSync(join(sb.root, 'npx-gd-gdb.txt'), 'utf8');
+    expect(cacheA.startsWith(join(root, 'run-'))).toBe(true);
+    expect(cacheB.startsWith(join(root, 'run-'))).toBe(true);
+    expect(cacheA).not.toBe(cacheB);
+    await releaseSession(sb, first, 'gda');
+    await releaseSession(sb, second, 'gdb');
   }, 60_000);
+
+  it('a SIGTERM to the launcher ends its firefox-mcp child and frees its Marionette port', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    // The launcher runs as the child itself, so the signal reaches the launcher and not a shell in between.
+    const launcherProcess = spawn(process.execPath, [SCRIPT, 'run'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb, { ...hubEnv, OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'term', FAKE_NPX_RELEASE: join(sb.root, 'release-term') }),
+      stdio: 'ignore',
+    });
+    const exited = new Promise<number | null>((resolveExit) => launcherProcess.on('exit', (code) => resolveExit(code)));
+    await waitFor(() => existsSync(join(sb.root, 'npx-term.json')));
+    const port = Number(argValue(argvOf(sb, 'term'), '--marionette-port'));
+    expect(await accepts(port)).toBe(true);
+    launcherProcess.kill('SIGTERM');
+    await exited;
+    expect(await accepts(port)).toBe(false);
+    await waitFor(() => !existsSync(hubStateOf(sb)), 10_000);
+  }, 60_000);
+
+  it('doctor --deep lists the tools through a hub session, and leaves no hub behind', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    const result = launcher(sb, ['doctor', '--profile', 'ff', '--deep'], { ...hubEnv, FAKE_MCP_MODE: 'success' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain('ok tools/list');
+    await waitFor(() => !existsSync(hubStateOf(sb)), 10_000);
+  }, 60_000);
+
+  it('refuses a Firefox profile in attach mode, and says OMC starts that Firefox', async () => {
+    await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { ff: { browser: 'firefox', mode: 'attach', cdpUrl: 'http://127.0.0.1:9222' } } } })))
+      .rejects.toThrow(/Firefox is started by OMC and cannot attach to a running browser$/);
+  });
 
   it('refuses a Snap Firefox on run and reports it on doctor: the profile dir under ~/.omc cannot be read by it', () => {
     const sb = makeSandbox({ chrome: false });
@@ -2676,190 +2754,15 @@ describe.runIf(NODE_22_OR_NEWER && process.platform !== 'win32')('native firefox
     writeFileSync(join(sb.bin, 'firefox'), '#!/bin/sh\nexec /snap/bin/firefox "$@"\n');
     chmodSync(join(sb.bin, 'firefox'), 0o755);
     writeUserConfig(sb, FF);
-    const run = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffsnap' });
+    const run = launcher(sb, ['run', '--profile', 'ff'], { ...hubEnv, FAKE_NPX_ID: 'ffsnap' });
     expect(run.status).toBe(1);
     expect(run.stderr).toContain('is a Snap package');
     expect(existsSync(join(sb.root, 'npx-ffsnap.json'))).toBe(false);
     expect(existsSync(ffDir(sb))).toBe(false);
+    expect(existsSync(hubStateOf(sb))).toBe(false);
     const doctor = launcher(sb, ['doctor', '--profile', 'ff']);
     expect(doctor.status).toBe(1);
     expect(doctor.stdout).toMatch(/fail firefox: the Firefox at .* is a Snap package/);
-  }, 60_000);
-
-  it('keeps the copy of a live second session when a third session starts', async () => {
-    const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, FF);
-    const release = (id: string) => join(sb.root, `release-${id}`);
-    const first = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'live1', FAKE_NPX_RELEASE: release('live1') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-live1.json')));
-    const second = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'live2', FAKE_NPX_RELEASE: release('live2') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-live2.json')));
-    const liveCopy = argValue(argvOf(sb, 'live2'), '--profile-path') as string;
-    expect(liveCopy.startsWith(`${ffDir(sb)}.sessions/`)).toBe(true);
-
-    const third = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'live3', FAKE_NPX_RELEASE: release('live3') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-live3.json')));
-    expect(existsSync(liveCopy)).toBe(true);
-    expect(existsSync(join(liveCopy, 'omc-owner.json'))).toBe(true);
-
-    for (const id of ['live1', 'live2', 'live3']) writeFileSync(release(id), '');
-    await Promise.all([first.done, second.done, third.done]);
-  }, 60_000);
-
-  it('gives a second session a copy without the lock files, and removes the copy when that session ends', async () => {
-    const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, FF);
-    mkdirSync(join(ffDir(sb), 'cache2'), { recursive: true });
-    writeFileSync(join(ffDir(sb), 'logins.json'), '{"logins":[]}');
-    writeFileSync(join(ffDir(sb), 'cache2', 'entry'), 'cached');
-    for (const name of ['lock', '.parentlock', 'parent.lock']) writeFileSync(join(ffDir(sb), name), '');
-
-    const first = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffa', FAKE_NPX_RELEASE: join(sb.root, 'release-ffa') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-ffa.json')));
-    expect(argValue(argvOf(sb, 'ffa'), '--profile-path')).toBe(ffDir(sb));
-
-    const second = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffb', FAKE_NPX_RELEASE: join(sb.root, 'release-ffb') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-ffb.json')));
-    const copy = argValue(argvOf(sb, 'ffb'), '--profile-path') as string;
-    expect(copy.startsWith(`${ffDir(sb)}.sessions/`)).toBe(true);
-    const names = readdirSync(copy);
-    expect(names).toContain('logins.json');
-    for (const skipped of ['lock', '.parentlock', 'parent.lock', 'cache2']) expect(names).not.toContain(skipped);
-
-    writeFileSync(join(sb.root, 'release-ffb'), '');
-    await second.done;
-    expect(existsSync(copy)).toBe(false);
-
-    writeFileSync(join(sb.root, 'release-ffa'), '');
-    await first.done;
-    expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
-  }, 60_000);
-
-  it('takes over the profile dir from an owner whose process is gone', () => {
-    const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, FF);
-    mkdirSync(ffDir(sb), { recursive: true });
-    writeFileSync(join(ffDir(sb), 'omc-owner.json'), JSON.stringify({ pid: 999_999, start: 'gone' }));
-    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffdead' });
-    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
-    expect(argValue(argvOf(sb, 'ffdead'), '--profile-path')).toBe(ffDir(sb));
-    expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
-  }, 60_000);
-
-  it('removes the copies of sessions that are gone when a session starts', () => {
-    const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, FF);
-    const stale = join(`${ffDir(sb)}.sessions`, '999998');
-    mkdirSync(stale, { recursive: true });
-    writeFileSync(join(stale, 'omc-owner.json'), JSON.stringify({ pid: 999_998, start: 'gone' }));
-    writeFileSync(join(stale, 'logins.json'), '{}');
-    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffsweep' });
-    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
-    expect(existsSync(stale)).toBe(false);
-  }, 60_000);
-
-  it('removes a copy only after the Firefox that runs on it has exited, though that Firefox writes into the copy until then', async () => {
-    const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, FF);
-    // The holder stands for the Firefox of the copy: it writes into the copy for 1.5 s, and its pid is in the copy's lock link.
-    writeFileSync(join(sb.root, 'holder.cjs'), `
-const fs = require('fs');
-const path = require('path');
-const dir = process.env.HOLD_DIR;
-const end = Date.now() + Number(process.env.HOLD_MS);
-const tick = () => {
-  if (Date.now() >= end) process.exit(0);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'late.txt'), 'x');
-  setTimeout(tick, 50);
-};
-tick();
-`);
-    const first = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffc1', FAKE_NPX_RELEASE: join(sb.root, 'release-ffc1') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-ffc1.json')));
-    const second = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffc2', FAKE_NPX_RELEASE: join(sb.root, 'release-ffc2') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-ffc2.json')));
-    const copy = argValue(argvOf(sb, 'ffc2'), '--profile-path') as string;
-    expect(copy.startsWith(`${ffDir(sb)}.sessions/`)).toBe(true);
-
-    const holder = spawn(process.execPath, [join(sb.root, 'holder.cjs')], { env: { ...process.env, HOLD_DIR: copy, HOLD_MS: '1500' }, stdio: 'ignore' });
-    let holderExited = false;
-    holder.on('exit', () => { holderExited = true; });
-    mkdirSync(join(copy, MCP_PROFILE_DIR), { recursive: true });
-    symlinkSync(`localhost:+${holder.pid}`, join(copy, MCP_PROFILE_DIR, 'lock'));
-
-    writeFileSync(join(sb.root, 'release-ffc2'), '');
-    await second.done;
-    expect(holderExited).toBe(true);
-    expect(existsSync(copy)).toBe(false);
-
-    writeFileSync(join(sb.root, 'release-ffc1'), '');
-    await first.done;
-  }, 60_000);
-
-  it('gives a session a copy while a Firefox that outlived its owner still holds the dir, and takes the dir once that Firefox has exited', async () => {
-    const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, FF);
-    mkdirSync(ffDir(sb), { recursive: true });
-    const firefox = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
-    const exited = new Promise<void>((resolveExit) => firefox.on('exit', () => resolveExit()));
-    try {
-      // The lock link of a running Firefox names `host:+pid` of that Firefox. There is no owner file: the Firefox outlived its launcher.
-      mkdirSync(join(ffDir(sb), MCP_PROFILE_DIR), { recursive: true });
-      symlinkSync(`localhost:+${firefox.pid}`, join(ffDir(sb), MCP_PROFILE_DIR, 'lock'));
-
-      const session = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffw', FAKE_NPX_RELEASE: join(sb.root, 'release-ffw') });
-      await waitFor(() => existsSync(join(sb.root, 'npx-ffw.json')));
-      // The session runs on its own copy, which its owner file claims; the profile dir is not claimed.
-      const copy = argValue(argvOf(sb, 'ffw'), '--profile-path') as string;
-      expect(copy.startsWith(`${ffDir(sb)}.sessions/`)).toBe(true);
-      expect(existsSync(join(copy, 'omc-owner.json'))).toBe(true);
-      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
-
-      writeFileSync(join(sb.root, 'release-ffw'), '');
-      await session.done;
-      // The copy goes with its session. The Firefox still holds the profile dir, so the dir is still not claimed.
-      expect(existsSync(copy)).toBe(false);
-      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
-
-      firefox.kill();
-      await exited;
-      // With that Firefox gone, the next session takes the profile dir itself.
-      const next = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffn', FAKE_NPX_RELEASE: join(sb.root, 'release-ffn') });
-      await waitFor(() => existsSync(join(sb.root, 'npx-ffn.json')));
-      expect(argValue(argvOf(sb, 'ffn'), '--profile-path')).toBe(ffDir(sb));
-      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(true);
-
-      writeFileSync(join(sb.root, 'release-ffn'), '');
-      await next.done;
-      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
-    } finally {
-      firefox.kill();
-    }
-  }, 60_000);
-
-  it('stops waiting for a Firefox that is still up after 5 s, and releases the owner of the profile dir anyway', async () => {
-    const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, FF);
-    mkdirSync(ffDir(sb), { recursive: true });
-    const firefox = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
-    try {
-      const session = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'ffslow', FAKE_NPX_RELEASE: join(sb.root, 'release-ffslow') });
-      await waitFor(() => existsSync(join(sb.root, 'npx-ffslow.json')));
-      // The session claimed the profile dir, so no Firefox held it when it started. A Firefox that holds it at the close is waited for.
-      expect(argValue(argvOf(sb, 'ffslow'), '--profile-path')).toBe(ffDir(sb));
-      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(true);
-      mkdirSync(join(ffDir(sb), MCP_PROFILE_DIR), { recursive: true });
-      symlinkSync(`localhost:+${firefox.pid}`, join(ffDir(sb), MCP_PROFILE_DIR, 'lock'));
-
-      const released = Date.now();
-      writeFileSync(join(sb.root, 'release-ffslow'), '');
-      await session.done;
-      expect(Date.now() - released).toBeGreaterThanOrEqual(4_500);
-      expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(false);
-    } finally {
-      firefox.kill();
-    }
   }, 60_000);
 
   it('doctor finds the Firefox on PATH for a native profile, and warns with the install advice when the executable is missing', () => {
@@ -2876,53 +2779,6 @@ tick();
     expect(missing.status).toBe(0);
     expect(missing.stdout).toContain('warn firefox: no Firefox executable found: install Firefox');
   });
-  it('leaves the lock links of firefox_mcp_profile/ out of the copy as well', async () => {
-    const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, FF);
-    mkdirSync(join(ffDir(sb), MCP_PROFILE_DIR), { recursive: true });
-    writeFileSync(join(ffDir(sb), MCP_PROFILE_DIR, 'prefs.js'), 'user_pref("a", 1);');
-    writeFileSync(join(ffDir(sb), MCP_PROFILE_DIR, 'parent.lock'), '');
-    // The lock of a Firefox that has exited: its pid is dead, so the first session does not wait for it.
-    symlinkSync('host:+999999', join(ffDir(sb), MCP_PROFILE_DIR, 'lock'));
-
-    const first = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'mlka', FAKE_NPX_RELEASE: join(sb.root, 'release-mlka') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-mlka.json')));
-    const second = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'mlkb', FAKE_NPX_RELEASE: join(sb.root, 'release-mlkb') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-mlkb.json')));
-    const copy = argValue(argvOf(sb, 'mlkb'), '--profile-path') as string;
-    expect(copy.startsWith(`${ffDir(sb)}.sessions/`)).toBe(true);
-    expect(readdirSync(join(copy, MCP_PROFILE_DIR))).toEqual(['prefs.js']);
-
-    writeFileSync(join(sb.root, 'release-mlkb'), '');
-    await second.done;
-    writeFileSync(join(sb.root, 'release-mlka'), '');
-    await first.done;
-  }, 60_000);
-
-  it('a SIGTERM to the second session removes its copy, and the first session keeps its dir', async () => {
-    const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, FF);
-    const first = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'sta', FAKE_NPX_RELEASE: join(sb.root, 'release-sta') });
-    await waitFor(() => existsSync(join(sb.root, 'npx-sta.json')));
-    // The launcher runs as the child itself, so the signal reaches the launcher and not a shell in between.
-    const second = spawn(process.execPath, [SCRIPT, 'run'], {
-      cwd: sb.root,
-      env: sandboxEnv(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'stb', FAKE_NPX_RELEASE: join(sb.root, 'release-stb') }),
-      stdio: 'ignore',
-    });
-    const secondDone = new Promise<number | null>((resolveDone) => second.on('exit', (code) => resolveDone(code)));
-    await waitFor(() => existsSync(join(sb.root, 'npx-stb.json')));
-    const copy = argValue(argvOf(sb, 'stb'), '--profile-path') as string;
-    expect(existsSync(join(copy, 'omc-owner.json'))).toBe(true);
-
-    second.kill('SIGTERM');
-    await secondDone;
-    expect(existsSync(copy)).toBe(false);
-    expect(existsSync(join(ffDir(sb), 'omc-owner.json'))).toBe(true);
-
-    writeFileSync(join(sb.root, 'release-sta'), '');
-    await first.done;
-  }, 60_000);
 });
 
 // The window of a native Chrome session: opened before the server starts, closed after it exits, and no other window is touched.
@@ -3946,9 +3802,15 @@ describe('browser skill', () => {
     expect(skill).toContain('`browser_handle_dialog`');
   });
 
-  it('says later Firefox sessions run on a copy under <name>.sessions/<pid>, and keeps Playwright out of the description', () => {
+  it('says all sessions of a Firefox profile share one Firefox, that ending a session closes only its tabs, and that logging out logs out every session', () => {
     const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
-    expect(skill).toContain('<name>.sessions/<pid>');
+    expect(skill).toContain('All sessions of a Firefox profile share one Firefox and its logins.');
+    expect(skill).toContain('Ending a session closes only the tabs of that session.');
+    expect(skill).toContain('Do not log out of a site unless the task asks for it: it logs out every session.');
+    expect(skill).not.toContain('.sessions');
+    const reference = readFileSync(join(REPO, 'skills', 'browser', 'reference.md'), 'utf8');
+    expect(reference).not.toContain('.sessions');
+    expect(reference).toContain('Windows and macOS');
     const description = /^description: (.*)$/m.exec(skill)?.[1] ?? '';
     expect(description).not.toMatch(/Playwright/);
   });
