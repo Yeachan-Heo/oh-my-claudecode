@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { git, useMergeFixture } from './helpers/merge-fixture.js';
+import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 
 describe('auto-merge of a receiver that holds both sides of a removed delivery', () => {
   const context = useMergeFixture();
@@ -78,17 +78,19 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
   }, 30_000);
 
   it.each([
-    ['with a poll in between', true, false, false],
-    ['between two polls', false, false, false],
-    ['while the leader moves on', false, true, false],
-    ['before a restart', false, false, true],
-  ])('publishes receiver work once the receiver drops both sides: %s', async (_name, polled, leaderMoves, again) => {
+    ['with a poll in between', true, false, false, false],
+    ['between two polls', false, false, false, false],
+    ['while the leader moves on', false, true, false, false],
+    ['while the service is down', false, false, true, false],
+    ['while the service is down, and the restart cannot read the shared history', false, false, true, true],
+  ])('publishes receiver work once the receiver drops both sides: %s', async (_name, polled, leaderMoves, again, unreadable) => {
     const { repoRoot } = config;
     const { sender, receiver, base, receiverSha } = await removeBothSidesAfterCrash();
     let handle = await start();
     await handle.registerWorker(receiver.name, base);
     await handle.registerWorker(sender.name, base);
     for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    if (again) await drain(handle);
     git(receiver.worktreePath, 'reset', '--hard', base);
     if (polled) await handle.pollOnce();
     git(receiver.worktreePath, 'cherry-pick', receiverSha);
@@ -98,9 +100,10 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
       git(repoRoot, 'commit', '-m', 'later leader work');
     }
     if (again) {
-      await drain(handle);
       handle = await start();
-      await handle.registerWorker(receiver.name, base);
+      const register = () => handle.registerWorker(receiver.name, base);
+      if (unreadable) await withFailingGit(repoRoot, 'merge-base --all', register);
+      else await register();
     }
     const kept = fixture.getBranchSha(receiver.branch);
     for (let poll = 0; poll < 4; poll += 1) await handle.pollOnce();

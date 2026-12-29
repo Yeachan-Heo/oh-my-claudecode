@@ -708,8 +708,8 @@ type HereDocument = { body: string; quoted: boolean };
 const HERE_DOCUMENT_MARK = '\0';
 
 /**
- * The command without its comments (an unquoted `#` at the start of a word, up to the end of the line), and its
- * here-documents, each replaced by a mark. A here-document without its end line is left in the command.
+ * The command without its line continuations and comments (an unquoted `#` at the start of a word, up to the end of the
+ * line), and its here-documents, each replaced by a mark. A here-document without its end line is left in the command.
  */
 function splitShellText(command: string, readDocuments = true): { command: string; documents: HereDocument[] } {
   const documents: HereDocument[] = [];
@@ -720,8 +720,11 @@ function splitShellText(command: string, readDocuments = true): { command: strin
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
     if (char === '\\' && quote !== "'") {
-      text += command.slice(index, index + 2);
+      const escaped = command.slice(index, index + 2);
       index += 1;
+      // The shell drops a backslash before a newline, also inside a word.
+      if (escaped === '\\\n') continue;
+      text += escaped;
       inWord = true;
       continue;
     }
@@ -751,7 +754,7 @@ function splitShellText(command: string, readDocuments = true): { command: strin
     } else if (readDocuments && command.startsWith('<<', index)) {
       const stripTabs = command[index + 2] === '-';
       let at = index + (stripTabs ? 3 : 2);
-      while (command[at] === ' ' || command[at] === '\t') at += 1;
+      while (command[at] === ' ' || command[at] === '\t' || command.startsWith('\\\n', at)) at += command[at] === '\\' ? 2 : 1;
       let delimiter = '';
       let delimiterQuote = '';
       let quoted = false;
@@ -765,6 +768,7 @@ function splitShellText(command: string, readDocuments = true): { command: strin
           quoted = true;
         } else if (next === '\\' && at + 1 < command.length) {
           at += 1;
+          if (command[at] === '\n') continue;
           delimiter += command[at]!;
           quoted = true;
         } else if (isGitSpace(next) || ';|&<>()'.includes(next)) {
@@ -950,7 +954,7 @@ function commandMentionsLeaderPath(
     && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined);
   const documentMentionsPath = ({ body: text, quoted }: HereDocument): boolean => {
     const body = quoted ? text : text.replace(new RegExp(`\\\\[\\s\\S]|${SHELL_EXPANSION}`, 'g'), (...match) => (
-      match[0].startsWith('\\') ? match[0] : shellExpansionValue(cwd, match as unknown as RegExpExecArray, variables) ?? match[0]
+      match[0] === '\\\n' ? '' : match[0].startsWith('\\') ? match[0] : shellExpansionValue(cwd, match as unknown as RegExpExecArray, variables) ?? match[0]
     ));
     // The shell runs command substitutions in a here-document whose end word is not quoted.
     if (!quoted && /\$\(|`/.test(body) && documentNamesPath(body)) return true;
@@ -1006,10 +1010,6 @@ function commandMentionsLeaderPath(
           index += 1;
           word += next;
           started = true;
-          continue;
-        }
-        if (next === '\n') {
-          index += 1;
           continue;
         }
       }
@@ -3703,6 +3703,8 @@ export async function startMergeOrchestrator(
           );
           // Leave eligible or unreadable work for the first poll so transient Git failures are retried.
           if (status !== 'eligible' && status !== 'unreadable') entry.lastCheckedLeaderSha = leaderSha;
+          // Registration passes its base only once, so the retry needs it. A withdrawn worker recovers from its own record.
+          if (status === 'unreadable' && !withdrawnTips.has(workerName)) entry.baseSha ??= freshWorktreeBaseSha;
         }
       } catch {
         // A live tip can be reconciled on a later poll or drain when Git is readable, which verifies this base first.
