@@ -254,22 +254,35 @@ export function envNeedNames(need: Extract<Need, { kind: 'env' }>): string[] {
 }
 
 /**
- * The need `notifications.enabled`, read through the context. An enabled `notifications` section or an enabled profile meets it; the legacy
- * `stopHookCallbacks` block does not. A file with a section or profiles that enables neither lacks it. A read that fails or has no key counts
- * as no key. With neither a section nor profiles, the environment alone decides, as before, unless `blockRequired` asks for the key.
+ * The need `notifications.enabled`, decided in the order getNotificationConfig reads the file. A profile named by OMC_NOTIFY_PROFILE decides
+ * alone when it exists in `notificationProfiles`. Without one, an existing `notifications` section decides. Without either, the environment
+ * decides, as on origin/dev, and `blockRequired` asks for the key. The need is met when the decider has `enabled: true`. An enabled profile
+ * that is not named meets nothing, and the legacy `stopHookCallbacks` block never meets it. A read that fails counts as no key, and a value
+ * that is null, false, 0 or empty counts as absent, as it does in getNotificationConfig.
  */
 function notificationsNeedOf(context: NeedContext, file: ConfigFile, blockRequired: boolean): string[] {
   const keyOf = (path: string): unknown => {
     const read = context.config(file, path);
-    return read.ok && read.present && read.value !== null ? read.value : undefined;
+    return read.ok && read.present && read.value ? read.value : undefined;
   };
   const section = keyOf('notifications');
   const profilesRaw = keyOf('notificationProfiles');
-  if (section === undefined && profilesRaw === undefined) return blockRequired ? ['Set notifications.enabled in the config file.'] : [];
-  const profiles = isObjectValue(profilesRaw) ? Object.entries(profilesRaw).filter((entry): entry is [string, Record<string, unknown>] => isObjectValue(entry[1])) : [];
-  if ((isObjectValue(section) && section.enabled === true) || profiles.some(([, profile]) => profile.enabled === true)) return [];
-  const keys = ['notifications.enabled', ...profiles.map(([name]) => `notificationProfiles.${name}.enabled`)];
-  return [`Set ${keys.join(' or ')} to true in the config file.`];
+  const profiles: Record<string, unknown> = isObjectValue(profilesRaw) ? profilesRaw : {};
+  const enabledNames = Object.entries(profiles)
+    .filter(([, profile]) => isObjectValue(profile) && profile.enabled === true)
+    .map(([name]) => name);
+  const hint = enabledNames.length === 0 ? '' : `, or name an enabled profile in OMC_NOTIFY_PROFILE: ${enabledNames.join(', ')}`;
+
+  const selected = context.envValue('OMC_NOTIFY_PROFILE');
+  // The same lookup as getNotificationConfig: a name that is not in the file falls through to the section below.
+  const named = selected && profilesRaw ? (profilesRaw as Record<string, unknown>)[selected] : undefined;
+  if (selected && named) {
+    return isObjectValue(named) && named.enabled === true ? [] : [`Set notificationProfiles.${selected}.enabled to true in the config file.`];
+  }
+  if (section !== undefined) {
+    return isObjectValue(section) && section.enabled === true ? [] : [`Set notifications.enabled to true in the config file${hint}.`];
+  }
+  return blockRequired ? [`Set notifications.enabled in the config file${hint}.`] : [];
 }
 
 function isObjectValue(value: unknown): value is Record<string, unknown> {

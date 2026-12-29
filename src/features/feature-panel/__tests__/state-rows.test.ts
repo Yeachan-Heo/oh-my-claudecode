@@ -290,8 +290,8 @@ describe('part 5: a feature need on a feature the panel cannot see (gapsOf)', ()
 describe('notifications.enabled need: the file state is read through the context, not from the home directory', () => {
   const need: Need = { kind: 'config', file: 'omc-config', path: 'notifications.enabled' };
   // A context whose config reads come from `values`; a key that is not in it is absent. `primaryOk` false makes every read fail.
-  const withConfig = (values: Record<string, unknown>, primaryOk = true): NeedContext => ({
-    envValue: () => undefined,
+  const withConfig = (values: Record<string, unknown>, primaryOk = true, profile?: string): NeedContext => ({
+    envValue: (name) => (name === 'OMC_NOTIFY_PROFILE' ? profile : undefined),
     processEnv: { PATH: '/nonexistent-dir' },
     featureOn: () => false,
     config: (_file, path) => {
@@ -300,10 +300,29 @@ describe('notifications.enabled need: the file state is read through the context
     },
   });
 
-  it('a profile on in the given context meets the need, although the file in the home directory says off', () => {
+  it('an enabled profile that is not named meets nothing: the section is the key to set, and the profile is named as a way', () => {
     writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: false } }));
     const given = withConfig({ notifications: { enabled: false }, notificationProfiles: { desk: { enabled: true } } });
+    expect(missingNeeds([need], given, REGISTRY)).toEqual([
+      'Set notifications.enabled to true in the config file, or name an enabled profile in OMC_NOTIFY_PROFILE: desk.',
+    ]);
+  });
+
+  it('a named profile that is enabled meets the need, whatever the section says', () => {
+    const given = withConfig({ notifications: { enabled: false }, notificationProfiles: { desk: { enabled: true } } }, true, 'desk');
     expect(missingNeeds([need], given, REGISTRY)).toEqual([]);
+  });
+
+  it('a named profile that is not enabled gives its own key, even with the section on', () => {
+    const given = withConfig({ notifications: { enabled: true }, notificationProfiles: { work: { enabled: false } } }, true, 'work');
+    expect(missingNeeds([need], given, REGISTRY)).toEqual(['Set notificationProfiles.work.enabled to true in the config file.']);
+  });
+
+  it('a name that the file does not hold falls through to the section', () => {
+    expect(missingNeeds([need], withConfig({ notifications: { enabled: true } }, true, 'ghost'), REGISTRY)).toEqual([]);
+    expect(missingNeeds([need], withConfig({ notifications: { enabled: false } }, true, 'ghost'), REGISTRY)).toEqual([
+      'Set notifications.enabled to true in the config file.',
+    ]);
   });
 
   it('a section on in the given context meets the need, although the file in the home directory says off', () => {
@@ -311,12 +330,10 @@ describe('notifications.enabled need: the file state is read through the context
     expect(missingNeeds([need], withConfig({ notifications: { enabled: true } }), REGISTRY)).toEqual([]);
   });
 
-  it('everything off in the given context names each key, although the home directory file is on', () => {
+  it('everything off in the given context names the section key only, although the home directory file is on', () => {
     writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: true } }));
     const given = withConfig({ notifications: { enabled: false }, notificationProfiles: { desk: { enabled: false }, phone: { enabled: false } } });
-    expect(missingNeeds([need], given, REGISTRY)).toEqual([
-      'Set notifications.enabled or notificationProfiles.desk.enabled or notificationProfiles.phone.enabled to true in the config file.',
-    ]);
+    expect(missingNeeds([need], given, REGISTRY)).toEqual(['Set notifications.enabled to true in the config file.']);
   });
 
   it('no section and no profiles in the given context: the environment alone meets the need, as before', () => {
@@ -326,6 +343,17 @@ describe('notifications.enabled need: the file state is read through the context
   it('no section and no profiles, with blockRequired: the key is missing, as before', () => {
     const blocking: Need = { kind: 'config', file: 'omc-config', path: 'notifications.enabled', blockRequired: true };
     expect(missingNeeds([blocking], withConfig({}), REGISTRY)).toEqual(['Set notifications.enabled in the config file.']);
+  });
+
+  it('no section, an enabled profile that is not named, with blockRequired: the key is missing, and the profile is named as a way', () => {
+    const blocking: Need = { kind: 'config', file: 'omc-config', path: 'notifications.enabled', blockRequired: true };
+    expect(missingNeeds([blocking], withConfig({ notificationProfiles: { desk: { enabled: true } } }), REGISTRY)).toEqual([
+      'Set notifications.enabled in the config file, or name an enabled profile in OMC_NOTIFY_PROFILE: desk.',
+    ]);
+  });
+
+  it('no section, an enabled profile that is not named, without blockRequired: the environment alone meets the need', () => {
+    expect(missingNeeds([need], withConfig({ notificationProfiles: { desk: { enabled: true } } }), REGISTRY)).toEqual([]);
   });
 
   it('an unreadable file gives the cannot-be-read sentence, not a state', () => {
