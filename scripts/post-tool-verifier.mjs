@@ -334,6 +334,25 @@ function updateStats(toolName, sessionId, projectRoot) {
   return session.tool_counts[toolName];
 }
 
+// Repeated successful-tool reminders are guidance for the first call, not once per call: a long session would add the same
+// text on every Read/Edit. Record the first emission per session, in the session stats already read on every tool call.
+function claimAdvisory(sessionId, key) {
+  if (!key) return true;
+  try {
+    const stats = loadStats();
+    const session = stats.sessions[sessionId];
+    if (!isRecord(session)) return true;
+    const emitted = isRecord(session.advisory_emitted) ? plainMap(session.advisory_emitted) : Object.create(null);
+    if (Object.hasOwn(emitted, key)) return false;
+    session.advisory_emitted = { ...emitted, [key]: Math.floor(Date.now() / 1000) };
+    saveStats(stats);
+    return true;
+  } catch {
+    // Fail open: a state write failure repeats a reminder rather than hiding a tool result.
+    return true;
+  }
+}
+
 // Read bash history config (default: enabled)
 function getBashHistoryConfig() {
   try {
@@ -1315,6 +1334,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     toolInput = {},
   } = options;
   let message = '';
+  let advisoryKey = '';
   const normalizedToolName = isAgentDelegationTool(toolName)
     ? `${toolName[0].toUpperCase()}${toolName.slice(1).toLowerCase()}`
     : (/^bash$/i.test(toolName) ? 'Bash' : toolName); // a lowercase "bash" name gets the same failure checks as "Bash"
@@ -1330,6 +1350,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         message = 'Command failed. Please investigate the error and fix before continuing.';
       } else if (QUIET_LEVEL < 2 && isBackgroundToolInvocation(toolInput)) {
         message = 'Background operation detected. Remember to verify results before proceeding.';
+        advisoryKey = 'bash-background';
       }
       break;
 
@@ -1345,15 +1366,19 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         (isBackgroundToolInvocation(toolInput) || detectAnnouncedBackgroundLaunch(toolOutput))
       ) {
         message = 'Background task launched. Check the results when it finishes; if the completion notification lists an output file, read it for details.';
+        advisoryKey = 'agent-background';
       } else if (QUIET_LEVEL < 2 && toolCount > 5) {
         message = `Multiple tasks delegated (${toolCount} total). Track their completion status.`;
+        advisoryKey = 'agent-many';
       }
       if (wasTruncated) {
         const truncationNote = `Agent result stream clipped for context safety (${rawLength} chars). Synthesize only key outcomes in main session.`;
         message = message ? `${message} | ${truncationNote}` : truncationNote;
+        advisoryKey = '';
       }
       if (agentSummary) {
         message = message ? `${message} | ${agentSummary}` : agentSummary;
+        advisoryKey = '';
       }
       break;
     }
@@ -1377,6 +1402,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         message = 'Edit operation failed. Verify file exists and content matches exactly.';
       } else if (QUIET_LEVEL === 0) {
         message = 'Code modified. Verify changes work as expected before marking complete.';
+        advisoryKey = 'edit-verify';
       }
       break;
 
@@ -1385,39 +1411,46 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         message = 'Write operation failed. Check file permissions and directory existence.';
       } else if (QUIET_LEVEL === 0) {
         message = 'File written. Test the changes to ensure they work correctly.';
+        advisoryKey = 'write-verify';
       }
       break;
 
     case 'TodoWrite':
       if (QUIET_LEVEL === 0 && /created|added/i.test(toolOutput)) {
         message = 'Todo list updated. Proceed with next task on the list.';
+        advisoryKey = 'todo-updated';
       } else if (QUIET_LEVEL === 0 && /completed|done/i.test(toolOutput)) {
         message = 'Task marked complete. Continue with remaining todos.';
+        advisoryKey = 'todo-completed';
       } else if (QUIET_LEVEL === 0 && /in_progress/i.test(toolOutput)) {
         message = 'Task marked in progress. Focus on completing this task.';
+        advisoryKey = 'todo-in-progress';
       }
       break;
 
     case 'Read':
       if (QUIET_LEVEL === 0 && toolCount > 10) {
         message = `Extensive reading (${toolCount} files). Consider using Grep for pattern searches.`;
+        advisoryKey = 'read-extensive';
       }
       break;
 
     case 'Grep':
       if (QUIET_LEVEL === 0 && /^0$|no matches/i.test(toolOutput)) {
         message = 'No matches found. Verify pattern syntax or try broader search.';
+        advisoryKey = 'grep-no-matches';
       }
       break;
 
     case 'Glob':
       if (QUIET_LEVEL === 0 && (!toolOutput.trim() || /no files/i.test(toolOutput))) {
         message = 'No files matched pattern. Verify glob syntax and directory.';
+        advisoryKey = 'glob-no-files';
       }
       break;
   }
 
-  return message;
+  return { message, advisoryKey };
 }
 
 function combineMessages(...messages) {
@@ -2440,14 +2473,18 @@ async function main() {
     const stateRootForCompose = compressMode() || pressureOn ? await resolveOmcStateRoot(directory).catch(() => null) : null;
     const pressure = pressureOn ? await resolveAutoCompactAnchor(data, directory) : null;
     const pageRecoveryHint = process.env.OMC_PAGE_RECOVERY === '1' ? blockedOutputHint(toolName, toolInput, rawResponse) : null;
+    const generated = generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
+      wasTruncated,
+      rawLength: rawOutput.length,
+      structuredWriteSuccess,
+      structuredWriteFailure,
+      toolInput,
+    });
+    const advisoryMessage = generated.advisoryKey && !claimAdvisory(sessionId, generated.advisoryKey)
+      ? ''
+      : generated.message;
     const baseMessage = combineMessages(
-      generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
-        wasTruncated,
-        rawLength: rawOutput.length,
-        structuredWriteSuccess,
-        structuredWriteFailure,
-        toolInput,
-      }),
+      advisoryMessage,
       await maybeBuildPreemptiveCompactionMessage(toolName, maskedData, directory, data, secretLiterals),
       loopWarning,
       stallWarning?.note,
