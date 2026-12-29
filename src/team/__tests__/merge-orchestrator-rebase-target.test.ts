@@ -293,9 +293,11 @@ describe('auto-merge rebase target proof', () => {
   }, 30_000);
 
   it.each([
-    ['its start', false],
-    ['a commit before its start', true],
-  ])('merges after a foreign rebase is discarded by a reset to %s and a fan-out rebase succeeds', async (_name, extraCommit) => {
+    ['a reset to its start', false, false],
+    ['a reset to a commit before its start', true, false],
+    ['git checkout -B at its start', false, true],
+    ['git checkout -B at a commit before its start', true, true],
+  ])('merges after a foreign rebase is discarded by %s and a fan-out rebase succeeds', async (_name, extraCommit, checkout) => {
     const teamName = `rebase-reset-foreign-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, handle, worker1Sha, worker2Sha } = await setupFanOut(teamName);
     const foreign = createForeignCommit(repoRoot, base, 'foreign.txt', 'foreign\n');
@@ -304,7 +306,8 @@ describe('auto-merge rebase target proof', () => {
     // A clean rebase onto a non-leader commit, then discarded back to the original worker tip.
     git(worker2Wt, 'rebase', foreign);
     expect(isAncestor(repoRoot, foreign, git(worker2Wt, 'rev-parse', 'HEAD'))).toBe(true);
-    git(worker2Wt, 'reset', '--hard', worker2Sha);
+    if (checkout) git(worker2Wt, 'checkout', '-B', fixture.workers[1].branch, worker2Sha);
+    else git(worker2Wt, 'reset', '--hard', worker2Sha);
     expect(git(worker2Wt, 'rev-parse', 'HEAD')).toBe(worker2Sha);
 
     await handle.pollOnce();

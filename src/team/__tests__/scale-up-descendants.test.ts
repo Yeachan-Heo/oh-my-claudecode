@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const fault = vi.hoisted(() => ({
@@ -131,6 +133,31 @@ describe('scale-up descendant inspection', () => {
       );
       expect(decision.block.active_scale_down).toBe(true);
       expect(decision.detail?.active_scale_down).toContain(`proc_environ_unreadable:${fault.environPid}`);
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux' || process.getuid?.() === 0)(
+    'does not call a scaling operation stopped while a child of this user hides its environment',
+    async () => {
+      const marker = `scale-up-nondumpable-${process.pid}`;
+      const dir = mkdtempSync(join(tmpdir(), 'omc-nondumpable-'));
+      try {
+        // The kernel makes a process non-dumpable when its program file is not readable: root then owns its environ file.
+        const program = join(dir, 'node');
+        copyFileSync(process.execPath, program);
+        chmodSync(program, 0o111);
+        const child = spawn(program, ['-e', 'setInterval(() => {}, 1000)'], {
+          env: { ...process.env, [SCALE_UP_DESCENDANT_ENV_KEY]: marker }, stdio: 'ignore',
+        });
+        children.push(child);
+        await vi.waitFor(() => expect(statSync(`/proc/${child.pid}/environ`).uid).not.toBe(process.getuid?.()), { timeout: 5_000 });
+
+        const result = inspectScaleUpDescendants(marker, testStartIdentity());
+        expect(result.status).toBe('unknown');
+        expect(result).toMatchObject({ pids: expect.arrayContaining([child.pid]) });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     },
   );
 

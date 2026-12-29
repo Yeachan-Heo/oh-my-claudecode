@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
 
@@ -59,10 +59,16 @@ export type ScaleUpDescendantState =
   | { status: 'alive'; pids: number[] }
   | { status: 'unknown'; reason: string; pids?: number[] };
 
+/**
+ * Whether the process runs under this user, also as the real user of a setuid program. The owner of the files in
+ * /proc/<pid> does not tell: they belong to root once a process has turned off core dumps.
+ */
 function linuxProcOwnedByCurrentUser(pid: number): boolean | null {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (uid === undefined) return null;
   try {
-    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-    return uid === undefined ? null : statSync(`/proc/${pid}`).uid === uid;
+    const uids = /^Uid:\s+(.+)$/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1];
+    return uids === undefined ? null : uids.trim().split(/\s+/).includes(String(uid));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === 'ENOENT' || code === 'ESRCH' ? false : null;
@@ -173,17 +179,6 @@ function scanScaleUpDescendants(
       if (linuxProcOwnedByCurrentUser(pid) === false) {
         unrelated.add(pid);
         continue;
-      }
-      // A non-dumpable process (for example a setuid/system daemon) has a root-owned
-      // environ file that cannot belong to a normal same-user Git/hook descendant.
-      try {
-        const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
-        if (uid !== undefined && statSync(`/proc/${pid}/environ`).uid !== uid) {
-          unrelated.add(pid);
-          continue;
-        }
-      } catch {
-        // Keep the unknown answer when ownership cannot be read.
       }
       unknown.push({ pid, reason: `proc_environ_unreadable:${pid}` });
       continue;

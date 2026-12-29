@@ -924,6 +924,8 @@ export async function startMergeOrchestrator(
       } else if (/^checkout: moving from \S+ to (.+)$/.exec(entry.message)?.[1] === workerBranch) {
         // Git records no finish for a rebase of a detached HEAD: checking out the worker branch afterwards left its result.
         for (const attempt of attempts) if (!attempt.finished) attempt.leftForWorker = true;
+        // `git checkout -B` moves the worker branch like a reset, but only this entry records it.
+        for (const attempt of attempts) attempt.resets.push({ to: entry.newSha, headsSince: [entry.newSha] });
       }
     }
     try {
@@ -933,8 +935,8 @@ export async function startMergeOrchestrator(
       for (let index = 0; index < attempts.length; index += 1) {
         const attempt = attempts[index]!;
         if (attempt.aborted) continue;
-        // Everything an attempt rewrote descends from its target. A reset to the attempt's start, or to
-        // a commit before it, discarded it only if HEAD never contained that target again: a later rebase
+        // Everything an attempt rewrote descends from its target. A reset of the worker branch to the attempt's
+        // start, or to a commit before it, discarded it only if HEAD never contained that target again: a later rebase
         // could have copied its commits under new names.
         const { resets, startedFrom, target } = attempt;
         if (resets.some((reset) => isAncestor(reset.to, startedFrom)
