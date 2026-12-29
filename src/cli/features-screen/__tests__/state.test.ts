@@ -1507,6 +1507,13 @@ describe('features screen: a bundle that is on only by hand, and not saved yet',
     expect(text).not.toContain('Take back');
   });
 
+  it('"Turn the bundle off" is offered when an add-on that the files hold on is on, though no core or part is', () => {
+    const model = patchedModel({ 'content-rules': { state: 'on', source: 'settings' } });
+    const driver = cursorToBundle(new Driver(model, NORMAL, BUNDLE_CATALOG), 'checks-all').press('enter', 'down', ' ', 'down', ' ', 'a');
+    expect(viewName(driver)).toBe('menu');
+    expect(flat(driver.text())).toContain('Turn the bundle off');
+  });
+
   it('still says the bundle is on when the files hold it on, and offers the rest', () => {
     const driver = cursorToBundle(bundleDriver(), 'solo-one', 'area').press(' ');
     expect(flat(driver.text())).toContain('This bundle is on.');
@@ -1711,12 +1718,70 @@ describe('features screen: a switch that another place decides', () => {
     expect(flat(driver.wholeText())).toContain('Chat core: The shell sets it; change it there.');
   });
 
-  it('a waiting change whose switch another place decides after the model is read again is dropped, and the line says so', () => {
-    const driver = new Driver(fixtureModel(), NORMAL, BUNDLE_CATALOG).find('chat-ledger').press(' ');
-    expect(pendingKeys(driver)).toEqual(['feature:chat-ledger']);
-    driver.state = { ...driver.state, model: patchedModel({ 'chat-ledger': { held: 'The shell sets it; change it there.' } }) };
-    driver.press('down');
+  it('a switch that the shell and settings.json set to the same value takes the change, and says the shell may win', () => {
+    const config = mkdtempSync(join(tmpdir(), 'omc-features-screen-config-'));
+    const saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = config;
+    try {
+      writeFileSync(join(config, 'settings.json'), JSON.stringify({ env: { OMC_TASK_LIST: '1' } }));
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: home, CLAUDE_CONFIG_DIR: config, OMC_TASK_LIST: '1' }, home, cwd: home });
+      const driver = new Driver(model, NORMAL).find('task-list').press(' ', 's');
+      expect(viewName(driver)).toBe('confirm');
+      expect(flat(driver.wholeText())).toContain('If your shell profile exports this value, it wins over what is saved here.');
+      expect(pendingKeys(driver)).toEqual(['feature:task-list']);
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = saved;
+      rmSync(config, { recursive: true, force: true });
+    }
+  });
+
+  it('a manual switch that the project file holds names the instruction for it, not an omc command that cannot write it', () => {
+    const project = mkdtempSync(join(tmpdir(), 'omc-features-screen-manual-'));
+    try {
+      mkdirSync(join(project, '.claude'));
+      writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_BASH_INTERCEPT: 'cat' } }));
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: project, CLAUDE_CONFIG_DIR: join(project, 'user-claude') }, home: project, cwd: project });
+      const driver = new Driver(model, NORMAL).find('bash-intercept').press(' ');
+      expect(pendingKeys(driver)).toEqual([]);
+      expect(driver.state.message).toContain('.claude/settings.json sets it; change it there.');
+      expect(driver.state.message).toContain('Set OMC_BASH_INTERCEPT to a comma list of rules');
+      expect(driver.state.message).not.toContain('omc features');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('a security switch that the shell forces on by OMC_SECURITY=strict takes no change, and names OMC_SECURITY', () => {
+    const driver = new Driver(panelWith({ OMC_SECURITY: 'strict' }), NORMAL).find('security-restrict-tool-paths').press(' ');
     expect(pendingKeys(driver)).toEqual([]);
-    expect(driver.state.message).toBe('The waiting change of Chat ledger was dropped: The shell sets it; change it there.');
+    expect(driver.state.message).toBe('OMC_SECURITY=strict in the shell forces this on; change OMC_SECURITY there. A change here would do nothing.');
+  });
+
+  it('a security switch that a project file forces on by OMC_SECURITY=strict takes no change, and no omc command is offered for it', () => {
+    const project = mkdtempSync(join(tmpdir(), 'omc-features-screen-strict-'));
+    try {
+      mkdirSync(join(project, '.claude'));
+      writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: project, CLAUDE_CONFIG_DIR: join(project, 'user-claude') }, home: project, cwd: project });
+      const driver = new Driver(model, NORMAL).find('security-restrict-tool-paths').press(' ');
+      expect(pendingKeys(driver)).toEqual([]);
+      expect(driver.state.message).toBe('OMC_SECURITY=strict in .claude/settings.json forces this on; change OMC_SECURITY there. A change here would do nothing.');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('a route that another route holds on names who holds it, when the choice refuses the change', () => {
+    const model = patchedModel({
+      'pr-flow': { state: 'on', source: 'shell', held: 'The shell sets it; change it there.' },
+      'auto-merge': { state: 'off', source: 'default' },
+    });
+    const rival = model.features.find((feature) => feature.id === 'pr-flow')?.title;
+    const driver = cursorToBundle(new Driver(model, NORMAL, BUNDLE_CATALOG), 'solo-one', 'area').press('enter');
+    for (let step = 0; step < 40 && !driver.lines().some((line) => line.startsWith(' › ') && /auto[- ]merge/i.test(line)); step += 1) driver.press('down');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(driver.state.message).toBe(`Turn off ${rival} first; only one of these can be on. The shell sets it; change it there.`);
   });
 });

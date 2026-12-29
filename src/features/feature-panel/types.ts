@@ -247,6 +247,8 @@ export interface SwitchView {
   offByUser: boolean;
   /** A ready sentence: another place decides the state, and the sentence names it. */
   held?: string;
+  /** True when OMC_SECURITY=strict forces the switch on, wherever strict is set: `held` names it, and the screen does not change it. */
+  forcedByStrict?: true;
   /** True when the shell value of this session was dropped because it differs from settings.json (see loadBundlePanelWith). */
   oldInSession?: true;
   /** Set when another place still turns the feature on once its own variable is gone. */

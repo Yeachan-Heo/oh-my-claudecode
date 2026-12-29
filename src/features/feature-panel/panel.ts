@@ -753,6 +753,10 @@ function offByUserOf(sw: Switch, ctx: Ctx): boolean {
 
 /** The ready sentence that another place decides the state of the switch, or undefined when none does. Read in the order of FeatureView.held. */
 function heldOf(sw: Switch, ctx: Ctx): string | undefined {
+  if (sw.kind === 'config') {
+    const forced = strictForcing(sw, ctx);
+    if (forced !== undefined) return `OMC_SECURITY=strict in ${placeOf(forced)} forces this on; change OMC_SECURITY there.`;
+  }
   if (sw.kind === 'list') {
     const disabled = ctx.layers.lookup('OMC_DISABLE_TOOLS');
     if (disabled !== undefined && listedIn('OMC_DISABLE_TOOLS', sw.item, disabled.value)) {
@@ -778,6 +782,7 @@ function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effe
     canReset: sw.kind !== 'command',
     offByUser: offByUserOf(sw, ctx),
     ...(held === undefined ? {} : { held }),
+    ...(sw.kind === 'config' && strictForcing(sw, ctx) !== undefined ? { forcedByStrict: true as const } : {}),
   };
   if (resolved.state === 'custom' || !storedCustom(sw, view, ctx.layers)) return view;
   // A list in settings.json that is not text is never replaced from here: howTo says so, and the screen names it instead of asking.
