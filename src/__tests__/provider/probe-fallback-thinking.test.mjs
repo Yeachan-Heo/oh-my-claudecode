@@ -1,6 +1,6 @@
 /* global Buffer, process */
 // Owner probe of the fallback route with thinking blocks (scripts/provider/probe-fallback-thinking.cjs). Every provider is a local
-// stand-in on 127.0.0.1: nothing reaches a real provider, and the key is a placeholder that must never be printed.
+// stand-in on 127.0.0.1: nothing reaches a real provider, and the keys are placeholders that must never be printed.
 import { describe, expect, it } from 'vitest';
 import { writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -11,9 +11,13 @@ import { PLACEHOLDER_KEY, fakeKeyFile, makeTmp } from './_helpers.mjs';
 const require = createRequire(import.meta.url);
 const { main } = require('../../../scripts/provider/probe-fallback-thinking.cjs');
 
+const FIRST_KEY = 'FIRST-KEY-0123456789';
+const SECOND_KEY = 'SECOND-KEY-0123456789';
+
 // A Messages stand-in. The kind of a request follows its history: one user message asks for the thinking answer, a thinking block in
-// the history is the replay, and a history without one is the control. Each kind answers with the status given in `answers`;
-// every error answer carries `errorType` and a message that must never be printed.
+// the history is the replay, and a history without one is the control. An answer per kind is a status code, 'drop' (the connection is
+// closed before any answer) or 'garbage' (a 200 whose body is no Messages answer). Error answers carry `errorType` and a message that
+// must never be printed.
 async function fakeMessages(answers = {}) {
   const requests = [];
   const server = createServer((req, res) => {
@@ -30,9 +34,18 @@ async function fakeMessages(answers = {}) {
       const hasThinking = body.messages.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking'));
       const kind = body.messages.length === 1 ? 'source' : hasThinking ? 'replay' : 'control';
       requests.push({ url: req.url, authorization: req.headers.authorization ?? null, body, kind });
-      const status = answers[kind] ?? 200;
+      const answer = answers[kind] ?? 200;
+      if (answer === 'drop') {
+        req.socket.destroy();
+        return;
+      }
+      if (answer === 'garbage') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end('<html>not a Messages answer</html>');
+        return;
+      }
       let json;
-      if (status !== 200) {
+      if (answer !== 200) {
         json = { type: 'error', error: { type: answers.errorType ?? 'invalid_request_error', message: 'upstream text that must not be printed' } };
       } else if (kind === 'source') {
         json = {
@@ -43,7 +56,7 @@ async function fakeMessages(answers = {}) {
       } else {
         json = { type: 'message', content: [{ type: 'text', text: 'OK' }], usage: { input_tokens: 30, output_tokens: 2 } };
       }
-      res.writeHead(status, { 'content-type': 'application/json' });
+      res.writeHead(answer, { 'content-type': 'application/json' });
       res.end(JSON.stringify(json));
     });
   });
@@ -71,7 +84,8 @@ function profileOf(baseUrl, keyFile, id, stateDir, extra = {}) {
 }
 
 // Runs main() on a profiles file with `main` and its fallback `fallback`, each on its own stand-in. `args` follow --profile main.
-async function withPair({ mainAnswers, fallbackAnswers, fallbackWireApi, noFallback, args = [] }, check) {
+// twoAccounts gives main two accounts (first, then second); without it main has the single placeholder key.
+async function withPair({ mainAnswers = {}, fallbackAnswers = {}, fallbackWireApi, noFallback, twoAccounts, args = [] }, check) {
   const tmp = makeTmp('probe-fallback-thinking-test-');
   const mainServer = await fakeMessages(mainAnswers);
   const fallbackServer = await fakeMessages(fallbackAnswers);
@@ -84,6 +98,13 @@ async function withPair({ mainAnswers, fallbackAnswers, fallbackWireApi, noFallb
     const mainProfile = profileOf(mainServer.url, keyFile, 'acme-large', join(tmp.dir, 'state-main'), {
       accountPool: noFallback ? { enabled: true } : { enabled: true, fallbackProfile: 'fallback' },
     });
+    if (twoAccounts) {
+      delete mainProfile.apiKey;
+      mainProfile.accounts = [
+        { id: 'first', label: 'first', type: 'api-key', key: { file: fakeKeyFile(join(tmp.dir, 'first'), FIRST_KEY) } },
+        { id: 'second', label: 'second', type: 'api-key', key: { file: fakeKeyFile(join(tmp.dir, 'second'), SECOND_KEY) } },
+      ];
+    }
     const file = join(tmp.dir, 'providers.jsonc');
     const profiles = { main: mainProfile, fallback: fallbackProfile };
     writeFileSync(file, `${JSON.stringify({ defaultProfile: 'main', profiles }, null, 2)}\n`, { mode: 0o600 });
@@ -99,6 +120,8 @@ async function withPair({ mainAnswers, fallbackAnswers, fallbackWireApi, noFallb
   }
 }
 
+// The same answers from both stand-ins, so that both directions see them.
+const bothSides = (answers) => ({ mainAnswers: answers, fallbackAnswers: answers });
 const sent = (...servers) => servers.reduce((total, server) => total + server.requests.length, 0);
 
 describe('probe-fallback-thinking.cjs', () => {
@@ -136,12 +159,69 @@ describe('probe-fallback-thinking.cjs', () => {
     });
   });
 
-  it('a 400 on the replay with the control answered is refused, and only the error type is printed', async () => {
-    await withPair({ mainAnswers: { replay: 400 }, fallbackAnswers: { replay: 400 }, args: ['--yes'] }, ({ code, out }) => {
+  it('uses the first account of a profile and prints neither key', async () => {
+    await withPair({ twoAccounts: true, args: ['--yes'] }, ({ out, mainServer }) => {
+      expect(mainServer.requests.length).not.toBe(0);
+      for (const request of mainServer.requests) expect(request.authorization).toBe(`Bearer ${FIRST_KEY}`);
+      expect(out).not.toContain(FIRST_KEY);
+      expect(out).not.toContain(SECOND_KEY);
+    });
+  });
+
+  it('a 400 invalid_request_error on the replay with the control answered is refused, and only the error type is printed', async () => {
+    await withPair({ ...bothSides({ replay: 400 }), args: ['--yes'] }, ({ code, out }) => {
       expect(code).toBe(0);
       expect(out).toContain('main -> fallback: refused (replay http 400 invalid_request_error; control answered)');
       expect(out).toContain('fallback -> main: refused (replay http 400 invalid_request_error; control answered)');
       expect(out).not.toContain('upstream text that must not be printed');
+    });
+  });
+
+  it('a 422 invalid_request_error on the replay with the control answered is refused', async () => {
+    await withPair({ ...bothSides({ replay: 422 }), args: ['--yes'] }, ({ out }) => {
+      expect(out).toContain('main -> fallback: refused (replay http 422 invalid_request_error; control answered)');
+    });
+  });
+
+  it('a replay answer other than 400 or 422 is inconclusive with its reason, never refused', async () => {
+    const cases = [
+      { status: 401, type: 'authentication_error' },
+      { status: 403, type: 'permission_error' },
+      { status: 404, type: 'not_found_error' },
+      { status: 408, type: 'timeout_error' },
+      { status: 429, type: 'rate_limit_error' },
+      { status: 500, type: 'api_error' },
+      { status: 529, type: 'overloaded_error' },
+      { status: 400, type: 'api_error' },
+    ];
+    for (const { status, type } of cases) {
+      await withPair({ ...bothSides({ replay: status, errorType: type }), args: ['--yes'] }, ({ out }) => {
+        expect(out).toContain(`main -> fallback: inconclusive (replay: http ${status} ${type}; control answered)`);
+        expect(out).toContain(`fallback -> main: inconclusive (replay: http ${status} ${type}; control answered)`);
+        expect(out).not.toContain('refused');
+      });
+    }
+  });
+
+  it('a replay answered 529 is inconclusive, not refused', async () => {
+    await withPair({ ...bothSides({ replay: 529, errorType: 'overloaded_error' }), args: ['--yes'] }, ({ out }) => {
+      expect(out).toContain('main -> fallback: inconclusive (replay: http 529 overloaded_error; control answered)');
+      expect(out).not.toContain('refused');
+    });
+  });
+
+  it('a replay whose connection is dropped is inconclusive, not refused', async () => {
+    await withPair({ ...bothSides({ replay: 'drop' }), args: ['--yes'] }, ({ out }) => {
+      expect(out).toContain('main -> fallback: inconclusive (replay: no answer (transport error or timeout); control answered)');
+      expect(out).toContain('fallback -> main: inconclusive (replay: no answer (transport error or timeout); control answered)');
+      expect(out).not.toContain('refused');
+    });
+  });
+
+  it('a replay with an unreadable 200 answer is inconclusive, not refused', async () => {
+    await withPair({ ...bothSides({ replay: 'garbage' }), args: ['--yes'] }, ({ out }) => {
+      expect(out).toContain('main -> fallback: inconclusive (replay: http 200, the answer is not a Messages answer; control answered)');
+      expect(out).not.toContain('refused');
     });
   });
 
@@ -191,6 +271,18 @@ describe('probe-fallback-thinking.cjs', () => {
         expect(err).toContain('--limit expects a whole number from 1 to 6');
         expect(sent(mainServer, fallbackServer)).toBe(0);
       });
+    }
+  });
+
+  it('--help prints the usage and the first-account rule, and sends nothing', async () => {
+    for (const flag of ['--help', '-h']) {
+      const out = [];
+      const err = [];
+      const code = await main([flag], {}, (line) => out.push(line), (line) => err.push(line));
+      expect(code).toBe(0);
+      expect(err).toEqual([]);
+      expect(out.join('\n')).toContain('usage: probe-fallback-thinking.cjs');
+      expect(out.join('\n')).toContain('the first account of each profile is used');
     }
   });
 });

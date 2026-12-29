@@ -4,17 +4,19 @@
 // history with a thinking block to the fallback profile (lib/fallback-route.cjs, hasThinkingBlock). This probe asks the two
 // providers whether they take such a history. It calls the named profile and its fallbackProfile directly, not through the gateway.
 //
-// Usage: node scripts/provider/probe-fallback-thinking.cjs --profile NAME [--yes] [--limit N]
+// Usage: node scripts/provider/probe-fallback-thinking.cjs --profile NAME [--yes] [--limit N] [--help]
 //   Without --yes it prints the planned calls and the hosts, reads no key and sends nothing.
 //   With --yes it sends the calls in order, prints the usage of each one, and then one verdict per direction:
 //     accepted      the replay (history with the thinking block) is answered 2xx and so is the control
-//     refused       the replay is answered with an error and the control is answered 2xx
-//     inconclusive  a call failed or was not sent (--limit), or the control failed, so the replay answer cannot be read
+//     refused       the replay is answered 400 or 422 with error type invalid_request_error, and the control is answered 2xx
+//     inconclusive  anything else: no answer, a dropped connection, 401, 403, 404, 408, 429, 5xx or 529, an unreadable 2xx,
+//                   a 400 or 422 of another error type, a call not sent (--limit), or a failed control; the line gives the reason
 //   A direction has three calls: one asks its source profile for an answer with a signed thinking block; one replays that history
 //   to the other profile with the model of the same tier; one replays it without the thinking blocks (the control).
 //   Six calls at most. --limit N (1 to 6, default 6) caps the calls sent. Translated profiles (wireApi other than anthropic) are refused.
+//   The key is the first account's key of each profile (readKey reads the first account; this probe cannot pick another one).
 //   Keys and headers are never printed; an error prints the HTTP status and the error type only.
-// Exit 0 when the probe ran and printed its verdicts, 2 on a bad argument or a profile that cannot be probed.
+// Exit 0 when the probe ran and printed its verdicts (or --help), 2 on a bad argument or a profile that cannot be probed.
 
 const { loadProfile, isKeyless, translatesModels } = require('./lib/profile.cjs');
 const { readKey } = require('./lib/settings.cjs');
@@ -36,20 +38,34 @@ const DIRECTIONS = Object.freeze([
   Object.freeze({ from: 'main', to: 'fallback' }),
   Object.freeze({ from: 'fallback', to: 'main' }),
 ]);
+// Only a replay the provider refused as malformed is a refusal of the history; every other failure says nothing about it.
+const REFUSAL_STATUS = Object.freeze([400, 422]);
+const REFUSAL_TYPE = 'invalid_request_error';
 // The variables that belong to the gateway's own profile; dropped for the fallback profile as provider-proxy.mjs fallbackEnvOf does.
 const GATEWAY_ONLY_ENV = ['OMC_PROVIDER_STATE_DIR', 'OMC_PROVIDER_API_KEY_FILE', 'OMC_PROVIDER_BASE_URL', 'OMC_PROVIDER_ROUTER'];
 const THINKING_TYPES = ['thinking', 'redacted_thinking'];
 const USAGE_FIELDS = ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens'];
 const SAFE_ERROR_TYPE = /^[a-z_]{1,64}$/;
-const USAGE = 'usage: probe-fallback-thinking.cjs --profile NAME [--yes] [--limit N]';
+const USAGE = 'usage: probe-fallback-thinking.cjs --profile NAME [--yes] [--limit N] [--help]';
+const HELP = [
+  USAGE,
+  '',
+  'Sends to the main profile NAME and to its accountPool.fallbackProfile, to see whether each takes a history with a thinking block',
+  'from the other one.',
+  'Without --yes: prints the planned calls and the two hosts; reads no key; sends nothing.',
+  'With --yes: sends at most six calls (--limit N, 1 to 6, default 6), prints the usage of each, then accepted, refused or inconclusive per direction.',
+  'Key: the first account of each profile is used (readKey reads the first account; there is no --account option).',
+].join('\n');
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 function parseArgs(argv) {
-  const args = { profile: null, yes: false, limit: MAX_CALLS };
+  const args = { profile: null, yes: false, limit: MAX_CALLS, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--yes') {
+    if (arg === '--help' || arg === '-h') {
+      args.help = true;
+    } else if (arg === '--yes') {
       args.yes = true;
     } else if (arg === '--profile' && argv[i + 1] !== undefined) {
       args.profile = argv[i + 1];
@@ -63,6 +79,7 @@ function parseArgs(argv) {
       return { error: `unknown or incomplete argument: ${arg}\n${USAGE}` };
     }
   }
+  if (args.help) return args;
   return args.profile ? args : { error: USAGE };
 }
 
@@ -121,9 +138,15 @@ function usageLine(usage) {
   return counts.length > 0 ? counts.join(' ') : 'no usage counts in the answer';
 }
 
-// One Messages call to a side. Returns { sent, ok, content } or { sent, ok: false, error } with the error text that is printed.
+// Prints a failed call and returns its result. `extra` carries the status and the error type of a provider error answer.
+function failed(out, label, error, extra = {}) {
+  out(`${label}: ${error}`);
+  return { ok: false, status: null, type: null, error, ...extra };
+}
+
+// One Messages call to a side. Returns { ok: true, content } for a readable 2xx answer, otherwise the failed result of `failed`.
 async function send(out, label, side, model, messages, budget) {
-  if (budget.left <= 0) return { sent: false, ok: false, error: 'not sent: --limit reached' };
+  if (budget.left <= 0) return { ok: false, status: null, type: null, error: 'not sent: --limit reached' };
   budget.left -= 1;
   const { profile, key } = side;
   const headers = {
@@ -145,13 +168,11 @@ async function send(out, label, side, model, messages, budget) {
     });
     text = await response.text();
   } catch {
-    out(`${label}: no answer (transport error or timeout)`);
-    return { sent: true, ok: false, error: 'no answer' };
+    return failed(out, label, 'no answer (transport error or timeout)');
   }
   if (!response.ok) {
-    const error = `http ${response.status} ${errorTypeOf(text)}`;
-    out(`${label}: ${error}`);
-    return { sent: true, ok: false, error };
+    const type = errorTypeOf(text);
+    return failed(out, label, `http ${response.status} ${type}`, { status: response.status, type });
   }
   let json = null;
   try {
@@ -160,11 +181,10 @@ async function send(out, label, side, model, messages, budget) {
     json = null;
   }
   if (!isPlain(json) || !Array.isArray(json.content)) {
-    out(`${label}: http ${response.status}, the answer is not a Messages answer`);
-    return { sent: true, ok: false, error: 'unreadable answer' };
+    return failed(out, label, `http ${response.status}, the answer is not a Messages answer`);
   }
   out(`${label}: http ${response.status}, ${usageLine(json.usage)}`);
-  return { sent: true, ok: true, content: json.content };
+  return { ok: true, content: json.content };
 }
 
 // Runs one direction and returns its verdict line.
@@ -185,8 +205,11 @@ async function probeDirection(out, dir, sides, budget) {
   const replay = await send(out, `${label}, replay`, target, targetModel, history, budget);
   const control = await send(out, `${label}, control`, target, targetModel, withoutThinking(history), budget);
   if (!control.ok) return `${label}: inconclusive (control: ${control.error}; replay: ${replay.ok ? 'answered' : replay.error})`;
-  if (!replay.ok) return `${label}: refused (replay ${replay.error}; control answered)`;
-  return `${label}: accepted (control answered)`;
+  if (replay.ok) return `${label}: accepted (control answered)`;
+  if (REFUSAL_STATUS.includes(replay.status) && replay.type === REFUSAL_TYPE) {
+    return `${label}: refused (replay http ${replay.status} ${replay.type}; control answered)`;
+  }
+  return `${label}: inconclusive (replay: ${replay.error}; control answered)`;
 }
 
 async function main(argv, env = process.env, out = (line) => console.log(line), err = (line) => console.error(line)) {
@@ -194,6 +217,10 @@ async function main(argv, env = process.env, out = (line) => console.log(line), 
   if (args.error) {
     err(args.error);
     return 2;
+  }
+  if (args.help) {
+    out(HELP);
+    return 0;
   }
   let pair;
   try {
