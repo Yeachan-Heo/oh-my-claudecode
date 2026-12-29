@@ -34,23 +34,40 @@ function readMailboxMessages(jsonPath) {
   }
   const legacy = `${jsonPath.slice(0, -".json".length)}.jsonl`;
   if (existsSync(legacy)) {
+    const byMessageId = new Map();
+    const withoutId = [];
     for (const line of readFileSync(legacy, "utf8").split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
-        messages.push(JSON.parse(trimmed));
+        const parsed = JSON.parse(trimmed);
+        const id = parsed && typeof parsed === "object" ? field(parsed, "message_id", "id") : "";
+        if (id) byMessageId.set(id, parsed);
+        else withoutId.push(parsed);
       } catch {
         // a malformed legacy row is skipped, as in mailbox-outstanding.ts
       }
     }
+    messages.push(...byMessageId.values(), ...withoutId);
   }
   return messages;
 }
 
-/** The first of the alias fields that is set, as a trimmed string ("" when it is not a string). */
+/** The first of the alias fields that is a non-empty string, trimmed ("" when none is set). */
 function field(message, ...names) {
-  const name = names.find((candidate) => message[candidate] !== undefined && message[candidate] !== null);
-  return name === undefined || typeof message[name] !== "string" ? "" : message[name].trim();
+  for (const candidate of names) {
+    const value = message[candidate];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return "";
+}
+
+/** Whether a mailbox message is already delivered, mirroring isUndelivered in src/team/mailbox-outstanding.ts. */
+function isDelivered(message) {
+  if (message.delivered === true) return true;
+  return [message.delivered_at, message.deliveredAt, message.delivered].some(
+    (value) => typeof value === "string" && value.trim() !== "",
+  );
 }
 
 /** Names of the teams whose manifest makes this session the leader. */
@@ -74,8 +91,7 @@ export function stalledWaiters(omcRoot, sessionId, now = Date.now()) {
     for (const message of messages) {
       if (!message || typeof message !== "object") continue;
       if (field(message, "to_worker", "to") !== LEADER_WORKER) continue;
-      const delivered = field(message, "delivered_at", "deliveredAt", "delivered");
-      if (delivered !== "") continue;
+      if (isDelivered(message)) continue;
       const from = field(message, "from_worker", "from");
       if (!from) continue;
       const created = Date.parse(message.created_at);
