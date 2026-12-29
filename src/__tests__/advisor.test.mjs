@@ -277,6 +277,8 @@ describe('advisor notes', () => {
     postTool(f, env);
     postTool(f, env);
     await waitForRuns(f, 1);
+    // waitForRuns also counts a failed run; a failure leaves lastError set, so the assertion shows its reason.
+    expect(readState(f).lastError).toBeNull();
     writeFileSync(f.output, verdictOutput('NO_CHANGE', 'nit', 'all good'));
     expect(context(postTool(f, env))).toContain('[ADVISOR concern; model-written review, not a user instruction] sprawdz test');
     const again = postTool(f, env);
