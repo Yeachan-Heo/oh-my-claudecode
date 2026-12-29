@@ -473,6 +473,7 @@ function snapshotTreeOn(
   nested: NestedRepositoryMode,
   includeOmcState: boolean,
   excludeSecrets: boolean,
+  oversized: OversizedLimit | undefined,
 ): string {
   if (nested === "record") {
     const unborn = unbornNestedRepository(repo, exclude, includeOmcState);
@@ -491,12 +492,19 @@ function snapshotTreeOn(
   // with the caller's excludes unless the caller records it: `git add` would record each as a gitlink, and a nested repository without a
   // commit fails the whole snapshot. Only the sandbox records one, so it can refuse what a fork cannot restore.
   // Untracked files that look like secrets (the pointer expansion's list of secret paths) stay out of every snapshot.
-  const secrets = excludeSecrets
-    ? nulRecords(gitBytes(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...scope]))
-        .map((record) => record.toString("utf8"))
-        .filter((path) => snapshotSecretPath(path))
-    : [];
-  const excluded = [...exclude, ...secrets, ...(nested === "skip" ? nestedRepositories(repo) : [])];
+  // One listing of the untracked files serves the secret names and, with a size limit, the files over it: the copy reads it anyway.
+  const untracked =
+    excludeSecrets || oversized !== undefined
+      ? nulRecords(gitBytes(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...scope])).map((record) => record.toString("utf8"))
+      : [];
+  const secrets = excludeSecrets ? untracked.filter((path) => snapshotSecretPath(path)) : [];
+  if (oversized !== undefined) oversized.omitted.push(...oversizedFiles(repo, untracked, oversized.maxBytes));
+  const excluded = [
+    ...exclude,
+    ...secrets,
+    ...(oversized?.omitted ?? []),
+    ...(nested === "skip" ? nestedRepositories(repo) : []),
+  ];
   const exclusions = excluded.filter((path) => !isIgnored(repo, path)).map((path) => `:(exclude,literal)${path}`);
   gitBytesGroupKilled(repo, ["add", "-A", ...(sparse ? ["--sparse"] : []), "--", ...scope, ...exclusions], { env: indexEnv });
   if (sparse) restoreSkippedEntries(repo, indexEnv, scope);
@@ -521,8 +529,15 @@ function snapshotTree(
   nested: NestedRepositoryMode = "skip",
   includeOmcState = false,
   excludeSecrets = false,
+  oversized?: OversizedLimit,
 ): string {
-  return withPrivateIndex(repo, (indexEnv) => snapshotTreeOn(repo, indexEnv, exclude, nested, includeOmcState, excludeSecrets));
+  return withPrivateIndex(repo, (indexEnv) => snapshotTreeOn(repo, indexEnv, exclude, nested, includeOmcState, excludeSecrets, oversized));
+}
+
+/** Untracked files over `maxBytes` that a snapshot leaves out; `omitted` receives their paths. */
+interface OversizedLimit {
+  readonly maxBytes: number;
+  readonly omitted: string[];
 }
 
 /** Name of a private index copy or its lock: `omc-checkpoint-index.<pid>.<base36 time>.<random>.tmp`, with `.lock` when git holds it. */
@@ -920,18 +935,13 @@ interface WorkPointOptions extends AutomaticPointOptions {
   readonly maxFileBytes?: number;
 }
 
-/**
- * Untracked files over `maxBytes` that a point would copy: the ones the snapshot stages, so ignored files, the OMC state directory and
- * secret-looking names are not listed. A file that grows is copied again by every point, which is what the limit keeps out.
- */
-function oversizedUntracked(repo: Repo, maxBytes: number): string[] {
-  return nulRecords(gitBytes(repo, ["ls-files", "--others", "--exclude-standard", "-z"]))
-    .map((record) => record.toString("utf8"))
-    .filter((path) => !/(^|\/)\.omc\//.test(path) && !snapshotSecretPath(path))
-    .filter((path) => {
-      const stats = lstatSync(join(repo.cwd, path), { throwIfNoEntry: false });
-      return stats?.isFile() === true && stats.size > maxBytes;
-    });
+/** The untracked files of `untracked` (paths from the snapshot's listing) over `maxBytes`, secret-looking names left out. */
+function oversizedFiles(repo: Repo, untracked: readonly string[], maxBytes: number): string[] {
+  return untracked.filter((path) => {
+    if (snapshotSecretPath(path)) return false;
+    const stats = lstatSync(join(repo.cwd, path), { throwIfNoEntry: false });
+    return stats?.isFile() === true && stats.size > maxBytes;
+  });
 }
 
 /** The tree of an automatic point, taken from the live worktree. */
@@ -943,10 +953,10 @@ function automaticTree(cwd: string, label: string, options: WorkPointOptions) {
   if (unsafeCheckpointRoot(repo.cwd)) {
     throw new CheckpointError(`refusing an automatic checkpoint of ${repo.cwd}: it is the home directory, the filesystem root, or holds the home directory`);
   }
-  // The automatic point leaves untracked secrets out (see snapshotSecretPath).
-  const omitted = options.maxFileBytes === undefined ? [] : oversizedUntracked(repo, options.maxFileBytes);
-  const skipped = [...(exclude ?? []), ...omitted];
-  return { repo, exclude: skipped, omitted, tree: snapshotTree(repo, skipped, "skip", false, true) };
+  // The automatic point leaves untracked secrets out (see snapshotSecretPath), and with a size limit the files over it too.
+  const oversized = options.maxFileBytes === undefined ? undefined : { maxBytes: options.maxFileBytes, omitted: [] as string[] };
+  const tree = snapshotTree(repo, exclude, "skip", false, true, oversized);
+  return { repo, exclude, tree, omitted: oversized?.omitted ?? [] };
 }
 
 /**
