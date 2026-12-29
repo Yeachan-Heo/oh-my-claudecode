@@ -348,9 +348,9 @@ function isIgnored(repo: Repo, path: string): boolean {
 }
 
 /** Resolve the enclosing repository toplevel; throws outside git. */
-function repoToplevel(cwd: string): string {
+function repoToplevel(cwd: string, deadline?: number): string {
   // LC_ALL=C: the not-a-repository check of resolveRepo matches git's English message.
-  const toplevel = git({ ...plainRepo(cwd), env: { ...process.env, LC_ALL: "C" } }, ["rev-parse", "--show-toplevel"]);
+  const toplevel = git({ ...plainRepo(cwd), env: { ...process.env, LC_ALL: "C" }, deadline }, ["rev-parse", "--show-toplevel"]);
   if (!toplevel) {
     throw new CheckpointError("not inside a git repository");
   }
@@ -371,9 +371,16 @@ function shadowRepo(cwd: string, deadline?: number): Repo {
   const gitDir = join(getGlobalOmcStateRoot(), "checkpoints", `${createHash("sha256").update(worktree).digest("hex").slice(0, 32)}.git`);
   if (!existsSync(join(gitDir, "HEAD"))) {
     mkdirSync(dirname(gitDir), { recursive: true });
-    git(plainRepo(worktree), ["init", "--bare", "-q", gitDir]);
-    git(plainRepo(worktree), ["--git-dir", gitDir, "config", "core.bare", "false"]);
-    writeFileSync(join(gitDir, "info", "exclude"), ".git/\nnode_modules/\n.omc/\n");
+    const outside = { ...plainRepo(worktree), deadline };
+    try {
+      git(outside, ["init", "--bare", "-q", gitDir]);
+      git(outside, ["--git-dir", gitDir, "config", "core.bare", "false"]);
+      writeFileSync(join(gitDir, "info", "exclude"), ".git/\nnode_modules/\n.omc/\n");
+    } catch (error) {
+      // Half-made, it would pass the test above from now on, without its exclude file.
+      rmSync(gitDir, { recursive: true, force: true });
+      throw error;
+    }
   }
   return {
     cwd: worktree,
@@ -386,7 +393,7 @@ function shadowRepo(cwd: string, deadline?: number): Repo {
 /** The git context of a directory: its repository, or the shadow repository when the caller allows one. */
 function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): Repo {
   try {
-    return { ...plainRepo(repoToplevel(cwd)), deadline };
+    return { ...plainRepo(repoToplevel(cwd, deadline)), deadline };
   } catch (error) {
     // Only a directory outside git gets the shadow repository; any other git failure stays an error.
     const outsideGit = error instanceof CheckpointError && /not (a|inside a) git repository/.test(error.message);
@@ -1050,8 +1057,9 @@ export function isWorktreeDirty(cwd: string, options: { shadowFallback?: boolean
  * The local clean and process filters of the repository (`filter.<name>.clean` or `.process`). A snapshot runs them through
  * `git add`, so the automatic checkpoints of a repository that configures one are not taken.
  */
-export function snapshotFilters(cwd: string, options: { shadowFallback?: boolean } = {}): string[] {
-  const repo = resolveRepo(cwd, options.shadowFallback === true);
+export function snapshotFilters(cwd: string, options: AutomaticPointOptions = {}): string[] {
+  const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+  const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
   // --includes follows include.path. With --show-scope each value is preceded by its scope, both NUL-terminated.
   const fields = nulRecords(
     gitBytes(repo, ["config", "--includes", "--show-scope", "-z", "--name-only", "--get-regexp", "^filter\\..+\\.(clean|process)$"], { noMatchStatus: 1 }),

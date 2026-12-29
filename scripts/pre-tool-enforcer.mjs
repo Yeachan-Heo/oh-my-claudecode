@@ -5215,11 +5215,13 @@ async function main() {
     // Automatic checkpoints (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and first-write turn saves (OMC_AUTO_COMMIT=1). Only calls that
     // pass the checks above reach this point. Fail-open: the tool runs whatever happens here.
     const { autoCheckpointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
-    if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1') {
+    // A program tool can name another directory than the session's, so with OMC_PRESERVE_DIRTY saveWork makes that test itself.
+    if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1' || ['1', 'require'].includes(process.env.OMC_PRESERVE_DIRTY)) {
       try {
         const { onPreTool, saveWork } = await import('./lib/auto-checkpoint.mjs');
         const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
-        const call = { sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: (data.tool_input || data.toolInput || {}).command, cwd: directory, stateDir };
+        const input = data.tool_input || data.toolInput || {};
+        const call = { sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: input.command, input, cwd: directory, stateDir };
         checkpointNotice = await saveWork(call) ?? '';
         const notice = await onPreTool(call);
         if (notice) checkpointNotice ||= notice;
