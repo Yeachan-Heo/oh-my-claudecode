@@ -518,6 +518,28 @@ describe('auto-merge leader path settings', () => {
     },
   );
 
+  it.skipIf(!sshSigningAvailable).each([
+    '-S.git/merge-key',
+    '--gpg-sign=.git/merge-key',
+    '--gpg=.git/merge-key',
+    '--no-edit "--gpg-sign=.git/merge key"',
+  ])('signs the merge commit with the leader key file of the merge option %s', async (mergeOptions) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    createKey(repoRoot, mergeOptions.includes('merge key') ? 'merge key' : 'merge-key');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'gpg.format', 'ssh');
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, mergeOptions);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'cat-file', 'commit', 'HEAD')).toContain('BEGIN SSH SIGNATURE');
+  });
+
   it.skipIf(!sshSigningAvailable)(
     'runs a relative gpg.ssh.defaultKeyCommand from the leader checkout with unchanged arguments',
     async () => {

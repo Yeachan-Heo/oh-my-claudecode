@@ -559,16 +559,19 @@ function mergedHooksPath(cwd: string, path: string, incomingTree: string | undef
   const unresolved = unresolvedCheckoutPath(cwd, path);
   const incoming = treePathLocation(cwd, incomingTree, unresolved);
   let base: string | undefined;
-  if (incoming !== undefined) {
+  if (incomingTree && unresolved) {
     try {
-      base = gitOutput(cwd, 'merge-base', '--', 'HEAD', incomingTree!);
+      base = gitOutput(cwd, 'merge-base', '--', 'HEAD', incomingTree);
     } catch {
       // Without a common commit, everything in the incoming tree is new.
     }
   }
-  const changed = incoming !== undefined && incoming !== treePathLocation(cwd, base, unresolved);
+  const changed = incoming !== treePathLocation(cwd, base, unresolved);
   if (changed && incoming === 'tree') return unresolved;
-  const location = changed ? incoming : treePathLocation(cwd, 'HEAD', unresolved);
+  const current = treePathLocation(cwd, 'HEAD', unresolved);
+  // The worker deleted the path, so the merged checkout has no hooks there.
+  if (changed && incoming === undefined && current !== undefined) return unresolved;
+  const location = changed ? incoming : current;
   if (location === undefined || location === 'tree') return undefined;
   // One side can have the symlink and the other the versioned directory it leads to.
   const target = unresolvedCheckoutPath(cwd, location);
@@ -1535,6 +1538,14 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
   return `${optional}${cleanCheckoutPath(cwd, path).absolute}`;
 }
 
+function effectiveGpgFormat(settings: string[]): string {
+  return settings.reduce((format, setting) => {
+    const separator = setting.indexOf('=');
+    if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== 'gpg.format') return format;
+    return setting.slice(separator + 1);
+  }, 'openpgp');
+}
+
 // Detached HEAD skips onbranch includes. Share only merge-related settings
 // in Git's config order, leaving credentials and worktree routing local.
 function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string): string[] {
@@ -1550,11 +1561,7 @@ function readMergeConfig(cwd: string, mergerRoot: string, incomingTree?: string)
     if ((err as { status?: number }).status === 1) return []; // No matching keys.
     throw err;
   }
-  const gpgFormat = settings.reduce((format, setting) => {
-    const separator = setting.indexOf('=');
-    if (separator < 0 || canonicalConfigKey(setting.slice(0, separator)) !== 'gpg.format') return format;
-    return setting.slice(separator + 1);
-  }, 'openpgp');
+  const gpgFormat = effectiveGpgFormat(settings);
   return settings.map(setting => {
     const separator = setting.indexOf('=');
     if (separator < 0) return setting;
@@ -1791,20 +1798,31 @@ function quoteGitCommandLineWord(word: string): string {
 }
 
 /**
- * Resolve a relative pathname argument of a branch merge option (only -F and
- * --file take one) that belongs to the leader checkout, so the detached merger
- * reads the same file native Git reads from the leader. Tracked paths stay
- * relative so the candidate checkout resolves them.
+ * Resolve a relative pathname argument of a branch merge option that belongs
+ * to the leader checkout, so the detached merger reads the same file native Git
+ * reads from the leader. -F and --file take a message file, whose tracked path
+ * stays relative so the candidate checkout resolves it. With SSH signing, -S and
+ * --gpg-sign take a key file, which is resolved like `user.signingKey`.
  */
-function leaderMergeOptions(cwd: string, mergeOptions: string, incomingTree?: string): string {
+function leaderMergeOptions(
+  cwd: string,
+  mergeOptions: string,
+  gpgFormat: string,
+  mergerRoot: string,
+  incomingTree?: string,
+): string {
   if (!mergeOptions) return mergeOptions;
   const options = splitGitCommandLine(mergeOptions);
   if (!options) return mergeOptions;
   let changed = false;
   const parsed = parseMergeOptions(options, (name, negated, value) => {
-    if (negated || (name !== 'file' && name !== 'F') || value === undefined) return;
-    if (!value.text || value.text === '-') return;
-    const resolved = absoluteLeaderTreePath(cwd, value.text, incomingTree);
+    if (negated || !value?.text) return;
+    let resolved: string | undefined;
+    if (name === 'file' || name === 'F') {
+      if (value.text !== '-') resolved = absoluteLeaderTreePath(cwd, value.text, incomingTree);
+    } else if ((name === 'gpg-sign' || name === 'S') && gpgFormat === 'ssh') {
+      resolved = leaderConfigPath(cwd, 'signing-key', value.text, mergerRoot, incomingTree);
+    }
     if (resolved === undefined) return;
     options[value.tokenIndex] = `${value.prefix}${resolved}`;
     changed = true;
@@ -3753,6 +3771,8 @@ export async function startMergeOrchestrator(
         const mergeOptions = leaderMergeOptions(
           configContext,
           gitConfigValue(configContext, `branch.${leaderBranchName}.mergeOptions`),
+          effectiveGpgFormat(mergeConfig),
+          mergerPath,
           workerSha,
         );
         const result = mergeWorkerBranch(entry.workerBranch, leaderBranchName, mergerPath, {

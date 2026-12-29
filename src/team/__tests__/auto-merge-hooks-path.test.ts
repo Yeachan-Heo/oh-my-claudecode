@@ -381,6 +381,37 @@ describe('auto-merge leader hooksPath', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it.skipIf(process.platform === 'win32').each((['worker', 'leader'] as const).flatMap(side =>
+    ['.git/hooks', '../shared-hooks'].flatMap(target => [false, true].map(absolute => [side, target, absolute] as const))))(
+    'runs no hook when the %s deletes the tracked symlink to %s (absolute: %s)',
+    async (side, target, absolute) => {
+      const { repoRoot, leaderBranch } = config;
+      const worker = fixture.workers[0];
+      const log = join(repoRoot, '..', 'deleted-link-hook.log');
+      mkdirSync(join(repoRoot, target), { recursive: true });
+      writeFileSync(join(repoRoot, target, 'pre-merge-commit'),
+        `#!/bin/sh\necho ran >> ${JSON.stringify(log)}\nexit 1\n`, { mode: 0o755 });
+      symlinkSync(target, join(repoRoot, '.hooks'));
+      git(repoRoot, 'add', '--', '.hooks');
+      git(repoRoot, 'commit', '-m', 'link to the hooks');
+      const base = fixture.getBranchSha(leaderBranch);
+      git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+      const root = side === 'worker' ? worker.worktreePath : repoRoot;
+      git(root, 'rm', '-q', '--', '.hooks');
+      git(root, 'commit', '-m', 'drop the hooks link');
+      git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', absolute ? `${repoRoot}/.hooks` : '.hooks');
+      const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+      const handle = await start();
+      await handle.registerWorker(worker.name, base);
+
+      await handle.pollOnce();
+
+      expect(existsSync(log)).toBe(false);
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    },
+  );
+
   describe.skipIf(process.platform === 'win32')('with a tracked symlink into the Git directory', () => {
     type Side = 'link' | 'directory';
     const setSide = (root: string, side: Side, log: string, exitCode: number): void => {
