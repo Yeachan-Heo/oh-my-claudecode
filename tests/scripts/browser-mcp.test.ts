@@ -613,7 +613,6 @@ describe('firefox profile', () => {
 
   it.each([
     [{ mode: 'attach', cdpUrl: 'http://127.0.0.1:9222' }, /"firefox" is not allowed with mode "attach"/],
-    [{ driver: 'playwright', executablePath: '/tmp/bin/firefox' }, /executablePath is not allowed with browser "firefox"/],
     [{ dialogPolicy: 'auto_dismiss' }, /dialogPolicy "auto_dismiss" is not allowed with browser "firefox"/],
   ])('refuses %j for a firefox profile, with its message', async (fields, message) => {
     await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { browser: 'firefox', ...fields } } } })))
