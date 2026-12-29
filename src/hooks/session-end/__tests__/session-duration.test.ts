@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -384,6 +385,8 @@ describe('recordSessionMetrics - session state directory', () => {
       started_at: '2026-02-11T10:00:00.000Z',
     });
 
+    // Outside a git repository the session end writes to the root of the process, not to this directory.
+    execFileSync('git', ['init', '--quiet'], { cwd: tmpDir, stdio: 'ignore' });
     await processSessionEnd(makeInput());
 
     const summary = JSON.parse(
