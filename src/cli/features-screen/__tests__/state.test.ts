@@ -243,7 +243,7 @@ describe('features screen: the lists', () => {
   it('keeps the cursor visible in a group of 42 features and moves to the next group with Tab', () => {
     const driver = new Driver().press('down', 'down', 'down', 'enter');
     for (let index = 0; index < 42; index += 1) {
-      expect(driver.lines().some((line) => line.startsWith('› ') && line.includes(`number ${String(index).padStart(2, '0')}`))).toBe(true);
+      expect(driver.lines().some((line) => line.startsWith(' › ') && line.includes(`number ${String(index).padStart(2, '0')}`))).toBe(true);
       driver.press('down');
     }
     expect(driver.text()).toContain('42 of 42');
@@ -338,7 +338,7 @@ describe('features screen: details', () => {
 
   it('switches a setting of a feature', () => {
     const driver = new Driver().find('recall').press('enter');
-    for (let step = 0; step < 40 && !driver.lines().some((line) => line.startsWith('› ') && line.includes('Deep recall')); step += 1) driver.press('down');
+    for (let step = 0; step < 40 && !driver.lines().some((line) => line.startsWith(' › ') && line.includes('Deep recall')); step += 1) driver.press('down');
     driver.press(' ', 's');
     expect(driver.wholeText()).toContain('Deep recall calls a paid model.');
     expect(driver.press('y').saves()[0].changes).toEqual([{ target: { option: 'OMC_RECALL_DEEP' }, to: 'on', expected: SECRET }]);
@@ -915,7 +915,7 @@ describe('features screen: the home list', () => {
     const rows = homeRows(driver.state).filter((row) => row.kind === 'bundle' || row.kind === 'area' || row.kind === 'scope');
     for (let step = 0; step < rows.length - 1; step++) {
       driver.press('down');
-      expect(driver.lines().some((line) => line.startsWith('› '))).toBe(true);
+      expect(driver.lines().some((line) => line.startsWith(' › '))).toBe(true);
     }
   });
 
@@ -973,10 +973,12 @@ describe('features screen: the home list', () => {
     expect(driver.state.pending.size).toBe(0);
   });
 
-  it('Space on a bundle by hand says how to set it, and changes nothing', () => {
+  it('Space on a bundle by hand opens the steps to set it, and changes nothing', () => {
     const driver = cursorToBundle(bundleDriver(), 'session-hand', 'area');
     driver.press(' ');
-    expect(driver.state.message).toBe('Set by hand is set by hand. Enter opens it and says how.');
+    expect(viewName(driver)).toBe('bundle-details');
+    expect(driver.text()).toContain('Do this by hand');
+    expect(driver.text()).toContain('1. Hand core: Run `omc sample init` in your shell.');
     expect(driver.state.pending.size).toBe(0);
   });
 
@@ -1041,7 +1043,7 @@ describe('features screen: a bundle', () => {
     const driver = cursorToBundle(bundleDriver({ columns: 40, rows: 10 }), 'multi', 'area').press('enter');
     for (let step = 0; step < 8; step++) {
       driver.press('down');
-      expect(driver.lines().some((line) => line.startsWith('› '))).toBe(true);
+      expect(driver.lines().some((line) => line.startsWith(' › '))).toBe(true);
     }
   });
 });
@@ -1081,8 +1083,28 @@ describe('features screen: picks and menus', () => {
   });
 
   it('"Turn them on too" puts the core and the paid add-on into the waiting changes', () => {
-    const driver = cursorToBundle(bundleDriver(), 'paid').press(' ', 'down', 'enter');
+    const driver = cursorToBundle(bundleDriver(), 'paid').press(' ', 'down', 'down', 'enter');
     expect(pendingKeys(driver)).toEqual(['feature:paid-core', 'feature:paid-extra']);
+  });
+
+  it('when the core and an add-on both cost money, a third answer turns the bundle on without the add-on', () => {
+    const driver = cursorToBundle(bundleDriver(), 'paid').press(' ', 'down');
+    expect(driver.text()).toContain('› Turn it on without: Paid extra');
+    driver.press('enter');
+    expect(pendingKeys(driver)).toEqual(['feature:paid-core']);
+    const confirm = driver.press('s').wholeText();
+    expect(confirm).toContain('! Costs money');
+    expect(confirm).toContain('Paid extra: you left it out');
+  });
+
+  it('the filter of the pick takes letters, Backspace and Enter, and Ctrl+C still asks to quit', () => {
+    const driver = cursorToBundle(bundleDriver(), 'chat').press(' ', '/', 'tgx', 'backspace');
+    expect(driver.state.view).toMatchObject({ name: 'pick', query: 'tg', typing: true });
+    expect(driver.text()).toContain('Filter: tg_');
+    driver.press('enter', ' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'feature:route-tg']);
+    const other = cursorToBundle(bundleDriver(), 'chat').press(' ', '/', 'interrupt');
+    expect(other.commands).toEqual([{ kind: 'quit' }]);
   });
 
   it('an add-on that costs money is left out by "Leave these out", and the rest stays', () => {

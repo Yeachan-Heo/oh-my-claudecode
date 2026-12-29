@@ -15,6 +15,7 @@ import {
   type PlanQuestion,
 } from '../../features/feature-panel/bundle-plan.js';
 import type {
+  BundleEntry,
   Catalog,
   Change,
   ChangeResult,
@@ -390,6 +391,13 @@ function gapFeatures(model: PanelModel, gap: Gap): FeatureView[] {
   return (gap.anyOf ?? []).flatMap((id) => featureById(model, id) ?? []);
 }
 
+/** A need in words. One that many features can meet names the first three by their titles, not all of them by id. */
+export function gapText(model: PanelModel, gap: Gap): string {
+  const titles = gapFeatures(model, gap).map((feature) => feature.title);
+  if (titles.length <= 3) return gap.text;
+  return `Turn on one of: ${titles.slice(0, 3).join(', ')} or ${titles.length - 3} more.`;
+}
+
 export interface OpenCondition {
   text: string;
   /** The title of the feature in the same save that meets the condition. */
@@ -434,7 +442,8 @@ export function openConditions(state: ScreenState, change: PendingChange): OpenC
   }
   for (const gap of feature.gaps) {
     const met = gapFeatures(state.model, gap).find((other) => stateAfterSave(state, other) === 'on');
-    open.push(met === undefined ? { text: gap.text } : { text: gap.text, metBy: met.title });
+    const text = gapText(state.model, gap);
+    open.push(met === undefined ? { text } : { text, metBy: met.title });
   }
   return open;
 }
@@ -889,7 +898,7 @@ function notesAfter(model: PanelModel, change: PendingChange): string[] {
     const note = view.note === undefined ? '' : ` ${view.note}`;
     return [`The state is still "${stateWord(view)}", from ${SOURCE_TEXT[view.source]}.${note}`];
   }
-  return view.state === 'on' ? feature.missing : [];
+  return view.state === 'on' ? feature.gaps.map((gap) => gapText(model, gap)) : [];
 }
 
 function saved(state: ScreenState, results: ChangeResult[], model: PanelModel | undefined): Step {
@@ -1014,7 +1023,7 @@ function flow(state: ScreenState, id: string, answers: Answers): Step {
   }
   const asked = plan.consent.find((consent) => answers.consent[consent.kind] === undefined);
   if (asked !== undefined) return { state: consentMenu(state, id, answers, asked) };
-  if (plan.status === 'nothing') return { state: say(state, answers.to === 'on' ? 'Nothing to turn on here.' : 'Nothing to turn off here.') };
+  if (plan.status === 'nothing') return { state: nothingToDo(state, plan) };
   const pending = new Map(state.pending);
   for (const change of plan.changes) {
     const control = controlOfTarget(state.model, change.target);
@@ -1035,29 +1044,55 @@ function flow(state: ScreenState, id: string, answers: Answers): Step {
   return { state: say({ ...state, pending, plans }, `${plural(plan.changes.length, 'change')} waiting for ${title}. s saves them.`) };
 }
 
+/** A plan without changes. What stays off and what is done by hand is shown with its reason; without either, one line says it. */
+function nothingToDo(state: ScreenState, plan: BundlePlan): ScreenState {
+  const message = plan.to === 'on' ? 'Nothing to turn on here.' : 'Nothing to turn off here.';
+  const reasons = [...plan.byHand.map((item) => `${item.title}: ${item.howTo}`), ...plan.left.map((item) => `${item.title}: ${item.text}`)];
+  if (reasons.length === 0) return say(state, message);
+  // The description of the bundle lists the steps by hand and what stays off.
+  if (plan.to === 'on') return say(openBundleDetails(state, plan.bundle), message);
+  return openMenu(state, { title: message.slice(0, -1), text: reasons, options: [{ label: 'Go back', action: { kind: 'close' } }] });
+}
+
+function openBundleDetails(state: ScreenState, id: string): ScreenState {
+  return open(state, { name: 'bundle-details', id, scroll: 0, cursor: -1 });
+}
+
+/** The part or add-on that can be left out to avoid an effect, or undefined when the bundle needs the item. An option goes with its feature. */
+function leavableFeature(bundle: BundleEntry | undefined, item: PlanConsent['items'][number]): string | undefined {
+  if (item.role === 'part' || item.role === 'addon') return item.id;
+  if (item.role !== 'option' || bundle === undefined) return undefined;
+  const parts = bundle.choices.flatMap((choice) => (choice.pick === 'all' ? choice.of : []));
+  return [...parts, ...bundle.addons].find((member) => member.options?.some(({ name }) => item.id === `option:${name}`))?.feature;
+}
+
 /**
- * The question of one kind of consent (money, or a removed protection). `Leave these out` drops the parts and add-ons that need it;
- * a core, route or `uses` item needs its consent for the whole bundle, so there the choice is not to turn the bundle on at all.
+ * The question of one kind of consent (money, or a removed protection). The first answer is always the one without the effect:
+ * `Leave these out` when every item is a part or an add-on, else not to turn the bundle on. When the bundle needs only some of the
+ * items, a third answer turns it on without the others.
  */
 function consentMenu(state: ScreenState, id: string, answers: Answers, consent: PlanConsent): ScreenState {
-  const title = state.catalog.bundles.find((bundle) => bundle.id === id)?.title ?? id;
+  const bundle = state.catalog.bundles.find((candidate) => candidate.id === id);
+  const title = bundle?.title ?? id;
   const label = consent.kind === 'costs-money' ? 'Costs money' : 'Removes protection';
-  const leavable = answers.to === 'on' && consent.items.every((item) => item.role === 'part' || item.role === 'addon');
-  const withAnswer = (kind: 'leave' | 'allow', without: string[]): Answers => ({
-    ...answers,
-    without,
-    consent: { ...answers.consent, [consent.kind]: kind },
+  const extras = answers.to === 'on' ? consent.items.filter((item) => leavableFeature(bundle, item) !== undefined) : [];
+  const needed = consent.items.filter((item) => !extras.includes(item));
+  const without = [...new Set([...answers.without, ...extras.flatMap((item) => leavableFeature(bundle, item) ?? [])])];
+  const answer = (kind: 'leave' | 'allow', leftOut: string[]): MenuAction => ({
+    kind: 'flow',
+    bundle: id,
+    answers: { ...answers, without: leftOut, consent: { ...answers.consent, [consent.kind]: kind } },
   });
-  const ids = consent.items.map((item) => item.id).filter((itemId) => !itemId.startsWith('option:'));
-  const dropLabel = answers.to === 'on' ? 'Do not turn on this bundle' : 'Do not turn off this bundle';
-  const allowLabel = answers.to === 'on' ? 'Turn them on too' : 'Turn them off too';
+  const mixed = needed.length > 0 && extras.length > 0;
   const options: MenuOption[] = [];
-  if (leavable) options.push({ label: 'Leave these out', action: { kind: 'flow', bundle: id, answers: withAnswer('leave', [...answers.without, ...ids]) } });
-  else options.push({ label: dropLabel, action: { kind: 'close' } });
-  options.push({ label: allowLabel, action: { kind: 'flow', bundle: id, answers: withAnswer('allow', answers.without) } });
+  if (needed.length === 0) options.push({ label: 'Leave these out', action: answer('leave', without) });
+  else options.push({ label: answers.to === 'on' ? 'Do not turn on this bundle' : 'Do not turn off this bundle', action: { kind: 'close' } });
+  if (mixed) options.push({ label: `Turn it on without: ${extras.map((item) => item.title).join(', ')}`, action: answer('allow', without) });
+  options.push({ label: answers.to === 'on' ? 'Turn them on too' : 'Turn them off too', action: answer('allow', answers.without) });
+  const lines = (items: PlanConsent['items']): string[] => items.map((item) => `${item.title}: ${item.text}`);
   return openMenu(state, {
     title: `${label} in ${title}?`,
-    text: consent.items.map((item) => `${item.title}: ${item.text}`),
+    text: mixed ? ['The bundle needs:', ...lines(needed), 'It also works without:', ...lines(extras)] : lines(consent.items),
     options,
   });
 }
@@ -1074,7 +1109,7 @@ function bundleSpace(state: ScreenState, id: string): ScreenState {
     plans.delete(id);
     return say({ ...state, pending, plans }, `Took back the changes of ${bundle.title}. Changes made by hand stay.`);
   }
-  if (view.state === 'hand') return say(state, `${bundle.title} is set by hand. Enter opens it and says how.`);
+  if (view.state === 'hand') return openBundleDetails(state, id);
   if (view.state === 'on' || view.state === 'setup') {
     return openMenu(state, {
       title: bundle.title,
@@ -1124,6 +1159,7 @@ function onPick(state: ScreenState, view: Extract<View, { name: 'pick' }>, input
   if (view.typing) {
     if (event.type === 'text') return { state: { ...state, view: { ...view, query: view.query + event.text, cursor: 0 } } };
     if (event.type === 'paste') return { state };
+    if (input === 'interrupt') return leave({ ...state, view: { ...view, typing: false } });
     if (input === 'backspace') return { state: { ...state, view: { ...view, query: Array.from(view.query).slice(0, -1).join(''), cursor: 0 } } };
     if (input === 'enter' || input === 'tab' || input === 'escape') return { state: { ...state, view: { ...view, typing: false } } };
     return { state };
@@ -1162,7 +1198,9 @@ function onBundle(state: ScreenState, view: Extract<View, { name: 'bundle' }>, i
       : { state };
   }
   if (row.kind === 'about') {
-    return input === 'enter' || input === 'right' ? { state: open(state, { name: 'bundle-details', id: view.id, scroll: 0, cursor: -1 }) } : { state };
+    return input === 'enter' || input === 'right'
+      ? { state: openBundleDetails(state, view.id) }
+      : { state: input === ' ' ? say(state, 'This row has no switch. a changes the whole bundle.') : state };
   }
   if (row.kind !== 'member') return { state };
   const { feature } = row.control;
@@ -1354,7 +1392,7 @@ function onInput(state: ScreenState, event: InputEvent): Step {
   if (view.name === 'saving') return event.type === 'key' && event.key === 'interrupt' ? stopSave(state) : { state };
   if (!state.layout.fits) return onSmall(state, event);
   if (view.name === 'list' && view.typing && view.scope.kind === 'search') return onTyping(state, view, view.scope.query, event);
-  if (view.name === 'pick' && view.typing) return onPick(state, view, '', event);
+  if (view.name === 'pick' && view.typing) return onPick(state, view, event.type === 'key' ? event.key : '', event);
   // Pasted text is never read as keys.
   if (event.type === 'paste') return { state };
 
