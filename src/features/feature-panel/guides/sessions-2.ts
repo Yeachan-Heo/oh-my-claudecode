@@ -5,13 +5,13 @@ export const guide: GuideFile = {
     'omc-diagnostics': {
       does: 'You can find out what went wrong inside OMC. When one of its scripts crashes or runs too long, the error is saved, and omc crash list shows it. OMC also notes language servers it starts, and Claude gets a tool that reports OMC\'s version, folders and settings.',
       when: 'OMC does something odd or stops reacting, and you want facts before you ask for help.',
-      after: 'Only failures after you turn it on are saved. The file can contain paths and private text and stays on your computer, unless you set a Sentry address (a service that collects errors) or confirm a GitHub report. At most once a day a line tells you about unreported failures. Claude gets its tool after a restart.',
+      after: 'Only failures after you turn it on are saved. The file can contain paths and private text and stays on your computer, unless you set a Sentry address (a service that collects errors) or confirm a GitHub report. At most once a day a line tells you about unreported failures. Restart Claude Code to get the status tool.',
       youNeed: 'OMC installed as a Claude Code plugin. Without it, failures of OMC\'s scripts (hooks) are not saved.',
     },
     'omc-updates': {
       does: 'You choose how to keep up with OMC. With the notice, Claude is told at session start that new switches wait for your decision. With automatic updates, OMC installs its new versions in the background; this works only for OMC installed with npm, not for the plugin.',
       when: 'You keep putting off omc update, or you want to hear when OMC has a new switch to decide on.',
-      after: 'The message that a new OMC version exists appears even without this bundle. An automatic update installs new code without asking you. The plugin is not updated this way: run /plugin marketplace update omc in Claude Code. The notice of new switches goes to Claude; omc whats-new shows you the list.',
+      after: 'With the OMC plugin and no Telegram bot, this bundle changes nothing today. The message that a new OMC version exists appears even without it. An automatic update installs new code without asking you. Update the plugin with /plugin marketplace update omc. The notice goes to Claude, so run omc whats-new to see the list.',
       youNeed: 'For automatic updates: OMC installed with npm, and the OMC plugin not enabled. For the notice: a Telegram bot, because the only switch it counts today needs one.',
     },
   },

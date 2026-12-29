@@ -11,7 +11,7 @@ export const guide: GuideFile = {
     'ralph-runs': {
       does: 'Claude works on a task in new sessions until your checks pass. You start it with omc ralph loop. In each round one session does the work and a second one reviews it. When the reviewer accepts, OMC runs the check commands from your task file, and all of them must succeed.',
       when: 'A task is too long for one conversation, and your tests can tell whether it is done.',
-      after: "Turning this bundle on starts nothing. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. The parts that check Ralph's claims, reuse old check results or load your own settings stay off until you choose them.",
+      after: 'Turning this bundle on starts nothing. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. Off at first: Check Ralph\'s claims before it ends, Skip repeated Ralph checks, and Your settings in unattended runs.',
       youNeed: 'The claude program, and a file prd.json in the project with the task and its check commands (feedbackCommands). Without these commands the loop does not start.',
     },
     'graph-flows': {
@@ -27,9 +27,9 @@ export const guide: GuideFile = {
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
     'unattended-runs': {
-      does: 'The computer does not fall asleep while a Claude session is working. When you open a new session, Claude is told about long runs that a crash left marked as active, so you can continue or cancel them. Optional parts resume work after a usage limit or a restart.',
+      does: 'The computer does not fall asleep while a Claude session is working. When you open a new session, Claude is told about long runs that a crash left marked as active, so you can continue or cancel them. It can also resume work after a usage limit or a restart.',
       when: 'You start a long task in the evening and want to find it finished, not cut short because the laptop went to sleep.',
-      after: 'Closing a laptop lid can still put it to sleep. Behind a locked screen Claude works on; on Linux you cannot suspend by hand meanwhile. The report on abandoned runs is always on, also without this bundle. The parts that resume work, skip permission prompts or send messages stay off until you choose them.',
+      after: 'Closing a laptop lid can still put it to sleep. The report on abandoned runs is always on, also without this bundle. Off at first: Resume after a usage limit, Reopen long runs after a restart, Wait for quota in team workers, Repeat problems nobody confirmed, and Approve exact requests in advance, which skips prompts.',
       youNeed: 'OMC installed as a Claude Code plugin, and the system tool that prevents sleep: caffeinate on macOS, systemd-inhibit on Linux, PowerShell on Windows.',
     },
   },

@@ -6,7 +6,7 @@ export const guide: GuideFile = {
     nostr: {
       does: 'A private message in your Nostr app tells you what the session did. Nostr is an open network whose messages travel through servers called relays. OMC needs a secret key for the bot that writes, the addresses of the relays and your public key.',
       when: 'You already read private messages in a Nostr app and want no account with a chat company for this.',
-      after: 'Relays cannot read the text but see who writes to whom. Your app must show older NIP-04 messages. Give keys as 64 hex characters, not npub or nsec. Answers need your public key in OMC_NOSTR_ALLOWED_USERS, Reply to notifications and a route with "activation": "always" in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
+      after: 'Relays cannot read the text but see who writes to whom. Your app must show NIP-04 messages. Give keys as 64 hex characters, not npub or nsec. To answer, turn on Reply to notifications and put your public key in OMC_NOSTR_ALLOWED_USERS. Then add a chat route with activation always: see Replies on the Docs page below.',
       with: [
         { feature: 'reply-enabled', why: 'Reads your Nostr message. Its chat routes decide which session gets it.' },
       ],
@@ -14,15 +14,15 @@ export const guide: GuideFile = {
     qqbot: {
       does: 'Your own QQ bot writes the notices to one person or one group. It uses the official QQ interface for bots, so your personal account is not involved. OMC needs the app id and the secret of the bot, and the id of the chat. In a group it reads only messages that mention it.',
       when: 'Your team talks in a QQ group, and everyone there should see that a long run has ended.',
-      after: 'The chat id is the openid QQ gives your bot, not a QQ number: c2c:<openid> or group:<openid>. Group owners must let the bot post on its own. To answer, you need Reply to notifications, your openid in OMC_QQBOT_ALLOWED_USERS and a route with "activation": "always" in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
+      after: 'The chat id is the openid QQ gives your bot, not a QQ number: c2c:<openid> or group:<openid>. Group owners must let the bot post on its own. To answer, turn on Reply to notifications and put your openid in OMC_QQBOT_ALLOWED_USERS. Then add a chat route with activation always: see Replies on the Docs page below.',
       with: [
         { feature: 'reply-enabled', why: 'Reads your QQ message. Its chat routes decide which session gets it.' },
       ],
     },
     whatsapp: {
-      does: 'A WhatsApp account that you link by scanning a QR code sends the notices to one person or group. OMC signs in with Baileys, a library that WhatsApp did not make. The code is a file: ~/.local/state/omc/notify/whatsapp-auth/pairing-qr.txt (macOS, Windows: under ~/.omc/state).',
+      does: 'A WhatsApp account that you link by scanning a QR code sends the notices to the person or group in OMC_WHATSAPP_HOME_CHANNEL. It uses Baileys, not made by WhatsApp. The code is notify/whatsapp-auth/pairing-qr.txt in ~/.local/state/omc (Linux) or ~/.omc/state (macOS, Windows).',
       when: 'You want the notices in WhatsApp, have no Meta business account and own a spare phone number.',
-      after: 'Ban risk: use a spare number. First run omc setup whatsapp --accept-ban-risk, then scan the QR code, made while Reply to notifications is on. Answers need your id in OMC_WHATSAPP_ALLOWED_USERS and a notifications.reply.routes entry with "activation": "always" (OMC_REPLY_ROUTES=1). Groups are not read.',
+      after: 'Ban risk: use a spare number. First run omc setup whatsapp --accept-ban-risk, then scan the QR code, made while Reply to notifications is on. To answer, put your id in OMC_WHATSAPP_ALLOWED_USERS. Then add a chat route to your session, with activation always: see Replies on the Docs page below. Groups are not read.',
       with: [
         { feature: 'reply-enabled', why: 'Required for linking the account: it creates the QR code you scan.' },
         { feature: 'whatsapp-cloud', why: 'The official alternative: a business number from Meta, no personal account.' },
@@ -39,9 +39,9 @@ export const guide: GuideFile = {
       ],
     },
     'zalo-personal': {
-      does: 'Notices go from a personal Zalo account, linked by a QR code, to one person or, with OMC_ZALO_PERSONAL_HOME_TYPE=group, one group. Zalo did not make zca-js, the library used. The code is ~/.local/state/omc/notify/zalo-personal/pairing-qr.png (macOS, Windows: under ~/.omc/state).',
+      does: 'Notices go from a personal Zalo account, linked by QR code, to a person or, with OMC_ZALO_PERSONAL_HOME_TYPE=group, one group. The library, zca-js, is not made by Zalo. The code is notify/zalo-personal/pairing-qr.png in ~/.local/state/omc (Linux) or ~/.omc/state (macOS, Windows).',
       when: 'You use Zalo, do not want to set up a bot there and have a second account that can send the notices.',
-      after: 'Zalo can restrict such an account, so link a spare one. Nothing is sent until you scan the QR code, which is made while Reply to notifications is on. Answers need your id in OMC_ZALO_PERSONAL_ALLOWED_USERS and a route with "activation": "always" in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
+      after: 'Zalo can restrict such an account, so link a spare one. Nothing is sent until you scan the QR code, which is made while Reply to notifications is on. To answer Claude, put your id in OMC_ZALO_PERSONAL_ALLOWED_USERS. Then add a chat route to your session, with activation always: see Replies on the Docs page below.',
       with: [
         { feature: 'reply-enabled', why: 'Required for linking the account: it creates the QR code you scan.' },
         { feature: 'zalo-bot', why: 'The official alternative: Zalo\'s bot service, no personal account.' },
@@ -50,7 +50,7 @@ export const guide: GuideFile = {
     tlon: {
       does: 'One Urbit ship writes the notices to another as private messages, which you read in Tlon. Urbit is a network where each person has a server of their own, called a ship. OMC needs the web address, the name and the access code of the sending ship, and the name of yours.',
       when: 'You read Tlon every day and have a second ship that can write to you as a bot.',
-      after: 'The access code (+code) signs OMC in to the sending ship, so keep it secret and use https outside your own network. Answering needs Reply to notifications, your ship\'s name with ~ in OMC_TLON_ALLOWED_USERS and a route with "activation": "always" in notifications.reply.routes (OMC_REPLY_ROUTES=1). Groups are not read.',
+      after: 'The access code (+code) signs OMC in to the sending ship, so keep it secret and use https outside your own network. To answer, turn on Reply to notifications and put your ship\'s name with ~ in OMC_TLON_ALLOWED_USERS. Then add a chat route with activation always: see Replies on the Docs page below. Groups are not read.',
       with: [
         { feature: 'reply-enabled', why: 'Reads your Tlon message. Its chat routes decide which session gets it.' },
       ],

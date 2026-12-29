@@ -4,20 +4,20 @@ export const guide: GuideFile = {
   bundles: {
     'strict-security': {
       does: 'Limits what OMC itself can do: which files its tools open, whether research runs execute Python, whether it loads project skills or updates itself, and which outside servers and AI services it uses. You choose strict mode, which turns on all six limits, or single limits.',
-      when: 'You open a repository from someone you do not know, or your company allows no AI service other than Claude to see its code.',
-      after: "Nothing is picked for you. The limits cover OMC, also omc commands in your own terminal. They do not cover Claude Code's own tools, such as Read and Bash, or models from a provider profile. Strict mode is saved in settings.json, single limits in OMC's own config file. Restart Claude Code after a change.",
+      when: 'You open a repository from someone you do not know, or OMC must not start Codex, Gemini or similar services on the code of your company.',
+      after: 'Nothing is picked for you. The limits cover OMC, also omc commands in your own terminal. They do not cover Claude Code\'s own tools, such as Read and Bash, or models from a provider profile. Strict mode is saved in settings.json, single limits in OMC\'s own config file. A change works after you restart Claude Code.',
       youNeed: 'Nothing else.',
     },
     'state-location': {
-      does: 'OMC keeps its plans, notes and progress in a folder named .omc. Two checks keep these files out of a workspace under /tmp, which the system may empty, and refuse to copy old session files through a linked folder. Two extras, off at first, let you move or split the folder.',
+      does: 'OMC keeps its plans, notes and progress in a folder named .omc. This bundle keeps these files out of a workspace under /tmp, which the system may empty, and refuses to copy old session files through a linked folder. You can also keep all .omc folders in one place, or split one.',
       when: 'You work under /tmp in a workspace, a folder marked with a file .omc-workspace, or you want all OMC files in one place.',
-      after: 'You may notice no change: on most Linux systems OMC avoids /tmp already, and the second check concerns one rarely used tool. Files that OMC has already written are not moved. The extras stay off because one needs a folder from you and the other separates notes that repositories may share on purpose.',
+      after: 'You may notice no change: on most Linux systems OMC avoids /tmp already, and linked folders matter only to one rarely used tool. Files already written are not moved. Off at first: Keep OMC state in one directory, which needs a folder from you, and Separate OMC files per repository, which splits notes shared on purpose.',
       youNeed: 'Nothing else.',
     },
     'command-guard': {
       does: 'Stops some commands before they start: broken ones, searches through the whole disk or your home folder, and changes to system devices. Others, such as cloud deletion, terraform destroy or opening a .env file, are only written to a log until you tell the rules to refuse.',
       when: 'Claude works with your real servers or cloud account, and you do not read every command before it runs.',
-      after: 'Run omc tool-policy review to see how often the rules matched, then omc tool-policy mode enforce to make them refuse. The rules read the text of a command, so a script file that deletes something still runs. File changes by agents that should only read are still only logged; refusing them is a separate extra.',
+      after: 'Run omc tool-policy review to see how often the rules matched, then omc tool-policy mode enforce to make them refuse. The rules read the text of a command, so a script file that deletes something still runs. File changes by agents that should only read are only logged; Guard for read-only helper agents can refuse them.',
       youNeed: 'OMC installed as a Claude Code plugin, and bash for the check of broken commands.',
     },
   },
@@ -26,7 +26,7 @@ export const guide: GuideFile = {
       does: 'One switch for all six limits. Most OMC file tools stay in the project, research runs execute no Python, project skills and silent updates are off, and OMC refuses remote tool servers and workers such as Codex. Models from a provider profile still work. Ralph loops end sooner.',
       when: 'You start Claude in a repository you do not trust yet and want every OMC limit on, without choosing them one by one.',
       example: 'Claude tries to start a Codex worker with omc team 1:codex. OMC refuses and says that the provider is blocked by security policy.',
-      after: "Codex and Gemini workers and picture and speech tools stop working. No single limit can be loosened while this is on. Ralph loops end after 200 rounds, normally 500. Claude Code's Read, Bash and the tool servers you added to it are not limited. The switch also covers omc commands in your own terminal.",
+      after: 'Codex and Gemini workers and picture and speech tools stop working. No single limit can be loosened while this is on. Ralph loops end after 200 rounds. Claude Code\'s Read, Bash and the tool servers you added to it are not limited. omc commands in your own terminal are. A change works after you restart Claude Code.',
       with: [
         { feature: 'security-disable-external-llm', why: 'This limit alone, if you only want to keep out other AI services.' },
       ],

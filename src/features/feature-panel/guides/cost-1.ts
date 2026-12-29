@@ -5,7 +5,7 @@ export const guide: GuideFile = {
     'short-output': {
       does: 'Claude reads a shorter version of long output from builds, git, passing test runs and other known commands, so the conversation fills more slowly. Error lines stay in. The full output is saved in the project, and Claude can search it or open the cut part.',
       when: 'Passing test runs and long build logs fill the conversation, and its history gets shortened in the middle of a task.',
-      after: 'Claude no longer sees every line unless it opens the saved copy, kept 7 days. Failed, piped or combined commands are not cut. Recognized keys and passwords are hidden only in output of successful commands. Restart Claude Code so that the new tools appear.',
+      after: 'Claude no longer sees every line unless it opens the saved copy, kept 7 days. Failed, piped or combined commands are not cut. Recognized keys and passwords are hidden only in output of successful commands. Restart Claude Code to get the tools that search and open saved output.',
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
     'usage-limits': {

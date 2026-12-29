@@ -59,9 +59,9 @@ export const guide: GuideFile = {
       ],
     },
     'provider-rescue': {
-      does: 'A worker on another provider that fails the same test, build or lint run twice must ask a Claude model for advice before it may run a check again. Once the advice has arrived, checks are allowed again. The mode shadow refuses nothing and only keeps a log.',
+      does: 'A worker on another provider that fails the same test, build or lint run twice must ask a Claude model for advice before it may run a check again. Once the advice has arrived, checks are allowed again. OMC_PROVIDER_RESCUE=shadow refuses nothing and only keeps a log.',
       when: 'You left a worker alone, and an hour later it is still running the same failing test.',
-      after: 'Each piece of advice is an Opus call that your own Claude account pays for, also in teams you start in a terminal with provider-team.cjs. After three refusals the block lifts for the rest of the task. Until then, a worker stuck again after two pieces of advice is refused every check and reports back.',
+      after: 'Each piece of advice is an Opus call that your own Claude account pays for, also in teams from provider-team.cjs, a script of Sessions and workers on a provider. A worker gets two per task; stuck again after that, it is refused every check and reports back. After three refusals without asking, the block ends.',
       with: [
         { feature: 'provider-advisor-input', why: 'Shows the advisor the code as well, not only the error line.' },
       ],
@@ -76,9 +76,9 @@ export const guide: GuideFile = {
       ],
     },
     kiro: {
-      does: 'Workers and sessions can run on the models of Kiro, a coding assistant from AWS. The provider profile needs your Kiro key, which starts with ksk_, and models with wireApi set to kiro. While this is off, OMC refuses such a profile.',
+      does: 'Workers and sessions can run on the models of Kiro, a coding assistant from AWS. You need a Kiro key, which starts with ksk_, and a provider profile, a block in the file providers.jsonc, with wireApi set to kiro for each Kiro model. While this is off, OMC refuses such a profile.',
       when: 'You pay for Kiro, have credits left this month and want workers to use them.',
-      after: "Your conversation and code go to Kiro, and OMC's requests claim to come from Kiro's own command-line program. The provider proxy must be running. The panel switch also covers provider commands in your own terminal. Restart a running proxy after a change.",
+      after: 'Your conversation and code go to Kiro, and OMC\'s requests claim to come from Kiro\'s own command-line program; read Kiro\'s terms first. Start Local proxy for provider requests yourself and restart it after a change. The Docs page below lists the profile fields. The switch also covers provider commands in your terminal.',
       with: [
         { feature: 'provider-proxy', why: 'Required: it translates between Claude Code and Kiro.' },
         { feature: 'provider-translated-main', why: 'Required if your own session, not only workers, should run on Kiro.' },

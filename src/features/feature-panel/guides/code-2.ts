@@ -3,15 +3,15 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'lean-reading': {
-      does: 'Large files and repeated reads take up less of the conversation. A first full read of a large file gets a warning, later ones are refused. A large source file is shown as an outline instead. Reading unchanged lines again is refused, and asking once more gets them.',
+      does: 'Large files and repeated reads take up less of the conversation. The first full read of a file over 45,000 bytes or 1,500 lines gets a warning; more full reads of that file are refused. A large source file is shown as an outline instead. Unchanged lines are not given twice.',
       when: 'Long sessions fill up quickly because Claude keeps loading whole files to look at a few lines.',
-      after: "On by default: the limit on large files, and leaving out rule files Claude Code already loaded. This bundle adds the outline and the check for repeated reads. Reads of chosen lines pass the limit; the check may refuse one once. In WSL or Claude Code's auto mode there is no outline, only the warning and refusals.",
-      youNeed: 'OMC installed as a Claude Code plugin. The outline also needs the npm package @ast-grep/napi and works for JavaScript, TypeScript and Python.',
+      after: 'On by default: the limit on large files, and leaving out rule files Claude Code already loaded. This bundle adds Show large source files as an outline and Skip repeat reads of unchanged files. A refused repeat passes when asked again. In WSL or Claude Code\'s auto mode there is no outline, only warnings and refusals.',
+      youNeed: 'OMC as a Claude Code plugin. The outline (JavaScript, TypeScript, Python) needs the npm package @ast-grep/napi in the plugin\'s node_modules folder; without it you get only warnings and refusals.',
     },
     'skill-library': {
       does: 'A skill is a set of instructions that Claude can load. Skills that come with OMC stay off when you put them on a list. Learned skills (saved from your own work) with loose, "fuzzy" matching no longer start because a short word is part of a trigger.',
       when: 'Claude starts skills you never use, or a saved skill joins in when your message is about something else.',
-      after: 'No skill is off until you name it, for example with omc skills disable tdd. The stricter match changes only learned skills marked matching: fuzzy. Two add-ons stay off at first: one archives skills you no longer use, the other pays a model to rewrite the skills of a project.',
+      after: 'No skill is off until you name it, for example with omc skills disable tdd. The stricter match changes only learned skills marked matching: fuzzy. Off at first: Archive unused skills and lock others, and Improve skills from past sessions, which pays a model to rewrite the skills of a project.',
       youNeed: 'OMC installed as a Claude Code plugin. Without it the off list and skill locks still work, but the stricter match and the automatic runs do not.',
     },
     'project-extensions': {
@@ -85,10 +85,10 @@ export const guide: GuideFile = {
       ],
     },
     tuner: {
-      does: 'Once a day the Claude model Haiku reads parts of your past sessions. It rewrites the learned skills of the project that were used, and suggests a new wording for a saved instruction that you have corrected since. omc tune review lists the suggestions.',
+      does: 'Once a day the Claude model Haiku reads parts of your past sessions. It rewrites the learned skills of the project that were used, and suggests a new wording for a project rule saved with OMC that you have corrected since. omc tune review lists the suggestions.',
       when: 'You correct Claude on the same point every week, although a skill of the project should cover it.',
       example: 'Run omc tune on in the project. If a rewritten skill is worse, omc tune revert <skill> brings the old text back.',
-      after: 'Paid calls send session text to Claude: by default up to 10 a day for skills, 10 for instructions (OMC_TUNER_DAILY_CALLS). Skills change without asking. A suggested instruction replaces yours until you run omc tune confirm or reject. Daily runs need the plugin and start with a session, if others were idle 30 minutes.',
+      after: 'Calls send session text to Claude on your account: by default up to 10 a day for skills, 10 for rules (OMC_TUNER_DAILY_CALLS). Skills change without asking. A suggested rule replaces yours until you run omc tune confirm or reject. Daily runs need the plugin and start with a session, after 30 minutes without one.',
       with: [],
     },
     'skill-mcp': {

@@ -35,11 +35,11 @@ export const guide: GuideFile = {
     'agent-ideas': {
       does: 'Claude can leave you a question or an idea and keep working. They wait in a list that you read later, and your answers go back to Claude. A separate command looks through recent commits and suggests what may need attention.',
       when: 'Claude works while you are away, and its small questions should neither stop it nor get lost.',
-      after: 'Claude goes on with its own assumption until you answer. Open questions are named once when it stops. Read them with omc answer and the other notes with omc wish list. Suggestions appear only when you run omc dream dry-run. The new tools appear after you restart Claude Code.',
+      after: 'Claude goes on with its own assumption until you answer. Open questions are named once when it stops. Read them with omc answer and the other notes with omc wish list. Suggestions appear only when you run omc dream dry-run. Claude can leave notes only after you restart Claude Code.',
       youNeed: 'The OMC plugin, so that your answers reach Claude. A project in git, for the suggestions from commits.',
     },
     beads: {
-      does: 'Claude learns that your project keeps its tasks in Beads, a separate task tracker with the command bd. A second part, off at first, installs bd in Claude Code sessions on the web when it is missing there.',
+      does: 'Claude learns that your project keeps its tasks in Beads, a separate task tracker with the command bd. Install bd in web sessions, off at first, adds that command in Claude Code sessions on the web when it is missing there.',
       when: 'Your team tracks work in Beads, but Claude keeps a list of its own and never opens the team\'s tasks.',
       after: 'At first you get only the hint. It appears while taskTool in ~/.claude/.omc-config.json is not set to Beads. A web session does not get your own settings: to install bd there, its setup must set OMC_BEADS_WEB_INSTALL=1 and taskTool beads. That may add a .beads folder. On your computer, install bd yourself.',
       youNeed: 'For the hint, a project with a .beads folder. For the installation, OMC installed as a Claude Code plugin.',

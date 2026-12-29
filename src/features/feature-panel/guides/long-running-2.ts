@@ -3,15 +3,15 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'stop-order': {
-      does: 'When Claude is about to finish, five OMC checks can each object with a message of their own. This bundle joins them into one, the most important first. A second part, off at first, is stricter about reviews by Codex in ralph, a mode that works until a task is done.',
+      does: 'When Claude is about to finish, five OMC checks can each object with a message of their own. This bundle joins them into one, the most important first. Count only a plain Codex review, off at first, is stricter about Codex reviews in ralph, a mode that works until a task is done.',
       when: 'Claude tries to finish a long run and gets three separate orders to keep going.',
-      after: 'The five checks stay as strict; only their answers are joined. With the Codex part on, a review by Codex counts only when Claude ran it as one plain command. Otherwise ralph goes on and Claude asks Codex again, which costs another paid review. Two add-ons stay off; they change when Claude may stop.',
+      after: 'The five checks stay as strict; only their answers are joined. With Count only a plain Codex review on, a review inside a longer command does not count, and a second paid one follows. Let go of finished autoresearch runs and Recognize more reasons to stop stay off, because they change when Claude may stop.',
       youNeed: 'OMC installed as a Claude Code plugin, for the joined reply. The review rule matters only in ralph runs with --critic=codex, which need the codex program.',
     },
     'autopilot-runs': {
       does: 'Autopilot turns your idea into working code by itself, and here you decide how. Run settings limit repeated tests and reviews, skip steps or make autopilot wait for your yes. A named workflow is a saved order of stages that you start by its name.',
       when: 'Autopilot has been testing and fixing for an hour, and you want a limit or a moment to step in.',
-      after: 'The panel can switch the two pauses and the two skipped steps. Limits and workflows you write yourself in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc. Most run settings are instructions that Claude can miss; OMC enforces only maxIterations. Named workflows ignore pauses and skipped steps.',
+      after: 'The panel can switch a pause after the description, a pause after the plan, and skipping the tests or the final review. Limits and workflows you write in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc. Claude can miss most run settings; OMC enforces only maxIterations. Named workflows ignore pauses and skips.',
       youNeed: 'Nothing else for the run settings. Named workflows need Linux with the flock program.',
     },
     'scheduled-watch': {

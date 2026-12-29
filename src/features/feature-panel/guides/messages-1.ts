@@ -81,7 +81,7 @@ export const guide: GuideFile = {
       does: 'Notices pop up on your phone or desktop through ntfy, an open-source push service. You make up a topic, which is the name of a channel, and subscribe to it in the ntfy app. OMC uses the public server ntfy.sh unless you set your own.',
       when: 'You want your phone to buzz when Claude stops, but no new chat account, bot or workspace.',
       example: 'Set OMC_NTFY_TOPIC=shop-7f3k9q2x and subscribe to shop-7f3k9q2x in the ntfy app. The next session notice appears on your phone.',
-      after: 'Anyone who knows a topic on ntfy.sh can read it; pick a long random one. To answer Claude from it, you need Reply to notifications, OMC_NTFY_TOKEN, the topic in OMC_NTFY_ALLOWED_USERS and an "activation": "always" route in notifications.reply.routes (OMC_REPLY_ROUTES=1). Anyone who can post there can then steer Claude.',
+      after: 'Anyone who knows a ntfy.sh topic can read it; pick a long random one. To answer, turn on Reply to notifications, set OMC_NTFY_TOKEN and put the topic in OMC_NTFY_ALLOWED_USERS. Then add a chat route to your session, with activation always: see Replies on the Docs page below. Whoever can post there can steer Claude.',
       with: [
         { feature: 'reply-enabled', why: 'Reads what you publish. Its chat routes decide which session gets it.' },
       ],
@@ -89,7 +89,7 @@ export const guide: GuideFile = {
     irc: {
       does: 'For each notice a bot joins your IRC channel, writes the text line by line and leaves. IRC is a simple, long-established kind of chat that some open-source projects still use. You set the server, a nickname for the bot and the channel.',
       when: 'Your project meets in an IRC channel, and people there should see that a Claude run has ended.',
-      after: 'The channel sees notices, cut at 8 lines. To answer Claude from the chat, you need Reply to notifications, your nick in OMC_IRC_ALLOWED_USERS and an "activation": "always" route in notifications.reply.routes (OMC_REPLY_ROUTES=1). If the server does not check accounts, whoever takes your nick can steer Claude.',
+      after: 'The channel sees notices, cut at 8 lines. To answer Claude, turn on Reply to notifications and put your nick in OMC_IRC_ALLOWED_USERS. Then add a chat route to your session, with activation always: see Replies on the Docs page below. If the server does not check accounts, whoever takes your nick can steer Claude.',
       with: [
         { feature: 'reply-enabled', why: 'Reads what you write in IRC. Its chat routes decide which session gets it.' },
       ],
@@ -128,9 +128,9 @@ export const guide: GuideFile = {
       ],
     },
     sms: {
-      does: 'Notices come as ordinary text messages, so the phone needs no internet and no chat app. Twilio, a paid service that sends messages for programs, delivers them. You need its account id and token, a Twilio phone number and the number that gets the messages.',
+      does: 'Notices come as ordinary text messages, so the phone needs no internet and no chat app. Twilio, a paid service that sends messages for programs, delivers them. The Docs page below names the variables for your account id, token, Twilio number and the receiving number.',
       when: 'You will be somewhere without mobile data and still want to know that the long run is over.',
-      after: 'Twilio bills every message; a long notice is several. It gets the text and both numbers. To answer Claude by SMS, you need Reply to notifications, a public address in OMC_SMS_WEBHOOK_URL, your number in OMC_SMS_ALLOWED_USERS and an "activation": "always" route in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
+      after: 'Twilio bills every message; a long notice is several. It sees text and numbers. To answer Claude, turn on Reply to notifications, set OMC_SMS_WEBHOOK_URL to a public address and put your number in OMC_SMS_ALLOWED_USERS. Then add a chat route to your session, with activation always: see Replies on the Docs page below.',
       with: [
         { feature: 'presence-gate', why: 'Skips idle notices while you are at the computer, so you pay for fewer.' },
         { feature: 'reply-enabled', why: 'Receives your text message. Its chat routes decide which session gets it.' },
@@ -140,7 +140,7 @@ export const guide: GuideFile = {
     line: {
       does: 'A LINE bot sends the notices to you, to a group or to a room. LINE is a messenger used mostly in Japan, Taiwan and Thailand. You create the bot in the LINE developer console and give OMC its access token and the id of the chat.',
       when: 'The people you work with write on LINE, and session news should land in the same app.',
-      after: 'To answer Claude from the chat, you need Reply to notifications, a public address to port 8646, OMC_LINE_CHANNEL_SECRET, your id in OMC_LINE_ALLOWED_USERS and an "activation": "always" route in notifications.reply.routes (OMC_REPLY_ROUTES=1). If an answer is slow, tap Get answer. Groups need OMC_LINE_ALLOWED_GROUPS.',
+      after: 'To answer, turn on Reply to notifications, give port 8646 a public address, set OMC_LINE_CHANNEL_SECRET and put your id in OMC_LINE_ALLOWED_USERS. Then add a chat route to your session, with activation always: see Replies on the Docs page below. If an answer is slow, tap Get answer. Groups: OMC_LINE_ALLOWED_GROUPS.',
       with: [
         { feature: 'reply-enabled', why: 'Receives your LINE message. Its chat routes decide which session gets it.' },
       ],
@@ -172,7 +172,7 @@ export const guide: GuideFile = {
     wecom: {
       does: 'Each person you list gets the notices as messages from your own app in WeCom, the company version of WeChat. OMC needs the company id, the app\'s agent id and its secret; you find them in the WeCom admin console.',
       when: 'Your company uses WeCom, and you want to hear about finished runs away from your desk.',
-      after: 'Only people in OMC_WECOM_ALLOWED_USERS get notices and may write. To answer Claude from the chat, you need Reply to notifications, a public callback URL, OMC_WECOM_TOKEN, OMC_WECOM_ENCODING_AES_KEY, OMC_WECOM_PORT and a route with "activation": "always" in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
+      after: 'Only people in OMC_WECOM_ALLOWED_USERS get notices and may write. To answer Claude, turn on Reply to notifications and set a public callback URL, OMC_WECOM_TOKEN, OMC_WECOM_ENCODING_AES_KEY and OMC_WECOM_PORT. Then add a chat route to your session, with activation always: see Replies on the Docs page below.',
       with: [
         { feature: 'reply-enabled', why: 'Receives your WeCom message. Its chat routes decide which session gets it.' },
       ],
@@ -180,7 +180,7 @@ export const guide: GuideFile = {
     weixin: {
       does: 'A WeChat bot sends the notices to every user you list. The bot runs on iLink, Tencent\'s service for WeChat bots. OMC needs the token of the bot and the ids of the users.',
       when: 'WeChat is the app you look at most often, and session news should be there too.',
-      after: 'Every user in OMC_WEIXIN_ALLOWED_USERS gets all notices and may write to the bot; with an empty list nothing is sent. If one fails, later ones get nothing. To answer Claude from the chat, you need Reply to notifications and an "activation": "always" route in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
+      after: 'Every user in OMC_WEIXIN_ALLOWED_USERS gets all notices and may write to the bot; with an empty list nothing is sent. If one fails, later ones get nothing. To answer Claude, turn on Reply to notifications. Then add a chat route to your session, with activation always: see Replies on the Docs page below.',
       with: [
         { feature: 'reply-enabled', why: 'Reads your WeChat message. Its chat routes decide which session gets it.' },
       ],
@@ -188,15 +188,15 @@ export const guide: GuideFile = {
     'nextcloud-talk': {
       does: 'A bot writes the notices in a Nextcloud Talk conversation. Talk is the chat inside Nextcloud, a file and office server that people and companies host themselves. OMC needs the server address, the id of the conversation and the secret of the bot.',
       when: 'You already run Nextcloud at home or at work and want no further chat service for this.',
-      after: 'Create the bot in Talk, with the same secret. To answer Claude from the chat, you need Reply to notifications, port 8647 open to Nextcloud (OMC_NEXTCLOUD_TALK_HOST), your user name in OMC_NEXTCLOUD_TALK_ALLOWED_USERS and an "activation": "always" route in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
+      after: 'Create the bot in Talk, with the same secret. To answer Claude, turn on Reply to notifications, open port 8647 to Nextcloud (OMC_NEXTCLOUD_TALK_HOST) and put your user name in OMC_NEXTCLOUD_TALK_ALLOWED_USERS. Then add a chat route to your session, with activation always: see Replies on the Docs page below.',
       with: [
         { feature: 'reply-enabled', why: 'Receives your Talk message. Its chat routes decide which session gets it.' },
       ],
     },
     'synology-chat': {
-      does: 'Notices show up in Synology Chat, the team chat that runs on a Synology storage device (NAS). In Synology Chat you create an incoming webhook, a link that accepts messages, and give that link to OMC.',
+      does: 'Notices show up in Synology Chat, the team chat that runs on a Synology storage device (NAS). In Synology Chat you create an incoming webhook, a link that accepts messages, and put that link in OMC_SYNOLOGY_CHAT_WEBHOOK_URL.',
       when: 'Your office keeps its files and its chat on a Synology device, and you want Claude\'s news there as well.',
-      after: 'Anyone with the https link can post. To answer Claude from the chat, you need Reply to notifications, OMC_SYNOLOGY_CHAT_TOKEN, a webhook to port 8648 here (OMC_SYNOLOGY_CHAT_HOST opens it), an "activation": "always" route in notifications.reply.routes (OMC_REPLY_ROUTES=1) and approving the code you are sent there.',
+      after: 'Anyone with the link can post. To answer Claude, turn on Reply to notifications, add an outgoing webhook to port 8648 here (OMC_SYNOLOGY_CHAT_HOST), put its token in OMC_SYNOLOGY_CHAT_TOKEN and approve the code you get. Then add a chat route to your session, with activation always: see Replies on the Docs page below.',
       with: [
         { feature: 'reply-enabled', why: 'Receives your Synology message. Its chat routes decide which session gets it.' },
       ],
@@ -204,7 +204,7 @@ export const guide: GuideFile = {
     'zalo-bot': {
       does: 'A Zalo bot sends the notices to one chat. Zalo is a messenger used mostly in Vietnam. The bot uses Zalo\'s own bot service, so your personal account is not involved. OMC needs the bot token and the id of the chat.',
       when: 'You use Zalo every day and want the notices from a separate bot, not from your own account.',
-      after: 'One chat gets all notices. To answer Claude from the chat, you need Reply to notifications, a public address to port 8649, OMC_ZALO_BOT_SECRET, your id in OMC_ZALO_BOT_ALLOWED_USERS and a route with "activation": "always" in notifications.reply.routes (OMC_REPLY_ROUTES=1). Only text is read.',
+      after: 'One chat gets all notices. To answer Claude, turn on Reply to notifications, give port 8649 a public address, set OMC_ZALO_BOT_SECRET and put your id in OMC_ZALO_BOT_ALLOWED_USERS. Then add a chat route to your session, with activation always: see Replies on the Docs page below. Only text is read.',
       with: [
         { feature: 'zalo-personal', why: 'The alternative: your own Zalo account through an unofficial program.' },
         { feature: 'reply-enabled', why: 'Receives your Zalo message. Its chat routes decide which session gets it.' },
@@ -221,7 +221,7 @@ export const guide: GuideFile = {
     clickclack: {
       does: 'A bot posts the notices in a channel on your ClickClack server. ClickClack is a chat server that OMC reaches at the address you set. Besides the address, OMC needs a bot token and the id of the channel.',
       when: 'Your group chats on a ClickClack server, and one channel should follow Claude\'s work.',
-      after: 'People in the channel can read every notice. To answer Claude from the chat, you need Reply to notifications, OMC_CLICKCLACK_WORKSPACE, your user id in OMC_CLICKCLACK_ALLOWED_USERS and a route with "activation": "always" in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
+      after: 'People in the channel can read every notice. To answer Claude, turn on Reply to notifications, set OMC_CLICKCLACK_WORKSPACE and put your user id in OMC_CLICKCLACK_ALLOWED_USERS. Then add a chat route to your session, with activation always: see Replies on the Docs page below.',
       with: [
         { feature: 'reply-enabled', why: 'Reads your ClickClack message. Its chat routes decide which session gets it.' },
       ],
@@ -229,7 +229,7 @@ export const guide: GuideFile = {
     twitch: {
       does: 'Viewers of a Twitch channel see the notices in its live chat. Twitch is a site for live video. OMC signs in as a bot account and needs its login name, its access token (OAuth) and the name of the channel.',
       when: 'You stream your coding, and viewers should see in the chat when Claude has finished a task.',
-      after: 'The chat is public: anyone can read the project name and, in tmux, terminal lines, unless OMC_NOTIFY_VERBOSITY=minimal is set. To answer Claude from the chat, you need Reply to notifications, your login in OMC_TWITCH_ALLOWED_USERS and an "activation": "always" route in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
+      after: 'The chat is public: anyone can read the project name and, in tmux, terminal text, unless OMC_NOTIFY_VERBOSITY=minimal is set. To answer, turn on Reply to notifications and put your login in OMC_TWITCH_ALLOWED_USERS. Then add a chat route to your session, with activation always: see Replies on the Docs page below.',
       with: [
         { feature: 'reply-enabled', why: 'Reads your Twitch message. Its chat routes decide which session gets it.' },
       ],
@@ -237,7 +237,7 @@ export const guide: GuideFile = {
   },
   options: {
     OMC_FEISHU_CONSUME: 'Turn it on if you approve steps from Feishu. Cards need Feishu inbox and omc lark and your id in OMC_FEISHU_AUTHORIZED_OPEN_IDS. Taps are read only with Reply to notifications and the lark-cli program; otherwise buttons do nothing.',
-    OMC_FEISHU_PROVIDER: 'Messages that a chat route passes to a session are saved and get a reaction; omc lark inbox lists and answers them. Replies to notices are not saved. Routes need notifications.reply.routes, Reply to notifications and OMC_REPLY_ROUTES=1.',
+    OMC_FEISHU_PROVIDER: 'Messages that a chat route passes to a session are saved and get a reaction; omc lark inbox lists and answers them. Replies to notices are not saved. Routes need Reply to notifications; see Replies in docs/NOTIFICATIONS.md.',
     OMC_NTFY_MARKDOWN: 'Turn it on if your ntfy app shows Markdown, a way to mark bold text and lists with signs such as ** and -. An app that does not support it shows the signs themselves.',
     OMC_IRC_TLS: 'Turn it off only for a server that offers no encrypted connection. Your messages and the server password then travel as plain text. Unless you set OMC_IRC_PORT, the port changes from 6697 to 6667.',
     OMC_SIGNAL_SELF_CHAT: 'For people with only one Signal number. Notices land in your Note to Self chat, and only what you write there is read. Set OMC_SIGNAL_RECIPIENT to the same number as OMC_SIGNAL_ACCOUNT, otherwise nothing is sent.',

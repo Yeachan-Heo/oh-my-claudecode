@@ -93,10 +93,10 @@ export const guide: GuideFile = {
       with: [],
     },
     observer: {
-      does: 'Decisions, promises and plans from a group chat become notes in the project\'s wiki, the pages OMC keeps for Claude. While omc observe runs, it collects messages from the chats you connected, and a Claude model turns them into short notes.',
+      does: 'Decisions, promises and plans from a group chat become notes in the project\'s wiki, the pages OMC keeps for Claude. omc observe --source slack --slack-source team starts it for the source team. While it runs, it collects messages, and a Claude model turns them into notes.',
       when: 'Your team settles things in Slack, and Claude should know what was decided when it works on the project.',
-      example: 'With the bot token in OMC_OBSERVER_SLACK_TOKEN, omc observe slack add --name team --channel <id> --dry-run checks the channel and prints the notice to post there.',
-      after: 'Chat text goes to Claude; only key-like strings and PASSWORD=value are masked. A new Slack source reads the last 30 days. Each batch of chat is one Claude call. iMessage needs a line from Photon, an outside service. One-to-one chats are skipped by default. Set the Slack token in the terminal that runs omc observe.',
+      example: 'omc observe slack add --name team --channel <id> --dry-run prints a notice for the members. Post it in the channel, then save the source with --members-notified in place of --dry-run.',
+      after: 'Chat text goes to Claude; only key-like strings and PASSWORD=value are masked. A new Slack source reads the last 30 days. One Claude call covers up to 50 messages or an hour. One-to-one chats are skipped by default. iMessage needs an account at Photon, an outside service. Set OMC_OBSERVER_SLACK_TOKEN in your terminal.',
       with: [],
     },
   },

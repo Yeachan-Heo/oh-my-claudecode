@@ -11,8 +11,8 @@ export const guide: GuideFile = {
     'agent-model-choice': {
       does: 'Strong models do the hard work and cheaper ones the rest, as you decide. You choose a Claude model for each helper agent, such as the planner, and one default model for each outside program used in teams, such as Codex or Gemini.',
       when: 'The planning and review agents run on opus, and your limit is used up by noon.',
-      after: 'You write the names yourself in .claude/omc.jsonc, or for all projects in ~/.config/claude-omc/config.jsonc. Stronger models cost more. Names for outside workers apply to teams you start afterwards. The two add-ons stay off: one needs Codex, the other matters only in editors that use OMC through ACP.',
-      youNeed: 'For helper agents, OMC installed as a Claude Code plugin. For outside workers, their program, for example codex or gemini, signed in.',
+      after: 'You write the names yourself, for example {"agents": {"planner": {"model": "sonnet"}}} in .claude/omc.jsonc, or in ~/.config/claude-omc/config.jsonc for all projects. Stronger models cost more. Off at first: Check the Codex model name, and One model for agents in your editor, for editors that run Claude through OMC.',
+      youNeed: 'For helper agents, OMC as a Claude Code plugin. For outside workers, their program, for example codex, signed in; Default models of outside workers shows an example of their entry.',
     },
   },
   features: {

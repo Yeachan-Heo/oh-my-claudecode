@@ -3,9 +3,9 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'team-run': {
-      does: 'You get several AI programs working on one job at once, such as Claude Code, Codex or Gemini, each in its own terminal pane. Number the parts of the job and each worker gets one. OMC warns you when the computer is busy or two workers edit one file, and counts the results.',
+      does: 'Several AI programs work on one job at once, such as Claude Code, Codex or Gemini, each in its own terminal pane. Put each part of the job on its own numbered line, and each worker gets one. OMC warns you when the computer is busy or two workers edit one file, and counts results.',
       when: 'A job has three separate parts, such as tests, docs and a bug fix, and you want them done at the same time.',
-      after: 'omc team works even with this bundle off. Every worker uses up your subscription or API credit. The part that keeps the steps in order acts only in the skill /oh-my-claudecode:team, which uses Claude helpers. The check of the final report is off at first. You set the number of workers and other AI programs by hand.',
+      after: 'omc team works even with this bundle off. Every worker uses up your subscription or API credit. Keep team steps in order acts only in the skill /oh-my-claudecode:team: it refuses the final check while tasks are open. Check readiness after a team run, off at first, tests whether the files the final report names exist.',
       youNeed: 'tmux, a program that keeps terminals running (psmux on Windows), and the command-line program of each worker, installed and signed in. Workers use Claude Code unless you name another.',
     },
     'team-delivery': {

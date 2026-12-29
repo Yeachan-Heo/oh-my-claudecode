@@ -5,7 +5,7 @@ export const guide: GuideFile = {
     'controlled-browser': {
       does: 'Claude can use a website the way a person does: open a page, click, type and look at the result. It works in a Chrome with its own data folder, so your everyday tabs and logins stay out of reach. You can choose Firefox instead.',
       when: 'Claude changed the contact form on your website, and you want it to fill the form in and check that sending works.',
-      after: 'The browser shows no window unless you change that in its profile. What Claude reads on a page goes to the model, and a page can contain text that tries to give Claude orders. Restart Claude Code to load the browser. Both add-ons stay off: one sends page addresses to archive sites, the other saves login cookies.',
+      after: 'The browser shows no window unless you change that in its profile. What Claude reads goes to the model, and a page can hold orders for Claude. Restart Claude Code to load the browser. Off at first: Find copies of blocked pages, which sends page addresses to archive sites, and Save one site\'s login to a file.',
       youNeed: 'Node.js 22 or newer with npx, and Chrome. Chromium, Brave, Edge and Opera may work too. For Firefox: an installed Firefox that is not the Snap package.',
     },
     'phone-calls': {
@@ -33,7 +33,7 @@ export const guide: GuideFile = {
       youNeed: 'An account and key for each kind: pictures (OpenAI, Gemini, OpenRouter or Alibaba), speech (OpenAI or xAI), songs (Letta Cloud), video (fal or Letta Cloud).',
     },
     'read-media': {
-      does: 'You name a recording or a video in your message, and Claude gets its spoken text or a sheet of pictures from it. A second part lets Claude ask another AI model what is in an image or on a PDF page. You choose one part or both.',
+      does: 'You name a recording or a video in your message, and Claude gets its spoken text or a sheet of pictures from it. Ask a model about images and PDFs does something else: another AI model tells Claude what is in an image or on a PDF page. You choose one or both.',
       when: 'A colleague sent a voice message and a screen recording of a bug, and you want Claude to work from them.',
       after: 'Images and PDF pages for the other model leave this computer, and that service bills them. Audio leaves it only if you set a speech service. Large PNG files may open as smaller copies (never in auto mode), so small text can be unreadable. OMC also keeps the text it gets from media files in the project.',
       youNeed: 'For audio: whisper, parakeet-mlx or a speech service. For video: ffmpeg. For images and PDF pages: a model that sees pictures in your OMC provider profile.',
@@ -69,9 +69,10 @@ export const guide: GuideFile = {
       ],
     },
     'voice-call': {
-      does: "Turns on the part of OMC that places calls and receives the phone provider's messages about them. Its settings are in ~/.claude/.omc/voice/calls.json. With Twilio it can also call you back when you ring its number.",
+      does: 'OMC can place phone calls and receive the phone company\'s messages about them. You describe your account in ~/.claude/.omc/voice/calls.json. With Twilio, every caller hears a busy signal, and only your own number is then called back.',
       when: 'You are away from the computer, ring the Twilio number, and OMC calls you back so that you can talk to Claude.',
-      after: 'Real calls cost money. This switch alone gives Claude no tool. The provider must reach this computer over public https. For callbacks set ownerNumber and a defaultPolicy other than none in calls.json, then run omc voice serve; at most 5 an hour, 20 a day. Call text is saved in calls.jsonl.',
+      example: 'calls.json for Twilio, token in OMC_TWILIO_AUTH_TOKEN: {"provider":"twilio","accountId":"AC...","from":"+15555550100","publicBaseUrl":"https://calls.example.com"}. The Docs page lists all fields.',
+      after: 'Real calls cost money. This switch alone gives Claude no tool. The phone company must reach this computer over public https. For callbacks add ownerNumber and defaultPolicy safe-read-only or owner, and keep omc voice serve running: at most 5 an hour, 20 a day, and no other calls meanwhile. Text is saved in calls.jsonl.',
       with: [
         { feature: 'tools-voice', why: 'Gives Claude the tool that places the calls.' },
       ],
@@ -89,7 +90,7 @@ export const guide: GuideFile = {
       does: "omc meet keeps what was said, line by line, with the speaker's name. You or Claude add each line, or Discord voice if you set it up. While omc meet transcript start runs, Claude writes a notes file every five minutes and at the end: participants, decisions, tasks and risks.",
       when: 'You lead a weekly call, and afterwards somebody has to send round what was decided.',
       example: 'Run omc meet transcript start weekly in one terminal. In another: omc meet transcript add weekly Anna "We ship on Friday". The notes list it under Decisions.',
-      after: 'Each round of notes is a Claude run that uses your quota; the notes of a very long meeting cover only its newest part. It needs the omc and claude commands, not the OMC plugin. omc meet join only opens a Teams or Zoom call in a browser; it needs playwright, which OMC does not install. Files stay until you delete them.',
+      after: 'Each round of notes is a Claude run that uses your quota; it reads only the newest 60 KB of the transcript. It needs the omc and claude commands, not the plugin. omc meet join only opens a Teams or Zoom call; it needs playwright, which you install. Files stay in ~/.claude/.omc/meetings until you delete them.',
       with: [
         { feature: 'tools-meetings', why: 'Claude can add lines and read the notes from the chat.' },
         { feature: 'discord-voice', why: 'Fills the transcript with speech from a Discord voice channel.' },

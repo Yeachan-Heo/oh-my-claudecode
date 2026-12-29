@@ -23,7 +23,7 @@ export const guide: GuideFile = {
     'special-files': {
       does: 'Claude can look into SQLite databases and into zip and tar archives without unpacking them. It also gets tools that pick values out of JSON files, change one value in a settings file and edit text saved in an old encoding.',
       when: 'A customer sends a database file, a zip with logs and a text file whose accented letters look broken.',
-      after: 'Two of the tools change files: the one for settings and the one for old encodings. The others only read. What Claude reads goes into the conversation, and most of the tools also open files outside the project. Old Word, Excel and PowerPoint files stay closed until you turn that part on.',
+      after: 'Two of the tools change files: the one for settings and the one for old encodings. The others only read. What Claude reads goes into the conversation, and most of the tools also open files outside the project. Old Word, Excel and PowerPoint files stay closed until you turn on Old Office files (.doc, .xls, .ppt).',
       youNeed: 'A restart of Claude Code after you turn it on. Old Office files also need LibreOffice.',
     },
   },
@@ -31,7 +31,7 @@ export const guide: GuideFile = {
     computer: {
       does: 'Claude takes pictures of your screen, which go into the conversation, reads the parts of a window, clicks, types and starts programs. The work is done by qwen-cua-driver, a separate program that OMC adds to the tool servers of Claude Code and Codex.',
       when: 'You want Claude to check a desktop program the way a person would: open it, press a button and look at the result.',
-      after: 'It never asks. The OMC plugin stops only launching terminals and password managers and typing text like an API key; open windows and plain passwords are not protected. Turning this off ends the guard but keeps the driver: delete qwen-cua-driver from the OMC, Claude and Codex settings. Linux needs X11. Restart after.',
+      after: 'The driver never asks. The OMC plugin only refuses to open a terminal or password manager and to type text like an API key. Windows already open and plain passwords are not protected; Codex has no check. Turning this off keeps the driver: delete qwen-cua-driver from the OMC, Claude and Codex settings. Linux needs X11.',
       with: [
         { feature: 'desktop', why: 'On Linux, reads windows as text and needs no separate driver.' },
       ],

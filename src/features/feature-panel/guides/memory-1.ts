@@ -3,9 +3,9 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'project-recall': {
-      does: 'When you ask about something settled before, Claude gets the matching notes from this project together with your question. This bundle also makes notes easier to find, collects lines worth keeping for your review, checks new notes, and repeats your most important rules.',
+      does: 'When you ask about something settled before, Claude gets the matching notes from this project together with your question. It also ranks notes for search, collects lines worth keeping for /oh-my-claudecode:memory-review, checks new notes and repeats your high-priority rules.',
       when: 'You ask Claude to remember why the project uses this database, and it guesses although the reason is in the notes.',
-      after: 'Claude Code\'s own memory is not searched. Session start marks saved rules as background, so Claude may follow them less. The lookup needs words such as remember or last time. Notes stay on your computer unless you set up an outside service. Repeated rules make the chat longer. New tools appear after a restart.',
+      after: 'Only remember, last time, we decided and five Polish phrases such as pamiętasz start the lookup; for other languages turn on Look for notes with every message. Saved rules are marked as background, so Claude may follow them less; repeating some makes the chat longer. Notes stay here unless you add an outside service.',
       youNeed: 'Some saved notes, rules or wiki pages in the project, and OMC installed as a Claude Code plugin.',
     },
     'memory-copies': {
@@ -17,7 +17,7 @@ export const guide: GuideFile = {
     'wiki-upkeep': {
       does: 'You can check what a wiki statement is based on and what a page said before. The wiki is a folder of pages where Claude keeps knowledge about the project. This bundle saves old versions, evidence for statements, and named links between pages.',
       when: 'A wiki page says the opposite of what you remember, and nobody knows when it changed.',
-      after: 'Old versions are saved from now on; earlier changes cannot be recovered. Evidence and links are saved only when Claude adds them, so ask for them. Links also need a table of link types in .omc/wiki/SCHEMA.md. For the report, ask Claude to check the wiki. The new tools appear after you restart Claude Code.',
+      after: 'Old versions are saved from now on; earlier changes cannot be recovered. Evidence and links are saved only when Claude adds them, so ask for them. Links also need a table of link types in .omc/wiki/SCHEMA.md. For the report, ask Claude to check the wiki. Restart Claude Code to get these tools.',
       youNeed: 'A project wiki. To start one, ask Claude to add a page with /oh-my-claudecode:wiki.',
     },
     'document-work': {
@@ -32,7 +32,7 @@ export const guide: GuideFile = {
       does: 'Claude gets what you settled earlier without having to look for it. When you ask about the past, OMC compares your words with the saved notes and rules of the project and with approved wiki pages, and adds up to three matches to your message.',
       when: 'You ask Claude to remember why the team dropped Redis, and the answer is in a note from last month.',
       example: 'You write: remember how we deploy to staging? The saved note about staging goes to Claude with your question.',
-      after: 'Claude Code\'s own memory is not searched. A wiki page counts as approved only if recall: true and a recall_summary stand at its top; you add them by hand. The lookup starts with remember, last time, we decided and a few Polish words. A note is not repeated for eight messages. Works only with the OMC plugin.',
+      after: 'A wiki page counts as approved only if recall: true and a recall_summary stand at its top; you add them by hand. By default only remember, last time, we decided, ostatnio, wcześniej, pamiętasz, jak ustaliliśmy and dlaczego wybraliśmy start the lookup. Claude Code\'s own memory is not searched. Needs the OMC plugin.',
       with: [
         { feature: 'memory-index', why: 'When no approved note matches, Claude gets the titles of other matching wiki pages.' },
         { feature: 'memory-capture', why: 'Helps you save notes, so that there is something to find.' },
@@ -71,7 +71,7 @@ export const guide: GuideFile = {
     'memory-guard': {
       does: 'A new note that contradicts an older one does not slip in unnoticed. OMC compares the two and marks both when they disagree. You can also ban words or phrases; a note that contains one is refused.',
       when: 'One note says the project uses npm, a newer one says pnpm, and Claude follows whichever it finds.',
-      after: 'At first nothing is banned; ask Claude to add a phrase to the memory blacklist. OMC compares words, so it misses the same idea in other words. If a note in Claude Code\'s own memory contradicts a wiki page, you are asked before it is saved. The new tools appear after you restart Claude Code.',
+      after: 'At first nothing is banned; ask Claude to add a phrase to the memory blacklist. OMC compares words, so it misses the same idea in other words. If a note in Claude Code\'s own memory contradicts a wiki page, you are asked before it is saved. Restart Claude Code to get the tools for banned phrases and contradictions.',
       with: [
         { feature: 'wiki-history', why: 'Needed to settle a contradiction between wiki pages.' },
         { feature: 'memory-recall', why: 'Does not bring up notes marked as contradicting until you settle it.' },
@@ -159,7 +159,7 @@ export const guide: GuideFile = {
       does: 'You can see what a wiki page said before it was changed. OMC saves the old text at every change. Claude can also read the wiki as it was on a given day, and replace or withdraw a page without losing it.',
       when: 'The page about payments was rewritten, and you want to know what it said in March.',
       example: 'omc memory history billing lists the saved versions of the wiki page billing.',
-      after: 'Versions are saved only from the moment you turn this on. Pages that were replaced or withdrawn no longer appear in normal searches. If you delete a page, its old versions are deleted with it. The new tools appear after you restart Claude Code.',
+      after: 'Versions are saved only from the moment you turn this on. Pages that were replaced or withdrawn no longer appear in normal searches. If you delete a page, its old versions are deleted with it. Restart Claude Code to get the tools that read old versions and replace or withdraw pages.',
       with: [
         { feature: 'memory-guard', why: 'Contradictions between wiki pages can then be settled.' },
         { feature: 'wiki-graph', why: 'Duplicate pages found there can then be merged.' },

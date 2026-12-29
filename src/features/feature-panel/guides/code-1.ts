@@ -23,7 +23,7 @@ export const guide: GuideFile = {
     'careful-edits': {
       does: 'Claude gets a tool that edits several files in one call and writes nothing if any part does not fit. Each file it reads carries a short tag. If the file has changed since, an edit by line number is refused. A second tool applies patches and can undo them.',
       when: 'You or another session change files while Claude is working on them.',
-      after: 'Claude keeps its own edit tools, which ignore the tag, and decides which to use. Edits made with the new tools are not linted by Check files after each edit, are not noticed by Verify before saying done and cannot be taken back with /rewind. Restart Claude Code to get the tools.',
+      after: 'Claude keeps its own edit tools, which ignore the tag, and decides which to use. Edits made with the tools of this bundle are not linted by Check files after each edit, are not noticed by Verify before saying done and cannot be taken back with /rewind. Restart Claude Code to get the tools.',
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
   },

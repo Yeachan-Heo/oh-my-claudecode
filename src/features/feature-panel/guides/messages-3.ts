@@ -26,7 +26,7 @@ export const guide: GuideFile = {
       does: 'Your answer in the chat is typed into the Claude session that sent the notice. You use the reply function of the chat app, so OMC knows which session you mean. A small background program, the reply listener, reads the chat while sessions are open.',
       when: 'Claude stopped with a question while you are on the train, and a short answer from your phone would let it go on.',
       example: 'Telegram says that Claude is waiting. You reply to that message: use the second option and run the tests. The session goes on with your text.',
-      after: 'People you allow can steer Claude. The session must run in tmux or Herdr, which keep terminals open. Permission prompts cannot be answered this way. Replies are cut at 500 characters. ntfy, SMS, IRC and others need a chat route (OMC_REPLY_ROUTES=1) with activation "always". New settings count after all sessions end.',
+      after: 'People you allow can steer Claude. The session must run in tmux or Herdr, which keep terminals open. Permission prompts cannot be answered this way. Replies are cut at 500 characters. For ntfy, SMS, IRC and some others also add a chat route: see the Docs page below. New settings count after all sessions end.',
       with: [
         { feature: 'notify', why: 'Sends the notices that you reply to.' },
         { feature: 'telegram', why: 'The quickest start: a private chat with your bot needs no list of allowed people.' },
@@ -192,7 +192,7 @@ export const guide: GuideFile = {
     OMC_CHANNEL_MEDIA: 'For a screenshot or a PDF sent from your phone. Up to 5 files per message land in .omc/inbox of the project: images to 8 MB, PDF and MP4 to 20 MB. Other types are dropped; audio needs a speech recognizer. Long notices are split, not cut.',
     OMC_REPLY_CARRY_CURSORS: 'For people with chat routes who also write when no session is open. Normally those messages are skipped. With this on they are typed in later, so an old instruction can arrive when it no longer fits. Covers Telegram, Discord and Feishu.',
     OMC_REPLY_INCLUDE_PREFIX: 'On by default, so Claude can tell a chat reply from what you type yourself. Turn it off if a reply must arrive without the mark, for example one that starts with a slash command.',
-    OMC_REPLY_ROUTES: 'Listed senders can steer a session. notifications.reply.routes: platform, chat, allowFrom, target. By default the bot must be mentioned; SMS, IRC, Slack need activation "always" or mentionPatterns. One bad entry stops all routes.',
+    OMC_REPLY_ROUTES: 'People you list can steer a session without replying to a notice. Replies in docs/NOTIFICATIONS.md says what a route needs. By default the bot must be mentioned; set activation to always for SMS and IRC. One bad route stops all.',
     OMC_CHANNEL_GROUP_PERSONA: 'For a QQ chat that wants to talk to Claude. Each message from an allowed person is a Claude run on your limit, up to 50 a day per chat. Claude has no tools there and reads none of your files. Notice replies and routes work as before.',
     OMC_ROOM_EVENTS: 'For a team chat that Claude should follow without being interrupted. The newest 50 messages of each room in notifications.reply.rooms are kept. Claude reads them with Chat rooms for Claude (tools-channels). It needs OMC_REPLY_ROUTES=1.',
     OMC_VOICE_REWRITE: 'For voice answers in Telegram. A small model rewords the answer as natural speech, one extra Claude call each time. Without it, fixed rules read a web address as "link" and only name code blocks. Needs OMC_VOICE_TELEGRAM_REPLY=1.',

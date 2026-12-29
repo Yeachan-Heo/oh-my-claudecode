@@ -5,7 +5,7 @@ export const guide: GuideFile = {
     'subagent-reports': {
       does: 'Helper agents (subagents) that Claude starts hand in usable work. An OMC agent with an empty or incomplete report is sent back to finish it. Claude can reopen reports later, get named fields from tasks that ask for them, and pass an agent\'s question to you.',
       when: 'You often let several agents review or search, and some come back with one line or with nothing.',
-      after: 'Agents sometimes run a little longer, because each return is another model turn; after three returns an agent may stop anyway. Only OMC\'s own agents are checked for missing parts. Reports are saved for 14 days, with known secret formats masked. New tools appear after you restart Claude Code.',
+      after: 'Agents sometimes run a little longer, because each return is another model turn; after three returns an agent may stop anyway. Only OMC\'s own agents are checked for missing parts. Reports are saved for 14 days, with known secret formats masked. Restart Claude Code to get the tools for saved reports and named fields.',
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
     'session-coordinator': {

@@ -3,19 +3,19 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'git-safety': {
-      does: "If Claude or a script destroys changes you have not committed, you can take the files back. OMC saves the files once for each message you send, before Claude's first change, and again before Claude runs a program. An optional guard refuses git commands that discard such work.",
+      does: 'If Claude or a script destroys changes you have not committed, you can take the files back. OMC saves the files once for each message you send, before Claude\'s first change, and again before Claude runs a program. It can also refuse git commands that discard such work.',
       when: 'Claude works in a project where you also have changes of your own that are not committed yet.',
-      after: "The copy per message is already on in most git projects; this bundle adds the one before programs, which start a little later. Files that git ignores are usually not copied. Claude can still run git push and git reset --hard unless you turn on the guard; OMC's unattended modes refuse them. Most copies last 7 days.",
+      after: 'The copy per message is already on in most git projects; this bundle adds the one before programs, which start a little later. Files git ignores are rarely copied. Only OMC\'s unattended modes refuse git push and git reset --hard, until you turn on Block git push and destructive commands. Most copies last 7 days.',
       youNeed: 'A project in git, and OMC installed as a Claude Code plugin.',
     },
     'write-checks': {
       does: 'Some edits are stopped before they reach your files. OMC refuses new code that is often unsafe, such as eval( or switched-off certificate checks, and changes to files that a program generates. Claude is told why and can look for another way.',
       when: 'Claude writes more code than you can read closely, and you want the obvious risks stopped first.',
-      after: 'Harmless code is refused too when it matches, for example exec( in JavaScript, and you cannot approve it in the chat. To let it through, turn that check off and start a new session. Risky code already in your files is not reported.',
+      after: 'Harmless code is refused too when it matches, for example exec( in JavaScript, and you cannot approve it in the chat. To let it through, turn off Block risky code in file edits and start a new session. Risky code already in your files is not reported.',
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
     'tamper-checks': {
-      does: "Claude cannot quietly open a pull request that gives it more rights: OMC refuses it. A skill you import from a web address is scanned before it is saved. A third check, off at first, tells you whether OMC's hook files, small programs Claude Code starts by itself, have changed.",
+      does: 'Claude cannot quietly open a pull request that gives it more rights: OMC refuses it. A skill you import from a web address is scanned before it is saved. Check OMC\'s hook files for changes, off at first, watches the small programs of OMC that Claude Code starts by itself.',
       when: 'You install skills written by strangers, or Claude opens pull requests in a project with .claude settings.',
       after: 'The refusal is a warning sign, not a lock: Claude can repeat the command with an approval in front. A clean scan does not prove that a skill is safe. The check of the hook files is off because it also refuses commands such as cp notes.txt ~/, and it reports a changed file only in a debug log.',
       youNeed: 'OMC installed as a Claude Code plugin. The skill scan also needs curl and the omc command.',
@@ -23,7 +23,7 @@ export const guide: GuideFile = {
     'private-data': {
       does: 'Private text is less likely to leave your computer by accident. OMC checks what Claude sends to GitHub, leaves text between <private> tags out of its own notes, and sends nothing from a session that you mark as off the record.',
       when: 'You work with customer data or internal notes, and Claude also writes issues and pull requests for you.',
-      after: 'Harmless text can be refused on its way to GitHub, for example a line with /tmp/x.log. The other two parts do nothing until you mark a text or a session. Claude still reads everything you give it, and data sent by curl or another program is not stopped.',
+      after: 'Harmless text can be refused on its way to GitHub, for example a line with /tmp/x.log. The <private> tags and the off-record mark do nothing until you use them. Claude still reads everything you give it, and data sent by curl or another program is not stopped.',
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
     'secret-store': {
