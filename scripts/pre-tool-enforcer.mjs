@@ -4584,14 +4584,10 @@ function agentDisallowedTools(subagentType) {
   if (!/^[a-zA-Z0-9_-]+$/.test(agentType)) return [];
   const agentFile = getPluginAgentDirs().map((dir) => join(dir, `${agentType}.md`)).find((file) => existsSync(file));
   if (!agentFile) return [];
-  try {
-    const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
-    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1] ?? '';
-    const line = /^disallowedTools:[ \t]*(.*)$/m.exec(frontmatter)?.[1] ?? '';
-    return line.split(',').map((name) => name.trim()).filter(Boolean);
-  } catch {
-    return [];
-  }
+  // readAgentFrontmatter reads only a regular file, so a FIFO in place of the definition cannot block the hook.
+  const frontmatter = readAgentFrontmatter(agentFile) ?? '';
+  const line = /^disallowedTools:[ \t]*(.*)$/m.exec(frontmatter)?.[1] ?? '';
+  return line.split(',').map((name) => name.trim()).filter(Boolean);
 }
 
 function planPhaseWriteRoots(stateDir, cwd) {

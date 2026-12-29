@@ -257,6 +257,14 @@ interface FeatureDetails extends Control {
   settings: SettingDetails[];
 }
 
+/**
+ * A stored list that is not text is changed by hand only: the panel refuses every change of it, and its howTo says how. The panel
+ * marks it with storedCustom and a howTo; a shell value may still show a known state for it.
+ */
+function heldByHand(view: SwitchView): boolean {
+  return view.storedCustom === true && view.howTo !== undefined;
+}
+
 function controlOf(view: SwitchView): Control {
   return {
     state: stateWord(view),
@@ -265,7 +273,7 @@ function controlOf(view: SwitchView): Control {
     ...(view.mode === undefined ? {} : { mode: view.mode }),
     ...(view.modes === undefined ? {} : { modes: view.modes }),
     whenUnset: view.whenUnset,
-    canToggle: view.canToggle,
+    canToggle: view.canToggle && !heldByHand(view),
     ...(view.howTo === undefined ? {} : { howTo: view.howTo }),
     effects: view.effects,
   };

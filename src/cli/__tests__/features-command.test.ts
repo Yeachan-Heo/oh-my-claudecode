@@ -282,6 +282,27 @@ describe('omc features', () => {
       expect(text).toContain(`Change: omc features set ${sample.feature} ${sample.name} on|off|${sample.modes.join('|')}`);
     });
 
+    it('show of a list in settings.json with a value that is not text gives the way by hand, and no Turn on or off line', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_ENABLE_TOOLS: ['homeassistant', 3] } }));
+      process.env.OMC_ENABLE_TOOLS = 'homeassistant';
+      await run('show', 'tools-homeassistant');
+      expect(exitCodeNow()).toBe(0);
+      const text = stdout.join('\n');
+      expect(text).toContain('How to set it: Fix it by hand in settings.json.');
+      expect(text).not.toContain('Turn on or off:');
+      expect(text).not.toContain('Change: omc features');
+      expect(text).not.toContain('Reset: omc features');
+    });
+
+    it('show of a plain list in settings.json gives the Turn on or off line and no way by hand', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_ENABLE_TOOLS: 'homeassistant' } }));
+      await run('show', 'tools-homeassistant');
+      expect(exitCodeNow()).toBe(0);
+      const text = stdout.join('\n');
+      expect(text).toContain('Turn on or off: omc features enable|disable tools-homeassistant');
+      expect(text).not.toContain('How to set it:');
+    });
+
     it('show --json leaves out every revision', async () => {
       await run('show', 'telegram', '--json');
       expect(exitCodeNow()).toBe(0);
