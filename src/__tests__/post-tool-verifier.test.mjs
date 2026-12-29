@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { execFileSync, execSync, spawn } from 'child_process';
-import { delimiter, isAbsolute, join } from 'path';
+import { isAbsolute, join } from 'path';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync, utimesSync } from 'fs';
 import { createHash } from 'crypto';
 import { pathToFileURL } from 'url';

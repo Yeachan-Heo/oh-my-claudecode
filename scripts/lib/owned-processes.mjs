@@ -68,9 +68,10 @@ function hasDate(record) {
   return typeof record.createdAt === 'string' && Number.isFinite(Date.parse(record.createdAt));
 }
 
-// Whether a record was written in another PID namespace, or before the field existed (its namespace is then null).
+// Whether a record was written in another PID namespace, or before the field existed (the field is absent).
+// A missing field is foreign even where this process has no namespace (null on platforms other than Linux).
 function foreignNamespace(record) {
-  return (record.pidNamespace ?? null) !== PID_NAMESPACE;
+  return !('pidNamespace' in record) || record.pidNamespace !== PID_NAMESPACE;
 }
 
 // Whether a pid is held by some process, probed with signal 0: ESRCH means none, EPERM means one that another user owns.
