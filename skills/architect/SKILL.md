@@ -39,8 +39,8 @@ cheapest moment to reject a design is before it has code on it.
    the invariants it must preserve.
 
    For a large or contested design, use the `arena` skill instead of steps
-   2 and 3, loading it through `skill-router`, only when the user already
-   invoked it or authorized its spending. Ask for
+   2 and 3 only when the user already invoked it or authorized its spending;
+   load it through `skill-router`. Ask for
    design only, judge by step 3's criteria, then resume at step 4.
    Without that explicit authority, keep the local comparison,
    record that the arena branch did not run, and leave the remaining

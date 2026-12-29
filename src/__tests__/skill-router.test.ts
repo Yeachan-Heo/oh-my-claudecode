@@ -20,12 +20,17 @@ const requireFromHere = createRequire(import.meta.url);
 const yaml = requireFromHere('js-yaml') as { load: (source: string) => unknown };
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
+const SCRIPTS_LIB_DIR = join(REPO_ROOT, 'scripts', 'lib');
 const ROUTER_DIR = join(SKILLS_DIR, 'skill-router');
 const ROUTER_SCRIPT = join(ROUTER_DIR, 'resolve.mjs');
 
 type ResolverModule = {
-  resolveOnDemandSkill: (name: string, scriptDir?: string) => string;
+  resolveOnDemandSkill: (name: string, scriptDir?: string, options?: { cwd?: string }) => string;
 };
+
+function copyScriptLib(root: string): void {
+  cpSync(SCRIPTS_LIB_DIR, join(root, 'scripts', 'lib'), { recursive: true });
+}
 
 function frontmatter(path: string): Record<string, unknown> {
   const content = readFileSync(path, 'utf8');
@@ -115,6 +120,7 @@ describe('skill-router on-demand catalog', () => {
     const pluginRoot = mkdtempSync(join(tmpdir(), 'omc-skill-router-plugin-'));
     try {
       mkdirSync(join(standaloneRoot, 'skills'), { recursive: true });
+      copyScriptLib(standaloneRoot);
       cpSync(ROUTER_DIR, join(standaloneRoot, 'skills', 'skill-router'), { recursive: true });
       for (const name of names) {
         mkdirSync(join(standaloneRoot, 'skills', name), { recursive: true });
@@ -125,8 +131,16 @@ describe('skill-router on-demand catalog', () => {
         expect(resolved, `${name} standalone body`).toBe(join(standaloneRoot, 'skills', name, 'SKILL.md'));
         expect(existsSync(resolved)).toBe(true);
       }
+      const standaloneCli = spawnSync(
+        process.execPath,
+        [join(standaloneRoot, 'skills', 'skill-router', 'resolve.mjs'), 'hud'],
+        { encoding: 'utf8', env: { ...process.env, OMC_SKILL_STATES: '0' } },
+      );
+      expect(standaloneCli.status, standaloneCli.stderr).toBe(0);
+      expect(standaloneCli.stdout.trim()).toBe(join(standaloneRoot, 'skills', 'hud', 'SKILL.md'));
 
       mkdirSync(join(pluginRoot, 'skills'), { recursive: true });
+      copyScriptLib(pluginRoot);
       cpSync(ROUTER_DIR, join(pluginRoot, 'skills', 'skill-router'), { recursive: true });
       for (const name of names) {
         mkdirSync(join(pluginRoot, 'skills', name), { recursive: true });
@@ -143,6 +157,13 @@ describe('skill-router on-demand catalog', () => {
         expect(resolved, `${name} plugin archived body`).toBe(join(pluginRoot, 'skill-bodies', name, 'SKILL.md'));
         expect(readFileSync(resolved, 'utf8')).toBe(readFileSync(join(SKILLS_DIR, name, 'SKILL.md'), 'utf8'));
       }
+      const pluginCli = spawnSync(
+        process.execPath,
+        [join(pluginRoot, 'skills', 'skill-router', 'resolve.mjs'), 'hud'],
+        { encoding: 'utf8', env: { ...process.env, OMC_SKILL_STATES: '0' } },
+      );
+      expect(pluginCli.status, pluginCli.stderr).toBe(0);
+      expect(pluginCli.stdout.trim()).toBe(join(pluginRoot, 'skill-bodies', 'hud', 'SKILL.md'));
     } finally {
       rmSync(standaloneRoot, { recursive: true, force: true });
       rmSync(pluginRoot, { recursive: true, force: true });
@@ -207,6 +228,160 @@ describe('skill-router on-demand catalog', () => {
     const rejected = spawnSync(process.execPath, [ROUTER_SCRIPT, 'launch'], { encoding: 'utf8' });
     expect(rejected.status).toBe(1);
     expect(rejected.stderr).toContain('Unknown on-demand skill');
+  });
+});
+
+describe('skill-router skill states', () => {
+  type StateFixture = { root: string; project: string; home: string; configDir: string };
+
+  function makeFixture(): StateFixture {
+    const root = mkdtempSync(join(tmpdir(), 'omc-skill-router-states-'));
+    const project = join(root, 'project');
+    const home = join(root, 'home');
+    const configDir = join(root, 'claude-config');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    return { root, project, home, configDir };
+  }
+
+  function writeConfig(path: string, value: unknown): void {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+  }
+
+  function runRouter(
+    fixture: StateFixture,
+    args: string[] = ['hud'],
+    options: { cwd?: string; states?: string | null; script?: string } = {},
+  ) {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: fixture.home, CLAUDE_CONFIG_DIR: fixture.configDir };
+    delete env.OMC_SKILL_STATES;
+    const states = options.states === undefined ? '1' : options.states;
+    if (states !== null) env.OMC_SKILL_STATES = states;
+    return spawnSync(process.execPath, [options.script ?? ROUTER_SCRIPT, ...args], {
+      cwd: options.cwd ?? fixture.project,
+      encoding: 'utf8',
+      env,
+    });
+  }
+
+  function restoreEnv(name: string, value: string | undefined): void {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+
+  it('resolves an enabled skill, honors OMC_SKILL_STATES, and denies user-disabled skills with empty stdout', () => {
+    const fixture = makeFixture();
+    try {
+      const enabled = runRouter(fixture);
+      expect(enabled.status, enabled.stderr).toBe(0);
+      expect(enabled.stdout.trim()).toBe(join(SKILLS_DIR, 'hud', 'SKILL.md'));
+
+      writeConfig(join(fixture.configDir, '.omc-config.json'), { skills: { disabled: ['hud'] } });
+      const switchOff = runRouter(fixture, ['hud'], { states: null });
+      expect(switchOff.status, switchOff.stderr).toBe(0);
+      expect(switchOff.stdout.trim()).toBe(join(SKILLS_DIR, 'hud', 'SKILL.md'));
+
+      const denied = runRouter(fixture);
+      expect(denied.status).toBe(1);
+      expect(denied.stdout).toBe('');
+      expect(denied.stderr).toContain('Skill hud is disabled (list: disabled in user scope)');
+      expect(denied.stderr).toContain('omc skills enable hud --scope user');
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it('denies a project-disabled skill from the user project directory', () => {
+    const fixture = makeFixture();
+    try {
+      writeConfig(join(fixture.project, '.omc', 'config.json'), { skills: { disabled: ['hud'] } });
+      const denied = runRouter(fixture);
+      expect(denied.status).toBe(1);
+      expect(denied.stdout).toBe('');
+      expect(denied.stderr).toContain('Skill hud is disabled (list: disabled in project scope)');
+      expect(denied.stderr).toContain('omc skills enable hud --scope project');
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it('denies default-off skills and resolves default-off or disabled skills after enable overrides', () => {
+    const fixture = makeFixture();
+    try {
+      const configPath = join(fixture.configDir, '.omc-config.json');
+      writeConfig(configPath, { skills: { defaultDisabled: ['hud'] } });
+      const defaultOff = runRouter(fixture);
+      expect(defaultOff.status).toBe(1);
+      expect(defaultOff.stdout).toBe('');
+      expect(defaultOff.stderr).toContain('Skill hud is disabled (list: defaultDisabled in user scope)');
+
+      writeConfig(configPath, { skills: { defaultDisabled: ['hud'], enabled: ['hud'] } });
+      const enabledOverride = runRouter(fixture);
+      expect(enabledOverride.status, enabledOverride.stderr).toBe(0);
+      expect(enabledOverride.stdout.trim()).toBe(join(SKILLS_DIR, 'hud', 'SKILL.md'));
+
+      writeConfig(configPath, { skills: { disabled: ['hud'] } });
+      expect(runRouter(fixture).status).toBe(1);
+      writeConfig(configPath, { skills: { enabled: ['hud'] } });
+      const reenabled = runRouter(fixture);
+      expect(reenabled.status, reenabled.stderr).toBe(0);
+      expect(reenabled.stdout.trim()).toBe(join(SKILLS_DIR, 'hud', 'SKILL.md'));
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it('throws the denial reason before returning any body path', async () => {
+    const fixture = makeFixture();
+    const previous = {
+      OMC_SKILL_STATES: process.env.OMC_SKILL_STATES,
+      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+      HOME: process.env.HOME,
+    };
+    try {
+      writeConfig(join(fixture.configDir, '.omc-config.json'), { skills: { disabled: ['hud'] } });
+      const resolver = (await import(pathToFileURL(ROUTER_SCRIPT).href)) as ResolverModule;
+      process.env.OMC_SKILL_STATES = '1';
+      process.env.CLAUDE_CONFIG_DIR = fixture.configDir;
+      process.env.HOME = fixture.home;
+      expect(() => resolver.resolveOnDemandSkill('hud', undefined, { cwd: fixture.project }))
+        .toThrow(/Skill hud is disabled \(list: disabled in user scope\)/);
+    } finally {
+      restoreEnv('OMC_SKILL_STATES', previous.OMC_SKILL_STATES);
+      restoreEnv('CLAUDE_CONFIG_DIR', previous.CLAUDE_CONFIG_DIR);
+      restoreEnv('HOME', previous.HOME);
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces skill states in a compact plugin layout with skill-bodies and shims', () => {
+    const fixture = makeFixture();
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'omc-skill-router-states-plugin-'));
+    try {
+      mkdirSync(join(pluginRoot, 'skills'), { recursive: true });
+      copyScriptLib(pluginRoot);
+      for (const name of ['skill-router', 'hud']) {
+        cpSync(join(SKILLS_DIR, name), join(pluginRoot, 'skills', name), { recursive: true });
+      }
+      expect(compactPluginSkillPayload(pluginRoot).errors).toEqual([]);
+      const script = join(pluginRoot, 'skills', 'skill-router', 'resolve.mjs');
+      const configPath = join(fixture.configDir, '.omc-config.json');
+      writeConfig(configPath, { skills: { disabled: ['hud'] } });
+      const denied = runRouter(fixture, ['hud'], { script });
+      expect(denied.status).toBe(1);
+      expect(denied.stdout).toBe('');
+      expect(denied.stderr).toContain('Skill hud is disabled (list: disabled in user scope)');
+
+      writeConfig(configPath, { skills: { enabled: ['hud'] } });
+      const enabled = runRouter(fixture, ['hud'], { script });
+      expect(enabled.status, enabled.stderr).toBe(0);
+      expect(enabled.stdout.trim()).toBe(join(pluginRoot, 'skill-bodies', 'hud', 'SKILL.md'));
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
   });
 });
 

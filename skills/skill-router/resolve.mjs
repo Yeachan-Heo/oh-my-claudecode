@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { skillStateDenialForName } from '../../scripts/lib/skill-state-gates.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SLUG = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
@@ -23,11 +24,16 @@ function isInside(root, target) {
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
 }
 
-export function resolveOnDemandSkill(name, scriptDir = SCRIPT_DIR) {
+export function resolveOnDemandSkill(name, scriptDir = SCRIPT_DIR, options = {}) {
   if (!SLUG.test(name) || !catalogNames(scriptDir).has(name)) {
     throw new Error(`Unknown on-demand skill: ${name}`);
   }
   const packageRoot = resolve(scriptDir, '..', '..');
+  const denial = skillStateDenialForName(`oh-my-claudecode:${name}`, {
+    cwd: options.cwd ?? process.cwd(),
+    skillsDirs: [resolve(packageRoot, 'skills')],
+  });
+  if (denial) throw new Error(denial);
   const archived = resolve(packageRoot, 'skill-bodies', name, 'SKILL.md');
   const installed = resolve(scriptDir, '..', name, 'SKILL.md');
   let body;
