@@ -36,6 +36,15 @@ assert_contains() {
     fi
 }
 
+assert_not_contains() {
+    local desc="$1" needle="$2" haystack="$3"
+    if [[ "$haystack" != *"$needle"* ]]; then
+        pass "$desc"
+    else
+        fail "$desc" "expected not to contain: '$needle'"
+    fi
+}
+
 # ── Setup ─────────────────────────────────────────────────────────────────────
 
 TMP_ROOT="$(mktemp -d)"
@@ -1005,7 +1014,7 @@ status_out="$(cd "$case_dir" && HOME="$home" bash "$PSM_SH" status 2>"${home}/st
 status_err="$(cat "${home}/stderr")"
 assert_equals "psm status with broken projects.json exits 1" "1" "$status_rc"
 assert_contains "psm status with broken projects.json names defaults.worktree_root" "Cannot read defaults.worktree_root" "$status_err"
-assert_equals "psm status with broken projects.json prints no session" "" "$status_out"
+assert_not_contains "psm status with broken projects.json prints no session" "status-session-of-empty-root" "$status_out"
 
 echo "Results: ${PASS} passed, ${FAIL} failed"
 

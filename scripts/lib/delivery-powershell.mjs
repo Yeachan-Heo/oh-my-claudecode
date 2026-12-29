@@ -236,7 +236,7 @@ function substitutionCommands(text, depth, checkTime) {
 // (no $, backtick, @ or quote expansion). opener is what the command follows (a separator, '=', '&', '(' or '{', or null); depth is the
 // number of ( and { the command is inside, counted from depth0. Returns { commands, why }: why is the reason the text is not read (a
 // string or here-string that is not closed, a .NET call that starts a process or runs a text, a ${ that is not closed), or '' when it is.
-// checkTime() runs once per segment of the text and may throw to end a reading that takes too long.
+// checkTime() is called per segment and every 4096 steps of the scans; it may throw to end a reading that takes too long.
 function readCommands(command, depth0, checkTime = () => {}) {
   const commands = [];
   let words = [];

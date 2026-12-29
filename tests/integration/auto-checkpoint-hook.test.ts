@@ -121,6 +121,15 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
     expect(git(dir, ['rev-parse', 'HEAD'])).toBe(headBefore);
   });
 
+  it('takes the turn point before research_exec, the only write of its turn', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+
+    await userTurn(dir, home, { OMC_AUTO_CHECKPOINT: '1' }, 'run the analysis', [{ tool_name: 'mcp__t__research_exec', tool_input: { code: 'x = 1' } }]);
+
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['auto t1 s1/main: run the analysis']);
+  });
+
   it('gives a later agent its own point when the tree changed after the main agent wrote', async () => {
     const dir = gitRepo();
     const home = tempDir('omc-auto-home-');
@@ -407,7 +416,7 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       ['acp_run', 'cwd'],
       ['debug', 'cwd'],
       ['python_repl', 'projectDir'],
-    ])('saves the repository that %s names in %s, not the one of the session', async (tool, field) => {
+    ])('saves the repository that %s names in %s, and the one of the session', async (tool, field) => {
       const { dir, call } = dirtyRepo();
       const other = gitRepo();
       writeFileSync(join(other, 'a.txt'), 'work in the other repository\n');
@@ -420,7 +429,8 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       await hook(dir);
       const saved = () => listCheckpoints(other).filter((entry) => entry.label.startsWith('work '));
       expect(saved()).toHaveLength(1);
-      expect(listCheckpoints(dir).filter((entry) => entry.label.startsWith('work '))).toHaveLength(0);
+      // The shell of the session is in its own repository, which is saved too.
+      expect(listCheckpoints(dir).filter((entry) => entry.label.startsWith('work '))).toHaveLength(1);
 
       // The session itself needs no repository.
       writeFileSync(join(other, 'a.txt'), 'more work in the other repository\n');
@@ -438,19 +448,20 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       ['Bash', 'shell'],
       ['Monitor', 'shell'],
       ['PowerShell', 'shell'],
-      ['mcp__t__sandbox_run', 'project'],
-      ['mcp__t__sandbox_batch', 'project'],
-      ['mcp__t__research_exec', 'project'],
-      ['mcp__t__debug', 'project'],
-      ['mcp__t__acp_run', 'project'],
-      ['mcp__t__python_repl', 'project'],
-    ])('after a cd to another repository, %s saves the one of the %s', async (toolName, saved) => {
+      ['mcp__t__sandbox_run', 'project and shell'],
+      ['mcp__t__sandbox_batch', 'project and shell'],
+      ['mcp__t__research_exec', 'project and shell'],
+      ['mcp__t__debug', 'project and shell'],
+      ['mcp__t__acp_run', 'project and shell'],
+      ['mcp__t__python_repl', 'project and shell'],
+    ])('after a cd to another repository, %s saves the %s', async (toolName, saved) => {
       const { dir: project } = dirtyRepo();
       const { dir: shell } = dirtyRepo();
       const env = hookEnv(tempDir('omc-auto-home-'), { OMC_PRESERVE_DIRTY: '1', CLAUDE_PROJECT_DIR: project });
       await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: shell, tool_name: toolName, tool_input: { command: 'npm test' } }, shell, env);
       const points = (dir: string) => listCheckpoints(dir).filter((entry) => entry.label.startsWith('work ')).length;
-      expect({ project: points(project), shell: points(shell) }).toEqual({ project: 0, shell: 0, [saved]: 1 });
+      const expected = saved === 'shell' ? { project: 0, shell: 1 } : { project: 1, shell: 1 };
+      expect({ project: points(project), shell: points(shell) }).toEqual(expected);
     });
 
     it.each(['no-such-directory', 'a.txt', 'x'.repeat(300)])('saves the repository of the session when a call names %s as its directory', async (cwd) => {
@@ -560,22 +571,44 @@ exec '${realGit}' "$@"
       for (const { id } of points) expect(git(join(process.env.HOME!, states[0]), ['ls-tree', '-r', '--name-only', id])).toBe('a.txt');
     });
 
-    it('keeps the pause after a failure and the filter notice apart for each repository', async () => {
+    it('keeps the pause and the filter notice of each repository apart', async () => {
       const { dir, call } = dirtyRepo();
       const other = gitRepo();
-      const inOther = { ...call, toolName: 'mcp__t__acp_run', input: { cwd: other } };
-      expect(await saveWork({ ...inOther, timeoutMs: 0 })).toContain(WORK_POINT_FAILED_NOTICE);
-      expect(await saveWork(inOther)).toBeUndefined();
-      expect(listCheckpoints(other)).toHaveLength(0);
-      expect(await saveWork(call)).toBeUndefined();
-      expect(listCheckpoints(dir)).toHaveLength(1);
+      const third = gitRepo();
+      git(third, ['config', 'filter.x.clean', 'cat']);
+      writeFileSync(join(other, 'a.txt'), 'other work\n');
+      const count = (repo: string) => listCheckpoints(repo).filter((entry) => entry.label.startsWith('work ')).length;
 
-      for (const repo of [dir, gitRepo()]) {
-        git(repo, ['config', 'filter.x.clean', 'cat']);
-        const named = { ...call, toolName: 'mcp__t__acp_run', input: { cwd: repo } };
-        expect(await saveWork(named)).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
-        expect(await saveWork(named)).toBeUndefined();
-      }
+      // The program's repository uses up the whole time limit and fails, so it is paused. The session's repository is not paused by that.
+      expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: other }, timeoutMs: 0 })).toContain(WORK_POINT_FAILED_NOTICE);
+      expect(await saveWork(call)).toBeUndefined();
+      expect([count(dir), count(other)]).toEqual([1, 0]);
+      // The paused repository gets no point until its pause ends.
+      expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: other } })).toBeUndefined();
+      expect(count(other)).toBe(0);
+
+      // A filter in the program's repository does not take the point of the session's repository.
+      writeFileSync(join(other, 'a.txt'), 'more other work\n');
+      // A second session: the pause of the first one is kept in its own file, so this session is not held by it.
+      const inThird = { ...call, sessionId: 's2', cwd: other, toolName: 'mcp__t__acp_run', input: { cwd: third } };
+      expect(await saveWork(inThird)).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+      expect([count(third), count(other)]).toEqual([0, 1]);
+      expect(await saveWork(inThird)).toBeUndefined();
+      expect([count(third), count(other)]).toEqual([0, 1]);
+    });
+
+    it('saves the session repository when the program runs outside git, where automatic points are off', async () => {
+      const { dir, call } = dirtyRepo();
+      const plain = tempDir('omc-auto-plain-');
+      expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: plain } })).toBeUndefined();
+      expect(listCheckpoints(dir).filter((entry) => entry.label.startsWith('work '))).toHaveLength(1);
+    });
+
+    it('takes one point for a program in another directory of the session repository', async () => {
+      const { dir, call } = dirtyRepo();
+      mkdirSync(join(dir, 'sub'));
+      expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: join(dir, 'sub') } })).toBeUndefined();
+      expect(listCheckpoints(dir).filter((entry) => entry.label.startsWith('work '))).toHaveLength(1);
     });
 
     it.skipIf(process.platform === 'win32').each([

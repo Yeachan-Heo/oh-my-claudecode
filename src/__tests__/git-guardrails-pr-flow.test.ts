@@ -146,6 +146,7 @@ describe('git guardrails under the PR flow', () => {
     "builtin eval 'git push origin main'",
     "bash -c $'git push origin main\\n'",
     "bash -c $'npm test\\ngit push origin main'",
+    "bash -c $'git push origin main # zażółć'",
     "bash -c $'\\u0067it push origin main'",
     "trap 'gh pr merge 12' EXIT",
     "trap 'git push origin HEAD' EXIT; git checkout main",
@@ -155,7 +156,7 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard(command, PR_FLOW_WORKER)).toBe(2);
   });
 
-  it.each(["trap 'git push -u origin HEAD' EXIT", "trap 'rm -f x' EXIT", 'trap - EXIT', 'trap -p EXIT', "bash -c $'npm test\\nnpm run lint'", `eval $'printf "a\\tb"'`])('allows %s', (command) => {
+  it.each(["trap 'git push -u origin HEAD' EXIT", "trap 'rm -f x' EXIT", 'trap - EXIT', 'trap -p EXIT', "bash -c $'npm test\\nnpm run lint'", `eval $'printf "a\\tb"'`, "bash -c $'echo zażółć'"])('allows %s', (command) => {
     setBranch(WORKER_BRANCH);
     expect(runGuard(command, PR_FLOW_WORKER)).toBe(0);
   });

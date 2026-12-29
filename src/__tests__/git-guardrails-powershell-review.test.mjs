@@ -192,33 +192,34 @@ describe('git guardrails: PowerShell location cmdlets track the directory', () =
 });
 
 describe('git guardrails: a PowerShell reading that runs past its time limit ends with the error', () => {
-  // The second call of checkTime throws; no clock is read, so the test does not depend on how long the reading takes.
-  const throwsOnSecondCall = () => {
+  // The nth call of checkTime throws; no clock is read, so the test does not depend on how long the reading takes. The numbers count the
+  // calls of one reading from its start: the flatten of the text, the assembled-name scan (one call per git or gh word), then the tokenizer
+  // and the reader.
+  const throwsOnCall = (n) => {
     let calls = 0;
     return () => {
       calls += 1;
-      if (calls === 2) throw new RangeError('reading it takes too long');
+      if (calls === n) throw new RangeError('reading it takes too long');
     };
   };
 
   it('passes the error of a plain command through', () => {
-    expect(() => powershellDelivery('git push origin main', '/cwd', throwsOnSecondCall())).toThrow(RangeError);
+    // Call 1 is the assembled-name scan; call 2 is the first call of the tokenizer.
+    expect(() => powershellDelivery('git push origin main', '/cwd', throwsOnCall(2))).toThrow(RangeError);
   });
 
   it('passes the error of a command inside a $( ... ) through', () => {
-    expect(() => powershellDelivery('"$(git push origin main)"', '/cwd', throwsOnSecondCall())).toThrow(RangeError);
+    // Calls 1-3 are the assembled-name scan, the tokenizer of the outer text and its double-quoted segment; call 4 is the first call of the
+    // nested reading of the $( ... ) text.
+    expect(() => powershellDelivery('"$(git push origin main)"', '/cwd', throwsOnCall(4))).toThrow(RangeError);
   });
 
   it('checks the deadline while reading one very large segment', () => {
-    const throwsOnFifthCall = () => {
-      let calls = 0;
-      return () => {
-        calls += 1;
-        if (calls === 5) throw new RangeError('reading it takes too long');
-      };
-    };
-    expect(() => powershellDelivery(`git push origin ${'a'.repeat(50_000)}`, '/cwd', throwsOnFifthCall())).toThrow(RangeError);
-    expect(() => powershellDelivery(`git push origin '${'a'.repeat(50_000)}'`, '/cwd', throwsOnFifthCall())).toThrow(RangeError);
+    // Calls 1-12 are the flatten (one per 4096 characters of the 50 016 or 50 018 characters), call 13 the assembled-name scan, calls 14-26 the
+    // tokenizer's start (one per 4096 characters). Call 27 is the tokenizer's loop at its 4096th character in the first text, and the scan
+    // of its quoted string at the 4096th character in the second.
+    expect(() => powershellDelivery(`git push origin ${'a'.repeat(50_000)}`, '/cwd', throwsOnCall(27))).toThrow(RangeError);
+    expect(() => powershellDelivery(`git push origin '${'a'.repeat(50_000)}'`, '/cwd', throwsOnCall(27))).toThrow(RangeError);
   });
 
   it('checks the deadline while the sieve scans many git words', () => {

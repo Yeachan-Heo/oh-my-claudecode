@@ -26,7 +26,7 @@ import { bashOnlyReads } from './effect-guard.mjs';
 import { preserveModeFromEnv } from './preserve-worktree.mjs';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
-const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl']);
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl', 'research_exec']);
 // The tools that run a program or another agent. The text of the call does not tell which files it changes or removes. A custom tool of the user
 // has a name of its own, so it is not here.
 const PROGRAM_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell', 'python_repl', 'research_exec', 'debug', 'acp_run', 'sandbox_run', 'sandbox_batch']);
@@ -255,18 +255,57 @@ function programDirectory(tool, input, cwd) {
 }
 
 /**
+ * The directories a program call saves a work point in: the one the program runs in (programDirectory). For a tool of the OMC server also
+ * the repository of `cwd` when it is another one, since the shell may have moved there with a cd. A shell tool runs in `cwd` alone.
+ */
+function workDirectories(tool, input, cwd) {
+  const target = programDirectory(tool, input, cwd);
+  if (SHELL_TOOLS.has(tool)) return [target];
+  const shell = gitRoot(cwd);
+  return shell !== null && shell !== gitRoot(target) ? [target, cwd] : [target];
+}
+
+/**
+ * The work point of one directory of a program call. The state of its repository (pausedUntil, filterNotified) is in `states` and is written
+ * at once, so a change here never drops the change of another directory. Returns the notice for the user, if any.
+ */
+async function workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause }) {
+  const repository = gitRoot(directory) ?? directory;
+  const state = states[repository] ?? {};
+  const remember = (change) => {
+    states[repository] = { ...states[repository], ...change };
+    writeState(path, states);
+  };
+  if (state.pausedUntil > Date.now()) return undefined;
+  try {
+    if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
+      if (state.filterNotified === true) return undefined;
+      remember({ filterNotified: true });
+      return AUTO_CHECKPOINT_FILTER_NOTICE;
+    }
+    // The label names the tool and not its command: a command can hold a secret, and `git push --mirror` sends the labels out.
+    checkpoint.recordWorkPoint(directory, `work ${sessionId}/${agentLabel(agentId)}: before ${tool}`, { shadowFallback: true, timeoutMs: deadline - Date.now() });
+    return undefined;
+  } catch (error) {
+    if (mayPause) remember({ pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
+    return `${WORK_POINT_FAILED_NOTICE} ${String(error?.message ?? error).split('\n')[0].slice(0, 300)}`;
+  }
+}
+
+/**
  * PreToolUse with OMC_PRESERVE_DIRTY: before a tool runs a program, record the work tree, whatever the call says it does. A failed
- * snapshot never blocks the tool. Returns the notice for the user, if any.
+ * snapshot never blocks the tool. Returns the notice for the user, if any. The directories are those of workDirectories; they share one
+ * time limit, the program directory first. A failure in one of them does not stop the work point of the other.
  */
 export async function saveWork({ sessionId, toolName, agentId, command, input, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS }) {
   if (preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' || !SESSION_ID.test(sessionId) || typeof toolName !== 'string') return undefined;
   const tool = bareToolName(toolName);
   if (!PROGRAM_TOOLS.has(tool)) return undefined;
-  const target = programDirectory(tool, input, cwd);
-  if (!autoCheckpointsOn(target)) return undefined;
   // A Monitor call without a command runs no program.
   if (tool === 'Monitor' && typeof command !== 'string') return undefined;
   if ((tool === 'Bash' || tool === 'Monitor') && bashOnlyReads(command)) return undefined;
+  const directories = workDirectories(tool, input, cwd).filter((directory) => autoCheckpointsOn(directory));
+  if (directories.length === 0) return undefined;
   // The resolver refuses an id that starts with "_" or "-", which SESSION_ID takes: such an id is hashed.
   const { writePath: path } = await resolveSessionStatePathsForHook(cwd, 'work-point', sessionId, {
     fileName: 'work-point.json',
@@ -275,25 +314,20 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
   });
   return withStateLock(path, async () => {
     const states = readState(path) ?? {};
-    const repository = gitRoot(target) ?? target;
-    const state = states[repository] ?? {};
-    const remember = (change) => writeState(path, { ...states, [repository]: { ...state, ...change } });
-    if (state.pausedUntil > Date.now()) return undefined;
     const checkpoint = await loadCheckpoints();
     const deadline = Date.now() + timeoutMs;
-    try {
-      if (checkpoint.snapshotFilters(target, { shadowFallback: true, timeoutMs }).length > 0) {
-        if (state.filterNotified === true) return undefined;
-        remember({ filterNotified: true });
-        return AUTO_CHECKPOINT_FILTER_NOTICE;
-      }
-      // The label names the tool and not its command: a command can hold a secret, and `git push --mirror` sends the labels out.
-      checkpoint.recordWorkPoint(target, `work ${sessionId}/${agentLabel(agentId)}: before ${tool}`, { shadowFallback: true, timeoutMs: deadline - Date.now() });
-      return undefined;
-    } catch (error) {
-      remember({ pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
-      return `${WORK_POINT_FAILED_NOTICE} ${String(error?.message ?? error).split('\n')[0].slice(0, 300)}`;
+    let notice;
+    for (const [index, directory] of directories.entries()) {
+      const left = deadline - Date.now();
+      // The first directory may have taken the whole time limit. Then the second gets no attempt, and a failure with little time left
+      // is not its own: the first one already told the user, and the second sets no pause.
+      if (index > 0 && left <= 0) break;
+      const mayPause = index === 0 || left > timeoutMs / 2;
+      // Every directory gets its point; the user hears only the first notice of the call.
+      const found = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause });
+      notice ??= found;
     }
+    return notice;
   });
 }
 

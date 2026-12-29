@@ -30,7 +30,7 @@ export function registerOwned(options: { pid: number; kind: string; group: boole
 /** Removes only the record that registerOwned returned for this registration. A group record stays while its group has members. */
 export function unregisterOwned(registration: OwnedRegistration | null | undefined): void;
 
-/** Whether a process group still has a member. Always false on Windows. */
+/** Whether a process group still has a member. A zombie member counts only while it still has threads (Linux /proc num_threads above 1). Always false on Windows. */
 export function groupAlive(pid: number): boolean;
 
 /** Every registered process with its state; unreadable records are skipped and named in notes. */

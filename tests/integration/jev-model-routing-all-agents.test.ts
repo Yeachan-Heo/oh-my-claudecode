@@ -125,8 +125,8 @@ describe("pre-tool-enforcer.mjs: Jev model-routing for every agent call", () => 
   }
 
   /** The tool input Claude Code would run: updatedInput when present, else the original. */
-  async function routedInput(input: ReturnType<typeof agentInput>, extraEnv: NodeJS.ProcessEnv = {}) {
-    const result = await runEnforcer(input, { ...env, ...extraEnv }, cwd);
+  async function routedInput(input: ReturnType<typeof agentInput>, extraEnv: NodeJS.ProcessEnv = {}, workDir = cwd) {
+    const result = await runEnforcer(input, { ...env, ...extraEnv }, workDir);
     expect(result.exitCode, result.stderr).toBe(0);
     const output = JSON.parse(result.stdout);
     expect(output.continue).toBe(true);
@@ -187,6 +187,53 @@ describe("pre-tool-enforcer.mjs: Jev model-routing for every agent call", () => 
     });
     expect(requests).toHaveLength(0);
     expect(routed).toEqual(agentInput({ subagent_type: "my-agent" }).tool_input);
+  }, 15000);
+
+  it("leaves a call alone when its definition sits in a subdirectory of the agents directory and names fable", async () => {
+    mkdirSync(join(cwd, ".claude", "agents", "team"), { recursive: true });
+    writeFileSync(join(cwd, ".claude", "agents", "team", "nested.md"), "---\nname: nested-agent\nmodel: fable\n---\n\nYou are an agent.\n", "utf8");
+    const input = agentInput({ subagent_type: "nested-agent" });
+    expect(await routedInput(input, { OMC_JEV_MODEL_ROUTING_ALL_AGENTS: "1" })).toEqual(input.tool_input);
+    expect(requests).toHaveLength(0);
+  }, 15000);
+
+  it("a project definition in a subdirectory that names fable wins over a user definition of the same name without a model", async () => {
+    mkdirSync(join(cwd, ".claude", "agents", "team"), { recursive: true });
+    writeFileSync(join(cwd, ".claude", "agents", "team", "nested.md"), "---\nname: nested-agent\nmodel: fable\n---\n\nYou are an agent.\n", "utf8");
+    writeAgent(join(cwd, "claude", "agents"), "nested-agent", "");
+    const input = agentInput({ subagent_type: "nested-agent" });
+    expect(await routedInput(input, { OMC_JEV_MODEL_ROUTING_ALL_AGENTS: "1" })).toEqual(input.tool_input);
+    expect(requests).toHaveLength(0);
+  }, 15000);
+
+  it("finds a definition in the repository root from a working directory below it", async () => {
+    mkdirSync(join(cwd, ".git"));
+    writeAgent(join(cwd, ".claude", "agents"), "root-agent", "model: fable\n");
+    const work = join(cwd, "packages", "app");
+    mkdirSync(work, { recursive: true });
+    const input = { ...agentInput({ subagent_type: "root-agent" }), cwd: work };
+    expect(await routedInput(input, { OMC_JEV_MODEL_ROUTING_ALL_AGENTS: "1" }, work)).toEqual(input.tool_input);
+    expect(requests).toHaveLength(0);
+  }, 15000);
+
+  it.each([
+    ["with frontmatter naming another agent", "---\nname: other-agent\n---\n\nYou are an agent.\n"],
+    ["without frontmatter", "You are an agent.\n"],
+  ])("a project file named like the call, %s, does not hide a user definition that names fable", async (_label, body) => {
+    mkdirSync(join(cwd, ".claude", "agents", "docs"), { recursive: true });
+    writeFileSync(join(cwd, ".claude", "agents", "docs", "nested-agent.md"), body, "utf8");
+    writeAgent(join(cwd, "claude", "agents"), "nested-agent", "model: fable\n");
+    const input = agentInput({ subagent_type: "nested-agent" });
+    expect(await routedInput(input, { OMC_JEV_MODEL_ROUTING_ALL_AGENTS: "1" })).toEqual(input.tool_input);
+    expect(requests).toHaveLength(0);
+  }, 15000);
+
+  it("asks about a call whose name no definition declares, while another definition in a subdirectory names fable", async () => {
+    mkdirSync(join(cwd, ".claude", "agents", "team"), { recursive: true });
+    writeFileSync(join(cwd, ".claude", "agents", "team", "other.md"), "---\nname: other-agent\nmodel: fable\n---\n\nYou are an agent.\n", "utf8");
+    const input = agentInput({ subagent_type: "nested-agent" });
+    expect(await routedInput(input, { OMC_JEV_MODEL_ROUTING_ALL_AGENTS: "1" })).toEqual({ ...input.tool_input, model: "sonnet", effort: "medium" });
+    expect(requests).toHaveLength(1);
   }, 15000);
 
   it("asks about a user agent whose definition has no model or inherits", async () => {

@@ -567,12 +567,33 @@ describe('values the panel does not read as the registry expects', () => {
     });
   });
 
+  it('names the project settings files as the place to fix a list variable that is not text there', () => {
+    writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_ENABLE_TOOLS: ['teams'] } }));
+    const model = loadPanelWith(depsOf([feature('list-project-bad', { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'teams' })]));
+    expect(viewOf(model, 'list-project-bad')).toMatchObject({
+      state: 'custom',
+      canToggle: false,
+      howTo: 'Fix it by hand in .claude/settings.local.json or .claude/settings.json.',
+    });
+  });
+
   it('names both project files when both cannot be read, and no file when neither is broken', () => {
     const any = feature('any-switch', { kind: 'env', env: 'OMC_ANY_SWITCH', on: '1', off: '0' });
     expect(loadPanelWith(depsOf([any])).projectProblemFile).toBeUndefined();
     writeFileSync(join(project, '.claude', 'settings.json'), '{"env": {');
     writeFileSync(join(project, '.claude', 'settings.local.json'), '{"env": [');
     expect(loadPanelWith(depsOf([any])).projectProblemFile).toBe('.claude/settings.local.json and .claude/settings.json');
+  });
+
+  it('gives the message of each project file that cannot be read, in the order of projectProblemFile', () => {
+    const any = feature('any-switch', { kind: 'env', env: 'OMC_ANY_SWITCH', on: '1', off: '0' });
+    writeFileSync(join(project, '.claude', 'settings.json'), '{"env": {');
+    writeFileSync(join(project, '.claude', 'settings.local.json'), '{"env": [');
+    const note = viewOf(loadPanelWith(depsOf([any])), 'any-switch').note;
+    expect(note).toContain(
+      `settings.json is not valid JSON: ${join(project, '.claude', 'settings.local.json')} and ` +
+        `settings.json is not valid JSON: ${join(project, '.claude', 'settings.json')}`,
+    );
   });
 
   it('tells the user that each settings file must hold a JSON object, when the user settings is an array', async () => {
@@ -675,6 +696,25 @@ describe('panel changes (applyChanges)', () => {
     const [result] = await applyChangesWith(deps, [{ target: { feature: 'list-bad' }, to: 'on', expected: view.revision }]);
     expect(result.status).toBe('refused');
     expect(result.message).toContain('switched by hand: Fix it by hand in settings.json.');
+    expect(readSettings()).toEqual({ env: { OMC_ENABLE_TOOLS: ['teams'] } });
+  });
+
+  it('refuses a list that is not text in settings.json with or without force, when a shell value sets the state', async () => {
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_ENABLE_TOOLS: ['teams'] } }));
+    const deps = depsWith([feature('list-shell', { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'teams' })], commandAdapter().adapter, {
+      OMC_ENABLE_TOOLS: 'ssh',
+    });
+    const view = viewOf(loadPanelWith(deps), 'list-shell');
+    expect(view).toMatchObject({ state: 'off', storedCustom: true });
+    const [plain] = await applyChangesWith(deps, [{ target: { feature: 'list-shell' }, to: 'on', expected: view.revision }]);
+    const [forced] = await applyChangesWith(deps, [
+      { target: { feature: 'list-shell' }, to: 'on', expected: view.revision, force: true },
+    ]);
+    for (const result of [plain, forced]) {
+      expect(result.status).toBe('refused');
+      expect(result.message).toContain('Fix it by hand in settings.json.');
+      expect(result.message).not.toContain('--force');
+    }
     expect(readSettings()).toEqual({ env: { OMC_ENABLE_TOOLS: ['teams'] } });
   });
 

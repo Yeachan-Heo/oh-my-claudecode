@@ -1274,11 +1274,25 @@ const DEFAULT_READ_NAMES = new Map([
 const DECLARE_BUILTINS = new Set(['declare', 'typeset', 'local']);
 // A name with the subscript that may follow it: p[0] writes p.
 const NAMED_WORD = /^([A-Za-z_]\w*)(?:\[[\s\S]*)?$/;
-// The array name of read -a with the name glued to it: read -ap writes p, read -aarr writes arr (the first a of the word is the option). The letters
-// before that a are not a, so the first a is the one matched and the pattern is linear in the word length.
-const GLUED_ARRAY_NAME = /^-[b-zA-Z]*a(\w+)$/;
+// A read option word: a dash and word characters (letters, digits, underscore), as read -rp, read -ap2 or read -n1.
+const READ_OPTION_WORD = /^-\w+$/;
+// The options of read that take a value in the next word (read -p PROMPT) or glued to them (read -pPROMPT): -d, -i, -n, -N, -p, -t, -u.
+const READ_VALUE_LETTERS = 'dinNptu';
 // The commands whose arguments are words to print: a read or for among them writes nothing.
 const PRINTING_COMMANDS = new Set(['echo', 'printf']);
+// For a read option word (-rp, -ap, -aarr): whether the next word is the value of one of its options (skipNext), and the name glued to -a (glued).
+// A value option ends the word's options: its letter is the last one (-rp, the next word is the value) or the value starts after it (-pa, no next word).
+// The first a of the word is the array option, so the name after it is the rest of the word. Each letter is read once: linear in the word length.
+function readOption(word) {
+  for (let k = 1; k < word.length; k += 1) {
+    if (READ_VALUE_LETTERS.includes(word[k])) return { skipNext: k === word.length - 1, glued: null };
+    if (word[k] === 'a') {
+      const glued = /^a(\w+)$/.exec(word.slice(k));
+      return { skipNext: false, glued: glued === null ? null : glued[1] };
+    }
+  }
+  return { skipNext: false, glued: null };
+}
 function namesWrittenBy(words) {
   const names = [];
   const addName = (word) => {
@@ -1291,6 +1305,8 @@ function namesWrittenBy(words) {
   // The first read, mapfile, readarray or getopts of the command, and whether a name of its own follows it.
   let reader = null;
   let readerNamed = false;
+  // The next word is the value of a read option (read -p PROMPT), so it names nothing.
+  let skipValue = false;
   let printf = false;
   let declare = false;
   let nameref = false;
@@ -1302,10 +1318,14 @@ function namesWrittenBy(words) {
     else if (printf && word.startsWith('-v')) addName(word.slice(2));
     if (!printing && reader === null && READ_BUILTINS.has(word)) reader = word;
     else if (reader !== null) {
-      const glued = reader === 'read' ? GLUED_ARRAY_NAME.exec(word) : null;
-      if (glued !== null) {
-        names.push(glued[1]);
-        readerNamed = true;
+      if (skipValue) skipValue = false;
+      else if (reader === 'read' && READ_OPTION_WORD.test(word)) {
+        const option = readOption(word);
+        skipValue = option.skipNext;
+        if (option.glued !== null) {
+          names.push(option.glued);
+          readerNamed = true;
+        }
       } else if (addName(word)) readerNamed = true;
     }
     if (!printing && word === 'for') addName(words[i + 1]);
@@ -2333,6 +2353,7 @@ export function destructiveCommandTargets(command, cwd) {
       activeBudget = freshBudget();
       const previousSkip = skippedLabels;
       // A clean of a trap action is not skipped: a clean the command line runs itself (`>/dev/null git clean -fdx`) has its own arguments, so it is a target too.
+      // Such a clean of a trap action can then be counted twice (once from the trap, once from the command line); that is harmless, since both targets carry the same label.
       const trapLabels = targets.filter((target) => fromTrap.has(target) && target.label !== LABELS.clean).map((target) => target.label);
       skippedLabels = new Set([...skipped, ...trapLabels]);
       let label;

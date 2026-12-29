@@ -8,7 +8,8 @@
 // service directory, the other starts wait for its readiness.
 // Files of the service directory (<state dir>/local-service): service.pid (JSON: supervisor and server identity, the ready
 // flag and the time of the start), service.log (masked tail of the server stderr), leases/<pid>.json (one per lease).
-// A process counts as alive when it exists and is not a zombie; start identities (see slots.cjs) guard against reused pids.
+// A process counts as alive when it exists and has not ended: a zombie has ended unless other threads of it still run (see liveFields);
+// start identities (see slots.cjs) guard against reused pids.
 // The lifecycle idea comes from the openclaw gateway notes (MIT); the code is written here.
 
 const { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } = require('node:fs');
@@ -39,7 +40,14 @@ const LINE_CHARS = 1024;
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-// Exists and is not a zombie (a zombie has ended; its pid waits for the parent to collect it).
+// Fields after the command name (/proc/<pid>/stat): state (0), parent pid (1), process group (2), ..., num_threads (17).
+// A zombie has ended, and its pid waits for the parent to collect it; it still counts as alive while num_threads is above 1,
+// that is a leader which ended while other threads of its process run.
+function liveFields(fields) {
+  return fields[0] !== 'Z' || Number(fields[17]) > 1;
+}
+
+// Exists and has not ended (see liveFields).
 function alive(pid) {
   try {
     process.kill(pid, 0);
@@ -48,7 +56,7 @@ function alive(pid) {
   }
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return stat[stat.lastIndexOf(')') + 2] !== 'Z';
+    return liveFields(stat.slice(stat.lastIndexOf(')') + 2).split(' '));
   } catch {
     return true;
   }
@@ -59,8 +67,8 @@ const identity = (pid) => ({ pid, start: startIdentity(pid) });
 const lives = (record) => Boolean(record) && alive(record.pid) && !namesAnotherLife(record, startIdentity(record.pid));
 
 // The server and the supervisor are started detached, so each leads a process group whose id is its pid. A server whose pid has gone (a
-// wrapper shell that did not exec the model) still names its group while a non-zombie process of the group runs: that is the model.
-// Linux reads /proc for the members; elsewhere the group counts as alive while kill(-pid, 0) succeeds.
+// wrapper shell that did not exec the model) still names its group while a member of the group runs (liveFields: a zombie without
+// threads does not count): that is the model. Linux reads /proc for the members; elsewhere the group counts as alive while kill(-pid, 0) succeeds.
 function groupAlive(pid) {
   let names;
   try {
@@ -77,9 +85,8 @@ function groupAlive(pid) {
     if (!/^\d+$/.test(name)) continue;
     try {
       const stat = readFileSync(`/proc/${name}/stat`, 'utf8');
-      // Fields after the command name: state, parent pid, process group.
-      const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-      if (group === String(pid) && state !== 'Z') return true;
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (fields[2] === String(pid) && liveFields(fields)) return true;
     } catch { /* exited */ }
   }
   return false;

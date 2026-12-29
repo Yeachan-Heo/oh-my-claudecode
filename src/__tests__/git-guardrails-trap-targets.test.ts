@@ -334,12 +334,16 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
   it.each([
     ["p=echo; sub=push; trap 'read -ap <<< git' DEBUG; $p $sub origin main", 'push'],
     [`p=echo; sub=push; trap "printf -v 'p[0]' %s git" DEBUG; $p $sub origin main`, 'push'],
+    ["p2=echo; sub=push; trap 'read -ap2 <<< git' DEBUG; $p2 $sub origin main", 'push'],
+    ["p_x=echo; sub=push; trap 'read -rap_x <<< git' DEBUG; $p_x $sub origin main", 'push'],
+    ["p=echo; sub=push; trap 'read -n1 p <<< git' DEBUG; $p $sub origin main", 'push'],
   ])('reads the name a trap action writes with a glued -a or a subscript: %s', (command, kind) => {
     expect(deliveryTargets(command, root).map((target: { stage: string }) => target.stage)).toEqual([kind]);
   });
 
   it.each([
     "REPLY=echo; sub=push; trap 'read <<< git' DEBUG; $REPLY $sub origin main",
+    "REPLY=echo; sub=push; trap 'read -rp Name <<< git' DEBUG; $REPLY $sub origin main",
     "REPLY=echo; sub=push; trap 'read -r < name.txt' DEBUG; $REPLY $sub origin main",
     "MAPFILE=echo; sub=push; trap 'mapfile -t <<< git' DEBUG; $MAPFILE $sub origin main",
     "MAPFILE=echo; sub=push; trap 'readarray -t <<< git' DEBUG; $MAPFILE $sub origin main",

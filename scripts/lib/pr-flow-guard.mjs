@@ -179,12 +179,14 @@ export function pushAllowed(args, ctx) {
 }
 
 // The value of a $'...' text (the text between the quotes): \n and \t are read as the newline and the tab, as bash reads them; the other
-// escapes are read by ansiValue. The pairs are taken left to right, so \\n stays a backslash and an n. null when an escape does not decode.
+// escapes are read by ansiValue. The pairs are taken left to right, so \\n stays a backslash and an n. Characters without a backslash, non-ASCII
+// ones included, are the text itself. null when an escape does not decode.
 function ansiText(text) {
   const escaped = text.replace(/\\([\s\S])/g, (escape, c) => (c === 'n' ? '\n' : c === 't' ? '\t' : escape));
   let value = '';
-  for (const piece of escaped.split(/([\n\t])/)) {
-    if (piece === '\n' || piece === '\t') {
+  // An escape (a backslash with its hex, octal or one-character form), a run of characters without a backslash, or a lone backslash.
+  for (const piece of escaped.match(/\\(?:x[0-9a-fA-F]{1,2}|[0-7]{1,3}|[\s\S])|[^\\]+|\\/g) ?? []) {
+    if (!piece.startsWith('\\')) {
       value += piece;
       continue;
     }
