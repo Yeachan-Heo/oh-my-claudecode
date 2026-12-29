@@ -607,23 +607,37 @@ describe('parse batch', () => {
 
 // A parse child that the native parser of a file can stop. It kills itself on a file whose text holds BOOM, as a runtime
 // abort would; when it runs alone on a file whose text holds EDIT, it rewrites that file first, as an edit during a refresh
-// would; on a file whose text holds SLOW it replies after 1.5 s. Every other file gets a valid parse result, so the test checks the
-// isolation, not the parser. With OMC_TEST_CHILD_LOG set, the child appends the paths it was started for, one line per child.
+// would; on a file whose text holds SLOW it replies after 1.5 s; on FLAKY it dies, and on SLEEPONCE it replies after 3 s, the
+// first time only; on REPLYERR it replies with an error, the first time only. Every other file gets a valid parse result, so the test checks the isolation, not the parser. With
+// OMC_TEST_CHILD_LOG set, the child appends the paths it was started for (or the probe extension), one line per child.
 const CRASHING_CHILD = `
 const { createHash } = require('crypto');
-const { appendFileSync, readFileSync, statSync, writeFileSync } = require('fs');
+const { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } = require('fs');
 const { join } = require('path');
 let text = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => (text += chunk));
 process.stdin.on('end', () => {
   const { payload } = JSON.parse(text);
-  if (process.env.OMC_TEST_CHILD_LOG) appendFileSync(process.env.OMC_TEST_CHILD_LOG, JSON.stringify(payload.paths) + '\\n');
+  const base = process.env.OMC_TEST_CHILD_LOG;
+  if (base) appendFileSync(base, JSON.stringify(payload.probe !== undefined ? ['probe ' + payload.probe] : payload.paths) + '\\n');
+  // A token in a file's text makes the child misbehave on its first run only: a marker file next to the log says it did.
+  const once = (token) => {
+    if (!base || existsSync(base + '.' + token)) return false;
+    writeFileSync(base + '.' + token, '');
+    return true;
+  };
   const contents = payload.paths.map((path) => readFileSync(join(payload.root, path), 'utf8'));
+  const flaky = contents.some((content) => content.includes('FLAKY')) && once('FLAKY');
+  const sleepy = contents.some((content) => content.includes('SLEEPONCE')) && once('SLEEPONCE');
   if (payload.paths.length === 1) payload.paths.forEach((path, index) => {
     if (contents[index].includes('EDIT')) writeFileSync(join(payload.root, path), 'export const fixed = 1;\\n');
   });
-  if (contents.some((content) => content.includes('BOOM'))) process.kill(process.pid, 'SIGKILL');
+  if (contents.some((content) => content.includes('REPLYERR')) && once('REPLYERR')) {
+    process.stdout.write(JSON.stringify({ ok: false, error: 'bundle broken' }));
+    return;
+  }
+  if (flaky || contents.some((content) => content.includes('BOOM'))) process.kill(process.pid, 'SIGKILL');
   const reply = () => {
     const value = payload.paths.map((path) => {
       const bytes = readFileSync(join(payload.root, path));
@@ -632,13 +646,23 @@ process.stdin.on('end', () => {
     });
     process.stdout.write(JSON.stringify({ ok: true, value }));
   };
-  if (contents.some((content) => content.includes('SLOW'))) setTimeout(reply, 1500);
+  if (sleepy) setTimeout(reply, 3000);
+  else if (contents.some((content) => content.includes('SLOW'))) setTimeout(reply, 1500);
   else reply();
 });
 `;
 
-// A parse child that dies on every batch, the empty one too: what a broken runtime does.
-const DEAD_CHILD = `process.kill(process.pid, 'SIGKILL');\n`;
+// A parse child that answers an empty request and dies on every other one, the probe included: a runtime that cannot parse.
+const PARSE_ONLY_CHILD = `
+let text = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => (text += chunk));
+process.stdin.on('end', () => {
+  const { payload } = JSON.parse(text);
+  if (payload.probe !== undefined || payload.paths.length > 0) process.kill(process.pid, 'SIGKILL');
+  process.stdout.write(JSON.stringify({ ok: true, value: [] }));
+});
+`;
 
 // A parse child that replies with an error, as the worker does when the task cannot run.
 const ERROR_CHILD = `
@@ -785,17 +809,18 @@ function storedStates(repo: string): { files: Map<string, unknown>; skipped: Map
 }
 
 describe('a parse child that cannot answer', () => {
-  it('ends the refresh, and records nothing, when the child cannot answer an empty batch', async () => {
+  it('ends the refresh, and records nothing, when the child cannot parse the probe fragment', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-dead-'));
     roots.push(repo);
     git(repo, ['init', '-q', '-b', 'main']);
-    for (let i = 0; i < 3; i += 1) write(repo, `file-${i}.ts`, `export const v${i} = ${i};\n`);
+    write(repo, 'CRASH-b.ts', 'export const boom = 1; // BOOM\n');
+    write(repo, 'ok.ts', 'export const ok = 1;\n');
     git(repo, ['add', '-A']);
     git(repo, ['commit', '-q', '-m', 'files']);
 
-    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', childFile(DEAD_CHILD));
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', childFile(PARSE_ONLY_CHILD));
     try {
-      await expect(refreshCodeIndex(repo)).rejects.toThrow('does not answer an empty batch');
+      await expect(refreshCodeIndex(repo)).rejects.toThrow('so no file is skipped');
       expect(storedStates(repo).files.size).toBe(0);
       expect(storedStates(repo).skipped.size).toBe(0);
     } finally {
@@ -903,8 +928,8 @@ describe('a parse child that cannot answer', () => {
     }
   }, 60_000);
 
-  it('runs one set of parse children for two refreshes of one repository at the same time', async () => {
-    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-shared-'));
+  it('runs two refreshes of one repository one after another: the second parses nothing the first stored', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-serial-'));
     roots.push(repo);
     const childDir = mkdtempSync(join(tmpdir(), 'omc-code-index-child-'));
     roots.push(childDir);
@@ -919,8 +944,8 @@ describe('a parse child that cannot answer', () => {
     try {
       rmSync(dirname(codeIndexDbPath(repo)), { recursive: true, force: true });
       const [first, second] = await Promise.all([refreshCodeIndex(repo), refreshCodeIndex(repo)]);
-      expect(first).toEqual(second);
       expect(first).toMatchObject({ parsed: 3, skipped: [] });
+      expect(second).toMatchObject({ parsed: 0, skipped: [] });
       expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(1);
     } finally {
       vi.stubEnv('OMC_TEST_CHILD_LOG', '');
@@ -928,8 +953,8 @@ describe('a parse child that cannot answer', () => {
     }
   }, 60_000);
 
-  it('keeps a refresh running for the other caller when one caller aborts', async () => {
-    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-waiters-'));
+  it('a call that aborts while it waits ends at once, and the refresh before it runs on', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-queued-abort-'));
     roots.push(repo);
     git(repo, ['init', '-q', '-b', 'main']);
     write(repo, 'slow.ts', 'export const slow = 1; // SLOW\n');
@@ -938,14 +963,135 @@ describe('a parse child that cannot answer', () => {
 
     vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', childFile(CRASHING_CHILD));
     try {
+      const first = refreshCodeIndex(repo);
       const controller = new AbortController();
-      const leaving = refreshCodeIndex(repo, undefined, controller.signal);
-      const staying = refreshCodeIndex(repo);
+      const queued = refreshCodeIndex(repo, undefined, controller.signal);
       setTimeout(() => controller.abort(), 300);
-      await expect(leaving).rejects.toThrow('aborted');
-      expect(await staying).toMatchObject({ parsed: 1, skipped: [] });
+      const started = Date.now();
+      await expect(queued).rejects.toThrow('aborted');
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(await first).toMatchObject({ parsed: 1, skipped: [] });
       expect(storedStates(repo).files.has('slow.ts')).toBe(true);
     } finally {
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
+    }
+  }, 60_000);
+
+  it('the next refresh lists the files again, so a file changed during an earlier refresh is parsed', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-relist-'));
+    roots.push(repo);
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'slow.ts', 'export const slow = 1; // SLOW\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'file']);
+
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', childFile(CRASHING_CHILD));
+    try {
+      const first = refreshCodeIndex(repo);
+      // The first refresh lists its files at its start; the file written now is not in that list.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      write(repo, 'changed.ts', 'export const changed = 1;\n');
+      const second = refreshCodeIndex(repo);
+      expect(await first).toMatchObject({ parsed: 1, skipped: [] });
+      expect(await second).toMatchObject({ parsed: 1, skipped: [] });
+      expect(storedStates(repo).files.has('changed.ts')).toBe(true);
+    } finally {
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
+    }
+  }, 60_000);
+
+  it('an error of an earlier refresh does not stop the next one', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-after-error-'));
+    roots.push(repo);
+    const childDir = mkdtempSync(join(tmpdir(), 'omc-code-index-child-'));
+    roots.push(childDir);
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'err.ts', 'export const e = 1; // REPLYERR\n');
+    write(repo, 'ok.ts', 'export const ok = 1;\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'files']);
+
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', childFile(CRASHING_CHILD));
+    vi.stubEnv('OMC_TEST_CHILD_LOG', join(childDir, 'children.log'));
+    try {
+      const first = refreshCodeIndex(repo);
+      const second = refreshCodeIndex(repo);
+      await expect(first).rejects.toThrow('bundle broken');
+      expect(await second).toMatchObject({ parsed: 2, skipped: [] });
+    } finally {
+      vi.stubEnv('OMC_TEST_CHILD_LOG', '');
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
+    }
+  }, 60_000);
+
+  it('a file that stops its child once is parsed at the second attempt and is not skipped', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-flaky-'));
+    roots.push(repo);
+    const childDir = mkdtempSync(join(tmpdir(), 'omc-code-index-child-'));
+    roots.push(childDir);
+    const log = join(childDir, 'children.log');
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'flaky.ts', 'export const f = 1; // FLAKY\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'file']);
+
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', childFile(CRASHING_CHILD));
+    vi.stubEnv('OMC_TEST_CHILD_LOG', log);
+    try {
+      expect(await refreshCodeIndex(repo)).toMatchObject({ parsed: 1, skipped: [] });
+      expect(storedStates(repo).files.has('flaky.ts')).toBe(true);
+      expect(readFileSync(log, 'utf8').split('\n').filter((line) => line === '["flaky.ts"]')).toHaveLength(2);
+    } finally {
+      vi.stubEnv('OMC_TEST_CHILD_LOG', '');
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
+    }
+  }, 60_000);
+
+  it('a file that runs past a shortened time limit once is parsed at the second attempt', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-timeout-'));
+    roots.push(repo);
+    const childDir = mkdtempSync(join(tmpdir(), 'omc-code-index-child-'));
+    roots.push(childDir);
+    const log = join(childDir, 'children.log');
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'sleepy.ts', 'export const s = 1; // SLEEPONCE\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'file']);
+
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', childFile(CRASHING_CHILD));
+    vi.stubEnv('OMC_TEST_CHILD_LOG', log);
+    try {
+      expect(await refreshCodeIndex(repo, undefined, undefined, { parseTimeoutMs: 1500 })).toMatchObject({
+        parsed: 1,
+        skipped: [],
+      });
+      expect(readFileSync(log, 'utf8').split('\n').filter((line) => line === '["sleepy.ts"]')).toHaveLength(2);
+    } finally {
+      vi.stubEnv('OMC_TEST_CHILD_LOG', '');
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
+    }
+  }, 60_000);
+
+  it('runs the probe of an extension once, before the first file of that extension is skipped', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-probe-'));
+    roots.push(repo);
+    const childDir = mkdtempSync(join(tmpdir(), 'omc-code-index-child-'));
+    roots.push(childDir);
+    const log = join(childDir, 'children.log');
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'CRASH-a.ts', 'export const a = 1; // BOOM\n');
+    write(repo, 'CRASH-b.ts', 'export const b = 1; // BOOM\n');
+    write(repo, 'ok.ts', 'export const ok = 1;\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'files']);
+
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', childFile(CRASHING_CHILD));
+    vi.stubEnv('OMC_TEST_CHILD_LOG', log);
+    try {
+      expect(await refreshCodeIndex(repo)).toMatchObject({ parsed: 1, skipped: ['CRASH-a.ts', 'CRASH-b.ts'] });
+      expect(readFileSync(log, 'utf8').split('\n').filter((line) => line === '["probe .ts"]')).toHaveLength(1);
+    } finally {
+      vi.stubEnv('OMC_TEST_CHILD_LOG', '');
       vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
     }
   }, 60_000);

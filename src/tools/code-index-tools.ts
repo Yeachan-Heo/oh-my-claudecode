@@ -27,14 +27,14 @@ function fail(text: string): CodeToolResult {
 /** Paths of skipped files that the note names; the note says how many there are in all. */
 const SKIPPED_NOTE_PATHS = 5;
 
-/** One sentence: how many files the refresh skipped because the parser crashed on them, and some of their paths. */
+/** One sentence: how many files the refresh skipped because the parser crashed on them or ran too long, and some of their paths. */
 function skippedNote(skipped: string[]): string {
   const count = skipped.length;
   const shown = skipped.slice(0, SKIPPED_NOTE_PATHS).join(', ');
   const more = count > SKIPPED_NOTE_PATHS ? `, and ${count - SKIPPED_NOTE_PATHS} more` : '';
   return count === 1
-    ? `1 file was skipped because the parser crashed on it: ${shown}.`
-    : `${count} files were skipped because the parser crashed on them: ${shown}${more}.`;
+    ? `1 file was skipped because the parser crashed on it or ran past its time limit: ${shown}.`
+    : `${count} files were skipped because the parser crashed on them or ran past its time limit: ${shown}${more}.`;
 }
 
 /**

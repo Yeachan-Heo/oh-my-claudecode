@@ -131,7 +131,9 @@ process.stdin.on('end', () => {
       try {
         const result = await codeTool('code_search').handler({ query: 'export const' });
         const lines = result.content[0].text.split('\n');
-        expect(lines).toContain('7 files were skipped because the parser crashed on them: crash-0.ts, crash-1.ts, crash-2.ts, crash-3.ts, crash-4.ts, and 2 more.');
+        expect(lines).toContain(
+          '7 files were skipped because the parser crashed on them or ran past its time limit: crash-0.ts, crash-1.ts, crash-2.ts, crash-3.ts, crash-4.ts, and 2 more.',
+        );
         expect(lines.findIndex((line) => line.startsWith('7 files were skipped'))).toBeLessThan(lines.findIndex((line) => line.startsWith('{')));
       } finally {
         process.chdir(previous);
