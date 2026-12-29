@@ -16,7 +16,7 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_TELEGRAM', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Telegram chat you configured.' }],
-      surface: 'session',
+      surface: 'both',
       needs: [
         { kind: 'check', name: 'telegram-token' },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
@@ -32,7 +32,7 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_DISCORD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Discord channel or webhook you configured.' }],
-      surface: 'session',
+      surface: 'both',
       needs: [
         {
           kind: 'any',
@@ -55,7 +55,7 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_SLACK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Slack channel or webhook you configured.' }],
-      surface: 'session',
+      surface: 'both',
       needs: [
         { kind: 'env', anyOf: ['OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_BOT_TOKEN'] },
         { kind: 'config', file: 'omc-config', path: 'notifications.enabled' },
@@ -71,7 +71,7 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_WEBHOOK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'sends-data', when: 'on', text: 'Notifications are posted to the webhook URL you configured.' }],
-      surface: 'session',
+      surface: 'both',
       needs: [
         { kind: 'config', file: 'omc-config', path: 'notifications.webhook.enabled' },
         { kind: 'config', file: 'omc-config', path: 'notifications.webhook.url' },
@@ -88,7 +88,7 @@ const group: GroupFile = {
       switch: { kind: 'env', env: 'OMC_FEISHU', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'sends-data', when: 'on', text: 'Notifications are posted to the Feishu or Lark chat you configured.' }],
-      surface: 'session',
+      surface: 'both',
       needs: [
         { kind: 'env', anyOf: ['OMC_FEISHU_APP_ID'] },
         { kind: 'env', anyOf: ['OMC_FEISHU_APP_SECRET'] },

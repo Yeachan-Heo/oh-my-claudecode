@@ -70,7 +70,7 @@ const features: FeatureEntry[] = [
       writes('on', 'Review notes and counters are kept in the advisor folder of the OMC state directory.'),
       blocks('on', 'A blocker found by the advisor holds one Stop of the session.'),
     ],
-    surface: 'session',
+    surface: 'both',
     needs: [{ kind: 'program', anyOf: ['claude'] }],
     docs: 'docs/REFERENCE.md#environment-variables',
   },

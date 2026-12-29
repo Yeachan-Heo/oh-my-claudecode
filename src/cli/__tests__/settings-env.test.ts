@@ -271,6 +271,18 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     expect(shell[sw.env]).toBe(sw.off);
   });
 
+  it.each(['media-memory', 'voice-call', 'computer', 'acp', 'observations', 'task-journal', 'memory-recall', 'telegram', 'toolprune'])(
+    'loads the %s switch, which the omc command refuses or misreports without it, from settings.json',
+    (id) => {
+      const sw = envSwitchOf(id);
+      const dir = configDir(`session-now-both-${id}`, { env: { [sw.env]: sw.on } });
+      expect(loadRegistry({}, dir).get(sw.env)).toBe(sw.on);
+      const shell: NodeJS.ProcessEnv = { [sw.env]: sw.off };
+      expect(loadRegistry(shell, dir).has(sw.env)).toBe(false);
+      expect(shell[sw.env]).toBe(sw.off);
+    },
+  );
+
   it('loads the permission option of team-read-guard in each of its values, and a shell value wins', () => {
     const name = 'OMC_TEAM_WORKER_PERMISSIONS';
     for (const value of ['guarded', 'probe', 'bypass']) {
@@ -306,8 +318,8 @@ describe('switches of the both surface and readByOmc values that omc loads at st
   });
 
   it('does not load a value without readByOmc', () => {
-    const dir = configDir('value-without-flag', { env: { OMC_TEAM_MULTIPLEXER: 'tmux' } });
-    expect(loadRegistry({}, dir).has('OMC_TEAM_MULTIPLEXER')).toBe(false);
+    const dir = configDir('value-without-flag', { env: { OMC_TEAM_ROLE_OVERRIDES: '{}' } });
+    expect(loadRegistry({}, dir).has('OMC_TEAM_ROLE_OVERRIDES')).toBe(false);
   });
 
   it('loads a readByOmc value only when its feature is outside the session surface', () => {

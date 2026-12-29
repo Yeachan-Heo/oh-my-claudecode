@@ -314,7 +314,7 @@ const file: GroupFile = {
           text: 'A numbered record of the list is written into the journal folder of the task-list log; it can cover several calls.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [{ kind: 'feature', anyOf: ['task-list'] }],
       docs: 'docs/HOOKS.md#task-list-journal-omc_task_journal1',
     },

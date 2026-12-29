@@ -198,7 +198,7 @@ const group: GroupFile = {
           text: 'Every rule stops checking Bash and file-write calls, including the guard-set rules.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [{ kind: 'command', run: 'omc tool-policy enable <rule>' }],
       docs: 'docs/HOOKS.md#tool-policy-catalog-pre-tool-enforcermjs-omc-tool-policy',
     },
@@ -659,7 +659,7 @@ const group: GroupFile = {
       switch: {
         kind: 'manual',
         env: 'OMC_SPEND_CEILING_TOKENS',
-        howTo: 'Set OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD to a positive number in the shell or the settings file.',
+        howTo: 'Set OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD to a positive number. Session hooks read it from settings.json too; omc team reads it from your shell only. A dollar ceiling also needs OMC_PRICING_FILE: without it the spend cannot be measured (spend_price_unknown).',
       },
       whenUnset: { state: 'off' },
       effects: [

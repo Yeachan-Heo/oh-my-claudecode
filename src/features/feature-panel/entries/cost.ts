@@ -398,7 +398,7 @@ const file: GroupFile = {
           text: 'The denied tools cannot be called and are removed from the model context.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [],
       docs: 'docs/HOOKS.md',
     },

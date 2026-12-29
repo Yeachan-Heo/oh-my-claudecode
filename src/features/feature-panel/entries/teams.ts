@@ -154,7 +154,7 @@ const features: FeatureEntry[] = [
         text: 'Each run writes its session/update events to .omc/state/acp/<id>.jsonl.',
       },
     ],
-    surface: 'session',
+    surface: 'both',
     needs: [{ kind: 'listed', env: 'OMC_ENABLE_TOOLS', item: 'acp' }],
     docs: 'docs/ACP.md',
   },
@@ -590,7 +590,7 @@ const features: FeatureEntry[] = [
         text: 'Writes a sequence file and one record per pane under adapters/herdr in the OMC state directory.',
       },
     ],
-    surface: 'session',
+    surface: 'both',
     needs: [
       { kind: 'env', anyOf: ['HERDR_ENV'] },
       { kind: 'env', anyOf: ['HERDR_SOCKET_PATH', 'HERDR_BIN_PATH'] },
@@ -767,7 +767,7 @@ const features: FeatureEntry[] = [
     summary: 'Tune how team workers start, stop and recover. Each option below says what you get from it.',
     switch: {
       kind: 'manual',
-      howTo: 'Set the OMC_TEAM_* variable in your shell before you start a team; the timeouts and the task lease also count in settings.json. The option below says what it changes.',
+      howTo: 'Set the OMC_TEAM_* variable in your shell before you start a team. The timeouts, the task lease, the container, the worktree mode and the multiplexer also count in settings.json. The option below says what it changes.',
     },
     whenUnset: { state: 'depends', note: 'The built-in runtime settings apply until a variable is set.' },
     effects: [],
@@ -832,7 +832,7 @@ const features: FeatureEntry[] = [
         text: 'At session start and end a detached observer process runs in the background.',
       },
     ],
-    surface: 'session',
+    surface: 'both',
     needs: [{ kind: 'program', anyOf: ['claude'] }],
     docs: 'docs/HOOKS.md#observations-omc_observations',
   },
@@ -905,7 +905,7 @@ const settings: SettingEntry[] = [
     switch: {
       kind: 'manual',
       env: 'OMC_HOST_LOAD_GATE_DISABLED',
-      howTo: 'Set OMC_HOST_LOAD_GATE_DISABLED to 1 in the environment or in settings.json. Unset, the gate switch and the thresholds decide.',
+      howTo: 'Set OMC_HOST_LOAD_GATE_DISABLED to any non-empty value in your shell; 0 turns the gate off too. omc team does not read it from settings.json. Unset, the gate switch and the thresholds decide.',
     },
     whenUnset: { state: 'off' },
     effects: [
@@ -1323,6 +1323,7 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_CONTAINER_ENV',
     feature: 'team-container',
+    readByOmc: true,
   },
   {
     kind: 'value',
@@ -1355,11 +1356,13 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_CONTAINER_MOUNTS',
     feature: 'team-container',
+    readByOmc: true,
   },
   {
     kind: 'value',
     name: 'OMC_TEAM_CONTAINER_NETWORK',
     feature: 'team-container',
+    readByOmc: true,
   },
   // team runtime
   {
@@ -1397,6 +1400,7 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_MULTIPLEXER',
     feature: 'team-runtime',
+    readByOmc: true,
   },
   {
     kind: 'option',
@@ -1563,6 +1567,7 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_TEAM_WORKTREE_MODE',
     feature: 'team-runtime',
+    readByOmc: true,
   },
   {
     kind: 'value',

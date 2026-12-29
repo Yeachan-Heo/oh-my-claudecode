@@ -123,7 +123,7 @@ const file: GroupFile = {
           text: 'The element tree of each computer result is cut to a budget, keeping the focused rows; screenshots are not cut.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       needs: [
         { kind: 'program', anyOf: ['qwen-cua-driver'] },
         { kind: 'command', run: 'omc gui install' },
@@ -376,7 +376,7 @@ const file: GroupFile = {
           text: 'Writes calls.jsonl and a report per call under the OMC voice state folder.',
         },
       ],
-      surface: 'session',
+      surface: 'both',
       // `omc voice serve` needs OMC_VOICE_CALL=1 and also ownerNumber in calls.json for every provider (src/cli/commands/voice-serve.ts:51). Provider secrets and publicBaseUrl are needed for a real provider only; the mock provider needs neither.
       needs: [],
       docs: 'docs/TOOLS.md#voice-calls',
