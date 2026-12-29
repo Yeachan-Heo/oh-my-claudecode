@@ -1961,6 +1961,18 @@ async function pruneSessionJournalsAtStart(omcRoot) {
 }
 
 /**
+ * Retention of the hooks' Node compile cache (scripts/lib/compile-cache.mjs): once a day, the default directory only.
+ */
+async function pruneCompileCacheAtStart() {
+  try {
+    const { pruneCompileCache } = await import(pathToFileURL(join(__dirname, 'lib', 'compile-cache.mjs')).href);
+    pruneCompileCache();
+  } catch {
+    // Retention is advisory: session start goes on.
+  }
+}
+
+/**
  * Retired-point notice for OMC_JEV=intent and OMC_JEV_INTENT_APPLY (scripts/lib/jev-shadow.mjs).
  * Printed once per session here; per-prompt hooks and the HUD do not print it.
  * Returns the notice text or null; any failure leaves session start unchanged.
@@ -2730,6 +2742,7 @@ async function main() {
     }
     // Retention of the session journal (scripts/lib/session-journal.mjs): the files of sessions idle for 30 days; loaded only when a journal exists.
     await pruneSessionJournalsAtStart(omcRoot);
+    await pruneCompileCacheAtStart();
     // Hook integrity (OMC_HOOK_INTEGRITY): store the baseline of this plugin version when none exists or the version changed. The baseline
     // lives in integrityStateDir() (OMC_STATE_DIR, else ~/.omc), so it does not depend on the project.
     if (hookIntegrityMode(process.env)) {
