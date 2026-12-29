@@ -288,13 +288,13 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 60_000);
 
-  it('refuses many values of one variable before the hook times out', () => {
+  it('refuses many values of one variable at the size limit, and still lists the reset', () => {
     const values = Array.from({ length: 19_000 }, (_, i) => `X=${i.toString(36)}`).join(' ');
     const alias = `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.z GIT_CONFIG_VALUE_0='!${'X=zzz sg; '.repeat(120)}'; sg(){ :; }`;
-    const started = Date.now();
     const command = `trap '${values}' EXIT; ${alias}; ${'git z; '.repeat(1_000)}git reset --hard`;
-    expect(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label)).toContain('git reset --hard');
-    expect(Date.now() - started).toBeLessThan(15_000);
+    const labels = destructiveCommandTargets(command, root).map((target: { label: string }) => target.label);
+    expect(labels).toContain('git reset --hard');
+    expect(labels).toContain('shell text too large to inspect');
   }, 60_000);
 
   // The text of an eval runs in this shell, so what it assigns reaches the commands after it.

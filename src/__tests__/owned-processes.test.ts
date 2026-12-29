@@ -231,6 +231,16 @@ describe('owned process registry', () => {
     expect(listOwned().processes.map((p: { pid: number }) => p.pid)).toEqual([next.pid]);
   });
 
+  it('keeps a record of another pid namespace through the next registration, since its pid may name another process there', async () => {
+    // A container that shares this state dir has pids of its own: a pid that is free here may be alive there, so only this namespace may sweep it.
+    const name = writeRecord({ pid: await deadPid(), pidNamespace: 'pid:[0]', processStart: null, parentPid: process.pid, parentStart: processStartIdentity(process.pid) });
+
+    const next = sleeper();
+    expect(registerOwned({ pid: next.pid as number, kind: 'test', group: false })).not.toBeNull();
+    expect(existsSync(join(registryDir(), name))).toBe(true);
+    expect(listOwned().processes.find((p: { id: string }) => p.id === name.slice(0, -'.json'.length))).toMatchObject({ state: 'unknown' });
+  });
+
   it('keeps the records of live pids that another process now holds through the next registration, as gone', () => {
     const held = [sleeper(), sleeper(), sleeper()];
     for (const child of held) {

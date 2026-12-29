@@ -1,9 +1,9 @@
 // Registry of the child processes OMC starts. With OMC_PROCESS_REGISTRY=1, registerOwned writes one 0600 record per process under
 // the global state dir; listOwned reads the records whatever the switch says. A record keeps the pid and its start identity, the pid
-// and start identity of the process that registered it, the kind, the group flag and the time. It keeps no command line, prompt or
-// environment. Nothing here ends a process: listOwned reads and classifies, and the group probe sends signal 0 only.
+// and start identity of the process that registered it, the PID namespace it was written in, the kind, the group flag and the time.
+// It keeps no command line, prompt or environment. Nothing here ends a process: listOwned reads and classifies, and the group probe sends signal 0 only.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, readlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
 import { processStartIdentity } from './state-lock.mjs';
@@ -11,6 +11,20 @@ import { processStartIdentity } from './state-lock.mjs';
 const REGISTRY_DIR = 'processes';
 const RECORD_VERSION = 1;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// The PID namespace of this process (Linux: the link /proc/self/ns/pid, such as "pid:[4026531836]"), or null where there is none or it is
+// unreadable. A pid names a process only in the namespace it was read in: a container sharing this state dir may hold the same number for
+// another process, so only a record of the same namespace may be swept for its absence.
+const PID_NAMESPACE = currentPidNamespace();
+
+function currentPidNamespace() {
+  if (process.platform !== 'linux') return null;
+  try {
+    return readlinkSync('/proc/self/ns/pid');
+  } catch {
+    return null;
+  }
+}
 
 // The start identity of this process does not change, so a readable one is kept.
 let ownStartCache = null;
@@ -28,7 +42,7 @@ function isPid(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
 
-function isStartOrNull(value) {
+function isTextOrNull(value) {
   return value === null || (typeof value === 'string' && value !== '');
 }
 
@@ -41,7 +55,7 @@ function readRecord(path) {
   }
   if (
     value?.version !== RECORD_VERSION || !isPid(value.pid) || value.pid === 1 || !isPid(value.parentPid) ||
-    !isStartOrNull(value.processStart) || !isStartOrNull(value.parentStart) ||
+    !isTextOrNull(value.processStart) || !isTextOrNull(value.parentStart) || !isTextOrNull(value.pidNamespace ?? null) ||
     typeof value.kind !== 'string' || typeof value.group !== 'boolean' ||
     typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
   ) return null;
@@ -106,10 +120,12 @@ function procGroupHasLiveMember(pid) {
 
 // running: the process and the one that registered it are alive. orphan: the process lives on, its registering process is gone,
 // or a group leader has ended while another member of its group lives on. gone: the pid no longer holds that process (it ended, or
-// another process has the pid). unknown: an identity cannot be read now or was not recorded, so neither is confirmed.
+// another process has the pid). unknown: an identity cannot be read now or was not recorded, or the record was written in another PID
+// namespace, so neither is confirmed here.
 // Limit: a group record reads as orphan on the group of its pid, not on its own group. When another group leader took that pid, ended,
 // and its group still has members, the record may read as orphan although its own group has none.
 function classify(record) {
+  if (record.pidNamespace && record.pidNamespace !== PID_NAMESPACE) return 'unknown';
   const current = processStartIdentity(record.pid);
   if (current === 'absent') return record.group && groupAlive(record.pid) ? 'orphan' : 'gone';
   if (current === null || record.processStart === null) return 'unknown';
@@ -140,6 +156,7 @@ export function registerOwned({ pid, kind, group }) {
       processStart,
       parentPid: process.pid,
       parentStart: ownProcessStart(),
+      pidNamespace: PID_NAMESPACE,
       kind: String(kind),
       group: group === true,
       createdAt: new Date().toISOString(),
@@ -174,9 +191,10 @@ function removeRecord(id) {
   }
 }
 
-// Removes a record only when its pid does not exist and, for a group record, its group has no member left. Only signal 0 is sent and no
-// start identity is read, so a registration costs no identity read per saved record. A record whose pid another process holds is kept,
-// and listOwned reads it as gone. An unreadable record is kept as well.
+// Removes a record only when it was written in this PID namespace, its pid does not exist here and, for a group record, its group has no
+// member left. Only signal 0 is sent and no start identity is read, so a registration costs no identity read per saved record. A record of
+// another namespace is kept (its pid names another process there), as is one whose pid another process holds: listOwned reads it as gone.
+// An unreadable record is kept as well. A record without a namespace (written before this field) is swept only where no namespace is readable either.
 function sweepGone() {
   let names;
   try {
@@ -188,7 +206,7 @@ function sweepGone() {
     const id = name.endsWith('.json') ? name.slice(0, -'.json'.length) : '';
     if (!UUID.test(id)) continue;
     const record = readRecord(join(registryDir(), name));
-    if (!record || pidExists(record.pid)) continue;
+    if (!record || (record.pidNamespace ?? null) !== PID_NAMESPACE || pidExists(record.pid)) continue;
     if (record.group && groupAlive(record.pid)) continue;
     removeRecord(id);
   }
