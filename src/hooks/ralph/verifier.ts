@@ -86,7 +86,7 @@ function getVerificationAgentStep(mode?: RalphCriticMode): string {
    \`\`\`
    ${formatOmcCliInvocation('ask codex --agent-prompt critic "<verification prompt covering the task, completion claim, and acceptance criteria>"')}
    \`\`\`
-   Use the Codex output as the reviewer verdict before deciding pass/fix.`;
+   Use the Codex output as the reviewer verdict before deciding pass/fix. A Codex run started in the background sends its own completion notice; while one is still running, wait for that notice and do not start a second run.`;
     default:
       return `1. **Spawn Architect Agent** for verification:
    \`\`\`
