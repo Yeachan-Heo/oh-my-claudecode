@@ -297,4 +297,36 @@ describe('auto-merge leader hooksPath', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
+
+  it.each([
+    ['a dot', () => '.'],
+    ['a dot and a slash', () => './'],
+    ['a parent segment', () => 'tools/..'],
+    ['an absolute path', () => config.repoRoot.replace(/\\/g, '/')],
+  ])('runs an incoming hook in the checkout root, configured as %s', async (_label, hooksPath) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, 'tools'));
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', hooksPath());
+    const marker = join(repoRoot, '..', 'root-hook.log');
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    writeFileSync(join(worker.worktreePath, 'pre-merge-commit'), [
+      '#!/bin/sh',
+      `echo ran >> ${JSON.stringify(marker)}`,
+      'exit 1',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    git(worker.worktreePath, 'add', '--', 'pre-merge-commit');
+    git(worker.worktreePath, 'commit', '-m', 'add root hook');
+    const sha = fixture.getBranchSha(worker.branch);
+
+    await handle.pollOnce();
+
+    expect(existsSync(marker) && readFileSync(marker, 'utf8')).toBe('ran\n');
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
 });

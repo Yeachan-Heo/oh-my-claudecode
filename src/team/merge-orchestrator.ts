@@ -414,8 +414,9 @@ function isInsidePath(root: string, candidate: string): boolean {
  * resolves `link/..` to the parent of the link target, so a symlink is followed
  * where a parent segment leaves it and kept otherwise: a program can depend on
  * the name it is started with. `tracked` holds the names Git may know the path
- * by inside the checkout: as written, and with every symlink followed. A
- * relative path that leaves the checkout has none, even if it returns later.
+ * by inside the checkout: as written, and with every symlink followed (`.` is
+ * the checkout itself). A relative path that leaves the checkout has none, even
+ * if it returns later.
  */
 function cleanCheckoutPath(cwd: string, path: string): { absolute: string; tracked: string[] } {
   const roots = [resolve(cwd), safeRealpath(cwd)];
@@ -431,21 +432,33 @@ function cleanCheckoutPath(cwd: string, path: string): { absolute: string; track
   if (!stayedInside) return { absolute: current, tracked: [] };
   const tracked = [current, safeRealpath(current)].flatMap((candidate) => {
     const root = roots.find(value => isInsidePath(value, candidate));
-    const name = root === undefined ? '' : relative(root, candidate).split(sep).join('/');
-    return name ? [name] : [];
+    return root === undefined ? [] : [relative(root, candidate).split(sep).join('/') || '.'];
   });
   return { absolute: current, tracked: [...new Set(tracked)] };
 }
 
+function leaderTracksName(cwd: string, name: string): boolean {
+  if (name === '.') return true;
+  try {
+    gitOutput(cwd, 'ls-files', '--error-unmatch', '--', name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function leaderTracksPath(cwd: string, path: string): boolean {
-  return cleanCheckoutPath(cwd, path).tracked.some((name) => {
-    try {
-      gitOutput(cwd, 'ls-files', '--error-unmatch', '--', name);
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  return cleanCheckoutPath(cwd, path).tracked.some(name => leaderTracksName(cwd, name));
+}
+
+function treeTracksName(cwd: string, tree: string | undefined, name: string): boolean {
+  if (!tree) return false;
+  try {
+    gitOutput(cwd, 'cat-file', '-e', `${tree}:${name === '.' ? '' : name}`);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** A path inside the checkout, relative to its root, with symlinks and `..` left for the checkout that opens it. */
@@ -480,14 +493,7 @@ function treeResolvesPath(cwd: string, tree: string | undefined, path: string | 
 function treeTracksPath(cwd: string, tree: string | undefined, path: string): boolean {
   if (!tree) return false;
   if (treeResolvesPath(cwd, tree, unresolvedCheckoutPath(cwd, path))) return true;
-  return cleanCheckoutPath(cwd, path).tracked.some((name) => {
-    try {
-      gitOutput(cwd, 'cat-file', '-e', `${tree}:${name}`);
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  return cleanCheckoutPath(cwd, path).tracked.some(name => treeTracksName(cwd, tree, name));
 }
 
 /**
@@ -561,9 +567,10 @@ function shellQuotePath(value: string): string {
  * operator (-a as unary, -b -c -d -e -f -g -h -k -L -N -O -p -r -s -S -u -w -x
  * -G and the binary -nt -ot -ef). A command with a pipe, a substitution or an
  * output redirection may pass printed text on to something that opens it, so
- * there every path counts.
+ * there every path counts. The command string of `sh -c` and of `eval` is read
+ * the same way.
  */
-function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: string): boolean {
+function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: string, outputIsShown = true): boolean {
   let word = '';
   let started = false;
   let quote = '';
@@ -572,7 +579,28 @@ function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: 
   let testFileOperator = false;
   let inputRedirection = false;
   let opensPath = false;
-  const printedTextIsData = !/[|`>]|\$\(|<\(/.test(command);
+  let shellOptions = false;
+  let shellCommandNext = false;
+  let optionArgumentNext = false;
+  const printedTextIsData = outputIsShown && !/[|`>]|\$\(|<\(/.test(command);
+  const isShellCommandText = (): boolean => {
+    if (inputRedirection) return false;
+    if (program === 'eval') return true;
+    if (optionArgumentNext) {
+      optionArgumentNext = false;
+      return false;
+    }
+    if (shellOptions && /^[-+]/.test(word)) {
+      if (/^-[A-Za-z]*c/.test(word)) shellCommandNext = true;
+      optionArgumentNext = /^[-+][A-Za-z]*[oO]$/.test(word);
+      return false;
+    }
+    const commandText = shellCommandNext;
+    shellCommandNext = false;
+    // The first other word after a shell is its command text or its script.
+    shellOptions = !commandText && /^(?:.*[\\/])?(?:ba|da|z|k|a)?sh(?:\.exe)?$/i.test(word);
+    return commandText;
+  };
   const stringOnlyCommand = (): boolean => {
     if (program === undefined) return false;
     if (program === 'printf' || program === 'echo' || program === 'expr' || program === ':' || program === 'true' || program === 'false') return true;
@@ -580,6 +608,7 @@ function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: 
   };
   const check = (): void => {
     if (!started) return;
+    if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData)) opensPath = true;
     // A bare word is a file only as an operand or a redirection (`python3 filter.py`): as the program it is looked up in PATH.
     const namesFile = hasPathSeparator(word)
       || ((inputRedirection || program !== undefined) && statSync(join(cwd, word), { throwIfNoEntry: false })?.isFile() === true);
@@ -640,6 +669,9 @@ function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: 
         program = undefined;
         mentionsPath = false;
         testFileOperator = false;
+        shellOptions = false;
+        shellCommandNext = false;
+        optionArgumentNext = false;
       }
       continue;
     }
@@ -864,9 +896,9 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
     const unresolved = unresolvedCheckoutPath(cwd, path);
     if ([incomingTree, 'HEAD'].some(tree => treeResolvesPath(cwd, tree, unresolved))) return `${optional}${unresolved}`;
     const resolved = cleanCheckoutPath(cwd, path);
-    const tracked = leaderTracksPath(cwd, path) || treeTracksPath(cwd, incomingTree, path);
-    if (tracked) return `${optional}${resolved.tracked[0]}`;
-    if (!tracked && existsSync(resolved.absolute)) return `${optional}${resolved.absolute}`;
+    const tracked = resolved.tracked.find(name => leaderTracksName(cwd, name) || treeTracksName(cwd, incomingTree, name));
+    if (tracked !== undefined) return `${optional}${tracked}`;
+    if (existsSync(resolved.absolute)) return `${optional}${resolved.absolute}`;
     return undefined;
   }
   // Verification and program settings must never read the worker's copy.

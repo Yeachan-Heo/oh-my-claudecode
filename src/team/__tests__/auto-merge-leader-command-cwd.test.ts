@@ -249,6 +249,10 @@ describe('auto-merge leader command working directory', () => {
     ['a printed path another command opens', "cat; printf '%s\\n' .git/extra | xargs cat"],
     ['a path read by redirection after printf', "cat; printf '%s\\n' private < .git/extra"],
     ['a log the filter creates', "tee -a .git/filter.log && echo private"],
+    ['a path inside a shell command string', "sh -c 'cat; cat .git/extra'"],
+    ['a path inside a command string after more shell options', "env sh -c -e -- \"cat; cat .git/extra\""],
+    ['a path inside nested command strings', "sh -ec 'cat; sh -c \"cat .git/extra; :\"'"],
+    ['a path inside an evaluated string', "eval 'cat; cat .git/extra'"],
   ])('runs a filter with %s from the leader checkout', async (_name, smudge) => {
     const { repoRoot, leaderBranch } = config;
     writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
