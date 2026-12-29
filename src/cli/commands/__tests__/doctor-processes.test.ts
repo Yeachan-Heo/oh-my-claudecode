@@ -315,6 +315,27 @@ describe('omc doctor processes', () => {
     expect(endedNow(pid)).toBe(false);
   });
 
+  it.skipIf(process.platform !== 'linux')('signals nothing when the orphan leader has ended unreaped, and drops its record', async () => {
+    // The shell starts a child that exits at once; the shell is replaced by sleep, which never reaps it, so the child stays a zombie.
+    const shell = spawn('sh', ['-c', 'sh -c "exit 0" & echo $!; exec sleep 1000'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    started.push(shell);
+    const zombie = Number(await new Promise<string>((resolve) => shell.stdout!.once('data', (chunk: Buffer) => resolve(String(chunk)))));
+    expect(await waitEnded(zombie)).toBe(true);
+    expect(registerOwned({ pid: zombie, kind: 'lsp', group: false })).not.toBeNull();
+    // The registering process is gone: the pid of a child that spawnSync has already reaped.
+    const record = recordAt(home, zombie);
+    writeFileSync(record.path, JSON.stringify({ ...record.value, parentPid: spawnSync('true').pid }));
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === zombie)).toMatchObject({ state: 'orphan' });
+
+    const kill = vi.spyOn(process, 'kill');
+    const code = await doctorProcessesCommand({ stop: String(zombie) });
+
+    expect(code).toBe(0);
+    expect(logged.join('\n')).toContain('already-ended');
+    expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
+    expect(recordFiles(home)).toEqual([]);
+  });
+
   it('treats a record with pid 1 as damaged and never signals pid 1', async () => {
     writeFileSync(recordPath(home, randomUUID()), JSON.stringify({
       version: 1, pid: 1, parentPid: process.pid, processStart: null, parentStart: null,

@@ -782,6 +782,19 @@ describe('diagnoseFeatureWith', () => {
     expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
   });
 
+  it('does not warn for OMC_RUN_BUDGET_TOKENS set only in settings.json when the hard budget is on, since only the hooks read it', async () => {
+    userSettings({ env: { OMC_RUN_BUDGET_TOKENS: '1000' } });
+    const findings = await diagnoseFeatureWith(
+      depsWith({
+        env: { PATH: process.env.PATH ?? '', OMC_BUDGET_ENFORCE: 'hard' },
+        registry: REGISTRY,
+      }),
+      'budget-enforce',
+      ctxWith(),
+    );
+    expect(JSON.stringify(findings)).not.toContain('commands in a plain shell');
+  });
+
   it('names the value that an env need with values must hold, in the step that sets it', async () => {
     const mode = feature({ id: 'mode-needs', needs: [{ kind: 'env', anyOf: ['OMC_TEST_MODE'], values: { OMC_TEST_MODE: 'strict' } }] });
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([mode]) }), 'mode-needs', ctxWith());

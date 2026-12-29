@@ -950,6 +950,35 @@ describe('missingNeeds', () => {
     ]);
   });
 
+  it('leaves out an any member whose condition does not hold, and reports the members that do hold', () => {
+    const needs = [
+      {
+        kind: 'any' as const,
+        of: [
+          { kind: 'env' as const, anyOf: ['OMC_ANY_A'], when: { env: 'OMC_ANY_MODE', value: 'on' } },
+          { kind: 'env' as const, anyOf: ['OMC_ANY_B'] },
+        ],
+      },
+    ];
+    expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_ANY_MODE' ? 'off' : undefined) }))).toEqual([
+      'Set OMC_ANY_B.',
+    ]);
+    expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_ANY_B' ? '1' : undefined) }))).toEqual([]);
+  });
+
+  it('reports nothing for an any whose members all have conditions that do not hold', () => {
+    const needs = [
+      {
+        kind: 'any' as const,
+        of: [
+          { kind: 'env' as const, anyOf: ['OMC_ANY_A'], when: { env: 'OMC_ANY_MODE', value: 'on' } },
+          { kind: 'env' as const, anyOf: ['OMC_ANY_C'], when: { env: 'OMC_ANY_MODE', value: 'on' } },
+        ],
+      },
+    ];
+    expect(missingNeeds(needs, context({ envValue: (name) => (name === 'OMC_ANY_MODE' ? 'off' : undefined) }))).toEqual([]);
+  });
+
   it('reports a platform and a Node version that do not match', () => {
     const other = process.platform === 'win32' ? 'linux' : 'win32';
     expect(missingNeeds([{ kind: 'platform', os: [other] }], context())).toEqual([`Works only on ${other}.`]);

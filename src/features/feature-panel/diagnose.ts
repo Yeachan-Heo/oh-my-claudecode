@@ -62,8 +62,12 @@ const KEPT_UNDER_DISABLE_OMC = ['git-guardrails'];
 const NOT_SKIPPED_BY_OMC_SKIP_HOOKS = ['git-guardrails'];
 /** Release hooks that also run under DISABLE_OMC when OMC_JEV_POOL is 1. */
 const JEV_POOL_RELEASE_HOOKS = ['subagent-tracker', 'post-tool-use-failure'];
-/** Values that only a hook reads (scripts/pre-tool-enforcer.mjs), so a command in a plain shell never needs them. The registry does not name the reader of a value. */
-const HOOK_ONLY_VALUES: readonly string[] = ['OMC_AGENT_TYPE_DENY'];
+/**
+ * Values that only a hook reads, so a command in a plain shell never needs them. The registry does not name the reader of a value.
+ * scripts/pre-tool-enforcer.mjs reads OMC_AGENT_TYPE_DENY; budget-gate.mjs, budget-guard.mjs and persistent-mode.mjs read
+ * OMC_RUN_BUDGET_TOKENS. No omc command reads it (src/cli/commands/budget.ts does not).
+ */
+const HOOK_ONLY_VALUES: readonly string[] = ['OMC_AGENT_TYPE_DENY', 'OMC_RUN_BUDGET_TOKENS'];
 
 const SOURCE_TEXT: Record<Source, string> = {
   default: 'the code default applies',

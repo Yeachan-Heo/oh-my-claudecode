@@ -320,7 +320,10 @@ function missingOf(need: Need, context: NeedContext): string[] {
       return checkSentences(need.name, context);
     case 'any': {
       if (need.of.length === 0) throw new Error('internal: an any need lists no condition');
-      const missing = need.of.map((member) => missingOf(member, context));
+      // A member whose own condition does not hold is left out: it neither meets the need nor is missing.
+      const members = need.of.filter((member) => needActive(member, context));
+      if (members.length === 0) return [];
+      const missing = members.map((member) => missingOf(member, context));
       if (missing.some((sentences) => sentences.length === 0)) return [];
       return [missing.map((sentences) => sentences.join(' ')).join(' Or: ')];
     }
