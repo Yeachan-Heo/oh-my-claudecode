@@ -182,6 +182,10 @@ export const bundles: readonly BundleEntry[] = [
         without: 'Shell commands such as head and tail can still print large parts of a file.',
         startsOff: 'You set it by hand with a list of rule names, such as cat,sed,tail.',
       },
+      {
+        feature: 'agent-reminder',
+        without: 'Nothing suggests an agent when Claude searches many times itself, so all results stay in the conversation.',
+      },
     ],
     uses: [],
     skills: [],

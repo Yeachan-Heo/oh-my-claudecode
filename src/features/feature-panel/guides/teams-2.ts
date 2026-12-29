@@ -28,6 +28,13 @@ export const guide: GuideFile = {
     },
   },
   features: {
+    'agent-reminder': {
+      does: 'When Claude has searched more than ten times in one session without starting a helper agent, it sees one note: a wider search can go to an agent. The agent reads the many results, and only its answer comes back to your conversation.',
+      when: 'You ask broad questions about a large project, and the conversation fills up with search results.',
+      example: 'You ask where prices are rounded. After the eleventh search Claude sees the note and can give the rest to an agent.',
+      after: 'The note is shown once per session and never stops a search. Claude may ignore it. Searches in files and on the web count, but not those made by agents. If Claude starts an agent, that adds to your usage.',
+      with: [{ feature: 'read-budget', why: 'It limits large file reads, the other thing that fills a conversation.' }],
+    },
     'subagent-stop-gate': {
       does: 'You no longer get "done" with nothing behind it. When a helper agent (subagent) of OMC stops with an empty report, or one that lacks the part its role must deliver, OMC tells it what is missing and lets it go on working.',
       when: 'You had a reviewer agent check a large change, and all that came back was one short sentence.',
