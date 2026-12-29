@@ -570,6 +570,145 @@ describe('auto-merge leader command working directory', () => {
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
   });
 
+  it('runs a filter that enters a tracked directory in a subshell before reading ../.git/extra', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
+    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=cd-subshell\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', '0-tools/keep.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-subshell.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-subshell.smudge', 'cat; (cd 0-tools && cat ../.git/extra)');
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-subshell.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('runs a filter that enters a tracked directory before reading ../.git/extra', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
+    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=cd-list\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', '0-tools/keep.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-list.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-list.smudge', 'cat; cd 0-tools && cat ../.git/extra');
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-list.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('runs a filter that enters a tracked directory before reading an untracked ../private-filter/extra.tail', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
+    mkdirSync(join(repoRoot, 'private-filter'));
+    writeFileSync(join(repoRoot, 'private-filter', 'extra.tail'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=cd-private\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', '0-tools/keep.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-private.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-private.smudge', 'cat; (cd 0-tools; cat ../private-filter/extra.tail)');
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-private.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('does not let a cd in a subshell affect a later command', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
+    mkdirSync(join(repoRoot, 'private-filter'));
+    writeFileSync(join(repoRoot, 'private-filter', 'extra.tail'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=cd-restore\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', '0-tools/keep.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-restore.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-restore.smudge', 'cat; (cd 0-tools); cat private-filter/extra.tail');
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-restore.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('runs a filter whose called function changes the working directory before a later command', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
+    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=cd-function\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', '0-tools/keep.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-function.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-function.smudge', 'cat; enter() { cd 0-tools; }; enter; cat ../.git/extra');
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-function.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('does not treat a filter that enters a tracked directory and reads a tracked file as a leader dependency', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
+    writeFileSync(join(repoRoot, '0-marker.txt'), 'old\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '0-tools/keep.txt', '0-marker.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base marker');
+    writeFileSync(join(repoRoot, '.git', 'local'), 'present\n');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-tracked.clean', 'cat');
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-tracked.smudge', 'cat; (cd 0-tools && cat ../0-marker.txt)');
+    git(repoRoot, 'config', '--file', policy, 'filter.cd-tracked.required', 'true');
+    installGitHook('pre-merge-commit', 'grep -qx new 0-marker.txt && grep -qx new data.txt || exit 1');
+
+    const worker = fixture.workers[0];
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(worker.worktreePath, '.gitattributes'), 'data.txt filter=cd-tracked\n');
+    writeFileSync(join(worker.worktreePath, '0-marker.txt'), 'new\n');
+    git(worker.worktreePath, 'add', '.gitattributes', '0-marker.txt');
+    git(worker.worktreePath, 'commit', '-m', 'add cd filter and marker');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
   it('does not treat an uncalled function body as a filter dependency', async () => {
     const { repoRoot, leaderBranch } = config;
     writeFileSync(join(repoRoot, '0-marker.txt'), 'old\n');
