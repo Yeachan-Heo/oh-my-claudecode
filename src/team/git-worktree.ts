@@ -1157,6 +1157,31 @@ export function inspectTeamWorktreeCleanupSafety(
   };
 }
 
+/** Prefix of the refs with which auto-merge keeps the commits its saved state names; the commit ID follows. */
+export function keptCommitRefs(teamName: string): string {
+  return `refs/omc/auto-merge/${sanitizeName(teamName)}/`;
+}
+
+export function listKeptCommits(repoRoot: string, teamName: string): string[] {
+  const prefix = keptCommitRefs(teamName);
+  return git(repoRoot, ['for-each-ref', '--format=%(refname)', prefix]).split('\n').filter(Boolean).map((ref) => ref.slice(prefix.length));
+}
+
+function removeKeptCommits(repoRoot: string, teamName: string): void {
+  try {
+    const refs = listKeptCommits(repoRoot, teamName);
+    if (!refs.length) return;
+    execFileSync('git', ['update-ref', '--stdin'], {
+      cwd: repoRoot,
+      input: refs.map((sha) => `delete ${keptCommitRefs(teamName)}${sha}\n`).join(''),
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+  } catch {
+    // The directory may not be a repository, or no longer exist.
+  }
+}
+
 /** Remove all safe worktrees for a team, preserving dirty worktrees and unmerged commits. */
 export function cleanupTeamWorktrees(
   teamName: string,
@@ -1181,6 +1206,11 @@ export function cleanupTeamWorktrees(
       preserved.push({ workerName: entry.workerName, path: entry.path, reason });
       process.stderr.write(`[omc] warning: preserved worktree ${entry.path}: ${reason}\n`);
     }
+  }
+
+  // Without worker branches nothing can bring removed work back, so auto-merge no longer needs its commits.
+  if (preserved.length === 0) {
+    for (const root of new Set([leaderCwd, ...entries.flatMap((entry) => entry.repoRoot ?? [])])) removeKeptCommits(root, teamName);
   }
 
   return { removed, preserved };

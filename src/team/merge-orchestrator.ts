@@ -66,7 +66,7 @@ import { safeRealpath } from '../lib/safe-realpath.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
-import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
+import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName, keptCommitRefs, listKeptCommits } from './git-worktree.js';
 import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { asciiLowerCase, canonicalConfigKey, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, postMergeHookConfigOverrides } from './merge-config.js';
 import { appendToInbox } from './worker-bootstrap.js';
@@ -948,23 +948,106 @@ function resolveDefaultValues(text: string, variables: Map<string, string>): str
   return resolved;
 }
 
+/** One command of a pipeline, or a group of commands. `outer` is the command that the group around it forms. */
+interface ShellSegment {
+  passesOn: boolean;
+  outer?: ShellSegment;
+}
+
+const SHELL_GROUP_ENDS: Record<string, string> = { '{': '}', if: 'fi', case: 'esac', for: 'done', while: 'done', until: 'done', select: 'done' };
+
 /**
- * Whether text that a command prints may reach something that opens it: through a pipe, a substitution or a file. Only
- * operators the shell reads count, not quoted ones, `||`, `>&2` or `> /dev/null`. A known expansion prints only a path.
+ * Tells for an index in the command whether text printed there may reach something that opens it: through a pipe after
+ * that command or after a group around it, a process substitution or a file. Only operators the shell reads count, not
+ * quoted ones, `||`, `>&2` or `> /dev/null`. Command substitutions are read on their own. When a function or `exec`
+ * can connect commands in another way, or a quote or substitution does not end, one such operator counts for all.
  */
-function passesPrintedTextOn(command: string): boolean {
-  const token = new RegExp(`\\\\[\\s\\S]|${SHELL_EXPANSION}|\\$\\(|\`|'[^']*'|"|\\|\\||\\||<\\(|>\\s*/dev/null(?![^\\s;|&<>()])|>&[0-9-]|>`, 'g');
+function printedTextFlow(command: string): (index: number) => boolean {
+  const segments: Array<{ end: number; segment: ShellSegment }> = [];
+  const groups: Array<{ closer: string; outer: ShellSegment }> = [];
+  let current: ShellSegment = { passesOn: false };
+  let anyPassesOn = false;
+  let separable = true;
+  let commandPosition = true;
+  const passOn = (): void => {
+    current.passesOn = true;
+    anyPassesOn = true;
+  };
+  const switchTo = (end: number, next: ShellSegment): void => {
+    segments.push({ end, segment: current });
+    current = next;
+    commandPosition = true;
+  };
+  const open = (end: number, closer: string, passesOn = false): void => {
+    groups.push({ closer, outer: current });
+    if (passesOn) anyPassesOn = true;
+    switchTo(end, { passesOn, outer: current });
+  };
+  const close = (end: number, closer: string): void => {
+    // The `)` of a case pattern closes nothing.
+    if (groups.at(-1)?.closer !== closer) {
+      switchTo(end, { passesOn: false, outer: current.outer });
+      return;
+    }
+    switchTo(end, groups.pop()!.outer);
+    commandPosition = false;
+  };
+  const token = /\\[\s\S]|'[^']*'|"|`|\$\(|\$\{|<<<|[<>]\(|>\s*\/dev\/null(?![^\s;|&<>()])|>&[0-9-]|<&|&?>[>|&]?|<>?|\|\||&&|\|&?|[;&\n()]|[^\s\\'"`$<>|&;()]+|\S/g;
   let doubleQuoted = false;
   for (let match = token.exec(command); match; match = token.exec(command)) {
     const text = match[0];
-    if (text === '"') doubleQuoted = !doubleQuoted;
-    else if (text === '$(' || text === '`') return true;
-    else if (doubleQuoted) {
+    const end = token.lastIndex;
+    if (text === '`' || text === '$(' || text === '${') {
+      const last = text === '${' ? parameterEnd(command, match.index, doubleQuoted) : substitutionAt(command, match.index)?.end;
+      if (last === undefined) {
+        separable = false;
+        anyPassesOn = true;
+        break;
+      }
+      token.lastIndex = last + 1;
+      commandPosition = false;
+    } else if (text === '"') {
+      doubleQuoted = !doubleQuoted;
+      commandPosition = false;
+    } else if (doubleQuoted) {
       // Only substitutions and escapes count inside double quotes, so go on after the first character of anything else.
-      if (!/^[\\$`]/.test(text)) token.lastIndex = match.index + 1;
-    } else if (text === '|' || text === '<(' || text === '>') return true;
+      if (!text.startsWith('\\')) token.lastIndex = match.index + 1;
+    } else if (text === '<(' || text === '>(') {
+      if (text === '>(') passOn();
+      open(end, ')', text === '<(');
+    } else if (/^&?>/.test(text)) {
+      if (!/^>(?:\s*\/dev\/null|&[0-9-])$/.test(text)) passOn();
+    } else if (text === '|' || text === '|&') {
+      passOn();
+      switchTo(end, { passesOn: false, outer: current.outer });
+    } else if (text === '(') {
+      if (/^\(\s*\)/.test(command.slice(match.index))) separable = false;
+      open(end, ')');
+    } else if (text === ')') {
+      close(end, ')');
+    } else if (/^(?:;|&&?|\|\||\n)$/.test(text)) {
+      switchTo(end, { passesOn: false, outer: current.outer });
+    } else if (commandPosition && !text.startsWith('<')) {
+      if (text === 'exec' || text === 'function' || text === 'coproc') separable = false;
+      if (Object.hasOwn(SHELL_GROUP_ENDS, text)) {
+        open(end, SHELL_GROUP_ENDS[text]!);
+        commandPosition = text === '{' || text === 'if' || text === 'while' || text === 'until';
+      } else if (Object.values(SHELL_GROUP_ENDS).includes(text)) {
+        close(end, text);
+      } else {
+        commandPosition = SHELL_PREFIX_WORDS.has(text) || SHELL_ASSIGNMENT.test(text);
+      }
+    }
   }
-  return false;
+  if (doubleQuoted) separable = false;
+  segments.push({ end: Infinity, segment: current });
+  return (index) => {
+    if (!separable) return anyPassesOn;
+    for (let segment: ShellSegment | undefined = segments.find(({ end }) => end > index)!.segment; segment; segment = segment.outer) {
+      if (segment.passesOn) return true;
+    }
+    return false;
+  };
 }
 
 /**
@@ -973,9 +1056,9 @@ function passesPrintedTextOn(command: string): boolean {
  * rewritten. A path that only appears as an operand to a command that treats
  * its operands as strings is data, so it does not count: TEXT_COMMANDS, also
  * with the path of a system directory or after env, and the arguments of test/[
- * that it does not look up as files (testFileOperands). A command with a pipe, a substitution or an
- * output redirection may pass printed text on to something that opens it, so
- * there every path counts. The command string of `sh -c` and of `eval` and the
+ * that it does not look up as files (testFileOperands). A command whose output goes
+ * into a pipe or a file may pass printed text on to something that opens it, so
+ * there every path counts (printedTextFlow). The command string of `sh -c` and of `eval` and the
  * commands of a command substitution are read the same way. A here-document is a script for a shell, text for `cat` and
  * for commands that do not read it, and may name files for any other program.
  * `$PWD`, `$(pwd)`, the directories `git rev-parse` prints, environment
@@ -1006,7 +1089,9 @@ function commandMentionsLeaderPath(
   let shellOptions = false;
   let shellCommandNext = false;
   let optionArgumentNext = false;
-  const printedTextIsData = outputIsShown && !passesPrintedTextOn(command);
+  let position = 0;
+  let passesOn = printedTextFlow(command);
+  const printedTextIsData = (): boolean => outputIsShown && !passesOn(position);
   const isShellCommandText = (): boolean => {
     if (inputRedirection) return false;
     if (program === 'eval') return true;
@@ -1062,7 +1147,7 @@ function commandMentionsLeaderPath(
   };
   const check = (): void => {
     if (!started) return;
-    if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData, variables)) opensPath = true;
+    if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData(), variables)) opensPath = true;
     // A bare word is a file or directory only as an operand or a redirection (`python3 filter.py`, `cd .git`): as the
     // program it is looked up in PATH.
     const isOperand = inputRedirection || program !== undefined;
@@ -1097,21 +1182,23 @@ function commandMentionsLeaderPath(
     ));
     // The shell runs command substitutions in a here-document whose end word is not quoted.
     if (!quoted && /\$\(|`/.test(body) && documentNamesPath(body)) return true;
-    if (shellOptions) return commandMentionsLeaderPath(cwd, body, incomingTree, printedTextIsData, variables);
+    if (shellOptions) return commandMentionsLeaderPath(cwd, body, incomingTree, printedTextIsData(), variables);
     if (program !== undefined && (TEXT_COMMANDS.has(program) || program === 'test' || program === '[')) return false;
-    if (program === 'cat' && printedTextIsData) return false;
+    if (program === 'cat' && printedTextIsData()) return false;
     return documentNamesPath(body);
   };
-  const mentionsFile = (): boolean => opensPath || (mentionsPath && !(printedTextIsData && stringOnlyCommand()))
+  const mentionsFile = (): boolean => opensPath || (mentionsPath && !(printedTextIsData() && stringOnlyCommand()))
     || commandDocuments.some(documentMentionsPath);
   const expansion = new RegExp(SHELL_EXPANSION, 'y');
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
+    position = index;
     if (quote !== "'" && (char === '$' || char === '`')) {
       const assigns = program === undefined && SHELL_ASSIGNMENT.test(word);
       const resolved = resolveDefaultValue(command, index, variables, quote ? 'quoted' : assigns ? 'assignment' : 'words');
       if (resolved !== undefined) {
         command = resolved;
+        passesOn = printedTextFlow(command);
         index -= 1;
         continue;
       }
@@ -1208,6 +1295,7 @@ function commandMentionsLeaderPath(
     word += char;
     started = true;
   }
+  position = command.length;
   check();
   return mentionsFile();
 }
@@ -2562,6 +2650,38 @@ export async function startMergeOrchestrator(
   let paused = false;
   let pollCycleCount = 0;
 
+  // Refs that keep the commits named in the saved state from being pruned: without them Git cannot tell which commits of
+  // a removed publication a worker still has.
+  let keptCommits: Set<string> | undefined;
+
+  function updateKeptCommits(change: 'update' | 'delete', shas: string[]): void {
+    const run = (batch: string[]): void => {
+      execFileSync('git', ['update-ref', '--stdin'], {
+        cwd: config.repoRoot,
+        input: batch.map((sha) => `${change} ${keptCommitRefs(config.teamName)}${sha}${change === 'update' ? ` ${sha}` : ''}\n`).join(''),
+        stdio: 'pipe',
+        windowsHide: true,
+      });
+      for (const sha of batch) {
+        if (change === 'update') keptCommits!.add(sha);
+        else keptCommits!.delete(sha);
+      }
+    };
+    if (!shas.length) return;
+    try {
+      run(shas);
+    } catch {
+      // One commit that is already gone must not leave the others unprotected. The next save tries the rest again.
+      for (const sha of shas) {
+        try {
+          run([sha]);
+        } catch {
+          if (change === 'update' && isMissingObject(sha)) keptCommits!.add(sha);
+        }
+      }
+    }
+  }
+
   function persistState(): void {
     if (!ownsService()) return;
     if (service) {
@@ -2603,8 +2723,21 @@ export async function startMergeOrchestrator(
         pendingFanOut: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(pendingFanOut) },
       } : {}),
     };
+    const named = new Set([
+      ...Object.values(baseShas),
+      ...Array.from(pendingFanOut.values()).flatMap((tips) => [tips.leaderSha, tips.workerSha, ...Object.values(tips.receiverBases ?? {})]),
+      ...Array.from(withdrawnTips.values()).flatMap(({ tip, base }) => (base ? [tip, base] : [tip])),
+      ...Array.from(lostDeliveries.values()).flatMap(({ tips, base }) => [...tips, base]),
+    ]);
+    try {
+      keptCommits ??= new Set(listKeptCommits(config.repoRoot, config.teamName));
+      updateKeptCommits('update', [...named].filter((sha) => !keptCommits!.has(sha)));
+    } catch {
+      // The next save tries again.
+    }
     try {
       atomicWriteJson(persistedPath, payload);
+      if (keptCommits) updateKeptCommits('delete', [...keptCommits].filter((sha) => !named.has(sha)));
     } catch {
       // Retain in-memory retries even when the state directory is unavailable.
     }

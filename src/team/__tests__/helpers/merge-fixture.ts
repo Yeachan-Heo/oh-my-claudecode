@@ -10,6 +10,18 @@ export function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
 }
 
+const KEPT_COMMITS = 'refs/omc/auto-merge/';
+
+/** The refs with which auto-merge keeps commits from being pruned. */
+export function keptCommitRefsIn(repoRoot: string): string[] {
+  return git(repoRoot, 'for-each-ref', '--format=%(refname)', KEPT_COMMITS).split('\n').filter(Boolean);
+}
+
+/** Someone removed those refs, so Git can prune the commits. */
+export function removeKeptCommitRefs(repoRoot: string): void {
+  for (const ref of keptCommitRefsIn(repoRoot)) git(repoRoot, 'update-ref', '-d', ref);
+}
+
 export function useMergeFixture(options: { objectFormat?: 'sha1' | 'sha256'; workerCount?: number; repoDir?: string } = {}) {
   let fixture: GitFixture;
   let config: OrchestratorConfig;

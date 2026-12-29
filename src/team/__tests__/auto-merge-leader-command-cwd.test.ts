@@ -293,6 +293,17 @@ describe('auto-merge leader command working directory', () => {
     ['test -f = -f -o -n {path}', true],
     ['[ -n {path} -a -f 0-marker.txt ]', true],
     ['test \\( {path} != a \\) -a -e 0-marker.txt', true],
+    ["true | cat; printf '%s\\n'", true],
+    ["printf '%s\\n' {path}; true | cat", true],
+    ["true | printf '%s\\n' {path}", true],
+    ["true > /dev/null; : > .out; printf '%s\\n' {path}", true],
+    ["(true | cat); { true | cat; }; printf '%s\\n' {path}", true],
+    ["{ true | cat; printf '%s\\n' {path}; }", true],
+    ["if true | cat; then printf '%s\\n' {path}; fi", true],
+    ["case a in a) true | cat;; esac; printf '%s\\n' {path}", true],
+    ["T=$(true | cat); printf '%s\\n' {path} \"$(true | cat)\"", true],
+    ["sh -c 'true | cat; echo {path}'", true],
+    ["F=${NONE:-{path}}; true | cat; echo ${NONE:-{path}}", true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -304,6 +315,18 @@ describe('auto-merge leader command working directory', () => {
 
   it.each([
     ['a printed path another command opens', "cat; printf '%s\\n' .git/extra | xargs cat"],
+    ['a path printed before the last pipe', "cat; true; printf '%s\\n' .git/extra | cat | xargs cat; true"],
+    ['a path printed by a piped group', "cat; { true; printf '%s\\n' .git/extra; } | xargs cat"],
+    ['a path printed by a piped subshell', "cat; (true; (echo .git/extra)) | xargs cat"],
+    ['a path printed by a piped condition', 'cat; if true; then echo .git/extra; fi | xargs cat'],
+    ['a path printed by a piped loop', 'cat; for i in 1; do echo .git/extra; done | xargs cat'],
+    ['a path printed by a piped case', 'cat; case a in b) true;; a) echo .git/extra;; esac | xargs cat'],
+    ['a path printed by a piped function', 'cat; show() { echo .git/extra; }; show | xargs cat'],
+    ['a path printed after a changed output', 'cat; (exec >.git/list; echo .git/extra); xargs cat <.git/list'],
+    ['a path printed into a file', 'cat; echo .git/extra >.git/list; xargs cat <.git/list'],
+    ['a path printed by a group into a file', 'cat; { echo .git/extra; } >.git/list; xargs cat <.git/list'],
+    ['a path printed by a piped shell command string', "cat; sh -c 'echo .git/extra' | xargs cat"],
+    ['a path printed next to other output', 'cat; echo .git/extra 2>/dev/null | xargs cat'],
     ['a path read by redirection after printf', "cat; printf '%s\\n' private < .git/extra"],
     ['a log the filter creates', "tee -a .git/filter.log && echo private"],
     ['a path another program opens after an assignment', 'cat; LABEL=1 cat .git/extra'],

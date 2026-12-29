@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
+import { git, removeKeptCommitRefs, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 import { atomicWriteJson } from '../fs-utils.js';
 
 describe('auto-merge reset after a receiver publication', () => {
@@ -249,6 +249,7 @@ describe('auto-merge reset after a receiver publication', () => {
     const { repoRoot } = config;
     git(repoRoot, 'branch', '-D', 'parked');
     git(join(repoRoot, '.omc', 'team', config.teamName, 'merger'), 'checkout', '--detach', '--force', base);
+    removeKeptCommitRefs(repoRoot);
     git(repoRoot, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', '--all');
     git(repoRoot, 'prune', '--expire=now');
     expect(() => git(repoRoot, 'cat-file', '-e', sha)).toThrow();
@@ -352,6 +353,7 @@ describe('auto-merge reset after a receiver publication', () => {
     git(receiver.worktreePath, 'reset', '--hard', leader);
     const mergerPath = handle.getState().mergerWorktreePath;
     git(mergerPath, 'checkout', '--force', '--detach', leader);
+    removeKeptCommitRefs(repoRoot);
     git(repoRoot, 'reflog', 'expire', '--expire=now', '--all');
     git(receiver.worktreePath, 'reflog', 'expire', '--expire=now', 'HEAD');
     git(mergerPath, 'reflog', 'expire', '--expire=now', 'HEAD');

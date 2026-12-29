@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
+import { cleanupTeamWorktrees } from '../git-worktree.js';
+import { git, keptCommitRefsIn, removeKeptCommitRefs, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 
 describe('auto-merge of a receiver that holds both sides of a removed delivery', () => {
   const context = useMergeFixture();
@@ -12,6 +13,13 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
   beforeEach(() => {
     ({ fixture, config } = context);
   });
+
+  const keptRefs = (): string[] => keptCommitRefsIn(config.repoRoot);
+
+  function pruneUnreachable(): void {
+    git(config.repoRoot, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', '--all');
+    git(config.repoRoot, 'prune', '--expire=now');
+  }
 
   /** The service crashes after a delivery that joined new leader work and sender work. The leader then drops both. */
   async function removeBothSidesAfterCrash() {
@@ -126,8 +134,8 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     git(sender.worktreePath, 'reset', '--hard', base);
     git(repoRoot, 'branch', '-D', 'parked');
     git(join(repoRoot, '.omc', 'team', config.teamName, 'merger'), 'checkout', '--detach', '--force', base);
-    git(repoRoot, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', '--all');
-    git(repoRoot, 'prune', '--expire=now');
+    removeKeptCommitRefs(repoRoot);
+    pruneUnreachable();
     for (const sha of [leaderSha, senderSha]) expect(() => git(repoRoot, 'cat-file', '-e', sha)).toThrow();
     if (restart) {
       handle = await start();
@@ -139,6 +147,64 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     expect(ancestryStatus(kept)).toBe(0);
     expect(existsSync(join(repoRoot, 'sender.txt'))).toBe(false);
     expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
+  });
+
+  it.each([false, true])('does not publish the kept first commit of a removed delivery after its last commit became unreachable (restart: %s)', async (restart) => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
+    const base = fixture.getBranchSha(leaderBranch);
+    let handle = await start();
+    await handle.registerWorker(sender.name, base);
+    await handle.registerWorker(receiver.name, base);
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    const first = await fixture.commitFile(sender.name, 'sender.txt', 'first\n');
+    const last = await fixture.commitFile(sender.name, 'last.txt', 'last\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(last)).toBe(0);
+    rmSync(hook, { force: true });
+    const crashed = readFileSync(statePath, 'utf-8');
+    if (restart) {
+      await drain(handle);
+      writeFileSync(statePath, crashed);
+    }
+
+    git(receiver.worktreePath, 'reset', '--hard', first);
+    const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver\n');
+    git(repoRoot, 'checkout', leaderBranch);
+    git(repoRoot, 'reset', '--hard', base);
+    git(sender.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'branch', '-D', 'parked');
+    git(join(repoRoot, '.omc', 'team', config.teamName, 'merger'), 'checkout', '--detach', '--force', base);
+    pruneUnreachable();
+    if (restart) {
+      handle = await start();
+      await handle.registerWorker(receiver.name, base);
+      await handle.registerWorker(sender.name, base);
+    }
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(receiverSha)).toBe(1);
+    expect(existsSync(join(repoRoot, 'sender.txt'))).toBe(false);
+
+    // Without that commit its work is published, and only commits the saved state names are still kept.
+    git(receiver.worktreePath, 'reset', '--hard', base);
+    git(receiver.worktreePath, 'cherry-pick', receiverSha);
+    const kept = fixture.getBranchSha(receiver.branch);
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(kept)).toBe(0);
+    expect(existsSync(join(repoRoot, 'sender.txt'))).toBe(false);
+    const { lastShas: _, ...state } = JSON.parse(readFileSync(statePath, 'utf-8'));
+    const keptShas = keptRefs().map((ref) => ref.slice(ref.lastIndexOf('/') + 1));
+    expect(keptShas.filter((sha) => !JSON.stringify(state).includes(sha))).toEqual([]);
+  }, 30_000);
+
+  it('removes the refs of kept commits with the worktrees of the team', async () => {
+    const { repoRoot } = config;
+    const { sender, receiver, base } = await removeBothSidesAfterCrash();
+    expect(keptRefs()).not.toEqual([]);
+    for (const worker of [sender, receiver]) git(worker.worktreePath, 'reset', '--hard', base);
+    expect(cleanupTeamWorktrees(config.teamName, repoRoot).preserved).toEqual([]);
+    expect(keptRefs()).toEqual([]);
   });
 
   it.each(
