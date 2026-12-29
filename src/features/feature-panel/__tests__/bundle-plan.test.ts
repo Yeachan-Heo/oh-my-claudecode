@@ -99,6 +99,37 @@ function changeIds(plan: BundlePlan): string[] {
 
 const CHAT = repoCatalog;
 
+// The same composition as the team-worker-safety entry of the bundle data: four parts, one add-on, runtime-v2 only in uses.
+const TEAM_WORKER_SAFETY = bundleOf('team-worker-safety', {
+  choices: [
+    {
+      id: 'safety',
+      title: 'Worker safety',
+      pick: 'all',
+      of: [
+        {
+          feature: 'team-read-guard',
+          options: [{ name: 'OMC_TEAM_WORKER_PERMISSIONS', mode: 'guarded' }],
+          startsOff: 'Workers that write are also refused calls your rules do not allow, instead of asking you.',
+          without: 'Claude read-only workers can edit files and run any shell command.',
+        },
+        { feature: 'restricted-surface', without: 'Guarded read-only workers keep their MCP servers.' },
+        { feature: 'worker-binary-attest', without: 'A worker program that fails the file check can still start.' },
+        { feature: 'worker-descriptor-trust-check', without: 'A saved launch may run a program from a temp folder.' },
+      ],
+    },
+  ],
+  addons: [
+    {
+      feature: 'team-container',
+      mode: 'docker',
+      without: 'Workers run directly on this machine.',
+      startsOff: 'Needs Docker or Podman and a worker image.',
+    },
+  ],
+  uses: [{ anyOf: ['runtime-v2'] }],
+});
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Place values (ok, hand, custom, off), seen through places, byHand and the state
 
@@ -463,6 +494,22 @@ describe('enable: parts and add-ons', () => {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Examples
 
+describe('enable: a switch need that is not met', () => {
+  it('an add-on whose feature is switched off: left off with the switch named first, also when taken with --with', () => {
+    const cat = POSITION({ feature: 'pressure-output', without: 'w' });
+    // The variable of the add-on is set, so the only unmet need is the switch of hud.
+    const model = loadPanelWith(depsWith({ OMC_PRESSURE_WINDOW_TOKENS: '200000' }));
+    const expected = [`left off: turn on ${titleOf(model, 'hud')} first`];
+    const plain = planBundle(model, cat, 'pos', 'on');
+    expect(plain.status).toBe('nothing');
+    expect(plain.left.map((item) => item.text)).toEqual(expected);
+    const taken = planBundle(model, cat, 'pos', 'on', { with: ['pressure-output'] });
+    expect(taken.status).toBe('nothing');
+    expect(taken.left.map((item) => item.text)).toEqual(expected);
+    expect(taken.changes).toEqual([]);
+  });
+});
+
 describe('enable examples', () => {
   it('any, Telegram picked with token and chat in the shell: four changes, seven left, and the write gives four entries', async () => {
     const d = depsWith({ OMC_TELEGRAM_BOT_TOKEN: 'token', OMC_TELEGRAM_CHAT_ID: 'chat' });
@@ -522,42 +569,22 @@ describe('enable examples', () => {
   });
 
   it('manual switch with an option, without --with: three changes, the option feature left with startsOff; with --with: four entries', async () => {
-    const parts = bundleOf('team-worker-safety', {
-      choices: [
-        {
-          id: 'safety',
-          title: 'Worker safety',
-          pick: 'all',
-          of: [
-            { feature: 'runtime-v2' },
-            { feature: 'restricted-surface' },
-            { feature: 'worker-binary-attest' },
-            { feature: 'worker-descriptor-trust-check' },
-            {
-              feature: 'team-read-guard',
-              options: [{ name: 'OMC_TEAM_WORKER_PERMISSIONS', mode: 'guarded' }],
-              startsOff: 'Workers that write are also refused calls your rules do not allow, instead of asking you.',
-              without: 'Claude read-only workers can edit files and run any shell command.',
-            },
-          ],
-        },
-      ],
-    });
-    const cat = catalogOf([parts]);
+    const cat = catalogOf([TEAM_WORKER_SAFETY]);
     const d = depsWith();
     const plan = planBundle(loadPanelWith(d), cat, 'team-worker-safety', 'on');
     expect(changeIds(plan)).toEqual(['restricted-surface', 'worker-binary-attest', 'worker-descriptor-trust-check']);
-    expect(plan.left.map((item) => item.id)).toEqual(['team-read-guard']);
+    expect(plan.left.map((item) => item.id)).toEqual(['team-read-guard', 'team-container']);
     await applyChangesWith(d, plan.changes);
     expect(userEnv()).toEqual({ OMC_RESTRICTED_SURFACE: '1', OMC_WORKER_BINARY_ATTEST: '1', OMC_WORKER_DESCRIPTOR_TRUST_CHECK: '1' });
 
     const withGuard = planBundle(loadPanelWith(depsWith()), cat, 'team-worker-safety', 'on', { with: ['team-read-guard'] });
-    // Options come after the parts of the same unit: the data order of the bundle.
-    expect(changeIds(withGuard)).toEqual(['restricted-surface', 'worker-binary-attest', 'worker-descriptor-trust-check', 'option:OMC_TEAM_WORKER_PERMISSIONS']);
+    // Data order of the parts: team-read-guard is the first part, so its option comes first.
+    expect(changeIds(withGuard)).toEqual(['option:OMC_TEAM_WORKER_PERMISSIONS', 'restricted-surface', 'worker-binary-attest', 'worker-descriptor-trust-check']);
     expect(withGuard.byHand).toEqual([]);
     expect(withGuard.rows.find((row) => row.id === 'option:OMC_TEAM_WORKER_PERMISSIONS')?.mode).toBe('guarded');
     const afterPlan = loadPanelWith(depsWith({}, { OMC_RESTRICTED_SURFACE: '1', OMC_WORKER_BINARY_ATTEST: '1', OMC_WORKER_DESCRIPTOR_TRUST_CHECK: '1', OMC_TEAM_WORKER_PERMISSIONS: 'guarded' }));
     expect(bundleView(afterPlan, cat, 'team-worker-safety').counter).toEqual({ kind: 'parts', on: 4, total: 5 });
+    expect(bundleView(afterPlan, cat, 'team-worker-safety').state).toBe('on');
   });
 
   it('session channel, routes by hand only: channel and watch change, three routes stay by hand, a second plan has nothing to do', async () => {
@@ -705,6 +732,26 @@ describe('disable examples', () => {
     expect(userEnv()).toEqual({ OMC_NOTIFY_COMPACTION: '0' });
   });
 
+  it('a value saved by hand as 0 survives enable, disable and enable again', async () => {
+    const d = depsWith({ OMC_TELEGRAM_BOT_TOKEN: 'token', OMC_TELEGRAM_CHAT_ID: 'chat' }, { OMC_NOTIFY_COMPACTION: '0' });
+    const enable = planBundle(loadPanelWith(d), CHAT, 'chat-notifications', 'on', { picks: ['telegram'] });
+    expect(enable.status).toBe('ready');
+    expect(changeIds(enable)).not.toContain('notify-compaction');
+    expect(enable.left).toContainEqual(expect.objectContaining({ id: 'notify-compaction', text: 'off, set by you' }));
+    await applyChangesWith(d, enable.changes);
+    expect(userEnv()).toEqual({ OMC_NOTIFY_COMPACTION: '0', OMC_TELEGRAM: '1', OMC_NOTIFY: '1', OMC_EVENT_LEDGER: '1' });
+
+    const disable = planBundle(loadPanelWith(d), CHAT, 'chat-notifications', 'off');
+    expect(disable.rows.map((row) => row.id)).not.toContain('notify-compaction');
+    await applyChangesWith(d, disable.changes);
+    expect(userEnv()).toEqual({ OMC_NOTIFY_COMPACTION: '0' });
+
+    const again = planBundle(loadPanelWith(d), CHAT, 'chat-notifications', 'on', { picks: ['telegram'] });
+    expect(changeIds(again)).not.toContain('notify-compaction');
+    await applyChangesWith(d, again.changes);
+    expect(userEnv()).toEqual({ OMC_NOTIFY_COMPACTION: '0', OMC_TELEGRAM: '1', OMC_NOTIFY: '1', OMC_EVENT_LEDGER: '1' });
+  });
+
   const CHECKS_ON = { OMC_SECURITY_PATTERNS: 'block', OMC_GENERATED_FILE_GUARD: '1' };
 
   it('all: both parts stay because turning them off removes protection; nothing to do', () => {
@@ -728,29 +775,7 @@ describe('disable examples', () => {
   });
 
   it('team worker safety on: two resets; restricted surface and the guard option stay, each with its reason', () => {
-    const cat = catalogOf([
-      bundleOf('team-worker-safety', {
-        choices: [
-          {
-            id: 'safety',
-            title: 'Worker safety',
-            pick: 'all',
-            of: [
-              { feature: 'runtime-v2' },
-              { feature: 'restricted-surface' },
-              { feature: 'worker-binary-attest' },
-              { feature: 'worker-descriptor-trust-check' },
-              {
-                feature: 'team-read-guard',
-                options: [{ name: 'OMC_TEAM_WORKER_PERMISSIONS', mode: 'guarded' }],
-                startsOff: 'Workers that write are also refused calls your rules do not allow, instead of asking you.',
-                without: 'Claude read-only workers can edit files and run any shell command.',
-              },
-            ],
-          },
-        ],
-      }),
-    ]);
+    const cat = catalogOf([TEAM_WORKER_SAFETY]);
     const plan = planBundle(
       loadPanelWith(
         depsWith({}, { OMC_RESTRICTED_SURFACE: '1', OMC_WORKER_BINARY_ATTEST: '1', OMC_WORKER_DESCRIPTOR_TRUST_CHECK: '1', OMC_TEAM_WORKER_PERMISSIONS: 'guarded' }),
@@ -763,7 +788,6 @@ describe('disable examples', () => {
     // The order of the left lines is not significant: they are compared as a set.
     expect(plan.left.map((item) => [item.id, item.text]).sort()).toEqual(
       [
-        ['runtime-v2', 'on by default'],
         ['restricted-surface', 'kept: turning it off removes protection'],
         ['option:OMC_TEAM_WORKER_PERMISSIONS', 'this option stays on; turn it off with: omc features unset team-read-guard OMC_TEAM_WORKER_PERMISSIONS'],
       ].sort(),
@@ -859,6 +883,18 @@ describe('conflict warnings', () => {
 // Invalid options, and the code of a plan
 
 describe('plan options and code', () => {
+  it('a part given as a route pick in a bundle with routes: invalid, and the message says to use --with or --without', () => {
+    const mixed = bundleOf('mixed', {
+      choices: [
+        { id: 'd', title: 'Delivery', pick: 'one', of: [{ feature: 'team-pr-flow' }, { feature: 'teams-auto-merge' }] },
+        { id: 'c', title: 'Checks', pick: 'all', of: [{ feature: 'security-patterns' }] },
+      ],
+    });
+    const plan = planBundle(loadPanelWith(depsWith()), catalogOf([mixed]), 'mixed', 'on', { picks: ['security-patterns'] });
+    expect(plan.status).toBe('invalid');
+    expect(plan.problem).toBe('security-patterns is a part or add-on, not a route: use --with or --without.');
+  });
+
   it('an unknown bundle is invalid and names the list command', () => {
     const plan = planBundle(loadPanelWith(depsWith()), catalogOf([]), 'nope', 'on');
     expect(plan.status).toBe('invalid');

@@ -461,9 +461,10 @@ function problemOf(b: BundleEntry, to: 'on' | 'off', options: PlanOptions): stri
   // Only `also` is read when turning off: the other options describe what gets on.
   if (to === 'off') return undefined;
   for (const id of options.picks ?? []) {
-    if (!routeIds.has(id) && !usesIds.has(id)) {
-      return routeIds.size + usesIds.size === 0 ? 'Use --with or --without; this bundle has no routes.' : `${id} is not a route of this bundle.`;
-    }
+    if (routeIds.has(id) || usesIds.has(id)) continue;
+    if (routeIds.size + usesIds.size === 0) return 'Use --with or --without; this bundle has no routes.';
+    if (partIds.has(id) || addonIds.has(id)) return `${id} is a part or add-on, not a route: use --with or --without.`;
+    return `${id} is not a route of this bundle.`;
   }
   for (const id of [...(options.with ?? []), ...(options.without ?? [])]) {
     if (!partIds.has(id) && !addonIds.has(id)) return `${id} is not a part or add-on of this bundle.`;
