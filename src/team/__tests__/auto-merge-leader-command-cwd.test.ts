@@ -395,6 +395,16 @@ describe('auto-merge leader command working directory', () => {
     ['a directory test', 'cat; test -d .git && echo private'],
     ['a directory attached to an option', 'cat; git --git-dir=.git rev-parse --git-dir | grep -qx .git && echo private'],
     ['a directory in a here-document', 'cat; xargs -I{} cat {}/extra <<END\n.git\nEND'],
+    ['a quoted name with brackets', "cat; cat '.git/filter[1]'"],
+    ['a name with escaped brackets', 'cat; cat .git/filter\\[1\\]'],
+    ['a quoted name with shell operators', 'cat; cat ".git/a;b|c(d)&<e>"'],
+    ['a quoted name with expansion characters', "cat; cat '.git/a$b`c`{d}'"],
+    ['a name with an equals sign', 'cat; cat .git/a=b'],
+    ['a quoted name attached to an option', "cat; echo private | grep -xf'.git/filter[1]'"],
+    ['a quoted name with brackets redirected', "cat; cat <'.git/filter[1]'"],
+    ['a name with brackets in a here-document', "cat; xargs cat <<'END'\n.git/filter[1]\nEND"],
+    ['a quoted untracked name with braces', "cat; cat 'notes{1}'"],
+    ['a file name pattern', 'cat; cat .git/extr[a]'],
     ['a path inside a shell command string', "sh -c 'cat; cat .git/extra'"],
     ['a path inside a command string after more shell options', "env sh -c -e -- \"cat; cat .git/extra\""],
     ['a path inside nested command strings', "sh -ec 'cat; sh -c \"cat .git/extra; :\"'"],
@@ -402,6 +412,10 @@ describe('auto-merge leader command working directory', () => {
   ])('runs a filter with %s from the leader checkout', async (_name, smudge) => {
     const { repoRoot, leaderBranch } = config;
     writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    // Windows does not allow the other names.
+    const names = process.platform === 'win32' ? ['filter[1]', 'a=b'] : ['filter[1]', 'a=b', 'a;b|c(d)&<e>', 'a$b`c`{d}'];
+    for (const name of names) writeFileSync(join(repoRoot, '.git', name), 'private\n');
+    writeFileSync(join(repoRoot, 'notes{1}'), 'private\n');
     mkdirSync(join(repoRoot, '.git', 'tools'));
     writeFileSync(join(repoRoot, '.git', 'tools', 'printf'), '#!/bin/sh\ncat "$1"\n', { mode: 0o755 });
     vi.stubEnv('OMC_TEST_FILTER_TAIL', '.git/extra');

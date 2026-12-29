@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
 function writeHook(repoRoot: string, name: string, lines: string[]): string {
@@ -303,6 +303,81 @@ describe('auto-merge leader hooksPath', () => {
     expect(readFileSync(join(repoRoot, '..', 'retargeted-hook.log'), 'utf8')).toBe('new\n');
     expect(ancestryStatus(sha)).toBe(1);
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
+  describe.skipIf(process.platform === 'win32')('when the worker retargets a tracked symlink', () => {
+    const places: Record<string, () => string> = {
+      'the Git directory': () => '.git/hooks',
+      'an external directory': () => join(config.repoRoot, '..', 'outside-hooks'),
+      'an external directory by a relative path': () => '../outside-hooks',
+      'an untracked directory': () => 'local-hooks',
+      'an untracked directory by an absolute path': () => join(config.repoRoot, 'local-hooks'),
+      'a versioned directory by an absolute path': () => join(config.repoRoot, 'versioned-hooks'),
+    };
+    const external = 'an external directory';
+    const others = Object.keys(places).filter(place => place !== external);
+
+    it.each([
+      ...others.map(place => ['the Git directory', place]).filter(([from, to]) => from !== to),
+      ['the Git directory', external],
+      ...others.map(place => [external, place]).filter(([, to]) => !to!.startsWith(external)),
+    ].flatMap(row => [[...row, false], [...row, true]]) as Array<[string, string, boolean]>)(
+      'from %s to %s, runs the hook it then names (absolute: %s)',
+      async (from, to, absolute) => {
+        const { repoRoot, leaderBranch } = config;
+        const worker = fixture.workers[0];
+        const log = join(repoRoot, '..', 'retargeted-hook.log');
+        for (const place of [from, to]) {
+          const directory = resolve(repoRoot, places[place]!());
+          mkdirSync(directory, { recursive: true });
+          writeFileSync(join(directory, 'pre-merge-commit'),
+            `#!/bin/sh\necho '${place}' >> ${JSON.stringify(log)}\nexit ${place === to ? 1 : 0}\n`, { mode: 0o755 });
+        }
+        symlinkSync(places[from]!(), join(repoRoot, '.hooks'));
+        git(repoRoot, 'add', '--', '.hooks');
+        if (existsSync(join(repoRoot, 'versioned-hooks'))) git(repoRoot, 'add', '--', 'versioned-hooks');
+        git(repoRoot, 'commit', '-m', 'add hooks symlink');
+        git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+        rmSync(join(worker.worktreePath, '.hooks'));
+        symlinkSync(places[to]!(), join(worker.worktreePath, '.hooks'));
+        git(worker.worktreePath, 'commit', '-am', 'retarget hooks symlink');
+        const sha = fixture.getBranchSha(worker.branch);
+        const base = fixture.getBranchSha(leaderBranch);
+        git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', absolute ? `${repoRoot}/.hooks` : '.hooks');
+        const handle = await start();
+        await handle.registerWorker(worker.name, base);
+
+        await handle.pollOnce();
+
+        expect(existsSync(log) && readFileSync(log, 'utf8')).toBe(`${to}\n`);
+        expect(ancestryStatus(sha)).toBe(1);
+        expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+        expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      },
+    );
+  });
+
+  it.skipIf(process.platform === 'win32')('runs the hook of a directory that only the leader has when the worker links to it', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(leaderBranch);
+    const log = join(repoRoot, '..', 'leader-directory-hook.log');
+    mkdirSync(join(repoRoot, 'versioned-hooks'));
+    writeFileSync(join(repoRoot, 'versioned-hooks', 'pre-merge-commit'),
+      `#!/bin/sh\necho versioned >> ${JSON.stringify(log)}\nexit 1\n`, { mode: 0o755 });
+    git(repoRoot, 'add', '--', 'versioned-hooks');
+    git(repoRoot, 'commit', '-m', 'add versioned hooks');
+    symlinkSync('versioned-hooks', join(worker.worktreePath, '.hooks'));
+    git(worker.worktreePath, 'add', '--', '.hooks');
+    git(worker.worktreePath, 'commit', '-m', 'link to the hooks');
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.hooks');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+
+    expect(existsSync(log) && readFileSync(log, 'utf8')).toBe('versioned\n');
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 

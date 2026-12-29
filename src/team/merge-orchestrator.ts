@@ -499,8 +499,9 @@ function treeResolvesPath(cwd: string, tree: string | undefined, path: string | 
 }
 
 /**
- * Where a checkout of `tree` finds the path: 'tree' for a versioned file or directory, or the absolute path in the
- * leader's Git directory that the symlinks of the tree lead to. Undefined when it finds neither.
+ * Where a checkout of `tree` finds the path: 'tree' for a versioned file or directory, or the absolute path that the
+ * symlinks of the tree lead to in the leader's Git directory, among its untracked files or outside the checkout.
+ * Undefined when the tree has neither the path nor a symlink on it.
  */
 function treePathLocation(cwd: string, tree: string | undefined, path: string | undefined): string | undefined {
   if (!tree || !path) return undefined;
@@ -508,11 +509,22 @@ function treePathLocation(cwd: string, tree: string | undefined, path: string | 
   const rest = path.split('/');
   const followed: string[] = [];
   let links = 0;
+  /** Continues at an absolute path if it is inside the checkout, and returns it otherwise. */
+  const enter = (target: string): string | undefined => {
+    const inside = unresolvedCheckoutPath(cwd, resolve(target));
+    if (inside === undefined) return target;
+    rest.splice(0, rest.length, ...inside.split('/'));
+    followed.length = 0;
+    return undefined;
+  };
   while (rest.length > 0) {
     const part = rest.shift()!;
     if (!part || part === '.') continue;
     if (part === '..') {
-      if (followed.pop() === undefined) return undefined;
+      if (followed.pop() !== undefined) continue;
+      if (links === 0) return undefined;
+      const outside = enter([safeRealpath(cwd), '..', ...rest].join('/'));
+      if (outside !== undefined) return outside;
       continue;
     }
     if (followed.length === 0 && part === '.git') return absoluteLeaderPrivatePath(cwd, ['.git', ...rest].join('/'));
@@ -522,18 +534,25 @@ function treePathLocation(cwd: string, tree: string | undefined, path: string | 
       if (!gitOutput(cwd, '--literal-pathspecs', 'ls-tree', '--full-tree', tree, '--', name).startsWith('120000 ')) continue;
       const target = gitOutput(cwd, 'cat-file', 'blob', `${tree}:${name}`);
       links += 1;
-      if (isAbsolute(target) || links > 40) return undefined;
+      if (links > 40) return undefined;
+      if (isAbsolute(target)) {
+        const outside = enter([target, ...rest].join('/'));
+        if (outside !== undefined) return outside;
+        continue;
+      }
       followed.pop();
       rest.unshift(...target.split('/'));
     } catch {
       return undefined;
     }
   }
-  return undefined;
+  if (links === 0) return undefined;
+  const name = followed.join('/');
+  return treeResolvesPath(cwd, tree, name) ? 'tree' : join(safeRealpath(cwd), name);
 }
 
 /**
- * The hooks path when the merge decides whether it is versioned or a symlink into the leader's Git directory. Hooks run
+ * The hooks path when the merge decides whether it is versioned or where a symlink on it leads. Hooks run
  * after the merge updated the files, so the worker's version counts if the worker changed it, and the leader's otherwise.
  */
 function mergedHooksPath(cwd: string, path: string, incomingTree: string | undefined): string | undefined {
@@ -550,7 +569,10 @@ function mergedHooksPath(cwd: string, path: string, incomingTree: string | undef
   const changed = incoming !== undefined && incoming !== treePathLocation(cwd, base, unresolved);
   if (changed && incoming === 'tree') return unresolved;
   const location = changed ? incoming : treePathLocation(cwd, 'HEAD', unresolved);
-  return location === 'tree' ? undefined : location;
+  if (location === undefined || location === 'tree') return undefined;
+  // One side can have the symlink and the other the versioned directory it leads to.
+  const target = unresolvedCheckoutPath(cwd, location);
+  return [incomingTree, 'HEAD'].some(tree => treeResolvesPath(cwd, tree, target)) ? target : location;
 }
 
 function treeTracksPath(cwd: string, tree: string | undefined, path: string): boolean {
@@ -679,12 +701,12 @@ function hasPathSeparator(value: string): boolean {
   return value.includes('/') || (sep === '\\' && value.includes('\\'));
 }
 
+/** The word has no quotes any more, so shell syntax in it is part of a file name or a pattern for file names. */
 function isLeaderCommandPath(value: string): boolean {
   return value.length > 0
     && !isAbsolute(value)
     && !value.startsWith('-')
-    && !value.startsWith('~')
-    && !/[$`*?\[\]{}()<>&;|=]/.test(value);
+    && !value.startsWith('~');
 }
 
 /** The file names an operand may carry inside one word: `--file=x`, `if=x`, `-fx`, `-nfx` and `-vname=x`. */
