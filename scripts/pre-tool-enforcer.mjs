@@ -315,19 +315,23 @@ function normalizeToCcAlias(model) {
  * Read the `effort:` field from an OMC agent definition's YAML frontmatter.
  * Returns the raw effort string (e.g. "high") or null if not found.
  */
-function readAgentDefinitionEffort(subagentType, onlyAgentsDir) {
+function readAgentDefinitionEffort(subagentType) {
   const agentType = (typeof subagentType === 'string' ? subagentType : '').replace(/^oh-my-claudecode:/, '');
   if (!agentType) return null;
   if (!/^[a-zA-Z0-9_-]+$/.test(agentType)) return null;
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   const scriptAgentsDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'agents');
-  const candidateDirs = onlyAgentsDir ? [onlyAgentsDir] : [
+  const candidateDirs = [
     ...(pluginRoot ? [join(pluginRoot, 'agents')] : []),
     scriptAgentsDir,
   ];
   const agentFile = candidateDirs.map(d => join(d, `${agentType}.md`)).find(f => existsSync(f)) ?? null;
+  return agentFile === null ? null : readAgentFileEffort(agentFile);
+}
+
+// The `effort:` declared in an agent definition file's frontmatter, or null when there is none or the file cannot be read.
+function readAgentFileEffort(agentFile) {
   try {
-    if (!agentFile) return null;
     const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
     // Only the frontmatter block counts, like readAgentDefinitionModel: the file starts with
     // `---`, and a body line that mentions `effort:` is not a declaration.
@@ -345,15 +349,10 @@ function readAgentDefinitionEffort(subagentType, onlyAgentsDir) {
 function resolveBaselineEffort(callEffort, subagentType, directory) {
   if (typeof callEffort === 'string') return callEffort;
   const sessionEffort = process.env.CLAUDE_CODE_EFFORT_LEVEL || null;
-  // Resolve the winning definition before reading effort: a missing field does not
-  // allow a lower-priority definition of the same bare name to take over.
-  if (typeof subagentType === 'string' && /^[a-zA-Z0-9_-]+$/.test(subagentType)) {
-    for (const agentsDir of [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]) {
-      if (existsSync(join(agentsDir, `${subagentType}.md`))) {
-        return readAgentDefinitionEffort(subagentType, agentsDir) || sessionEffort;
-      }
-    }
-  }
+  // The definition findOwnAgentDefinitionFile resolves to wins, with or without an effort: a missing field does not
+  // let a lower-priority definition of the same bare name take over.
+  const own = findOwnAgentDefinitionFile(subagentType, directory);
+  if (own !== null) return readAgentFileEffort(own) || sessionEffort;
   return readAgentDefinitionEffort(subagentType) || sessionEffort;
 }
 
@@ -361,7 +360,7 @@ function resolveBaselineEffort(callEffort, subagentType, directory) {
  * Read the `model:` field from an OMC agent definition's YAML frontmatter.
  * Returns the raw model string (e.g. "claude-opus-4-6") or null if not found.
  */
-function readAgentDefinitionModel(subagentType, onlyAgentsDir) {
+function readAgentDefinitionModel(subagentType) {
   // Guard: subagent_type must be a string — non-string payloads would throw on .replace()
   // and the catch block would silently return {continue:true}, bypassing enforcement.
   const agentType = (typeof subagentType === 'string' ? subagentType : '').replace(/^oh-my-claudecode:/, '');
@@ -374,13 +373,17 @@ function readAgentDefinitionModel(subagentType, onlyAgentsDir) {
   // plugin install doesn't hide agents that exist in the script-relative tree.
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   const scriptAgentsDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'agents');
-  const candidateDirs = onlyAgentsDir ? [onlyAgentsDir] : [
+  const candidateDirs = [
     ...(pluginRoot ? [join(pluginRoot, 'agents')] : []),
     scriptAgentsDir,
   ];
   const agentFile = candidateDirs.map(d => join(d, `${agentType}.md`)).find(f => existsSync(f)) ?? null;
+  return agentFile === null ? null : readAgentFileModel(agentFile);
+}
+
+// The `model:` declared in an agent definition file's frontmatter, or null when there is none or the file cannot be read.
+function readAgentFileModel(agentFile) {
   try {
-    if (!agentFile) return null;
     const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
     // Extract the YAML frontmatter block (content between the opening and closing ---).
     // Searching the whole file would match `model:` lines in the body/prompt text, causing
@@ -1019,10 +1022,8 @@ function readNativeAgentDefinitionModel(subagentType, directory) {
   if (fromPlugin || typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return fromPlugin;
   // The first definition file found wins, with or without a model: a missing field does not
   // let a lower-priority definition of the same name take over.
-  for (const agentsDir of [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]) {
-    if (existsSync(join(agentsDir, `${subagentType}.md`))) return readAgentDefinitionModel(subagentType, agentsDir);
-  }
-  return null;
+  const file = findOwnAgentDefinitionFile(subagentType, directory);
+  return file === null ? null : readAgentFileModel(file);
 }
 
 // The model alias of the model group an agent belongs to (routing.modelAliases, OMC_MODEL_ALIAS_*). The group is the tier
@@ -1047,12 +1048,23 @@ function resolveGroupAliasModel(subagentType, directory) {
 // A bare agent name (no oh-my-claudecode: prefix) with a definition in an agents directory that counts for it: a file named
 // <name>.md, or a file whose frontmatter `name:` is that name, in that directory or any subdirectory of it.
 function hasOwnAgentDefinition(subagentType, directory) {
-  if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return false;
-  const dirs = agentDirsOwnDefinitionScope(directory);
-  // A file <name>.md directly in an agents directory is found first, without the walk, so it never depends on the entry budget.
-  if (dirs.some((agentsDir) => existsSync(join(agentsDir, `${subagentType}.md`)))) return true;
+  return findOwnAgentDefinitionFile(subagentType, directory) !== null;
+}
+
+// The definition file a bare name resolves to in the scope of hasOwnAgentDefinition, or null. The agents directories of the scope are
+// visited in order (the working directory, then its ancestors up to the repository root, then the user directory). In each one, a file
+// <name>.md directly in it comes first, then the first file declaring the name in its subdirectories; the next directory is visited only
+// when the current one has neither. The direct file is checked without the walk, so it is found even after the entry budget is used up.
+function findOwnAgentDefinitionFile(subagentType, directory) {
+  if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return null;
   const walk = { seen: new Set(), entriesLeft: AGENT_DEFINITION_ENTRY_LIMIT, home: realHomeDirectory(), top: null };
-  return dirs.some((agentsDir) => agentDeclaresName(agentsDir, subagentType, walk));
+  for (const agentsDir of agentDirsOwnDefinitionScope(directory)) {
+    const direct = join(agentsDir, `${subagentType}.md`);
+    if (existsSync(direct)) return direct;
+    const declaring = agentDeclaringFile(agentsDir, subagentType, walk);
+    if (declaring !== null) return declaring;
+  }
+  return null;
 }
 
 // The agents directories that count for a bare name: <dir>/.claude/agents in the working directory and in each ancestor up to the
@@ -1085,46 +1097,48 @@ const AGENT_DEFINITION_ENTRY_LIMIT = 2000;
 // Bytes read from the start of an agent definition file to find its frontmatter; the rest of the file is not read.
 const FRONTMATTER_READ_LIMIT = 64 * 1024;
 
-// Whether agentsDir, or a subdirectory of it, declares <name>: a file <name>.md, or an .md file whose frontmatter `name:` is <name>.
-// A subdirectory counts when it is a directory, or a symlink or junction that leads to one; enterableDirectory says which links are
-// not entered. walk is shared by the agents directories of one call: seen holds the realpath of each directory searched, so a link back
-// to one already searched is not searched again; entriesLeft is the entry budget; top is the realpath of agentsDir.
-// A directory or file that cannot be read declares nothing.
-function agentDeclaresName(agentsDir, name, walk) {
+// The first file in agentsDir, or in a subdirectory of it, that declares <name>: a file <name>.md, or an .md file whose frontmatter
+// `name:` is <name>; null when there is none. A subdirectory is searched when it is a directory, or a symlink or junction that leads to
+// one; enterableDirectory says which links are not entered. walk is shared by the agents directories of one call: seen holds the realpath
+// of each directory searched, so a link back to one already searched is not searched again; entriesLeft is the entry budget; top is the
+// realpath of agentsDir. A directory or file that cannot be read declares nothing.
+function agentDeclaringFile(agentsDir, name, walk) {
   let real;
   try {
     real = realpathSync(agentsDir);
   } catch {
-    return false;
+    return null;
   }
   walk.top = real;
   return searchAgentsDir(agentsDir, real, name, walk);
 }
 
+// The first declaring file under agentsDir (see agentDeclaringFile), or null.
 function searchAgentsDir(agentsDir, real, name, walk) {
-  if (walk.seen.has(real)) return false;
+  if (walk.seen.has(real)) return null;
   walk.seen.add(real);
   let dir;
   try {
     dir = opendirSync(agentsDir);
   } catch {
-    return false;
+    return null;
   }
   try {
     for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
       walk.entriesLeft -= 1;
-      if (walk.entriesLeft < 0) return false;
+      if (walk.entriesLeft < 0) return null;
       const path = join(agentsDir, entry.name);
       if (isDirectoryEntry(path, entry)) {
         const target = enterableDirectory(path, entry, walk);
-        if (target !== null && searchAgentsDir(path, target, name, walk)) return true;
+        const found = target === null ? null : searchAgentsDir(path, target, name, walk);
+        if (found !== null) return found;
       } else if (entry.name.endsWith('.md')) {
-        if (entry.name === `${name}.md` ? existsSync(path) : frontmatterDeclares(path, name)) return true;
+        if (entry.name === `${name}.md` ? existsSync(path) : frontmatterDeclares(path, name)) return path;
       }
     }
-    return false;
+    return null;
   } catch {
-    return false;
+    return null;
   } finally {
     dir.closeSync();
   }
