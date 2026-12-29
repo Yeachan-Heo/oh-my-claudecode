@@ -3,9 +3,11 @@
  * Stdio relay of one native Chrome session. The launcher starts the MCP server with pipes and passes every message between the
  * client and the server, in order, as newline-delimited JSON. Two results change, and nothing else does:
  *   - new_page without isolatedContext opens its page in the session's window (openTabInWindow). The page is found in
- *     Target.getTargets by its tag and recorded in `sessionWindow.tabs`, then navigate_page moves it to the URL. When a step
- *     fails, the marked page is closed and the new_page goes to the server unchanged.
+ *     Target.getTargets by its tag and recorded in `sessionWindow.tabs`, then its number is read from list_pages and
+ *     navigate_page moves it to the URL. When the number is not found, or the new_page is cancelled, the marked page is closed;
+ *     a new_page that failed goes to the server unchanged.
  *   - list_pages names the pages this session opened.
+ * While a new_page is being opened, tools/call messages from the client wait behind it. Everything else passes at once.
  * Answers to the relay's own requests never reach the client.
  */
 import { randomBytes } from 'node:crypto';
@@ -13,9 +15,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { closeTarget, listTargets, openTabInWindow, targetWithTag } from './browser-window.mjs';
 
 const OWN_ID_PREFIX = 'omc-relay:';
-// How long the page of window.open is looked for in Target.getTargets. Polled every PAGE_POLL_MS, which also paces list_pages.
+// How long the page of window.open is looked for in Target.getTargets.
 const TARGET_WAIT_MS = 5_000;
+// list_pages is asked again after PAGE_POLL_MS when its answer has no tag. After LIST_MISS_LIMIT such answers the search ends.
 const PAGE_POLL_MS = 250;
+const LIST_MISS_LIMIT = 5;
 
 const keyOf = (id) => JSON.stringify(id);
 
@@ -67,97 +71,141 @@ function pageWithTag(result, tag) {
   return null;
 }
 
+// A pause that ends early when the signal aborts; the caller looks at the signal itself.
+const pause = (ms, signal) => sleep(ms, undefined, { signal }).catch(() => {});
+
+// A tools/call that asks for a new page in this session's window.
+function isOpenable(message) {
+  const args = message.params?.arguments ?? {};
+  return message.params?.name === 'new_page' && !args.isolatedContext && typeof args.url === 'string';
+}
+
 /**
  * Relays the messages of one session between its client (`input`, `output`) and its server (`server`: a child process with
  * pipes for stdin and stdout). `sessionWindow` is `{ wsUrl, targetId, tabs }`: the window the session opened, and the array of
  * the pages it opened in it, which this relay fills and the launcher closes. With `sessionWindow` null every message is passed
  * on unchanged.
  *
- * Returns `{ drained }`, a promise that resolves once the server has exited and the new_page work already queued has ended.
+ * Returns `{ drained }`, a promise that resolves once the server has exited and no new_page is being opened.
  */
 export function relayStdio({ server, input, output, sessionWindow = null }) {
-  // Answers to the relay's own requests, keyed by the JSON of their id. Each one takes the answer, or an error when the server exits.
+  // Answers to the relay's own requests, keyed by the JSON of their id. Each one takes the answer, or an error when it ends.
   const ownPending = new Map();
   // The client's requests whose answer changes, keyed the same way.
   const clientPending = new Map();
   const openedPages = [];
+  // tools/call messages that arrived while a new_page was being opened: { line, message } in arrival order.
+  const waiting = [];
+  // Ids of waiting new_page calls that the client cancelled. They are dropped when their turn comes.
+  const cancelled = new Set();
+  // The new_page being opened: { key, controller }, or null. Its controller aborts on a cancel or on the end of the client's input.
+  let opening = null;
+  const idleWaiters = [];
   let ownSeq = 0;
   let serverClosed = false;
+  let inputEnded = false;
+  let serverInputEnded = false;
   let clientGone = false;
-  // Client messages are handled one at a time, so the server gets them in the order the client sent them.
-  let queue = Promise.resolve();
 
   // A write to a server that has exited fails; the exit ends the session, so the failure is not reported here.
   server.stdin.on('error', () => {});
 
-  // The client closed its end of stdout: the server gets no more messages, and it is ended, so the session cleans up as usual.
-  output.on('error', (error) => {
-    clientGone = true;
-    console.error(`omc-browser: cannot write to the client (${error.message}); the server is ended`);
-    server.stdin.end();
-  });
-
   const toServer = (text) => {
-    if (!serverClosed) server.stdin.write(`${text}\n`);
+    if (!serverClosed && !serverInputEnded) server.stdin.write(`${text}\n`);
   };
   const toClient = (text) => {
     if (!clientGone) output.write(`${text}\n`);
   };
 
-  // The server's answer to a tools/call of the relay: a result, or an error when the server exits before it answers.
-  const ownRequest = (name, args) => new Promise((resolveRequest, rejectRequest) => {
-    if (serverClosed) {
-      rejectRequest(new Error('the server exited'));
+  // The server's answer to a tools/call of the relay: a result, or an error when the search ends or the server exits first.
+  const ownRequest = (name, args, signal) => new Promise((resolveRequest, rejectRequest) => {
+    if (serverClosed || signal.aborted) {
+      rejectRequest(new Error('the search ended'));
       return;
     }
     ownSeq += 1;
     const id = `${OWN_ID_PREFIX}${ownSeq}`;
-    ownPending.set(keyOf(id), (message) => {
+    const key = keyOf(id);
+    const onAbort = () => {
+      ownPending.delete(key);
+      rejectRequest(new Error('the search ended'));
+    };
+    ownPending.set(key, (message) => {
+      signal.removeEventListener('abort', onAbort);
       if (message.error) rejectRequest(new Error(message.error.message ?? 'server error'));
       else resolveRequest(message.result ?? {});
     });
+    signal.addEventListener('abort', onAbort, { once: true });
     toServer(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }));
   });
 
-  const removeTab = (targetId) => {
-    const index = sessionWindow.tabs.indexOf(targetId);
-    if (index !== -1) sessionWindow.tabs.splice(index, 1);
+  // Closes one page of this session. It stays in `tabs` until it is closed, so the launcher closes it at the end if this fails.
+  const closeTab = async (targetId) => {
+    if (!sessionWindow.tabs.includes(targetId)) sessionWindow.tabs.push(targetId);
+    try {
+      await closeTarget(sessionWindow.wsUrl, targetId);
+      sessionWindow.tabs.splice(sessionWindow.tabs.indexOf(targetId), 1);
+    } catch (error) {
+      console.error(`omc-browser: cannot close a page of this session: ${error.message}`);
+    }
+  };
+
+  // Closes the page that window.open made with `tag`, when it is there. Used when the open was stopped before its page was recorded.
+  const closeTagged = async (tag) => {
+    try {
+      const targetId = targetWithTag(await listTargets(sessionWindow.wsUrl), tag);
+      if (targetId !== null) await closeTab(targetId);
+    } catch (error) {
+      console.error(`omc-browser: cannot look for a page of this session to close: ${error.message}`);
+    }
   };
 
   // The target of the page that window.open made, or null when no target with the tag shows within TARGET_WAIT_MS.
-  const waitForTab = async (tag) => {
+  const waitForTab = async (tag, signal) => {
     const deadline = Date.now() + TARGET_WAIT_MS;
-    for (;;) {
+    while (!signal.aborted) {
       const targetId = targetWithTag(await listTargets(sessionWindow.wsUrl), tag);
       if (targetId !== null) return targetId;
-      if (Date.now() >= deadline) return null;
-      await sleep(PAGE_POLL_MS);
+      if (Date.now() >= deadline) break;
+      await pause(PAGE_POLL_MS, signal);
     }
+    return null;
   };
 
-  // The page number of the tagged page in list_pages. Waits as long as the server runs, and gives up (null) when the page closes
-  // or the server fails. The check of the page comes first, so a page closed by someone else is not waited for.
-  const findPage = async (tag, targetId) => {
-    for (;;) {
+  // The page number of the tagged page in list_pages, or null. The search ends with null when the page closes, when list_pages
+  // fails (an error answer or an isError result, which throws), when LIST_MISS_LIMIT answers do not show the tag, or when the
+  // signal aborts. A long answer of the server is waited for; only the count of answers limits the search.
+  const findPage = async (tag, targetId, signal) => {
+    let misses = 0;
+    while (!signal.aborted) {
       const targets = await listTargets(sessionWindow.wsUrl);
       if (!targets.some((target) => target.targetId === targetId)) return null;
-      const pageId = pageWithTag(await ownRequest('list_pages', {}), tag);
+      const result = await ownRequest('list_pages', {}, signal);
+      if (result.isError) throw new Error('list_pages failed');
+      const pageId = pageWithTag(result, tag);
       if (pageId !== null) return pageId;
-      await sleep(PAGE_POLL_MS);
+      misses += 1;
+      if (misses >= LIST_MISS_LIMIT) return null;
+      await pause(PAGE_POLL_MS, signal);
     }
+    return null;
   };
 
-  // Opens the new_page in the session's window and moves that page to the URL. Any failure passes the new_page on unchanged,
-  // and the page it opened is closed.
-  const openPage = async (message, line) => {
-    const args = message.params.arguments ?? {};
+  // Opens the new_page in the session's window and moves that page to the URL. A new_page that failed goes on to the server
+  // unchanged. A cancelled or ended one is not sent, and its page is closed.
+  const openPage = async (line, message, signal) => {
+    const args = message.params.arguments;
     const tag = randomBytes(8).toString('hex');
     let targetId = null;
     try {
       await openTabInWindow(sessionWindow.wsUrl, sessionWindow.targetId, tag);
-      targetId = await waitForTab(tag);
+      targetId = await waitForTab(tag, signal);
     } catch {
       targetId = null;
+    }
+    if (signal.aborted) {
+      await closeTagged(tag);
+      return;
     }
     if (targetId === null) {
       toServer(line);
@@ -166,17 +214,16 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     sessionWindow.tabs.push(targetId);
     let pageId = null;
     try {
-      pageId = await findPage(tag, targetId);
+      pageId = await findPage(tag, targetId, signal);
     } catch {
       pageId = null;
     }
+    if (signal.aborted) {
+      await closeTab(targetId);
+      return;
+    }
     if (pageId === null) {
-      removeTab(targetId);
-      try {
-        await closeTarget(sessionWindow.wsUrl, targetId);
-      } catch (error) {
-        console.error(`omc-browser: cannot close a page of this session: ${error.message}`);
-      }
+      await closeTab(targetId);
       toServer(line);
       return;
     }
@@ -190,24 +237,76 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     }));
   };
 
-  const fromClient = async (line) => {
-    // Once the server has exited, nothing more is opened for it.
+  const idle = () => opening === null && waiting.length === 0;
+
+  // Resolves once no new_page is being opened and nothing waits behind one.
+  const whenIdle = () => (idle() ? Promise.resolve() : new Promise((resolveIdle) => idleWaiters.push(resolveIdle)));
+
+  // Sends the server its end of input once the client's input has ended and nothing is left to send.
+  const finishServerInput = () => {
+    if (serverInputEnded) return;
+    serverInputEnded = true;
+    server.stdin.end();
+  };
+
+  // Sends the messages that waited behind a new_page, in order, until one opens another new_page or the queue is empty.
+  const drain = () => {
+    while (opening === null && waiting.length > 0) {
+      const { line, message } = waiting.shift();
+      dispatch(line, message);
+    }
+    if (!idle()) return;
+    for (const resolveIdle of idleWaiters.splice(0)) resolveIdle();
+    if (inputEnded) finishServerInput();
+  };
+
+  // A tools/call that is not waiting: a new_page is opened in the background, anything else goes to the server now.
+  const dispatch = (line, message) => {
+    const wasCancelled = cancelled.delete(keyOf(message.id));
     if (serverClosed) return;
-    const message = sessionWindow === null ? null : parse(line);
-    if (message === null || message.method !== 'tools/call' || message.id === undefined) {
+    if (!isOpenable(message)) {
+      if (message.params?.name === 'list_pages') clientPending.set(keyOf(message.id), {});
       toServer(line);
       return;
     }
-    const name = message.params?.name;
-    const args = message.params?.arguments ?? {};
-    if (name === 'list_pages') {
-      clientPending.set(keyOf(message.id), {});
+    if (wasCancelled) return;
+    const controller = new AbortController();
+    opening = { key: keyOf(message.id), controller };
+    openPage(line, message, controller.signal)
+      .catch((error) => console.error(`omc-browser: relay: ${error.message}`))
+      .finally(() => {
+        opening = null;
+        drain();
+      });
+  };
+
+  // A cancel stops the search of its new_page at once, or drops that new_page when it still waits behind another one.
+  const cancelRequest = (requestId) => {
+    if (requestId === undefined) return;
+    const key = keyOf(requestId);
+    if (opening !== null && opening.key === key) opening.controller.abort();
+    else if (waiting.some((item) => keyOf(item.message.id) === key)) cancelled.add(key);
+  };
+
+  const handle = (line) => {
+    if (inputEnded) return;
+    const message = sessionWindow === null ? null : parse(line);
+    if (message?.method === 'notifications/cancelled') cancelRequest(message.params?.requestId);
+    // Only requests (tools/call with an id) wait behind a new_page. Notifications, ping and answers pass at once.
+    if (message?.method !== 'tools/call' || message.id === undefined) {
       toServer(line);
-    } else if (name === 'new_page' && !args.isolatedContext && typeof args.url === 'string') {
-      await openPage(message, line);
-    } else {
-      toServer(line);
+      return;
     }
+    if (opening !== null) waiting.push({ line, message });
+    else dispatch(line, message);
+  };
+
+  // The client's input has ended: a new_page being opened is stopped and not sent, and the server gets its end of input after
+  // the messages that already waited.
+  const endInput = () => {
+    inputEnded = true;
+    opening?.controller.abort();
+    drain();
   };
 
   const fromServer = (line) => {
@@ -223,7 +322,7 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       own(message);
       return;
     }
-    // An answer to a relay request that is no longer waited for (its request gave up) never reaches the client.
+    // An answer to a relay request that is no longer waited for (its search ended) never reaches the client.
     if (typeof message.id === 'string' && message.id.startsWith(OWN_ID_PREFIX)) return;
     const pending = clientPending.get(id);
     if (pending === undefined) {
@@ -241,24 +340,23 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     toClient(JSON.stringify({ ...message, result: appendText(message.result, text) }));
   };
 
-  const handle = (line) => {
-    queue = queue
-      .then(() => fromClient(line))
-      .catch((error) => console.error(`omc-browser: relay: ${error.message}`));
-  };
+  // A failed write to the client ends the session the way the end of its input does.
+  output.on('error', (error) => {
+    clientGone = true;
+    console.error(`omc-browser: cannot write to the client (${error.message}); the server is ended`);
+    endInput();
+  });
 
   const drained = new Promise((resolveDrained) => {
     server.on('close', () => {
       serverClosed = true;
       for (const settle of ownPending.values()) settle({ error: { message: 'the server exited' } });
       ownPending.clear();
-      queue.then(resolveDrained, resolveDrained);
+      whenIdle().then(resolveDrained);
     });
   });
 
   splitLines(server.stdout, fromServer);
-  splitLines(input, handle, () => {
-    queue = queue.then(() => server.stdin.end());
-  });
+  splitLines(input, handle, endInput);
   return { drained };
 }

@@ -155,6 +155,9 @@ process.on('SIGTERM', () => process.exit(0));
 `);
   }
 
+  // Fake Firefox, first on PATH: a native Firefox profile finds this one, not a Firefox installed on the machine.
+  writeExecutable(join(bin, 'firefox'), '');
+
   // Fake npx: records its argv under FAKE_NPX_ID; exits at once, or when FAKE_NPX_RELEASE appears.
   writeExecutable(join(bin, 'npx'), `
 const fs = require('fs');
@@ -2592,7 +2595,7 @@ describe('driver field and MCP server argv', () => {
       '--profile-path',
       '/d/ff',
     ]);
-    expect(buildMcpArgs({ profile: { name: 'ff', browser: 'firefox', driver: 'native', headless: true, executablePath: '/opt/ff/firefox' }, dataDir: '/d/ff' })).toEqual([
+    expect(buildMcpArgs({ profile: { name: 'ff', browser: 'firefox', driver: 'native', headless: true, executablePath: '/opt/ff/firefox' }, dataDir: '/d/ff', firefoxPath: '/opt/ff/firefox' })).toEqual([
       '-y',
       `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`,
       '--profile-path',
@@ -2899,7 +2902,8 @@ describe.runIf(NODE_22_OR_NEWER)('native chrome session window', () => {
 describe.runIf(NODE_22_OR_NEWER)('native chrome relay', () => {
   // The fake server answers tools/call: list_pages lists the pages window.open made (evaluated.log), navigate_page and the rest
   // echo. Every line it gets goes to raw.log, and its stdin end goes there too. FAKE_LIST_DELAY_MS delays list_pages, FAKE_LIST_ERROR
-  // makes it fail, and FAKE_STRAY_OWN adds an answer with an id the relay sent to itself and no longer waits for.
+  // makes it fail, FAKE_LIST_ISERROR answers it with isError, FAKE_NO_TAG leaves the tags out of its pages, and FAKE_STRAY_OWN adds an
+  // answer with an id the relay sent to itself and no longer waits for.
   const SERVER_SCRIPT = `
 const fs = require('fs');
 const path = require('path');
@@ -2910,7 +2914,7 @@ function pagesText() {
   const lines = ['## Pages', '1: https://other.test [selected]'];
   const file = path.join(root, 'evaluated.log');
   const evaluated = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const tags = [...evaluated.matchAll(/#omc-([0-9a-f]+)/g)].map((match) => match[1]);
+  const tags = process.env.FAKE_NO_TAG ? [] : [...evaluated.matchAll(/#omc-([0-9a-f]+)/g)].map((match) => match[1]);
   tags.forEach((tag, index) => lines.push((index + 2) + ': about:blank#omc-' + tag));
   return lines.join('\\n');
 }
@@ -2931,6 +2935,7 @@ process.stdin.on('data', (chunk) => {
     if (name === 'list_pages') {
       const answer = () => {
         if (process.env.FAKE_LIST_ERROR) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'list failed' } }) + '\\n');
+        else if (process.env.FAKE_LIST_ISERROR) reply(message.id, { isError: true, content: [{ type: 'text', text: 'boom' }] });
         else reply(message.id, { content: [{ type: 'text', text: pagesText() }] });
       };
       const delay = Number(process.env.FAKE_LIST_DELAY_MS || 0);
@@ -3149,6 +3154,109 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       relay.send(listPages(13));
       await waitFor(() => relay.clientLines().length === 2);
       expect(JSON.stringify(relay.clientLines())).not.toContain('LEAKED');
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('ends the search at once when list_pages answers with isError, and passes the new_page on unchanged', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_LIST_ISERROR: '1' });
+    try {
+      const message = newPage(18, { url: 'https://example.com/g' });
+      relay.send(message);
+      await waitFor(() => relay.clientLines().length === 1);
+      expect(serverLines(sb).filter((line) => line.includes('"list_pages"')).length).toBe(1);
+      expect(serverLines(sb)).toContain(JSON.stringify(message));
+      expect(navigates(sb)).toEqual([]);
+      expect(browser.closed).toEqual(['T1']);
+      expect(sessionWindow.tabs).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('ends the search after five list_pages answers without the tag, closes the page, and passes the new_page on unchanged', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_NO_TAG: '1' });
+    try {
+      const message = newPage(19, { url: 'https://example.com/i' });
+      relay.send(message);
+      await waitFor(() => relay.clientLines().length === 1);
+      expect(serverLines(sb).filter((line) => line.includes('"list_pages"')).length).toBe(5);
+      expect(serverLines(sb)).toContain(JSON.stringify(message));
+      expect(navigates(sb)).toEqual([]);
+      expect(browser.closed).toEqual(['T1']);
+      expect(sessionWindow.tabs).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('stops the search of a cancelled new_page at once: its page is closed and the new_page is not sent', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_NO_TAG: '1', FAKE_LIST_DELAY_MS: '300' });
+    try {
+      relay.send(newPage(40, { url: 'https://example.com/h' }));
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"list_pages"')));
+      relay.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 40, reason: 'user' } });
+      await waitFor(() => browser.closed.length === 1);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 1_000));
+      expect(serverLines(sb).some((line) => line.includes('"new_page"'))).toBe(false);
+      expect(navigates(sb)).toEqual([]);
+      expect(serverLines(sb).filter((line) => line.includes('"list_pages"')).length).toBeLessThan(5);
+      expect(relay.clientLines()).toEqual([]);
+      expect(sessionWindow.tabs).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('stops the search when the client ends its input: the page is closed, the new_page is not sent, and the server ends', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_NO_TAG: '1', FAKE_LIST_DELAY_MS: '300' });
+    try {
+      relay.send(newPage(41, { url: 'https://example.com/j' }));
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"list_pages"')));
+      relay.end();
+      expect(await relay.exited).toBe(0);
+      expect(browser.closed).toEqual(['T1']);
+      expect(serverLines(sb).some((line) => line.includes('"new_page"'))).toBe(false);
+      expect(readLines(join(sb.root, 'raw.log'))).toContain('STDIN-ENDED');
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('lets a ping pass while a new page is searched for, and holds a tools/call until the search ends', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_LIST_DELAY_MS: '1500' });
+    try {
+      relay.send(newPage(50, { url: 'https://example.com/k' }));
+      relay.send({ jsonrpc: '2.0', id: 51, method: 'ping' });
+      relay.send({ jsonrpc: '2.0', id: 52, method: 'tools/call', params: { name: 'take_snapshot', arguments: {} } });
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"ping"')));
+      expect(navigates(sb)).toEqual([]);
+      await waitFor(() => relay.clientLines().length === 2);
+      const lines = serverLines(sb);
+      const navigateAt = lines.findIndex((line) => line.includes('"navigate_page"'));
+      const snapshotAt = lines.findIndex((line) => line.includes('"take_snapshot"'));
+      expect(navigateAt).toBeGreaterThanOrEqual(0);
+      expect(snapshotAt).toBeGreaterThan(navigateAt);
     } finally {
       relay.kill();
       browser.close();

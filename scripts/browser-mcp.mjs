@@ -156,8 +156,12 @@ async function runSession({ profile, env }) {
   const onSignal = (signal) => {
     if (requestedSignal !== null) return;
     requestedSignal = signal;
-    if (child !== null) child.kill(signal);
-    else controller.abort();
+    if (child !== null) {
+      child.kill(signal);
+      child.stdin?.end();
+    } else {
+      controller.abort();
+    }
   };
   const onSigint = () => onSignal('SIGINT');
   const onSigterm = () => onSignal('SIGTERM');
