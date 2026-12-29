@@ -383,6 +383,11 @@ async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, e
   if (process.env.OMC_ASK_ARTIFACT_JSON === '1') {
     await writeFile(artifactPath.replace(/\.md$/, '.json'), JSON.stringify({ provider, exitCode, stdout, stderr }), 'utf8');
   }
+  // Codex: the stop gate reads its answer from `<artifact>.reply.json`. Codex writes its prompt to stderr, so this sidecar
+  // holds the exit code and stdout alone; the prompt never reaches it.
+  if (provider === 'codex') {
+    await writeFile(artifactPath.replace(/\.md$/, '.reply.json'), JSON.stringify({ exitCode, stdout }), 'utf8');
+  }
   return artifactPath;
 }
 

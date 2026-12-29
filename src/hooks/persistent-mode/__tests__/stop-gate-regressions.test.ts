@@ -1,10 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execSync } from 'child_process';
-import { existsSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { execSync, spawnSync } from 'child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { delimiter, dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 import { checkPersistentModes } from '../index.js';
 import type { StopContext } from '../../todo-continuation/index.js';
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+const ADVISOR_SCRIPT = join(REPO_ROOT, 'scripts', 'run-provider-advisor.js');
+// Stands in for `codex exec`: the prompt (the last argument, or stdin for `-`) goes to stderr, the answer to stdout.
+const FAKE_CODEX = [
+  '#!/bin/sh',
+  'if [ "$1" = "--version" ]; then echo "codex-cli 0.0.0-fake"; exit 0; fi',
+  'for last; do :; done',
+  'if [ "$last" = "-" ]; then last=$(cat); fi',
+  'printf "%s\\n" "$last" >&2',
+  'cat "$FAKE_CODEX_REPLY"',
+  'exit "$FAKE_CODEX_EXIT"',
+  '',
+].join('\n');
 
 /**
  * Regression tests for stop-gate defects found by an outside review:
@@ -146,8 +161,9 @@ describe('Stop gate regressions', () => {
   }
 
   /**
-   * One Codex critic run: the Bash call, and the tool result that is the path `omc ask` printed. The reply is in that
-   * artifact, which the run wrote after it was spawned. `mtimeAgoMs` ages the artifact to a time before the run.
+   * One Codex critic run: the Bash call, and the tool result that is the path `omc ask` printed. The reply is in the
+   * `.reply.json` sidecar beside that artifact, which the run wrote after it was spawned. `mtimeAgoMs` ages both files
+   * to a time before the run.
    */
   function codexRunTurn(
     command: string,
@@ -155,12 +171,15 @@ describe('Stop gate regressions', () => {
     options: { prompt?: string; fileName?: string; mtimeAgoMs?: number } = {},
   ): unknown[] {
     const artifactPath = join(testDir, '.omc', 'artifacts', 'ask', `${options.fileName ?? 'codex-verify-the-task'}.md`);
+    const replyPath = artifactPath.replace(/\.md$/, '.reply.json');
     const turn = reviewerTurn('Bash', { command }, `${artifactPath}\n`);
     mkdirSync(dirname(artifactPath), { recursive: true });
     writeFileSync(artifactPath, askArtifact(options.prompt ?? 'verify the task', reply));
+    writeFileSync(replyPath, JSON.stringify({ exitCode: 0, stdout: reply }));
     if (options.mtimeAgoMs !== undefined) {
       const past = new Date(Date.now() - options.mtimeAgoMs);
       utimesSync(artifactPath, past, past);
+      utimesSync(replyPath, past, past);
     }
     return turn;
   }
@@ -408,6 +427,128 @@ describe('Stop gate regressions', () => {
     it('ignores an artifact over the size limit', async () => {
       const turn = codexRunTurn(runCommand, `${codexApproval}\n${'x'.repeat(4 * 1024 * 1024)}`);
       expect(await blocksWith('codex-oversized-artifact', turn)).toBe(true);
+    });
+  });
+
+  describe('codex verdict from a real omc ask run', () => {
+    const REQUEST = 'req-codex-1';
+    const APPROVAL = `<ralph-approved critic="codex" request-id="${REQUEST}">VERIFIED_COMPLETE</ralph-approved>`;
+    // The verification prompt quotes the approval tag it expects back, as the Ralph hook writes it.
+    const PROMPT = `Verify the task against its acceptance criteria.\nWhen it is complete, answer with exactly:\n${APPROVAL}`;
+    let originalStrictCriticMatch: string | undefined;
+
+    beforeEach(() => {
+      originalStrictCriticMatch = process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      delete process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+    });
+
+    afterEach(() => {
+      if (originalStrictCriticMatch === undefined) {
+        delete process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      } else {
+        process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH = originalStrictCriticMatch;
+      }
+    });
+
+    /**
+     * Runs `omc ask codex` through the real advisor script with the codex stand-in answering `stdout` and exiting
+     * `exitCode`, then runs the Stop gate on the transcript that records the run.
+     */
+    async function codexRun(
+      sessionId: string,
+      run: { stdout: string; exitCode?: number; prompt?: string },
+    ): Promise<{ blocks: boolean; mode?: string; message?: string; artifactPath: string }> {
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', REQUEST);
+      const binDir = join(testDir, `${sessionId}-bin`);
+      mkdirSync(binDir, { recursive: true });
+      const fakeCodex = join(binDir, 'codex');
+      writeFileSync(fakeCodex, FAKE_CODEX);
+      chmodSync(fakeCodex, 0o755);
+      const replyFile = join(testDir, `${sessionId}-answer.txt`);
+      writeFileSync(replyFile, run.stdout);
+
+      const spawnedAt = nowIso();
+      const advisor = spawnSync(process.execPath, [ADVISOR_SCRIPT, 'codex', run.prompt ?? PROMPT], {
+        cwd: testDir,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
+          FAKE_CODEX_REPLY: replyFile,
+          FAKE_CODEX_EXIT: String(run.exitCode ?? 0),
+        },
+      });
+      const artifactPath = advisor.stdout.trim();
+      if (!artifactPath.endsWith('.md')) {
+        throw new Error(`advisor printed no artifact: ${advisor.stderr}`);
+      }
+
+      const transcriptPath = writeTranscript(sessionId, [
+        {
+          timestamp: spawnedAt,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'toolu-review', name: 'Bash', input: { command: 'omc ask codex --agent-prompt critic "verify the task"' } }],
+          },
+        },
+        {
+          timestamp: nowIso(),
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'toolu-review', content: [{ type: 'text', text: `${artifactPath}\n` }] }],
+          },
+        },
+      ]);
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      return { blocks: result.shouldBlock, mode: result.mode, message: result.message, artifactPath };
+    }
+
+    it('releases the stop on an approval in stdout of a run that exits 0', async () => {
+      const run = await codexRun('codex-run-approved', { stdout: `${APPROVAL}\n` });
+      expect(run.blocks).toBe(false);
+    });
+
+    it('keeps blocking on a rejection when the echoed prompt on stderr carries the approval tag', async () => {
+      const run = await codexRun('codex-run-rejected', { stdout: 'REJECTED: the stop gate tests are missing.\n' });
+      expect(run.blocks).toBe(true);
+    });
+
+    it('keeps blocking on an empty stdout with exit code 1 when the echoed prompt carries the approval tag', async () => {
+      const run = await codexRun('codex-run-empty-failed', { stdout: '', exitCode: 1 });
+      expect(run.blocks).toBe(true);
+    });
+
+    it('keeps blocking when the run exits 1, even if stdout carries the approval tag', async () => {
+      const run = await codexRun('codex-run-failed-approved', { stdout: `${APPROVAL}\n`, exitCode: 1 });
+      expect(run.blocks).toBe(true);
+    });
+
+    it('keeps blocking when only the prompt carries the approval tag', async () => {
+      const run = await codexRun('codex-run-prompt-only', { stdout: 'Not complete: the suite still fails.\n' });
+      expect(run.blocks).toBe(true);
+    });
+
+    it('keeps blocking when stdout quotes an approval for an older request', async () => {
+      const olderApproval = '<ralph-approved critic="codex" request-id="req-codex-old">VERIFIED_COMPLETE</ralph-approved>';
+      const run = await codexRun('codex-run-older-quote', { stdout: `Earlier verdict:\n${olderApproval}\n` });
+      expect(run.blocks).toBe(true);
+    });
+
+    it('writes a reply sidecar next to the codex artifact with the exit code and stdout only', async () => {
+      const run = await codexRun('codex-run-sidecar', { stdout: 'Looks complete.\n' });
+      const sidecar = JSON.parse(readFileSync(run.artifactPath.replace(/\.md$/, '.reply.json'), 'utf8')) as Record<string, unknown>;
+      expect(Object.keys(sidecar).sort()).toEqual(['exitCode', 'stdout']);
+      expect(sidecar.exitCode).toBe(0);
+      expect(sidecar.stdout).toBe('Looks complete.\n');
+    });
+
+    it('a reply that rejects does not approve, even when it also carries the approval tag', async () => {
+      const run = await codexRun('codex-run-reject-and-approve', {
+        stdout: `Codex reviewer found issues: Missing tests.\n${APPROVAL}\n`,
+      });
+      expect(run.blocks).toBe(true);
+      expect(run.message).toContain('CODEX CRITIC REJECTED');
     });
   });
 

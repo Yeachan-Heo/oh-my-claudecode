@@ -959,6 +959,8 @@ type ReviewerApprovalPath = 'architect' | 'critic' | 'codex';
 type ReviewerOutput = {
   text: string;
   spawnedAt: number | null;
+  // Set on a Codex reply read from its artifact.
+  codex?: boolean;
 };
 
 const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent', 'proxy_Agent']);
@@ -1113,10 +1115,7 @@ function matchesVerificationReviewerPath(
   return reviewerPath === expected;
 }
 
-// Top of the "## Raw output" section that `omc ask` writes into an artifact, and the line that closes it.
-const ASK_RAW_OUTPUT_OPEN = '\n## Raw output\n\n```text\n';
-const ASK_RAW_OUTPUT_CLOSE = '\n```\n\n## Concise summary\n';
-// The largest `omc ask` artifact read for a Codex reply. The file also holds the prompt and the summary.
+// The largest reply sidecar read for a Codex run.
 const ASK_ARTIFACT_MAX_BYTES = 4 * 1024 * 1024;
 // File mtimes come from a coarser clock than the transcript timestamps (a kernel tick, and 2 s on FAT).
 const ASK_ARTIFACT_CLOCK_SLACK_MS = 2000;
@@ -1127,27 +1126,11 @@ function askArtifactDir(workingDir: string): string {
 }
 
 /**
- * The reply in an artifact's "## Raw output" section, or null. The prompt above that section is
- * never returned, so an approval tag quoted in the question does not count.
+ * Reads one reply sidecar that a Codex critic run produced. A regular file only: O_NOFOLLOW refuses a symbolic link, and
+ * O_NONBLOCK keeps a FIFO from stalling the hook. It must be no larger than ASK_ARTIFACT_MAX_BYTES and written at or after
+ * the run was spawned (within ASK_ARTIFACT_CLOCK_SLACK_MS), so a file left by an earlier run does not count.
  */
-function askRawOutput(artifact: string): string | null {
-  // omc ask writes its opener after the prompt, so the last one found is that opener or one quoted inside the reply.
-  // The prompt above it is never returned, even when it quotes an opener.
-  const open = artifact.lastIndexOf(ASK_RAW_OUTPUT_OPEN);
-  if (open < 0) {
-    return null;
-  }
-  const start = open + ASK_RAW_OUTPUT_OPEN.length;
-  const close = artifact.indexOf(ASK_RAW_OUTPUT_CLOSE, start);
-  return close < 0 ? null : artifact.slice(start, close);
-}
-
-/**
- * Reads one artifact that a Codex critic run printed. A regular file only: O_NOFOLLOW refuses a symbolic link, and O_NONBLOCK
- * keeps a FIFO from stalling the hook. It must be no larger than ASK_ARTIFACT_MAX_BYTES and written at or after the run was
- * spawned (within ASK_ARTIFACT_CLOCK_SLACK_MS), so an artifact left by an earlier run does not count.
- */
-function readAskArtifact(path: string, spawnedAt: number): string | null {
+function readCodexReplyFile(path: string, spawnedAt: number): string | null {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = fstatSync(fd);
@@ -1161,8 +1144,35 @@ function readAskArtifact(path: string, spawnedAt: number): string | null {
 }
 
 /**
- * Codex replies of one Bash run. `omc ask` prints only the path of its artifact, so the reply is read from
- * that file: it must be a `codex-*.md` directly inside the artifact directory, then passes readAskArtifact.
+ * The answer of one codex artifact: the stdout in `<artifact>.reply.json`, which `omc ask` writes beside the `.md` file.
+ * Only an exit code of 0 counts. The sidecar holds no prompt, so nothing the question quoted can approve.
+ */
+function readCodexReply(artifactPath: string, spawnedAt: number): string | null {
+  let text: string | null;
+  try {
+    text = readCodexReplyFile(artifactPath.replace(/\.md$/, '.reply.json'), spawnedAt);
+  } catch {
+    return null;
+  }
+  if (text === null) {
+    return null;
+  }
+  let sidecar: unknown;
+  try {
+    sidecar = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!sidecar || typeof sidecar !== 'object') {
+    return null;
+  }
+  const { exitCode, stdout } = sidecar as { exitCode?: unknown; stdout?: unknown };
+  return exitCode === 0 && typeof stdout === 'string' ? stdout : null;
+}
+
+/**
+ * Codex replies of one Bash run. `omc ask` prints only the path of its artifact, so the path is read from the output:
+ * it must be a `codex-*.md` directly inside the artifact directory, and its reply comes from readCodexReply.
  */
 function readCodexRunReplies(toolResultText: string, artifactDir: string, spawnedAt: number | null): string[] {
   if (spawnedAt === null) {
@@ -1179,14 +1189,7 @@ function readCodexRunReplies(toolResultText: string, artifactDir: string, spawne
     if (dirname(path) !== artifactDir || !basename(path).startsWith('codex-')) {
       continue;
     }
-
-    let artifact: string | null;
-    try {
-      artifact = readAskArtifact(path, spawnedAt);
-    } catch {
-      continue;
-    }
-    const reply = artifact === null ? null : askRawOutput(artifact);
+    const reply = readCodexReply(path, spawnedAt);
     if (reply !== null) {
       replies.push(reply);
     }
@@ -1221,7 +1224,7 @@ function collectReviewerOutputs(
 
   // tool_use id -> spawn time of the reviewer it started (null when untimed).
   const reviewerToolUses = new Map<string, number | null>();
-  // tool_use ids of the Codex critic runs among them: their output names an artifact instead of holding the reply.
+  // tool_use ids of the Codex critic runs among them: their output names the artifact, and the reply is in its sidecar.
   const codexRunToolUses = new Set<string>();
   // reviewer agent id -> spawn time of that reviewer.
   const reviewerAgentIds = new Map<string, number | null>();
@@ -1299,7 +1302,7 @@ function collectReviewerOutputs(
 
       if (codexRunToolUses.has(block.tool_use_id)) {
         for (const reply of readCodexRunReplies(extractTranscriptText(block.content), artifactDir, spawnedAt)) {
-          outputs.push({ text: reply, spawnedAt });
+          outputs.push({ text: reply, spawnedAt, codex: true });
         }
         continue;
       }
@@ -1339,7 +1342,9 @@ function checkReviewerAuthoredApprovalInMessages(
     artifactDir,
     (content) => /verified_complete/i.test(content),
   );
-  return outputs.some((output) => detectArchitectApproval(output.text, verificationState));
+  return outputs.some((output) => detectArchitectApproval(output.text, verificationState)
+    // A Codex reply that also rejects does not approve; the rejection check reads the same reply.
+    && !(output.codex === true && detectArchitectRejection(output.text).rejected));
 }
 
 type TranscriptUsage = {
