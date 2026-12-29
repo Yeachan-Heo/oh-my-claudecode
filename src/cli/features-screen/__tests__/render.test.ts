@@ -146,6 +146,21 @@ describe('features screen: how a bundle looks in the list', () => {
     }
   });
 
+  it('keeps the note of a member that the last line does not say, and drops only the one that the last line repeats', () => {
+    // The member is on in another mode than the bundle uses, and it lacks a value: the last line says the lack, the note says the mode.
+    const [model, catalog] = changed({ 'chat-ledger': { state: 'on', source: 'settings', mode: 'shadow', missing: ['Set LEDGER_KEY.'], gaps: [{ kind: 'missing', text: 'Set LEDGER_KEY.' }] } });
+    catalog.bundles = catalog.bundles.map((entry) => (entry.id === 'chat' ? { ...entry, addons: entry.addons.map((addon) => ({ ...addon, mode: 'deny' })) } : entry));
+    const screen = new Screen(model, catalog).at('chat').press('enter').on('chat-ledger');
+    expect(flat(screen.text())).toContain('On, shadow; the bundle uses deny.');
+    expect(flat(screen.text())).toContain('! Set LEDGER_KEY.');
+  });
+
+  it('keeps a feature’s place in a search beside the feature at the side of the list, which is 58 columns wide', () => {
+    const driver = new Screen(fixtureModel(), fixtureCatalog(), SIDE).press('/', 'chat', 'enter');
+    expect(driver.row('Chat core').split('│')[0]).toMatch(/Chat notifi/);
+    expect(new Screen(fixtureModel(), fixtureCatalog(), { columns: 110, rows: 20 }).press('/', 'chat', 'enter').row('Chat core').split('│')[0]).toMatch(/Chat notifi/);
+  });
+
   it('says in which area the cursor is, and counts the bundles above the areas', () => {
     const screen = new Screen();
     expect(screen.lines()[0]).toMatch(/OMC features +\d+ bundles, 12 areas$/);

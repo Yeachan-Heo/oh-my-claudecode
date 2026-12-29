@@ -137,11 +137,6 @@ function memberControl(model: PanelModel, member: BundleMember): Control | undef
   return options.find((option) => option.view.state !== 'on') ?? options[0] ?? own;
 }
 
-/** What a feature still lacks in this model. A need is met once a switch that can meet it is on, also when that only waits. */
-function openGaps(model: PanelModel, feature: FeatureView): Gap[] {
-  return feature.gaps.filter((gap) => !(gap.anyOf ?? []).some((id) => controlOfSwitch(model, id)?.view.state === 'on'));
-}
-
 /** Opens the note of a feature that lacks something. */
 export const LACKS = 'Needs first: ';
 
@@ -155,7 +150,8 @@ function memberNote(model: PanelModel, control: Control, member: BundleMember | 
   if (view.held !== undefined) return view.held;
   if (view.oldInSession === true) return 'This session still holds an earlier value; start a new session.';
   if (!view.canToggle) return 'Set by hand; Enter shows how.';
-  const gap = openGaps(model, feature)[0];
+  // The gaps of the model with the waiting changes: a need that a waiting switch meets is no gap (withPending takes it out).
+  const gap = feature.gaps[0];
   return gap === undefined ? undefined : `${LACKS}${gapText(model, gap)}`;
 }
 
@@ -202,7 +198,8 @@ export function homeRows(state: ScreenState): HomeRow[] {
   }
   for (const group of now.groups) {
     rows.push({ kind: 'gap' });
-    const features = now.features.filter((feature) => feature.group === group.id);
+    // The counter of an area counts the saved features, as the list that it opens does.
+    const features = featuresIn(state.model, { kind: 'group', id: group.id });
     rows.push({
       kind: 'area',
       id: group.id,
@@ -525,7 +522,7 @@ export function lacksOf(state: ScreenState, id: string): string[] {
   const lacks = (control: Control): string[] => {
     if (control.view.state === 'custom') return [`${control.feature.title} holds a value the panel does not know.`];
     if (!isOn(control)) return [];
-    return openGaps(now, control.feature)
+    return control.feature.gaps
       .filter((gap) => gap.kind !== 'unchecked')
       .map((gap) => `${control.feature.title}: ${gapText(now, gap)}`);
   };
@@ -637,8 +634,8 @@ function aboutControl(state: ScreenState, control: Control, texts: Pick<About, '
     ...(guide?.after === undefined ? {} : { after: guide.after }),
     enter: 'all of it',
     ...next,
-    // The last line already says it.
-    ...(texts.note !== undefined && (next.last.startsWith('!') || texts.note === next.last) ? { note: undefined } : {}),
+    // The last line already says the missing need, or says the same thing: then the note goes. Any other note stays.
+    ...(texts.note !== undefined && (texts.note === next.last || (texts.note.startsWith(LACKS) && next.last.startsWith('!'))) ? { note: undefined } : {}),
   };
 }
 

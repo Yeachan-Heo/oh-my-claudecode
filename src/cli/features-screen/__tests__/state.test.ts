@@ -15,6 +15,7 @@ import { closingLines, plainLines, render, type Size } from '../render.js';
 import { bundleRows, homeRows, isSelectableBundle, selectableAt, type HomeRow } from '../rows.js';
 import {
   exitCodeOf,
+  featuresIn,
   initialState,
   listItems,
   openConditions,
@@ -1290,15 +1291,105 @@ describe('features screen: waiting changes and the confirmation', () => {
   });
 });
 
+describe('features screen: a waiting change counts as saved in the needs, the plans and the counters', () => {
+  // extras-core is on and needs the switch of Sec patterns: the saved model has that gap open; with the switch on it has none.
+  const NEEDS_SEC = { state: 'on' as const, source: 'settings' as const, missing: ['Turn on Sec patterns first.'], gaps: [{ kind: 'switch' as const, text: 'Turn on Sec patterns first.', anyOf: ['sec-patterns'] }] };
+  const bundleState = (driver: Driver, id: string): string | undefined => {
+    const row = homeRows(driver.state).find((candidate) => candidate.kind === 'bundle' && candidate.bundle.id === id);
+    return row?.kind === 'bundle' ? row.bundle.state : undefined;
+  };
+
+  it('a need that a waiting switch meets is met for the bundle, the same as once that switch is saved on', () => {
+    const waiting = new Driver(patchedModel({ 'extras-core': NEEDS_SEC }), NORMAL, BUNDLE_CATALOG).find('sec-patterns').press(' ', 'escape');
+    expect(pendingKeys(waiting)).toEqual(['feature:sec-patterns']);
+    const saved = new Driver(patchedModel({ 'extras-core': { state: 'on', source: 'settings', missing: [], gaps: [] }, 'sec-patterns': { state: 'on', source: 'settings' } }), NORMAL, BUNDLE_CATALOG);
+    expect(bundleState(saved, 'extras')).toBe('on');
+    expect(bundleState(waiting, 'extras')).toBe('on');
+    expect(bundleState(new Driver(patchedModel({ 'extras-core': NEEDS_SEC }), NORMAL, BUNDLE_CATALOG), 'extras')).toBe('setup');
+  });
+
+  it('a plan of a bundle whose changes were taken back does not show in the confirmation', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:gen-guard', 'feature:sec-patterns']);
+    cursorToBundle(driver, 'checks-all').press('enter', 'down', ' ', 'down', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual([]);
+    const confirm = flat(driver.find('chat-core').press(' ', 's').wholeText());
+    expect(confirm).toContain('Chat core');
+    expect(confirm).not.toContain('Content rules');
+    expect(confirm).not.toContain('you left it out');
+  });
+
+  it('a bundle changes nothing while the files cannot be read', () => {
+    const driver = new Driver({ ...fixtureModel(), problem: 'The file cannot be read.' }, NORMAL, BUNDLE_CATALOG);
+    cursorToBundle(driver, 'checks-all').press(' ');
+    expect(driver.state.pending.size).toBe(0);
+    expect(driver.state.message).toBe('Read only: nothing can be changed. Fix it, then run omc features again.');
+  });
+
+  it('a conflict that waits from earlier is not the warning of a switch that has nothing to do with it', () => {
+    const driver = bundleDriver().find('pr-flow').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:pr-flow']);
+    cursorToBundle(driver, 'checks-all').press('enter', 'down', ' ');
+    expect(pendingKeys(driver)).toEqual(['feature:pr-flow', 'feature:sec-patterns']);
+    expect(driver.state.message ?? '').not.toContain('Both merge');
+  });
+
+  it('a need that a waiting option meets is met, and the confirmation names the feature that the option belongs to', () => {
+    const model = patchedModel({
+      'chat-core': { state: 'off', source: 'default', missing: ['Set OMC_X.'], gaps: [{ kind: 'switch', text: 'Set OMC_X.', anyOf: ['option:OMC_X'] }] },
+      'sec-patterns': {
+        state: 'on',
+        source: 'settings',
+        settings: [{ name: 'OMC_X', kind: 'option', isSet: false, title: 'Option X', summary: 'A setting.', control: switchView() }],
+      },
+    });
+    const driver = new Driver(model, NORMAL, BUNDLE_CATALOG).find('chat-core').press(' ');
+    expect(flat(driver.press('s').wholeText())).toContain('Still missing: Set OMC_X.');
+    driver.press('escape').find('sec-patterns').press('enter', 'down', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'option:OMC_X']);
+    const text = flat(driver.press('s').wholeText());
+    expect(text).not.toContain('Still missing');
+    expect(text).toContain('Needs Sec patterns: turned on in this save.');
+  });
+
+  it('a setting of a feature without a switch of its own does not warn that it does nothing without the feature', () => {
+    const model = patchedModel({
+      'hand-core': { settings: [{ name: 'OMC_HAND', kind: 'option', isSet: false, title: 'Hand option', summary: 'A setting.', control: switchView() }] },
+    });
+    const driver = new Driver(model, NORMAL, BUNDLE_CATALOG).find('hand-core').press('enter', 'down', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['option:OMC_HAND']);
+    expect(flat(driver.press('s').wholeText())).not.toContain('does nothing without it');
+  });
+
+  it('the counter of an area is the saved count, as the list it opens is', () => {
+    const driver = bundleDriver().find('sec-patterns').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:sec-patterns']);
+    expect(viewName(driver)).toBe('groups');
+    const saved = featuresIn(driver.state.model, { kind: 'group', id: 'safety' }).filter((feature) => feature.state === 'on').length;
+    const area = homeRows(driver.state).find((row) => row.kind === 'area' && row.id === 'safety');
+    expect(area).toMatchObject({ on: saved, total: 3 + 7 });
+    expect(saved).toBe(0);
+  });
+});
+
 describe('features screen: a change made by hand while a bundle is planned', () => {
-  it('a route turned off by hand stays off when the question picks it, and the message says so', () => {
+  it('a route turned off by hand is turned on again when the question picks it: the pick is the newer decision, and it counts as a change', () => {
     const driver = new Driver(routeDcOn(), NORMAL, BUNDLE_CATALOG);
     driver.find('route-dc').press(' ', 'escape');
     expect(pendingKeys(driver)).toEqual(['feature:route-dc']);
     cursorToBundle(driver, 'chat').press(' ', ' ', 'enter');
     expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'feature:route-dc']);
+    expect(driver.state.pending.get('feature:route-dc')).toMatchObject({ to: 'on', bundle: 'chat' });
+    expect(driver.state.message).toBe('2 changes waiting for Chat notifications. s saves them.');
+  });
+
+  it('a route that the question does not pick keeps its hand change, and a part turned off by hand stays off', () => {
+    const driver = new Driver(routeDcOn(), NORMAL, BUNDLE_CATALOG);
+    driver.find('route-dc').press(' ', 'escape');
+    cursorToBundle(driver, 'chat').press(' ', 'down', ' ', 'enter');
+    expect(driver.state.pending.get('feature:route-dc')).toMatchObject({ to: 'off' });
     expect(driver.state.pending.get('feature:route-dc')?.bundle).toBeUndefined();
-    expect(driver.state.message).toBe('1 change waiting for Chat notifications. s saves them. Route dc stays as you set it by hand.');
+    expect(driver.state.message).toBe('2 changes waiting for Chat notifications. s saves them.');
   });
 
   it('a core switch changed by hand is not counted as waiting for the bundle, and the message says it stays by hand', () => {
@@ -1329,13 +1420,13 @@ describe('features screen: a change made by hand while a bundle is planned', () 
     expect(driver.state.pending.get('feature:route-dc')?.bundle).toBeUndefined();
   });
 
-  it('a part or add-on that waits by hand stays by hand, and the plan takes it as the bundle\'s own', () => {
-    const driver = cursorToArea(bundleDriver(), 'safety');
-    driver.press('enter', 'down', 'down', ' ', 'escape');
-    expect(pendingKeys(driver)).toEqual(['feature:content-rules']);
-    expect(driver.state.pending.get('feature:content-rules')?.bundle).toBeUndefined();
+  it('an add-on that is on and is turned off by hand stays off when its bundle is turned on, and is not the bundle\'s change', () => {
+    const driver = new Driver(patchedModel({ 'content-rules': { state: 'on', source: 'settings' } }), NORMAL, BUNDLE_CATALOG);
+    cursorToArea(driver, 'safety').press('enter', 'down', 'down', ' ', 'escape');
+    expect(driver.state.pending.get('feature:content-rules')).toMatchObject({ to: 'off' });
     cursorToBundle(driver, 'checks-all').press(' ');
     expect(pendingKeys(driver)).toEqual(['feature:content-rules', 'feature:gen-guard', 'feature:sec-patterns']);
+    expect(driver.state.pending.get('feature:content-rules')).toMatchObject({ to: 'off' });
     expect(driver.state.pending.get('feature:content-rules')?.bundle).toBeUndefined();
     expect(driver.state.pending.get('feature:sec-patterns')?.bundle).toBe('checks-all');
   });

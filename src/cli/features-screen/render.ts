@@ -334,6 +334,8 @@ function scopeTitle(model: PanelModel, scope: Scope): string {
 
 /** The longest title of a feature, and of a group plus one space. */
 const TITLE_WIDTH = 40;
+/** The fewest columns that the place of a feature in a search needs; the title gives way to it. */
+const WHERE_WIDTH = 12;
 const NAME_WIDTH = 27;
 
 /** The state words of a bundle. A bundle that needs setup is on; a feature that needs a check may work all the same. */
@@ -551,11 +553,13 @@ function featuresBody(state: ScreenState, view: Extract<View, { name: 'list' }>,
     const { feature } = item;
     const [control] = controlsOf(feature);
     const row: Span[] = [pointer(selected), stateCell(state, control, wide)];
-    const room = width - 2 - STATE_WIDTH - TITLE_WIDTH - 2;
-    if (view.scope.kind === 'group' || room < 12) return [...row, titleSpan(feature.title, selected)];
+    // The title gives way before the column that says where the feature lives: the title shortens down to make room for it.
+    const titleWidth = Math.min(TITLE_WIDTH, width - 2 - STATE_WIDTH - 2 - WHERE_WIDTH);
+    const room = width - 2 - STATE_WIDTH - titleWidth - 2;
+    if (view.scope.kind === 'group' || room < WHERE_WIDTH) return [...row, titleSpan(feature.title, selected)];
     // In a search the column says where the feature lives: the bundle that lists it, or 'single feature'.
     const where = view.scope.kind === 'search' ? (homes.get(feature.id) ?? 'single feature') : (groupTitle.get(feature.group) ?? '');
-    return [...row, titleSpan(padToWidth(feature.title, TITLE_WIDTH + 2), selected), [where, 'dim']];
+    return [...row, titleSpan(padToWidth(feature.title, titleWidth + 2), selected), [truncateToWidth(where, room, '…'), 'dim']];
   });
   return listBody(rows, view.cursor, height, `${view.cursor + 1} of ${items.length}`);
 }
@@ -873,8 +877,9 @@ function conflictSection(page: Page, state: ScreenState): void {
  * `removed`: also names what a plan turned on and the user took out again.
  */
 function planSections(page: Page, state: ScreenState, changed: ReadonlySet<string>, removed: boolean): void {
-  const plans = [...state.plans.values()];
   const isChanged = (id: string): boolean => changed.has(id.startsWith('option:') ? id : `feature:${id}`);
+  // A plan whose bundle has no waiting change left, and that this save does not touch, says nothing about this save.
+  const plans = [...state.plans].flatMap(([bundle, plan]) => (waitingOf(state, bundle) !== undefined || plan.rows.some((row) => isChanged(row.id)) ? [plan] : []));
   const section = (title: string, texts: string[], ...tones: Tone[]): void => {
     if (texts.length === 0) return;
     page.blank();

@@ -440,15 +440,29 @@ export function openConditions(state: ScreenState, change: PendingChange): OpenC
     for (const title of stopsWorking(state, feature)) open.push({ text: `${title} stops working`, warning: true });
   }
   if (!endStates(change).includes('on')) return open;
-  if (control.isOption && stateAfterSave(state, feature) === 'off') {
+  // A feature that has no switch of its own (a manual one) is switched by its settings, so a setting does not need it.
+  if (control.isOption && !feature.offeredByHand && stateAfterSave(state, feature) === 'off') {
     open.push({ text: `${feature.title} is off, and this setting does nothing without it.`, warning: true });
   }
   for (const gap of feature.gaps) {
-    const met = gapFeatures(state.model, gap).find((other) => stateAfterSave(state, other) === 'on');
+    const met = (gap.anyOf ?? []).map((id) => metBySave(state, id)).find((title) => title !== undefined);
     const text = gapText(state.model, gap);
-    open.push(met === undefined ? { text } : { text, metBy: met.title });
+    open.push(met === undefined ? { text } : { text, metBy: met });
   }
   return open;
+}
+
+/** The title of the feature that a switch id names, when that switch is on after the save; otherwise undefined. An option is a setting of a feature. */
+function metBySave(state: ScreenState, id: string): string | undefined {
+  if (!id.startsWith('option:')) {
+    const feature = featureById(state.model, id);
+    return feature !== undefined && stateAfterSave(state, feature) === 'on' ? feature.title : undefined;
+  }
+  const control = controlOfSwitch(state.model, id);
+  if (control === undefined) return undefined;
+  const change = state.pending.get(control.key);
+  const on = change === undefined ? control.view.state === 'on' : endStates(change).length === 1 && endStates(change)[0] === 'on';
+  return on ? control.feature.title : undefined;
 }
 
 /** The state with every waiting change applied: what a bundle plan and the lists read. Nothing is written. */
@@ -459,7 +473,7 @@ export function withPending(model: PanelModel, pending: ReadonlyMap<string, Pend
     const mode = to === 'on' ? change.mode ?? view.mode : undefined;
     return { ...view, state: to, mode, ...(change.to === 'reset' ? { source: 'default' as const } : {}) };
   };
-  const features = model.features.map((feature) => {
+  const withSwitches = model.features.map((feature) => {
     let next = feature;
     const own = pending.get(`feature:${feature.id}`);
     if (own !== undefined) next = { ...next, ...applied(feature, own) };
@@ -469,6 +483,18 @@ export function withPending(model: PanelModel, pending: ReadonlyMap<string, Pend
       return { ...setting, control: applied(setting.control, change) };
     });
     return { ...next, settings: options };
+  });
+  // A need that a switch meets is met once that switch is on, also when the switch only waits: the gap goes, in the lists and the bundles alike.
+  const onNow = (id: string): boolean => {
+    if (id.startsWith('option:')) {
+      const name = id.slice('option:'.length);
+      return withSwitches.some((feature) => feature.settings.some((setting) => setting.name === name && setting.control?.state === 'on'));
+    }
+    return withSwitches.find((feature) => feature.id === id)?.state === 'on';
+  };
+  const features = withSwitches.map((feature) => {
+    const gaps = feature.gaps.filter((gap) => !(gap.kind === 'switch' && (gap.anyOf ?? []).some(onNow)));
+    return { ...feature, gaps, missing: gaps.map((gap) => gap.text) };
   });
   return { ...model, features };
 }
@@ -1003,6 +1029,7 @@ function freshAnswers(to: 'on' | 'off'): Answers {
  * is seen by the next question. A plan that is ready puts its changes into the waiting ones, tagged with the bundle.
  */
 function flow(state: ScreenState, id: string, answers: Answers): Step {
+  if (state.model.problem !== undefined) return { state: say(state, READ_ONLY) };
   // A part or add-on that was changed by hand and still waits counts as the plan's `with` or `without`: the bundle does not undo it.
   // A route is not one of them: the plan reads a route that was changed by hand from the model with the waiting changes.
   const bundle = state.catalog.bundles.find((candidate) => candidate.id === id);
@@ -1045,7 +1072,9 @@ function flow(state: ScreenState, id: string, answers: Answers): Step {
     const control = controlOfTarget(state.model, change.target);
     if (control === undefined) continue;
     // A change made by hand that waits stays by hand, also when the plan names the switch: it is not added, and the message says so.
-    if (state.pending.get(control.key)?.bundle === undefined && state.pending.has(control.key)) {
+    // The exception is a route that the question picked: the pick is the newer decision, so it takes the place of the hand change.
+    const picked = 'feature' in change.target && answers.picks.includes(change.target.feature);
+    if (state.pending.get(control.key)?.bundle === undefined && state.pending.has(control.key) && !picked) {
       kept.push(control.title);
       continue;
     }
@@ -1196,7 +1225,8 @@ function memberSpace(state: ScreenState, view: Extract<View, { name: 'bundle' }>
   const next = toggle(state, control);
   if (next.message !== undefined) return next;
   // The model before the waiting changes: conflictsAfter takes the change itself as the turn-on.
-  const warning = conflictsAfter(next.model, catalog, pendingAsChanges(next))[0];
+  // Only a pair that names this switch is its warning; a pair that waits from earlier is shown where it was made.
+  const warning = conflictsAfter(next.model, catalog, pendingAsChanges(next)).find((pair) => pair.a === control.feature.id || pair.b === control.feature.id);
   return warning === undefined ? next : say(next, warning.text);
 }
 
