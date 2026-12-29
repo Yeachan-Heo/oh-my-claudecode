@@ -1169,7 +1169,8 @@ export async function startMergeOrchestrator(
     if (!evidence || publicationUndone || published) {
       // Once the leader ref moved to the merge commit, never restore the old pre-merge base:
       // a later rewind of the leader must not turn the removed worker history mergeable again.
-      entry.baseSha = undefined;
+      // The published tip is safe to keep: it counts only while the leader still contains it.
+      entry.baseSha = published && !publicationUndone ? evidence?.originalSha : undefined;
       entry.retiredBase = undefined;
       return;
     }
@@ -1484,7 +1485,8 @@ export async function startMergeOrchestrator(
         return 'worker-base-unknown';
       }
       const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused && entry.retiredBase === undefined;
-      if (idle && workerSha === entry.baseSha) return;
+      // After a failure the full check must run once more, so the retry delay ends.
+      if (idle && workerSha === entry.baseSha && entry.consecutiveFailures === 0) return;
       let mergeBaseEvidence: RetiredBaseEvidence | undefined;
       let mergeBaseCleared = false;
       let mergePublicationUndone = false;

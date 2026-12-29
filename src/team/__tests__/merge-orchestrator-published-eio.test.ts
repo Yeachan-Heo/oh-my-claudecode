@@ -2,7 +2,7 @@
 // must not restore the pre-merge base, or a later leader rewind would re-merge removed history.
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -129,15 +129,52 @@ describe('published merge base across a leader-tip read failure', () => {
     expect(fault.triggers).toBe(1);
     expect(git(repoRoot, 'rev-parse', leaderRef)).not.toBe(base);
     expect(isAncestorOfLeader(repoRoot, config.leaderBranch, workerSha)).toBe(true);
-    expect(persistedState(repoRoot, teamName).verified?.bases?.['worker-1']).toBeUndefined();
+    expect(persistedState(repoRoot, teamName).verified?.bases?.['worker-1']).toBe(workerSha);
     expect(persistedState(repoRoot, teamName).verified?.retiredBases?.['worker-1']).toBeUndefined();
 
     git(repoRoot, 'update-ref', leaderRef, base);
     await handle!.pollOnce();
     expect(git(repoRoot, 'rev-parse', leaderRef)).toBe(base);
     expect(isAncestorOfLeader(repoRoot, config.leaderBranch, workerSha)).toBe(false);
-    expect(persistedState(repoRoot, teamName).verified?.bases?.['worker-1']).toBeUndefined();
+    expect(persistedState(repoRoot, teamName).verified?.bases?.['worker-1']).toBe(workerSha);
     expect(persistedState(repoRoot, teamName).verified?.retiredBases?.['worker-1']).toBeUndefined();
+
+    const newer = await fixture.commitFile('worker-1', 'newer.txt', 'newer result\n');
+    await handle!.pollOnce();
+    await handle!.drainAndStop();
+    handle = await startMergeOrchestrator(config);
+    await handle.registerWorker('worker-1', base);
+    await handle.pollOnce();
+    expect(git(repoRoot, 'rev-parse', leaderRef)).toBe(base);
+    expect(isAncestorOfLeader(repoRoot, config.leaderBranch, newer)).toBe(false);
+  }, 30_000);
+
+  it.each([
+    ['the same owner', false],
+    ['a successor', true],
+  ])('publishes a commit made right after the failed read: %s', async (_name, restart) => {
+    const teamName = `published-eio-newer-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, config, workerSha } = await setup(teamName);
+    const statePath = join(repoRoot, '.omc', 'state', 'team', teamName, 'auto-merge-state.json');
+
+    await handle!.pollOnce();
+    expect(fault.triggers).toBe(1);
+    expect(isAncestorOfLeader(repoRoot, config.leaderBranch, workerSha)).toBe(true);
+    if (restart) {
+      // A crashed owner leaves the state it saved after the failed read, without a final drain.
+      const crashed = readFileSync(statePath, 'utf-8');
+      await handle!.drainAndStop();
+      writeFileSync(statePath, crashed);
+    }
+    const newer = await fixture.commitFile('worker-1', 'newer.txt', 'newer result\n');
+    if (restart) {
+      handle = await startMergeOrchestrator(config);
+      await handle.registerWorker('worker-1', base);
+    }
+
+    await handle!.pollOnce();
+    expect(isAncestorOfLeader(repoRoot, config.leaderBranch, newer)).toBe(true);
+    expect((await handle!.drainAndStop()).unmerged).toEqual([]);
   }, 30_000);
 
   it('continues normally on the next poll when the leader is not rewound', async () => {
