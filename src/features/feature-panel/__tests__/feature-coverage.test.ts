@@ -234,6 +234,18 @@ describe('the checks on sample data', () => {
     ]);
   });
 
+  it('reports onDefersToReader without a reader or on a switch that is not an env one, and accepts it with both', () => {
+    const env = { kind: 'env' as const, env: 'OMC_TEST_DEFER', on: '1', off: '0' };
+    expect(entryProblems(inMemory([feature('no-reader', { switch: env, onDefersToReader: true })]), { complete: false, docExists: () => true })).toEqual([
+      'no-reader: onDefersToReader needs a reader and an env switch',
+    ]);
+    const list = { kind: 'list' as const, env: 'OMC_ENABLE_TOOLS' as const, item: 'x' };
+    expect(entryProblems(inMemory([feature('list', { switch: list, reader: 'NOTIFY', onDefersToReader: true })]), { complete: false, docExists: () => true })).toEqual([
+      'list: onDefersToReader needs a reader and an env switch',
+    ]);
+    expect(entryProblems(inMemory([feature('ok', { switch: env, reader: 'NOTIFY', onDefersToReader: true })]), { complete: false, docExists: () => true })).toEqual([]);
+  });
+
   it('reports a setting whose feature no entry defines, only when complete', () => {
     const group: GroupFile = { features: [feature('a')], settings: [{ kind: 'value', name: 'OMC_ORPHAN', feature: 'missing' }], internal: [] };
     const loadedMap = new Map<EntryFile, GroupFile>([['code', group]]);

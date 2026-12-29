@@ -601,6 +601,9 @@ export function entryProblems(
       problems.push(`${feature.id}: a secret cannot be read by the omc commands from settings.json (readByOmc)`);
     }
     checkEffects(feature.id, feature.effects);
+    if (feature.onDefersToReader === true && (feature.reader === undefined || feature.switch.kind !== 'env')) {
+      problems.push(`${feature.id}: onDefersToReader needs a reader and an env switch`);
+    }
     checkText(feature.id, feature.title, feature.summary);
     if (!options.docExists(feature.docs.split('#')[0])) problems.push(`${feature.id}: docs ${feature.docs} does not exist`);
     for (const need of feature.needs.flatMap(leafNeeds)) {

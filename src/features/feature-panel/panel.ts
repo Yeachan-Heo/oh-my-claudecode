@@ -459,7 +459,13 @@ function withSecondSourceOf(resolved: Resolved, name: string, item: string | und
   return second === undefined ? resolved : { ...resolved, secondSource: second };
 }
 
-function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
+const DEFERRED_OFF_NOTE = 'The variable is on, but the config file says off; the config file decides.';
+
+/**
+ * The state of an env switch. With `defers` (onDefersToReader), an on value counts as off when the reader says off: the reader's file
+ * decides, as the feature's own code reads it. A reader that says on or gives no answer leaves the variable's state as it is.
+ */
+function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx, defers: boolean): Resolved {
   const revision = revisionOf(ctx.layers.user(name));
   const found = ctx.layers.lookup(name);
   if (found === undefined) {
@@ -469,6 +475,11 @@ function resolveEnv(name: string, sw: OnOff, whenUnset: WhenUnset, reader: Reade
   const userValue = ctx.layers.user(name);
   const note = found.source === 'shell' && userValue !== undefined && userValue !== found.value ? SHELL_NOTE : undefined;
   const own: Resolved = { state: classified.state, mode: classified.mode, source: found.source, note, canToggle: true, revision };
+  const deferred = defers && classified.state === 'on' ? readerAnswer(reader, name, ctx) : undefined;
+  if (deferred !== undefined && deferred !== null && !deferred.on) {
+    const text = note === undefined ? DEFERRED_OFF_NOTE : `${note} ${DEFERRED_OFF_NOTE}`;
+    return withSecondSourceOf({ ...own, state: 'off', source: deferred.source, note: text }, name, undefined, reader, ctx);
+  }
   return withSecondSourceOf(withSecondSource(own, reader, name, ctx), name, undefined, reader, ctx);
 }
 
@@ -674,10 +685,10 @@ function resolveManual(sw: ManualSwitch, whenUnset: WhenUnset, ctx: Ctx): Resolv
   return { state: whenUnset.state, source: 'default', canToggle: false, howTo: sw.howTo, revision };
 }
 
-function resolveSwitch(sw: Switch, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx): Resolved {
+function resolveSwitch(sw: Switch, whenUnset: WhenUnset, reader: ReaderName | undefined, ctx: Ctx, defers = false): Resolved {
   switch (sw.kind) {
     case 'env':
-      return resolveEnv(sw.env, sw, whenUnset, reader, ctx);
+      return resolveEnv(sw.env, sw, whenUnset, reader, ctx, defers);
     case 'list':
       return resolveList(sw, whenUnset, reader, ctx);
     case 'config':
@@ -863,7 +874,7 @@ function buildPanel(deps: PanelDeps): Built {
         featureCtx,
         withProjectNote(
           feature.surface,
-          withProjectProblemNote(featureCtx.layers, resolveSwitch(feature.switch, feature.whenUnset, feature.reader, featureCtx)),
+          withProjectProblemNote(featureCtx.layers, resolveSwitch(feature.switch, feature.whenUnset, feature.reader, featureCtx, feature.onDefersToReader === true)),
         ),
       ),
     };

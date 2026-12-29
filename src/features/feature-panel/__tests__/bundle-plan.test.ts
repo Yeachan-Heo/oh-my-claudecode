@@ -938,6 +938,61 @@ describe('a core member and an option the user set', () => {
   });
 });
 
+describe('notify: OMC_NOTIFY=1 does not turn it on while the config file says off', () => {
+  const KEY_MISSING = 'Set notifications.enabled in the config file.';
+  const NOTES = catalogOf([bundleOf('notes', { core: [{ feature: 'notify' }] })]);
+
+  it('(a) file false and OMC_NOTIFY=1 in settings.json: off from the config file, and the plan row names the key', () => {
+    writeOmcConfig({ notifications: { enabled: false } });
+    const d = depsWith({}, { OMC_NOTIFY: '1' });
+    const model = loadPanelWith(d);
+    expect(viewOf(model, 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+    const row = planBundle(model, NOTES, 'notes', 'on').rows.find((item) => item.id === 'notify');
+    expect(row?.missing).toContain(KEY_MISSING);
+  });
+
+  it('(a2) file false and OMC_NOTIFY=1 in the shell: off from the config file; the shell holds it, so the plan cannot write it and the view names the key', () => {
+    writeOmcConfig({ notifications: { enabled: false } });
+    const model = loadPanelWith(depsWith({ OMC_NOTIFY: '1' }));
+    expect(viewOf(model, 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+    expect(viewOf(model, 'notify').missing).toContain(KEY_MISSING);
+  });
+
+  it('(b) file true and OMC_NOTIFY=1: on, from the shell, as before', () => {
+    writeOmcConfig({ notifications: { enabled: true } });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1' })), 'notify')).toMatchObject({ state: 'on', source: 'shell' });
+  });
+
+  it('(c) no notifications section and OMC_NOTIFY=1: on, from the shell, as before', () => {
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1' })), 'notify')).toMatchObject({ state: 'on', source: 'shell' });
+  });
+
+  it('(d) file false and settings.json OMC_NOTIFY=0: enabling writes 1, and after the write it stays off with the key missing, so the bundle is not on', async () => {
+    writeOmcConfig({ notifications: { enabled: false } });
+    const d = depsWith({}, { OMC_NOTIFY: '0' });
+    const plan = planBundle(loadPanelWith(d), NOTES, 'notes', 'on');
+    expect(plan.rows.find((item) => item.id === 'notify')?.to).toBe('on');
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_NOTIFY: '1' });
+    const after = loadPanelWith(d);
+    expect(viewOf(after, 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+    expect(bundleView(after, NOTES, 'notes').state).not.toBe('on');
+    expect(planBundle(after, NOTES, 'notes', 'on').rows.find((item) => item.id === 'notify')?.missing).toContain(KEY_MISSING);
+  });
+
+  it('(e) the named profile is off and OMC_NOTIFY=1 in the shell: off, from the config file', () => {
+    writeOmcConfig({ notifications: { enabled: true }, notificationProfiles: { work: { enabled: false } } });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1', OMC_NOTIFY_PROFILE: 'work' })), 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+  });
+
+  it('OMC_NOTIFY=0 in the shell stays off, with the file on or off', () => {
+    writeOmcConfig({ notifications: { enabled: true } });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '0' })), 'notify').state).toBe('off');
+    writeOmcConfig({ notifications: { enabled: false } });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '0' })), 'notify').state).toBe('off');
+  });
+});
+
 describe('a need whose `when` reads the value the plan sets', () => {
   const LIMIT_MISSING = 'Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.';
 

@@ -161,6 +161,11 @@ export interface FeatureEntry {
   whenUnset: WhenUnset;
   /** Set when another source also decides the state. */
   reader?: ReaderName;
+  /**
+   * Set with a reader on an env switch: an on value of the variable does not make the feature on when the reader says off. The reader's
+   * file then decides, and the variable's on value is shown as off. Without this, the variable alone decides.
+   */
+  onDefersToReader?: true;
   /** Always present. An empty list means the effects were checked and there are none. */
   effects: Effect[];
   surface: 'session' | 'cli' | 'both';
