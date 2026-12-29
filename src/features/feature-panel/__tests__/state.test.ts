@@ -1093,7 +1093,7 @@ describe('missingNeeds', () => {
     ]);
   });
 
-  it('checks only OMC_RUN_BUDGET_TOKENS for budget-enforce in active mode, and the USD limit in the other modes', () => {
+  it('checks only OMC_RUN_BUDGET_TOKENS for budget-enforce in active mode, either limit in hard mode, and nothing with the mode unset', () => {
     const budget = REGISTRY.features.find((feature) => feature.id === 'budget-enforce')?.needs ?? [];
     const env = (values: Record<string, string>) => context({ envValue: (name) => values[name] });
     expect(missingNeeds(budget, env({ OMC_BUDGET_ENFORCE: 'active', OMC_RUN_BUDGET_USD: '5' }))).toEqual([
@@ -1104,7 +1104,14 @@ describe('missingNeeds', () => {
     expect(missingNeeds(budget, env({ OMC_BUDGET_ENFORCE: 'hard' }))).toEqual([
       expect.stringContaining('Or: Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.'),
     ]);
-    expect(missingNeeds(budget, env({}))).toEqual([expect.stringContaining('Or: Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.')]);
+    expect(missingNeeds(budget, env({}))).toEqual([]);
+  });
+
+  it('a need with values holds only for the value it names: OMC_OBSERVATIONS=0 does not meet read-gate-history', () => {
+    const history = REGISTRY.features.find((feature) => feature.id === 'read-gate-history')?.needs ?? [];
+    const env = (values: Record<string, string>) => context({ envValue: (name) => values[name] });
+    expect(missingNeeds(history, env({ OMC_OBSERVATIONS: '0' }))).toEqual(['Set OMC_OBSERVATIONS=1.']);
+    expect(missingNeeds(history, env({ OMC_OBSERVATIONS: '1' }))).toEqual([]);
   });
 
   it('does not check a need whose condition does not hold', () => {
@@ -1159,7 +1166,7 @@ describe('missingNeeds', () => {
 
   it('asks for the block of a notifications.enabled need that says blockRequired, since the environment alone is not enough for it', () => {
     const need = [{ kind: 'config' as const, file: 'omc-config' as const, path: 'notifications.enabled', blockRequired: true }];
-    expect(missingNeeds(need, context())).toEqual(['Set notifications.enabled in the config file.']);
+    expect(missingNeeds(need, context())).toEqual(['Set notifications.enabled to true in the config file.']);
   });
 
   it('gives no notifications.enabled sentence without a notifications block, and one with a block that lacks it', () => {

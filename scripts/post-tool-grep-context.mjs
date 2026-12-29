@@ -31,12 +31,12 @@ const MOVE_COMMANDS = new Set(['cd', 'pushd', 'popd']);
 const COMMAND_PREFIXES = new Set(['builtin', '!', '{', 'if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', 'command']);
 const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const HIT_LINE = /^(.+?):([1-9]\d*):/;
-const REPEAT_NOTE = 'Powtórzone to samo zapytanie w ciągu 10 minut nie dostanie tego bloku.';
+const REPEAT_NOTE = 'The same search repeated within 10 minutes does not get this block.';
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const GRAPH_MAX_SYMBOLS = 3;
 const GRAPH_MAX_ITEMS = 5;
 const GRAPH_MAX_BYTES = 1500;
-const GRAPH_HEADING = '[Powiązane z grafu CodeGraph]';
+const GRAPH_HEADING = '[Related from the CodeGraph graph]';
 
 const hookDir = dirname(fileURLToPath(import.meta.url));
 const pluginRoot = join(hookDir, '..');
@@ -218,8 +218,8 @@ async function annotate(hits, directory, deadline) {
     for (const line of numbers) {
       const symbol = result.symbols.get(line);
       if (!symbol) continue;
-      const what = symbol.kind === 'class' ? 'w klasie' : 'w funkcji';
-      lines.push(`${file}:${line} ${what} ${symbol.name} (linie ${symbol.startLine}-${symbol.endLine})`);
+      const what = symbol.kind === 'class' ? 'in class' : 'in function';
+      lines.push(`${file}:${line} ${what} ${symbol.name} (lines ${symbol.startLine}-${symbol.endLine})`);
       if (!targets.some((t) => t.name === symbol.name && t.file === file)) targets.push({ name: symbol.name, file });
     }
   }
@@ -302,7 +302,7 @@ async function graphLines(targets, cwd, deadline, directory) {
       if (remaining <= 0) break;
       const refs = await cliRefs(tools, executable, op, name, cwd, remaining);
       if (!refs || refs.length === 0) continue;
-      const label = op === 'callers' ? 'wywoływane przez' : 'wywołuje';
+      const label = op === 'callers' ? 'called by' : 'calls';
       const line = `${name} ${label}: ${refs.join('; ')}`;
       if (bytes + Buffer.byteLength(line) + 1 > GRAPH_MAX_BYTES) break;
       lines.push(line);
@@ -314,7 +314,7 @@ async function graphLines(targets, cwd, deadline, directory) {
 
 /** The block the model reads: the heading, as many annotation lines as fit, the graph lines, and the repeat note. */
 function blockOf(lines, graph) {
-  const out = ['[Kontekst wyszukiwania OMC]'];
+  const out = ['[OMC search context]'];
   let bytes = Buffer.byteLength(out[0]) + Buffer.byteLength(REPEAT_NOTE) + 2;
   for (const line of lines) {
     const size = Buffer.byteLength(line) + 1;

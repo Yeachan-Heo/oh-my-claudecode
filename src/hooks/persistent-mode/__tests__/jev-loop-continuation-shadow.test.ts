@@ -300,7 +300,7 @@ describe('applyLoopContinuationShadow active mode reads Noul as a probability', 
     expect(result.message).toContain('[jev-completion]');
   });
 
-  it.each([0, 0.49, 0.1, false])('keeps the twin decision when the answer is %s', async (noul) => {
+  it.each([0, 0.1, 0.33, 0.4, 0.49, false])('keeps the twin decision when the answer is %s', async (noul) => {
     const result = await activeResult(noul);
     expect(result).toEqual(TWIN);
   });
@@ -322,6 +322,14 @@ describe('applyLoopContinuationShadow active mode reads Noul as a probability', 
     process.env.TYPESAFE_API_KEY = 'test-key-123';
     process.env.OMC_JEV = 'loop-continuation:active';
     process.env.OMC_JEV_LOOP_RELEASE_TEXT = '1';
+    const released: PersistentModeResult = { shouldBlock: false, message: '[RALPLAN CIRCUIT BREAKER] Stop released.', mode: 'ralplan' };
+    const result = await applyLoopContinuationShadow({ result: released, sessionId: 'sess-1', fetchFn: noulFetch(0.9) });
+    expect(result).toEqual(released);
+  });
+
+  it('a twin that already released the Stop keeps its message without OMC_JEV_LOOP_RELEASE_TEXT too', async () => {
+    process.env.TYPESAFE_API_KEY = 'test-key-123';
+    process.env.OMC_JEV = 'loop-continuation:active';
     const released: PersistentModeResult = { shouldBlock: false, message: '[RALPLAN CIRCUIT BREAKER] Stop released.', mode: 'ralplan' };
     const result = await applyLoopContinuationShadow({ result: released, sessionId: 'sess-1', fetchFn: noulFetch(0.9) });
     expect(result).toEqual(released);

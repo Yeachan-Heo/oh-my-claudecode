@@ -55,6 +55,9 @@ export const READERS: Partial<Record<ReaderName, Reader>> = {
   AUTO_CHECK: () => fileOutcome(hasAutoCheckEntries(), 'config-file'),
   AUTO_CHECKPOINT: ({ env, cwd }) => ({ on: autoCheckpointsOn(cwd, env), source: 'default' }),
   REPLY_ENABLED: ({ env }) => fileOutcome(replyEnabledFromConfig(env), 'config-file'),
+  // The panel does not read notices from the config file: the variable decides, and an unset one is depends. The reader is still here
+  // so that a bundle turning notify off writes OMC_NOTIFY=0 rather than leaving it unset (see bundle-plan.ts).
+  NOTIFY: () => null,
   // The channel is on through a list that names it. Each list is checked alone, by the function the channel uses, so the
   // source is the layer of the list that names it; the first list in order wins.
   HOMEASSISTANT: ({ lookup }) => {
