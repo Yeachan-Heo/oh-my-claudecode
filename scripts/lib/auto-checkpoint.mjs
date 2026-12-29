@@ -13,17 +13,17 @@
 // The work points of OMC_PRESERVE_DIRTY (saveWork) do not use that state: a team worker, or a call in another worktree than the
 // prompt's, has no turn. Their own file, work-point.json next to it, holds for each repository, by its root:
 //   pausedUntil     a snapshot failed, and none is tried before this time
-//   filterNotified  the filter notice was already shown
+// The filter notice of a work point is the session's (filterNotified in the session state above), so a write and a program call share it.
 
 import { accessSync, constants, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
 import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
 import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
 import { autoCheckpointsOn, gitRoot } from './auto-checkpoint-switch.mjs';
 import { bashOnlyReads } from './effect-guard.mjs';
-import { preserveModeFromEnv } from './preserve-worktree.mjs';
+import { preserveMaxBytesFromEnv, preserveModeFromEnv } from './preserve-worktree.mjs';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl', 'research_exec']);
@@ -278,9 +278,16 @@ function workDirectories(tool, input, cwd) {
   return shell !== null && (root === null || !sameDirectory(shell, root)) ? [target, cwd] : [target];
 }
 
+/** The notice that names the untracked files a work point left out for their size: the first ten, then the count. */
+function omittedNotice(paths, maxBytes) {
+  const shown = paths.slice(0, 10).join(', ');
+  const more = paths.length > 10 ? ` and ${paths.length - 10} more` : '';
+  return `OMC work point left out ${paths.length} untracked file(s) larger than ${maxBytes} bytes, so the point does not hold them: ${shown}${more}`;
+}
+
 /**
  * The work point of one directory of a program call. A pause (pausedUntil) is written at once, so it never drops the change of another
- * directory. The filter notice comes with the state change it needs (filterNotified); saveWork saves that change only for the filter notice it returns.
+ * directory. A filter result is returned without a notice: saveWork decides whether the session has shown it already.
  */
 async function workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause }) {
   const repository = gitRoot(directory) ?? directory;
@@ -292,18 +299,39 @@ async function workPointIn(directory, { sessionId, tool, agentId, states, path, 
   if (state.pausedUntil > Date.now()) return undefined;
   try {
     if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
-      if (state.filterNotified === true) return undefined;
-      return { repository, notice: AUTO_CHECKPOINT_FILTER_NOTICE, change: { filterNotified: true } };
+      return { repository, filter: true };
     }
     // The label names the tool and not its command: a command can hold a secret, and `git push --mirror` sends the labels out.
-    checkpoint.recordWorkPoint(directory, `work ${sessionId}/${agentLabel(agentId)}: before ${tool}`, { shadowFallback: true, timeoutMs: deadline - Date.now() });
-    return undefined;
+    // The name of the work tree tells the points of several worktrees apart.
+    const maxFileBytes = preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES);
+    const label = `work ${sessionId}/${agentLabel(agentId)} in ${basename(repository)}: before ${tool}`;
+    const omitted = checkpoint.recordWorkPoint(directory, label, { shadowFallback: true, timeoutMs: deadline - Date.now(), maxFileBytes });
+    return omitted.length > 0 ? { repository, notice: omittedNotice(omitted, maxFileBytes) } : undefined;
   } catch (error) {
     const reason = String(error?.message ?? error).split('\n')[0].slice(0, 300);
     if (!mayPause) return { repository, notice: `${WORK_POINT_FAILED_BRIEF_NOTICE} ${reason}` };
-    remember({ pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
+    // A full disk can refuse the pause too. The notice of the failed copy comes anyway, but without the pause it promised.
+    try {
+      remember({ pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
+    } catch {
+      return { repository, notice: `${WORK_POINT_FAILED_BRIEF_NOTICE} ${reason}` };
+    }
     return { repository, notice: `${WORK_POINT_FAILED_NOTICE} ${reason}` };
   }
+}
+
+/**
+ * The filter notice comes once per session. onPreTool keeps its flag in the session state too, so a write and a program call share it.
+ * Returns whether this call takes the notice.
+ */
+async function takeFilterNotice(stateDir, sessionId) {
+  const path = statePath(stateDir, sessionId);
+  return withStateLock(path, () => {
+    const state = readState(path) ?? {};
+    if (state.filterNotified === true) return false;
+    writeState(path, { ...state, filterNotified: true });
+    return true;
+  });
 }
 
 /**
@@ -338,23 +366,15 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
       // left sets no pause and gets the short notice.
       if (index > 0 && left <= 0) break;
       const mayPause = index === 0 || left > timeoutMs / 2;
-      // Every directory gets its point, and each failure is reported. The filter notice is shown once per call: the first one in directory
-      // order, and only its state change is saved.
+      // Every directory gets its point, and each failure is reported.
       const result = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause });
       if (result) results.push(result);
     }
     const notices = [];
-    let filter;
     for (const result of results) {
-      if (result.change) {
-        if (filter) continue;
-        filter = result;
-      }
-      if (!notices.includes(result.notice)) notices.push(result.notice);
-    }
-    if (filter) {
-      states[filter.repository] = { ...states[filter.repository], ...filter.change };
-      writeState(path, states);
+      // A filtered directory gives the session's notice unless the session has had it: the flag is taken once, the rest see it taken.
+      const notice = result.filter ? ((await takeFilterNotice(stateDir, sessionId)) ? AUTO_CHECKPOINT_FILTER_NOTICE : undefined) : result.notice;
+      if (notice !== undefined && !notices.includes(notice)) notices.push(notice);
     }
     return notices.length > 0 ? notices.join('\n') : undefined;
   });

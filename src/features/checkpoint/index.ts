@@ -23,7 +23,7 @@
 import { createHash } from "crypto";
 import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
 import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "fs";
-import { homedir, tmpdir } from "os";
+import { homedir, hostname, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 import { pointerSecretPath } from "../../../scripts/lib/jev-pointer-secret-path.mjs";
@@ -822,10 +822,16 @@ function listRefs(repo: Repo): RefEntry[] {
   });
 }
 
-/** The newest checkpoint commit of the repository, or undefined when none exists. */
+/**
+ * The newest checkpoint commit of the user's points, or undefined when none exists. Work points are left out: a rollback restores a
+ * user's point, so the changes it would discard are those the user's points do not hold.
+ */
 function latestCheckpointSha(repo: Repo): string | undefined {
-  const [sha] = git(repo, ["for-each-ref", "--format=%(objectname)", "--sort=-creatordate", REF_PREFIX]).split("\n");
-  return sha || undefined;
+  for (const line of git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)", "--sort=-creatordate", REF_PREFIX]).split("\n")) {
+    const [ref, sha] = line.split("\t");
+    if (sha && !ref.startsWith(WORK_PREFIX)) return sha;
+  }
+  return undefined;
 }
 
 /** Write a shadow commit of the worktree under its checkpoint ref. Returns the full sha. */
@@ -909,8 +915,27 @@ interface AutomaticPointOptions {
   timeoutMs?: number;
 }
 
+interface WorkPointOptions extends AutomaticPointOptions {
+  /** Untracked files larger than this many bytes stay out of the point, and their paths are returned. */
+  readonly maxFileBytes?: number;
+}
+
+/**
+ * Untracked files over `maxBytes` that a point would copy: the ones the snapshot stages, so ignored files, the OMC state directory and
+ * secret-looking names are not listed. A file that grows is copied again by every point, which is what the limit keeps out.
+ */
+function oversizedUntracked(repo: Repo, maxBytes: number): string[] {
+  return nulRecords(gitBytes(repo, ["ls-files", "--others", "--exclude-standard", "-z"]))
+    .map((record) => record.toString("utf8"))
+    .filter((path) => !/(^|\/)\.omc\//.test(path) && !snapshotSecretPath(path))
+    .filter((path) => {
+      const stats = lstatSync(join(repo.cwd, path), { throwIfNoEntry: false });
+      return stats?.isFile() === true && stats.size > maxBytes;
+    });
+}
+
 /** The tree of an automatic point, taken from the live worktree. */
-function automaticTree(cwd: string, label: string, options: AutomaticPointOptions) {
+function automaticTree(cwd: string, label: string, options: WorkPointOptions) {
   const { exclude } = checkpointRequest(label, undefined, undefined);
   const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
   const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
@@ -919,19 +944,22 @@ function automaticTree(cwd: string, label: string, options: AutomaticPointOption
     throw new CheckpointError(`refusing an automatic checkpoint of ${repo.cwd}: it is the home directory, the filesystem root, or holds the home directory`);
   }
   // The automatic point leaves untracked secrets out (see snapshotSecretPath).
-  return { repo, exclude, tree: snapshotTree(repo, exclude, "skip", false, true) };
+  const omitted = options.maxFileBytes === undefined ? [] : oversizedUntracked(repo, options.maxFileBytes);
+  const skipped = [...(exclude ?? []), ...omitted];
+  return { repo, exclude: skipped, omitted, tree: snapshotTree(repo, skipped, "skip", false, true) };
 }
 
 /**
  * Record the work tree before a program runs, unless one of the newer work points already holds the same tree. Sessions in several
  * worktrees share the refs, so the newest point is often another worktree's. A point that is old, or in the older half of those kept,
  * is not reused: pruning could remove it soon after the program destroyed the work.
+ * Returns the untracked files over `maxFileBytes` that the new point leaves out (none when the point is reused).
  */
-export function recordWorkPoint(cwd: string, label: string, options: AutomaticPointOptions = {}): void {
-  const { repo, exclude, tree } = automaticTree(cwd, label, options);
+export function recordWorkPoint(cwd: string, label: string, options: WorkPointOptions = {}): string[] {
+  const { repo, exclude, tree, omitted } = automaticTree(cwd, label, options);
   const since = Date.now() - Math.min(WORK_POINT_REUSE_MS, autoCheckpointLimits().maxAgeMs / 2);
   const reusable = workPoints(repo).slice(-WORK_POINTS_KEPT / 2);
-  if (reusable.some((entry) => entry.tree === tree && Date.parse(entry.createdAt) > since)) return;
+  if (reusable.some((entry) => entry.tree === tree && Date.parse(entry.createdAt) > since)) return [];
   const saved = snapshotCommit(repo, label, { exclude, tree, refPrefix: WORK_PREFIX });
   try {
     // The program waits for this, so the pruning ends at the deadline of the snapshot (repo.deadline).
@@ -939,6 +967,7 @@ export function recordWorkPoint(cwd: string, label: string, options: AutomaticPo
   } catch {
     // The work is saved. The next point prunes again.
   }
+  return omitted;
 }
 
 /** The work points, oldest first. Their own ref namespace tells them from a user's checkpoint with a similar label. */
@@ -1045,7 +1074,7 @@ export function checkpointIdForTurn(
 /** Whether the repo context has changes that a rollback would discard. */
 function isDirty(repo: Repo): boolean {
   if (repo.shadow) {
-    // A shadow repository has no HEAD: its baseline is the newest checkpoint.
+    // A shadow repository has no HEAD: its baseline is the newest user checkpoint.
     const latest = latestCheckpointSha(repo);
     if (!latest) return true;
     return git(repo, ["rev-parse", `${latest}^{tree}`]) !== snapshotTree(repo);
@@ -1433,7 +1462,61 @@ function dropDanglingAliases(repo: Repo): void {
     const [ref, sha] = line.split("\t");
     if (ref && !live.has(sha)) git(repo, ["update-ref", "-d", ref]);
   }
-  if (repo.shadow) git(repo, ["gc", "--prune=1.hour.ago", "--quiet"]);
+  if (repo.shadow) collectShadowGarbage(repo);
+}
+
+/**
+ * git gc in the shadow repository. A gc killed on its time limit leaves its lock (gc.pid) and the temporary packs it was writing
+ * (objects/pack/tmp_pack_*); this removes them once the gc has ended, and only in this repository. A gc that already holds the lock
+ * makes this one fail at once: that gc collects, and this one touches nothing.
+ */
+function collectShadowGarbage(repo: Repo): void {
+  const gitDir = repo.env.GIT_DIR;
+  if (gitDir === undefined) return;
+  try {
+    git(repo, ["gc", "--prune=1.hour.ago", "--quiet"]);
+  } catch (error) {
+    if (/gc is already running/.test(String(error instanceof Error ? error.message : error))) return;
+    // This gc held the lock and has ended, so no other gc has run since it started: what it left is its own.
+    removeGcLeftovers(gitDir, Date.now());
+    throw error;
+  }
+}
+
+/** Removes the lock of a gc whose process is gone, and the temporary packs written up to `ended`. */
+function removeGcLeftovers(gitDir: string, ended: number): void {
+  const lock = join(gitDir, "gc.pid");
+  if (!gcLockHeld(lock)) rmSync(lock, { force: true });
+  const pack = join(gitDir, "objects", "pack");
+  if (!existsSync(pack)) return;
+  for (const name of readdirSync(pack)) {
+    if (!name.startsWith("tmp_pack_")) continue;
+    const file = join(pack, name);
+    const written = lstatSync(file, { throwIfNoEntry: false })?.mtimeMs ?? Number.NaN;
+    if (written <= ended) rmSync(file, { force: true });
+  }
+}
+
+/**
+ * Whether a gc lock names a process that still runs on this machine. git writes "<pid> <host>". A lock that cannot be read as that, or
+ * names another machine, counts as held: it is left alone.
+ */
+function gcLockHeld(lock: string): boolean {
+  let text: string;
+  try {
+    text = readFileSync(lock, "utf8");
+  } catch {
+    return false;
+  }
+  const [pidText, host] = text.trim().split(/\s+/);
+  const pid = Number(pidText);
+  if (host !== hostname() || !Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 export interface PruneOptions {

@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -11,19 +12,22 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { hostname, tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   checkpointIdForTurn,
   createCheckpoint,
+  isWorktreeDirty,
   listCheckpoints,
+  pruneCheckpoints,
   recordTurnPoint,
   recordWorkPoint,
   rollbackToCheckpoint,
   type CheckpointEntry,
 } from '../../src/features/checkpoint/index.js';
+import { getGlobalOmcStateRoot } from '../../src/utils/paths.js';
 import {
   AUTO_CHECKPOINT_FILTER_NOTICE,
   AUTO_CHECKPOINT_TIMEOUT_NOTICE,
@@ -35,6 +39,7 @@ import {
 } from '../../scripts/lib/auto-checkpoint.mjs';
 import { autoCheckpointsOn } from '../../scripts/lib/auto-checkpoint-switch.mjs';
 import { bashOnlyReads } from '../../scripts/lib/effect-guard.mjs';
+import { resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
 
 const root = process.cwd();
 const KEYWORD_DETECTOR = join(root, 'scripts', 'keyword-detector.mjs');
@@ -177,7 +182,7 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
       'rm -rf a.txt new.txt',
     ])('can be restored after %s', async (command) => {
       const { dir, saved } = await workLostTo(command, { OMC_PRESERVE_DIRTY: '1' });
-      expect(saved.map((entry) => entry.label)).toEqual(['work s1/main: before Bash']);
+      expect(saved.map((entry) => entry.label)).toEqual([`work s1/main in ${basename(dir)}: before Bash`]);
 
       rollbackToCheckpoint(dir, saved[0].id, { force: true });
 
@@ -223,7 +228,7 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
 
       await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, ...make }, dir, env);
 
-      expect(labels(dir)).toEqual(['work s1/main: before Bash']);
+      expect(labels(dir)).toEqual([`work s1/main in ${basename(dir)}: before Bash`]);
       expect(git(dir, ['show', `${listCheckpoints(dir)[0].id}:a.txt`])).toBe('worker');
     });
 
@@ -237,7 +242,7 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
 
       await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', agent_id: 'ag1', cwd: linked, ...make }, linked, hookEnv(home, { OMC_PRESERVE_DIRTY: '1' }));
 
-      expect(labels(dir)).toEqual(['work s1/ag1: before Bash']);
+      expect(labels(dir)).toEqual([`work s1/ag1 in ${basename(linked)}: before Bash`]);
       expect(git(dir, ['show', `${listCheckpoints(dir)[0].id}:a.txt`])).toBe('subagent');
     });
   });
@@ -406,6 +411,103 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       writeFileSync(join(dir, 'locked.bin'), 'x');
       chmodSync(join(dir, 'locked.bin'), 0o000);
       expect(await saveWork(call)).toContain('locked.bin');
+    });
+
+    it('leaves an untracked file over the copy limit out of a work point, and names it; a manual point keeps it', async () => {
+      const { dir, call } = dirtyRepo();
+      vi.stubEnv('OMC_PRESERVE_MAX_BYTES', '1024');
+      writeFileSync(join(dir, 'big.bin'), 'x'.repeat(4096));
+      const notice = await saveWork(call);
+      expect(notice).toContain('big.bin');
+      expect(notice).toContain('1024 bytes');
+      const [point] = listCheckpoints(dir);
+      expect(git(dir, ['ls-tree', '-r', '--name-only', point.id])).toBe('a.txt');
+
+      // The file grows: the work point of the same tree is reused, so the file is not copied again.
+      writeFileSync(join(dir, 'big.bin'), 'y'.repeat(8192));
+      expect(await saveWork(call)).toBeUndefined();
+      expect(listCheckpoints(dir)).toHaveLength(1);
+
+      // A file within the limit is in the next point, and the big one is still named.
+      writeFileSync(join(dir, 'small.txt'), 'small\n');
+      const again = await saveWork(call);
+      expect(again).toContain('big.bin');
+      expect(again).not.toContain('small.txt');
+      // The dates count whole seconds, so the new point is told apart by its id, not by its place in the list.
+      const added = listCheckpoints(dir).find((entry) => entry.id !== point.id);
+      expect(git(dir, ['ls-tree', '-r', '--name-only', added!.id]).split('\n')).toEqual(['a.txt', 'small.txt']);
+
+      // A manual point is not limited.
+      const manual = createCheckpoint(dir, 'manual');
+      expect(git(dir, ['ls-tree', '-r', '--name-only', manual])).toContain('big.bin');
+    });
+
+    it('keeps the notice of a failed copy when its pause cannot be written (full disk)', async () => {
+      const { dir, call } = dirtyRepo();
+      const { writePath } = await resolveSessionStatePathsForHook(dir, 'work-point', 's1', {
+        fileName: 'work-point.json',
+        omcRoot: dirname(call.stateDir),
+        hashInvalidSessionId: true,
+      });
+      // The state is written through `<file>.<pid>.tmp`; a directory under that name makes the write fail the way a full disk does.
+      mkdirSync(`${writePath}.${process.pid}.tmp`, { recursive: true });
+      const notice = await saveWork({ ...call, timeoutMs: 0 });
+      expect(notice).toContain(WORK_POINT_FAILED_BRIEF_NOTICE);
+      expect(notice).not.toContain('does not try again');
+    });
+
+    it('warns before a rollback outside git that would discard what only a work point holds', async () => {
+      const dir = tempDir('omc-auto-shadow-');
+      writeFileSync(join(dir, 'f.txt'), 'A\n');
+      const user = createCheckpoint(dir, 'manual', { shadowFallback: true });
+      // The dates count whole seconds: the work point must be the newest ref.
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      writeFileSync(join(dir, 'f.txt'), 'B\n');
+      recordWorkPoint(dir, 'work s1/main: before Bash', { shadowFallback: true });
+
+      expect(isWorktreeDirty(dir, { shadowFallback: true })).toBe(true);
+      expect(() => rollbackToCheckpoint(dir, user, false, { shadowFallback: true })).toThrow(/uncommitted changes/);
+      expect(readFileSync(join(dir, 'f.txt'), 'utf8')).toBe('B\n');
+    });
+
+    /** The shadow repository of a directory outside git, as shadowRepo names it. */
+    const shadowGitDir = (dir: string) => join(getGlobalOmcStateRoot(), 'checkpoints', `${createHash('sha256').update(dir).digest('hex').slice(0, 32)}.git`);
+
+    it('leaves the lock of a gc that a live process holds, and the prune does not fail on it', () => {
+      const dir = tempDir('omc-auto-shadow-');
+      writeFileSync(join(dir, 'a.txt'), 'a\n');
+      createCheckpoint(dir, 'one', { shadowFallback: true });
+      createCheckpoint(dir, 'two', { shadowFallback: true });
+      // git gc refuses to run while this lock names a running process; this test process is one.
+      writeFileSync(join(shadowGitDir(dir), 'gc.pid'), `${process.pid} ${hostname()}\n`);
+
+      expect(pruneCheckpoints(dir, { prefix: '', keep: 0, maxAgeMs: 0, shadowFallback: true })).toBe(2);
+      expect(existsSync(join(shadowGitDir(dir), 'gc.pid'))).toBe(true);
+    });
+
+    it.skipIf(process.platform === 'win32')('removes the lock and the packs a killed gc left, once the gc has ended', () => {
+      const dir = tempDir('omc-auto-shadow-');
+      writeFileSync(join(dir, 'a.txt'), 'a\n');
+      createCheckpoint(dir, 'one', { shadowFallback: true });
+      createCheckpoint(dir, 'two', { shadowFallback: true });
+      const gitDir = shadowGitDir(dir);
+      // A stand-in for the gc of the shadow repository, killed while it writes a pack: it leaves its lock and a temporary pack, as git does.
+      const bin = tempDir('omc-auto-bin-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      writeFileSync(join(bin, 'git'), `#!/bin/sh
+case " $* " in *" gc "*)
+  printf '%s %s\\n' "$$" '${hostname()}' > '${join(gitDir, 'gc.pid')}'
+  echo x > '${join(gitDir, 'objects', 'pack', 'tmp_pack_killed')}'
+  kill -KILL $$ ;;
+esac
+exec '${realGit}' "$@"
+`);
+      chmodSync(join(bin, 'git'), 0o755);
+      vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+
+      expect(() => pruneCheckpoints(dir, { prefix: '', keep: 0, maxAgeMs: 0, shadowFallback: true })).toThrow(/git gc failed/);
+      expect(existsSync(join(gitDir, 'gc.pid'))).toBe(false);
+      expect(existsSync(join(gitDir, 'objects', 'pack', 'tmp_pack_killed'))).toBe(false);
     });
 
     it.each([
@@ -606,18 +708,25 @@ exec '${realGit}' "$@"
       expect([count(third), count(other)]).toEqual([0, 1]);
     });
 
-    it('tells the user of the filter of each repository, in the order the calls reach them', async () => {
+    it('says the filter notice once per session, whichever repository of the session the call reaches', async () => {
       const { call } = dirtyRepo();
       const first = gitRepo();
       const second = gitRepo();
       git(first, ['config', 'filter.x.clean', 'cat']);
       git(second, ['config', 'filter.x.clean', 'cat']);
-      // The program runs in `first` and the shell is in `second`: the call saves both, and the notice is the one of `first`.
+      // The program runs in `first` and the shell is in `second`: the call saves both, and the session gets the notice once.
       expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: first }, cwd: second })).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
-      // `second` was not told yet, so the next call in it says so; then both are told and stay silent.
-      expect(await saveWork({ ...call, cwd: second })).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
       expect(await saveWork({ ...call, cwd: second })).toBeUndefined();
       expect(await saveWork({ ...call, cwd: first })).toBeUndefined();
+    });
+
+    it('says the filter notice once per session, for a write and for a program call alike', async () => {
+      const { dir, call } = dirtyRepo();
+      git(dir, ['config', 'filter.f.clean', 'cat']);
+      await onTurn({ sessionId: 's1', prompt: 'fix bug', cwd: dir, stateDir: call.stateDir });
+      expect(await onPreTool({ sessionId: 's1', toolName: 'Write', cwd: dir, stateDir: call.stateDir })).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
+      expect(await saveWork(call)).toBeUndefined();
+      expect(await saveWork(call)).toBeUndefined();
     });
 
     it.skipIf(process.platform === 'win32')('gives a failure with little time left the short notice, and sets no pause', async () => {
@@ -784,7 +893,7 @@ exec '${realGit}' "$@"
     it('records a session whose id starts with an underscore', async () => {
       const { dir, call } = dirtyRepo();
       expect(await saveWork({ ...call, sessionId: '_abc' })).toBeUndefined();
-      expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['work _abc/main: before Bash']);
+      expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual([`work _abc/main in ${basename(dir)}: before Bash`]);
     });
 
     it('keeps the command, which can hold a secret, out of the stored label', async () => {
@@ -853,12 +962,13 @@ exec '${realGit}' "$@"
       function fullRepo(): string {
         const { dir } = dirtyRepo();
         const start = Math.floor(Date.now() / 1000) - 300;
+        const head = git(dir, ['rev-parse', 'HEAD']);
         const point = (ref: string, label: string, second: number, text: string) => [
           `commit refs/omc/checkpoints/${ref}`,
           `committer t <t@t> ${start + second} +0000`,
           `data ${Buffer.byteLength(label)}`,
           label,
-          `from ${git(dir, ['rev-parse', 'HEAD'])}`,
+          `from ${head}`,
           'M 100644 inline a.txt',
           `data ${Buffer.byteLength(text)}`,
           text,
