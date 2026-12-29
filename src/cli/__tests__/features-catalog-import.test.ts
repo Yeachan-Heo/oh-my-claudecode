@@ -72,11 +72,16 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-describe('the bundle catalog is loaded only by the bundle commands', () => {
+describe('the bundle catalog is loaded only by the bundle commands and by show of a feature', () => {
   it('omc features list does not load the catalog, the bundle files or the guides', async () => {
     expect(loads.catalog).toBe(0);
     await featuresCommand().parseAsync(['list'], { from: 'user' });
     expect(loads.catalog).toBe(0);
+  });
+
+  it('omc features show loads the catalog once, for the guide, the bundle places and the conflicts of the feature', async () => {
+    await featuresCommand().parseAsync(['show', 'telegram'], { from: 'user' });
+    expect(loads.catalog).toBe(1);
   });
 
   it('the static import graph from src/cli/index.ts reaches no catalog, bundle or guide file', () => {

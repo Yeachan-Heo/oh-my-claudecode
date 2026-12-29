@@ -118,6 +118,16 @@ describe('omc features bundle list', () => {
     expect(output()).not.toContain('revision');
   });
 
+  it('--json and --group given before the bundle name work as they do after it', async () => {
+    await run('--json', 'bundle', 'list', '--group', 'messages');
+    const before = JSON.parse(output()) as { bundles: Array<{ id: string }> };
+    expect(before.bundles.length).toBeGreaterThan(0);
+    expect(before.bundles.every((bundle) => catalog.bundles.find((item) => item.id === bundle.id)?.group === 'messages')).toBe(true);
+    stdout = [];
+    await run('--json', 'bundle', 'show', 'chat-notifications');
+    expect(JSON.parse(output())).toMatchObject({ bundle: { id: 'chat-notifications' } });
+  });
+
   it('--group with an unknown group exits 2 and names the groups', async () => {
     await run('bundle', 'list', '--group', 'no-such-group');
     expect(exitCodeNow()).toBe(2);
@@ -233,7 +243,44 @@ describe('omc features bundle enable', () => {
     expect(exitCodeNow()).toBe(0);
     const parsed = JSON.parse(output()) as { saved: boolean; code: string; undo: string[] };
     expect(parsed).toMatchObject({ saved: true, code: CODE_TELEGRAM });
-    expect(parsed.undo).toContain('omc features disable telegram');
+    expect(parsed.undo).toContain('omc features reset telegram');
+  });
+
+  it('the undo of a switch that settings.json did not set is a reset; running every undo line leaves the file with no variables', async () => {
+    await run('bundle', 'enable', 'chat-notifications', '--pick', 'telegram', '--yes', '--json');
+    const { undo } = JSON.parse(output()) as { undo: string[] };
+    expect(undo).toContain('omc features reset notify-compaction');
+    expect(undo).not.toContain('omc features disable notify-compaction');
+    for (const command of undo) {
+      stdout = [];
+      process.exitCode = undefined;
+      await run(...command.slice('omc features '.length).split(' '));
+      expect(exitCodeNow()).toBe(0);
+    }
+    expect(savedSettings()?.env).toEqual({});
+  });
+
+  it('the undo of a setting that settings.json did not set is an unset, and running it leaves no variable behind', async () => {
+    await run('bundle', 'enable', 'mail-to-session', '--allow', 'costs-money', '--allow', 'removes-protection', '--yes', '--json');
+    const { undo } = JSON.parse(output()) as { undo: string[] };
+    expect(undo).toContain('omc features unset channel OMC_CHANNEL_MESSAGE_TOOL');
+    expect(undo.some((command) => command.startsWith('omc features set '))).toBe(false);
+    for (const command of undo) {
+      stdout = [];
+      process.exitCode = undefined;
+      await run(...command.slice('omc features '.length).split(' '));
+      expect(exitCodeNow()).toBe(0);
+    }
+    expect(savedSettings()?.env).toEqual({});
+  });
+
+  it('a change that fails still prints its undo, since the variable of a command may already be written', async () => {
+    vi.mocked(applyChangesWith).mockResolvedValueOnce([
+      { target: { feature: 'telegram' }, status: 'failed', message: 'The write failed.' },
+    ]);
+    await run('bundle', 'enable', 'chat-notifications', '--pick', 'telegram', '--yes');
+    expect(exitCodeNow()).toBe(1);
+    expect(output()).toContain('To undo:\n  omc features reset telegram');
   });
 
   it('two routes of an any choice are both planned', async () => {
@@ -305,6 +352,41 @@ describe('omc features bundle disable', () => {
     await run('bundle', 'disable', 'chat-notifications', '--also', 'nope');
     expect(exitCodeNow()).toBe(2);
     expect(errors()).toContain('nope is not a feature of this bundle.');
+  });
+
+  it('a feature the plan keeps for removing protection: the lines name the command with --allow and each feature alone, and both work', async () => {
+    writeSettings({ OMC_AUTO_CHECKPOINT: '1', OMC_PRESERVE_DIRTY: '1' });
+    await run('bundle', 'disable', 'git-safety');
+    expect(exitCodeNow()).toBe(0);
+    expect(output()).toContain('Nothing to turn off here.');
+    expect(output()).toContain(
+      'omc features bundle disable git-safety --also preserve-dirty --also auto-checkpoint --allow removes-protection',
+    );
+    expect(output()).toContain('omc features disable preserve-dirty');
+    expect(output()).toContain('omc features disable auto-checkpoint');
+    expect(savedSettings()?.env).toEqual({ OMC_AUTO_CHECKPOINT: '1', OMC_PRESERVE_DIRTY: '1' });
+
+    stdout = [];
+    await run('bundle', 'disable', 'git-safety', '--also', 'preserve-dirty', '--also', 'auto-checkpoint', '--allow', 'removes-protection');
+    const saveLine = output().split('\n').find((line) => line.startsWith('To save: ')) ?? '';
+    expect(saveLine).toContain(' --allow removes-protection --plan ');
+    stdout = [];
+    process.exitCode = undefined;
+    await run(...saveLine.slice('To save: omc features '.length).split(' '));
+    expect(exitCodeNow()).toBe(0);
+    expect(savedSettings()?.env).toEqual({});
+
+    writeSettings({ OMC_PRESERVE_DIRTY: '1' });
+    stdout = [];
+    await run('disable', 'preserve-dirty');
+    expect(exitCodeNow()).toBe(0);
+    expect(savedSettings()?.env).toEqual({ OMC_PRESERVE_DIRTY: '0' });
+  });
+
+  it('a disable plan without a protection to name prints no --allow line', async () => {
+    writeSettings({ OMC_TELEGRAM: '1', OMC_NOTIFY: '1' });
+    await run('bundle', 'disable', 'chat-notifications');
+    expect(output()).not.toContain('removes-protection');
   });
 });
 
@@ -379,6 +461,17 @@ describe('a Claude Code session keeps the file, not the shell value', () => {
     process.env.OMC_ENABLE_TOOLS = 'mem';
     await run('enable', 'tools-jq');
     expect(savedSettings()?.env?.OMC_ENABLE_TOOLS).toBe('mem,sqlite,jq');
+  });
+
+  it('a note of the bundle shows in the preview even when nothing is to turn off, and in show', async () => {
+    process.env.CLAUDECODE = '1';
+    process.env.OMC_TELEGRAM = '1';
+    await run('bundle', 'disable', 'chat-notifications');
+    expect(output()).toContain('Nothing to turn off here.');
+    expect(output()).toContain('Note: This session still holds an earlier value; start a new session.');
+    stdout = [];
+    await run('bundle', 'show', 'chat-notifications');
+    expect(output()).toContain('Note: This session still holds an earlier value; start a new session.');
   });
 
   it('outside a session the shell value stays: the route is already on and nothing is written', async () => {

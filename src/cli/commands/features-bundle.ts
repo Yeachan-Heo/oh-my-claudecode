@@ -1,7 +1,7 @@
 /**
  * `omc features bundle`: the bundles of the catalog with their state, and the plan of turning one on or off. The plan is printed
- * first; `--yes` saves it through `applyChangesWith`, the one write path. The catalog is loaded with `await import` in these actions
- * only, so the single-feature commands never load the bundle data or the guides.
+ * first; `--yes` saves it through `applyChangesWith`, the one write path. The catalog is loaded with `await import` only in the list,
+ * show, enable and disable actions here and in `omc features show`, which reads the guides; the other commands never load it.
  */
 
 import { Command } from 'commander';
@@ -245,6 +245,7 @@ function showLines(
   conflicts: ConflictRow[],
 ): string[] {
   const lines = [view.title, `${view.id} (group ${view.group})`, view.summary, '', `State: ${stateText(view)}`];
+  lines.push(...view.notes.map((note) => `Note: ${note}`));
   if (counterText(view) !== '') lines.push(`Parts and add-ons: ${counterText(view)}`);
   if (guide !== undefined) lines.push(`Does: ${guide.does}`, `When: ${guide.when}`, `After: ${guide.after}`, `You need: ${guide.youNeed}`);
   if (bundle.skills.length > 0) lines.push(`Used with: ${bundle.skills.map((skill) => `/${skill}`).join(', ')}`);
@@ -339,12 +340,40 @@ function rowLines(rows: PlanRow[]): string[] {
   });
 }
 
-function previewLines(plan: BundlePlan, title: string, options: PlanCommandOptions): string[] {
+/**
+ * The features that the plan keeps because turning them off removes protection. Each one is named with `--also`, with the consent for
+ * it; each one can also be turned off alone with `omc features disable`. Empty for an `on` plan and when nothing is kept that way.
+ */
+function protectionLines(model: PanelModel, catalog: Catalog, plan: BundlePlan): string[] {
+  if (plan.to !== 'off') return [];
+  const ids = [...new Set(plan.left.map((item) => item.id))].filter((id) => {
+    const alone = planBundle(model, catalog, plan.bundle, 'off', { also: [id] });
+    return alone.consent.some((group) => group.kind === 'removes-protection' && group.items.some((item) => item.id === id));
+  });
+  if (ids.length === 0) return [];
+  const also = ids.flatMap((id) => ['--also', id]).join(' ');
+  return [
+    '',
+    'Turning them off removes protection. To turn them off with this bundle, name them and agree:',
+    `  omc features bundle disable ${plan.bundle} ${also} --allow removes-protection`,
+    'To turn one of them off by itself:',
+    ...ids.map((id) => `  omc features disable ${id}`),
+  ];
+}
+
+/** The notes of the bundle that no row of the plan already prints, such as the old value of a switch that this session still holds. */
+function notesNotInRows(model: PanelModel, catalog: Catalog, id: string, plan: BundlePlan): string[] {
+  const shown = plan.rows.map((row) => row.note ?? '').join(' ');
+  return bundleView(model, catalog, id).notes.filter((note) => !shown.includes(note));
+}
+
+function previewLines(plan: BundlePlan, title: string, options: PlanCommandOptions, notes: string[], protection: string[]): string[] {
   const lines: string[] = [];
   if (plan.status === 'invalid') lines.push(`${title}: ${plan.problem ?? 'the plan is not valid.'}`);
   else if (plan.status === 'needs-pick') lines.push(`${title}: a choice is needed first. Nothing is saved yet.`);
   else if (plan.status === 'nothing') lines.push(plan.to === 'on' ? 'Nothing to turn on here.' : 'Nothing to turn off here.');
   else lines.push(`${title}: ${plural(plan.changes.length, 'change')}. Nothing is saved yet.`);
+  lines.push(...notes.map((note) => `Note: ${note}`));
 
   const sends = titlesWithEffect(plan, 'sends-data');
   if (sends.length > 0) lines.push(`Sends data: ${sends.join(', ')}`);
@@ -364,6 +393,7 @@ function previewLines(plan: BundlePlan, title: string, options: PlanCommandOptio
     const width = Math.max(...plan.left.map((item) => item.id.length));
     lines.push('', 'Left as they are:', ...plan.left.map((item) => `  ${item.id.padEnd(width)}  ${item.text}`));
   }
+  lines.push(...protection);
   if (plan.byHand.length > 0) {
     const width = Math.max(...plan.byHand.map((item) => item.id.length));
     lines.push('', 'Set by hand:', ...plan.byHand.map((item) => `  ${item.id.padEnd(width)}  ${item.howTo}`));
@@ -388,18 +418,26 @@ function previewLines(plan: BundlePlan, title: string, options: PlanCommandOptio
   return lines;
 }
 
-/** The command that puts a switch back as the row found it: the state in `from`, with its mode. */
+/**
+ * The command that puts a switch back as the row found it: the state in `from`, with its mode. A switch that was not set in
+ * settings.json (its source is the code default) goes back to that: `reset` removes its variable, where `disable` would write 0.
+ */
 function undoOf(model: PanelModel, row: PlanRow): string {
   const state = row.from.split(',')[0] ?? '';
   const modeIndex = row.from.indexOf(', ');
   const mode = modeIndex === -1 ? undefined : row.from.slice(modeIndex + 2);
   if (row.id.startsWith('option:')) {
     const name = row.id.slice('option:'.length);
-    const owner = model.features.find((feature) => feature.settings.some((setting) => setting.name === name))?.id ?? '<feature>';
-    if (state === 'on') return `omc features set ${owner} ${name} ${mode ?? 'on'}`;
-    if (state === 'off') return `omc features set ${owner} ${name} off`;
-    return `omc features unset ${owner} ${name}`;
+    const owner = model.features.find((feature) => feature.settings.some((setting) => setting.name === name));
+    const control = owner?.settings.find((setting) => setting.name === name)?.control;
+    const ownerId = owner?.id ?? '<feature>';
+    if (control?.source === 'default' && control.canReset) return `omc features unset ${ownerId} ${name}`;
+    if (state === 'on') return `omc features set ${ownerId} ${name} ${mode ?? 'on'}`;
+    if (state === 'off') return `omc features set ${ownerId} ${name} off`;
+    return `omc features unset ${ownerId} ${name}`;
   }
+  const view = model.features.find((feature) => feature.id === row.id);
+  if (view?.source === 'default' && view.canReset) return `omc features reset ${row.id}`;
   if (state === 'on') return `omc features enable ${row.id}${mode === undefined ? '' : ` --mode ${mode}`}`;
   if (state === 'off') return `omc features disable ${row.id}`;
   return `omc features reset ${row.id}`;
@@ -470,7 +508,9 @@ async function planCommand(host: BundleHost, id: string, to: 'on' | 'off', optio
     host.fail(plan.problem ?? 'The plan is not valid.', 2);
     return;
   }
-  if (!json) host.say(previewLines(plan, bundle.title, options).join('\n'));
+  if (!json) {
+    host.say(previewLines(plan, bundle.title, options, notesNotInRows(model, catalog, id, plan), protectionLines(model, catalog, plan)).join('\n'));
+  }
 
   const uncovered = plan.consent.filter((group) => !allowed.includes(group.kind));
   const wrongPlan = options.plan !== undefined && options.plan !== plan.code;
@@ -491,9 +531,12 @@ async function planCommand(host: BundleHost, id: string, to: 'on' | 'off', optio
   if (options.yes === true && problem === undefined && plan.changes.length > 0) {
     results = await applyChangesWith(withoutOldSessionValues(host.commandDeps()).deps, plan.changes);
   }
+  // A failed or skipped change may have written its variable before it stopped (a command runs after its variable is written), so
+  // its undo is printed too. Running it puts the row back as it was.
   const undo = results.flatMap((result, index) => {
     const row = plan.rows[index];
-    return result.status === 'changed' && row !== undefined ? [undoOf(model, row)] : [];
+    const written = result.status === 'changed' || result.status === 'failed' || result.status === 'skipped';
+    return written && row !== undefined ? [undoOf(model, row)] : [];
   });
 
   if (json) {
@@ -564,6 +607,14 @@ function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
 }
 
+/**
+ * The options of `omc features` that stand before the `bundle` name, such as `omc features --json bundle list`, are read by the
+ * parent command. The bundle actions add them to their own, so `--json` works in either place.
+ */
+function withParentOptions<T extends object>(command: Command, options: T): T {
+  return { ...command.parent?.parent?.opts(), ...options };
+}
+
 /** The `bundle` command with its four actions. `host` gives the same deps and printing as the other `omc features` commands. */
 export function bundleCommand(host: BundleHost): Command {
   const bundle = new Command('bundle').description(
@@ -575,13 +626,15 @@ export function bundleCommand(host: BundleHost): Command {
     .description('List the bundles with their state; without --group the list starts with the bundles to start with')
     .option('--group <id>', 'Only the bundles of one group')
     .option('--json', 'Output as JSON')
-    .action((options: ListOptions) => host.run(() => list(host, options)));
+    .action((options: ListOptions, command: Command) => host.run(() => list(host, withParentOptions(command, options))));
 
   bundle
     .command('show <id>')
     .description('Show one bundle: what it does, its parts and add-ons, the features it uses, and what gets in its way')
     .option('--json', 'Output as JSON')
-    .action((id: string, options: { json?: boolean }) => host.run(() => show(host, id, options)));
+    .action((id: string, options: { json?: boolean }, command: Command) =>
+      host.run(() => show(host, id, withParentOptions(command, options))),
+    );
 
   bundle
     .command('enable <id>')
@@ -593,7 +646,9 @@ export function bundleCommand(host: BundleHost): Command {
     .option('--plan <code>', 'Save only the plan with this code')
     .option('--yes', 'Save the plan')
     .option('--json', 'Output as JSON')
-    .action((id: string, options: PlanCommandOptions) => host.run(() => planCommand(host, id, 'on', options)));
+    .action((id: string, options: PlanCommandOptions, command: Command) =>
+      host.run(() => planCommand(host, id, 'on', withParentOptions(command, options))),
+    );
 
   bundle
     .command('disable <id>')
@@ -603,7 +658,9 @@ export function bundleCommand(host: BundleHost): Command {
     .option('--plan <code>', 'Save only the plan with this code')
     .option('--yes', 'Save the plan')
     .option('--json', 'Output as JSON')
-    .action((id: string, options: PlanCommandOptions) => host.run(() => planCommand(host, id, 'off', options)));
+    .action((id: string, options: PlanCommandOptions, command: Command) =>
+      host.run(() => planCommand(host, id, 'off', withParentOptions(command, options))),
+    );
 
   for (const sub of bundle.commands) sub.allowExcessArguments(false);
   return bundle;
