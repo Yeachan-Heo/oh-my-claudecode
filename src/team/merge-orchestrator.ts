@@ -235,7 +235,13 @@ interface WorkerEntry {
   retiredBase?: RetiredBaseEvidence;
   /** Upstream seen during our own rebase, which the worker did not contribute. */
   rebaseBaseSha?: string;
-  rebase?: { originalSha: string; onto?: string; baseSha?: string };
+  rebase?: {
+    originalSha: string;
+    onto?: string;
+    baseSha?: string;
+    /** For an adopted rebase: saved in place of `baseSha` while it runs, so another owner checks the rewrite first. */
+    evidence?: RetiredBaseEvidence;
+  };
   /** `${leaderSha}:${workerSha}` of the last leader-sync refusal reported to the leader inbox. */
   leaderBlockedKey?: string;
   consecutiveFailures: number;
@@ -724,6 +730,12 @@ export async function startMergeOrchestrator(
   let polling = false;
   let paused = false;
 
+  /** The base evidence another owner may use. While an adopted rebase runs, its base counts only after the rewrite is checked. */
+  function durableBase(entry: WorkerEntry): { baseSha?: string; retiredBase?: RetiredBaseEvidence } {
+    const evidence = entry.baseSha ? entry.rebase?.evidence : undefined;
+    return evidence ? { retiredBase: evidence } : { baseSha: entry.baseSha, retiredBase: entry.retiredBase };
+  }
+
   function persistState(excluded?: WorkerEntry): void {
     // Build the snapshot without mutating the in-memory map first so a failed write
     // keeps the last durable bases and a later poll retries the change. Callers that
@@ -732,9 +744,10 @@ export async function startMergeOrchestrator(
     const nextRetired = new Map(retired);
     if (config.instanceId) {
       for (const worker of workers.values()) {
-        if (worker !== excluded && worker.baseSha) nextBases.set(worker.workerName, worker.baseSha);
+        const { baseSha, retiredBase } = durableBase(worker);
+        if (worker !== excluded && baseSha) nextBases.set(worker.workerName, baseSha);
         else nextBases.delete(worker.workerName);
-        if (worker.retiredBase) nextRetired.set(worker.workerName, worker.retiredBase);
+        if (retiredBase) nextRetired.set(worker.workerName, retiredBase);
         else nextRetired.delete(worker.workerName);
       }
     }
@@ -793,15 +806,27 @@ export async function startMergeOrchestrator(
     if (entry.rebase) return;
     let originalSha = entry.lastObservedSha;
     let onto: string | undefined;
+    let leaderSha: string | undefined;
     try {
+      leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
       originalSha = readFileSync(join(rebaseDir, 'orig-head'), 'utf-8').trim() || originalSha;
       const candidate = readFileSync(join(rebaseDir, 'onto'), 'utf-8').trim();
-      if (candidate && isAncestor(candidate, gitRevParseHead(config.repoRoot, leaderBranchName))) onto = candidate;
+      if (candidate && isAncestor(candidate, leaderSha)) onto = candidate;
     } catch {
       // Without Git's files the rebase still resolves; its base stays unknown.
     }
     const baseSha = entry.baseSha ?? entry.retiredBase?.baseSha;
-    entry.rebase = { originalSha, onto, ...(baseSha ? { baseSha } : {}) };
+    const evidence: RetiredBaseEvidence | undefined = entry.baseSha
+      ? {
+        baseSha: entry.baseSha,
+        originalSha,
+        // Without a target from the leader, the leader tip shows which commits were in the leader at this time.
+        ontoSha: onto ?? leaderSha ?? entry.baseSha,
+        kind: 'rebase',
+        ...(onto ? { observed: true } : {}),
+      }
+      : undefined;
+    entry.rebase = { originalSha, onto, ...(baseSha ? { baseSha } : {}), ...(evidence ? { evidence } : {}) };
   }
 
   function isAncestor(ancestor: string, descendant: string): boolean {
@@ -1718,10 +1743,9 @@ export async function startMergeOrchestrator(
             entry, mergeBaseEvidence, mergePublicationUndone, mergePublished, mergePublicationUnknown, mergeCommitted,
           );
         }
-        if (config.instanceId && isCurrentWorker(entry)
-            && (bases.get(entry.workerName) !== entry.baseSha
-              || retired.get(entry.workerName) !== entry.retiredBase)) {
-          persistState();
+        if (config.instanceId && isCurrentWorker(entry)) {
+          const { baseSha, retiredBase } = durableBase(entry);
+          if (bases.get(entry.workerName) !== baseSha || retired.get(entry.workerName) !== retiredBase) persistState();
         }
       }
     });
