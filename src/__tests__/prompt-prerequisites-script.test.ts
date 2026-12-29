@@ -360,6 +360,21 @@ describe('prompt prerequisites on the plugin hooks', () => {
       expect(stateJson(stateOf(sb) as string)).toEqual(before);
     });
 
+    it('records the read under the skeleton path when the skeleton file is gone', () => {
+      const sb = sandbox(ENABLED);
+      writeFileSync(join(sb.project, 'src', 'big.ts'), bigSource());
+      submit(sb, PROMPT);
+      const first = preTool(sb, 'Read', { file_path: 'src/big.ts' }, SKELETON);
+      const skeletonPath = String(first.hookSpecificOutput?.updatedInput?.file_path);
+      const statePath = stateOf(sb) as string;
+      const state = stateJson(statePath);
+      writeFileSync(statePath, JSON.stringify({ ...state, required_file_paths: [...state.required_file_paths, skeletonPath] }));
+      expect(existsSync(skeletonPath)).toBe(true);
+      rmSync(skeletonPath);
+      postTool(sb, 'Read', { file_path: skeletonPath }, SKELETON);
+      expect(stateJson(statePath).completed_file_paths).toEqual([skeletonPath]);
+    });
+
     it('leaves the required file open when the skeleton header is invalid', () => {
       const sb = sandbox(ENABLED);
       writeFileSync(join(sb.project, 'src', 'big.ts'), bigSource());

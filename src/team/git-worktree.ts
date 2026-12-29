@@ -406,16 +406,19 @@ export function installWorktreeRootAgents(
   ensureDirWithMode(getWorkerStateDir(repoRoot, teamName, workerName));
 
   const previous = readRootAgentsBackup(repoRoot, teamName, workerName);
+  const linkTarget = lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()
+    ? readlinkSync(agentsPath)
+    : undefined;
   const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
-  if (previous && currentContent !== undefined && currentContent !== previous.installedContent) {
+  // A link moved off its original target is a change, even when the new target is missing.
+  const relinked = linkTarget !== undefined && linkTarget !== previous?.originalLink;
+  if (previous && (relinked || (currentContent !== undefined && currentContent !== previous.installedContent))) {
     const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
     (error as Error & { code?: string }).code = 'agents_dirty';
     throw error;
   }
 
-  const originalLink = !previous && lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()
-    ? readlinkSync(agentsPath)
-    : undefined;
+  const originalLink = previous ? undefined : linkTarget;
   const backup: WorktreeRootAgentsBackup = previous
     ? { ...previous, worktreePath, installedContent: overlayContent, installedAt: new Date().toISOString() }
     : {
@@ -904,6 +907,11 @@ export function advanceWorkerWorktreeToBase(
   if (isWorktreeDirtyExcept(wtPath, backup ? ['AGENTS.md'] : []).dirty) fail(`worktree of ${workerName} has uncommitted changes`);
   if (backup) {
     const agentsPath = join(wtPath, 'AGENTS.md');
+    const agentsStat = lstatSync(agentsPath, { throwIfNoEntry: false });
+    // A link is read through, so a link to a file with the same text would pass the content check: only the link saved at install counts.
+    if (agentsStat?.isSymbolicLink() && readlinkSync(agentsPath) !== backup.originalLink) {
+      fail(`agents_dirty: ${workerName} replaced the managed root AGENTS.md with a link`);
+    }
     let current = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
     // A missing overlay of a worktree that had no AGENTS.md of its own is what a stopped install leaves behind: it is
     // installed again from the saved copy. When that fails, the error names the saved copy and what to do with it.
@@ -985,6 +993,13 @@ export function checkWorkerWorktreeRemovalSafety(
   let ignoreRootAgents = false;
   if (backup) {
     const agentsPath = join(wtPath, 'AGENTS.md');
+    // A link is judged by its own target before validateResolvedPath, which would follow it and reject a target outside the worktree.
+    const agentsStat = lstatSync(agentsPath, { throwIfNoEntry: false });
+    if (agentsStat?.isSymbolicLink() && readlinkSync(agentsPath) !== backup.originalLink) {
+      const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
+      (error as Error & { code?: string }).code = 'agents_dirty';
+      throw error;
+    }
     validateResolvedPath(agentsPath, wtPath);
     const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
     const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? '');
