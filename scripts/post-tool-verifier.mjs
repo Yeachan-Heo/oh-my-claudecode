@@ -336,15 +336,22 @@ function updateStats(toolName, sessionId, projectRoot) {
 
 // Repeated successful-tool reminders are guidance for the first call, not once per call: a long session would add the same
 // text on every Read/Edit. Record the first emission per session, in the session stats already read on every tool call.
-function claimAdvisory(sessionId, key) {
+// A subagent has the session_id of its main session, so its key carries the agent_id: each of them is shown the reminder once.
+const ADVISORY_MAX_KEYS = 200;
+function claimAdvisory(sessionId, key, agentId = '') {
   if (!key) return true;
+  const slot = typeof agentId === 'string' && agentId !== '' ? `${agentId}:${key}` : key;
   try {
     const stats = loadStats();
     const session = stats.sessions[sessionId];
     if (!isRecord(session)) return true;
     const emitted = isRecord(session.advisory_emitted) ? plainMap(session.advisory_emitted) : Object.create(null);
-    if (Object.hasOwn(emitted, key)) return false;
-    session.advisory_emitted = { ...emitted, [key]: Math.floor(Date.now() / 1000) };
+    if (Object.hasOwn(emitted, slot)) return false;
+    // The oldest keys (smallest time) drop out. The stable sort keeps the new key last among keys of the same second.
+    const kept = Object.entries({ ...emitted, [slot]: Math.floor(Date.now() / 1000) })
+      .sort(([, left], [, right]) => left - right)
+      .slice(-ADVISORY_MAX_KEYS);
+    session.advisory_emitted = Object.fromEntries(kept);
     saveStats(stats);
     return true;
   } catch {
@@ -2480,7 +2487,7 @@ async function main() {
       structuredWriteFailure,
       toolInput,
     });
-    const advisoryMessage = generated.advisoryKey && !claimAdvisory(sessionId, generated.advisoryKey)
+    const advisoryMessage = generated.advisoryKey && !claimAdvisory(sessionId, generated.advisoryKey, data.agent_id || data.agentId || '')
       ? ''
       : generated.message;
     const baseMessage = combineMessages(

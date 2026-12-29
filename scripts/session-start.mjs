@@ -2517,6 +2517,32 @@ function exitIfHandoverAbandoned() {
   if (handoverAbandoned) process.stdout.write('', () => process.exit(0));
 }
 
+// The advisories the PostToolUse verifier showed once per session (post-tool-verifier.mjs, advisory_emitted in its session stats) are
+// shown again after a compact or clear, since the host dropped the text they were in. Only this session's record is removed; the other
+// fields and sessions stay as they are. A missing, unreadable or unwritten file leaves the session start as it is.
+function clearSessionAdvisories(statsFile, sessionId) {
+  try {
+    if (!existsSync(statsFile)) return;
+    const stats = JSON.parse(readFileSync(statsFile, 'utf-8'));
+    const sessions = stats?.sessions;
+    if (typeof sessions !== 'object' || sessions === null || Array.isArray(sessions)) return;
+    if (!Object.hasOwn(sessions, sessionId)) return;
+    const session = sessions[sessionId];
+    if (typeof session !== 'object' || session === null || Array.isArray(session) || !Object.hasOwn(session, 'advisory_emitted')) return;
+    delete session.advisory_emitted;
+    // Same write as saveStats in post-tool-verifier.mjs: a temporary file, then rename.
+    const tmpFile = `${statsFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+    try {
+      writeFileSync(tmpFile, JSON.stringify(stats, null, 2));
+      renameSync(tmpFile, statsFile);
+    } catch {
+      try { unlinkSync(tmpFile); } catch {}
+    }
+  } catch {
+    // never breaks the session start
+  }
+}
+
 async function main() {
   // The runner kills the hook at its inner budget (SESSION_START_INNER_MS), not at the hooks.json limit, so the deadline follows it.
   const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
@@ -2549,6 +2575,9 @@ async function main() {
       } catch {
         // never breaks the hook
       }
+    }
+    if ((data.source === 'compact' || data.source === 'clear') && deltaSessionId) {
+      clearSessionAdvisories(join(configDir, '.session-stats.json'), deltaSessionId);
     }
     const directory = validateCwd(rawDirectory);
     // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the

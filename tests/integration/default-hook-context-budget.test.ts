@@ -19,6 +19,10 @@ const VERIFIER_ARGS = (HOOKS.PostToolUse ?? [])
   .flatMap(group => group.hooks)
   .find(hook => hook.command === 'node' && (hook.args ?? []).some(arg => arg.endsWith('post-tool-verifier.mjs')))?.args ?? [];
 
+const SESSION_START_ARGS = (HOOKS.SessionStart ?? [])
+  .flatMap(group => group.hooks)
+  .find(hook => hook.command === 'node' && (hook.args ?? []).some(arg => arg.endsWith('session-start.mjs')))?.args ?? [];
+
 const TEMP_DIRS: string[] = [];
 afterAll(() => {
   for (const dir of TEMP_DIRS) rmSync(dir, { recursive: true, force: true });
@@ -37,7 +41,7 @@ function tempDir(prefix: string): string {
   return dir;
 }
 
-function makeProject(): string {
+function makeProject(git = true): string {
   const root = tempDir('omc-hook-budget-');
   mkdirSync(join(root, 'src'), { recursive: true });
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', scripts: { test: 'node --test' } }));
@@ -45,7 +49,7 @@ function makeProject(): string {
   writeFileSync(join(root, 'AGENTS.md'), '# Agent notes\n\nWork in small patches and run the tests after each change.\n');
   writeFileSync(join(root, 'src', 'app.js'), 'export function add(a, b) {\n  return a + b;\n}\n');
   writeFileSync(join(root, 'src', 'app.test.js'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './app.js';\ntest('add', () => assert.equal(add(1, 2), 3));\n");
-  execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'pipe' });
+  if (git) execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'pipe' });
   return root;
 }
 
@@ -117,6 +121,7 @@ function runPostToolVerifier(
   toolName: string,
   toolInput: Record<string, unknown>,
   toolResponse: unknown,
+  agentId = '',
 ): string {
   if (VERIFIER_ARGS.length === 0) throw new Error('post-tool-verifier.mjs is not registered in hooks.json');
   const args = VERIFIER_ARGS.map(arg => arg.replaceAll('${CLAUDE_PLUGIN_ROOT}', REPO_ROOT));
@@ -132,6 +137,7 @@ function runPostToolVerifier(
       tool_input: toolInput,
       tool_response: toolResponse,
       tool_use_id: `toolu_budget_${verifierRunSequence++}`,
+      ...(agentId ? { agent_id: agentId } : {}),
     }),
     encoding: 'utf-8',
     timeout: 30_000,
@@ -140,6 +146,42 @@ function runPostToolVerifier(
     throw new Error(`PostToolUse post-tool-verifier.mjs exited ${result.status}: ${result.stderr}`);
   }
   return modelFacingText(String(result.stdout ?? ''));
+}
+
+/** Runs only the default SessionStart hook, as a compact, clear or resume start of the session. */
+function runSessionStart(home: string, project: string, sessionId: string, source: string): void {
+  if (SESSION_START_ARGS.length === 0) throw new Error('session-start.mjs is not registered in hooks.json');
+  const args = SESSION_START_ARGS.map(arg => arg.replaceAll('${CLAUDE_PLUGIN_ROOT}', REPO_ROOT));
+  const result = spawnSync('node', args, {
+    cwd: project,
+    env: hookEnv(home),
+    input: JSON.stringify({
+      session_id: sessionId,
+      transcript_path: join(project, 'session.jsonl'),
+      cwd: project,
+      hook_event_name: 'SessionStart',
+      source,
+      model: 'claude-sonnet-4-5',
+    }),
+    encoding: 'utf-8',
+    timeout: 60_000,
+  });
+  if (result.status !== 0) {
+    throw new Error(`SessionStart session-start.mjs exited ${result.status}: ${result.stderr}`);
+  }
+}
+
+function editFixture(project: string, newString: string) {
+  const filePath = join(project, 'src', 'app.js');
+  const oldString = 'return a + b;';
+  return {
+    input: { file_path: filePath, old_string: oldString, new_string: newString },
+    response: { filePath, oldString, newString, originalFile: readFileSync(filePath, 'utf-8'), structuredPatch: [], userModified: false },
+  };
+}
+
+function readSessionStats(home: string): { sessions: Record<string, Record<string, any>> } {
+  return JSON.parse(readFileSync(join(home, '.claude', '.session-stats.json'), 'utf-8')) as { sessions: Record<string, Record<string, any>> };
 }
 
 function replay(calls: HookCall[], event: string, input: Record<string, unknown>, home: string, toolName?: string): void {
@@ -349,5 +391,120 @@ describe('default hook context budget', () => {
     // The dynamic answer cleared its advisory key, so the repeatable background advisory is still unclaimed.
     const laterBackground = [post('Agent', agentInput, 'Async agent launched'), post('Agent', agentInput, 'Async agent launched')];
     expect(laterBackground.filter(text => text.includes('Background task launched.')).length).toBe(1);
+  }, 30_000);
+
+  it('shows the edit advisory again after a compact start of its session in a repo', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-compact-repo';
+    const edit = editFixture(project, 'return a + b; // compact repo');
+    const post = () => runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response);
+
+    expect(post()).toContain('Code modified.');
+    expect(post()).not.toContain('Code modified.');
+    runSessionStart(home, project, sessionId, 'compact');
+    expect(post()).toContain('Code modified.');
+  }, 60_000);
+
+  it('shows the edit advisory again after a compact start of its session outside a git repo', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject(false);
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-compact-norepo';
+    const edit = editFixture(project, 'return a + b; // compact no repo');
+    const post = () => runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response);
+
+    expect(post()).toContain('Code modified.');
+    expect(post()).not.toContain('Code modified.');
+    runSessionStart(home, project, sessionId, 'compact');
+    expect(post()).toContain('Code modified.');
+  }, 60_000);
+
+  it('keeps the edit advisory suppressed after a resume start', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-resume';
+    const edit = editFixture(project, 'return a + b; // resume');
+    const post = () => runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response);
+
+    expect(post()).toContain('Code modified.');
+    expect(post()).not.toContain('Code modified.');
+    runSessionStart(home, project, sessionId, 'resume');
+    expect(post()).not.toContain('Code modified.');
+  }, 60_000);
+
+  it('clears the advisory record of only the compacted session and leaves its tool counts and the other session as they were', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionA = 'hook-budget-two-a';
+    const sessionB = 'hook-budget-two-b';
+    const edit = editFixture(project, 'return a + b; // two sessions');
+    const post = (sessionId: string) => runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response);
+
+    expect(post(sessionA)).toContain('Code modified.');
+    expect(post(sessionB)).toContain('Code modified.');
+    const before = readSessionStats(home).sessions;
+    runSessionStart(home, project, sessionB, 'compact');
+    const after = readSessionStats(home).sessions;
+
+    expect(after[sessionA]).toEqual(before[sessionA]);
+    expect(after[sessionB].tool_counts).toEqual(before[sessionB].tool_counts);
+    expect(after[sessionB]).not.toHaveProperty('advisory_emitted');
+    expect(post(sessionA)).not.toContain('Code modified.');
+    expect(post(sessionB)).toContain('Code modified.');
+  }, 60_000);
+
+  it('shows the edit advisory once to the main session and once to each subagent of the same session', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-subagents';
+    const edit = editFixture(project, 'return a + b; // subagents');
+    const post = (agentId = '') => runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response, agentId);
+
+    expect(post()).toContain('Code modified.');
+    expect(post()).not.toContain('Code modified.');
+    expect(post('agent-a')).toContain('Code modified.');
+    expect(post('agent-a')).not.toContain('Code modified.');
+    expect(post('agent-b')).toContain('Code modified.');
+    expect(post('agent-b')).not.toContain('Code modified.');
+    expect(post()).not.toContain('Code modified.');
+    expect(Object.keys(readSessionStats(home).sessions[sessionId].advisory_emitted).sort())
+      .toEqual(['agent-a:edit-verify', 'agent-b:edit-verify', 'edit-verify']);
+  }, 60_000);
+
+  it('keeps at most 200 advisory keys per session and drops the oldest', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-advisory-cap';
+    const emitted: Record<string, number> = {};
+    for (let i = 0; i < 200; i += 1) emitted[`agent-${i}:edit-verify`] = 1_000 + i;
+    writeFileSync(join(home, '.claude', '.session-stats.json'), JSON.stringify({
+      sessions: { [sessionId]: { tool_counts: {}, last_tool: '', total_calls: 0, started_at: 1, advisory_emitted: emitted } },
+    }));
+    const edit = editFixture(project, 'return a + b; // cap');
+
+    expect(runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response, 'agent-new')).toContain('Code modified.');
+    const kept = readSessionStats(home).sessions[sessionId].advisory_emitted as Record<string, number>;
+    expect(Object.keys(kept)).toHaveLength(200);
+    expect(kept).not.toHaveProperty('agent-0:edit-verify');
+    expect(kept).toHaveProperty('agent-1:edit-verify');
+    expect(kept).toHaveProperty('agent-new:edit-verify');
   }, 30_000);
 });
