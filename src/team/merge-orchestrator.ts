@@ -1007,7 +1007,7 @@ const SHELL_EXPANSION = `\\$(?:(${SHELL_VARIABLE})|\\{(${SHELL_BRACED_VARIABLE})
  * No real path starts here, so the value stays distinct from a literal absolute path through assignments, exports,
  * arguments and later `cd`. It is decoded before any file lookup or Git call.
  */
-const LEADER_DIRECTORY_MARKER = 'gjc_leader_directory_root';
+const LEADER_DIRECTORY_MARKER = 'omc_leader_directory_root';
 const LEADER_DIRECTORY_ROOT = `/__${LEADER_DIRECTORY_MARKER}__`;
 
 function containsLeaderDirectoryMarker(value: string): boolean {
