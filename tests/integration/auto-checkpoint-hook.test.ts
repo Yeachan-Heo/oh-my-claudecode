@@ -579,18 +579,21 @@ exec '${realGit}' "$@"
       writeFileSync(join(other, 'a.txt'), 'other work\n');
       const count = (repo: string) => listCheckpoints(repo).filter((entry) => entry.label.startsWith('work ')).length;
 
-      // The session's repository fails and is paused; a program in another repository still saves its own point.
-      expect(await saveWork({ ...call, timeoutMs: 0 })).toContain(WORK_POINT_FAILED_NOTICE);
+      // The program's repository uses up the whole time limit and fails, so it is paused. The session's repository is not paused by that.
+      expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: other }, timeoutMs: 0 })).toContain(WORK_POINT_FAILED_NOTICE);
+      expect(await saveWork(call)).toBeUndefined();
+      expect([count(dir), count(other)]).toEqual([1, 0]);
+      // The paused repository gets no point until its pause ends.
       expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: other } })).toBeUndefined();
-      expect([count(dir), count(other)]).toEqual([0, 1]);
+      expect(count(other)).toBe(0);
 
       // A filter in the program's repository does not take the point of the session's repository.
       writeFileSync(join(other, 'a.txt'), 'more other work\n');
       const inThird = { ...call, cwd: other, toolName: 'mcp__t__acp_run', input: { cwd: third } };
       expect(await saveWork(inThird)).toBe(AUTO_CHECKPOINT_FILTER_NOTICE);
-      expect([count(third), count(other)]).toEqual([0, 2]);
+      expect([count(third), count(other)]).toEqual([0, 1]);
       expect(await saveWork(inThird)).toBeUndefined();
-      expect([count(third), count(other)]).toEqual([0, 2]);
+      expect([count(third), count(other)]).toEqual([0, 1]);
     });
 
     it('saves the session repository when the program runs outside git, where automatic points are off', async () => {

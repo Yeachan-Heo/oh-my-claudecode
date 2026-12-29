@@ -269,7 +269,7 @@ function workDirectories(tool, input, cwd) {
  * The work point of one directory of a program call. The state of its repository (pausedUntil, filterNotified) is in `states` and is written
  * at once, so a change here never drops the change of another directory. Returns the notice for the user, if any.
  */
-async function workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline }) {
+async function workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause }) {
   const repository = gitRoot(directory) ?? directory;
   const state = states[repository] ?? {};
   const remember = (change) => {
@@ -287,7 +287,7 @@ async function workPointIn(directory, { sessionId, tool, agentId, states, path, 
     checkpoint.recordWorkPoint(directory, `work ${sessionId}/${agentLabel(agentId)}: before ${tool}`, { shadowFallback: true, timeoutMs: deadline - Date.now() });
     return undefined;
   } catch (error) {
-    remember({ pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
+    if (mayPause) remember({ pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
     return `${WORK_POINT_FAILED_NOTICE} ${String(error?.message ?? error).split('\n')[0].slice(0, 300)}`;
   }
 }
@@ -317,9 +317,14 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
     const checkpoint = await loadCheckpoints();
     const deadline = Date.now() + timeoutMs;
     let notice;
-    for (const directory of directories) {
+    for (const [index, directory] of directories.entries()) {
+      const left = deadline - Date.now();
+      // The first directory may have taken the whole time limit. Then the second gets no attempt, and a failure with little time left
+      // is not its own: the first one already told the user, and the second sets no pause.
+      if (index > 0 && left <= 0) break;
+      const mayPause = index === 0 || left > timeoutMs / 2;
       // Every directory gets its point; the user hears only the first notice of the call.
-      const found = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline });
+      const found = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause });
       notice ??= found;
     }
     return notice;
