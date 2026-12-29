@@ -442,6 +442,9 @@ jobs:
       - name: Generate repo map refresh bundle
         run: node scripts/build-repo-map-refresh.mjs
 
+      - name: Generate Firefox hub bundle
+        run: node scripts/build-firefox-hub.mjs
+
       - name: Verify committed plugin shipping surface
         run: npm run plugin:shipping:verify
 
@@ -830,6 +833,9 @@ jobs:
 
       - name: Generate repo map refresh bundle
         run: node scripts/build-repo-map-refresh.mjs
+
+      - name: Generate Firefox hub bundle
+        run: node scripts/build-firefox-hub.mjs
 
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify
