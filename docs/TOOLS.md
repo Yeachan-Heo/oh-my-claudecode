@@ -1880,6 +1880,22 @@ With `OMC_GEOIP_DB` set, the tool reads that MMDB file as it is: it is never dow
 
 The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when you show results.
 
+#### Alternative database: IP2Location LITE DB11
+
+The IP2Location LITE DB11 database is a city-level MMDB file that covers IPv4 and IPv6 and uses the same field names as other MaxMind-format city databases. It is published as a ZIP archive, and `ip_lookup` reads plain or gzip MMDB files but not ZIP archives, so download and extract it first, then point `OMC_GEOIP_DB` at the extracted file:
+
+```bash
+curl -LO https://download.ip2location.com/lite/ip2location/db11/IP2LOCATION-LITE-DB11.MMDB.ZIP
+unzip IP2LOCATION-LITE-DB11.MMDB.ZIP
+export OMC_GEOIP_DB="$PWD/IP2LOCATION-LITE-DB11.MMDB"
+export OMC_GEOIP_ATTRIBUTION_TEXT="oh-my-claudecode uses the IP2Location LITE database for IP geolocation"
+export OMC_GEOIP_ATTRIBUTION_URL="https://www.ip2location.com"
+```
+
+The download needs no account. Registering at https://www.ip2location.com/register?id=lite is recommended but optional. Do not set `OMC_GEOIP_DB_URL` to the ZIP URL, because the download is rejected as not an MMDB file. A file set with `OMC_GEOIP_DB` is never refreshed, so download it again when you want a newer release. IP2Location LITE DB11 is updated on the 1st and 15th of each month.
+
+The IP2Location LITE data is licensed under CC BY-SA 4.0. Keep the attribution when you show results.
+
 ## X
 
 Reads an X (Twitter) page through the hosted `x_search` tool of xAI. It is registered only when the `x` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs an xAI API key: without one, each call returns an error that names `OMC_X_API_KEY`. The tool sends the URL to xAI, so it is refused under `OMC_SECURITY=strict` and whenever `disableExternalLLM` is set.
