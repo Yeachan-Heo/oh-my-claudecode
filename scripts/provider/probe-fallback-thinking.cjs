@@ -5,7 +5,7 @@
 // providers whether they take such a history. It calls the named profile and its fallbackProfile directly, not through the gateway.
 //
 // Usage: node scripts/provider/probe-fallback-thinking.cjs --profile NAME [--yes] [--limit N] [--help]
-//   Without --yes it prints the planned calls and the hosts, reads no key and sends nothing.
+//   Without --yes it prints the planned calls, the hosts and the thinking field of each call, reads no key and sends nothing.
 //   With --yes it sends the calls in order, prints the usage of each one, and then one verdict per direction:
 //     accepted      the replay (history with the thinking block) is answered 2xx and so is the control
 //     refused       the replay is answered 400 or 422 with error type invalid_request_error, and the control is answered 2xx
@@ -26,13 +26,18 @@ const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 hardenWindowsExeSearch();
 
 const TIER = 'sonnet';
-// The thinking budget is the smallest the API takes; max_tokens must be above it, so every call stays small.
-const THINKING = Object.freeze({ type: 'enabled', budget_tokens: 1024 });
+// The budget is the smallest the API takes; max_tokens must be above it, so every call stays small.
+const BUDGET_THINKING = Object.freeze({ type: 'enabled', budget_tokens: 1024 });
+const ADAPTIVE_THINKING = Object.freeze({ type: 'adaptive' });
+// Claude Opus 4.5 and Haiku 4.5 answer adaptive thinking with 400 and take only the budget form. Every other model takes adaptive thinking
+// (docs: Thinking configuration, "Thinking types by model").
+const BUDGET_ONLY_MODEL = /claude-(?:opus|haiku)-4-5(?:-|$)/;
 const MAX_TOKENS = 1280;
 const MAX_CALLS = 6;
 const CALL_TIMEOUT_MS = 120000;
 const ANTHROPIC_VERSION = '2023-06-01';
-const QUESTION = 'Name one prime number.';
+// A multistep question: a one-fact question can get no thinking block at all under adaptive thinking.
+const QUESTION = 'A $120 jacket is 25% off, and I have a $15 coupon. Sales tax is 8%. Which should the store apply first for the lowest total, and what do I pay?';
 const FOLLOW_UP = 'Reply with the word OK.';
 const DIRECTIONS = Object.freeze([
   Object.freeze({ from: 'main', to: 'fallback' }),
@@ -52,8 +57,9 @@ const HELP = [
   '',
   'Sends to the main profile NAME and to its accountPool.fallbackProfile, to see whether each takes a history with a thinking block',
   'from the other one.',
-  'Without --yes: prints the planned calls and the two hosts; reads no key; sends nothing.',
+  'Without --yes: prints the planned calls, the two hosts and the thinking field of each call; reads no key; sends nothing.',
   'With --yes: sends at most six calls (--limit N, 1 to 6, default 6), prints the usage of each, then accepted, refused or inconclusive per direction.',
+  'The verdict covers a history without a tool loop (no tool_use or tool_result block); it does not show that a session switched in the middle of a tool loop takes thinking blocks.',
   'Key: the first account of each profile is used (readKey reads the first account; there is no --account option).',
 ].join('\n');
 
@@ -115,11 +121,18 @@ const host = (profile) => new URL(profile.baseUrl).host;
 const isSignedThinking = (block) => isPlain(block)
   && ((block.type === 'thinking' && typeof block.signature === 'string' && block.signature !== '')
     || (block.type === 'redacted_thinking' && typeof block.data === 'string' && block.data !== ''));
+const isThinkingBlock = (block) => isPlain(block) && THINKING_TYPES.includes(block.type);
+
+// The thinking field of a call: the profile's own extraBody.thinking when it has one, else the form that the model takes.
+function thinkingOf(profile, model) {
+  if (isPlain(profile.extraBody) && profile.extraBody.thinking !== undefined) return profile.extraBody.thinking;
+  return BUDGET_ONLY_MODEL.test(model) ? BUDGET_THINKING : ADAPTIVE_THINKING;
+}
 
 // The same history with every thinking block removed: the control differs from the replay by those blocks only.
 function withoutThinking(messages) {
   return messages.map((message) => (Array.isArray(message.content)
-    ? { ...message, content: message.content.filter((block) => !(isPlain(block) && THINKING_TYPES.includes(block.type))) }
+    ? { ...message, content: message.content.filter((block) => !isThinkingBlock(block)) }
     : message));
 }
 
@@ -155,7 +168,7 @@ async function send(out, label, side, model, messages, budget) {
     ...(profile.extraHeaders ?? {}),
     ...(key ? { authorization: `Bearer ${key}` } : {}),
   };
-  const payload = { ...(profile.extraBody ?? {}), model, max_tokens: MAX_TOKENS, thinking: THINKING, messages, stream: false };
+  const payload = { ...(profile.extraBody ?? {}), model, max_tokens: MAX_TOKENS, thinking: thinkingOf(profile, model), messages, stream: false };
   let response;
   let text;
   try {
@@ -187,6 +200,18 @@ async function send(out, label, side, model, messages, budget) {
   return { ok: true, content: json.content };
 }
 
+// The plan line of a direction: the model and the thinking field of each call. Reads no key and sends nothing.
+function planLine(dir, pair) {
+  const profiles = { main: pair.main, fallback: pair.fallback };
+  const label = `${dir.from} -> ${dir.to}`;
+  const source = profiles[dir.from];
+  const target = profiles[dir.to];
+  const sourceModel = source.models[TIER].id;
+  const targetModel = mapModel(source, target, sourceModel);
+  if (targetModel === null) return `${label}: no calls (the ${TIER} model has no single id in ${target.name})`;
+  return `${label}: answer ${sourceModel} with thinking ${JSON.stringify(thinkingOf(source, sourceModel))}; replay and control ${targetModel} with thinking ${JSON.stringify(thinkingOf(target, targetModel))}`;
+}
+
 // Runs one direction and returns its verdict line.
 async function probeDirection(out, dir, sides, budget) {
   const label = `${dir.from} -> ${dir.to}`;
@@ -199,7 +224,8 @@ async function probeDirection(out, dir, sides, budget) {
   const question = { role: 'user', content: QUESTION };
   const first = await send(out, `${label}, thinking answer`, source, sourceModel, [question], budget);
   if (!first.ok) return `${label}: inconclusive (no answer with a thinking block: ${first.error})`;
-  if (!first.content.some(isSignedThinking)) return `${label}: inconclusive (the answer has no signed thinking block)`;
+  if (!first.content.some(isThinkingBlock)) return `${label}: inconclusive (the first answer has no thinking block: nothing to replay)`;
+  if (!first.content.some(isSignedThinking)) return `${label}: inconclusive (the first answer's thinking block has no signature)`;
 
   const history = [question, { role: 'assistant', content: first.content }, { role: 'user', content: FOLLOW_UP }];
   const replay = await send(out, `${label}, replay`, target, targetModel, history, budget);
@@ -232,6 +258,7 @@ async function main(argv, env = process.env, out = (line) => console.log(line), 
   const planned = Math.min(args.limit, MAX_CALLS);
   out(`main profile ${pair.main.name} at ${host(pair.main)}; fallback profile ${pair.fallback.name} at ${host(pair.fallback)}`);
   out(`${planned} calls at most: per direction a thinking answer, a replay of its history to the other profile, and a control without the thinking blocks`);
+  for (const dir of DIRECTIONS) out(planLine(dir, pair));
   if (!args.yes) {
     out('nothing sent; run again with --yes to send them');
     return 0;

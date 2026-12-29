@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { once } from 'events';
 import { randomUUID } from 'crypto';
 import { tmpdir } from 'os';
@@ -12,6 +12,11 @@ import { processStartIdentity } from '../../scripts/lib/state-lock.mjs';
 
 // This file runs on Windows too (test-windows in ci.yml): only the seat tests need a POSIX shell.
 const children: ChildProcess[] = [];
+
+// The PID namespace this process registers in, as scripts/lib/owned-processes.mjs reads it (null where there is none).
+const CURRENT_NAMESPACE = process.platform === 'linux' ? readlinkSync('/proc/self/ns/pid') : null;
+
+const daysAgo = (days: number): string => new Date(Date.now() - days * 86_400_000).toISOString();
 
 // True when /proc shows the pid as a zombie (ended, not reaped).
 function isZombie(pid: number): boolean {
@@ -45,7 +50,7 @@ describe('owned process registry', () => {
   function writeRecord(record: Record<string, unknown>): string {
     mkdirSync(registryDir(), { recursive: true });
     const name = `${randomUUID()}.json`;
-    writeFileSync(join(registryDir(), name), JSON.stringify({ version: 1, createdAt: new Date().toISOString(), group: false, kind: 'test', ...record }));
+    writeFileSync(join(registryDir(), name), JSON.stringify({ version: 1, createdAt: new Date().toISOString(), group: false, kind: 'test', pidNamespace: CURRENT_NAMESPACE, ...record }));
     return name;
   }
 
@@ -239,6 +244,50 @@ describe('owned process registry', () => {
     expect(registerOwned({ pid: next.pid as number, kind: 'test', group: false })).not.toBeNull();
     expect(existsSync(join(registryDir(), name))).toBe(true);
     expect(listOwned().processes.find((p: { id: string }) => p.id === name.slice(0, -'.json'.length))).toMatchObject({ state: 'unknown' });
+  });
+
+  it('removes a record of another pid namespace older than 30 days at the next registration, and ends no process', async () => {
+    const old = sleeper();
+    const name = writeRecord({ pid: old.pid, pidNamespace: 'pid:[0]', processStart: null, parentPid: process.pid, parentStart: processStartIdentity(process.pid), createdAt: daysAgo(31) });
+
+    const next = sleeper();
+    expect(registerOwned({ pid: next.pid as number, kind: 'test', group: false })).not.toBeNull();
+    expect(existsSync(join(registryDir(), name))).toBe(false);
+    expect(old.exitCode).toBeNull();
+    expect(old.signalCode).toBeNull();
+  });
+
+  it('keeps a record written before the namespace field while it is younger than 30 days, and removes it once older', async () => {
+    const young = writeRecord({ pid: await deadPid(), pidNamespace: undefined, processStart: null, parentPid: process.pid, parentStart: processStartIdentity(process.pid) });
+    const old = writeRecord({ pid: await deadPid(), pidNamespace: undefined, processStart: null, parentPid: process.pid, parentStart: processStartIdentity(process.pid), createdAt: daysAgo(31) });
+
+    const next = sleeper();
+    expect(registerOwned({ pid: next.pid as number, kind: 'test', group: false })).not.toBeNull();
+    expect(existsSync(join(registryDir(), young))).toBe(true);
+    expect(existsSync(join(registryDir(), old))).toBe(false);
+    expect(listOwned().processes.find((p: { id: string }) => p.id === young.slice(0, -'.json'.length))).toMatchObject({ state: 'unknown' });
+  });
+
+  it('judges an old record of another namespace without a valid createdAt by its file time', async () => {
+    const shape = { pidNamespace: 'pid:[0]', createdAt: 'not a date', processStart: null, parentPid: process.pid, parentStart: processStartIdentity(process.pid) };
+    const stale = writeRecord({ pid: await deadPid(), ...shape });
+    utimesSync(join(registryDir(), stale), new Date(daysAgo(31)), new Date(daysAgo(31)));
+    const fresh = writeRecord({ pid: await deadPid(), ...shape });
+
+    const next = sleeper();
+    expect(registerOwned({ pid: next.pid as number, kind: 'test', group: false })).not.toBeNull();
+    expect(existsSync(join(registryDir(), stale))).toBe(false);
+    expect(existsSync(join(registryDir(), fresh))).toBe(true);
+  });
+
+  it('keeps the record of a live process of this namespace through the next registration, as running', () => {
+    const live = sleeper();
+    expect(registerOwned({ pid: live.pid as number, kind: 'test', group: false })).not.toBeNull();
+
+    const next = sleeper();
+    expect(registerOwned({ pid: next.pid as number, kind: 'test', group: false })).not.toBeNull();
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === live.pid)).toMatchObject({ state: 'running' });
+    expect(live.exitCode).toBeNull();
   });
 
   it('keeps the records of live pids that another process now holds through the next registration, as gone', () => {

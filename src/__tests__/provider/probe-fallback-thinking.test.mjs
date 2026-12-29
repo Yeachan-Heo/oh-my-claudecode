@@ -48,9 +48,10 @@ async function fakeMessages(answers = {}) {
       if (answer !== 200) {
         json = { type: 'error', error: { type: answers.errorType ?? 'invalid_request_error', message: 'upstream text that must not be printed' } };
       } else if (kind === 'source') {
+        const thinking = answers.noThinking ? [] : [{ type: 'thinking', thinking: 'private reasoning', signature: answers.unsigned ? '' : 'SIG-TEST' }];
         json = {
           type: 'message',
-          content: [{ type: 'thinking', thinking: 'private reasoning', signature: answers.unsigned ? '' : 'SIG-TEST' }, { type: 'text', text: '2' }],
+          content: [...thinking, { type: 'text', text: '2' }],
           usage: { input_tokens: 21, output_tokens: 77 },
         };
       } else {
@@ -84,19 +85,21 @@ function profileOf(baseUrl, keyFile, id, stateDir, extra = {}) {
 }
 
 // Runs main() on a profiles file with `main` and its fallback `fallback`, each on its own stand-in. `args` follow --profile main.
-// twoAccounts gives main two accounts (first, then second); without it main has the single placeholder key.
-async function withPair({ mainAnswers = {}, fallbackAnswers = {}, fallbackWireApi, noFallback, twoAccounts, args = [] }, check) {
+// twoAccounts gives main two accounts (first, then second); without it main has the single placeholder key. mainId and fallbackId are
+// the model ids of each profile (all tiers); mainExtra is merged into the main profile.
+async function withPair({ mainAnswers = {}, fallbackAnswers = {}, fallbackWireApi, noFallback, twoAccounts, mainId = 'acme-large', fallbackId = 'acme-large-b', mainExtra = {}, args = [] }, check) {
   const tmp = makeTmp('probe-fallback-thinking-test-');
   const mainServer = await fakeMessages(mainAnswers);
   const fallbackServer = await fakeMessages(fallbackAnswers);
   try {
     const keyFile = fakeKeyFile(tmp.dir);
-    const fallbackProfile = profileOf(fallbackServer.url, keyFile, 'acme-large-b', join(tmp.dir, 'state-fallback'), { accountPool: { enabled: true } });
+    const fallbackProfile = profileOf(fallbackServer.url, keyFile, fallbackId, join(tmp.dir, 'state-fallback'), { accountPool: { enabled: true } });
     if (fallbackWireApi) {
       for (const tier of ['opus', 'sonnet', 'haiku']) fallbackProfile.models[tier] = { ...fallbackProfile.models[tier], wireApi: fallbackWireApi };
     }
-    const mainProfile = profileOf(mainServer.url, keyFile, 'acme-large', join(tmp.dir, 'state-main'), {
+    const mainProfile = profileOf(mainServer.url, keyFile, mainId, join(tmp.dir, 'state-main'), {
       accountPool: noFallback ? { enabled: true } : { enabled: true, fallbackProfile: 'fallback' },
+      ...mainExtra,
     });
     if (twoAccounts) {
       delete mainProfile.apiKey;
@@ -136,6 +139,15 @@ describe('probe-fallback-thinking.cjs', () => {
     });
   });
 
+  it('without --yes the plan names the thinking field of each call, and still sends nothing', async () => {
+    await withPair({ mainId: 'claude-sonnet-5', fallbackId: 'claude-haiku-4-5-20251001' }, ({ code, out, mainServer, fallbackServer }) => {
+      expect(code).toBe(0);
+      expect(out).toContain('main -> fallback: answer claude-sonnet-5 with thinking {"type":"adaptive"}; replay and control claude-haiku-4-5-20251001 with thinking {"type":"enabled","budget_tokens":1024}');
+      expect(out).toContain('fallback -> main: answer claude-haiku-4-5-20251001 with thinking {"type":"enabled","budget_tokens":1024}; replay and control claude-sonnet-5 with thinking {"type":"adaptive"}');
+      expect(sent(mainServer, fallbackServer)).toBe(0);
+    });
+  });
+
   it('with --yes both directions are accepted: six calls, usage of each, and the key is never printed', async () => {
     await withPair({ args: ['--yes'] }, ({ code, out, err, mainServer, fallbackServer }) => {
       expect(code).toBe(0);
@@ -149,13 +161,45 @@ describe('probe-fallback-thinking.cjs', () => {
     });
   });
 
-  it('keeps every call small and sets the thinking budget in each one', async () => {
-    await withPair({ args: ['--yes'] }, ({ mainServer, fallbackServer }) => {
+  it('sends adaptive thinking to a model that takes it and the budget form to a 4.5 model that takes only that, and every call stays small', async () => {
+    await withPair({ mainId: 'claude-sonnet-5', fallbackId: 'claude-haiku-4-5-20251001', args: ['--yes'] }, ({ mainServer, fallbackServer }) => {
+      expect(mainServer.requests.length).toBe(3);
+      expect(fallbackServer.requests.length).toBe(3);
+      for (const request of mainServer.requests) expect(request.body.thinking).toEqual({ type: 'adaptive' });
+      for (const request of fallbackServer.requests) expect(request.body.thinking).toEqual({ type: 'enabled', budget_tokens: 1024 });
       for (const request of [...mainServer.requests, ...fallbackServer.requests]) {
         expect(request.url).toBe('/v1/messages');
         expect(request.body.max_tokens).toBe(1280);
-        expect(request.body.thinking).toEqual({ type: 'enabled', budget_tokens: 1024 });
       }
+    });
+  });
+
+  it('sends the budget form to Opus 4.5 on both sides', async () => {
+    await withPair({ mainId: 'claude-opus-4-5-20251101', fallbackId: 'claude-opus-4-5-20251101', args: ['--yes'] }, ({ out, mainServer, fallbackServer }) => {
+      expect(out).toContain('main -> fallback: accepted (control answered)');
+      for (const request of [...mainServer.requests, ...fallbackServer.requests]) expect(request.body.thinking).toEqual({ type: 'enabled', budget_tokens: 1024 });
+    });
+  });
+
+  it('the thinking field of the profile extraBody wins over the form of its model, and the other extraBody fields still go', async () => {
+    const mainExtra = { extraBody: { thinking: { type: 'adaptive', display: 'summarized' }, top_k: 20 } };
+    await withPair({ mainId: 'claude-opus-4-5-20251101', mainExtra, args: ['--yes'] }, ({ mainServer, fallbackServer }) => {
+      expect(mainServer.requests.length).toBe(3);
+      for (const request of mainServer.requests) {
+        expect(request.body.thinking).toEqual({ type: 'adaptive', display: 'summarized' });
+        expect(request.body.top_k).toBe(20);
+      }
+      for (const request of fallbackServer.requests) expect(request.body.thinking).toEqual({ type: 'adaptive' });
+    });
+  });
+
+  it('a limit of one sends exactly one call, and the calls after it are not sent', async () => {
+    await withPair({ args: ['--limit', '1', '--yes'] }, ({ code, out, mainServer, fallbackServer }) => {
+      expect(code).toBe(0);
+      expect(mainServer.requests.length).toBe(1);
+      expect(sent(mainServer, fallbackServer)).toBe(1);
+      expect(out).toContain('main -> fallback: inconclusive (control: not sent: --limit reached; replay: not sent: --limit reached)');
+      expect(out).toContain('fallback -> main: inconclusive (no answer with a thinking block: not sent: --limit reached)');
     });
   });
 
@@ -240,10 +284,18 @@ describe('probe-fallback-thinking.cjs', () => {
     });
   });
 
-  it('an answer without a signed thinking block is inconclusive, and no replay is sent for it', async () => {
+  it('an answer without a thinking block says so, and no replay is sent for it', async () => {
+    await withPair({ ...bothSides({ noThinking: true }), args: ['--yes'] }, ({ out, mainServer, fallbackServer }) => {
+      expect(out).toContain('main -> fallback: inconclusive (the first answer has no thinking block: nothing to replay)');
+      expect(out).toContain('fallback -> main: inconclusive (the first answer has no thinking block: nothing to replay)');
+      expect(sent(mainServer, fallbackServer)).toBe(2);
+    });
+  });
+
+  it('an answer whose thinking block has no signature is inconclusive, and no replay is sent for it', async () => {
     await withPair({ mainAnswers: { unsigned: true }, fallbackAnswers: { unsigned: true }, args: ['--yes'] }, ({ out, mainServer, fallbackServer }) => {
-      expect(out).toContain('main -> fallback: inconclusive (the answer has no signed thinking block)');
-      expect(out).toContain('fallback -> main: inconclusive (the answer has no signed thinking block)');
+      expect(out).toContain("main -> fallback: inconclusive (the first answer's thinking block has no signature)");
+      expect(out).toContain("fallback -> main: inconclusive (the first answer's thinking block has no signature)");
       expect(sent(mainServer, fallbackServer)).toBe(2);
     });
   });
@@ -283,6 +335,7 @@ describe('probe-fallback-thinking.cjs', () => {
       expect(err).toEqual([]);
       expect(out.join('\n')).toContain('usage: probe-fallback-thinking.cjs');
       expect(out.join('\n')).toContain('the first account of each profile is used');
+      expect(out.join('\n')).toContain('a history without a tool loop (no tool_use or tool_result block)');
     }
   });
 });
