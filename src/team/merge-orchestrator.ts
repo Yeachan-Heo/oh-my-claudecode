@@ -678,6 +678,24 @@ function splitShellText(command: string, readDocuments = true): { command: strin
   return pending.length > 0 ? splitShellText(command, false) : { command: text, documents };
 }
 
+const DIRECTORY_COMMAND = '\\s*(?:pwd(?:\\s+-[LP])?|git\\s+rev-parse\\s+--(?:show-toplevel|(?:absolute-)?git-dir|git-common-dir))\\s*';
+/** `$NAME`, `${NAME}`, or a command substitution that prints the checkout or its Git directory. */
+const SHELL_EXPANSION = `\\$(?:([A-Za-z_][A-Za-z0-9_]*)|\\{([A-Za-z_][A-Za-z0-9_]*)\\}|\\((${DIRECTORY_COMMAND})\\))|\`(${DIRECTORY_COMMAND})\``;
+
+/** The value of a SHELL_EXPANSION match in a command started in `cwd`, as a path relative to it; undefined when unknown. */
+function shellExpansionValue(cwd: string, match: RegExpExecArray, variables: Map<string, string>): string | undefined {
+  const name = match[1] ?? match[2];
+  if (name !== undefined) return variables.get(name);
+  const gitDirectory = /--(?:absolute-git-dir|git-dir|git-common-dir)/.exec(match[3] ?? match[4] ?? '');
+  if (!gitDirectory) return '.';
+  try {
+    const path = safeRealpath(resolve(cwd, gitOutput(cwd, 'rev-parse', gitDirectory[0])));
+    return relative(safeRealpath(cwd), path).split(sep).join('/') || '.';
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Whether a shell command mentions a relative path that exists only in the
  * leader checkout. This is only a yes/no trigger: the command itself is never
@@ -690,8 +708,17 @@ function splitShellText(command: string, readDocuments = true): { command: strin
  * there every path counts. The command string of `sh -c` and of `eval` is read
  * the same way. A here-document is a script for a shell, text for `cat` and
  * for commands that do not read it, and may name files for any other program.
+ * `$PWD`, `$(pwd)`, the directories `git rev-parse` prints and variables the
+ * command itself assigns are expanded first.
  */
-function commandMentionsLeaderPath(cwd: string, commandText: string, incomingTree?: string, outputIsShown = true): boolean {
+function commandMentionsLeaderPath(
+  cwd: string,
+  commandText: string,
+  incomingTree?: string,
+  outputIsShown = true,
+  inherited: ReadonlyMap<string, string> = new Map([['PWD', '.']]),
+): boolean {
+  const variables = new Map(inherited);
   const { command, documents } = splitShellText(commandText);
   let nextDocument = 0;
   let commandDocuments: HereDocument[] = [];
@@ -708,7 +735,8 @@ function commandMentionsLeaderPath(cwd: string, commandText: string, incomingTre
   let shellOptions = false;
   let shellCommandNext = false;
   let optionArgumentNext = false;
-  const printedTextIsData = outputIsShown && !/[|`>]|\$\(|<\(/.test(command);
+  const printedTextIsData = outputIsShown
+    && !/[|`>]|\$\(|<\(/.test(command.replace(new RegExp(SHELL_EXPANSION, 'g'), '.'));
   const isShellCommandText = (): boolean => {
     if (inputRedirection) return false;
     if (program === 'eval') return true;
@@ -732,13 +760,23 @@ function commandMentionsLeaderPath(cwd: string, commandText: string, incomingTre
     if (TEXT_COMMANDS.has(program)) return true;
     return (program === 'test' || program === '[') && !testFileOperator;
   };
+  const rememberAssignment = (): void => {
+    const assignment = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=([\s\S]*)$/.exec(word);
+    if (assignment) {
+      const [, name, append, value] = assignment;
+      variables.set(name!, append ? (variables.get(name!) ?? '') + value! : value!);
+    }
+  };
   /** The word is the program unless it is a shell keyword, an assignment, or belongs to a command that runs another. */
   const readProgram = (): void => {
     if (runnerArgumentNext) {
       runnerArgumentNext = false;
       return;
     }
-    if (SHELL_PREFIX_WORDS.has(word) || SHELL_ASSIGNMENT.test(word)) return;
+    if (SHELL_PREFIX_WORDS.has(word) || SHELL_ASSIGNMENT.test(word)) {
+      rememberAssignment();
+      return;
+    }
     const options = runner === undefined ? undefined : COMMAND_RUNNERS[runner];
     if (options?.withArgument === word) {
       runnerArgumentNext = true;
@@ -751,7 +789,7 @@ function commandMentionsLeaderPath(cwd: string, commandText: string, incomingTre
   };
   const check = (): void => {
     if (!started) return;
-    if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData)) opensPath = true;
+    if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData, variables)) opensPath = true;
     // A bare word is a file only as an operand or a redirection (`python3 filter.py`): as the program it is looked up in PATH.
     const namesFile = hasPathSeparator(word)
       || ((inputRedirection || program !== undefined) && isExistingFile(join(cwd, word)));
@@ -762,6 +800,8 @@ function commandMentionsLeaderPath(cwd: string, commandText: string, incomingTre
       inputRedirection = false;
     } else if (program === undefined) {
       readProgram();
+    } else if (program === 'export' || program === 'readonly') {
+      rememberAssignment();
     } else if ((program === 'test' || program === '[') && TEST_FILE_OPERATORS.has(word)) {
       testFileOperator = true;
     }
@@ -772,18 +812,33 @@ function commandMentionsLeaderPath(cwd: string, commandText: string, incomingTre
   const documentNamesPath = (body: string): boolean => body.split(/[\s'"`$(){};|&<>=,]+/).some(name => isLeaderCommandPath(name)
     && (hasPathSeparator(name) || isExistingFile(join(cwd, name)))
     && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined);
-  const documentMentionsPath = ({ body, quoted }: HereDocument): boolean => {
+  const documentMentionsPath = ({ body: text, quoted }: HereDocument): boolean => {
+    const body = quoted ? text : text.replace(new RegExp(`\\\\[\\s\\S]|${SHELL_EXPANSION}`, 'g'), (...match) => (
+      match[0].startsWith('\\') ? match[0] : shellExpansionValue(cwd, match as unknown as RegExpExecArray, variables) ?? match[0]
+    ));
     // The shell runs command substitutions in a here-document whose end word is not quoted.
     if (!quoted && /\$\(|`/.test(body) && documentNamesPath(body)) return true;
-    if (shellOptions) return commandMentionsLeaderPath(cwd, body, incomingTree, printedTextIsData);
+    if (shellOptions) return commandMentionsLeaderPath(cwd, body, incomingTree, printedTextIsData, variables);
     if (program !== undefined && (TEXT_COMMANDS.has(program) || program === 'test' || program === '[')) return false;
     if (program === 'cat' && printedTextIsData) return false;
     return documentNamesPath(body);
   };
   const mentionsFile = (): boolean => opensPath || (mentionsPath && !(printedTextIsData && stringOnlyCommand()))
     || commandDocuments.some(documentMentionsPath);
+  const expansion = new RegExp(SHELL_EXPANSION, 'y');
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
+    if (quote !== "'" && (char === '$' || char === '`')) {
+      expansion.lastIndex = index;
+      const match = expansion.exec(command);
+      const value = match ? shellExpansionValue(cwd, match, variables) : undefined;
+      if (match && value !== undefined) {
+        word += value;
+        started = true;
+        index += match[0].length - 1;
+        continue;
+      }
+    }
     if (quote === "'") {
       if (char === "'") {
         quote = '';
@@ -2283,6 +2338,16 @@ export async function startMergeOrchestrator(
     }
   }
 
+  /** The newest commits that both histories contain. */
+  function sharedTips(first: string, second: string): string[] {
+    try {
+      return gitOutput(config.repoRoot, 'merge-base', '--all', '--', first, second).split('\n').filter(Boolean);
+    } catch (err) {
+      if ((err as { status?: number }).status === 1 || isMissingObject(first)) return [];
+      throw err;
+    }
+  }
+
   function collectReceiverBases(workerName: string): Record<string, string> {
     const receiverBases: Record<string, string> = {};
     for (const other of workers.values()) {
@@ -2314,10 +2379,12 @@ export async function startMergeOrchestrator(
     if (own === 'withdrawn') return false;
     // A hook may amend the merge, so the delivery is recognized by both histories it joins, not by its own SHA.
     const parts = [delivery.leaderSha, delivery.workerSha];
-    if (!parts.every((sha) => isAncestor(sha, receiverSha))) return false;
-    // A part the leader no longer has stays the baseline, so the receiver cannot publish it again.
-    const base = parts.find((sha) => !isAncestor(sha, leaderSha)) ?? leaderSha;
-    if (!isAncestor(base, receiverSha)) return false;
+    const complete = parts.every((sha) => isAncestor(sha, receiverSha));
+    // A part the leader no longer has stays the baseline, so the receiver cannot publish it again. A rewritten
+    // receiver may have kept only the first commits of a part.
+    const base = (complete ? parts : parts.flatMap((sha) => sharedTips(sha, receiverSha)))
+      .find((sha) => !isAncestor(sha, leaderSha)) ?? (complete ? leaderSha : undefined);
+    if (!base || !isAncestor(base, receiverSha)) return false;
     for (const known of [entry.baseSha, workerBaseShas.get(entry.workerName)]) {
       if (known && known !== base && isAncestor(base, known) && isAncestor(known, receiverSha)) return true;
     }
@@ -2902,13 +2969,7 @@ export async function startMergeOrchestrator(
 
   /** The newest published commit that a rewritten worker branch still contains, preferring one this publication added. */
   function retainedPublication(tips: WorkerTips, liveWorkerSha: string): string | undefined {
-    let shared: string[];
-    try {
-      shared = gitOutput(config.repoRoot, 'merge-base', '--all', '--', tips.workerSha, liveWorkerSha).split('\n').filter(Boolean);
-    } catch (err) {
-      if ((err as { status?: number }).status === 1) return undefined;
-      throw err;
-    }
+    const shared = sharedTips(tips.workerSha, liveWorkerSha);
     return shared.find(sha => !isAncestor(sha, tips.leaderSha)) ?? shared[0];
   }
 

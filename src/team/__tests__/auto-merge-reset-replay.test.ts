@@ -160,7 +160,7 @@ describe('auto-merge reset after a receiver publication', () => {
   });
 
   /** A service crashes with a delivered but unconfirmed publication, and the user then removes it from the leader. */
-  async function removeDeliveryAfterCrash() {
+  async function removeDeliveryAfterCrash(keepsPart = false) {
     const { repoRoot, leaderBranch } = config;
     const [sender, receiver] = fixture.workers;
     const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
@@ -169,7 +169,8 @@ describe('auto-merge reset after a receiver publication', () => {
     await handle.registerWorker(sender.name, base);
     await handle.registerWorker(receiver.name, base);
     const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
-    const senderSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    const firstSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    const senderSha = keepsPart ? await fixture.commitFile(sender.name, 'sender-2.txt', 'more\n') : firstSha;
     await handle.pollOnce();
     expect(ancestryStatus(senderSha)).toBe(0);
     rmSync(hook, { force: true });
@@ -180,6 +181,7 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(Object.keys(JSON.parse(crashed).pendingFanOut.workers[sender.name].receiverBases)).toEqual([receiver.name]);
 
     git(receiver.worktreePath, 'rebase', leaderBranch);
+    if (keepsPart) git(receiver.worktreePath, 'reset', '--hard', firstSha);
     await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
     git(repoRoot, 'checkout', leaderBranch);
     git(repoRoot, 'reset', '--hard', base);
@@ -188,9 +190,10 @@ describe('auto-merge reset after a receiver publication', () => {
   }
 
   it.each([
-    ['sender', false], ['receiver', false], ['sender', true], ['receiver', true],
-  ])('does not replay an unconfirmed delivery removed before a restart that registers the %s first (startup base: %s)', async (first, withBase) => {
-    const { sender, receiver, base, restarted } = await removeDeliveryAfterCrash();
+    ['sender', false, false], ['receiver', false, false], ['sender', true, false], ['receiver', true, false],
+    ['sender', false, true], ['receiver', false, true], ['sender', true, true], ['receiver', true, true],
+  ])('does not replay an unconfirmed delivery removed before a restart that registers the %s first (startup base: %s, only a part kept: %s)', async (first, withBase, keepsPart) => {
+    const { sender, receiver, base, restarted } = await removeDeliveryAfterCrash(keepsPart);
     for (const worker of first === 'sender' ? [sender, receiver] : [receiver, sender]) {
       await restarted.registerWorker(worker.name, withBase ? base : undefined);
     }

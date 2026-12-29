@@ -269,6 +269,10 @@ describe('auto-merge leader command working directory', () => {
     ["cat <<'END'\n$(cat {path})\nEND", true],
     ["sh <<'END'\nprintf '%s\\n' {path}\nEND", true],
     [": <<A <<\\B\n{path}\nA\n.git/local\nB", true],
+    ['echo "$PWD/{path}" "$(pwd)/{path}" "`git rev-parse --git-dir`/local"', true],
+    ['F={path}; echo "$F"', true],
+    ['cat "$PWD/0-marker.txt" "$(git rev-parse --show-toplevel)/0-marker.txt"; : {path}', true],
+    ["cat 0-marker.txt; : '$PWD' \\$PWD/{path}", true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -293,6 +297,15 @@ describe('auto-merge leader command working directory', () => {
     ['a command substitution in a here-document', 'cat; cat <<END\n$(cat .git/extra)\nEND'],
     ['a path on the line after a here-document', "cat; : <<'END'\nit's a note\nEND\ncat .git/extra"],
     ['a path after a shift that looks like a here-document', 'cat; : $((1<<2))\ncat .git/extra'],
+    ['a path after $PWD', 'cat; cat "$PWD/.git/extra"'],
+    ['a path after ${PWD} in a shell command string', `/bin/sh -c 'cat; cat "\${PWD}/.git/extra"'`],
+    ['a path after $(pwd)', 'cat; cat "$(pwd)/.git/extra"'],
+    ['a path after pwd in backquotes', 'cat; cat `pwd -P`/.git/extra'],
+    ['a path in the printed Git directory', 'cat; cat "$(git rev-parse --git-dir)/extra"'],
+    ['a path in the printed checkout', 'cat; cat $(git rev-parse --show-toplevel)/.git/extra'],
+    ['a path from a variable', 'cat; D=.git; F="$D/extra"; cat "$F"'],
+    ['a path from an exported variable', `cat; export F="$PWD/.git/extra"; sh -c 'cat "$F"'`],
+    ['a path after $PWD in a here-document', 'cat; xargs cat <<END\n$PWD/.git/extra\nEND'],
     ['a path inside a shell command string', "sh -c 'cat; cat .git/extra'"],
     ['a path inside a command string after more shell options', "env sh -c -e -- \"cat; cat .git/extra\""],
     ['a path inside nested command strings', "sh -ec 'cat; sh -c \"cat .git/extra; :\"'"],
