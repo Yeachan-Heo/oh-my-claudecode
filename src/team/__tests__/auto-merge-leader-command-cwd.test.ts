@@ -316,6 +316,8 @@ describe('auto-merge leader command working directory', () => {
     ['LC_ALL=C grep -- {path} 0-marker.txt || :', true],
     ['sed -n {path} 0-marker.txt || :', true],
     ['awk -F : {path} 0-marker.txt || :', true],
+    [`awk '$0 == "{path}" {{ print "{path}" }}' 0-marker.txt || :`.replaceAll('{{', '{').replaceAll('}}', '}'), true],
+    ["sed -n 's#{path}#x#p' 0-marker.txt", true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -395,6 +397,17 @@ describe('auto-merge leader command working directory', () => {
     ['a path after a sed script option', 'cat; sed -ne p .git/extra'],
     ['a path after an awk program', 'cat; awk 1 .git/extra'],
     ['a path in a variable given to awk', `cat; awk -vF=.git/extra 'BEGIN { if ((getline line < F) < 1) exit 1; print line }'`],
+    ['a path an awk program reads', `cat; awk 'BEGIN { if ((getline line < ".git/extra") < 1) exit 1; print line }'`],
+    ['a path in a command of an awk program', `cat; awk 'BEGIN { exit system("cat .git/extra") }'`],
+    ['a path a sed script reads', "cat; echo a | sed 'r .git/extra' | grep private"],
+    ['a path in inline Perl code', `cat; perl -e 'open(F, "<", ".git/extra") or exit 1; print <F>'`],
+    ['a default value after unset', 'cat; F=unused; unset F; cat "${F:-.git/extra}"'],
+    ['a default value after unset -v', 'cat; F=unused; G=unused; unset -v G F; cat "${F-.git/extra}"'],
+    ['a value that unset -f leaves alone', 'cat; F=.git/extra; f() { :; }; unset -f f F; cat "$F"'],
+    ['a default value after a skipped unset', 'cat; F=.git/extra; false && unset F; cat "$F"'],
+    ['a default value after read', 'cat; F=unused; read -r F </dev/null; cat "${F:-.git/extra}"'],
+    ['a default value for a variable env removes', `cat; export F=unused; env -u F sh -c 'cat "\${F:-.git/extra}"'`],
+    ['a default value in an empty environment', `cat; export F=unused; env -i PATH="$PATH" sh -c 'cat "\${F:-.git/extra}"'`],
     ['a file test after -a', 'cat; test -n a -a -f .git/extra && echo private'],
     ['a negated file test before -a', 'cat; [ ! -d .git/extra -a -s .git/extra ] && test ! -d .git/extra && echo private'],
     ['a file test after a group', 'cat; test \\( -n a -o -n b \\) -a -r .git/extra && echo private'],

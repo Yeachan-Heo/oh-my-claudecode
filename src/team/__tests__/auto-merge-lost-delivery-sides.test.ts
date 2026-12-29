@@ -149,15 +149,31 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
   });
 
-  it.each([false, true])('does not publish the kept first commit of a removed delivery after its last commit became unreachable (restart: %s)', async (restart) => {
+  it.each([
+    [false, 'receiver', false],
+    [true, 'receiver', false],
+    [false, 'receiver', true],
+    [true, 'receiver', true],
+    [false, 'sender', true],
+    [true, 'sender', true],
+  ])('does not publish the kept first commit of a removed delivery after its last commit became unreachable (restart: %s, held by the %s, refs refused: %s)', async (restart, holder, refused) => {
     const { repoRoot, leaderBranch } = config;
-    const [sender, receiver] = fixture.workers;
+    const [sender, other] = fixture.workers;
+    const [receiver, dropped] = holder === 'receiver' ? [other, sender] : [sender, other];
     const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
     const base = fixture.getBranchSha(leaderBranch);
     let handle = await start();
     await handle.registerWorker(sender.name, base);
     await handle.registerWorker(receiver.name, base);
     const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    if (refused) {
+      writeFileSync(join(dirname(hook), 'reference-transaction'), [
+        '#!/bin/sh',
+        '[ "$1" = prepared ] || exit 0',
+        'while read -r old new ref; do case "$ref" in refs/omc/auto-merge/*) exit 1;; esac; done',
+        '',
+      ].join('\n'), { mode: 0o755 });
+    }
     const first = await fixture.commitFile(sender.name, 'sender.txt', 'first\n');
     const last = await fixture.commitFile(sender.name, 'last.txt', 'last\n');
     await handle.pollOnce();
@@ -173,14 +189,18 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver\n');
     git(repoRoot, 'checkout', leaderBranch);
     git(repoRoot, 'reset', '--hard', base);
-    git(sender.worktreePath, 'reset', '--hard', base);
+    git(dropped.worktreePath, 'reset', '--hard', base);
     git(repoRoot, 'branch', '-D', 'parked');
     git(join(repoRoot, '.omc', 'team', config.teamName, 'merger'), 'checkout', '--detach', '--force', base);
     pruneUnreachable();
+    if (refused) {
+      expect(keptRefs()).toEqual([]);
+      expect(() => git(repoRoot, 'cat-file', '-e', last)).toThrow();
+    }
     if (restart) {
       handle = await start();
       await handle.registerWorker(receiver.name, base);
-      await handle.registerWorker(sender.name, base);
+      await handle.registerWorker(dropped.name, base);
     }
     for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
     expect(ancestryStatus(receiverSha)).toBe(1);
@@ -188,6 +208,8 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
 
     // Without that commit its work is published, and only commits the saved state names are still kept.
     git(receiver.worktreePath, 'reset', '--hard', base);
+    // Without the pruned commit only a branch that the leader has completely is known to be free of it.
+    if (refused) for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
     git(receiver.worktreePath, 'cherry-pick', receiverSha);
     const kept = fixture.getBranchSha(receiver.branch);
     for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();

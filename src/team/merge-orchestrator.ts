@@ -67,6 +67,7 @@ import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { teamOmcRoot } from './state-paths.js';
 import { untrustedWorktreeGit, listTeamWorktrees, getWorktreePath, getBranchName, keptCommitRefs, listKeptCommits } from './git-worktree.js';
+import { awkProgramNames, sedScriptNames } from './inline-programs.js';
 import { checkMergeConflicts, isGitSpace, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes, removeHarnessMergeAttributes } from './merge-coordinator.js';
 import { asciiLowerCase, canonicalConfigKey, createPostMergeSuppressedHookDir, gitConfigParameterWord, mergeConfigArgs, postMergeHookConfigOverrides } from './merge-config.js';
 import { appendToInbox } from './worker-bootstrap.js';
@@ -145,6 +146,8 @@ interface PersistedState {
   lostDeliveries?: { instanceId?: string; leaderBranch: string; workers: Record<string, LostDeliveries> };
   service?: { generation: number; attemptId: string; instanceId?: string };
   pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
+  /** Commits named above that no ref keeps, because Git refused it. Git may prune them while workers still hold parts. */
+  unkeptShas?: string[];
 }
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
@@ -680,6 +683,8 @@ type ExpressionOption = 'expression' | 'expressionFile' | 'file' | 'text' | 'opt
 interface ExpressionCommand {
   short: Record<string, ExpressionOption>;
   long: Record<string, ExpressionOption>;
+  /** The files and commands that the expression itself names, if it is a program. */
+  expressionNames?: (expression: string) => string[];
 }
 const GREP_COMMAND: ExpressionCommand = {
   short: { e: 'expression', f: 'expressionFile', A: 'text', B: 'text', C: 'text', m: 'text', D: 'text', d: 'text' },
@@ -693,6 +698,7 @@ const AWK_COMMAND: ExpressionCommand = {
   // A variable can hold the name of a file that the program reads.
   short: { e: 'expression', f: 'expressionFile', E: 'expressionFile', v: 'file', i: 'file', F: 'text' },
   long: { source: 'expression', file: 'expressionFile', exec: 'expressionFile', assign: 'file', include: 'file', 'field-separator': 'text' },
+  expressionNames: awkProgramNames,
 };
 /** Commands whose first operand is a pattern or a script, unless an option gives it. The other operands are files. */
 const EXPRESSION_COMMANDS: Record<string, ExpressionCommand> = {
@@ -702,15 +708,24 @@ const EXPRESSION_COMMANDS: Record<string, ExpressionCommand> = {
   sed: {
     short: { e: 'expression', f: 'expressionFile', l: 'optional', i: 'optional', I: 'optional' },
     long: { expression: 'expression', file: 'expressionFile', 'line-length': 'text', 'in-place': 'optional' },
+    expressionNames: sedScriptNames,
   },
   awk: AWK_COMMAND,
   gawk: AWK_COMMAND,
   mawk: AWK_COMMAND,
 };
 
-/** The arguments of an EXPRESSION_COMMANDS program that may name files. An unknown option may carry one too. */
-function expressionFileOperands({ short, long }: ExpressionCommand, args: string[]): string[] {
+/** Programs that take code as an argument, and the options in front of it. */
+const INTERPRETER = /^(?:python|perl|ruby|node|bun|php|lua)[\d.]*$/;
+const INLINE_CODE_OPTION = /^(?:-[A-Za-z]*[ceEpr]|--(?:eval|print))$/;
+
+/**
+ * The arguments of an EXPRESSION_COMMANDS program that may name files, and its expression. An unknown option may carry
+ * a file too.
+ */
+function expressionFileOperands({ short, long }: ExpressionCommand, args: string[]): { files: string[]; expression: string } {
   const files: string[] = [];
+  const expressions: string[] = [];
   const operands: string[] = [];
   let hasExpression = false;
   for (let at = 0; at < args.length; at += 1) {
@@ -750,9 +765,11 @@ function expressionFileOperands({ short, long }: ExpressionCommand, args: string
       value = args[at];
     }
     if (option === 'expression' || option === 'expressionFile') hasExpression = true;
+    if (option === 'expression' && value !== undefined) expressions.push(value);
     if ((option === 'file' || option === 'expressionFile') && value !== undefined) files.push(value);
   }
-  return [...files, ...operands.slice(hasExpression ? 0 : 1)];
+  if (!hasExpression) expressions.push(...operands.splice(0, 1));
+  return { files: [...files, ...operands], expression: expressions.join('\n') };
 }
 /** Only system directories: a program of the same name elsewhere may open its operands. */
 const SYSTEM_BIN_PREFIX = /^\/(?:usr\/(?:local\/)?)?bin\/(?=[^/]+$)/;
@@ -1104,6 +1121,9 @@ const SHELL_SPECIAL_BUILTINS = new Set([
   ':', '.', 'break', 'continue', 'eval', 'exec', 'exit', 'export', 'readonly', 'return', 'set', 'shift', 'times', 'trap', 'unset',
 ]);
 
+/** Built-in commands whose arguments are assignments. */
+const SHELL_ASSIGNING_BUILTINS = new Set(['export', 'readonly', 'declare', 'typeset', 'local']);
+
 const SHELL_GROUP_ENDS: Record<string, string> = { '{': '}', if: 'fi', case: 'esac', for: 'done', while: 'done', until: 'done', select: 'done' };
 
 /**
@@ -1245,7 +1265,8 @@ function shellFlow(command: string): ShellFlow {
  * its operands as strings is data, so it does not count: TEXT_COMMANDS, also
  * with the path of a system directory or after env, and the arguments of test/[
  * that it does not look up as files (testFileOperands). The pattern of grep and the script of sed or awk are no
- * files either (expressionFileOperands). A command whose output goes
+ * files either (expressionFileOperands), but a script, like the code given to another interpreter, may name some.
+ * A command whose output goes
  * into a pipe or a file may pass printed text on to something that opens it, so
  * there every path counts (shellFlow). The command string of `sh -c` and of `eval` and the
  * commands of a command substitution are read the same way. A here-document is a script for a shell, text for `cat` and
@@ -1316,6 +1337,10 @@ function shellRunMentionsLeaderPath(
   // Assignments in front of the current command: the values they replaced, and what the command gets in its environment.
   const replacedValues = new Map<string, string | undefined>();
   const commandEnvironment = new Map<string, string>();
+  // Variables that `env -u`, `env -i` or `exec -c` keep from the current command.
+  const removedFromEnvironment = new Set<string>();
+  let unsetsFunctions = false;
+  let inlineCodeNext = false;
   const restoreVariables = (saved: ReadonlyMap<string, string>): void => {
     variables.clear();
     for (const [name, value] of saved) variables.set(name, value);
@@ -1418,11 +1443,13 @@ function shellRunMentionsLeaderPath(
   const readProgram = (): void => {
     if (runnerArgumentNext) {
       runnerArgumentNext = false;
+      if (runner === 'env') removedFromEnvironment.add(word);
       return;
     }
     if (SHELL_PREFIX_WORDS.has(word) || SHELL_ASSIGNMENT.test(word)) {
       const assigned = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/.exec(word)?.[1];
       if (assigned !== undefined && !replacedValues.has(assigned)) replacedValues.set(assigned, variables.get(assigned));
+      if (assigned !== undefined) removedFromEnvironment.delete(assigned);
       rememberAssignment();
       return;
     }
@@ -1431,7 +1458,15 @@ function shellRunMentionsLeaderPath(
       runnerArgumentNext = true;
       return;
     }
-    if (options?.flags.test(word)) return;
+    if (options?.flags.test(word)) {
+      const removed = runner === 'env' ? /^(?:-u|--unset=)([\s\S]+)$/.exec(word)?.[1] : undefined;
+      if (removed !== undefined) removedFromEnvironment.add(removed);
+      if (runner === 'env' ? /^(?:-|-i|--ignore-environment)$/.test(word) : runner === 'exec' && word.includes('c')) {
+        // A shell sets PWD itself.
+        for (const name of variables.keys()) if (name !== 'PWD') removedFromEnvironment.add(name);
+      }
+      return;
+    }
     const name = word.replace(SYSTEM_BIN_PREFIX, '');
     if (Object.hasOwn(COMMAND_RUNNERS, name)) runner = name;
     else program = name;
@@ -1444,7 +1479,9 @@ function shellRunMentionsLeaderPath(
     }
     replacedValues.clear();
   };
-  const startedShellVariables = (): ReadonlyMap<string, string> => new Map([...variables, ...commandEnvironment]);
+  const startedShellVariables = (): ReadonlyMap<string, string> => new Map(
+    [...variables, ...commandEnvironment].filter(([name]) => !removedFromEnvironment.has(name)),
+  );
   const namesLeaderPath = (name: string, isOperand = true): boolean => isLeaderCommandPath(name)
     && (hasPathSeparator(name) || (isOperand && existsSync(join(cwd, name))))
     && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined;
@@ -1456,7 +1493,7 @@ function shellRunMentionsLeaderPath(
     const leaderPath = namesLeaderPath(word, inputRedirection || program !== undefined);
     const takesExpression = !inputRedirection && program !== undefined && Object.hasOwn(EXPRESSION_COMMANDS, program);
     // The shell itself uses an assignment, and test takes each argument as a whole.
-    const attachedPath = !inputRedirection && program !== undefined && !['export', 'readonly', 'test', '['].includes(program)
+    const attachedPath = !inputRedirection && program !== undefined && !SHELL_ASSIGNING_BUILTINS.has(program) && !['test', '['].includes(program)
       && attachedOperands(word).some(name => namesLeaderPath(name));
     if (inputRedirection) {
       // The shell opens an input redirection, whatever the program is.
@@ -1464,14 +1501,24 @@ function shellRunMentionsLeaderPath(
       inputRedirection = false;
     } else if (program === undefined) {
       readProgram();
-    } else if (program === 'export' || program === 'readonly') {
+    } else if (SHELL_ASSIGNING_BUILTINS.has(program)) {
       rememberAssignment();
+    } else if (program === 'unset') {
+      if (word.startsWith('-')) unsetsFunctions = word.includes('f');
+      else if (!unsetsFunctions) variables.delete(word);
+    } else if (program === 'read') {
+      // The value comes from the input, so it is not known here.
+      variables.delete(word);
+    } else if (INTERPRETER.test(program)) {
+      const isCode = inlineCodeNext || /^-[\s\S]*[\s'"(]/.test(word);
+      if (isCode && documentNamesPath(word)) opensPath = true;
+      inlineCodeNext = INLINE_CODE_OPTION.test(word);
     } else if (program === 'test' || program === '[') {
       testArguments.push({ word, leaderPath });
     } else if (takesExpression) {
       expressionArguments.push(word);
     }
-    if (!takesExpression && (leaderPath || attachedPath)) mentionsPath = true;
+    if (!takesExpression && program !== 'unset' && (leaderPath || attachedPath)) mentionsPath = true;
     word = '';
     started = false;
   };
@@ -1489,9 +1536,13 @@ function shellRunMentionsLeaderPath(
     if (program === 'cat' && printedTextIsData()) return false;
     return documentNamesPath(body);
   };
-  const expressionCommandOpensPath = (): boolean => program !== undefined && Object.hasOwn(EXPRESSION_COMMANDS, program)
-    && expressionFileOperands(EXPRESSION_COMMANDS[program]!, expressionArguments)
-      .some(file => [file, ...attachedOperands(file)].some(name => namesLeaderPath(name)));
+  const expressionCommandOpensPath = (): boolean => {
+    if (program === undefined || !Object.hasOwn(EXPRESSION_COMMANDS, program)) return false;
+    const expressionCommand = EXPRESSION_COMMANDS[program]!;
+    const { files, expression } = expressionFileOperands(expressionCommand, expressionArguments);
+    return files.some(file => [file, ...attachedOperands(file)].some(name => namesLeaderPath(name)))
+      || (expressionCommand.expressionNames?.(expression) ?? []).some(name => namesLeaderPath(name) || documentNamesPath(name));
+  };
   const mentionsFile = (): boolean => !scopes.some(({ skipped }) => skipped)
     && (opensPath || (mentionsPath && !(printedTextIsData() && stringOnlyCommand())) || expressionCommandOpensPath()
       || commandDocuments.some(documentMentionsPath));
@@ -1575,6 +1626,9 @@ function shellRunMentionsLeaderPath(
         if (mentionsFile()) return true;
         replacedValues.clear();
         commandEnvironment.clear();
+        removedFromEnvironment.clear();
+        unsetsFunctions = false;
+        inlineCodeNext = false;
         changeScope(flow.scopeChanges.get(index));
         commandDocuments = [];
         opensPath = false;
@@ -2912,6 +2966,8 @@ export async function startMergeOrchestrator(
   // Published tips in a worker's history that its base may not cover: the sides of a delivery the leader lost, and what a
   // rewritten branch kept of its own publication. One base cannot cover two unrelated tips.
   const lostDeliveries = new Map<string, LostDeliveries>();
+  /** Commits of the saved state that no ref keeps. See PersistedState.unkeptShas. */
+  const unkeptCommits = new Set<string>();
   if (existsSync(persistedPath)) {
     try {
       const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
@@ -2959,6 +3015,9 @@ export async function startMergeOrchestrator(
           });
         }
       }
+      if (Array.isArray(saved.unkeptShas)) {
+        for (const sha of saved.unkeptShas) if (typeof sha === 'string') unkeptCommits.add(sha);
+      }
       const lost = saved.lostDeliveries;
       if (lost?.leaderBranch === leaderBranchName && lost.instanceId === config.instanceId) {
         for (const [name, record] of Object.entries(lost.workers ?? {})) {
@@ -2991,8 +3050,12 @@ export async function startMergeOrchestrator(
         windowsHide: true,
       });
       for (const sha of batch) {
-        if (change === 'update') keptCommits!.add(sha);
-        else keptCommits!.delete(sha);
+        if (change === 'update') {
+          keptCommits!.add(sha);
+          unkeptCommits.delete(sha);
+        } else {
+          keptCommits!.delete(sha);
+        }
       }
     };
     if (!shas.length) return;
@@ -3035,6 +3098,23 @@ export async function startMergeOrchestrator(
     const baseShas = Object.fromEntries(
       Array.from(workerBaseShas).filter(([name]) => pendingReceivers.has(name)),
     );
+    const named = new Set([
+      ...Object.values(baseShas),
+      ...Array.from(pendingFanOut.values()).flatMap((tips) => [tips.leaderSha, tips.workerSha, ...Object.values(tips.receiverBases ?? {})]),
+      ...Array.from(withdrawnTips.values()).flatMap(({ tip, base }) => (base ? [tip, base] : [tip])),
+      ...Array.from(lostDeliveries.values()).flatMap(({ tips, base }) => [...tips, base]),
+    ]);
+    try {
+      if (!keptCommits) {
+        keptCommits = new Set(listKeptCommits(config.repoRoot, config.teamName));
+        for (const sha of keptCommits) unkeptCommits.delete(sha);
+      }
+      updateKeptCommits('update', [...named].filter((sha) => !keptCommits!.has(sha)));
+    } catch {
+      // The next save tries again.
+    }
+    for (const sha of named) if (!keptCommits?.has(sha)) unkeptCommits.add(sha);
+    for (const sha of unkeptCommits) if (!named.has(sha)) unkeptCommits.delete(sha);
     const payload: PersistedState = {
       lastShas: Object.fromEntries(
         Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
@@ -3050,19 +3130,8 @@ export async function startMergeOrchestrator(
       ...(pendingFanOut.size ? {
         pendingFanOut: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(pendingFanOut) },
       } : {}),
+      ...(unkeptCommits.size ? { unkeptShas: [...unkeptCommits] } : {}),
     };
-    const named = new Set([
-      ...Object.values(baseShas),
-      ...Array.from(pendingFanOut.values()).flatMap((tips) => [tips.leaderSha, tips.workerSha, ...Object.values(tips.receiverBases ?? {})]),
-      ...Array.from(withdrawnTips.values()).flatMap(({ tip, base }) => (base ? [tip, base] : [tip])),
-      ...Array.from(lostDeliveries.values()).flatMap(({ tips, base }) => [...tips, base]),
-    ]);
-    try {
-      keptCommits ??= new Set(listKeptCommits(config.repoRoot, config.teamName));
-      updateKeptCommits('update', [...named].filter((sha) => !keptCommits!.has(sha)));
-    } catch {
-      // The next save tries again.
-    }
     try {
       atomicWriteJson(persistedPath, payload);
       if (keptCommits) updateKeptCommits('delete', [...keptCommits].filter((sha) => !named.has(sha)));
@@ -3124,6 +3193,11 @@ export async function startMergeOrchestrator(
     }
   }
 
+  /** Git pruned the commit because no ref could keep it, so nobody can tell which part of it a worker still holds. */
+  function isLostEvidence(sha: string): boolean {
+    return unkeptCommits.has(sha) && isMissingObject(sha);
+  }
+
   function collectReceiverBases(workerName: string): Record<string, string> {
     const receiverBases: Record<string, string> = {};
     for (const other of workers.values()) {
@@ -3145,8 +3219,12 @@ export async function startMergeOrchestrator(
     }
   }
 
-  /** Whether the worker has commits of `part` that the leader does not. A rewritten worker may hold only its first commits. */
+  /**
+   * Whether the worker has commits of `part` that the leader does not. A rewritten worker may hold only its first commits.
+   * When Git can no longer tell, any commit the leader lacks may be one of them.
+   */
   function holdsLostPart(part: string, workerSha: string, leaderSha: string): boolean {
+    if (isLostEvidence(part)) return !isAncestor(workerSha, leaderSha);
     return sharedTips(part, workerSha).some((sha) => !isAncestor(sha, leaderSha));
   }
 
@@ -3374,6 +3452,8 @@ export async function startMergeOrchestrator(
       }
     } catch (err) {
       if ((err as { status?: number }).status !== 1 && !isMissingObject(withdrawn.tip)) return 'unreadable';
+      // The leader has the whole worker branch, or the worker may still hold first commits of the withdrawn tip.
+      if (isLostEvidence(withdrawn.tip)) withdrawnGone = commonBase === tips.workerSha;
     }
     if (!withdrawnGone) return 'blocked';
     withdrawnTips.delete(entry.workerName);
