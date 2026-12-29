@@ -992,10 +992,8 @@ const BACKGROUND_BASH_TASK_ID = /(?:Command running in background with ID: |move
 const BACKGROUND_BASH_OUTPUT_PATH = /Output is being written to: (.+?)(?:\. You will be notified|$)/m;
 const TASK_NOTIFICATION_ID = /<task-id>([^<\n]+)<\/task-id>/;
 const TASK_NOTIFICATION_STATUS = /<status>([^<\n]+)<\/status>/;
-/** Statuses that end a background run in its task notification. Only a completed run has a reply to read. */
+/** Statuses that end a background run in its task notification. Only a completed run has its reply read. */
 const TASK_ENDED_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'killed', 'stopped']);
-/** A background run that started longer ago than this counts as dead: a stop no longer waits for it. The window of the running-subagent check in scripts/persistent-mode.mjs. */
-const RUNNING_SUBAGENT_STALE_MS = 30 * 60 * 1000;
 
 /**
  * The task id and the output file of a background Bash run; null when either is missing. The tool result's fields come first,
@@ -1461,18 +1459,18 @@ function collectReviewerOutputs(
   maxBytes: number,
   artifacts: AskArtifactLocator,
   prefilter?: (content: string) => boolean
-): { outputs: ReviewerOutput[]; openCodexRunAt: number | null } {
+): ReviewerOutput[] {
   let content: string;
   try {
     content = readTranscriptTail(transcriptPath, maxBytes);
   } catch {
-    return { outputs: [], openCodexRunAt: null };
+    return [];
   }
   // Only a Codex critic has signals outside the prefilter: its run's command line, and the task notification that completes a
   // background run, since its reply is not in the transcript.
   const codexMode = matchesVerificationReviewerPath('codex', verificationState);
   if (prefilter && !prefilter(content) && !(codexMode && (content.includes('--agent-prompt') || content.includes('<task-notification>')))) {
-    return { outputs: [], openCodexRunAt: null };
+    return [];
   }
 
   // tool_use id -> spawn time of the reviewer it started (null when untimed).
@@ -1481,7 +1479,7 @@ function collectReviewerOutputs(
   const codexRunToolUses = new Set<string>();
   // reviewer agent id -> spawn time of that reviewer.
   const reviewerAgentIds = new Map<string, number | null>();
-  // Background Codex runs not yet completed: task id -> spawn time, and the output file that names the artifact.
+  // Background Codex runs not yet ended: task id -> spawn time, and the output file that names the artifact.
   const backgroundCodexRuns = new Map<string, { spawnedAt: number | null; outputPath: string }>();
   const outputs: ReviewerOutput[] = [];
 
@@ -1529,7 +1527,7 @@ function collectReviewerOutputs(
       const status = TASK_NOTIFICATION_STATUS.exec(notice)?.[1]?.trim();
       const run = codexMode && taskId ? backgroundCodexRuns.get(taskId) : undefined;
       if (taskId && run && TASK_ENDED_STATUSES.has(status ?? '')) {
-        // Every end closes the run, so a failed or killed one stops holding the stop. Only a completed run has a reply to read.
+        // Every end closes the run. Only a completed run has a reply to read.
         backgroundCodexRuns.delete(taskId);
         if (status === 'completed') {
           const output = readBackgroundOutput(run.outputPath);
@@ -1605,17 +1603,7 @@ function collectReviewerOutputs(
     }
   }
 
-  // The newest background Codex run that has not ended and started within RUNNING_SUBAGENT_STALE_MS, or null. Its reply is not in
-  // the transcript yet. An older run that never ended is taken for dead.
-  const now = Date.now();
-  let openCodexRunAt: number | null = null;
-  for (const run of backgroundCodexRuns.values()) {
-    if (run.spawnedAt === null || now - run.spawnedAt > RUNNING_SUBAGENT_STALE_MS) continue;
-    if (openCodexRunAt === null || run.spawnedAt > openCodexRunAt) {
-      openCodexRunAt = run.spawnedAt;
-    }
-  }
-  return { outputs, openCodexRunAt };
+  return outputs;
 }
 
 /** Whether reviewer output approves, and the word of the newest Codex reply that the stop gate does not read (null when none). */
@@ -1631,7 +1619,7 @@ function checkReviewerAuthoredApprovalInMessages(
   // Skips JSON-parsing megabytes of transcript when no reviewer approved.
   // detectArchitectApproval() matches the marker case-insensitively, so this
   // filter has to as well or valid reviewer output would stay pending.
-  const { outputs } = collectReviewerOutputs(
+  const outputs = collectReviewerOutputs(
     transcriptPath,
     verificationState,
     maxBytes,
@@ -1796,11 +1784,8 @@ function checkArchitectApprovalInTranscript(
   return { approved: false, unrecognizedVerdict };
 }
 
-/**
- * The rejection the stop gate can apply: `key` names the reviewer run that gave it (empty when not rejected), and `runningSince` is
- * when the newest Codex run still in progress for this request was spawned, or null.
- */
-type RejectionScan = { rejected: boolean; feedback: string; key: string; runningSince: number | null };
+/** The rejection the stop gate can apply: `key` names the reviewer run that gave it (empty when not rejected). */
+type RejectionScan = { rejected: boolean; feedback: string; key: string };
 
 /**
  * Check for architect rejection in session transcript.
@@ -1830,8 +1815,6 @@ function checkArchitectRejectionInTranscript(
     ? Date.parse(verificationState.requested_at)
     : NaN;
   const sinceMs = Number.isFinite(requestedAt) ? requestedAt : null;
-  // The newest Codex run in progress among the candidates that were scanned.
-  let waitingSince: number | null = null;
 
   for (const candidate of possiblePaths) {
     if (!existsSync(candidate)) {
@@ -1845,12 +1828,12 @@ function checkArchitectRejectionInTranscript(
         // rather than silently dropping rejection support for those hosts.
         const result = detectArchitectRejection(readTranscriptTail(candidate));
         if (result.rejected) {
-          return { rejected: true, feedback: result.feedback, key: `plain:${result.feedback}`, runningSince: waitingSince };
+          return { rejected: true, feedback: result.feedback, key: `plain:${result.feedback}` };
         }
         continue;
       }
 
-      const { outputs, openCodexRunAt } = collectReviewerOutputs(
+      const outputs = collectReviewerOutputs(
         candidate,
         verificationState,
         TRANSCRIPT_APPROVAL_SCAN_BYTES,
@@ -1859,11 +1842,6 @@ function checkArchitectRejectionInTranscript(
         // wording that detectArchitectRejection() would have accepted.
         (content) => hasRejectionSignal(content),
       );
-      // A Codex run that has not completed counts only when it was spawned for this request.
-      const runningSince = openCodexRunAt !== null && (sinceMs === null || openCodexRunAt >= sinceMs) ? openCodexRunAt : null;
-      if (runningSince !== null && (waitingSince === null || runningSince > waitingSince)) {
-        waitingSince = runningSince;
-      }
       const latestCodex = latestCodexIndex(outputs);
       for (const [index, output] of outputs.entries()) {
         // Of the Codex replies in the window only the latest one decides, as it does for approval.
@@ -1880,20 +1858,16 @@ function checkArchitectRejectionInTranscript(
         if (verificationState?.counted_rejections?.includes(output.key)) {
           continue;
         }
-        // A run spawned after this reviewer and still in progress supersedes what the reviewer rejected.
-        if (runningSince !== null && (output.spawnedAt === null || runningSince > output.spawnedAt)) {
-          continue;
-        }
         const result = output.codex === true ? codexReplyVerdict(output.text) : detectArchitectRejection(output.text);
         if (result.rejected) {
-          return { rejected: true, feedback: result.feedback, key: output.key, runningSince: waitingSince };
+          return { rejected: true, feedback: result.feedback, key: output.key };
         }
       }
     } catch {
       continue;
     }
   }
-  return { rejected: false, feedback: '', key: '', runningSince: waitingSince };
+  return { rejected: false, feedback: '', key: '' };
 }
 
 /**
@@ -2009,8 +1983,6 @@ async function checkRalphLoop(
   let verificationState = readVerificationState(workingDir, sessionId);
   // Set when the newest Codex reply has a VERDICT word the stop gate does not read; the reminder names it.
   let codexVerdictNotice: string | null = null;
-  // Set while a Codex run for this request is still in progress and no rejection is applied: the verdict is awaited from it.
-  let codexRunWaiting = false;
 
   if (verificationState?.pending) {
     const prdStatus = getPrdCompletionStatus(workingDir, sessionId);
@@ -2150,8 +2122,7 @@ async function checkRalphLoop(
       // verdict to apply, so skip the scan entirely.
       const rejection = verificationState
         ? checkArchitectRejectionInTranscript(sessionId, verificationState, artifacts, transcriptPath)
-        : { rejected: false, feedback: '', key: '', runningSince: null };
-      codexRunWaiting = !rejection.rejected && rejection.runningSince !== null;
+        : { rejected: false, feedback: '', key: '' };
       if (verificationState && rejection.rejected) {
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
           markStoryIncomplete(workingDir, verificationState.story_id, rejection.feedback, sessionId);
@@ -2183,12 +2154,6 @@ async function checkRalphLoop(
         : undefined;
 
       // Verification still pending - remind to run the selected reviewer
-      if (codexRunWaiting) {
-        // The verdict comes from a background Codex run that is still going. Its completion notice wakes the session, so this stop
-        // releases without a block. Ralph stays active and its iteration does not move. mode 'ralph' keeps the other modes from
-        // deciding this stop in the bridge.
-        return { shouldBlock: false, message: '', mode: 'ralph' };
-      }
       const verificationPrompt = getArchitectVerificationPrompt(verificationState, storyUnderReview);
       const notices = codexVerdictNotice !== null ? [codexVerdictNotice] : [];
       return {
