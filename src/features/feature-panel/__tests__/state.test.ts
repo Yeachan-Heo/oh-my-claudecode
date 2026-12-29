@@ -1166,7 +1166,7 @@ describe('missingNeeds', () => {
 
   it('asks for the block of a notifications.enabled need that says blockRequired, since the environment alone is not enough for it', () => {
     const need = [{ kind: 'config' as const, file: 'omc-config' as const, path: 'notifications.enabled', blockRequired: true }];
-    expect(missingNeeds(need, context())).toEqual(['Set notifications.enabled to true in the config file.']);
+    expect(missingNeeds(need, context())).toEqual(['Set notifications.enabled in the config file.']);
   });
 
   it('gives no notifications.enabled sentence without a notifications block, and one with a block that lacks it', () => {
@@ -1177,7 +1177,7 @@ describe('missingNeeds', () => {
       config: (_file, path) =>
         path === 'notifications' ? { ok: true, present: true, value: { telegram: { enabled: true } } } : { ok: true, present: false },
     });
-    expect(missingNeeds(need, blockWithoutEnabled)).toEqual(['Set notifications.enabled in the config file.']);
+    expect(missingNeeds(need, blockWithoutEnabled)).toEqual(['Set notifications.enabled to true in the config file.']);
   });
 
   it('counts reply listening on through OMC_REPLY_ENABLED or the reply section, and off otherwise', () => {
