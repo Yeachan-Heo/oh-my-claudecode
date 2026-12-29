@@ -22,6 +22,11 @@ const file: GroupFile = {
           when: 'on',
           text: 'Writes the turns and session events of registered sessions under the OMC state directory.',
         },
+        {
+          kind: 'removes-protection',
+          when: 'on',
+          text: 'Sessions you add have no approval gates: their questions and permission requests are not held for you.',
+        },
       ],
       surface: 'session',
       needs: [

@@ -6,6 +6,8 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { killProcessTreeSync } from '../../../platform/process-utils.js';
 import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
+import { planBundle } from '../bundle-plan.js';
+import { catalog as repoCatalog } from '../catalog.js';
 import { diagnoseDeps, diagnoseFeature, diagnoseFeatureWith, type DiagnoseDeps } from '../diagnose.js';
 import { defaultDeps, loadPanelWith } from '../panel.js';
 import { FEATURE_REGISTRY, REGISTRY } from '../registry.js';
@@ -880,6 +882,15 @@ describe('diagnoseFeatureWith', () => {
     });
   });
 
+  it.each([['unset', undefined], ['off', 'off'], ['shadow', 'shadow']])(
+    'names no budget limit while OMC_BUDGET_ENFORCE is %s and no limit is set',
+    async (_label, mode) => {
+      const env = mode === undefined ? { PATH: '' } : { PATH: '', OMC_BUDGET_ENFORCE: mode };
+      const findings = await diagnoseFeatureWith(depsWith({ env }), 'budget-enforce', ctxWith());
+      expect(JSON.stringify(findings)).not.toMatch(/Set OMC_RUN_BUDGET|omc budget usd/);
+    },
+  );
+
   describe('a manual switch with a variable (OMC_STATE_DIR)', () => {
     const stateDir = feature({
       id: 'state-dir',
@@ -1356,4 +1367,14 @@ describe('diagnoseFeatureWith', () => {
       }
     }
   }, 120_000);
+});
+
+describe('the session-coordinator plan', () => {
+  it('asks removes-protection consent for coordinator, the addon that adds sessions by hand', () => {
+    const env = { PATH: '', OMC_COORDINATOR_MCP_MUTATIONS: '1', OMC_COORDINATOR_MCP_ROOTS: '/tmp' };
+    const plan = planBundle(loadPanelWith(depsWith({ env })), repoCatalog, 'session-coordinator', 'on');
+    expect(plan.consent).toContainEqual(
+      expect.objectContaining({ kind: 'removes-protection', items: expect.arrayContaining([expect.objectContaining({ id: 'coordinator' })]) }),
+    );
+  });
 });

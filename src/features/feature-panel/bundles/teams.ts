@@ -228,6 +228,7 @@ export const bundles: readonly BundleEntry[] = [
       {
         feature: 'coordinator',
         without: 'Only sessions that Claude started can be steered, not those you opened yourself.',
+        onBecause: 'Sessions you open yourself get no approval gates, so their questions and permission requests are not held.',
       },
       {
         feature: 'hub',
