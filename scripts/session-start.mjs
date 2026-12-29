@@ -2518,8 +2518,9 @@ function exitIfHandoverAbandoned() {
 }
 
 // The advisories the PostToolUse verifier showed once per session (post-tool-verifier.mjs, advisory_emitted in its session stats) are
-// shown again after a compact or clear, since the host dropped the text they were in. Only this session's record is removed; the other
-// fields and sessions stay as they are. A missing, unreadable or unwritten file leaves the session start as it is.
+// shown again after a compact or clear, since the host dropped the text they were in. Only the main session's keys (no ':') are removed:
+// a subagent's keys ('<agent_id>:<key>') stay, and so do the other fields and sessions. A missing, unreadable or unwritten file leaves
+// the session start as it is.
 function clearSessionAdvisories(statsFile, sessionId) {
   try {
     if (!existsSync(statsFile)) return;
@@ -2529,7 +2530,11 @@ function clearSessionAdvisories(statsFile, sessionId) {
     if (!Object.hasOwn(sessions, sessionId)) return;
     const session = sessions[sessionId];
     if (typeof session !== 'object' || session === null || Array.isArray(session) || !Object.hasOwn(session, 'advisory_emitted')) return;
-    delete session.advisory_emitted;
+    const advisories = session.advisory_emitted;
+    const isRecord = typeof advisories === 'object' && advisories !== null && !Array.isArray(advisories);
+    if (isRecord) for (const key of Object.keys(advisories)) if (!key.includes(':')) delete advisories[key];
+    // The field goes once no subagent key is left, as it did when the whole record was removed.
+    if (!isRecord || Object.keys(advisories).length === 0) delete session.advisory_emitted;
     // Same write as saveStats in post-tool-verifier.mjs: a temporary file, then rename.
     const tmpFile = `${statsFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
     try {

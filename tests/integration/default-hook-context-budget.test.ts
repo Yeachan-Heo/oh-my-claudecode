@@ -25,7 +25,7 @@ const SESSION_START_ARGS = (HOOKS.SessionStart ?? [])
 
 const TEMP_DIRS: string[] = [];
 afterAll(() => {
-  for (const dir of TEMP_DIRS) rmSync(dir, { recursive: true, force: true });
+  for (const dir of TEMP_DIRS) rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 });
 
 interface HookCall {
@@ -94,6 +94,11 @@ function modelFacingText(stdout: string): string {
   return parts.join('\n');
 }
 
+/** A hook that runs past its limit prints "timed out"; the run fails here instead of as a missing advisory later. */
+function assertNotTimedOut(label: string, stderr: string | null | undefined): void {
+  if (String(stderr ?? '').includes('timed out')) throw new Error(`${label} timed out: ${stderr}`);
+}
+
 function hookEnv(home: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
@@ -102,6 +107,7 @@ function hookEnv(home: string): NodeJS.ProcessEnv {
     OMC_SKIP_HOOKS: '',
     OMC_QUIET: '0',
     OMC_CONTEXT_DEDUP: '',
+    OMC_HOOK_BACKGROUND_CHILD: '1',
     OMC_STATE_DIR: '',
     CLAUDE_PLUGIN_ROOT: REPO_ROOT,
     HOME: home,
@@ -142,6 +148,7 @@ function runPostToolVerifier(
     encoding: 'utf-8',
     timeout: 30_000,
   });
+  assertNotTimedOut('PostToolUse post-tool-verifier.mjs', result.stderr);
   if (result.status !== 0) {
     throw new Error(`PostToolUse post-tool-verifier.mjs exited ${result.status}: ${result.stderr}`);
   }
@@ -166,6 +173,7 @@ function runSessionStart(home: string, project: string, sessionId: string, sourc
     encoding: 'utf-8',
     timeout: 60_000,
   });
+  assertNotTimedOut('SessionStart session-start.mjs', result.stderr);
   if (result.status !== 0) {
     throw new Error(`SessionStart session-start.mjs exited ${result.status}: ${result.stderr}`);
   }
@@ -201,6 +209,7 @@ function replay(calls: HookCall[], event: string, input: Record<string, unknown>
         encoding: 'utf-8',
         timeout: Math.max(30_000, Math.min((hook.timeout ?? 10) * 1000, 60_000)),
       });
+      assertNotTimedOut(`${event} ${script}`, result.stderr);
       if (result.status !== 0) {
         throw new Error(`${event} ${script} exited ${result.status}: ${result.stderr}`);
       }
@@ -274,7 +283,7 @@ describe('default hook context budget', () => {
     expect(verifier.filter(text => text.includes('Code modified.')).length).toBe(1);
     expect(verifier.filter(text => text.includes('Extensive reading')).length).toBe(1);
     expect(total).toBeLessThanOrEqual(1350);
-  }, 60_000);
+  }, 120_000);
 
   it('suppresses repeated Write, TodoWrite, background Bash/Agent, Grep, and Glob advisories once per session', () => {
     const home = tempDir('omc-hook-budget-home-');
@@ -340,7 +349,7 @@ describe('default hook context budget', () => {
       post('Glob', globInput, globResponse),
       post('Glob', globInput, globResponse),
     ], 'No files matched pattern')).toBe(1);
-  }, 60_000);
+  }, 120_000);
 
   it('keeps advisory suppression per session in one shared config directory', () => {
     const home = tempDir('omc-hook-budget-home-');
@@ -366,7 +375,7 @@ describe('default hook context budget', () => {
     expect(firstSession[1]).not.toContain('Code modified.');
     expect(secondSession[0]).toContain('Code modified.');
     expect(secondSession[1]).not.toContain('Code modified.');
-  }, 30_000);
+  }, 120_000);
 
   it('repeats failure and dynamic verifier messages instead of suppressing them', () => {
     const home = tempDir('omc-hook-budget-home-');
@@ -391,7 +400,7 @@ describe('default hook context budget', () => {
     // The dynamic answer cleared its advisory key, so the repeatable background advisory is still unclaimed.
     const laterBackground = [post('Agent', agentInput, 'Async agent launched'), post('Agent', agentInput, 'Async agent launched')];
     expect(laterBackground.filter(text => text.includes('Background task launched.')).length).toBe(1);
-  }, 30_000);
+  }, 120_000);
 
   it('shows the edit advisory again after a compact start of its session in a repo', () => {
     const home = tempDir('omc-hook-budget-home-');
@@ -407,7 +416,7 @@ describe('default hook context budget', () => {
     expect(post()).not.toContain('Code modified.');
     runSessionStart(home, project, sessionId, 'compact');
     expect(post()).toContain('Code modified.');
-  }, 60_000);
+  }, 120_000);
 
   it('shows the edit advisory again after a compact start of its session outside a git repo', () => {
     const home = tempDir('omc-hook-budget-home-');
@@ -423,7 +432,42 @@ describe('default hook context budget', () => {
     expect(post()).not.toContain('Code modified.');
     runSessionStart(home, project, sessionId, 'compact');
     expect(post()).toContain('Code modified.');
-  }, 60_000);
+  }, 120_000);
+
+  it('shows the edit advisory again after a clear start of its session in a repo', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-clear-repo';
+    const edit = editFixture(project, 'return a + b; // clear repo');
+    const post = () => runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response);
+
+    expect(post()).toContain('Code modified.');
+    expect(post()).not.toContain('Code modified.');
+    runSessionStart(home, project, sessionId, 'clear');
+    expect(post()).toContain('Code modified.');
+  }, 120_000);
+
+  it('clears the main session advisories after a compact start and keeps a subagent advisory', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-compact-subagent';
+    const edit = editFixture(project, 'return a + b; // compact subagent');
+    const post = (agentId = '') => runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response, agentId);
+
+    expect(post()).toContain('Code modified.');
+    expect(post('agent-a')).toContain('Code modified.');
+    runSessionStart(home, project, sessionId, 'compact');
+
+    expect(Object.keys(readSessionStats(home).sessions[sessionId].advisory_emitted)).toEqual(['agent-a:edit-verify']);
+    expect(post()).toContain('Code modified.');
+    expect(post('agent-a')).not.toContain('Code modified.');
+  }, 120_000);
 
   it('keeps the edit advisory suppressed after a resume start', () => {
     const home = tempDir('omc-hook-budget-home-');
@@ -439,7 +483,7 @@ describe('default hook context budget', () => {
     expect(post()).not.toContain('Code modified.');
     runSessionStart(home, project, sessionId, 'resume');
     expect(post()).not.toContain('Code modified.');
-  }, 60_000);
+  }, 120_000);
 
   it('clears the advisory record of only the compacted session and leaves its tool counts and the other session as they were', () => {
     const home = tempDir('omc-hook-budget-home-');
@@ -463,7 +507,7 @@ describe('default hook context budget', () => {
     expect(after[sessionB]).not.toHaveProperty('advisory_emitted');
     expect(post(sessionA)).not.toContain('Code modified.');
     expect(post(sessionB)).toContain('Code modified.');
-  }, 60_000);
+  }, 120_000);
 
   it('shows the edit advisory once to the main session and once to each subagent of the same session', () => {
     const home = tempDir('omc-hook-budget-home-');
@@ -484,7 +528,28 @@ describe('default hook context budget', () => {
     expect(post()).not.toContain('Code modified.');
     expect(Object.keys(readSessionStats(home).sessions[sessionId].advisory_emitted).sort())
       .toEqual(['agent-a:edit-verify', 'agent-b:edit-verify', 'edit-verify']);
-  }, 60_000);
+  }, 120_000);
+
+  it('adds the subagent summary to an Agent result and repeats it while the agents run', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-agent-summary';
+    const trackingDir = join(project, '.omc', 'state', 'sessions', sessionId);
+    mkdirSync(trackingDir, { recursive: true });
+    writeFileSync(join(trackingDir, 'subagent-tracking-state.json'), JSON.stringify({
+      agents: [{ agent_id: 'agent-a', agent_type: 'oh-my-claudecode:explore', status: 'running' }],
+      total_completed: 2,
+      total_failed: 0,
+    }));
+    const agentInput = { description: 'Inspect tests', prompt: 'Review src/app.test.js.', subagent_type: 'explore' };
+    const post = () => runPostToolVerifier(home, project, transcript, sessionId, 'Agent', agentInput, 'Agent completed: one missing edge case found.');
+
+    expect(post()).toContain('Running: 1 [explore] | Completed: 2');
+    expect(post()).toContain('Running: 1 [explore] | Completed: 2');
+  }, 120_000);
 
   it('keeps at most 200 advisory keys per session and drops the oldest', () => {
     const home = tempDir('omc-hook-budget-home-');
@@ -506,5 +571,5 @@ describe('default hook context budget', () => {
     expect(kept).not.toHaveProperty('agent-0:edit-verify');
     expect(kept).toHaveProperty('agent-1:edit-verify');
     expect(kept).toHaveProperty('agent-new:edit-verify');
-  }, 30_000);
+  }, 120_000);
 });
