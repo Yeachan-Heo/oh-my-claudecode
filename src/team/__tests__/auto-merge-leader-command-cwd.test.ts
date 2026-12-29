@@ -273,6 +273,9 @@ describe('auto-merge leader command working directory', () => {
     ['F={path}; echo "$F"', true],
     ['cat "$PWD/0-marker.txt" "$(git rev-parse --show-toplevel)/0-marker.txt"; : {path}', true],
     ["cat 0-marker.txt; : '$PWD' \\$PWD/{path}", true],
+    [`T="$(cat 0-marker.txt # it's one
+)" || exit 1; : '$(cat {path})' "\\$(cat {path})"`, true],
+    ['test "$((1 + (2)))" = 3 && T="`cat "$PWD/0-marker.txt"`"; : \'$(cat {path})\'', true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -306,6 +309,15 @@ describe('auto-merge leader command working directory', () => {
     ['a path from a variable', 'cat; D=.git; F="$D/extra"; cat "$F"'],
     ['a path from an exported variable', `cat; export F="$PWD/.git/extra"; sh -c 'cat "$F"'`],
     ['a path after $PWD in a here-document', 'cat; xargs cat <<END\n$PWD/.git/extra\nEND'],
+    ['a path in a quoted command substitution', 'cat; tail="$(cat .git/extra)" || exit 1; echo "$tail"'],
+    ['a path in a quoted substitution with its own quotes', 'cat; tail="$(cat "$PWD/.git/extra")" || exit 1; echo "$tail"'],
+    ['a path in quoted backquotes', 'cat; tail="`cat .git/extra`" || exit 1; echo "$tail"'],
+    ['a path in unquoted backquotes', 'cat; tail=`cat .git/extra` || exit 1; echo "$tail"'],
+    ['a path in a nested substitution', 'cat; echo "$(printf %s "$(cat ".git/extra")")"'],
+    ['a path a quoted substitution redirects', 'cat; tail="$(cat <.git/extra)" || exit 1; echo "$tail"'],
+    ['a path in a substitution inside arithmetic', 'cat; echo "$(( $(wc -l < .git/extra) + 0 ))" >/dev/null || exit 1; test "$(($(wc -l <.git/extra)))" = 1'],
+    ['a here-document in a quoted substitution', "cat; tail=\"$(xargs cat <<'END'\n.git/extra\nEND\n)\" || exit 1; echo \"$tail\""],
+    ['a path in a quoted substitution in a shell command string', `sh -c 'cat; tail="$(cat .git/extra)" || exit 1; echo "$tail"'`],
     ['a path inside a shell command string', "sh -c 'cat; cat .git/extra'"],
     ['a path inside a command string after more shell options', "env sh -c -e -- \"cat; cat .git/extra\""],
     ['a path inside nested command strings', "sh -ec 'cat; sh -c \"cat .git/extra; :\"'"],

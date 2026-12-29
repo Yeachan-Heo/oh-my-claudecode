@@ -136,6 +136,7 @@ interface PersistedState {
   lastShas: Record<string, string>;
   baseShas?: Record<string, string>;
   withdrawnShas?: { instanceId?: string; leaderBranch: string; workers: Record<string, WithdrawnRecord | string> };
+  lostDeliveries?: { instanceId?: string; leaderBranch: string; workers: Record<string, string[]> };
   service?: { generation: number; attemptId: string; instanceId?: string };
   pendingFanOut?: { instanceId?: string; leaderBranch: string; workers: Record<string, PendingPublication> };
 }
@@ -582,6 +583,51 @@ function shellQuotePath(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+/** The command substitution (`$(...)` or backquotes) that starts at `index`, and the index of its last character. */
+function substitutionAt(command: string, index: number): { body: string; end: number } | undefined {
+  if (command[index] === '`') {
+    let body = '';
+    for (let at = index + 1; at < command.length; at += 1) {
+      if (command[at] === '`') return { body, end: at };
+      if (command[at] === '\\' && at + 1 < command.length) {
+        at += 1;
+        if (!'`\\$'.includes(command[at]!)) body += '\\';
+      }
+      body += command[at]!;
+    }
+    return undefined;
+  }
+  if (!command.startsWith('$(', index)) return undefined;
+  let depth = 1;
+  let doubleQuoted = false;
+  for (let at = index + 2; at < command.length; at += 1) {
+    const char = command[at]!;
+    if (char === '\\') {
+      at += 1;
+    } else if (char === '`' || command.startsWith('$(', at)) {
+      const nested = substitutionAt(command, at);
+      if (!nested) return undefined;
+      at = nested.end;
+    } else if (char === '"') {
+      doubleQuoted = !doubleQuoted;
+    } else if (doubleQuoted) {
+      continue;
+    } else if (char === "'") {
+      at = command.indexOf("'", at + 1);
+      if (at < 0) return undefined;
+    } else if (char === '#' && /[\s;|&(]/.test(command[at - 1]!)) {
+      at = command.indexOf('\n', at);
+      if (at < 0) return undefined;
+    } else if (char === '(') {
+      depth += 1;
+    } else if (char === ')') {
+      depth -= 1;
+      if (depth === 0) return { body: command.slice(index + 2, at), end: at };
+    }
+  }
+  return undefined;
+}
+
 type HereDocument = { body: string; quoted: boolean };
 /** Stands for a here-document in the text of splitShellText(). A Git config value cannot contain it. */
 const HERE_DOCUMENT_MARK = '\0';
@@ -601,6 +647,14 @@ function splitShellText(command: string, readDocuments = true): { command: strin
     if (char === '\\' && quote !== "'") {
       text += command.slice(index, index + 2);
       index += 1;
+      inWord = true;
+      continue;
+    }
+    // A command substitution has its own quotes, comments and here-documents.
+    const substitution = quote === "'" ? undefined : substitutionAt(command, index);
+    if (substitution) {
+      text += command.slice(index, substitution.end + 1);
+      index = substitution.end;
       inWord = true;
       continue;
     }
@@ -705,8 +759,8 @@ function shellExpansionValue(cwd: string, match: RegExpExecArray, variables: Map
  * operator (-a as unary, -b -c -d -e -f -g -h -k -L -N -O -p -r -s -S -u -w -x
  * -G and the binary -nt -ot -ef). A command with a pipe, a substitution or an
  * output redirection may pass printed text on to something that opens it, so
- * there every path counts. The command string of `sh -c` and of `eval` is read
- * the same way. A here-document is a script for a shell, text for `cat` and
+ * there every path counts. The command string of `sh -c` and of `eval` and the
+ * commands of a command substitution are read the same way. A here-document is a script for a shell, text for `cat` and
  * for commands that do not read it, and may name files for any other program.
  * `$PWD`, `$(pwd)`, the directories `git rev-parse` prints and variables the
  * command itself assigns are expanded first.
@@ -836,6 +890,17 @@ function commandMentionsLeaderPath(
         word += value;
         started = true;
         index += match[0].length - 1;
+        continue;
+      }
+      const substitution = substitutionAt(command, index);
+      if (substitution) {
+        const { body, end } = substitution;
+        // Arithmetic runs only the substitutions inside it.
+        const script = body.startsWith('(') && body.endsWith(')') ? `: "${body}"` : body;
+        if (commandMentionsLeaderPath(cwd, script, incomingTree, false, variables)) opensPath = true;
+        word += command.slice(index, end + 1);
+        started = true;
+        index = end;
         continue;
       }
     }
@@ -2193,6 +2258,8 @@ export async function startMergeOrchestrator(
   const workerBaseShas = new Map<string, string>();
   // Withdrawn worker tips stay ineligible on their old history until a reset or rebase onto the leader.
   const withdrawnTips = new Map<string, WithdrawnRecord>();
+  // Tips a worker received from others in a delivery the leader then lost. One base cannot cover two unrelated tips.
+  const lostDeliveries = new Map<string, string[]>();
   if (existsSync(persistedPath)) {
     try {
       const saved = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
@@ -2240,6 +2307,13 @@ export async function startMergeOrchestrator(
           });
         }
       }
+      const lost = saved.lostDeliveries;
+      if (lost?.leaderBranch === leaderBranchName && lost.instanceId === config.instanceId) {
+        for (const [name, tips] of Object.entries(lost.workers ?? {})) {
+          if (Array.isArray(tips) && tips.length > 0
+            && tips.every(sha => typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha))) lostDeliveries.set(name, tips);
+        }
+      }
     } catch {
       // Missing or unreadable state cannot establish a pending publication.
     }
@@ -2282,6 +2356,9 @@ export async function startMergeOrchestrator(
       ...(Object.keys(baseShas).length ? { baseShas } : {}),
       ...(withdrawnTips.size ? {
         withdrawnShas: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(withdrawnTips) },
+      } : {}),
+      ...(lostDeliveries.size ? {
+        lostDeliveries: { instanceId: config.instanceId, leaderBranch: leaderBranchName, workers: Object.fromEntries(lostDeliveries) },
       } : {}),
       ...(service ? { service } : {}),
       ...(pendingFanOut.size ? {
@@ -2369,16 +2446,45 @@ export async function startMergeOrchestrator(
     }
   }
 
+  /** Whether the worker has commits of `part` that the leader does not. A rewritten worker may hold only its first commits. */
+  function holdsLostPart(part: string, workerSha: string, leaderSha: string): boolean {
+    return sharedTips(part, workerSha).some((sha) => !isAncestor(sha, leaderSha));
+  }
+
+  function rememberLostParts(workerName: string, parts: string[]): void {
+    const known = lostDeliveries.get(workerName) ?? [];
+    const added = parts.filter((sha) => !known.includes(sha));
+    if (!added.length) return;
+    lostDeliveries.set(workerName, [...known, ...added]);
+    persistState();
+  }
+
+  // The worker's base covers only one side of a lost delivery, so nothing of it merges until the leader has every side
+  // again. A side is forgotten once the worker's base contains all that the worker has of it. Throws when Git cannot tell.
+  function lostDeliveryBlocks(entry: WorkerEntry, tips: WorkerTips): boolean {
+    const parts = lostDeliveries.get(entry.workerName);
+    if (!parts) return false;
+    if (parts.some((part) => holdsLostPart(part, tips.workerSha, tips.leaderSha))) return true;
+    const { baseSha } = entry;
+    const kept = parts.filter((part) => sharedTips(part, tips.workerSha).some((sha) => !baseSha || !isAncestor(sha, baseSha)));
+    if (kept.length === parts.length) return false;
+    if (kept.length) lostDeliveries.set(entry.workerName, kept);
+    else lostDeliveries.delete(entry.workerName);
+    persistState();
+    return false;
+  }
+
   // A receiver can already hold a publication, for example when a post-merge hook rebased it. Its baseline moves to what it
   // received, as after our own rebase: an older one would let its next publication replay the delivery after a leader reset.
   // Returns whether the receiver holds the delivery. Throws when Git cannot tell, so the caller can keep the evidence.
   function adoptDelivery(entry: WorkerEntry, receiverSha: string, delivery: WorkerTips, leaderSha: string): boolean {
+    // A hook may amend the merge, so the delivery is recognized by both histories it joins, not by its own SHA.
+    const parts = [delivery.leaderSha, delivery.workerSha];
+    rememberLostParts(entry.workerName, parts.filter((sha) => holdsLostPart(sha, receiverSha, leaderSha)));
     if (withdrawnTips.has(entry.workerName)) return false;
     const own = pendingPublicationStatus(entry);
     if (own === 'unreadable') throw new Error(`Could not verify the publication of ${entry.workerName}`);
     if (own === 'withdrawn') return false;
-    // A hook may amend the merge, so the delivery is recognized by both histories it joins, not by its own SHA.
-    const parts = [delivery.leaderSha, delivery.workerSha];
     const complete = parts.every((sha) => isAncestor(sha, receiverSha));
     // A part the leader no longer has stays the baseline, so the receiver cannot publish it again. A rewritten
     // receiver may have kept only the first commits of a part.
@@ -2645,11 +2751,22 @@ export async function startMergeOrchestrator(
     if (deliveries === 'unreadable') return 'unreadable';
     const { workerSha, leaderSha } = tips;
     if (isAncestor(workerSha, leaderSha)) {
-      if (withdrawnTips.delete(entry.workerName)) persistState();
+      const hadWithdrawn = withdrawnTips.delete(entry.workerName);
+      if (lostDeliveries.delete(entry.workerName) || hadWithdrawn) persistState();
       setWorkerBase(entry, workerSha);
       entry.consecutiveFailures = 0;
       entry.publicationBlocker = undefined;
       return 'integrated';
+    }
+    try {
+      if (lostDeliveryBlocks(entry, tips)) {
+        if (withdrawnTips.has(entry.workerName)) return 'unknown';
+        // Registration passes its base only once, so keep it until the leader has every side again.
+        entry.baseSha ??= freshWorktreeBaseSha;
+        return isInheritedTip(entry, workerSha) ? 'inherited' : 'unknown';
+      }
+    } catch {
+      return 'unreadable';
     }
     const withdrawal = withdrawalDisposition(entry, tips);
     if (withdrawal === 'blocked') return 'unknown';
@@ -3505,7 +3622,8 @@ export async function startMergeOrchestrator(
       }
       const hadBase = workerBaseShas.delete(workerName);
       const hadWithdrawn = withdrawnTips.delete(workerName);
-      if (workers.delete(workerName) || hadBase || hadWithdrawn) persistState();
+      const hadLost = lostDeliveries.delete(workerName);
+      if (workers.delete(workerName) || hadBase || hadWithdrawn || hadLost) persistState();
     },
 
     setPaused(value: boolean): void {
