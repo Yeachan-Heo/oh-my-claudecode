@@ -354,6 +354,24 @@ export function featureChoices(need: Need): string[][] {
   return [];
 }
 
+/**
+ * The features that the active needs of a feature depend on, as alternative lists, for `requires`. A need of features alone gives one
+ * list. A need that mixes features with other needs gives its list only while those other needs are unmet: then turning the features
+ * off stops the feature; while one of them holds, it does not.
+ */
+export function requiredChoices(needs: readonly Need[], context: NeedContext, registry: Registry = REGISTRY): string[][] {
+  return needs.flatMap((need) => {
+    if (!needActive(need, context)) return [];
+    if (need.kind === 'feature') return [need.anyOf];
+    if (need.kind !== 'any') return [];
+    const leaves = activeLeafNeeds([need], context);
+    const features = leaves.flatMap((leaf) => (leaf.kind === 'feature' ? leaf.anyOf : []));
+    if (features.length === 0) return [];
+    const others = leaves.filter((leaf) => leaf.kind !== 'feature');
+    return others.every((leaf) => missingOf(leaf, context, registry).length > 0) ? [features] : [];
+  });
+}
+
 /** The variable a switch reads through `env`, `list` or `command`. */
 function variableName(sw: Switch): string | undefined {
   if (sw.kind === 'env' || sw.kind === 'list') return sw.env;

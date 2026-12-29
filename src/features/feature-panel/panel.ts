@@ -22,7 +22,7 @@ import {
   type ConfigValue,
 } from './config-store.js';
 import { GROUPS } from './groups.js';
-import { featureChoices, missingGaps, missingNeeds, type NeedContext } from './needs.js';
+import { featureChoices, missingGaps, missingNeeds, requiredChoices, type NeedContext } from './needs.js';
 import { loadedBySettings, readsSessionLayers, REGISTRY, settingsValueSeen, variableOf } from './registry.js';
 import { READERS, type ReaderOutcome } from './readers.js';
 import {
@@ -385,8 +385,8 @@ const ALSO_ON_START = 'Also on through another variable';
  * when its own switch is 0 or the variable is not set. Each note names the variables to turn off.
  */
 const ALSO_ON = {
-  HOMEASSISTANT: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1, or homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Turn those off too.`,
-  HOMEASSISTANT_TOOLS: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1. Turn it off too.`,
+  HOMEASSISTANT: `${ALSO_ON_START}: homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this bundle off again. Its own switch, OMC_HOMEASSISTANT, is set off too.`,
+  HOMEASSISTANT_TOOLS: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1. Turn it off, then turn this bundle off again. Its own switch is the homeassistant item in OMC_ENABLE_TOOLS.`,
 } as const;
 
 type AlsoOnReader = keyof typeof ALSO_ON;
@@ -852,7 +852,7 @@ function buildPanel(deps: PanelDeps): Built {
       missing: gaps.map((gap) => gap.text),
       gaps,
       offeredByHand: feature.switch.kind === 'manual' && feature.switch.env === undefined,
-      requires: feature.needs.flatMap((need) => featureChoices(need)),
+      requires: requiredChoices(feature.needs, needsOf(feature, featureCtx), deps.registry),
       appliesAfter: appliesAfterOf(feature),
       settings: settings.map((setting) => settingViewOf(setting, feature, ctx)),
       searchNames: [feature.id, ...(variable === undefined ? [] : [variable]), ...settings.map((setting) => setting.name)],
@@ -923,7 +923,9 @@ const SESSION_OLD_NOTE = 'This session still holds an earlier value; start a new
 /** The view with `oldInSession` and its note, when its variable was dropped by `withoutOldSessionValues`. */
 function markOld<T extends SwitchView>(view: T, sw: Switch | undefined, old: ReadonlySet<string>): T {
   const name = sw === undefined ? undefined : sessionVariableOf(sw);
-  if (name === undefined || !old.has(name)) return view;
+  // A tool group also depends on OMC_DISABLE_TOOLS, which the session may hold from an earlier value.
+  const disabledOld = sw?.kind === 'list' && sw.env === 'OMC_ENABLE_TOOLS' && old.has('OMC_DISABLE_TOOLS');
+  if (!disabledOld && (name === undefined || !old.has(name))) return view;
   const note = view.note === undefined ? SESSION_OLD_NOTE : `${view.note} ${SESSION_OLD_NOTE}`;
   return { ...view, oldInSession: true, note };
 }

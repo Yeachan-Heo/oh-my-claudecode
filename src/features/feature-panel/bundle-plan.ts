@@ -99,6 +99,7 @@ const NOT_REMEMBERED = 'does not remember that you turned it off';
 const LIST_NOTE = 'a list does not remember who turned it off';
 const SET_BY_YOU_NOTE = 'on, set by you -> on by default';
 const DEPENDS_NOTE = 'back to its default';
+const OPTION_OFF_BY_YOU_NOTE = 'off, set by you; the bundle turns it on';
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Lookups
@@ -536,19 +537,23 @@ function optionPieces(
       blockedBy ??= view.held;
       continue;
     }
+    // An option the user turned off is turned on again by the bundle: the row says so, since nothing else would.
     drafts.push(
-      draftOf({
-        target: { option: option.name },
-        id: found.id,
-        title: found.title,
-        role: 'option',
-        category: CATEGORY[m.role],
-        order,
-        view,
-        to: 'on',
-        mode: option.mode,
-        gaps: [],
-      }),
+      withNote(
+        draftOf({
+          target: { option: option.name },
+          id: found.id,
+          title: found.title,
+          role: 'option',
+          category: CATEGORY[m.role],
+          order,
+          view,
+          to: 'on',
+          mode: option.mode,
+          gaps: [],
+        }),
+        view.offByUser ? OPTION_OFF_BY_YOU_NOTE : undefined,
+      ),
     );
   }
   return blockedBy === undefined ? { drafts, left } : { drafts, left, blockedBy };
@@ -561,6 +566,10 @@ function freeUnit(model: PanelModel, m: Member, order: number): Unit {
   if (isCustom(model, m)) {
     unit.left.push(leftOf(model, m, CUSTOM_TEXT));
     return unit;
+  }
+  // On in another mode than the bundle uses: it stays as it is, and the row says so, as positionUnit does.
+  if (memberState(model, m) === 'on' && m.mode !== undefined && (view.mode ?? 'on') !== m.mode) {
+    unit.left.push(leftOf(model, m, `on, ${view.mode ?? 'on'}; the bundle uses ${m.mode}`));
   }
   if (memberState(model, m) !== 'on' && !manualWithOptions(m)) {
     // Without its own switch a member's options decide it; they are processed below.

@@ -17,7 +17,7 @@ import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { NOTE as BROWSER_NOTE } from './adapters/browser.js';
 import { readConfigKey } from './config-store.js';
-import { activeLeafNeeds, checkResult, envNeedNames, missingNeeds, type NeedContext } from './needs.js';
+import { activeLeafNeeds, checkResult, envNeedNames, missingGaps, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, locationOf, type PanelDeps } from './panel.js';
 import { loadedBySettings, readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
 import {
@@ -565,7 +565,7 @@ async function programFindings(run: Run): Promise<Finding[]> {
   return out;
 }
 
-/** What to do for a need that is not met. Only the needs that `missingNeeds` answers reach here; `sentence` is the one it gave for `need`. */
+/** What to do for a need that is not met. Only the gaps that `missingGaps` gives reach here; `sentence` is the text of its gap. */
 function stepOf(need: Need, surface: FeatureEntry['surface'], sentence: string): string {
   switch (need.kind) {
     case 'env': {
@@ -614,15 +614,10 @@ function needFindings(run: Run): Finding[] {
       if (need.check !== undefined) out.push(...checkFindings(run, need.check));
       continue;
     }
-    if (need.kind === 'any' && leafNeeds(need).some((leaf) => leaf.kind === 'command')) {
-      // The panel never sees a command as met, so an `any` with one is not known to be missing: the command may hold it.
-      for (const sentence of missingNeeds([need], needContextOf(run))) {
-        out.push(unknown(sentence, stepOf(need, run.entry.surface, sentence)));
-      }
-      continue;
-    }
-    for (const sentence of missingNeeds([need], needContextOf(run))) {
-      out.push(problem(sentence, stepOf(need, run.entry.surface, sentence)));
+    // A gap the panel cannot check (`unchecked`) is unknown, not a problem: a command, an `any` with one, or a feature the panel cannot see.
+    for (const gap of missingGaps([need], needContextOf(run), run.deps.registry)) {
+      const step = stepOf(need, run.entry.surface, gap.text);
+      out.push(gap.kind === 'unchecked' ? unknown(gap.text, step) : problem(gap.text, step));
     }
   }
   return out;

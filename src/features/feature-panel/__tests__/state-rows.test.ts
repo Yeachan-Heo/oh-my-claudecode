@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { gapsOf, missingNeeds, switchesOf, type NeedContext } from '../needs.js';
 import { REGISTRY } from '../registry.js';
 import { applyChangesWith, defaultDeps, loadBundlePanelWith, loadPanelWith, withoutOldSessionValues, type PanelDeps } from '../panel.js';
-import type { FeatureView, Gap, Need, PanelModel, Registry } from '../types.js';
+import type { FeatureEntry, FeatureView, Gap, Need, PanelModel, Registry } from '../types.js';
 
 // One test per row of the tables in part 5 of the plan (state and switches). Each expected value comes from running the code.
 
@@ -258,5 +258,40 @@ describe('part 5: a feature need on a feature the panel cannot see (gapsOf)', ()
     expect(missingNeeds([need], context(), registry)).toEqual([
       'Turn on provider-workers first; the panel cannot see whether it is on.',
     ]);
+  });
+
+  // `requires` of a feature with the given needs, read through the panel with a registry that holds only that feature.
+  function requiresOf(needs: Need[], shell: Record<string, string>): string[][] {
+    const base = REGISTRY.features.find((feature) => feature.id === 'provider-workers')!;
+    const dependent: FeatureEntry = { ...base, id: 'mixed-dependent', needs };
+    const view = loadPanelWith({ ...depsWith(shell), registry: { ...REGISTRY, features: [dependent] } }).features.find(
+      (feature) => feature.id === 'mixed-dependent',
+    );
+    return view!.requires;
+  }
+
+  it('requires: a need of features alone is one list of its features', () => {
+    expect(requiresOf([{ kind: 'any', of: [{ kind: 'feature', anyOf: ['plain-helper'] }, { kind: 'feature', anyOf: ['other-helper'] }] }], {})).toEqual([
+      ['plain-helper', 'other-helper'],
+    ]);
+  });
+
+  it('requires: a mixed need keeps its features while the other member is unmet, so turning them off stops the feature', () => {
+    const need: Need = { kind: 'any', of: [{ kind: 'feature', anyOf: ['plain-helper'] }, { kind: 'env', anyOf: ['OMC_TEST_KEY'] }] };
+    expect(requiresOf([need], {})).toEqual([['plain-helper']]);
+  });
+
+  it('requires: a mixed need gives nothing while its other member holds, so turning the features off keeps it working', () => {
+    const need: Need = { kind: 'any', of: [{ kind: 'feature', anyOf: ['plain-helper'] }, { kind: 'env', anyOf: ['OMC_TEST_KEY'] }] };
+    expect(requiresOf([need], { OMC_TEST_KEY: '1' })).toEqual([]);
+  });
+});
+
+describe('a tool group that the old OMC_DISABLE_TOOLS of the session names', () => {
+  it('gets the note to start a new session, since the session still holds the earlier value', () => {
+    writeUserEnv({ OMC_ENABLE_TOOLS: 'homeassistant' });
+    const view = featureOf(loadBundlePanelWith(depsWith({ CLAUDECODE: '1', OMC_DISABLE_TOOLS: 'homeassistant' })), 'tools-homeassistant');
+    expect(view.oldInSession).toBe(true);
+    expect(view.note).toContain(SESSION_NOTE);
   });
 });

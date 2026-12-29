@@ -853,6 +853,33 @@ describe('diagnoseFeatureWith', () => {
     expect(findings).toContainEqual(expect.objectContaining({ status: 'ok', message: 'OMC_AGENT_TYPE_DENY: set in settings.json.' }));
   });
 
+  it('reports a feature need on a feature the panel cannot see as unknown, not as a problem', async () => {
+    const helper = feature({ id: 'hand-helper', switch: { kind: 'manual' } });
+    const dependent = feature({ id: 'hand-dependent', needs: [{ kind: 'feature', anyOf: ['hand-helper'] }] });
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([dependent, helper]) }), 'hand-dependent', ctxWith());
+    expect(problems(findings)).toEqual([]);
+    expect(findings).toContainEqual(
+      expect.objectContaining({ status: 'unknown', message: 'Turn on hand-helper first; the panel cannot see whether it is on.' }),
+    );
+  });
+
+  describe('OMC_RUN_BUDGET_USD in settings.json only, by the mode of budget-enforce', () => {
+    const settingsOnly = (mode: string) => {
+      userSettings({ env: { OMC_RUN_BUDGET_USD: '5' } });
+      return diagnoseFeatureWith(depsWith({ env: { PATH: '', OMC_BUDGET_ENFORCE: mode } }), 'budget-enforce', ctxWith());
+    };
+
+    it.each(['off', 'shadow'])('gives no shell warning in mode %s, which blocks nothing', async (mode) => {
+      expect(JSON.stringify(await settingsOnly(mode))).not.toContain('commands in a plain shell');
+    });
+
+    it('warns in mode hard, which blocks, that a plain shell does not see the value', async () => {
+      expect(problems(await settingsOnly('hard'))).toContainEqual(
+        expect.objectContaining({ message: 'OMC_RUN_BUDGET_USD is set in settings.json only; commands in a plain shell do not see it.' }),
+      );
+    });
+  });
+
   describe('a manual switch with a variable (OMC_STATE_DIR)', () => {
     const stateDir = feature({
       id: 'state-dir',
