@@ -416,6 +416,20 @@ describe('auto-merge leader command working directory', () => {
     ['a variable a function copies', 'cat; copy() { G=$F; }; F=.git/extra; copy; cat "$G"'],
     ['a function that calls another one', 'cat; a() { cat "$F"; }; b() { a; }; F=.git/extra; if b; then :; fi'],
     ['a function with a subshell as its body', 'cat; a() ( cat "$F" ); F=.git/extra; a && :'],
+    ['a saved PWD value after cd', 'cat; r=$PWD; cd /; cat "$r/.git/extra"'],
+    ['a path after cd back to OLDPWD', 'cat; cd / ; cd "$OLDPWD"; cat .git/extra'],
+    ['a path after cd back with dash', 'cat; cd .git; cd - >/dev/null; cat .git/extra'],
+    ['a path after a failed cd', 'cat; cd missing 2>/dev/null || cat .git/extra'],
+    ['a path after cd to the printed Git directory', 'cat; cd "$(git rev-parse --git-dir)" && cat extra'],
+    ['a path after cd in a loop', 'cat; for d in .git; do (cd $d; cat extra); done'],
+    ['a path after cd in a shell command string', "cat; cd .git; sh -c 'cat extra'"],
+    ['a path after cd in inline Python', `cat; cd .git; python3 -c 'print(open("extra").read(), end="")'`],
+    ['a path after cd before a pipe', 'cat; cd .git | :; cat .git/extra'],
+    ['a path passed to a function as PWD', 'cat; f() { cd /; cat "$1/.git/extra"; }; f "$PWD"'],
+    ['a path from an exported PWD in a shell command string', `cat; export R=$PWD; cd /; sh -c 'cat "$R/.git/extra"'`],
+    ['a path from a PWD default value', 'cat; : "${R:=$PWD}"; cd /; cat "$R/.git/extra"'],
+    ['a path from a saved Git directory value', 'cat; g=$(git rev-parse --git-dir); cat "$g/extra"'],
+    ['a path from PWD in inline Python', `cat; python3 -c "print(open('$PWD/.git/extra').read(), end='')"`],
     ['a function a subshell redefines', 'cat; f() { cat "$F"; }; (f() { :; }); F=.git/extra; f'],
     ['a path from PWD saved before cd', 'cat; r=$PWD; cd /; cat "$r/.git/extra"'],
     ['a path after cd back to OLDPWD', 'cat; cd / ; cd "$OLDPWD"; cat .git/extra'],
@@ -862,6 +876,42 @@ describe('auto-merge leader command working directory', () => {
     expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
   });
 
+  it.each([
+    ['literal absolute path', 'cat; cat 0-marker.txt; cat @ROOT@/.git/local >/dev/null'],
+    ['literal absolute path in inline Python', `cat; cat 0-marker.txt; python3 -c "open('@ROOT@/.git/local').read()"`],
+    ['saved checkout root', 'cat; r=$PWD; cd /; cat "$r/0-marker.txt"'],
+    ['cd literal absolute path', 'cat; cat 0-marker.txt; (cd @ROOT@/.git && cat local >/dev/null)'],
+  ])('does not treat %s as a leader dependency', async (_name, smudge) => {
+    const { repoRoot, leaderBranch } = config;
+    writeFileSync(join(repoRoot, '0-marker.txt'), 'old\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '0-marker.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base marker');
+    writeFileSync(join(repoRoot, '.git', 'local'), 'present\n');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.unused.clean', 'cat');
+    git(repoRoot, 'config', '--file', policy, 'filter.unused.smudge',
+      smudge.replaceAll('@ROOT@', repoRoot));
+    git(repoRoot, 'config', '--file', policy, 'filter.unused.required', 'true');
+    installGitHook('pre-merge-commit', 'grep -qx new 0-marker.txt && grep -qx new data.txt || exit 1');
+
+    const worker = fixture.workers[0];
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(worker.worktreePath, '.gitattributes'), 'data.txt filter=unused\n');
+    writeFileSync(join(worker.worktreePath, '0-marker.txt'), 'new\n');
+    git(worker.worktreePath, 'add', '.gitattributes', '0-marker.txt');
+    git(worker.worktreePath, 'commit', '-m', 'add unused filter and marker');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
   it('uses git rev-parse --show-toplevel and the Git environment of native Git inside a filter', async () => {
     const { repoRoot } = config;
     const log = join(repoRoot, '..', 'top-filter-log');
@@ -995,6 +1045,38 @@ describe('auto-merge leader command working directory', () => {
     expect(args[3]).toBe('7');
     expect(args[4]).toBe('conflict.txt');
     expect(args[5]).toBe('%');
+  });
+
+  it('runs a filter that reads the Git directory of a leader linked worktree', async () => {
+    const { repoRoot, leaderBranch } = config;
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(repoRoot, 'checkout', '--detach');
+    const leaderCheckout = join(repoRoot, '..', 'leader-worktree');
+    git(repoRoot, 'worktree', 'add', '-q', '--force', leaderCheckout, leaderBranch);
+    const gitDir = git(leaderCheckout, 'rev-parse', '--absolute-git-dir');
+    writeFileSync(join(gitDir, 'extra'), 'leader\n');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.linked.clean', 'cat');
+    git(repoRoot, 'config', '--file', policy, 'filter.linked.smudge',
+      'cat; cat "$(git rev-parse --git-dir)/extra" >/dev/null || exit 1');
+    git(repoRoot, 'config', '--file', policy, 'filter.linked.required', 'true');
+
+    const worker = fixture.workers[0];
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(worker.worktreePath, '.gitattributes'), 'data.txt filter=linked\n');
+    git(worker.worktreePath, 'add', '.gitattributes');
+    git(worker.worktreePath, 'commit', '-m', 'add linked worktree filter');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
   });
 });
 

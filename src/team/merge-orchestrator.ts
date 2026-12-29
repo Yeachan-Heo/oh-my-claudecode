@@ -819,9 +819,11 @@ function hasPathSeparator(value: string): boolean {
 
 /** The word has no quotes any more, so shell syntax in it is part of a file name or a pattern for file names. */
 function isLeaderCommandPath(value: string): boolean {
-  return value.length > 0
-    && !value.startsWith('-')
-    && !value.startsWith('~');
+  return isLeaderDirectoryPath(value)
+    || (value.length > 0
+      && !isAbsolute(value)
+      && !value.startsWith('-')
+      && !value.startsWith('~'));
 }
 
 /** The file names an operand may carry inside one word: `--file=x`, `if=x`, `-fx`, `-nfx` and `-vname=x`. */
@@ -1000,18 +1002,48 @@ const SHELL_VARIABLE = `[A-Za-z_][A-Za-z0-9_]*|[0-9]`;
 const SHELL_BRACED_VARIABLE = `[A-Za-z_][A-Za-z0-9_]*|[0-9]+`;
 const SHELL_EXPANSION = `\\$(?:(${SHELL_VARIABLE})|\\{(${SHELL_BRACED_VARIABLE})\\}|\\((${DIRECTORY_COMMAND})\\))|\`(${DIRECTORY_COMMAND})\``;
 
+/**
+ * Stands for the checkout root in a path that came from the shell working directory (`$PWD`, `pwd`, `git rev-parse`).
+ * No real path starts here, so the value stays distinct from a literal absolute path through assignments, exports,
+ * arguments and later `cd`. It is decoded before any file lookup or Git call.
+ */
+const LEADER_DIRECTORY_MARKER = 'gjc_leader_directory_root';
+const LEADER_DIRECTORY_ROOT = `/__${LEADER_DIRECTORY_MARKER}__`;
+
+function containsLeaderDirectoryMarker(value: string): boolean {
+  return value.includes(LEADER_DIRECTORY_MARKER);
+}
+
+function isLeaderDirectoryPath(value: string): boolean {
+  return value === LEADER_DIRECTORY_ROOT || value.startsWith(`${LEADER_DIRECTORY_ROOT}/`);
+}
+
+function leaderDirectoryPath(value: string): string {
+  return value === LEADER_DIRECTORY_ROOT ? '.' : value.slice(LEADER_DIRECTORY_ROOT.length + 1);
+}
+
+function leaderDirectoryValue(path: string): string {
+  const suffix = path === '.' || path === '' ? '' : path.replace(/^\.\/+/, '');
+  return suffix ? `${LEADER_DIRECTORY_ROOT}/${suffix}` : LEADER_DIRECTORY_ROOT;
+}
+
+/** The shell-visible value of a working directory: a marker for a cwd-derived directory, a literal path for a fixed one. */
+function directoryValue(directory: string): string {
+  return isAbsolute(directory) ? directory : leaderDirectoryValue(directory);
+}
+
 /** The working directory relative to the checkout root, with symlinks followed before `..`. */
 function shellRelativePath(cwd: string, path: string): string {
   const absolute = cleanCheckoutPath(cwd, path).absolute;
   return relative(resolve(cwd), absolute).split(sep).join('/') || '.';
 }
 
-/** A path name relative to the shell working directory as a path relative to the checkout root; undefined when it leaves it. */
+/** A path name relative to the shell working directory as a path relative to the checkout root. */
 function shellPathName(cwd: string, directory: string, name: string): string | undefined {
   const path = isAbsolute(name) ? shellRelativePath(cwd, name)
     : directory === '.' ? name
       : shellRelativePath(cwd, `${directory}/${name}`);
-  return path === '..' || path.startsWith('../') || isAbsolute(path) ? undefined : path;
+  return isAbsolute(path) ? undefined : path;
 }
 
 /** A file name pattern from the shell working directory, relative to the checkout root. */
@@ -1029,8 +1061,15 @@ function shellPattern(directory: string, pattern: string): string {
 /** Whether a path name in text from the shell working directory names a file in the leader checkout only. */
 function leaderPathNameMention(cwd: string, name: string, directory: string | undefined, incomingTree?: string): boolean {
   if (!isLeaderCommandPath(name)) return false;
-  if (!isAbsolute(name) && directory === undefined) return hasPathSeparator(name);
-  const path = shellPathName(cwd, directory ?? '.', name);
+  if (isLeaderDirectoryPath(name)) {
+    const path = leaderDirectoryPath(name);
+    return !containsLeaderDirectoryMarker(path)
+      && absoluteLeaderTreePath(cwd, path, incomingTree) !== undefined;
+  }
+  if (containsLeaderDirectoryMarker(name) || isAbsolute(name)) return false;
+  if (directory === undefined) return hasPathSeparator(name);
+  if (isAbsolute(directory)) return false;
+  const path = shellPathName(cwd, directory, name);
   if (path === undefined) return false;
   return (hasPathSeparator(name) || existsSync(join(cwd, path)))
     && absoluteLeaderTreePath(cwd, path, incomingTree) !== undefined;
@@ -1048,19 +1087,21 @@ function shellExpansionValue(
   return shellDirectoryCommandValue(cwd, match[3] ?? match[4] ?? '', directory);
 }
 
-/** What a directory command substitution prints, as an absolute path so that a later cd cannot change what it names. */
+/** What a directory command substitution prints, as a value anchored to where it came from so that a later cd cannot change it. */
 function shellDirectoryCommandValue(cwd: string, command: string, directory: string | undefined): string | undefined {
   if (directory === undefined) return undefined;
   const gitDirectory = /--(?:absolute-git-dir|git-dir|git-common-dir)/.exec(command);
   if (gitDirectory) {
     try {
-      return resolve(cwd, gitOutput(cwd, 'rev-parse', gitDirectory[0]));
+      const path = safeRealpath(resolve(cwd, gitOutput(cwd, 'rev-parse', gitDirectory[0])));
+      const relativePath = relative(safeRealpath(cwd), path).split(sep).join('/') || '.';
+      return isAbsolute(relativePath) ? relativePath : leaderDirectoryValue(relativePath);
     } catch {
       return undefined;
     }
   }
-  if (/--show-toplevel/.test(command)) return resolve(cwd);
-  return resolve(cwd, directory);
+  if (/--show-toplevel/.test(command)) return leaderDirectoryValue('.');
+  return isAbsolute(directory) ? directory : leaderDirectoryValue(directory);
 }
 
 /** The index of the `}` that ends the parameter expansion whose `${` is at `index`. */
@@ -1412,7 +1453,7 @@ function commandMentionsLeaderPath(
   commandText: string,
   incomingTree?: string,
   outputIsShown = true,
-  inherited: ReadonlyMap<string, string> = new Map([...Object.entries(process.env) as Array<[string, string]>, ['PWD', resolve(cwd)]]),
+  inherited: ReadonlyMap<string, string> = new Map([...Object.entries(process.env) as Array<[string, string]>, ['PWD', leaderDirectoryValue('.')]]),
   functions: ShellFunctions = { known: new Map(), depth: 0 },
   directory: string | undefined = '.',
 ): boolean {
@@ -1711,8 +1752,15 @@ function shellRunMentionsLeaderPath(
   );
   const namesLeaderPath = (name: string, isOperand = true): boolean => {
     if (!isLeaderCommandPath(name)) return false;
-    if (!isAbsolute(name) && directory === undefined) return hasPathSeparator(name) || isOperand;
-    const path = shellPathName(cwd, directory ?? '.', name);
+    if (isLeaderDirectoryPath(name)) {
+      const path = leaderDirectoryPath(name);
+      return !containsLeaderDirectoryMarker(path) && !trackedNames.has(path)
+        && absoluteLeaderTreePath(cwd, path, incomingTree) !== undefined;
+    }
+    if (containsLeaderDirectoryMarker(name) || isAbsolute(name)) return false;
+    if (directory === undefined) return hasPathSeparator(name) || isOperand;
+    if (isAbsolute(directory)) return false;
+    const path = shellPathName(cwd, directory, name);
     if (path === undefined) return false;
     return !trackedNames.has(path)
       && (hasPathSeparator(name) || (isOperand && existsSync(join(cwd, path))))
@@ -1721,7 +1769,22 @@ function shellRunMentionsLeaderPath(
   /** The files that the shell puts in place of the word. None for a redirection, where `sh` takes the name as it is. */
   const matchedFiles = (): string[] => {
     if (inputRedirection || !/[*?[]/.test(pattern) || (program === undefined && SHELL_ASSIGNMENT.test(word))) return [];
-    if (directory === undefined) return [];
+    if (isLeaderDirectoryPath(pattern)) {
+      const rootPattern = leaderDirectoryPath(pattern);
+      if (containsLeaderDirectoryMarker(rootPattern)) return [];
+      const files = expandShellGlob(cwd, rootPattern);
+      if (files.length === 0) return files;
+      try {
+        for (const name of gitOutput(cwd, 'ls-files', '-z', '--', `:(glob)${rootPattern}`).split('\0')) {
+          if (name && lstatSync(join(cwd, name)).isFile()) trackedNames.add(name);
+        }
+      } catch {
+        // Each name is looked up on its own.
+      }
+      return files.map(name => leaderDirectoryValue(name));
+    }
+    if (containsLeaderDirectoryMarker(pattern) || directory === undefined) return [];
+    if (isAbsolute(directory)) return expandShellGlob(directory, pattern);
     const base = directory === '.' ? cwd : resolve(cwd, directory);
     const files = expandShellGlob(base, pattern);
     if (files.length === 0) return files;
@@ -1812,7 +1875,8 @@ function shellRunMentionsLeaderPath(
       const old = directory;
       directory = undefined;
       previousDirectory = old;
-      if (old !== undefined) variables.set('OLDPWD', resolve(cwd, old));
+      if (old !== undefined) variables.set('OLDPWD', directoryValue(old));
+      else variables.delete('OLDPWD');
       variables.delete('PWD');
       return;
     }
@@ -1821,12 +1885,12 @@ function shellRunMentionsLeaderPath(
       directory = next;
       previousDirectory = old;
       if (old !== undefined) {
-        const previous = resolve(cwd, old);
+        const previous = directoryValue(old);
         variables.set('OLDPWD', previous);
         search.values.add(previous);
       } else variables.delete('OLDPWD');
       if (next !== undefined) {
-        const current = resolve(cwd, next);
+        const current = directoryValue(next);
         variables.set('PWD', current);
         search.values.add(current);
       } else variables.delete('PWD');
@@ -1845,9 +1909,23 @@ function shellRunMentionsLeaderPath(
       remember(undefined, directory);
       return;
     }
-    const path = isAbsolute(text) ? shellRelativePath(cwd, text)
-      : directory === undefined ? undefined
-        : shellRelativePath(cwd, directory === '.' ? text : `${directory}/${text}`);
+    if (containsLeaderDirectoryMarker(text) && !isLeaderDirectoryPath(text)) {
+      remember(undefined, directory);
+      return;
+    }
+    let path: string | undefined;
+    if (isLeaderDirectoryPath(text)) {
+      const marked = leaderDirectoryPath(text);
+      path = containsLeaderDirectoryMarker(marked) ? undefined : shellRelativePath(cwd, marked);
+    } else if (isAbsolute(text)) {
+      path = resolve(cwd, text);
+    } else if (directory === undefined) {
+      path = undefined;
+    } else if (isAbsolute(directory)) {
+      path = resolve(directory, text);
+    } else {
+      path = shellRelativePath(cwd, directory === '.' ? text : `${directory}/${text}`);
+    }
     if (path === undefined) {
       remember(undefined, directory);
       return;
