@@ -1364,7 +1364,7 @@ function commandMentionsLeaderPath(
       choose: (count, state) => {
         if (search.stopped) return 0;
         if (next === choices.length) {
-          // An earlier run got here with the same variables and has tried everything that can follow.
+          // An earlier run got here with the same variables and functions and has tried everything that can follow.
           const key = state();
           if (seen.has(key)) {
             search.stopped = true;
@@ -1481,7 +1481,7 @@ function shellRunMentionsLeaderPath(
       [...values].filter(([name, value]) => inherited.get(name) !== value).sort(([first], [second]) => (first < second ? -1 : 1)),
       [...inherited.keys()].filter(name => !values.has(name)),
     ];
-    return JSON.stringify([position, command, count, variables, ...scopes, chosen], (_key, value: unknown) => (
+    return JSON.stringify([position, command, count, snapshot(), ...scopes, chosen], (_key, value: unknown) => (
       value instanceof Map ? changes(value as Map<string, string>) : value
     ));
   });

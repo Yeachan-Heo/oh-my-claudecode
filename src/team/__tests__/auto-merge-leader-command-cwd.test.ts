@@ -417,6 +417,8 @@ describe('auto-merge leader command working directory', () => {
     ['a function that calls another one', 'cat; a() { cat "$F"; }; b() { a; }; F=.git/extra; if b; then :; fi'],
     ['a function with a subshell as its body', 'cat; a() ( cat "$F" ); F=.git/extra; a && :'],
     ['a function a subshell redefines', 'cat; f() { cat "$F"; }; (f() { :; }); F=.git/extra; f'],
+    ['a function branches define differently before an and-list', 'cat; true && if test -n "$X"; then f() { :; }; else f() { cat "$F"; }; fi; F=.git/extra; f'],
+    ['a function branches define differently in the other order', 'cat; true && if test -n "$X"; then f() { cat "$F"; }; else f() { :; }; fi; F=.git/extra; f'],
     ['a function called in a substitution', 'cat; a() { cat "$F"; }; F=.git/extra; tail="$(a)" || exit 1; echo "$tail"'],
     ['a function called by eval', 'cat; a() { cat "$F"; }; F=.git/extra; eval a'],
     ['a function with a here-document', 'cat; a() { xargs cat <<A\n$F\nA\n}; F=.git/extra; a; cat <<B\nprivate\nB'],
