@@ -532,6 +532,8 @@ describe('a Claude Code session keeps the file, not the shell value', () => {
   it('a note of the bundle shows in the preview even when nothing is to turn off, and in show', async () => {
     process.env.CLAUDECODE = '1';
     process.env.OMC_TELEGRAM = '1';
+    // Without OMC_NOTIFY, notify is depends and turning the bundle off writes it; settings.json at 0 makes it off, so nothing is to turn off.
+    writeSettings({ OMC_NOTIFY: '0' });
     await run('bundle', 'disable', 'chat-notifications');
     expect(output()).toContain('Nothing to turn off here.');
     expect(output()).toContain('Note: This session still holds an earlier value; start a new session.');
