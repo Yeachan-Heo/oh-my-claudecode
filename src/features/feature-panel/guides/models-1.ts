@@ -35,7 +35,7 @@ export const guide: GuideFile = {
     'provider-model-catalog': {
       does: 'A long session on another provider is shortened before it outgrows the model. OMC looks up how much text each model holds in a built-in copy of the models.dev list and passes the number to Claude Code. Without this, OMC assumes 200,000 tokens unless your profile gives a number.',
       when: 'Your provider\'s model holds 128,000 tokens, and long sessions fail because Claude Code believes there is more room.',
-      after: 'The smallest window of the profile\'s models applies to the whole session. A model missing from the list counts as 200,000 tokens; a contextWindow in the profile wins. The panel switch reaches only commands that Claude runs; in your own terminal put OMC_PROVIDER_MODEL_CATALOG=1 before the start command.',
+      after: 'The smallest window of the profile\'s models applies to the whole session. A model missing from the list counts as 200,000 tokens; a contextWindow in the profile wins. provider-launch.cjs follows this switch. For provider-team.cjs in your own terminal, put OMC_PROVIDER_MODEL_CATALOG=1 before the command.',
       with: [
         { feature: 'provider-workers', why: 'Only sessions and workers on a provider profile use this number.' },
       ],
@@ -78,7 +78,7 @@ export const guide: GuideFile = {
     kiro: {
       does: 'Workers and sessions can run on the models of Kiro, a coding assistant from AWS. The provider profile needs your Kiro key, which starts with ksk_, and models with wireApi set to kiro. While this is off, OMC refuses such a profile.',
       when: 'You pay for Kiro, have credits left this month and want workers to use them.',
-      after: 'Your conversation and code go to Kiro, and the requests present themselves as Kiro\'s own command-line program. The provider proxy must be running. The panel switch reaches only commands that Claude runs; in your own terminal put OMC_KIRO=1 before each provider command, including the start of the proxy.',
+      after: 'Your conversation and code go to Kiro, and the requests present themselves as Kiro\'s own command-line program. The provider proxy must be running. Your own session and the proxy follow this switch. In your own terminal, put OMC_KIRO=1 before provider-team.cjs and provider-task.cjs.',
       with: [
         { feature: 'provider-proxy', why: 'Required: it translates between Claude Code and Kiro.' },
         { feature: 'provider-translated-main', why: 'Required if your own session, not only workers, should run on Kiro.' },
@@ -97,7 +97,7 @@ export const guide: GuideFile = {
     'provider-translated-main': {
       does: 'The session you type in can run on a model from Ollama, GitHub Copilot or Kiro. Such models use another request format than Claude, so the provider proxy translates each message. While this is off, OMC allows them only for workers and refuses to start your session.',
       when: 'A model runs in Ollama on your computer, and you want to talk to it in Claude Code, not only send it jobs.',
-      after: 'OMC does not check that the model can use tools: it may chat well and still fail to read or edit files. The script probe-main-session-tools.cjs tests this. The provider proxy must be running. From your own terminal, put OMC_PROVIDER_TRANSLATED_MAIN=1 before provider-launch.cjs; the panel switch does not reach it.',
+      after: 'OMC does not check that the model can use tools: it may chat well and still fail to read or edit files. The script probe-main-session-tools.cjs tests this. The provider proxy must be running. You start the session with provider-launch.cjs.',
       with: [
         { feature: 'provider-proxy', why: 'Required: without this server the session does not start.' },
       ],
@@ -119,8 +119,8 @@ export const guide: GuideFile = {
     moa: {
       does: 'Several models work on one question. Each gives advice, and a last model, which can also use tools, writes the answer you see. You choose the models in the moa section of a provider profile. A set named duo can then be picked as the model claude-moa-duo.',
       when: 'You are choosing a database design and want the views of three models in one answer.',
-      example: 'Add a set named duo to the profile, run provider-proxy.mjs start with OMC_MOA=1 before it, and use the model claude-moa-duo in a provider session. omc moa list shows your sets.',
-      after: 'Every model in the set receives your conversation, and its provider bills it. By default the advice is asked for once per message you send. The answer waits for the slowest model, at most 5 minutes. The provider proxy reads the switch only when it starts, so stop it and start it again with OMC_MOA=1.',
+      example: 'Add a set named duo to the profile, turn this on, start the provider proxy and use the model claude-moa-duo in a provider session. omc moa list shows your sets.',
+      after: 'Every model in the set receives your conversation, and its provider bills it. By default the advice is asked for once per message you send. The answer waits for the slowest model, at most 5 minutes. The provider proxy reads this switch only when it starts, so stop it and start it again after a change.',
       with: [
         { feature: 'provider-proxy', why: 'Required: this server asks the models and combines their advice.' },
       ],
@@ -170,8 +170,8 @@ export const guide: GuideFile = {
   },
   options: {
     OMC_PROVIDER_DENIAL_NOTICE: 'For single jobs run with provider-task.cjs: the result names tools the worker may have been refused. A timed-out command can be listed by mistake. The panel switch does not reach your own terminal: set OMC_PROVIDER_DENIAL_NOTICE=1 there.',
-    OMC_PROVIDER_CATALOG_AUTO_UPDATE: 'For a provider list your team shares. Set its https address in OMC_PROVIDER_CATALOG_URL; profiles use it with extends: "catalog:<id>". Fetched at a provider session start, at most daily. The panel switch does not reach your own terminal.',
-    OMC_PROVIDER_MODEL_CATALOG_REFRESH: 'For provider models newer than the list built into OMC. The current list is fetched from models.dev when a provider session starts, at most daily. It needs OMC_PROVIDER_MODEL_CATALOG=1. The panel switch does not reach your own terminal.',
+    OMC_PROVIDER_CATALOG_AUTO_UPDATE: 'For a provider list your team shares. Set its address in OMC_PROVIDER_CATALOG_URL; only https works. Profiles use it with extends: "catalog:<id>". Fetched when provider-launch.cjs starts a session, at most daily.',
+    OMC_PROVIDER_MODEL_CATALOG_REFRESH: 'For provider models newer than the list built into OMC. The current list is fetched from models.dev when provider-launch.cjs starts a session, at most daily. It works only while Size limits of provider models is on.',
     OMC_PROVIDER_ADVISOR_JOURNAL: 'Turn it on to see later what the advisor said and what it cost. The advice is kept for 30 days with known secrets masked. A worker must then give a reason with --event, for example --event plan, or its call is refused.',
     OMC_OFFLOAD_PROFILE: 'Set it if you have several provider profiles and these jobs should use a certain one, for example the cheapest. Without it, they use OMC_PROVIDER_PROFILE, else defaultProfile, else your only profile.',
   },
