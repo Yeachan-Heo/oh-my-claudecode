@@ -5416,9 +5416,10 @@ async function main() {
         const sessionId = typeof data.session_id === 'string' ? data.session_id : typeof data.sessionId === 'string' ? data.sessionId : '';
         const input = data.tool_input || data.toolInput || {};
         const call = { sessionId, toolName, agentId: data.agent_id ?? data.agentId, command: input.command, input, cwd: directory, stateDir };
-        checkpointNotice = await saveWork(call) ?? '';
+        const saved = await saveWork(call);
         const notice = await onPreTool(call);
-        if (notice) checkpointNotice ||= notice;
+        // Both notices stay: each on its own line, and a line that repeats an earlier one is shown once.
+        checkpointNotice = [...new Set([saved, notice].filter(Boolean).flatMap((text) => text.split('\n')))].join('\n');
       } catch { /* fail-open */ }
     }
 

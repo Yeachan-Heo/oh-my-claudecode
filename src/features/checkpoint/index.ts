@@ -27,6 +27,7 @@ import { homedir, hostname, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 import { pointerSecretPath } from "../../../scripts/lib/jev-pointer-secret-path.mjs";
+import { preserveMaxBytesFromEnv } from "../../../scripts/lib/preserve-worktree.mjs";
 
 const GIT_TIMEOUT_MS = 60_000;
 /**
@@ -860,9 +861,10 @@ function snapshotCommit(
     nested?: NestedRepositoryMode;
     includeOmcState?: boolean;
     excludeSecrets?: boolean;
+    omitted?: readonly string[];
   } = {},
 ): string {
-  const { exclude, refPrefix = REF_PREFIX, nested, includeOmcState, excludeSecrets } = options;
+  const { exclude, refPrefix = REF_PREFIX, nested, includeOmcState, excludeSecrets, omitted } = options;
   const subject = label.replace(/\s+/g, " ").trim();
   const tree = options.tree ?? snapshotTree(repo, exclude, nested, includeOmcState, excludeSecrets === true);
 
@@ -875,7 +877,9 @@ function snapshotCommit(
     hasHead = false;
   }
   const parentArgs = hasHead ? ["-p", "HEAD"] : [];
-  const commit = git(repo, [...SHADOW_IDENTITY, "commit-tree", tree, ...parentArgs, "-m", `omc checkpoint: ${subject}`]);
+  // The message comes on stdin: a list of many paths would exceed the size of one argument.
+  const body = omitted === undefined ? "" : `\n\n${OMITTED_LINE}${JSON.stringify(omitted)}`;
+  const commit = git(repo, [...SHADOW_IDENTITY, "commit-tree", tree, ...parentArgs], { input: Buffer.from(`omc checkpoint: ${subject}${body}\n`) });
   git(repo, ["update-ref", `${refPrefix}${commit}`, commit]);
   return commit;
 }
@@ -924,6 +928,8 @@ const WORK_PREFIX = `${REF_PREFIX}work/`;
 /** A long turn can write one work point per call, so more are kept than of the turn points. */
 const WORK_POINTS_KEPT = 200;
 const WORK_POINT_REUSE_MS = 60 * 60 * 1000;
+/** The commit message line of a work point that names the untracked files it left out for their size: a JSON array of paths. */
+const OMITTED_LINE = "omc omitted: ";
 
 interface AutomaticPointOptions {
   shadowFallback?: boolean;
@@ -942,6 +948,33 @@ function oversizedFiles(repo: Repo, untracked: readonly string[], maxBytes: numb
     const stats = lstatSync(join(repo.cwd, path), { throwIfNoEntry: false });
     return stats?.isFile() === true && stats.size > maxBytes;
   });
+}
+
+/**
+ * The untracked files a work point left out, read from its commit message. Undefined for a commit that keeps no list: a turn or manual
+ * point, or a work point of an older version. A list that does not parse fails the call: a rollback must not guess which files to keep.
+ */
+function omittedPaths(repo: Repo, sha: string): string[] | undefined {
+  const commit = gitBytes(repo, ["cat-file", "commit", sha]).toString("utf8");
+  const bodyAt = commit.indexOf("\n\n");
+  if (bodyAt < 0) return undefined;
+  const line = commit.slice(bodyAt + 2).split("\n").find((text) => text.startsWith(OMITTED_LINE));
+  if (line === undefined) return undefined;
+  let paths: unknown;
+  try {
+    paths = JSON.parse(line.slice(OMITTED_LINE.length));
+  } catch {
+    paths = undefined;
+  }
+  if (!Array.isArray(paths) || !paths.every((path) => typeof path === "string")) {
+    throw new CheckpointError(`checkpoint ${sha.slice(0, 12)} has an unreadable list of left-out files`);
+  }
+  return paths;
+}
+
+/** Whether two lists of paths name the same files. */
+function sameList(a: readonly string[] | undefined, b: readonly string[]): boolean {
+  return a !== undefined && a.length === b.length && a.every((path) => b.includes(path));
 }
 
 /** The tree of an automatic point, taken from the live worktree. */
@@ -963,14 +996,17 @@ function automaticTree(cwd: string, label: string, options: WorkPointOptions) {
  * Record the work tree before a program runs, unless one of the newer work points already holds the same tree. Sessions in several
  * worktrees share the refs, so the newest point is often another worktree's. A point that is old, or in the older half of those kept,
  * is not reused: pruning could remove it soon after the program destroyed the work.
- * Returns the untracked files over `maxFileBytes` that the new point leaves out (none when the point is reused).
+ * Returns the untracked files over `maxFileBytes` that the point leaves out. The point is reused only when a recent one holds the same tree
+ * and names the same left-out files; otherwise a new point is written, so the list of a point is always the current one.
  */
 export function recordWorkPoint(cwd: string, label: string, options: WorkPointOptions = {}): string[] {
   const { repo, exclude, tree, omitted } = automaticTree(cwd, label, options);
   const since = Date.now() - Math.min(WORK_POINT_REUSE_MS, autoCheckpointLimits().maxAgeMs / 2);
   const reusable = workPoints(repo).slice(-WORK_POINTS_KEPT / 2);
-  if (reusable.some((entry) => entry.tree === tree && Date.parse(entry.createdAt) > since)) return [];
-  const saved = snapshotCommit(repo, label, { exclude, tree, refPrefix: WORK_PREFIX });
+  if (reusable.some((entry) => entry.tree === tree && Date.parse(entry.createdAt) > since && sameList(omittedPaths(repo, entry.sha), omitted))) {
+    return omitted;
+  }
+  const saved = snapshotCommit(repo, label, { exclude, tree, refPrefix: WORK_PREFIX, omitted });
   try {
     // The program waits for this, so the pruning ends at the deadline of the snapshot (repo.deadline).
     pruneWorkEntries(repo, saved);
@@ -1119,36 +1155,56 @@ export function snapshotFilters(cwd: string, options: AutomaticPointOptions = {}
   return names;
 }
 
-/** Resolve a checkpoint id (a sha prefix) to the full commit sha of a checkpoint. */
-function resolveCheckpoint(repo: Repo, checkpointId: string): string {
+/** A checkpoint named by its id: the full sha of its commit, and whether it is a work point (its ref lies under the work namespace). */
+interface ResolvedCheckpoint {
+  readonly sha: string;
+  readonly work: boolean;
+}
+
+/** Resolve a checkpoint id (a sha prefix) to its commit, see ResolvedCheckpoint. */
+function resolveCheckpoint(repo: Repo, checkpointId: string): ResolvedCheckpoint {
   if (!/^[0-9a-f]{4,40}$/.test(checkpointId)) {
     throw new CheckpointError(`invalid checkpoint id "${checkpointId}"`);
   }
   // Resolve against the checkpoints namespace by sha prefix. Ref names do
   // not support prefix lookup (unlike object shas), so match candidates via
   // for-each-ref; ambiguity is an error rather than a guess.
-  const candidates = listRefs(repo)
-    .map((entry) => entry.sha)
-    .filter((sha) => sha.startsWith(checkpointId));
+  const candidates = listRefs(repo).filter((entry) => entry.sha.startsWith(checkpointId));
   if (candidates.length === 0) {
     throw new CheckpointError(`unknown checkpoint "${checkpointId}" (see: omc checkpoint list)`);
   }
   if (candidates.length > 1) {
     throw new CheckpointError(`ambiguous checkpoint id "${checkpointId}"; use more characters`);
   }
-  const full = candidates[0];
+  const [found] = candidates;
 
   // The resolved sha must be a commit (a shadow checkpoint), never a blob or
   // tree an attacker planted at a colliding ref path. Fail closed otherwise.
-  const objectType = git(repo, ["cat-file", "-t", full]);
+  const objectType = git(repo, ["cat-file", "-t", found.sha]);
   if (objectType !== "commit") {
     throw new CheckpointError(`checkpoint "${checkpointId}" is not a valid snapshot`);
   }
-  return full;
+  return { sha: found.sha, work: found.ref.startsWith(WORK_PREFIX) };
+}
+
+/**
+ * The untracked files a checkpoint leaves out. A rollback to it never removes them, and a diff shows them as left out. A work point keeps
+ * the list it was taken with. A work point of an older version has none: the untracked files over the copy limit now stand in for it.
+ * A turn or manual point leaves none out.
+ */
+function leftOutOf(repo: Repo, point: ResolvedCheckpoint): Set<string> {
+  if (!point.work) return new Set();
+  const listed = omittedPaths(repo, point.sha);
+  if (listed !== undefined) return new Set(listed);
+  const untracked = nulRecords(gitBytes(repo, ["ls-files", "--others", "--exclude-standard", "-z"])).map((record) => record.toString("utf8"));
+  return new Set(oversizedFiles(repo, untracked, preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES)));
 }
 
 export interface CheckpointChange {
-  /** git status letter: A (added in the worktree), M (modified), D (deleted). */
+  /**
+   * git status letter: A (added in the worktree), M (modified), D (deleted), O (in the worktree, not in the checkpoint because the work point
+   * left it out for its size).
+   */
   readonly status: string;
   readonly path: string;
 }
@@ -1159,16 +1215,19 @@ export interface CheckpointChange {
  */
 export function diffCheckpoint(cwd: string, checkpointId: string, options: { shadowFallback?: boolean } = {}): CheckpointChange[] {
   const repo = resolveRepo(cwd, options.shadowFallback === true);
-  const full = resolveCheckpoint(repo, checkpointId);
+  const point = resolveCheckpoint(repo, checkpointId);
+  const leftOut = leftOutOf(repo, point);
   const tree = snapshotTree(repo, [], "skip", false, true);
   // Compare the checkpoint's commit with the tree of the current worktree; -z keeps unusual names byte for byte.
-  const fields = gitBytes(repo, ["diff-tree", "-r", "-z", "--name-status", "--no-renames", full, tree])
+  const fields = gitBytes(repo, ["diff-tree", "-r", "-z", "--name-status", "--no-renames", point.sha, tree])
     .toString("utf8")
     .split("\0")
     .filter((field) => field.length > 0);
   const changes: CheckpointChange[] = [];
   for (let index = 0; index + 1 < fields.length; index += 2) {
-    changes.push({ status: fields[index], path: fields[index + 1] });
+    const path = fields[index + 1];
+    const status = fields[index] === "A" && leftOut.has(path) ? "O" : fields[index];
+    changes.push({ status, path });
   }
   return changes;
 }
@@ -1227,13 +1286,16 @@ interface RestorePlan {
   readonly remove: string[];
   /** Directories removed when empty: those standing where the checkpoint has a file, and the parents of the removed files. */
   readonly dirs: string[];
+  /** Untracked files the rollback leaves in place: the checkpoint leaves them out, so it would have removed them otherwise. */
+  readonly kept: string[];
 }
 
 /**
  * Plans a restore of the checkpoint's files in scope over the worktree; `snapshot` holds the files of the pre-rollback point. The plan
  * refuses, naming every offending path, what the restore would overwrite, write through or remove without the pre-rollback point
  * holding it. A file or link where the checkpoint has a directory, and a directory where it has a file, go first when the pre-rollback
- * point holds them, so either way round the restore goes through. Nothing is changed here: a refused rollback writes no point.
+ * point holds them, so either way round the restore goes through. Untracked files the checkpoint leaves out (`leftOut`) are never removed:
+ * they are listed as kept, and one in the way of the restore refuses it. Nothing is changed here: a refused rollback writes no point.
  */
 function planRestore(
   worktree: string,
@@ -1241,9 +1303,11 @@ function planRestore(
   snapshot: ReadonlySet<string>,
   inScope: (file: string) => boolean,
   undecodable: ReadonlySet<string>,
+  leftOut: ReadonlySet<string>,
 ): RestorePlan {
   const remove = new Set<string>();
   const dirs = new Set<string>();
+  const kept: string[] = [];
   const refused: string[] = [];
   for (const file of undecodable) {
     if (inScope(file)) refused.push(`"${file}" has a name that is not valid UTF-8`);
@@ -1252,7 +1316,8 @@ function planRestore(
     if (!inScope(file)) continue;
     const ancestor = firstNonDirectoryAncestor(worktree, file);
     if (ancestor !== undefined) {
-      if (snapshot.has(ancestor)) remove.add(ancestor);
+      if (leftOut.has(ancestor)) refused.push(`"${file}" lies under "${ancestor}", which the checkpoint leaves out for its size`);
+      else if (snapshot.has(ancestor)) remove.add(ancestor);
       else refused.push(`"${file}" lies under "${ancestor}", which is neither a directory nor in the pre-rollback point`);
       continue;
     }
@@ -1260,13 +1325,15 @@ function planRestore(
     if (!stats) continue;
     if (stats.isDirectory()) {
       // A submodule is a gitlink: the snapshot holds its commit, not its files, so its directory is not searched.
-      if (entry.mode !== "160000") collectDirectoryInTheWay(worktree, file, snapshot, remove, dirs, refused);
+      if (entry.mode !== "160000") collectDirectoryInTheWay(worktree, file, snapshot, leftOut, remove, dirs, refused);
     } else if (!snapshot.has(file) && !identicalToCheckpoint(join(worktree, file), stats, entry)) {
       refused.push(`"${file}" differs from the checkpoint and is not in the pre-rollback point (ignored, nested or secret)`);
     }
   }
   for (const file of snapshot) {
-    if (inScope(file) && !checkpoint.has(file)) remove.add(file);
+    if (!inScope(file) || checkpoint.has(file)) continue;
+    if (leftOut.has(file)) kept.push(file);
+    else remove.add(file);
   }
   for (const file of remove) {
     if (file.split("/").some((part) => part === ".git" || part === ".omc")) {
@@ -1280,7 +1347,7 @@ function planRestore(
   if (refused.length > 0) {
     throw new CheckpointError(`the rollback is refused and nothing was changed; these paths block it:\n${refused.map((line) => `  ${line}`).join("\n")}`);
   }
-  return { remove: [...remove], dirs: [...dirs] };
+  return { remove: [...remove], dirs: [...dirs], kept };
 }
 
 /** The first ancestor of `file` in the worktree that is a file or a link, or undefined. Only lstat is used, never a link is followed. */
@@ -1303,6 +1370,7 @@ function collectDirectoryInTheWay(
   worktree: string,
   dir: string,
   snapshot: ReadonlySet<string>,
+  leftOut: ReadonlySet<string>,
   remove: Set<string>,
   dirs: Set<string>,
   refused: string[],
@@ -1310,7 +1378,8 @@ function collectDirectoryInTheWay(
   dirs.add(dir);
   for (const entry of readdirSync(join(worktree, dir), { withFileTypes: true })) {
     const path = `${dir}/${entry.name}`;
-    if (entry.isDirectory()) collectDirectoryInTheWay(worktree, path, snapshot, remove, dirs, refused);
+    if (entry.isDirectory()) collectDirectoryInTheWay(worktree, path, snapshot, leftOut, remove, dirs, refused);
+    else if (leftOut.has(path)) refused.push(`"${path}" is in the way of "${dir}" and the checkpoint leaves it out for its size`);
     else if (snapshot.has(path)) remove.add(path);
     else refused.push(`"${path}" is in the way of "${dir}" and is not in the pre-rollback point (ignored, nested or secret)`);
   }
@@ -1397,18 +1466,20 @@ export interface RollbackOptions {
  *
  * A `pre-rollback <id>` checkpoint of the current state is written first, so the rollback itself can be undone.
  * A full rollback removes the files the pre-rollback point holds and the checkpoint lacks, and nothing else (ignored files, nested repositories and untracked secrets stay)
- * and refuses when the worktree is dirty unless force is set. A full rollback also refuses, before anything is written, when a
+ * and refuses when the worktree is dirty unless force is set. An untracked file the checkpoint leaves out for its size is never removed
+ * and is returned in `kept`. A full rollback also refuses, before anything is written, when a
  * checkpoint path lies in or over a nested repository, which the pre-rollback point does not hold. A path rollback restores
- * only the listed paths.
+ * only the listed paths; it refuses a listed path the checkpoint leaves out.
  */
 export function rollbackToCheckpoint(
   cwd: string,
   checkpointId: string,
   force = false,
   options: RollbackOptions = {},
-): void {
+): RollbackResult {
   const repo = resolveRepo(cwd, options.shadowFallback === true);
-  const full = resolveCheckpoint(repo, checkpointId);
+  const point = resolveCheckpoint(repo, checkpointId);
+  const full = point.sha;
   const paths = options.paths ?? [];
 
   if (paths.length === 0 && !force && isDirty(repo)) {
@@ -1431,16 +1502,22 @@ export function rollbackToCheckpoint(
   // secrets out, so only files it holds are ever removed. The `.omc` state is never restored or removed.
   const preTree = snapshotTree(repo, [], "skip", false, true);
   const { checkpoint, snapshot, undecodable } = restoreListings(repo, full, preTree);
+  const leftOut = leftOutOf(repo, point);
   const inScope = (file: string): boolean =>
     !file.split("/").includes(".omc") && (targets === undefined || targets.some((target) => within(target.spec, file)));
   for (const target of targets ?? []) {
+    if (leftOut.has(target.spec) && !checkpoint.has(target.spec)) {
+      throw new CheckpointError(
+        `path "${target.path}" is not in the checkpoint: the point left it out for its size, so a rollback does not touch it; nothing was changed`,
+      );
+    }
     if (![...checkpoint.keys(), ...snapshot].some((file) => within(target.spec, file) && !file.split("/").includes(".omc"))) {
       throw new CheckpointError(
         `path "${target.path}" is in neither the checkpoint nor the worktree snapshot (ignored, nested and .omc paths are in neither); nothing was changed`,
       );
     }
   }
-  const plan = planRestore(repo.cwd, checkpoint, snapshot, inScope, undecodable);
+  const plan = planRestore(repo.cwd, checkpoint, snapshot, inScope, undecodable, leftOut);
   snapshotCommit(repo, `pre-rollback ${checkpointId}`, { tree: preTree });
   applyRestore(repo, plan, () => {
     // `:/` is a pathspec: GIT_LITERAL_PATHSPECS would read it as a literal file name and the restore would match nothing.
@@ -1458,6 +1535,12 @@ export function rollbackToCheckpoint(
       });
     }
   });
+  return { kept: plan.kept };
+}
+
+/** What a rollback did: `kept` names the untracked files it left in place because the checkpoint leaves them out. */
+export interface RollbackResult {
+  readonly kept: readonly string[];
 }
 
 /**
@@ -1483,20 +1566,26 @@ function dropDanglingAliases(repo: Repo): void {
 function collectShadowGarbage(repo: Repo): void {
   const gitDir = repo.env.GIT_DIR;
   if (gitDir === undefined) return;
+  // A gc that cannot start, because the time limit of the snapshot has passed, writes nothing: it has nothing to clean up after.
+  gitTimeout(repo);
   try {
-    git(repo, ["gc", "--prune=1.hour.ago", "--quiet"]);
+    // LC_ALL=C: the message that names a running gc is matched in English.
+    git({ ...repo, env: { ...repo.env, LC_ALL: "C" } }, ["gc", "--prune=1.hour.ago", "--quiet"]);
   } catch (error) {
     if (/gc is already running/.test(String(error instanceof Error ? error.message : error))) return;
-    // This gc held the lock and has ended, so no other gc has run since it started: what it left is its own.
     removeGcLeftovers(gitDir, Date.now());
     throw error;
   }
 }
 
-/** Removes the lock of a gc whose process is gone, and the temporary packs written up to `ended`. */
+/**
+ * Removes what a gc left when it was killed: its lock and the temporary packs it wrote up to `ended`. A lock that names a live process
+ * belongs to a running gc, and a repository without a lock was never taken by a gc: then nothing is removed.
+ */
 function removeGcLeftovers(gitDir: string, ended: number): void {
   const lock = join(gitDir, "gc.pid");
-  if (!gcLockHeld(lock)) rmSync(lock, { force: true });
+  if (!existsSync(lock) || gcLockHeld(lock)) return;
+  rmSync(lock, { force: true });
   const pack = join(gitDir, "objects", "pack");
   if (!existsSync(pack)) return;
   for (const name of readdirSync(pack)) {
@@ -1515,8 +1604,9 @@ function gcLockHeld(lock: string): boolean {
   let text: string;
   try {
     text = readFileSync(lock, "utf8");
-  } catch {
-    return false;
+  } catch (error) {
+    // Gone: no gc holds it. Unreadable for another reason: it counts as held.
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
   }
   const [pidText, host] = text.trim().split(/\s+/);
   const pid = Number(pidText);

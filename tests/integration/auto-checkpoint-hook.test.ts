@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   checkpointIdForTurn,
   createCheckpoint,
+  diffCheckpoint,
   isWorktreeDirty,
   listCheckpoints,
   pruneCheckpoints,
@@ -428,11 +429,10 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       expect(await saveWork(call)).toBeUndefined();
       expect(listCheckpoints(dir)).toHaveLength(1);
 
-      // A file within the limit is in the next point, and the big one is still named.
+      // A file within the limit is in the next point. The big one is still left out, but it was named already: no notice repeats it.
       writeFileSync(join(dir, 'small.txt'), 'small\n');
-      const again = await saveWork(call);
-      expect(again).toContain('big.bin');
-      expect(again).not.toContain('small.txt');
+      expect(await saveWork(call)).toBeUndefined();
+      expect(await saveWork(call)).toBeUndefined();
       // The dates count whole seconds, so the new point is told apart by its id, not by its place in the list.
       const added = listCheckpoints(dir).find((entry) => entry.id !== point.id);
       expect(git(dir, ['ls-tree', '-r', '--name-only', added!.id]).split('\n')).toEqual(['a.txt', 'small.txt']);
@@ -440,6 +440,33 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       // A manual point is not limited.
       const manual = createCheckpoint(dir, 'manual');
       expect(git(dir, ['ls-tree', '-r', '--name-only', manual])).toContain('big.bin');
+    });
+
+    it('keeps a file a work point left out for its size through a rollback to that point, and refuses --path on it', async () => {
+      const { dir, call } = dirtyRepo();
+      vi.stubEnv('OMC_PRESERVE_MAX_BYTES', '1024');
+      writeFileSync(join(dir, 'big.bin'), 'x'.repeat(4096));
+      expect(await saveWork(call)).toContain('big.bin');
+      const [point] = listCheckpoints(dir);
+      expect(diffCheckpoint(dir, point.id)).toContainEqual({ status: 'O', path: 'big.bin' });
+      expect(() => rollbackToCheckpoint(dir, point.id, false, { paths: ['big.bin'] })).toThrow('is not in the checkpoint');
+      expect(rollbackToCheckpoint(dir, point.id, true).kept).toEqual(['big.bin']);
+      expect(readFileSync(join(dir, 'big.bin'), 'utf8')).toBe('x'.repeat(4096));
+    });
+
+    it('names a file a later point leaves out once, and the newest point keeps both files on a rollback', async () => {
+      const { dir, call } = dirtyRepo();
+      vi.stubEnv('OMC_PRESERVE_MAX_BYTES', '1024');
+      writeFileSync(join(dir, 'big.bin'), 'x'.repeat(4096));
+      expect(await saveWork(call)).toContain('big.bin');
+      writeFileSync(join(dir, 'big2.bin'), 'x'.repeat(4096));
+      expect(await saveWork(call)).toContain('big2.bin');
+      expect(await saveWork(call)).toBeUndefined();
+      // Two points of one second can share their date: the newest is the one that names big2.bin as left out.
+      const newest = listCheckpoints(dir).map((entry) => entry.id).find((id) => diffCheckpoint(dir, id).some((change) => change.path === 'big2.bin' && change.status === 'O'));
+      expect(newest).toBeDefined();
+      expect(rollbackToCheckpoint(dir, newest!, true).kept.slice().sort()).toEqual(['big.bin', 'big2.bin']);
+      expect(readFileSync(join(dir, 'big2.bin'), 'utf8')).toBe('x'.repeat(4096));
     });
 
     it('keeps the notice of a failed copy when its pause cannot be written (full disk)', async () => {
@@ -867,6 +894,26 @@ exec '${realGit}' "$@"
       expect(listCheckpoints(dir)).toHaveLength(0);
     });
 
+    it.skipIf(process.platform === 'win32')('shows the work point notice and the turn timeout notice of one call, each on its own line', async () => {
+      const dir = gitRepo();
+      const home = tempDir('omc-auto-home-');
+      const bin = tempDir('omc-auto-bin-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      const counter = join(bin, 'write-tree-count');
+      // The second write-tree of the call is the turn point: it sleeps past the limit of its snapshot.
+      writeFileSync(join(bin, 'git'), `#!/bin/sh\nfor a in "$@"; do if [ "$a" = write-tree ]; then n=$(cat '${counter}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '${counter}'; if [ $n -eq 2 ]; then sleep 20 >/dev/null 2>&1; fi; break; fi; done\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+      const env = { OMC_PRESERVE_DIRTY: '1', OMC_PRESERVE_MAX_BYTES: '1024', PATH: `${bin}:${process.env.PATH ?? ''}` };
+      await userTurn(dir, home, env, 'tidy the data folder', []);
+      mkdirSync(join(dir, 'data'));
+      writeFileSync(join(dir, 'data', 'big.bin'), 'x'.repeat(4096));
+      const hook = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Bash', tool_input: { command: 'make' } }, dir, hookEnv(home, env));
+      expect(hook.code).toBe(0);
+      const lines = String(JSON.parse(hook.stdout).systemMessage).split('\n');
+      expect(lines.filter((line) => line.includes('left out'))).toHaveLength(1);
+      expect(lines).toContain(AUTO_CHECKPOINT_TIMEOUT_NOTICE);
+      expect(new Set(lines).size).toBe(lines.length);
+    }, 30_000);
+
     it('covers a program of the project that has the name of a read command', async () => {
       const { dir, call } = dirtyRepo();
       expect(await saveWork({ ...call, command: 'ls' })).toBeUndefined();
@@ -973,7 +1020,8 @@ exec '${realGit}' "$@"
           `data ${Buffer.byteLength(text)}`,
           text,
         ].join('\n');
-        const points = Array.from({ length: 200 }, (_, n) => point(`work/p${n}`, `omc checkpoint: ${LABEL}`, 10 + n, `edit ${n}\n`));
+        // A work point names the files it left out (none here): its commit message carries that list.
+        const points = Array.from({ length: 200 }, (_, n) => point(`work/p${n}`, `omc checkpoint: ${LABEL}\n\nomc omitted: []`, 10 + n, `edit ${n}\n`));
         const input = [
           point('manual', 'omc checkpoint: before refactor', 0, 'manual\n'),
           point('turn', 'omc checkpoint: auto t1 s1/main: fix bug', 1, 'turn\n'),

@@ -13,6 +13,7 @@
 // The work points of OMC_PRESERVE_DIRTY (saveWork) do not use that state: a team worker, or a call in another worktree than the
 // prompt's, has no turn. Their own file, work-point.json next to it, holds for each repository, by its root:
 //   pausedUntil     a snapshot failed, and none is tried before this time
+//   reported        the untracked files the last point left out for their size; a notice names only the ones not in this list
 // The filter notice of a work point is the session's (filterNotified in the session state above), so a write and a program call share it.
 
 import { accessSync, constants, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
@@ -306,7 +307,11 @@ async function workPointIn(directory, { sessionId, tool, agentId, states, path, 
     const maxFileBytes = preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES);
     const label = `work ${sessionId}/${agentLabel(agentId)} in ${basename(repository)}: before ${tool}`;
     const omitted = checkpoint.recordWorkPoint(directory, label, { shadowFallback: true, timeoutMs: deadline - Date.now(), maxFileBytes });
-    return omitted.length > 0 ? { repository, notice: omittedNotice(omitted, maxFileBytes) } : undefined;
+    // The notice names the files this call finds newly left out; the ones already named are kept in the state, not named again.
+    const named = Array.isArray(state.reported) ? state.reported : [];
+    const fresh = omitted.filter((path) => !named.includes(path));
+    if (!(named.length === omitted.length && fresh.length === 0)) remember({ reported: omitted });
+    return fresh.length > 0 ? { repository, notice: omittedNotice(fresh, maxFileBytes) } : undefined;
   } catch (error) {
     const reason = String(error?.message ?? error).split('\n')[0].slice(0, 300);
     if (!mayPause) return { repository, notice: `${WORK_POINT_FAILED_BRIEF_NOTICE} ${reason}` };
