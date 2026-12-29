@@ -232,7 +232,7 @@ describe('auto-merge leader command working directory', () => {
     const policy = leaderPolicy();
     git(repoRoot, 'config', '--file', policy, 'filter.shared.clean', 'cat');
     git(repoRoot, 'config', '--file', policy, 'filter.shared.smudge',
-      `cat; cat 0-marker.txt; ${printed} .git/local`);
+      `cat; cat 0-marker.txt; ${printed.includes('{path}') ? printed.replace('{path}', '.git/local') : `${printed} .git/local`}`);
     git(repoRoot, 'config', '--file', policy, 'filter.shared.required', 'true');
     if (exists) writeFileSync(join(repoRoot, '.git', 'local'), 'present\n');
     installGitHook('pre-merge-commit', 'grep -qx new 0-marker.txt && grep -qx new data.txt || exit 1');
@@ -264,6 +264,11 @@ describe('auto-merge leader command working directory', () => {
     ['true; : done #', true],
     ["printf '%s' '#' # a | b", true],
     ['cat /dev/null #', true],
+    [": <<'END'\nit's {path}\nEND", true],
+    [": <<-END; : # note\n\tcat {path} > out | cat\n\tEND\n:", true],
+    ["cat <<'END'\n$(cat {path})\nEND", true],
+    ["sh <<'END'\nprintf '%s\\n' {path}\nEND", true],
+    [": <<A <<\\B\n{path}\nA\n.git/local\nB", true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -282,6 +287,12 @@ describe('auto-merge leader command working directory', () => {
     ['a path a program named like a text command opens', 'cat; .git/tools/printf .git/extra'],
     ['a path on the line after a comment', "cat # it's a note\ncat .git/extra"],
     ['a path after a # inside a word', 'cat; cat /dev/null a#b .git/extra || :'],
+    ['a path in a here-document that a shell runs', "cat; sh <<'END'\ncat .git/extra\nEND"],
+    ['a path in a here-document that another program reads', "cat; xargs cat <<'END'\n.git/extra\nEND"],
+    ['a path in a here-document that is piped on', "cat; cat <<'END' | xargs cat\n.git/extra\nEND"],
+    ['a command substitution in a here-document', 'cat; cat <<END\n$(cat .git/extra)\nEND'],
+    ['a path on the line after a here-document', "cat; : <<'END'\nit's a note\nEND\ncat .git/extra"],
+    ['a path after a shift that looks like a here-document', 'cat; : $((1<<2))\ncat .git/extra'],
     ['a path inside a shell command string', "sh -c 'cat; cat .git/extra'"],
     ['a path inside a command string after more shell options', "env sh -c -e -- \"cat; cat .git/extra\""],
     ['a path inside nested command strings', "sh -ec 'cat; sh -c \"cat .git/extra; :\"'"],

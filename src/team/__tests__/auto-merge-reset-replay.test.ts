@@ -241,6 +241,31 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(pendingSenders()).toEqual([]);
   });
 
+  /** Deletes a removed commit for good, as Git does once nothing refers to it any more. */
+  function pruneCommit(sha: string, base: string): void {
+    const { repoRoot } = config;
+    git(repoRoot, 'branch', '-D', 'parked');
+    git(join(repoRoot, '.omc', 'team', config.teamName, 'merger'), 'checkout', '--detach', '--force', base);
+    git(repoRoot, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', '--all');
+    git(repoRoot, 'prune', '--expire=now');
+    expect(() => git(repoRoot, 'cat-file', '-e', sha)).toThrow();
+  }
+
+  it('publishes new work after a restart when the commits of a removed delivery were pruned', async () => {
+    const { sender, receiver, base, pendingSenders, restarted } = await removeDeliveryAfterCrash();
+    const lost = fixture.getBranchSha(sender.branch);
+    for (const worker of [sender, receiver]) git(worker.worktreePath, 'reset', '--hard', base);
+    pruneCommit(lost, base);
+    const replacement = await fixture.commitFile(sender.name, 'replacement.txt', 'new work\n');
+    await restarted.registerWorker(sender.name, base);
+    await restarted.registerWorker(receiver.name, base);
+    for (let poll = 0; poll < 5; poll += 1) await restarted.pollOnce();
+
+    expect(ancestryStatus(replacement)).toBe(0);
+    expect(existsSync(join(config.repoRoot, 'sender.txt'))).toBe(false);
+    expect(pendingSenders()).toEqual([]);
+  });
+
   it('does not revive a withdrawn receiver publication after a restart', async () => {
     const { repoRoot, leaderBranch } = config;
     const { handle, sender, receiver, receiverSha, leader, base } = await withdrawReceiverPublication();
@@ -669,6 +694,17 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(before);
     return { handle, receiver, receiverSha, before };
   }
+
+  it('publishes new work when the commits of an unconfirmed publication were pruned', async () => {
+    const { handle, receiver, receiverSha, before } = await leaveUnconfirmedReceiverPublication();
+    git(receiver.worktreePath, 'reset', '--hard', before);
+    pruneCommit(receiverSha, before);
+    const replacement = await fixture.commitFile(receiver.name, 'replacement.txt', 'new work\n');
+    for (let poll = 0; poll < 5; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(replacement)).toBe(0);
+    expect(existsSync(join(config.repoRoot, 'receiver.txt'))).toBe(false);
+  });
 
   it('does not revive an unconfirmed receiver publication from an older pending fan-out', async () => {
     const { repoRoot, leaderBranch } = config;

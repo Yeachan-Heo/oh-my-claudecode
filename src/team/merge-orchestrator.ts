@@ -581,8 +581,17 @@ function shellQuotePath(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-/** The command without its comments: an unquoted `#` at the start of a word, up to the end of the line. */
-function withoutShellComments(command: string): string {
+type HereDocument = { body: string; quoted: boolean };
+/** Stands for a here-document in the text of splitShellText(). A Git config value cannot contain it. */
+const HERE_DOCUMENT_MARK = '\0';
+
+/**
+ * The command without its comments (an unquoted `#` at the start of a word, up to the end of the line), and its
+ * here-documents, each replaced by a mark. A here-document without its end line is left in the command.
+ */
+function splitShellText(command: string, readDocuments = true): { command: string; documents: HereDocument[] } {
+  const documents: HereDocument[] = [];
+  let pending: Array<{ delimiter: string; quoted: boolean; stripTabs: boolean }> = [];
   let text = '';
   let quote = '';
   let inWord = false;
@@ -604,12 +613,68 @@ function withoutShellComments(command: string): string {
       if (end < 0) break;
       index = end - 1;
       continue;
+    } else if (command.startsWith('<<<', index)) {
+      text += '<<<';
+      index += 2;
+      inWord = false;
+      continue;
+    } else if (readDocuments && command.startsWith('<<', index)) {
+      const stripTabs = command[index + 2] === '-';
+      let at = index + (stripTabs ? 3 : 2);
+      while (command[at] === ' ' || command[at] === '\t') at += 1;
+      let delimiter = '';
+      let delimiterQuote = '';
+      let quoted = false;
+      for (; at < command.length; at += 1) {
+        const next = command[at]!;
+        if (delimiterQuote) {
+          if (next === delimiterQuote) delimiterQuote = '';
+          else delimiter += next;
+        } else if (next === "'" || next === '"') {
+          delimiterQuote = next;
+          quoted = true;
+        } else if (next === '\\' && at + 1 < command.length) {
+          at += 1;
+          delimiter += command[at]!;
+          quoted = true;
+        } else if (isGitSpace(next) || ';|&<>()'.includes(next)) {
+          break;
+        } else {
+          delimiter += next;
+        }
+      }
+      if (!delimiter && !quoted) return splitShellText(command, false);
+      pending.push({ delimiter, quoted, stripTabs });
+      text += HERE_DOCUMENT_MARK;
+      index = at - 1;
+      inWord = false;
+      continue;
+    } else if (char === '\n' && pending.length > 0) {
+      let at = index + 1;
+      for (const { delimiter, quoted, stripTabs } of pending) {
+        let body = '';
+        for (;;) {
+          if (at >= command.length) return splitShellText(command, false);
+          const newline = command.indexOf('\n', at);
+          const end = newline < 0 ? command.length : newline;
+          const line = stripTabs ? command.slice(at, end).replace(/^\t+/, '') : command.slice(at, end);
+          at = end + 1;
+          if (line === delimiter) break;
+          body += `${line}\n`;
+        }
+        documents.push({ body, quoted });
+      }
+      pending = [];
+      text += '\n';
+      index = at - 1;
+      inWord = false;
+      continue;
     } else {
       inWord = !isGitSpace(char) && !';|&<>()'.includes(char);
     }
     text += char;
   }
-  return text;
+  return pending.length > 0 ? splitShellText(command, false) : { command: text, documents };
 }
 
 /**
@@ -622,10 +687,13 @@ function withoutShellComments(command: string): string {
  * -G and the binary -nt -ot -ef). A command with a pipe, a substitution or an
  * output redirection may pass printed text on to something that opens it, so
  * there every path counts. The command string of `sh -c` and of `eval` is read
- * the same way.
+ * the same way. A here-document is a script for a shell, text for `cat` and
+ * for commands that do not read it, and may name files for any other program.
  */
 function commandMentionsLeaderPath(cwd: string, commandText: string, incomingTree?: string, outputIsShown = true): boolean {
-  const command = withoutShellComments(commandText);
+  const { command, documents } = splitShellText(commandText);
+  let nextDocument = 0;
+  let commandDocuments: HereDocument[] = [];
   let word = '';
   let started = false;
   let quote = '';
@@ -700,7 +768,19 @@ function commandMentionsLeaderPath(cwd: string, commandText: string, incomingTre
     word = '';
     started = false;
   };
-  const mentionsFile = (): boolean => opensPath || (mentionsPath && !(printedTextIsData && stringOnlyCommand()));
+  const documentNamesPath = (body: string): boolean => body.split(/[\s'"`$(){};|&<>=,]+/).some(name => isLeaderCommandPath(name)
+    && (hasPathSeparator(name) || isExistingFile(join(cwd, name)))
+    && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined);
+  const documentMentionsPath = ({ body, quoted }: HereDocument): boolean => {
+    // The shell runs command substitutions in a here-document whose end word is not quoted.
+    if (!quoted && /\$\(|`/.test(body) && documentNamesPath(body)) return true;
+    if (shellOptions) return commandMentionsLeaderPath(cwd, body, incomingTree, printedTextIsData);
+    if (program !== undefined && (TEXT_COMMANDS.has(program) || program === 'test' || program === '[')) return false;
+    if (program === 'cat' && printedTextIsData) return false;
+    return documentNamesPath(body);
+  };
+  const mentionsFile = (): boolean => opensPath || (mentionsPath && !(printedTextIsData && stringOnlyCommand()))
+    || commandDocuments.some(documentMentionsPath);
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
     if (quote === "'") {
@@ -734,12 +814,19 @@ function commandMentionsLeaderPath(cwd: string, commandText: string, incomingTre
       started = true;
       continue;
     }
+    if (char === HERE_DOCUMENT_MARK) {
+      check();
+      commandDocuments.push(documents[nextDocument]!);
+      nextDocument += 1;
+      continue;
+    }
     if (isGitSpace(char) || ';|&<>()'.includes(char)) {
       check();
       if (char === '<') {
         inputRedirection = true;
       } else if (!isGitSpace(char) || char === '\n') {
         if (mentionsFile()) return true;
+        commandDocuments = [];
         program = undefined;
         runner = undefined;
         runnerArgumentNext = false;
@@ -2189,6 +2276,8 @@ export async function startMergeOrchestrator(
       return true;
     } catch (err) {
       if ((err as { status?: number }).status === 1) return false;
+      // Git keeps every commit that a branch contains, so a pruned commit is in none of them.
+      if (isMissingObject(ancestor) && !isMissingObject(descendant)) return false;
       throw err;
     }
   }
