@@ -681,6 +681,34 @@ exec '${realGit}' "$@"
       expect(parts[2].trim()).toBe('git config failed: stub failed in the session repository');
     });
 
+    it.skipIf(process.platform === 'win32')('gives the failure of the program repository before the filter notice of the session repository, once', async () => {
+      const { dir, call } = dirtyRepo();
+      const other = gitRepo();
+      git(other, ['config', 'filter.x.clean', 'cat']);
+      writeFileSync(join(other, 'a.txt'), 'other work\n');
+      const path = process.env.PATH ?? '';
+      const bin = tempDir('omc-auto-bin-');
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      // The filter search fails in the program's repository only. The session's repository has a filter and its search goes through the real git.
+      writeFileSync(join(bin, 'git'), `#!/bin/sh
+case " $* " in
+  *" config --includes "*)
+    case "$(pwd -P)" in
+      '${realpathSync(dir)}') echo 'stub failed in the program repository' >&2; exit 2 ;;
+    esac ;;
+esac
+exec '${realGit}' "$@"
+`, { mode: 0o755 });
+      vi.stubEnv('PATH', `${bin}:${path}`);
+      const notice = (await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: dir }, cwd: other })) ?? '';
+      vi.stubEnv('PATH', path);
+
+      expect(notice.indexOf(WORK_POINT_FAILED_NOTICE)).toBeGreaterThanOrEqual(0);
+      expect(notice.indexOf(AUTO_CHECKPOINT_FILTER_NOTICE)).toBeGreaterThan(notice.indexOf(WORK_POINT_FAILED_NOTICE));
+      // The program's repository is paused after its failure, and the session's filter notice was already shown: nothing is said again.
+      expect(await saveWork({ ...call, toolName: 'mcp__t__acp_run', input: { cwd: dir }, cwd: other })).toBeUndefined();
+    });
+
     it.skipIf(process.platform === 'win32')('takes one work point for a repository the program names through a link to it', async () => {
       const { dir, call } = dirtyRepo();
       const link = join(tempDir('omc-auto-link-'), 'repo');
