@@ -171,7 +171,7 @@ export const guide: GuideFile = {
     exa: {
       does: 'There is a second way to search the web when Claude runs in your own program: Exa, an outside search service. OMC starts its connector, which npx downloads without a fixed version, and approves its tools in advance. It needs your Exa key. Claude\'s own web search stays.',
       when: 'Your program collects articles on a topic, and the built-in web search finds too few of them.',
-      after: 'Searches go to Exa and may be billed to the key in EXA_API_KEY. It is on by default. While that key is set, this switch cannot turn Exa off, because OMC turns it on again when it reads the key. Remove the key or use the security setting disableRemoteMcp. In Claude Code the switch does nothing.',
+      after: 'Searches go to Exa and may be billed to the key in EXA_API_KEY. It is on by default. Turning it off keeps Exa off, also while that key is set. In Claude Code the switch does nothing.',
       with: [],
     },
     'allow-edit': {

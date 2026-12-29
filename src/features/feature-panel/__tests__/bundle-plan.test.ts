@@ -1362,7 +1362,7 @@ const GIT_ADDON = bundleOf('git-check', { addons: [{ feature: 'auto-checkpoint',
 
 const AUTO_CHECK_REPOS = { autoCheck: { repos: { '/work/repo': { lint: { '.ts': { argv: ['true'] } } } } } };
 const HOME_ASSISTANT_HELD =
-  'Also on through another variable: homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this off again; turning it off also sets OMC_HOMEASSISTANT to 0.';
+  'Also on through another variable: the homeassistant item of OMC_ENABLE_TOOLS (the switch "Home Assistant in the tool list") or of OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this off again; turning it off also sets OMC_HOMEASSISTANT to 0.';
 const HOME_ASSISTANT_TOOLS_HELD =
   "Also on through another variable: OMC_HOMEASSISTANT=1. Set OMC_HOMEASSISTANT to 0 or remove it, then turn this off again. This feature's own switch is the homeassistant item in OMC_ENABLE_TOOLS.";
 
@@ -1421,7 +1421,7 @@ describe('disable with a second source', () => {
     const plan = planBundle(model, catalogOf([HOME_ASSISTANT_CORE]), 'home-assistant', 'off');
     expect(plan.status).toBe('nothing');
     expect(plan.changes).toEqual([]);
-    expect(plan.byHand).toEqual([{ id: 'homeassistant', title: titleOf(model, 'homeassistant'), howTo: HOME_ASSISTANT_HELD }]);
+    expect(plan.byHand).toEqual([{ id: 'homeassistant', title: titleOf(model, 'homeassistant'), howTo: `${HOME_ASSISTANT_HELD} Then turn off this bundle again.` }]);
     expect(viewOf(model, 'homeassistant').state).toBe('on');
   });
 

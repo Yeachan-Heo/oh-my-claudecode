@@ -388,7 +388,7 @@ const ALSO_ON_START = 'Also on through another variable';
  * when its own switch is 0 or the variable is not set. Each note names the variables to turn off.
  */
 const ALSO_ON = {
-  HOMEASSISTANT: `${ALSO_ON_START}: homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this off again; turning it off also sets OMC_HOMEASSISTANT to 0.`,
+  HOMEASSISTANT: `${ALSO_ON_START}: the homeassistant item of OMC_ENABLE_TOOLS (the switch "Home Assistant in the tool list") or of OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this off again; turning it off also sets OMC_HOMEASSISTANT to 0.`,
   HOMEASSISTANT_TOOLS: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1. Set OMC_HOMEASSISTANT to 0 or remove it, then turn this off again. This feature's own switch is the homeassistant item in OMC_ENABLE_TOOLS.`,
 } as const;
 

@@ -898,7 +898,7 @@ function planOff(model: PanelModel, catalog: Catalog, b: BundleEntry, options: P
     // Another place keeps it on after a reset, and `off` does not turn it off either: only the place named in the note can.
     const second = view.secondSource;
     if (second?.offWorks === false && view.whenUnset.state !== 'on') {
-      byHand.push({ id: m.feature, title: view.title, howTo: second.note });
+      byHand.push({ id: m.feature, title: view.title, howTo: `${second.note} Then turn off this bundle again.` });
       continue;
     }
     if (view.whenUnset.state === 'on' && view.source === 'default') {

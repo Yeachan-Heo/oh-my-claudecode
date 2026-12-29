@@ -144,7 +144,7 @@ const group: GroupFile = {
         { kind: 'feature', anyOf: ['auto-checkpoint'] },
       ],
       docs: 'docs/HOOKS.md#git-guardrails-git-guardrailsmjs',
-      hooks: ['git-guardrails'],
+      hooks: ['git-guardrails', 'pre-tool-use'],
     },
     {
       id: 'guard-set',

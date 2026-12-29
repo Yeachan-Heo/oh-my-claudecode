@@ -129,7 +129,7 @@ function freshBudget() {
 // such a line reads every trap action with a here-document whole (actionCommands). A word of the line that only looks like a definition gives the same reading: it may only add assignments.
 // Any white space that \s matched before: the Unicode White_Space set, plus U+001C to U+001F and the byte order mark U+FEFF, which it does not.
 const WHITE = '\\p{White_Space}\\u001c-\\u001f\\ufeff';
-const FUNCTION_DEFINITION = new RegExp(`(?:^|[${WHITE};&|({])function[${WHITE}]+[^${WHITE};&|(){}]|[^${WHITE};&|(){}][${WHITE}]*\\([${WHITE}]*\\)`, 'u');
+const FUNCTION_DEFINITION = new RegExp(`function[${WHITE}]|[^${WHITE};&|(){}][${WHITE}]*\\([${WHITE}]*\\)`, 'u');
 // The budget of the reading of one command line: it records whether the line defines a function (functions), and the readings inside it inherit that.
 function commandBudget(command) {
   const budget = freshBudget();

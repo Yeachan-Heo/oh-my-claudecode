@@ -413,7 +413,11 @@ export function requiredChoices(needs: readonly Need[], context: NeedContext, re
   return needs.flatMap((need) => {
     if (!needActive(need, context)) return [];
     if (need.kind === 'feature') return [need.anyOf];
-    if (need.kind !== 'any') return [];
+    if (need.kind !== 'any') {
+      // A variable, list item or check that the switch of another feature sets: that feature carries the need.
+      const ids = switchesOf(need, registry).filter((id) => !id.startsWith('option:'));
+      return ids.length > 0 ? [ids] : [];
+    }
     const leaves = activeLeafNeeds([need], context);
     const features = leaves.flatMap((leaf) => (leaf.kind === 'feature' ? leaf.anyOf : []));
     if (features.length === 0) return [];

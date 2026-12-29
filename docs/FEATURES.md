@@ -699,8 +699,8 @@ Exit codes: 0 when the change was made or was already set; 2 for an unknown id, 
 
 - core: a feature the bundle is built around; enabling the bundle turns it on, and there is no route to choose;
 - route: one feature of a choice. `pick` `one` takes exactly one route, `any` takes one or more, and `all` means that every feature of the choice is needed;
-- part: a feature the bundle turns on with it, which you can leave out with `--without <id>`;
-- add-on: a feature the bundle turns on with it, unless it starts off; one that starts off stays off until you name it with `--with <id>`;
+- part: a feature the bundle turns on with it, unless it starts off; one that starts off stays off until you name it with `--with <id>`. Leave a part out with `--without <id>`. A part or add-on that you turned off yourself, or that misses something it needs, stays off, and the plan says why;
+- add-on: an extra feature, turned on and left out the same way as a part;
 - uses: a feature, or one of several with `anyOf`, that the bundle needs. Enabling the bundle turns it on; disabling the bundle leaves it as it is.
 
 | Command | What it does |

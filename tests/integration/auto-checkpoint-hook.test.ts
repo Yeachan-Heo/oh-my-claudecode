@@ -336,6 +336,7 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
     expect(bashOnlyReads('cat a.txt')).toBe(true);
     expect(bashOnlyReads('grep -r foo . 2>/dev/null')).toBe(true);
     expect(bashOnlyReads('cat a.txt > x')).toBe(false);
+    expect(bashOnlyReads('grep "f(" a.js')).toBe(false);
     expect(bashOnlyReads('ls | sh')).toBe(false);
     expect(bashOnlyReads('./ls')).toBe(false);
     expect(bashOnlyReads('cat a.txt | scripts/grep x')).toBe(false);

@@ -1223,11 +1223,14 @@ describe('diagnoseFeatureWith', () => {
     expect(JSON.stringify(findings)).not.toContain('letta-test-placeholder');
   });
 
-  it('gives the git guardrail features their own hook, so DISABLE_OMC does not report them', async () => {
-    for (const id of ['git-guardrails', 'preserve-dirty']) {
-      const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '', DISABLE_OMC: '1' } }), id, ctxWith());
-      expect(findings.some((finding) => finding.message.includes('DISABLE_OMC')), id).toBe(false);
-    }
+  it('gives git-guardrails its own hook, so DISABLE_OMC does not report it', async () => {
+    const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '', DISABLE_OMC: '1' } }), 'git-guardrails', ctxWith());
+    expect(findings.some((finding) => finding.message.includes('DISABLE_OMC'))).toBe(false);
+  });
+
+  it.each([{ DISABLE_OMC: '1' }, { OMC_SKIP_HOOKS: 'pre-tool-use' }])('says for preserve-dirty that the copies before programs stop with %j', async (off) => {
+    const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '', ...off } }), 'preserve-dirty', ctxWith());
+    expect(findings.map((finding) => finding.message).join('\n')).toContain('pre-tool-use do not run');
   });
 
   it('does not report git-guardrails as switched off by OMC_SKIP_HOOKS, which its script does not read', async () => {

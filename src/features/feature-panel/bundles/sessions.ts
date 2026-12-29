@@ -138,7 +138,7 @@ export const bundles: readonly BundleEntry[] = [
     addons: [
       {
         feature: 'exa',
-        without: 'Claude has only its built-in web search. With EXA_API_KEY set, Exa stays on anyway.',
+        without: 'Claude has only its built-in web search.',
         startsOff: 'This bundle does not turn it back on: it needs an Exa key, and searches may cost money.',
       },
       {

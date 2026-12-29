@@ -260,11 +260,11 @@ describe('part 5: a feature need on a feature the panel cannot see (gapsOf)', ()
     ]);
   });
 
-  // `requires` of a feature with the given needs, read through the panel with a registry that holds only that feature.
-  function requiresOf(needs: Need[], shell: Record<string, string>): string[][] {
+  // `requires` of a feature with the given needs, read through the panel with a registry that holds that feature and `others`.
+  function requiresOf(needs: Need[], shell: Record<string, string>, others: string[] = []): string[][] {
     const base = REGISTRY.features.find((feature) => feature.id === 'provider-workers')!;
     const dependent: FeatureEntry = { ...base, id: 'mixed-dependent', needs };
-    const view = loadPanelWith({ ...depsWith(shell), registry: { ...REGISTRY, features: [dependent] } }).features.find(
+    const view = loadPanelWith({ ...depsWith(shell), registry: { ...REGISTRY, features: [dependent, ...REGISTRY.features.filter((feature) => others.includes(feature.id))] } }).features.find(
       (feature) => feature.id === 'mixed-dependent',
     );
     return view!.requires;
@@ -274,6 +274,12 @@ describe('part 5: a feature need on a feature the panel cannot see (gapsOf)', ()
     expect(requiresOf([{ kind: 'any', of: [{ kind: 'feature', anyOf: ['plain-helper'] }, { kind: 'feature', anyOf: ['other-helper'] }] }], {})).toEqual([
       ['plain-helper', 'other-helper'],
     ]);
+  });
+
+  it('requires: a variable that another feature switches names that feature, and a variable of no feature names none', () => {
+    const need: Need = { kind: 'env', anyOf: ['OMC_AUTO_CHECKPOINT'] };
+    expect(requiresOf([need], { OMC_AUTO_CHECKPOINT: '1' }, ['auto-checkpoint'])).toEqual([['auto-checkpoint']]);
+    expect(requiresOf([{ kind: 'env', anyOf: ['OMC_TEST_KEY'] }], { OMC_TEST_KEY: '1' }, ['auto-checkpoint'])).toEqual([]);
   });
 
   it('requires: a mixed need keeps its features while the other member is unmet, so turning them off stops the feature', () => {
