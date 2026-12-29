@@ -453,6 +453,25 @@ describe('adoptFirefox', () => {
     expect(error.message).toBe(`omc-browser: ${dataDir} is controlled by another program; close that Firefox and retry`);
   }, 15000);
 
+  it('fails at once with the error of a session that Firefox refuses', async () => {
+    const dataDir = dataDirOf('refused-session');
+    const port = await serve((socket) => {
+      const body = (value: unknown) => {
+        const text = JSON.stringify(value);
+        return `${Buffer.byteLength(text)}:${text}`;
+      };
+      socket.write(body({ applicationType: 'gecko', marionetteProtocol: 3 }));
+      socket.once('data', () => {
+        socket.write(body([1, 1, { error: 'session not created', message: 'Maximum number of active sessions', stacktrace: '' }, null]));
+      });
+    });
+    pointPortFile(profileOf(dataDir), port);
+    const started = Date.now();
+    const error = await failureOf(adoptFirefox({ dataDir }));
+    expect(error.message).toBe('Maximum number of active sessions');
+    expect(Date.now() - started < 4000).toBe(true);
+  }, 15000);
+
   it('returns null for a Firefox of another profile and ends its session', async () => {
     const dataDir = dataDirOf('other');
     const profile = profileOf(dataDir);

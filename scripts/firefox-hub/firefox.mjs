@@ -155,7 +155,7 @@ function wrapFirefox({ marionette, socket, session, launched }) {
 }
 
 // One attempt to take over the running Firefox. Resolves with the Firefox, with null when there is none to take, or with BUSY when
-// the port is held by another client or the session cannot be taken yet.
+// the port closes before its greeting, which another client holding the port causes. A session that Firefox refuses throws its own error.
 async function adoptOnce(port, dataDir) {
   let marionette;
   try {
@@ -163,13 +163,7 @@ async function adoptOnce(port, dataDir) {
   } catch (error) {
     return error.code === 'BUSY' ? BUSY : null;
   }
-  let taken;
-  try {
-    taken = await takeSession(marionette);
-  } catch {
-    return BUSY;
-  }
-  const { session, socket } = taken;
+  const { session, socket } = await takeSession(marionette);
   if (!sameFolder(session.capabilities['moz:profile'], profileDir(dataDir))) {
     await marionette.call('WebDriver:DeleteSession', {}).catch(() => {});
     socket.terminate();
@@ -181,7 +175,8 @@ async function adoptOnce(port, dataDir) {
 
 /**
  * Takes over the Firefox that already runs on the profile, through the Marionette port it wrote. Resolves with null when there is
- * no such Firefox, or when its session belongs to another profile. Throws when another program keeps the port busy.
+ * no such Firefox, or when its session belongs to another profile. Throws when another program keeps the port busy, or when Firefox
+ * refuses the session with its own error.
  */
 export async function adoptFirefox({ dataDir }) {
   const port = readPort(dataDir);
