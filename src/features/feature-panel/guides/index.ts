@@ -1,4 +1,5 @@
 import type { GuideFile } from '../types.js';
+import { guide as browser1 } from './browser-1.js';
 import { guide as browser2 } from './browser-2.js';
 import { guide as code1 } from './code-1.js';
 import { guide as code2 } from './code-2.js';
@@ -25,6 +26,7 @@ import { guide as teams1 } from './teams-1.js';
 
 /** Every guide file of the panel, in the order they are listed. */
 export const guides: readonly GuideFile[] = [
+  browser1,
   browser2,
   code1,
   code2,
