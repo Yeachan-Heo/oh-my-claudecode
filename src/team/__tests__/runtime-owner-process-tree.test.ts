@@ -1,19 +1,19 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { inspectServiceOwnerGroup, ownerTeamTreePaths } from '../runtime-owner-process-tree.js';
+import { inspectServiceOwnerGroup, ownerTeamTreePaths, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
 import { teamOmcRoot } from '../state-paths.js';
 import { sanitizeName } from '../tmux-session.js';
 
-function installFakeWindowsPowerShell(table: string): () => void {
+function installFakeWindowsPowerShell(table: string, termination = 'exit 6'): () => void {
   const dir = mkdtempSync(join(tmpdir(), 'omc-fake-powershell-'));
   const tablePath = join(dir, 'table.txt');
   writeFileSync(tablePath, table, 'utf8');
   const script = `#!/bin/sh
 case "$*" in
-  *Add-Type*) exit 6 ;;
+  *Add-Type*) ${termination} ;;
   *Win32_Process*) cat '${tablePath}' ;;
   *) printf '%s\\n' '638000000000000000' ;;
 esac
@@ -101,4 +101,22 @@ describe('owner process tree path detection', () => {
       }
     },
   );
+
+  it.skipIf(process.platform === 'win32')('lets the Windows helper resume suspended processes after the deadline', async () => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    const resumed = join(tempDir('omc-owner-resume-'), 'resumed');
+    const restorePowerShell = installFakeWindowsPowerShell(
+      '1|0|1|System|\n2147483647|1|1000|node.exe|node owner\n',
+      `sleep 1; : > '${resumed}'; exit 5`,
+    );
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      await expect(terminateServiceOwnerProcessGroup(2_147_483_647, 'win32:1000', 'win32:1000', 300))
+        .resolves.toBe('deadline-exceeded');
+      expect(existsSync(resumed)).toBe(true);
+    } finally {
+      restorePowerShell();
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { spawn } from 'node:child_process';
+import { spawn, execFile, execFileSync, type ChildProcess } from 'node:child_process';
 import {
   WINDOWS_PROCESS_TABLE_MAX_BUFFER_BYTES,
   WINDOWS_PROCESS_TABLE_TIMEOUT_MS,
@@ -11,6 +11,7 @@ import {
   windowsChildrenOf,
 } from '../platform/windows-process-table.js';
 import { currentStrictProcessStartIdentity } from '../team/team-owner-epoch.js';
+import { terminateServiceOwnerProcessGroup, windowsOwnerTreeTerminationScript } from '../team/runtime-owner-process-tree.js';
 
 // Rows are "<pid>|<parent pid>|<start ticks>|<name>|<command line>". Row 0 is the System Idle Process, which Windows always
 // lists. Pid 4242 is the pane root; 4243 its child with a start time; 4300 a child whose start time was not reported;
@@ -231,4 +232,47 @@ describe.runIf(process.platform === 'win32')('the real Win32_Process table on na
       child.kill();
     }
   });
+});
+
+describe.runIf(process.platform === 'win32')('team owner tree termination on real Windows', () => {
+  const powershell = (script: string, timeout: number) => new Promise<number>((resolveExit) => {
+    execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout },
+      (error) => resolveExit(error ? Number(error.code ?? -1) : 0));
+  });
+  const startTicks = (pid: number) => execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+    `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().Ticks`], { encoding: 'utf8', windowsHide: true }).trim();
+
+  /** A process that prints a line every 100 ms, with the times at which the lines arrived. */
+  async function startTicker(): Promise<{ child: ChildProcess; pid: number; ticks: number[] }> {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => console.log(1), 100)'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    const ticks: number[] = [];
+    child.stdout!.on('data', () => { ticks.push(Date.now()); });
+    await vi.waitFor(() => expect(ticks.length).toBeGreaterThan(0), { timeout: 10_000 });
+    return { child, pid: child.pid!, ticks };
+  }
+
+  it('resumes a suspended process at the deadline while the process query hangs', async () => {
+    const { child, pid, ticks } = await startTicker();
+    try {
+      const script = windowsOwnerTreeTerminationScript([{ pid, startTicks: startTicks(pid) }], Date.now() + 20_000);
+      expect(await powershell(`function Get-CimInstance { Start-Sleep -Seconds 120 }\n${script}`, 60_000)).toBe(5);
+      const ended = Date.now();
+      await vi.waitFor(() => expect(ticks.at(-1)!).toBeGreaterThan(ended + 500), { timeout: 10_000 });
+      // The process really was suspended in between.
+      expect(Math.max(...ticks.slice(1).map((at, index) => at - ticks[index]!))).toBeGreaterThan(2_000);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  }, 90_000);
+
+  it('terminates the owner tree', async () => {
+    const { child, pid } = await startTicker();
+    try {
+      const identity = `win32:${startTicks(pid)}`;
+      expect(await terminateServiceOwnerProcessGroup(pid, identity, identity, 45_000)).toBe('terminated');
+      await vi.waitFor(() => expect(child.exitCode ?? child.signalCode).not.toBeNull(), { timeout: 10_000 });
+    } finally {
+      child.kill('SIGKILL');
+    }
+  }, 90_000);
 });

@@ -284,9 +284,16 @@ function readWindowsOwnerTree(
   return { status: 'stopped' };
 }
 
-function windowsOwnerTreeTerminationScript(
+/** Extra time for the helper to stop by itself. Killing it before that could leave the processes it holds suspended. */
+const WINDOWS_TERMINATION_GRACE_MS = 5_000;
+
+/**
+ * Suspends the owner tree, then kills it from the leaves up. At the deadline a thread of its own resumes whatever is
+ * still suspended and ends the helper, even while a process query hangs.
+ */
+export function windowsOwnerTreeTerminationScript(
   targets: Array<{ pid: number; startTicks: string }>,
-  waitMs: number,
+  deadlineMs: number,
 ): string {
   const targetLines = targets
     .map(target => `  [pscustomobject]@{ Id = ${target.pid}; Ticks = '${target.startTicks}' }`)
@@ -294,16 +301,45 @@ function windowsOwnerTreeTerminationScript(
   return [
     'Add-Type -TypeDefinition @"',
     'using System;',
+    'using System.Collections.Generic;',
+    'using System.Diagnostics;',
     'using System.Runtime.InteropServices;',
+    'using System.Threading;',
     'public static class OmcNative {',
-    '  [DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr handle);',
-    '  [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr handle);',
+    '  [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr handle);',
+    '  [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr handle);',
+    '  static readonly List<Process> held = new List<Process>();',
+    '  static bool closed;',
+    '  public static bool Suspend(Process p) {',
+    '    lock (held) {',
+    '      if (closed) return false;',
+    '      if (NtSuspendProcess(p.Handle) == 0) held.Add(p);',
+    '      return true;',
+    '    }',
+    '  }',
+    '  public static void ResumeAll() {',
+    '    lock (held) {',
+    '      closed = true;',
+    '      foreach (Process p in held) { try { if (!p.HasExited) NtResumeProcess(p.Handle); } catch {} }',
+    '      held.Clear();',
+    '    }',
+    '  }',
+    '  public static void StopAfter(int ms) {',
+    '    Thread t = new Thread(() => { Thread.Sleep(ms); ResumeAll(); Environment.Exit(5); });',
+    '    t.IsBackground = true;',
+    '    t.Start();',
+    '  }',
     '}',
     '"@',
+    `$deadline = ([DateTime]'1970-01-01').AddMilliseconds(${Math.floor(deadlineMs)})`,
+    '$left = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds',
+    'if ($left -le 0) { exit 5 }',
+    '[OmcNative]::StopAfter($left)',
     '$targets = @(',
     targetLines,
     ')',
     '$owned = @{}',
+    'try {',
     'foreach ($t in $targets) {',
     '  $procId = [int]$t.Id; $expected = [string]$t.Ticks',
     '  try {',
@@ -312,8 +348,8 @@ function windowsOwnerTreeTerminationScript(
     '    $actual = [string]$p.StartTime.ToUniversalTime().Ticks',
     '    if ($actual -ne $expected) { continue }',
     '    if (-not $owned.ContainsKey($procId)) {',
-    '      [void][OmcNative]::NtSuspendProcess($p.Handle)',
-    '      $owned[$procId] = @{ Process = $p; Depth = 0; Suspended = $true; StartTicks = $actual }',
+    '      if (-not [OmcNative]::Suspend($p)) { exit 5 }',
+    '      $owned[$procId] = @{ Process = $p; Depth = 0; StartTicks = $actual }',
     '    }',
     '  } catch {}',
     '}',
@@ -327,36 +363,29 @@ function windowsOwnerTreeTerminationScript(
     '      if ($p.HasExited) { continue }',
     '      $start = [string]$p.StartTime.ToUniversalTime().Ticks',
     '      if (-not $start -or ([bigint]$start -lt [bigint]$owned[$parent].StartTicks)) { continue }',
-    '      [void][OmcNative]::NtSuspendProcess($p.Handle)',
-    '      $owned[$id] = @{ Process = $p; Depth = ([int]$owned[$parent].Depth + 1); Suspended = $true; StartTicks = $start }',
+    '      if (-not [OmcNative]::Suspend($p)) { exit 5 }',
+    '      $owned[$id] = @{ Process = $p; Depth = ([int]$owned[$parent].Depth + 1); StartTicks = $start }',
     '      $added = $true',
     '    } catch {}',
     '  }',
     '  if (-not $added) { break }',
     '}',
     'if ($owned.Count -eq 0) { exit 2 }',
-    'try {',
     '  $ordered = $owned.Values | Sort-Object -Property Depth -Descending',
     '  foreach ($entry in $ordered) {',
     '    try {',
     '      if (-not $entry.Process.HasExited) { $entry.Process.Kill() }',
-    '      $entry.Suspended = $false',
-    '    } catch {',
-    '      foreach ($e in $owned.Values) { try { if ($e.Suspended -and -not $e.Process.HasExited) { [void][OmcNative]::NtResumeProcess($e.Process.Handle) } } catch {} }',
-    '      exit 4',
-    '    }',
+    '    } catch { exit 4 }',
     '  }',
-    `  $deadline = [DateTime]::UtcNow.AddMilliseconds(${waitMs})`,
     '  foreach ($entry in $ordered) {',
     '    $remaining = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)',
     '    if (-not $entry.Process.HasExited -and -not $entry.Process.WaitForExit($remaining)) { exit 5 }',
     '  }',
     '  exit 0',
     '} catch {',
-    '  foreach ($e in $owned.Values) { try { if ($e.Suspended -and -not $e.Process.HasExited) { [void][OmcNative]::NtResumeProcess($e.Process.Handle) } } catch {} }',
     '  exit 6',
     '} finally {',
-    '  foreach ($e in $owned.Values) { try { if ($e.Suspended -and -not $e.Process.HasExited) { [void][OmcNative]::NtResumeProcess($e.Process.Handle) } } catch {} }',
+    '  [OmcNative]::ResumeAll()',
     '}',
   ].join('\n');
 }
@@ -370,12 +399,11 @@ async function runWindowsOwnerTreeTermination(
     if (!Number.isSafeInteger(target.pid) || target.pid <= 1 || target.pid === process.pid
       || !/^[1-9]\d*$/.test(target.startTicks)) return 'unknown';
   }
-  const waitMs = Math.max(1, Math.floor(timeoutMs));
   const deadline = Date.now() + timeoutMs;
   try {
     await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
-      windowsOwnerTreeTerminationScript(targets, waitMs)], {
-      encoding: 'utf8', timeout: Math.max(1, waitMs), windowsHide: true, maxBuffer: 1024 * 1024,
+      windowsOwnerTreeTerminationScript(targets, deadline)], {
+      encoding: 'utf8', timeout: Math.max(1, Math.floor(timeoutMs)) + WINDOWS_TERMINATION_GRACE_MS, windowsHide: true, maxBuffer: 1024 * 1024,
     });
     return 'terminated';
   } catch (error: unknown) {
