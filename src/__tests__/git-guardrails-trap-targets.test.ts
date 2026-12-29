@@ -338,6 +338,22 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(deliveryTargets(command, root).map((target: { stage: string }) => target.stage)).toEqual([kind]);
   });
 
+  it.each([
+    "REPLY=echo; sub=push; trap 'read <<< git' DEBUG; $REPLY $sub origin main",
+    "REPLY=echo; sub=push; trap 'read -r < name.txt' DEBUG; $REPLY $sub origin main",
+    "MAPFILE=echo; sub=push; trap 'mapfile -t <<< git' DEBUG; $MAPFILE $sub origin main",
+    "MAPFILE=echo; sub=push; trap 'readarray -t <<< git' DEBUG; $MAPFILE $sub origin main",
+  ])('reads the default name that a trap action writes when its reader names none: %s', (command) => {
+    expect(deliveryTargets(command, root).map((target: { stage: string }) => target.stage)).toEqual(['push']);
+  });
+
+  it.each([
+    "REPLY=echo; sub=push; trap 'read p' DEBUG; $REPLY $sub origin main",
+    "MAPFILE=echo; sub=push; trap 'mapfile -t p' DEBUG; $MAPFILE $sub origin main",
+  ])('does not read the default name as written when the reader of a trap action has a name of its own: %s', (command) => {
+    expect(deliveryTargets(command, root)).toEqual([]);
+  });
+
   it('refuses a reset in time after read -a with a 300,000-letter word', () => {
     const command = `trap 'read -${'a'.repeat(300_000)}.' EXIT; git reset --hard`;
     expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(2);
