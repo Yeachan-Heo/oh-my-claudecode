@@ -207,6 +207,15 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
   });
 
   it.each([
+    ['U+0085 (next line)', '\u0085'],
+    ['U+001C (file separator)', '\u001c'],
+    ['a space', ' '],
+  ])('sees a function defined with %s that sources a here-document of an EXIT action', (_name, space) => {
+    const command = `export X=status\nfunction${space}f { . /dev/stdin; }\ntrap 'f <<E\nX=reset\nE\n' EXIT\ngit --config-env=alias.x=X x`;
+    expect(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label)).toContain('git alias to inspect');
+  });
+
+  it.each([
     "trap 'eval source /dev/stdin <<E\nX=reset\nE\n' DEBUG",
     "trap 'eval . /dev/stdin <<E\nX=reset\nE\n' EXIT",
   ])('refuses an alias from a here-document an eval of a trap action sources: %s', (trap) => {
@@ -251,6 +260,24 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(labels).toContain('git reset --hard');
     expect(deliveryTargets(`${chain}; sub=push; $p $sub origin main`, root)).not.toEqual([]);
     expect(Date.now() - started).toBeLessThan(15_000);
+  }, 60_000);
+
+  it('keeps the targets found before the time limit beside its label', () => {
+    // A clock that passes the deadline after n reads: for some n the reset is found before the limit, and its target must stay in the result.
+    const real = Date.now;
+    const command = `git reset --hard; ${'x'.repeat(200_000)}`;
+    const readings: string[] = [];
+    try {
+      for (let reads = 0; reads <= 60; reads += 1) {
+        let count = 0;
+        const start = real();
+        Date.now = () => (++count > reads ? start + 1e9 : start);
+        readings.push(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label).join('|'));
+      }
+    } finally {
+      Date.now = real;
+    }
+    expect(readings).toContain('text that takes too long to inspect|git reset --hard');
   }, 60_000);
 
   it('refuses a reset in time after 11 evals of a long word without an assignment', () => {

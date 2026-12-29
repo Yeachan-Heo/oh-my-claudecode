@@ -182,9 +182,9 @@ extract_skill_block() {
 # Runs the block of SKILL.md that follows <!-- MARKER --> for project demo and PR 1 in <case>, with the fixture clone
 # <case>/local as local_path and the stubs first in PATH. $3 is the value of OMC_PSM_REVIEW_SANDBOX, or unset for no
 # variable. $4 is the value of OMC_PSM_PR_CONSENT, or unset for no variable (default). $5 is the value of OMC_PSM_PR_PRECHECK,
-# or unset (default). $6 replaces <head_sha> in the block; the default leaves the placeholder. Sets BLOCK_RC and BLOCK_OUT.
+# or unset (default). $6 replaces <head_sha> in the block; the default leaves the placeholder, and an empty $6 replaces it with nothing. Sets BLOCK_RC and BLOCK_OUT.
 run_block() {
-    local marker="$1" case_dir="$2" mode="$3" consent="${4:-unset}" precheck="${5:-unset}" head_sha="${6:-<head_sha>}"
+    local marker="$1" case_dir="$2" mode="$3" consent="${4:-unset}" precheck="${5:-unset}" head_sha="${6-<head_sha>}"
     local script="${case_dir}/block.sh"
     {
         if [[ "$mode" == unset ]]; then
@@ -372,6 +372,12 @@ run_block psm-review-context "$case_dir" unset unset 1 "$(git -C "${case_dir}/or
 assert_equals "precheck, assessed head is not the fetched head: step 4 exits 1" "1" "$BLOCK_RC"
 assert_contains "precheck, assessed head is not the fetched head: step 4 says the head moved" "head moved after the precheck" "$BLOCK_OUT"
 assert_equals "precheck, assessed head is not the fetched head: step 4 creates no worktree" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
+
+case_dir="$(new_case "precheck-head-empty")"
+setup_case "$case_dir" false
+run_block psm-review-context "$case_dir" unset unset 1 ""
+assert_equals "precheck, empty assessed head: step 4 exits 1" "1" "$BLOCK_RC"
+assert_contains "precheck, empty assessed head: step 4 says the precheck returned no head" "PR precheck returned no head SHA" "$BLOCK_OUT"
 
 case_dir="$(new_case "custom-root-step7")"
 setup_case "$case_dir" false

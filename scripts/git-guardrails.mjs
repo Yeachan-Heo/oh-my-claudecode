@@ -127,7 +127,9 @@ function freshBudget() {
 }
 // Whether a command line defines a shell function: f() or function f. A function may source a here-document of a trap action (. /dev/stdin <<E), so
 // such a line reads every trap action with a here-document whole (actionCommands). A word of the line that only looks like a definition gives the same reading: it may only add assignments.
-const FUNCTION_DEFINITION = /(?:^|[\s;&|({])function\s+[^\s;&|(){}]|[^\s;&|(){}]\s*\(\s*\)/;
+// Any white space: the Unicode White_Space set, plus U+001C to U+001F, which \s does not match.
+const WHITE = '\\p{White_Space}\\u001c-\\u001f';
+const FUNCTION_DEFINITION = new RegExp(`(?:^|[${WHITE};&|({])function[${WHITE}]+[^${WHITE};&|(){}]|[^${WHITE};&|(){}][${WHITE}]*\\([${WHITE}]*\\)`, 'u');
 // The budget of the reading of one command line: it records whether the line defines a function (functions), and the readings inside it inherit that.
 function commandBudget(command) {
   const budget = freshBudget();
@@ -2240,6 +2242,8 @@ function fedTexts(source, tokens) {
 export function destructiveCommandTargets(command, cwd) {
   const previousBudget = activeBudget;
   activeBudget = commandBudget(command);
+  // The targets found so far: a time or depth limit that ends the reading keeps them after its own label, which the message names first.
+  const targets = [];
   try {
     const commands = shellCommands(command);
     const topLevel = commands.length;
@@ -2271,7 +2275,6 @@ export function destructiveCommandTargets(command, cwd) {
         appendAll(commands, fed);
       }
     }
-    const targets = [];
     const fromFed = new Set();
     // The commands a trap action runs and the targets they give: a trap action only adds targets and refusals, so its targets never decide the
     // second detector or hide an oversized text.
@@ -2374,6 +2377,9 @@ export function destructiveCommandTargets(command, cwd) {
       if (!addParsedTarget(new Set(targets.map((target) => target.label)))) break;
     }
     return targets;
+  } catch (error) {
+    if (!(error instanceof RangeError && [TOO_DEEP_LABEL, TOO_SLOW_LABEL].includes(error.message))) throw error;
+    return [{ label: error.message, dir: cwd, gitArgs: null, targetUncertain: true }, ...targets];
   } finally {
     activeBudget = previousBudget;
   }
@@ -3884,7 +3890,9 @@ async function commandVerdict(command, payload, guard, preserve) {
     if (!(error instanceof RangeError && [TOO_DEEP_LABEL, TOO_SLOW_LABEL].includes(error.message))) throw error;
     // The PR flow is enforced whatever the guard mode is, so a text it could not read is refused here.
     if (!prFlowRead) return { deny: `${prFlowMessage(error.message)}\n` };
-    targets = [{ label: error.message, dir: directory, gitArgs: null, targetUncertain: true }];
+    // The targets found before the limit are kept after its label, which the message names first; the label is added once, as a PowerShell evaluator may have hit the same limit.
+    const found = targets ?? [];
+    targets = found.some((target) => target.label === error.message) ? found : [{ label: error.message, dir: directory, gitArgs: null, targetUncertain: true }, ...found];
   } finally {
     activeBudget = previousBudget;
   }
