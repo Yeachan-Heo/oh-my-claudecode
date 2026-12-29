@@ -159,9 +159,8 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(leaderInbox).toContain(receiver.name);
   });
 
-  it.each([
-    ['sender', false], ['receiver', false], ['sender', true], ['receiver', true],
-  ])('does not replay an unconfirmed delivery removed before a restart that registers the %s first (startup base: %s)', async (first, withBase) => {
+  /** A service crashes with a delivered but unconfirmed publication, and the user then removes it from the leader. */
+  async function removeDeliveryAfterCrash() {
     const { repoRoot, leaderBranch } = config;
     const [sender, receiver] = fixture.workers;
     const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
@@ -184,15 +183,62 @@ describe('auto-merge reset after a receiver publication', () => {
     await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
     git(repoRoot, 'checkout', leaderBranch);
     git(repoRoot, 'reset', '--hard', base);
+    const pendingSenders = () => Object.keys(JSON.parse(readFileSync(statePath, 'utf-8')).pendingFanOut?.workers ?? {});
+    return { sender, receiver, base, pendingSenders, restarted: await start() };
+  }
 
-    const restarted = await start();
+  it.each([
+    ['sender', false], ['receiver', false], ['sender', true], ['receiver', true],
+  ])('does not replay an unconfirmed delivery removed before a restart that registers the %s first (startup base: %s)', async (first, withBase) => {
+    const { sender, receiver, base, restarted } = await removeDeliveryAfterCrash();
     for (const worker of first === 'sender' ? [sender, receiver] : [receiver, sender]) {
       await restarted.registerWorker(worker.name, withBase ? base : undefined);
     }
     for (let poll = 0; poll < 6; poll += 1) await restarted.pollOnce();
 
-    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
-    expect(existsSync(join(repoRoot, 'sender.txt'))).toBe(false);
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    expect(existsSync(join(config.repoRoot, 'sender.txt'))).toBe(false);
+  });
+
+  it.each([
+    ['the sender registers', 1, false], ['the sender registers', 1, true],
+    ['both workers register and poll', 2, false], ['both workers register and poll', 2, true],
+  ])('does not replay a removed delivery when the receiver is unreadable while %s (%i, startup base: %s)', async (_when, registered, withBase) => {
+    const { sender, receiver, base, pendingSenders, restarted } = await removeDeliveryAfterCrash();
+    const startupBase = withBase ? base : undefined;
+    await withFailingGit(config.repoRoot, `rev-parse refs/heads/${receiver.branch}`, async () => {
+      await restarted.registerWorker(sender.name, startupBase);
+      expect(pendingSenders()).toEqual([sender.name]);
+      if (registered === 2) {
+        await restarted.registerWorker(receiver.name, startupBase);
+        await restarted.pollOnce();
+        expect(pendingSenders()).toEqual([sender.name]);
+      }
+    });
+    if (registered === 1) await restarted.registerWorker(receiver.name, startupBase);
+    for (let poll = 0; poll < 6; poll += 1) await restarted.pollOnce();
+
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    expect(existsSync(join(config.repoRoot, 'sender.txt'))).toBe(false);
+    expect(pendingSenders()).toEqual([]);
+  });
+
+  it('does not replay a removed delivery when the receiver is polled before the sender registers', async () => {
+    const { sender, receiver, base, restarted } = await removeDeliveryAfterCrash();
+    await restarted.registerWorker(receiver.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    await restarted.registerWorker(sender.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+  });
+
+  it('does not wait for a receiver whose worktree and branch are gone', async () => {
+    const { sender, receiver, base, pendingSenders, restarted } = await removeDeliveryAfterCrash();
+    git(config.repoRoot, 'worktree', 'remove', '--force', receiver.worktreePath);
+    git(config.repoRoot, 'branch', '-D', receiver.branch);
+    await restarted.registerWorker(sender.name, base);
+    expect(pendingSenders()).toEqual([]);
   });
 
   it('does not revive a withdrawn receiver publication after a restart', async () => {

@@ -2216,19 +2216,41 @@ export async function startMergeOrchestrator(
 
   // A receiver can already hold a publication, for example when a post-merge hook rebased it. Its baseline moves to what it
   // received, as after our own rebase: an older one would let its next publication replay the delivery after a leader reset.
-  function adoptDelivery(entry: WorkerEntry, receiverSha: string, delivery: WorkerTips, leaderSha: string): void {
-    if (withdrawnTips.has(entry.workerName) || !['none', 'confirmed'].includes(pendingPublicationStatus(entry))) return;
+  // Returns whether the receiver holds the delivery. Throws when Git cannot tell, so the caller can keep the evidence.
+  function adoptDelivery(entry: WorkerEntry, receiverSha: string, delivery: WorkerTips, leaderSha: string): boolean {
+    if (withdrawnTips.has(entry.workerName)) return false;
+    const own = pendingPublicationStatus(entry);
+    if (own === 'unreadable') throw new Error(`Could not verify the publication of ${entry.workerName}`);
+    if (own === 'withdrawn') return false;
     // A hook may amend the merge, so the delivery is recognized by both histories it joins, not by its own SHA.
     const parts = [delivery.leaderSha, delivery.workerSha];
-    if (!parts.every((sha) => isAncestor(sha, receiverSha))) return;
+    if (!parts.every((sha) => isAncestor(sha, receiverSha))) return false;
     // A part the leader no longer has stays the baseline, so the receiver cannot publish it again.
     const base = parts.find((sha) => !isAncestor(sha, leaderSha)) ?? leaderSha;
-    if (!isAncestor(base, receiverSha)) return;
+    if (!isAncestor(base, receiverSha)) return false;
     for (const known of [entry.baseSha, workerBaseShas.get(entry.workerName)]) {
-      if (known && known !== base && isAncestor(base, known) && isAncestor(known, receiverSha)) return;
+      if (known && known !== base && isAncestor(base, known) && isAncestor(known, receiverSha)) return true;
     }
     setWorkerBase(entry, base);
     entry.rebaseBaseSha = base;
+    return true;
+  }
+
+  // A publication the leader lost stays pending until each receiver it may have reached was checked. Until then the
+  // receiver's older base would merge the removed work again, so the receiver checks for such deliveries itself.
+  function settleLostDeliveries(entry: WorkerEntry): 'none' | 'adopted' | 'unreadable' {
+    let result: 'none' | 'adopted' = 'none';
+    try {
+      for (const [sender, pending] of [...pendingFanOut]) {
+        if (sender === entry.workerName || !(entry.workerName in (pending.receiverBases ?? {}))) continue;
+        const published = gitRevParseHead(config.repoRoot, leaderBranchName);
+        if (isAncestor(pending.leaderSha, published) && isAncestor(pending.workerSha, published)) continue;
+        if (adoptDelivery(entry, gitRevParseHead(config.repoRoot, entry.workerBranch), pending, published)) result = 'adopted';
+      }
+    } catch {
+      return 'unreadable';
+    }
+    return result;
   }
 
   function rememberPendingFanOut(workerName: string, tips: WorkerTips, candidate: string, checkoutRequired: boolean): void {
@@ -2398,7 +2420,8 @@ export async function startMergeOrchestrator(
   function withdrawPublication(entry: WorkerEntry, workerSha: string, published: string): void {
     const pending = pendingFanOut.get(entry.workerName);
     let changed = pendingFanOut.delete(entry.workerName);
-    for (const receiverName of Object.keys(pending?.receiverBases ?? {})) {
+    const unverified: Record<string, string> = {};
+    for (const [receiverName, receiverBase] of Object.entries(pending?.receiverBases ?? {})) {
       if (!pending) continue;
       // After a restart the receiver may not be registered yet. Its saved base is corrected now, while the delivery is still known.
       const receiver = workers.get(receiverName) ?? {
@@ -2411,13 +2434,17 @@ export async function startMergeOrchestrator(
       try {
         adoptDelivery(receiver, gitRevParseHead(config.repoRoot, receiver.workerBranch), pending, published);
       } catch {
-        // An unreadable receiver keeps its baseline.
+        // A worker without a worktree is gone; any other failed read is repeated.
+        if (existsSync(receiver.workerWorktreePath)) unverified[receiverName] = receiverBase;
       }
     }
+    if (pending && Object.keys(unverified).length) pendingFanOut.set(entry.workerName, { ...pending, receiverBases: unverified });
     if (retireReceiver(entry.workerName)) changed = true;
     if (workerBaseShas.delete(entry.workerName)) changed = true;
     const withdrawn = withdrawnTips.get(entry.workerName);
-    if (!withdrawn || withdrawn.tip !== workerSha || withdrawn.base !== published) {
+    // A repeated check of the receivers keeps the fence it started with.
+    const repeated = pending?.workerSha === workerSha && withdrawn?.tip === workerSha;
+    if (!repeated && (!withdrawn || withdrawn.tip !== workerSha || withdrawn.base !== published)) {
       withdrawnTips.set(entry.workerName, { tip: workerSha, base: published });
       changed = true;
     }
@@ -2446,7 +2473,7 @@ export async function startMergeOrchestrator(
       return 'unreadable';
     }
     withdrawPublication(entry, pending.workerSha, published);
-    return 'withdrawn';
+    return pendingFanOut.has(entry.workerName) ? 'unreadable' : 'withdrawn';
   }
 
   function workerStatus(
@@ -2457,6 +2484,8 @@ export async function startMergeOrchestrator(
     const pending = pendingPublicationStatus(entry);
     if (pending === 'withdrawn') return 'unknown';
     if (pending === 'unreadable') return 'unreadable';
+    const deliveries = settleLostDeliveries(entry);
+    if (deliveries === 'unreadable') return 'unreadable';
     const { workerSha, leaderSha } = tips;
     if (isAncestor(workerSha, leaderSha)) {
       if (withdrawnTips.delete(entry.workerName)) persistState();
@@ -2479,7 +2508,7 @@ export async function startMergeOrchestrator(
       setWorkerBase(entry, withdrawal.accepted);
       return 'eligible';
     }
-    const baseSha = freshWorktreeBaseSha ?? entry.baseSha;
+    const baseSha = deliveries === 'adopted' ? entry.baseSha : freshWorktreeBaseSha ?? entry.baseSha;
     if (baseSha && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
       setWorkerBase(entry, baseSha);
       return 'eligible';
@@ -3250,7 +3279,9 @@ export async function startMergeOrchestrator(
       if (knownBase) entry.baseSha = knownBase;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
-        const pendingState = pendingPublicationStatus(entry);
+        let pendingState = pendingPublicationStatus(entry);
+        const deliveries = pendingState === 'none' || pendingState === 'confirmed' ? settleLostDeliveries(entry) : 'none';
+        if (deliveries === 'unreadable') pendingState = 'unreadable';
         // Nothing merges while the publication is unreadable, and a withdrawal clears the base, so keep it for the retry.
         if (pendingState === 'unreadable') entry.baseSha ??= freshWorktreeBaseSha;
         const allowsSavedBase = pendingState === 'none' || pendingState === 'confirmed';
@@ -3272,7 +3303,7 @@ export async function startMergeOrchestrator(
         if (rebaseDir) {
           // A rebase paused across the registration keeps its resolution and the commits after it. The base the worktree
           // started from is durable and is checked against both tips on every use, so it also survives an abort of this rebase.
-          if (freshWorktreeBaseSha && allowsSavedBase) entry.baseSha = freshWorktreeBaseSha;
+          if (freshWorktreeBaseSha && allowsSavedBase && deliveries !== 'adopted') entry.baseSha = freshWorktreeBaseSha;
           adoptRebase(entry, rebaseDir);
         } else {
           let startupBase = allowsSavedBase ? freshWorktreeBaseSha : undefined;
