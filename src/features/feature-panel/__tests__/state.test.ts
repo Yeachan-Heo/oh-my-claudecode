@@ -558,8 +558,8 @@ describe('values the panel does not read as the registry expects', () => {
   });
 
   it('shows a list variable that is not text as custom, and not switchable from here', () => {
-    writeSettings({ OMC_LIST_BAD: ['teams'] });
-    const model = loadPanelWith(depsOf([feature('list-bad', { kind: 'list', env: 'OMC_LIST_BAD', item: 'teams' })]));
+    writeSettings({ OMC_ENABLE_TOOLS: ['teams'] });
+    const model = loadPanelWith(depsOf([feature('list-bad', { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'teams' })]));
     expect(viewOf(model, 'list-bad')).toMatchObject({
       state: 'custom',
       canToggle: false,
@@ -669,13 +669,13 @@ describe('panel changes (applyChanges)', () => {
   });
 
   it('refuses to replace a list variable that is not text, and names the way to fix it by hand', async () => {
-    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_LIST_BAD: ['teams'] } }));
-    const deps = depsWith([feature('list-bad', { kind: 'list', env: 'OMC_LIST_BAD', item: 'teams' })], commandAdapter().adapter);
+    writeFileSync(settingsPath(), JSON.stringify({ env: { OMC_ENABLE_TOOLS: ['teams'] } }));
+    const deps = depsWith([feature('list-bad', { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'teams' })], commandAdapter().adapter);
     const view = viewOf(loadPanelWith(deps), 'list-bad');
     const [result] = await applyChangesWith(deps, [{ target: { feature: 'list-bad' }, to: 'on', expected: view.revision }]);
     expect(result.status).toBe('refused');
     expect(result.message).toContain('switched by hand: Fix it by hand in settings.json.');
-    expect(readSettings()).toEqual({ env: { OMC_LIST_BAD: ['teams'] } });
+    expect(readSettings()).toEqual({ env: { OMC_ENABLE_TOOLS: ['teams'] } });
   });
 
   it('refuses to replace a command variable whose stored value is unknown, though the shell value is known', async () => {
