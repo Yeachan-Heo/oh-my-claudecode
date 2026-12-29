@@ -654,18 +654,18 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 60_000);
 
-  it('context-pruning: the action Jev changed', async () => {
+  it('context-pruning: a fresh answer keeps the warning and changes no action', async () => {
     stubAnswers = { staleness: { type: 'score', score: 0 } };
     const context = makeContext();
-    await runHook(context, 'post-tool-verifier.mjs', {
+    const output = await runHook(context, 'post-tool-verifier.mjs', {
       cwd: context.cwd,
       session_id: 'session-1',
       tool_name: 'Read',
       tool_response: 'A retained tool result with useful context.\nMore content.',
       context_window: { used_percentage: 80 },
     }, 'context-pruning');
-    const [line] = readLog(context, 'applied.jsonl');
-    expect(line).toMatchObject({ point: 'context-pruning', applied: { action: { from: 'warn', to: 'none' }, staleness: 'fresh', message: 'none' } });
+    expect(JSON.stringify(output)).toContain('[OMC WARNING]');
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 60_000);
 
   it('context-pruning: a stale answer leads to the critical message, then to a suppressed one inside the cooldown', async () => {

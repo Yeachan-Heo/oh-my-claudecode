@@ -1055,12 +1055,27 @@ function findOwnAgentDefinitionFile(subagentType, directory, { frontmatterNameOn
 function searchOwnAgentDefinitionFile(subagentType, directory, frontmatterNameOnly) {
   const walk = { seen: new Set(), entriesLeft: AGENT_DEFINITION_ENTRY_LIMIT, home: realHomeDirectory(), top: null, frontmatterNameOnly };
   for (const agentsDir of agentDirsOwnDefinitionScope(directory)) {
-    const direct = join(agentsDir, `${subagentType}.md`);
-    if (isRegularFile(direct)) return direct;
+    const direct = directAgentDefinitionFile(agentsDir, subagentType);
+    if (direct !== null) return direct;
     const declaring = agentDeclaringFile(agentsDir, subagentType, walk);
     if (declaring !== null) return declaring;
   }
   return null;
+}
+
+// The file <name>.md directly in agentsDir, or null. On a case-insensitive file system a stat of executor.md also finds Executor.md, so the
+// name is compared with the entry names of the directory: only the exact name is that agent's definition.
+function directAgentDefinitionFile(agentsDir, subagentType) {
+  const name = `${subagentType}.md`;
+  let entries;
+  try {
+    entries = readdirSync(agentsDir);
+  } catch {
+    return null;
+  }
+  if (!entries.includes(name)) return null;
+  const path = join(agentsDir, name);
+  return isRegularFile(path) ? path : null;
 }
 
 // The agents directories that count for a bare name: <dir>/.claude/agents in the working directory and in each ancestor up to the
@@ -6014,7 +6029,7 @@ async function main() {
         const options = { omcRoot: dirname(stateDir) };
         const { sessionScopedPath: prerequisitesPath } = await resolveSessionStatePathsForHook(directory, 'prompt-prerequisites', sessionId, options);
         if (existsSync(prerequisitesPath)) {
-          const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(data.tool_use_id || data.toolUseId), sessionId, options);
+          const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(data.tool_use_id || data.toolUseId || basename(downscale.updatedInput.file_path)), sessionId, options);
           rememberDownscaledSource(sessionScopedPath, downscale.updatedInput.file_path, downscale.source);
         }
       } catch {

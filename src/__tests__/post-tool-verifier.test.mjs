@@ -10,6 +10,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'os';
 import process from 'process';
 import { detectAnnouncedBackgroundLaunch, detectBashFailure, detectWriteFailure, isBackgroundToolInvocation, isClaudeCodeWriteSuccess, isNonZeroExitWithOutput, summarizeAgentResult } from '../../scripts/post-tool-verifier.mjs';
+import { acquireStateFileLockAtPathSync, releaseStateFileLockSync } from '../../scripts/lib/state-lock.mjs';
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'post-tool-template-'));
 const TEMPLATE_HOOK_PATH = join(TEMPLATE_ROOT, 'hooks', 'post-tool-use.mjs');
 cpSync(join(process.cwd(), 'scripts', 'lib'), join(TEMPLATE_ROOT, 'hooks', 'lib'), { recursive: true });
@@ -147,6 +148,77 @@ function writeRalplanStateFixture(tempDir, sessionId, overrides = {}) {
     }),
   );
 }
+
+describe('PostToolUse reminders and statistics: delegation notes, session without id, busy stats lock', () => {
+  const contextOf = (output) => output.hookSpecificOutput?.additionalContext ?? '';
+  const callHook = (tempDir, input) => runPostToolVerifier(
+    { cwd: tempDir, ...input },
+    { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: join(tempDir, '.claude') },
+  );
+  const statsPathOf = (tempDir) => join(tempDir, '.claude', '.session-stats.json');
+
+  it.each(['Agent', 'Task'])('names the many delegated tasks after a %s call', (toolName) => {
+    withTempDir((tempDir) => {
+      const texts = Array.from({ length: 6 }, (_, index) => contextOf(callHook(tempDir, {
+        session_id: 'session-many-delegated',
+        tool_name: toolName,
+        tool_input: { subagent_type: 'explore', description: `task ${index}`, prompt: 'p' },
+        tool_response: 'Agent completed: no issues found.',
+      })));
+      expect(texts.filter((text) => text.includes('Multiple tasks delegated'))).toHaveLength(1);
+    });
+  });
+
+  it.each(['TaskCreate', 'TaskUpdate'])('does not name many delegated tasks after %s calls', (toolName) => {
+    withTempDir((tempDir) => {
+      const texts = Array.from({ length: 7 }, (_, index) => contextOf(callHook(tempDir, {
+        session_id: 'session-task-list',
+        tool_name: toolName,
+        tool_input: { subject: `item ${index}`, description: 'd' },
+        tool_response: { content: [{ type: 'text', text: `Task #${index} saved` }] },
+      })));
+      expect(texts.some((text) => text.includes('Multiple tasks delegated'))).toBe(false);
+    });
+  });
+
+  it('shows the once-per-session reminder to each session that has no session id', () => {
+    withTempDir((tempDir) => {
+      const edit = () => contextOf(callHook(tempDir, {
+        tool_name: 'Edit',
+        tool_input: { file_path: join(tempDir, 'a.ts'), old_string: 'a', new_string: 'b' },
+        tool_response: 'The file has been updated successfully.',
+      }));
+      expect(edit()).toContain('Code modified');
+      expect(edit()).toContain('Code modified');
+      const saved = JSON.parse(readFileSync(statsPathOf(tempDir), 'utf8'));
+      expect(saved.sessions.unknown?.advisory_emitted).toBeUndefined();
+    });
+  });
+
+  it('shows a reminder without recording it while another process holds the statistics lock, and still counts the call', () => {
+    withTempDir((tempDir) => {
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      const lock = acquireStateFileLockAtPathSync(`${statsPathOf(tempDir)}.lock`, 50, true);
+      expect(lock).toBeTruthy();
+      let output;
+      try {
+        output = callHook(tempDir, {
+          session_id: 'session-busy-lock',
+          tool_name: 'Edit',
+          tool_input: { file_path: join(tempDir, 'a.ts'), old_string: 'a', new_string: 'b' },
+          tool_response: 'The file has been updated successfully.',
+        });
+      } finally {
+        releaseStateFileLockSync(lock);
+      }
+      expect(output.continue).toBe(true);
+      expect(contextOf(output)).toContain('Code modified');
+      const saved = JSON.parse(readFileSync(statsPathOf(tempDir), 'utf8'));
+      expect(saved.sessions['session-busy-lock'].total_calls).toBe(1);
+      expect(saved.sessions['session-busy-lock'].advisory_emitted).toBeUndefined();
+    });
+  });
+});
 
 describe('session statistics keyed by payload ids (plain keys)', () => {
   const IDS = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];

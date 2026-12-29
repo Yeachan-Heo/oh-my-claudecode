@@ -8,6 +8,7 @@ vi.unmock('node:child_process');
 
 import { execFileSync } from 'child_process';
 import { randomBytes } from 'crypto';
+import { pathToFileURL } from 'url';
 import { createRequire } from 'module';
 import { closeEvents, eventsDbPath, insertObservation, memRowId, openEvents } from '../../scripts/lib/observation-store.mjs';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
@@ -2942,6 +2943,44 @@ describe('pre-tool-enforcer routing.modelAliases for Task and Agent calls', () =
         session_id: `session-alias-claude-name-${model}`,
       },
       { OMC_ROUTING_FORCE_INHERIT: undefined, OMC_MODEL_ALIAS_SONNET: 'opus', ANTHROPIC_MODEL: model },
+    );
+    expect(updatedModel(output)).toBe('opus');
+  });
+
+  // Preloaded into the hook process: a stat of a path that is not on disk resolves to the entry of its directory that differs only in case,
+  // as on a case-insensitive file system (macOS, Windows).
+  const CASE_INSENSITIVE_STAT_PRELOAD = [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    "import { syncBuiltinESMExports } from 'node:module';",
+    'const statSyncExact = fs.statSync;',
+    'fs.statSync = function statSyncCaseInsensitive(file, ...rest) {',
+    '  try {',
+    '    return statSyncExact.call(fs, file, ...rest);',
+    '  } catch (error) {',
+    "    if (error.code !== 'ENOENT' || typeof file !== 'string') throw error;",
+    '    const dir = path.dirname(file);',
+    '    const base = path.basename(file).toLowerCase();',
+    '    const hit = fs.readdirSync(dir).find((name) => name.toLowerCase() === base);',
+    '    if (hit === undefined) throw error;',
+    '    return statSyncExact.call(fs, path.join(dir, hit), ...rest);',
+    '  }',
+    '};',
+    'syncBuiltinESMExports();',
+  ].join('\n');
+
+  it('does not take an Executor.md without a name for the executor agent on a case-insensitive file system', () => {
+    mkdirSync(join(tempDir, '.claude', 'agents'), { recursive: true });
+    writeFileSync(join(tempDir, '.claude', 'agents', 'Executor.md'), 'Body without a name\n');
+    const preload = join(tempDir, 'case-insensitive-stat.mjs');
+    writeFileSync(preload, CASE_INSENSITIVE_STAT_PRELOAD);
+    const output = run(
+      {
+        tool_name: 'Agent',
+        toolInput: { subagent_type: 'executor', prompt: 'x', description: 'd' },
+        session_id: 'session-alias-case-insensitive',
+      },
+      { OMC_MODEL_ALIAS_SONNET: 'opus', NODE_OPTIONS: `--import ${pathToFileURL(preload).href}` },
     );
     expect(updatedModel(output)).toBe('opus');
   });

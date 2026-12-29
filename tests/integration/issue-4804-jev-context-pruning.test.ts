@@ -273,12 +273,13 @@ describe("jev active-mode context-pruning coverage (issue #4804)", () => {
     expect(request!.body.state).toHaveProperty("action", "warn");
   });
 
-  // Below the critical threshold (80%, heuristic: warn) the rounded score decides.
+  // Below the critical threshold (80%, heuristic: warn) an aging answer keeps the warning and a stale one raises it to critical.
+  // A fresh or recent answer judges the result just received, not the context, so it never silences the warning.
   it.each([
-    { score: 0, expected: "no message" },
-    { score: 0.49, expected: "no message" },
-    { score: 0.5, expected: "no message" },
-    { score: 1.49, expected: "no message" },
+    { score: 0, expected: "WARNING" },
+    { score: 0.49, expected: "WARNING" },
+    { score: 0.5, expected: "WARNING" },
+    { score: 1.49, expected: "WARNING" },
     { score: 1.5, expected: "WARNING" },
     { score: 1.53, expected: "WARNING" },
     { score: 2.49, expected: "WARNING" },
@@ -287,12 +288,15 @@ describe("jev active-mode context-pruning coverage (issue #4804)", () => {
   ])("post-tool-verifier.mjs: active score $score at 80 percent gives $expected", async ({ score, expected }) => {
     answer = scoreAnswer(score);
     const context = await activeContext(80);
-    if (expected === "no message") {
-      expect(context).toBe("");
-    } else {
-      expect(context).toContain(expected);
-      if (expected === "WARNING") expect(context).not.toContain("CRITICAL");
-    }
+    expect(context).toContain(expected);
+    if (expected === "WARNING") expect(context).not.toContain("CRITICAL");
+  });
+
+  it("post-tool-verifier.mjs: active fresh answer does not silence the context warning", async () => {
+    answer = scoreAnswer(0);
+    const context = await activeContext(80);
+    expect(context).toContain("[OMC WARNING]");
+    expect(context).not.toBe("");
   });
 
   // At or above the critical threshold Jev never lowers the level. This

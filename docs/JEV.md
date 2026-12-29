@@ -240,7 +240,7 @@ Without the variable, log lines, requests and resolver results are exactly as be
 | Point | Line written when | `applied` |
 |-------|-------------------|-----------|
 | `model-routing` | the hook output carries Jev's model or effort in `updatedInput` and it differs from what the agent would have run on (the call's model, else the one its agent definition names) | `subagent_type`, and `model` and/or `effort` as `{from, to}`; `effort` also has the `score`, the answer's `confidence` (0-1, else `null`) and, for a call with a `name` (a team member, to which Claude Code may not apply a spawn-time effort), `delivered: "unknown-team-member"` |
-| `context-pruning` | Jev's staleness changed the compaction action | `action: {from, to}`, `staleness`, and `message`: what the hook printed (`none`, `warning`, `critical`, or `suppressed` by the warning cooldown) |
+| `context-pruning` | Jev's staleness changed the compaction action | `action: {from, to}`, `staleness`, and `message`: what the hook printed (`warning`, `critical`, or `suppressed` by the warning cooldown) |
 | `loop-continuation` | Jev's "task complete" ended the mode (another active mode can still block the stop) | `mode`, `completed: {from: false, to: true}` |
 | `loop-continuation` | with `OMC_JEV_LOOP_RELEASE_ONLY`, Jev's "task complete" released a Stop the heuristic would have blocked; the mode stays active (no line for an autopilot at its reinforcement cap, where the fallback already releases; a child Ralph under an active autopilot writes its line only if the autopilot then releases the Stop too) | `mode`, `block: {from: true, to: false}`, `noul` |
 | `learner-extraction` | with `OMC_JEV_LEARNER_HINT`, the hint was added to the Stop output (once per session) | `action: {from: "none", to: "hint", noul}` |
@@ -505,14 +505,14 @@ Without its variable, `learner-extraction` and `simplifier-trigger` do not wait 
 
 | Score | Label | Action |
 |-------|-------|--------|
-| < 0.5 | `fresh` | no message |
-| 0.5 to < 1.5 | `recent` | no message |
+| < 0.5 | `fresh` | `[OMC WARNING]` (not silenced; see below) |
+| 0.5 to < 1.5 | `recent` | `[OMC WARNING]` (not silenced; see below) |
 | 1.5 to < 2.5 | `aging` | `[OMC WARNING]` |
 | 2.5 to 3 | `stale` | `[OMC CRITICAL]` |
 
 - Jev changes the level only below the critical threshold (default 90%). At or above it the hook always emits `[OMC CRITICAL]`, whatever Jev answers, subject to the usual warning cooldown. The message asks the agent to keep tool output minimal, avoid agent fan-out, save work state to `.omc/notepad.md` or `.omc/state`, and keep working, without stopping or asking the user to run `/compact`.
 - With `OMC_JEV_CRITICAL_THRESHOLD_ONLY=1` (off by default) critical is reserved for the critical threshold: below it a `stale` answer gives `[OMC WARNING]` and writes a warning cooldown, which never suppresses a critical message that follows, and at or above it the hook does not wait for Jev, because Jev cannot change the action there. Unset or any other value keeps the behavior above.
-- A `fresh` or `recent` answer removes the warning in the 70 to 90% band, so in active mode that band shows a message only for `aging` and `stale` answers.
+- A `fresh` or `recent` answer does not remove the warning: it judges the result that has just arrived, not how full the context is. In the 70 to 90% band the warning is shown for every answer, and a `stale` answer raises it to `[OMC CRITICAL]`.
 - A score outside 0-3, a non-numeric score, or an answer of another type is ignored and the heuristic action stays, even when that answer carries a `choice`. In a score answer, a string `choice` that names one of the four labels, matched case-insensitively, takes precedence over the score.
 
 ### Delivery guard

@@ -42,6 +42,7 @@ import { runCommandFilter } from './lib/command-filters/index.mjs';
 import { applyCompressRules, claimCompressNotice, loadCompressRules, ruleFilePaths } from './lib/compress-rules.mjs';
 import { blockedOutputHint } from './lib/page-recovery-hint.mjs';
 import { acceptedTokensOf, autoCompactPercent, fitToBudget, pressureBudgetChars, pressureStaticChars, pressureTextCost, readAcceptedTokens, recordAcceptedTokens, withPressureLock } from './lib/pressure-output.mjs';
+import { withStateFileLockAtPathSync } from './lib/state-lock.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { computerUseEnabled, isComputerTool } from './lib/computer-use.mjs';
 import { maskSecretLiterals, maskStoredSecretsWith } from './lib/secret-mask.mjs';
@@ -268,6 +269,22 @@ function plainMap(value) {
   return Object.assign(Object.create(null), isRecord(value) ? value : {});
 }
 
+// The statistics file is read and written by every PostToolUse call without a lock: counting may lose a count under parallel hooks.
+// Only the record of a reminder takes the lock (claimAdvisory), for STATS_LOCK_TOTAL_MS at most; without it the reminder is shown and not recorded.
+const STATS_LOCK_ATTEMPTS = 50;
+const STATS_LOCK_BUSY_MS = 300;
+const STATS_LOCK_PROBE_MS = 500;
+const STATS_LOCK_TOTAL_MS = 1000;
+
+function withStatsLock(callback) {
+  try {
+    return withStateFileLockAtPathSync(`${STATE_FILE}.lock`, callback, true, STATS_LOCK_ATTEMPTS, STATS_LOCK_BUSY_MS, STATS_LOCK_PROBE_MS, STATS_LOCK_TOTAL_MS);
+  } catch (e) {
+    debugLog('Failed to lock stats:', e.message);
+    return { acquired: false, value: undefined };
+  }
+}
+
 // Load session statistics
 function loadStats() {
   try {
@@ -338,24 +355,38 @@ function updateStats(toolName, sessionId, projectRoot) {
 // text on every Read/Edit. Record the first emission per session, in the session stats already read on every tool call.
 // A subagent has the session_id of its main session, so its key carries the agent_id: each of them is shown the reminder once.
 const ADVISORY_MAX_KEYS = 200;
+// Without a session id there is no session to keep the key in, so the reminder is shown and nothing is recorded: a record under a
+// shared placeholder id would hide the reminder from every later session that has no id either.
+function advisoryRecorded(sessionId, slot) {
+  const session = loadStats().sessions[sessionId];
+  return isRecord(session) && isRecord(session.advisory_emitted) && Object.hasOwn(session.advisory_emitted, slot);
+}
+
+// A reminder already recorded is refused without the lock. Otherwise the lock is taken, the statistics are read again under it, and
+// only this reminder's entry is added.
 function claimAdvisory(sessionId, key, agentId = '') {
   if (!key) return true;
+  if (typeof sessionId !== 'string' || sessionId === '') return true;
   const slot = typeof agentId === 'string' && agentId !== '' ? `${agentId}:${key}` : key;
   try {
-    const stats = loadStats();
-    const session = stats.sessions[sessionId];
-    if (!isRecord(session)) return true;
-    const emitted = isRecord(session.advisory_emitted) ? plainMap(session.advisory_emitted) : Object.create(null);
-    if (Object.hasOwn(emitted, slot)) return false;
-    // The oldest keys (smallest time) drop out. The stable sort keeps the new key last among keys of the same second.
-    const kept = Object.entries({ ...emitted, [slot]: Math.floor(Date.now() / 1000) })
-      .sort(([, left], [, right]) => left - right)
-      .slice(-ADVISORY_MAX_KEYS);
-    session.advisory_emitted = Object.fromEntries(kept);
-    saveStats(stats);
-    return true;
+    if (advisoryRecorded(sessionId, slot)) return false;
+    const locked = withStatsLock(() => {
+      const stats = loadStats();
+      const session = stats.sessions[sessionId];
+      if (!isRecord(session)) return true;
+      const emitted = isRecord(session.advisory_emitted) ? plainMap(session.advisory_emitted) : Object.create(null);
+      if (Object.hasOwn(emitted, slot)) return false;
+      // The oldest keys (smallest time) drop out. The stable sort keeps the new key last among keys of the same second.
+      const kept = Object.entries({ ...emitted, [slot]: Math.floor(Date.now() / 1000) })
+        .sort(([, left], [, right]) => left - right)
+        .slice(-ADVISORY_MAX_KEYS);
+      session.advisory_emitted = Object.fromEntries(kept);
+      saveStats(stats);
+      return true;
+    });
+    // A busy lock shows the reminder without recording it. Fail open: a state write failure repeats a reminder rather than hiding a tool result.
+    return locked.acquired ? locked.value : true;
   } catch {
-    // Fail open: a state write failure repeats a reminder rather than hiding a tool result.
     return true;
   }
 }
@@ -879,10 +910,9 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory, 
   if (jevResult && jevResult.mode === 'active' && jevResult.answer && percentUsed < criticalThreshold) {
     const label = stalenessLabelOf(jevResult.answer);
     const heuristicAction = action;
-    // Map staleness to action: fresh/recent -> none, aging -> warn, stale -> compact
-    if (label === 'fresh' || label === 'recent') {
-      action = 'none';
-    } else if (label === 'aging') {
+    // Map staleness to action: aging -> warn, stale -> compact. A fresh or recent answer keeps the heuristic action: it judges the
+    // result that just came in, not how full the context is, so it never silences the warning.
+    if (label === 'aging') {
       action = 'warn';
     } else if (label === 'stale') {
       action = 'compact';
@@ -894,11 +924,6 @@ async function maybeBuildPreemptiveCompactionMessage(toolName, data, directory, 
   }
 
   // Build message based on the computed action
-  if (action === 'none') {
-    if (appliedPruning) recordJevApplied('context-pruning', { ...appliedPruning, message: 'none' });
-    return '';
-  }
-
   const now = Date.now();
   const sessionId = data.session_id || data.sessionId || 'unknown';
   // With OMC_JEV_CRITICAL_THRESHOLD_ONLY=1 a Jev "stale" answer below the critical threshold stays a warning.
@@ -1374,7 +1399,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
       ) {
         message = 'Background task launched. Check the results when it finishes; if the completion notification lists an output file, read it for details.';
         advisoryKey = 'agent-background';
-      } else if (QUIET_LEVEL < 2 && toolCount > 5) {
+      } else if (QUIET_LEVEL < 2 && toolCount > 5 && isAgentDelegationTool(toolName)) {
         message = `Multiple tasks delegated (${toolCount} total). Track their completion status.`;
         advisoryKey = 'agent-many';
       }
@@ -1666,7 +1691,7 @@ async function readInputBeforeImageCopy(toolInput, directory, omcRoot, sessionId
   const file = resolve(directory, toolInput.file_path);
   const stateDir = resolve(omcRoot, 'state');
   if (dirname(file) !== join(stateDir, 'images')) return toolInput;
-  const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(toolUseId), sessionId, { omcRoot });
+  const { sessionScopedPath } = await resolveSessionStatePathsForHook(directory, downscaledSourceStateName(toolUseId || basename(file)), sessionId, { omcRoot });
   const source = takeDownscaledSource(sessionScopedPath, file);
   if (!source || !isDownscaleSource(source)) return toolInput;
   try {
@@ -2487,7 +2512,7 @@ async function main() {
       structuredWriteFailure,
       toolInput,
     });
-    const advisoryMessage = generated.advisoryKey && !claimAdvisory(sessionId, generated.advisoryKey, data.agent_id || data.agentId || '')
+    const advisoryMessage = generated.advisoryKey && !claimAdvisory(data.session_id || data.sessionId || '', generated.advisoryKey, data.agent_id || data.agentId || '')
       ? ''
       : generated.message;
     const baseMessage = combineMessages(

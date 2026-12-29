@@ -264,6 +264,8 @@ function isRegularFile(path) {
 /**
  * The session state name for the source of one downscaled Read; the hooks resolve its path with resolveSessionStatePathsForHook. Two source paths with
  * the same bytes share one copy (its name hashes the bytes) and their Reads can run in parallel, so each tool call has a state file of its own.
+ * The key is the tool call's id; a payload without one passes the name of the copy instead, which the PostToolUse hook also has, so parallel
+ * Reads of different pictures still keep their records apart.
  */
 export function downscaledSourceStateName(toolUseId) {
   return `image-source-${createHash('sha256').update(String(toolUseId ?? '')).digest('hex').slice(0, 12)}`;
