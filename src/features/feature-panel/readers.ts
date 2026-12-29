@@ -13,7 +13,7 @@ import { autoMemoryEnabled } from '../../../scripts/lib/auto-memory-store.mjs';
 // @ts-expect-error the discipline counts are a standalone hook-safe JavaScript module
 import { disciplineOn as disciplineOnScript } from '../../../scripts/lib/discipline.mjs';
 import { homeassistantSwitchOn } from '../../notifications/channel-actions.js';
-import { notificationsFileState, replyEnabledFromConfig } from '../../notifications/config.js';
+import { notificationsFileKeys, replyEnabledFromConfig } from '../../notifications/config.js';
 import type { ReaderName, Source } from './types.js';
 
 /** The discipline switch, typed here: the script has no declaration file (see the import above). */
@@ -35,6 +35,11 @@ export interface ReaderContext {
 
 export interface ReaderOutcome {
   on: boolean;
+  /**
+   * The file holds the switch's settings, but they do not say whether the feature is on: the state is depends, whatever the variable says.
+   * `on` is then not read.
+   */
+  undecided?: true;
   /** Where the answer comes from. `default` when the answer is a rule of the code, not a file. */
   source: Source;
   /** A sentence the view adds to the state when the reader decides it. */
@@ -44,7 +49,11 @@ export interface ReaderOutcome {
 /** `null` when the reader cannot tell: the panel then shows the feature's `whenUnset` state. */
 export type Reader = (context: ReaderContext) => ReaderOutcome | null;
 
-const NOTIFY_MIXED_NOTE = 'Not every section of the config file is on: the profile in use decides whether notices go out; check OMC_NOTIFY_PROFILE and the presence profiles.';
+/** The sentence of a config file that holds notification keys: the keys to check, and the profile in use. */
+function notifyNote(profiles: readonly string[]): string {
+  const keys = ['notifications.enabled', ...profiles.map((name) => `notificationProfiles.${name}.enabled`)];
+  return `The config file decides whether notices go out: check ${keys.join(', ')}, and the profile named in OMC_NOTIFY_PROFILE.`;
+}
 
 function fileOutcome(on: boolean, source: Source): ReaderOutcome {
   return { on, source: on ? source : 'default' };
@@ -59,14 +68,12 @@ export const READERS: Partial<Record<ReaderName, Reader>> = {
   AUTO_CHECK: () => fileOutcome(hasAutoCheckEntries(), 'config-file'),
   AUTO_CHECKPOINT: ({ env, cwd }) => ({ on: autoCheckpointsOn(cwd, env), source: 'default' }),
   REPLY_ENABLED: ({ env }) => fileOutcome(replyEnabledFromConfig(env), 'config-file'),
-  // The config file only: on when a section or profile of it is on; off only when the section is off with no profile and no legacy
-  // stopHookCallbacks entry on; any other layout gives no answer. With several sections that differ, the profile in use decides whether
-  // notices go out, so the view says so. OMC_NOTIFY is read by the switch itself.
+  // The config file's notification keys decide whether notices go out, and the panel cannot tell from their values: with any of them
+  // present the state is depends, even with OMC_NOTIFY=1 (OMC_NOTIFY=0 still gives off, read by the switch). Without them the variable decides.
   NOTIFY: () => {
-    const state = notificationsFileState();
-    if (state === undefined) return null;
-    const note = state.on && state.mixed ? NOTIFY_MIXED_NOTE : undefined;
-    return { on: state.on, source: 'config-file', ...(note === undefined ? {} : { note }) };
+    const keys = notificationsFileKeys();
+    if (keys === undefined) return null;
+    return { on: false, undecided: true, source: 'config-file', note: notifyNote(keys.profiles) };
   },
   // The channel is on through a list that names it. Each list is checked alone, by the function the channel uses, so the
   // source is the layer of the list that names it; the first list in order wins.

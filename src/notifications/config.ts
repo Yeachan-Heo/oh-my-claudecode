@@ -52,43 +52,38 @@ function readRawConfig(): Record<string, unknown> | null {
   }
 }
 
-/** What the config file says about whether notifications are on. Only the file: no environment, and no profile is chosen. */
-export interface FileNotificationState {
-  /** True when the `notifications` section or a profile of `notificationProfiles` is on. */
-  on: boolean;
-  /** The names of the profiles in `notificationProfiles`, in the file's order. */
-  profiles: string[];
-  /** True when the file has profiles and its sections do not all say the same, so the profile in use decides. */
-  mixed: boolean;
-}
-
 /**
- * What the file says about notifications. Only two layouts give an answer:
- * - on: the `notifications` section, or a profile of `notificationProfiles`, has `enabled: true`;
- * - off: the `notifications` section has `enabled: false`, no profile is on, and no `stopHookCallbacks` entry is on.
- * Any other layout gives no answer (undefined), so the file counts as if it had no section.
+ * The notification keys of the config file: `notifications`, `notificationProfiles` and a non-empty `stopHookCallbacks`. When the file
+ * has one of them, it decides whether notices go out, so the panel reads neither on nor off from their values. `profiles` names the
+ * objects of `notificationProfiles`, in the file's order. Undefined when the file has none of the keys.
+ * A file that is not JSON still counts when its text names a key: the sender cannot read it, and the panel cannot tell from it either.
  */
-export function notificationsFileState(raw: Record<string, unknown> | null = readRawConfig()): FileNotificationState | undefined {
+export function notificationsFileKeys(): { profiles: string[] } | undefined {
   const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
-  const notifications = raw?.notifications;
-  const profilesRaw = raw?.notificationProfiles;
-  const profiles = isObject(profilesRaw) ? Object.entries(profilesRaw).filter((entry): entry is [string, Record<string, unknown>] => isObject(entry[1])) : [];
-  const legacyRaw = raw?.stopHookCallbacks;
-  const legacy = isObject(legacyRaw) ? Object.values(legacyRaw) : [];
-
-  const sectionOn = isObject(notifications) && notifications.enabled === true;
-  const sectionOff = isObject(notifications) && notifications.enabled === false;
-  const profileOn = profiles.some(([, profile]) => profile.enabled === true);
-  const legacyOn = legacy.some((entry) => isObject(entry) && entry.enabled === true);
-  const on = sectionOn || profileOn;
-  if (!on && !(sectionOff && !legacyOn)) return undefined;
-
-  const states = [...(isObject(notifications) ? [notifications.enabled === true] : []), ...profiles.map(([, profile]) => profile.enabled === true)];
-  return {
-    on,
-    profiles: profiles.map(([name]) => name),
-    mixed: profiles.length > 0 && states.includes(true) && states.includes(false),
-  };
+  const file = configFilePath();
+  if (!existsSync(file)) return undefined;
+  let text: string;
+  try {
+    text = readFileSync(file, "utf-8");
+  } catch {
+    return undefined;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return /"(notifications|notificationProfiles|stopHookCallbacks)"\s*:/.test(text) ? { profiles: [] } : undefined;
+  }
+  if (!isObject(raw)) return undefined;
+  // A null value is the same as no key, as in getNotificationConfig.
+  const hasSection = raw.notifications !== undefined && raw.notifications !== null;
+  const profilesRaw = raw.notificationProfiles;
+  const hasProfiles = profilesRaw !== undefined && profilesRaw !== null;
+  const legacy = raw.stopHookCallbacks;
+  const hasLegacy = isObject(legacy) && Object.keys(legacy).length > 0;
+  if (!hasSection && !hasProfiles && !hasLegacy) return undefined;
+  const profiles = isObject(profilesRaw) ? Object.entries(profilesRaw).filter(([, profile]) => isObject(profile)).map(([name]) => name) : [];
+  return { profiles };
 }
 
 /**

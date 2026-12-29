@@ -16,9 +16,7 @@ import {
   getNotificationConfig,
   getReplyListenerPlatformConfig,
   notificationsFileIsJson,
-  notificationsFileState,
   replyEnabledOf,
-  type FileNotificationState,
 } from '../../notifications/config.js';
 import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/secrets-helper.js';
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
@@ -256,25 +254,26 @@ export function envNeedNames(need: Extract<Need, { kind: 'env' }>): string[] {
 }
 
 /**
- * The notification state of a config file, read through the context: the `notifications` section, `notificationProfiles` and the legacy
- * `stopHookCallbacks`. A read that fails or has no key counts as no key. Undefined when the file gives no answer (see notificationsFileState).
+ * The need `notifications.enabled`, read through the context. An enabled `notifications` section or an enabled profile meets it; the legacy
+ * `stopHookCallbacks` block does not. A file with a section or profiles that enables neither lacks it. A read that fails or has no key counts
+ * as no key. With neither a section nor profiles, the environment alone decides, as before, unless `blockRequired` asks for the key.
  */
-function notificationsFileOf(context: NeedContext, file: ConfigFile): FileNotificationState | undefined {
+function notificationsNeedOf(context: NeedContext, file: ConfigFile, blockRequired: boolean): string[] {
   const keyOf = (path: string): unknown => {
     const read = context.config(file, path);
-    return read.ok && read.present ? read.value : undefined;
+    return read.ok && read.present && read.value !== null ? read.value : undefined;
   };
-  return notificationsFileState({
-    notifications: keyOf('notifications'),
-    notificationProfiles: keyOf('notificationProfiles'),
-    stopHookCallbacks: keyOf('stopHookCallbacks'),
-  });
+  const section = keyOf('notifications');
+  const profilesRaw = keyOf('notificationProfiles');
+  if (section === undefined && profilesRaw === undefined) return blockRequired ? ['Set notifications.enabled in the config file.'] : [];
+  const profiles = isObjectValue(profilesRaw) ? Object.entries(profilesRaw).filter((entry): entry is [string, Record<string, unknown>] => isObjectValue(entry[1])) : [];
+  if ((isObjectValue(section) && section.enabled === true) || profiles.some(([, profile]) => profile.enabled === true)) return [];
+  const keys = ['notifications.enabled', ...profiles.map(([name]) => `notificationProfiles.${name}.enabled`)];
+  return [`Set ${keys.join(' or ')} to true in the config file.`];
 }
 
-/** The sentence for a file with notifications off: the key of the section, and of each profile the file holds. */
-function notificationsOffSentence(state: FileNotificationState): string {
-  const keys = ['notifications.enabled', ...state.profiles.map((name) => `notificationProfiles.${name}.enabled`)];
-  return `Set ${keys.join(' or ')} to true in the config file.`;
+function isObjectValue(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 /** Whether the condition of a need holds: its variable has the value, or, with `not`, any other value. */
@@ -335,13 +334,7 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
       }
       const read = context.config(need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
-      if (need.path === 'notifications.enabled') {
-        // The file's sections and profiles, read through the same context as the key above, so the answer follows the file the panel reads.
-        const state = notificationsFileOf(context, need.file);
-        if (state !== undefined) return state.on ? [] : [notificationsOffSentence(state)];
-        // No answer from the file: the need works as if the file had no notifications section, so the environment alone meets it unless blockRequired asks for the key.
-        return need.blockRequired === true ? [`Set ${need.path} in the config file.`] : [];
-      }
+      if (need.path === 'notifications.enabled') return notificationsNeedOf(context, need.file, need.blockRequired === true);
       return read.present && !holdsNothing(read.value) ? [] : [`Set ${need.path} in the config file.`];
     }
     case 'command': {

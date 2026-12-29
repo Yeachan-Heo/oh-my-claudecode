@@ -253,6 +253,8 @@ export interface SwitchView {
   oldInSession?: true;
   /** Set when another place still turns the feature on once its own variable is gone. */
   secondSource?: SecondSource;
+  /** True when the file that a reader reads holds the switch's settings but cannot say whether the feature is on: the state is depends. */
+  undecided?: true;
 }
 
 /** A place other than the switch's own variable that keeps its feature on. `off` only when the value off turns the feature off too. */

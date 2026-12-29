@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getNotificationConfig } from '../../../notifications/config.js';
 import { getUserConfigPath } from '../../../utils/paths.js';
 import { ADAPTERS } from '../adapters/index.js';
 import { bundleView, conflictsAfter, planBundle } from '../bundle-plan.js';
@@ -938,36 +939,36 @@ describe('a core member and an option the user set', () => {
   });
 });
 
-describe('notify: OMC_NOTIFY=1 does not turn it on while the config file says off', () => {
+describe('notify: OMC_NOTIFY=1 does not make it on while the config file holds the keys', () => {
   const KEY_MISSING = 'Set notifications.enabled to true in the config file.';
   const NOTES = catalogOf([bundleOf('notes', { core: [{ feature: 'notify' }] })]);
 
-  it('(a) file false and OMC_NOTIFY=1 in settings.json: off from the config file, and the plan row names the key', () => {
+  it('(a) file false and OMC_NOTIFY=1 in settings.json: depends, since the file decides sending, and the plan row names the key', () => {
     writeOmcConfig({ notifications: { enabled: false } });
     const d = depsWith({}, { OMC_NOTIFY: '1' });
     const model = loadPanelWith(d);
-    expect(viewOf(model, 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+    expect(viewOf(model, 'notify')).toMatchObject({ state: 'depends', source: 'config-file' });
     const row = planBundle(model, NOTES, 'notes', 'on').rows.find((item) => item.id === 'notify');
     expect(row?.missing).toContain(KEY_MISSING);
   });
 
-  it('(a2) file false and OMC_NOTIFY=1 in the shell: off from the config file; the shell holds it, so the plan cannot write it and the view names the key', () => {
+  it('(a2) file false and OMC_NOTIFY=1 in the shell: depends; the view names the key', () => {
     writeOmcConfig({ notifications: { enabled: false } });
     const model = loadPanelWith(depsWith({ OMC_NOTIFY: '1' }));
-    expect(viewOf(model, 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+    expect(viewOf(model, 'notify')).toMatchObject({ state: 'depends', source: 'config-file' });
     expect(viewOf(model, 'notify').missing).toContain(KEY_MISSING);
   });
 
-  it('(b) file true and OMC_NOTIFY=1: on, from the shell, as before', () => {
+  it('(b) file true and OMC_NOTIFY=1: depends, since the file decides sending; the shell variable does not make it on', () => {
     writeOmcConfig({ notifications: { enabled: true } });
-    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1' })), 'notify')).toMatchObject({ state: 'on', source: 'shell' });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1' })), 'notify')).toMatchObject({ state: 'depends', source: 'config-file' });
   });
 
   it('(c) no notifications section and OMC_NOTIFY=1: on, from the shell, as before', () => {
     expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1' })), 'notify')).toMatchObject({ state: 'on', source: 'shell' });
   });
 
-  it('(d) file false and settings.json OMC_NOTIFY=0: enabling writes 1, and after the write it stays off with the key missing, so the bundle is not on', async () => {
+  it('(d) file false and settings.json OMC_NOTIFY=0: enabling writes 1, and after the write it is depends with the key missing, so the bundle is not on', async () => {
     writeOmcConfig({ notifications: { enabled: false } });
     const d = depsWith({}, { OMC_NOTIFY: '0' });
     const plan = planBundle(loadPanelWith(d), NOTES, 'notes', 'on');
@@ -975,15 +976,15 @@ describe('notify: OMC_NOTIFY=1 does not turn it on while the config file says of
     await applyChangesWith(d, plan.changes);
     expect(userEnv()).toEqual({ OMC_NOTIFY: '1' });
     const after = loadPanelWith(d);
-    expect(viewOf(after, 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+    expect(viewOf(after, 'notify')).toMatchObject({ state: 'depends', source: 'config-file' });
     expect(bundleView(after, NOTES, 'notes').state).not.toBe('on');
     expect(planBundle(after, NOTES, 'notes', 'on').rows.find((item) => item.id === 'notify')?.missing).toContain(KEY_MISSING);
   });
 
-  it('(e) every section and profile off, OMC_NOTIFY=1 in the shell: off from the config file, and the missing text names each key', () => {
+  it('(e) every section and profile off, OMC_NOTIFY=1 in the shell: depends, and the missing text names each key', () => {
     writeOmcConfig({ notifications: { enabled: false }, notificationProfiles: { desk: { enabled: false }, phone: { enabled: false } } });
     const view = viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1' })), 'notify');
-    expect(view).toMatchObject({ state: 'off', source: 'config-file' });
+    expect(view).toMatchObject({ state: 'depends', source: 'config-file' });
     expect(view.missing).toContain('Set notifications.enabled or notificationProfiles.desk.enabled or notificationProfiles.phone.enabled to true in the config file.');
   });
 
@@ -992,6 +993,108 @@ describe('notify: OMC_NOTIFY=1 does not turn it on while the config file says of
     expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '0' })), 'notify').state).toBe('off');
     writeOmcConfig({ notifications: { enabled: false } });
     expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '0' })), 'notify').state).toBe('off');
+  });
+});
+
+describe('notify: the file with notification keys decides sending, so the panel reads depends from it', () => {
+  // Every layout of the file's keys, with OMC_NOTIFY unset, 0 and 1. The sender is the real getNotificationConfig, run with no environment,
+  // so only the file and the profile names decide what it gives.
+  const SECTIONS: Array<[string, Record<string, unknown> | undefined]> = [
+    ['none', undefined],
+    ['without enabled', { telegram: {} }],
+    ['enabled true', { enabled: true }],
+    ['enabled false', { enabled: false }],
+    ['enabled null', { enabled: null }],
+  ];
+  const PROFILES: Array<[string, Record<string, unknown> | undefined]> = [
+    ['none', undefined],
+    ['all off', { desk: { enabled: false }, phone: { enabled: false } }],
+    ['one on', { desk: { enabled: true } }],
+  ];
+  const LEGACY: Array<[string, Record<string, unknown> | undefined]> = [
+    ['none', undefined],
+    ['on', { telegram: { enabled: true, botToken: '1:abc', chatId: '1' } }],
+  ];
+  const ENVS: Array<[string, string | undefined]> = [
+    ['unset', undefined],
+    ['0', '0'],
+    ['1', '1'],
+  ];
+
+  for (const [sectionName, section] of SECTIONS) {
+    for (const [profilesName, profiles] of PROFILES) {
+      for (const [legacyName, legacy] of LEGACY) {
+        for (const [envName, env] of ENVS) {
+          it(`section ${sectionName}, profiles ${profilesName}, stopHookCallbacks ${legacyName}, OMC_NOTIFY ${envName}`, () => {
+            const file: Record<string, unknown> = {};
+            if (section !== undefined) file.notifications = section;
+            if (profiles !== undefined) file.notificationProfiles = profiles;
+            if (legacy !== undefined) file.stopHookCallbacks = legacy;
+            writeOmcConfig(file);
+            const hasKeys = section !== undefined || profiles !== undefined || legacy !== undefined;
+            const savedProfile = process.env.OMC_NOTIFY_PROFILE;
+            delete process.env.OMC_NOTIFY_PROFILE;
+            try {
+              const sender = getNotificationConfig(undefined, () => ({}), { quiet: true });
+              const sends = sender !== null && sender.enabled === true;
+              const state = viewOf(loadPanelWith(depsWith(env === undefined ? {} : { OMC_NOTIFY: env })), 'notify').state;
+              if (env === '0') expect(state).toBe('off');
+              else if (hasKeys) expect(state).toBe('depends');
+              else expect(state).toBe(env === '1' ? 'on' : 'depends');
+              if (env !== '0' && sends) expect(state).not.toBe('off');
+              if (hasKeys && !sends) expect(state).not.toBe('on');
+            } finally {
+              if (savedProfile === undefined) delete process.env.OMC_NOTIFY_PROFILE;
+              else process.env.OMC_NOTIFY_PROFILE = savedProfile;
+            }
+          });
+        }
+      }
+    }
+  }
+
+  it('a file that is not JSON but names a key: depends even with OMC_NOTIFY=1, and the need says the file is not valid JSON', () => {
+    writeFileSync(join(config, '.omc-config.json'), '{\n  // kept by hand\n  "notifications": { "enabled": true }\n}\n');
+    const view = viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1' })), 'notify');
+    expect(view.state).toBe('depends');
+    expect(view.missing.some((text) => text.includes('not valid JSON'))).toBe(true);
+  });
+
+  it('a section without enabled, with OMC_NOTIFY=1: depends, and the bundle that holds notify is not on', () => {
+    writeOmcConfig({ notifications: { telegram: {} } });
+    const model = loadPanelWith(depsWith({ OMC_NOTIFY: '1' }));
+    const cat = catalogOf([bundleOf('notes', { core: [{ feature: 'notify' }] })]);
+    expect(viewOf(model, 'notify').state).toBe('depends');
+    expect(viewOf(model, 'notify').missing).toContain('Set notifications.enabled to true in the config file.');
+    expect(bundleView(model, cat, 'notes').state).not.toBe('on');
+  });
+
+  it('enabling notify while the file holds its keys writes OMC_NOTIFY=1, and the row says the state stays depends', async () => {
+    writeOmcConfig({ notifications: { enabled: true } });
+    const d = depsWith();
+    const cat = catalogOf([bundleOf('notes', { core: [{ feature: 'notify' }] })]);
+    const plan = planBundle(loadPanelWith(d), cat, 'notes', 'on');
+    const row = plan.rows.find((candidate) => candidate.id === 'notify');
+    expect(row?.to).toBe('on');
+    expect(row?.note).toContain('stays depends');
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv().OMC_NOTIFY).toBe('1');
+    expect(viewOf(loadPanelWith(d), 'notify').state).toBe('depends');
+  });
+});
+
+describe('a limit that OMC_SECURITY=strict forces, when the same plan turns security off', () => {
+  const cat = catalogOf([bundleOf('guard', { core: [{ feature: 'security' }], addons: [{ feature: 'security-disable-auto-update', without: 'w' }] })]);
+
+  it('without --also security: the limit is held by strict, so it is left to the user by hand', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_SECURITY: 'strict' })), cat, 'guard', 'off');
+    expect(plan.byHand.map((item) => item.id)).toContain('security-disable-auto-update');
+  });
+
+  it('with --also security: the same write removes strict, so the plan sets the limit off and does not leave it by hand', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_SECURITY: 'strict' })), cat, 'guard', 'off', { also: ['security'] });
+    expect(plan.byHand.map((item) => item.id)).not.toContain('security-disable-auto-update');
+    expect(plan.rows.map((row) => row.id)).toContain('security-disable-auto-update');
   });
 });
 
@@ -1037,14 +1140,14 @@ describe('a need whose `when` reads the value the plan sets', () => {
 });
 
 describe('notify and notifications.enabled in the config file', () => {
-  it('the panel shows it on when the config file turns notifications on, and names the file', () => {
+  it('the panel shows depends, from the config file, when the config file turns notifications on, and names the file', () => {
     writeOmcConfig({ notifications: { enabled: true } });
-    expect(viewOf(loadPanelWith(depsWith()), 'notify')).toMatchObject({ state: 'on', source: 'config-file' });
+    expect(viewOf(loadPanelWith(depsWith()), 'notify')).toMatchObject({ state: 'depends', source: 'config-file' });
   });
 
-  it('the panel shows it off, from the config file, when the config file turns notifications off', () => {
+  it('the panel shows depends, from the config file, when the config file turns notifications off: the file decides sending, not the panel', () => {
     writeOmcConfig({ notifications: { enabled: false } });
-    expect(viewOf(loadPanelWith(depsWith()), 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+    expect(viewOf(loadPanelWith(depsWith()), 'notify')).toMatchObject({ state: 'depends', source: 'config-file' });
   });
 
   it('without a notifications section the file gives no answer: the state stays depends', () => {
@@ -1052,18 +1155,18 @@ describe('notify and notifications.enabled in the config file', () => {
     expect(viewOf(loadPanelWith(depsWith()), 'notify').state).toBe('depends');
   });
 
-  it('a section alone gives no note: on or off from the file, and the view adds nothing', () => {
+  it('a section alone gives the note that names the key to check, on or off in the file alike', () => {
     writeOmcConfig({ notifications: { enabled: true } });
-    expect(viewOf(loadPanelWith(depsWith()), 'notify').note).toBeUndefined();
+    expect(viewOf(loadPanelWith(depsWith()), 'notify').note).toContain('notifications.enabled');
     writeOmcConfig({ notifications: { enabled: false } });
-    expect(viewOf(loadPanelWith(depsWith()), 'notify').note).toBeUndefined();
+    expect(viewOf(loadPanelWith(depsWith()), 'notify').note).toContain('notifications.enabled');
   });
 
-  it('presence profiles set only in settings.json, one on and the section off: on from the file, with the note, and disabling writes OMC_NOTIFY=0', async () => {
+  it('presence profiles set only in settings.json, one on and the section off: depends from the file, with the note, and disabling writes OMC_NOTIFY=0', async () => {
     writeOmcConfig({ notifications: { enabled: false }, notificationProfiles: { desk: { enabled: true }, phone: { enabled: false } } });
     const d = depsWith({}, { OMC_PRESENCE_PROFILE_ACTIVE: 'desk', OMC_PRESENCE_PROFILE_AWAY: 'phone' });
     const view = viewOf(loadPanelWith(d), 'notify');
-    expect(view).toMatchObject({ state: 'on', source: 'config-file' });
+    expect(view).toMatchObject({ state: 'depends', source: 'config-file' });
     expect(view.note).toContain('OMC_NOTIFY_PROFILE');
     const cat = catalogOf([bundleOf('notes', { addons: [{ feature: 'notify', without: 'w' }] })]);
     const plan = planBundle(loadPanelWith(d), cat, 'notes', 'off');
@@ -1072,17 +1175,17 @@ describe('notify and notifications.enabled in the config file', () => {
     expect(userEnv().OMC_NOTIFY).toBe('0');
   });
 
-  it('a profile on while the section is off, and the set profile names it: the set profile is not read, the file decides on, and the note says the profile matters', () => {
+  it('a profile on while the section is off, and the set profile names it: depends, and the note says the profile in use matters', () => {
     writeOmcConfig({ notifications: { enabled: false }, notificationProfiles: { work: { enabled: true } } });
     const view = viewOf(loadPanelWith(depsWith({ OMC_NOTIFY_PROFILE: 'work' })), 'notify');
-    expect(view).toMatchObject({ state: 'on', source: 'config-file' });
+    expect(view).toMatchObject({ state: 'depends', source: 'config-file' });
     expect(view.note).toContain('OMC_NOTIFY_PROFILE');
   });
 
-  it('a profile named in the shell that is off, with the section on: the file says on, and the note says the profile matters', () => {
+  it('a profile named in the shell that is off, with the section on: depends, and the note says the profile in use matters', () => {
     writeOmcConfig({ notifications: { enabled: true }, notificationProfiles: { work: { enabled: false } } });
     const view = viewOf(loadPanelWith(depsWith({ OMC_NOTIFY_PROFILE: 'work' })), 'notify');
-    expect(view).toMatchObject({ state: 'on', source: 'config-file' });
+    expect(view).toMatchObject({ state: 'depends', source: 'config-file' });
     expect(view.note).toContain('OMC_NOTIFY_PROFILE');
   });
 
@@ -1114,9 +1217,9 @@ describe('notify and notifications.enabled in the config file', () => {
     expect(viewOf(loadPanelWith(depsWith()), 'notify').state).toBe('depends');
   });
 
-  it('a section that is off and nothing else on: off from the file, even with OMC_NOTIFY=1 in the shell', () => {
+  it('a section that is off and nothing else on: depends, even with OMC_NOTIFY=1 in the shell, since the file decides sending', () => {
     writeOmcConfig({ notifications: { enabled: false } });
-    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1' })), 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY: '1' })), 'notify')).toMatchObject({ state: 'depends', source: 'config-file' });
   });
 
   it('OMC_NOTIFY=0 in the shell turns it off even when the config file turns notifications on', () => {

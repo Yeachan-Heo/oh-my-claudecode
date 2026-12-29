@@ -334,9 +334,9 @@ describe('notifications.enabled need: the file state is read through the context
     ]);
   });
 
-  it('a section off with a legacy stopHookCallbacks entry on gives no answer: the need is met as with no section, by the environment alone', () => {
+  it('a section off with a legacy stopHookCallbacks entry on: the legacy block does not meet the need, so the section is the one to set', () => {
     const given = withConfig({ notifications: { enabled: false }, stopHookCallbacks: { telegram: { enabled: true } } });
-    expect(missingNeeds([need], given, REGISTRY)).toEqual([]);
+    expect(missingNeeds([need], given, REGISTRY)).toEqual(['Set notifications.enabled to true in the config file.']);
   });
 
   it('a file that is not valid JSON, with a comment, gives the not-valid-JSON sentence, not the values the context reads', () => {
