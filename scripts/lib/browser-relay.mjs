@@ -236,7 +236,7 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     if (signal.aborted) return;
     const key = keyOf(message.id);
     const answered = new Promise((resolveAnswer) => {
-      clientPending.set(key, { fallback: before, args: message.params.arguments, settle: resolveAnswer });
+      clientPending.set(key, { fallback: before, settle: resolveAnswer });
     });
     toServer(line);
     await answered;
@@ -325,21 +325,6 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     }
   };
 
-  // A cancelled fallback: the server opened its page itself and answers no cancelled call, so the page is closed only when it is the one
-  // fresh page at the time of the cancel and shows the URL asked for (about:blank while it loads). The queue moves on after that check.
-  const closeCancelledFallback = async (pending) => {
-    try {
-      if (pending.fallback === null) return;
-      const after = await pagesByUrl();
-      if (after === null) return;
-      const targetId = freshPage(pending.fallback, after);
-      const url = targetId === null ? null : after.get(targetId);
-      if (url === 'about:blank' || url === pending.args.url) await closeTab(targetId);
-    } finally {
-      pending.settle();
-    }
-  };
-
   const idle = () => opening === null && waiting.length === 0;
 
   // Resolves once no new_page is being opened and nothing waits behind one.
@@ -384,6 +369,14 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       });
   };
 
+  // A fallback that nobody waits for any more: the queue goes on and a late answer is ignored. The server opens its page itself and does
+  // not say which one it is, so the page stays open: a page of the user or of another session may be the only new one.
+  const abandonFallback = (key, pending) => {
+    clientPending.delete(key);
+    abandoned.add(key);
+    pending.settle();
+  };
+
   // A cancel stops the search of its new_page at once, or drops that new_page when it still waits behind another one.
   const cancelRequest = (requestId) => {
     if (requestId === undefined) return;
@@ -399,9 +392,7 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       return;
     }
     if (pending !== undefined && 'fallback' in pending) {
-      clientPending.delete(key);
-      abandoned.add(key);
-      track(closeCancelledFallback(pending));
+      abandonFallback(key, pending);
       return;
     }
     if (opening !== null && opening.key === key) opening.controller.abort();
@@ -421,11 +412,12 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     else dispatch(line, message);
   };
 
-  // The client's input has ended: a new_page being opened is stopped and not sent, and the server gets its end of input after
-  // the messages that already waited.
+  // The client's input has ended: a new_page being opened is stopped and not sent, a fallback is no longer waited for, and the server
+  // gets its end of input after the messages that already waited.
   const endInput = () => {
     inputEnded = true;
     opening?.controller.abort();
+    for (const [key, pending] of [...clientPending]) if ('fallback' in pending) abandonFallback(key, pending);
     drain();
   };
 

@@ -3605,7 +3605,7 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     }
   }, 60_000);
 
-  it('closes the page of a cancelled fallback when it is the one new page at the cancel and has the URL asked for, and the queue goes on', async () => {
+  it('leaves the page of a cancelled fallback open, since it may be a page of the user, and the queue goes on', async () => {
     const sb = makeSandbox({ chrome: false });
     const browser = await fakeBrowser(sb.root, true);
     const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
@@ -3616,12 +3616,27 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       await waitFor(() => serverLines(sb).some((line) => line.includes('"id":86')));
       await new Promise((resolveWait) => setTimeout(resolveWait, 200));
       relay.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 86, reason: 'user' } });
-      await waitFor(() => browser.closed.length === 1);
-      expect(browser.closed).toEqual(['S1']);
       relay.send(newPage(87, { url: 'https://example.com/x2' }));
       await waitFor(() => serverLines(sb).some((line) => line.includes('"id":87')), 10_000);
+      expect(browser.closed).toEqual([]);
       expect(relay.clientLines()).toEqual([]);
       expect(sessionWindow.tabs).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('ends the server input at once when the client leaves while a fallback waits for its answer', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, true);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_SERVER_PAGES: '1', FAKE_NEWPAGE_DELAY_MS: '20000' });
+    try {
+      relay.send(newPage(89, { url: 'https://example.com/x3' }));
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"id":89')));
+      relay.end();
+      await waitFor(() => readLines(join(sb.root, 'raw.log')).includes('STDIN-ENDED'), 5_000);
+      expect(browser.closed).toEqual([]);
     } finally {
       relay.kill();
       browser.close();
