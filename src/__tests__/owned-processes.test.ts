@@ -13,9 +13,6 @@ import { processStartIdentity } from '../../scripts/lib/state-lock.mjs';
 // This file runs on Windows too (test-windows in ci.yml): only the seat tests need a POSIX shell.
 const children: ChildProcess[] = [];
 
-// The thread-leader test below needs python3 and the exit syscall numbers of x86_64 or aarch64.
-const canLeaveThreadBehind = process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch) && spawnSync('python3', ['-c', ''], { stdio: 'ignore' }).status === 0;
-
 // True when /proc shows the pid as a zombie (ended, not reaped).
 function isZombie(pid: number): boolean {
   try {
@@ -141,21 +138,35 @@ describe('owned process registry', () => {
     expect(groupAlive(pid)).toBe(false);
   });
 
-  // The main thread of the leader ends with a raw exit syscall, so the process stays a zombie (num_threads above 1) while its other thread
-  // sleeps: the group still has a live member, and groupAlive reads it as alive.
-  it.skipIf(!canLeaveThreadBehind)('reads a group whose leader is a zombie while another thread runs as alive', () => {
-    const script = [
-      'import ctypes, platform, threading, time',
-      'threading.Thread(target=lambda: time.sleep(30)).start()',
-      "ctypes.CDLL(None).syscall({'x86_64': 60, 'aarch64': 93}[platform.machine()], 0)",
-    ].join('\n');
-    const leader = spawn('python3', ['-c', script], { detached: true, stdio: 'ignore' });
+  // A multithreaded process whose leader thread exits keeps the process group alive: /proc shows the leader as Z with
+  // num_threads above 1. Python's pthread_exit ends only the main thread, leaving a daemon thread running in the group.
+  it.skipIf(process.platform !== 'linux' || spawnSync('python3', ['-c', ''], { stdio: 'ignore' }).status !== 0)('keeps a zombie group leader alive while another thread runs', () => {
+    const leader = spawn(
+      'python3',
+      ['-c', "import ctypes, threading, time\nthreading.Thread(target=lambda: time.sleep(30), daemon=True).start()\ntime.sleep(0.05)\nctypes.CDLL(None).pthread_exit(None)"],
+      { detached: true, stdio: 'ignore' },
+    );
     children.push(leader);
     const pid = leader.pid as number;
+    const registration = registerOwned({ pid, kind: 'test', group: true });
+    expect(registration).not.toBeNull();
+
+    const zombieWithThread = () => {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        return fields[0] === 'Z' && Number(fields[17]) > 1;
+      } catch {
+        return false;
+      }
+    };
     try {
-      for (let tries = 250; !isZombie(pid) && tries > 0; tries -= 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-      expect(isZombie(pid), 'the leader did not become a zombie').toBe(true);
+      for (let tries = 200; !zombieWithThread() && tries > 0; tries -= 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      expect(zombieWithThread(), 'the leader did not become a zombie with a live thread').toBe(true);
+
       expect(groupAlive(pid)).toBe(true);
+      unregisterOwned(registration);
+      expect(listOwned().processes).toEqual([expect.objectContaining({ pid, group: true })]);
     } finally {
       try {
         process.kill(-pid, 'SIGKILL');
