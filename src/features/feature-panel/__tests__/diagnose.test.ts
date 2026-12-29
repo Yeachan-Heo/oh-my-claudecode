@@ -854,7 +854,7 @@ describe('diagnoseFeatureWith', () => {
   });
 
   it('reports a feature need on a feature the panel cannot see as unknown, not as a problem', async () => {
-    const helper = feature({ id: 'hand-helper', switch: { kind: 'manual' } });
+    const helper = feature({ id: 'hand-helper', switch: { kind: 'manual', howTo: 'Start it yourself.' } });
     const dependent = feature({ id: 'hand-dependent', needs: [{ kind: 'feature', anyOf: ['hand-helper'] }] });
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([dependent, helper]) }), 'hand-dependent', ctxWith());
     expect(problems(findings)).toEqual([]);
