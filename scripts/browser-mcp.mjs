@@ -213,7 +213,13 @@ async function runSession({ profile, env }) {
     let marionettePort;
     let childEnv = serverEnv(profile, env);
     if (profile.browser === 'firefox' && profile.driver === 'native') {
-      firefoxHub = await openFirefoxHubSession({ profile, env, firefoxPath });
+      try {
+        firefoxHub = await openFirefoxHubSession({ profile, env, firefoxPath, signal: controller.signal });
+      } catch (error) {
+        // A signal that ended the wait for the hub exits as it does everywhere else: the error of the aborted wait is not shown.
+        if (requestedSignal !== null) return signalExitCode(requestedSignal);
+        throw error;
+      }
       marionettePort = firefoxHub.marionettePort;
       geckodriverCache = openGeckodriverCache();
       childEnv = { ...childEnv, ...geckodriverCache.env };
@@ -380,10 +386,12 @@ async function deepCheck({ profile, env, out, npx }) {
   const wsEndpoint = firefox ? undefined : (await acquireBrowser({ profile, ownerPid, env })).wsEndpoint;
   const sessionWindow = opensWindow(profile) ? await openWindow(wsEndpoint) : null;
   const native = firefox && profile.driver === 'native';
-  const hub = native ? await openFirefoxHubSession({ profile, env, firefoxPath: nativeFirefoxPath(profile, env) }) : null;
-  const cache = native ? openGeckodriverCache() : null;
   const client = new Client({ name: 'omc-browser-doctor', version: '1' });
+  let hub = null;
+  let cache = null;
   try {
+    hub = native ? await openFirefoxHubSession({ profile, env, firefoxPath: nativeFirefoxPath(profile, env) }) : null;
+    cache = native ? openGeckodriverCache() : null;
     await client.connect(new StdioClientTransport({
       command: npx.command,
       args: [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, marionettePort: hub?.marionettePort })],

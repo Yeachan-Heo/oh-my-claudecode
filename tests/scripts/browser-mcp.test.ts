@@ -2734,6 +2734,154 @@ describe.runIf(NODE_22_OR_NEWER && process.platform !== 'win32')('native firefox
     await waitFor(() => !existsSync(hubStateOf(sb)), 10_000);
   }, 60_000);
 
+  // A stand-in for the hub. It takes one registration, appends the register line it gets to register.jsonl, answers ok, and exits
+  // when the launcher closes the registration, leaving hub-closed behind.
+  function fakeHubEnv(sb: Sandbox): Record<string, string> {
+    const script = join(sb.root, 'fake-hub.mjs');
+    const protocol = pathToFileURL(join(REPO, 'scripts', 'lib', 'firefox-hub-protocol.mjs')).href;
+    const session = pathToFileURL(join(REPO, 'scripts', 'lib', 'browser-session.mjs')).href;
+    writeFileSync(script, `
+import { createServer } from 'node:net';
+import { appendFileSync, writeFileSync } from 'node:fs';
+import { HUB_PROTOCOL, hubPaths, readLine, sendLine, writeHubState } from '${protocol}';
+import { startTimeOf } from '${session}';
+const profile = process.argv[process.argv.indexOf('--profile') + 1];
+const root = ${JSON.stringify(sb.root)};
+const server = createServer(async (socket) => {
+  socket.on('error', () => {});
+  let line;
+  try {
+    line = (await readLine(socket)).value;
+  } catch {
+    socket.destroy();
+    return;
+  }
+  appendFileSync(root + '/register.jsonl', JSON.stringify(line) + String.fromCharCode(10));
+  sendLine(socket, { ok: true, agent: 'stand-in' });
+  socket.on('close', () => {
+    writeFileSync(root + '/hub-closed', '');
+    process.exit(0);
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  writeHubState(hubPaths(profile).state, { protocol: HUB_PROTOCOL, pid: process.pid, start: startTimeOf(process.pid) ?? '', port: server.address().port, token: 'f'.repeat(64) });
+});
+`);
+    return { OMC_FIREFOX_HUB_SCRIPT: script };
+  }
+
+  const registerOf = (sb: Sandbox) => JSON.parse(readFileSync(join(sb.root, 'register.jsonl'), 'utf8').split('\n')[0]);
+
+  it('hands the hub the Firefox found on PATH and headless true from the profile', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    const session = startSession(sb, { ...fakeHubEnv(sb), OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'reg-path', FAKE_NPX_RELEASE: join(sb.root, 'release-reg-path') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-reg-path.json')));
+    expect(registerOf(sb)).toMatchObject({ op: 'register', firefoxPath: join(sb.bin, 'firefox'), headless: true });
+    await releaseSession(sb, session, 'reg-path');
+  }, 60_000);
+
+  it('hands the hub the executablePath of the profile and headless false from the profile', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const custom = join(sb.root, 'custom-firefox');
+    writeExecutable(custom, '');
+    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox', headless: false, executablePath: custom } } } });
+    const session = startSession(sb, { ...fakeHubEnv(sb), OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'reg-exe', FAKE_NPX_RELEASE: join(sb.root, 'release-reg-exe') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-reg-exe.json')));
+    expect(registerOf(sb)).toMatchObject({ op: 'register', firefoxPath: custom, headless: false });
+    await releaseSession(sb, session, 'reg-exe');
+  }, 60_000);
+
+  it('doctor --deep closes the hub when the geckodriver cache cannot be opened', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    // A file where the cache folder goes: opening the cache fails after the hub has taken the session.
+    mkdirSync(join(sb.home, '.omc', 'browser'), { recursive: true });
+    writeFileSync(join(sb.home, '.omc', 'browser', '.geckodriver'), '');
+    // The launcher runs in this process, so the folders it reads through homedir() are those of the sandbox while it runs.
+    const home = process.env.HOME;
+    process.env.HOME = sb.home;
+    const lines: string[] = [];
+    try {
+      const code = await launcherMain(['doctor', '--profile', 'ff', '--deep'], {
+        env: sandboxEnv(sb, fakeHubEnv(sb)),
+        cwd: sb.root,
+        nodeVersion: '22.0.0',
+        platform: 'linux',
+        out: (line: string) => lines.push(line),
+      });
+      expect(code).toBe(1);
+      expect(lines.some((line) => line.startsWith('fail tools/list:'))).toBe(true);
+      await waitFor(() => existsSync(join(sb.root, 'hub-closed')), 5_000);
+    } finally {
+      if (home === undefined) delete process.env.HOME;
+      else process.env.HOME = home;
+      // Only a hub that was left open is still alive here; ending it keeps this test from leaving a process behind.
+      try {
+        process.kill(JSON.parse(readFileSync(hubStateOf(sb), 'utf8')).pid, 'SIGTERM');
+      } catch {
+        // the stand-in has already exited, or never wrote its state
+      }
+    }
+  }, 60_000);
+
+  // A stand-in for the client of the hub that honours the signal: its wait for a hub that never comes up ends when the signal aborts.
+  // A preload registers a loader hook that puts it in place of the real client, for the launcher process only.
+  function abortableHubEnv(sb: Sandbox): Record<string, string> {
+    const client = join(sb.root, 'abortable-hub-client.mjs');
+    writeFileSync(client, `
+import { writeFileSync } from 'node:fs';
+export function openFirefoxHubSession({ signal }) {
+  writeFileSync(${JSON.stringify(join(sb.root, 'hub-open'))}, '');
+  // A timer keeps the process alive while the wait lasts, as the sockets of the real client do.
+  const alive = setInterval(() => {}, 60_000);
+  return new Promise((_resolve, reject) => {
+    const abort = () => {
+      clearInterval(alive);
+      writeFileSync(${JSON.stringify(join(sb.root, 'hub-aborted'))}, '');
+      reject(new Error('the wait for the Firefox hub was aborted'));
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+}
+`);
+    const hooks = join(sb.root, 'swap-client-hooks.mjs');
+    writeFileSync(hooks, `
+import { pathToFileURL } from 'node:url';
+export async function resolve(specifier, context, next) {
+  if (specifier === './lib/firefox-hub-client.mjs' && String(context.parentURL).endsWith('/scripts/browser-mcp.mjs')) {
+    return { url: pathToFileURL(${JSON.stringify(client)}).href, shortCircuit: true };
+  }
+  return next(specifier, context);
+}
+`);
+    const preload = join(sb.root, 'swap-client.mjs');
+    writeFileSync(preload, `import { register } from 'node:module'; register(${JSON.stringify(pathToFileURL(hooks).href)});`);
+    return { NODE_OPTIONS: `--import ${JSON.stringify(pathToFileURL(preload).href)}` };
+  }
+
+  it('a SIGTERM while the Firefox hub is still opening ends the launcher with the SIGTERM exit code and shows no error', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    const launcherProcess = spawn(process.execPath, [SCRIPT, 'run'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb, { ...abortableHubEnv(sb), OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'opening', FAKE_NPX_RELEASE: join(sb.root, 'release-opening') }),
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    launcherProcess.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    const exited = new Promise<number | null>((resolveExit) => launcherProcess.on('exit', (code) => resolveExit(code)));
+    await waitFor(() => existsSync(join(sb.root, 'hub-open')));
+    launcherProcess.kill('SIGTERM');
+    expect(await exited).toBe(143);
+    expect(existsSync(join(sb.root, 'hub-aborted'))).toBe(true);
+    expect(stderr).not.toContain('omc-browser');
+    expect(existsSync(join(sb.root, 'npx-opening.json'))).toBe(false);
+  }, 60_000);
+
   it('doctor --deep lists the tools through a hub session, and leaves no hub behind', async () => {
     const sb = makeSandbox({ chrome: false });
     writeUserConfig(sb, FF);

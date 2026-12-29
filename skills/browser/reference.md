@@ -24,7 +24,7 @@ Profile options:
 
 ## Firefox
 
-Declare `{"browser": "firefox"}` for a profile. With the native driver it runs the Firefox installed on the machine: found on PATH, in `/Applications/Firefox.app`, in Program Files, or at `executablePath`. Logins are kept in `~/.omc/browser/<name>`. A Firefox from Snap (the default on Ubuntu) cannot read `~/.omc`, so `run` and `doctor` refuse it: install Firefox from the Mozilla deb package or from mozilla.org, or set `"driver": "playwright"`.
+Declare `{"browser": "firefox"}` for a profile. With the native driver it runs the Firefox installed on the machine: found on PATH, in `/Applications/Firefox.app`, in Program Files, or at `executablePath`. Logins are kept in `~/.omc/browser/<name>`. When the Firefox stops, persistent cookies and `localStorage` stay, but session cookies are gone: a login that depends on a session cookie has to be repeated. A Firefox from Snap (the default on Ubuntu) cannot read `~/.omc`, so `run` and `doctor` refuse it: install Firefox from the Mozilla deb package or from mozilla.org, or set `"driver": "playwright"`.
 
 All sessions of a Firefox profile share one Firefox and its logins. A session does not get a copy of the profile: the first session to start runs the Firefox, and each later session connects to the same Firefox on its own Marionette port. Ending a session closes only the tabs of that session.
 
@@ -38,7 +38,7 @@ When the hub stops unexpectedly, `firefox-mcp` reconnects by itself, with no res
 
 `@mozilla/firefox-mcp` is pinned to version 0.11.2. Its geckodriver comes from the npm package `geckodriver`, which is a wrapper. The wrapper checks the cache folder for the program first and downloads it only when the program is missing (`dist/install.js:23`, `dist/cli.js:5`), so a run with the program in the cache needs no network. A first run, or a run after the cache is emptied, needs GitHub: without network the start of the Firefox fails and the session reports it.
 
-Windows and macOS: this is not tested. The window mode was tested on Linux only, under a virtual display; focus and Wayland are not tested. It is not checked that `MarionetteActivePort` is created on Windows and macOS, or that the path of `moz:profile` there matches Linux. It is not checked whether the hub and the Firefox survive a close of Claude Code on Windows.
+Windows and macOS: this is not tested. The window mode was tested on Linux only, under a virtual display; focus and Wayland are not tested. It is not checked that `MarionetteActivePort` is created on Windows and macOS, or that the path of `moz:profile` there matches Linux. It is not checked whether the hub and the Firefox survive a close of Claude Code on Windows. On Windows and macOS another user of the same computer can connect to the Marionette port of an agent while that agent has no active session, and then work in the agent's tabs with the shared logins.
 
 With `driver: "playwright"` the Firefox is Playwright's own build, and only `headless`, `allowedOrigins` and `storageState` apply. Install that build once: `npx @playwright/mcp@0.0.88 install-browser firefox`. A Firefox you installed yourself does not work: Playwright relies on patches in its build. Each session starts its own Firefox in memory and saves nothing, so `storageState` (a Playwright storage-state file) is the way to start logged in. `doctor` checks for a `firefox-<number>` folder in the Playwright cache.
 
