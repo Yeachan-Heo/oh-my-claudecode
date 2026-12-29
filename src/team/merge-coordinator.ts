@@ -364,6 +364,7 @@ interface PinnedMergeTarget {
   leaderSha: string;
   mergeOptions?: string;
   mergeConfig?: string[];
+  leaderCheckout?: string;
   canMerge: () => boolean;
 }
 
@@ -451,7 +452,7 @@ export function mergeWorkerBranch(
       // core.hooksPath; publication runs it once. Repositories with no hooks
       // pay for the temporary directory, one executable wrapper per candidate
       // hook name, and a wrapper `git rev-parse` lookup for each hook Git consults.
-      candidateHooks = createPostMergeSuppressedHookDir();
+      candidateHooks = createPostMergeSuppressedHookDir({ leaderCheckout: target.leaderCheckout });
     }
     mergeStarted = true;
     const mergeConfig = mergeConfigArgs(repoRoot, [

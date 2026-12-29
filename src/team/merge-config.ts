@@ -217,13 +217,22 @@ export function gitConfigParameterWord(text: string): string {
  * `-c core.hooksPath=<dir>` and the config hook overrides from
  * `postMergeHookConfigOverrides` (which remove only the post-merge event from
  * config-defined hooks on Git 2.54+) and remove the directory when done.
+ *
+ * With `leaderCheckout`, a hook missing from the checkout Git runs in (for
+ * example the merger worktree, which has only tracked files) also falls back
+ * to an untracked or ignored hook file in the leader checkout's hooks folder
+ * when both resolve to the same hooks folder path inside their checkouts.
  */
-export function createPostMergeSuppressedHookDir(): string {
+export function createPostMergeSuppressedHookDir(options: { leaderCheckout?: string } = {}): string {
   const hooksDir = mkdtempSync(join(tmpdir(), 'omc-merge-hooks-'));
+  const leaderRoot = options.leaderCheckout;
   try {
     const executableCheck = process.platform === 'win32'
       ? '[ -f "$hook" ] || exit 0'
       : '[ -f "$hook" ] && [ -x "$hook" ] || exit 0';
+    const leaderExecutableCheck = process.platform === 'win32'
+      ? '[ -f "$omc_leader_hook" ] || exit 0'
+      : '[ -f "$omc_leader_hook" ] && [ -x "$omc_leader_hook" ] || exit 0';
     // Git exports -c settings to hooks in GIT_CONFIG_PARAMETERS. Git 2.31+
     // quotes key and value separately ('key'='value'); older Git quotes the
     // whole word ('key=value'). Match the exact encoded form of our own last
@@ -234,7 +243,7 @@ export function createPostMergeSuppressedHookDir(): string {
     const hooksDirPosixLiteral = shellQuote(hooksDir.replace(/\\/g, '/'));
     for (const name of CANDIDATE_HOOK_NAMES) {
       const wrapper = join(hooksDir, name);
-      writeFileSync(wrapper, [
+      const lines = [
         '#!/bin/sh',
         `omc_hooks_dir=${hooksDirLiteral}`,
         `omc_hooks_dir_posix=${hooksDirPosixLiteral}`,
@@ -253,10 +262,55 @@ export function createPostMergeSuppressedHookDir(): string {
         '  "$omc_hooks_dir"|"$omc_hooks_dir"/*|"$omc_hooks_dir_posix"|"$omc_hooks_dir_posix"/*|"$0")',
         `    echo "omc: refusing to run hook wrapper as ${name}: $hook" >&2; exit 1 ;;`,
         'esac',
-        executableCheck,
-        'exec "$hook" "$@"',
-        '',
-      ].join('\n'), { mode: 0o700 });
+      ];
+      if (leaderRoot) {
+        lines.push(
+          `omc_leader_root=${shellQuote(leaderRoot)}`,
+          'if [ -e "$hook" ] || [ -L "$hook" ]; then',
+          `  ${executableCheck}`,
+          '  exec "$hook" "$@"',
+          'fi',
+          'omc_rel=',
+          'case "$hook" in',
+          '  "$PWD"/*) omc_rel=${hook#"$PWD"/} ;;',
+          '  *) exit 0 ;;',
+          'esac',
+          'omc_hook_dir=${hook%/*}',
+          'omc_cand_dir=$(cd -P -- "$omc_hook_dir" 2>/dev/null && pwd -P) || exit 0',
+          'omc_cand_root=$(cd -P -- "$PWD" 2>/dev/null && pwd -P) || exit 0',
+          'case "$omc_cand_dir" in',
+          '  "$omc_cand_root") omc_cand_rel=. ;;',
+          '  "$omc_cand_root"/*) omc_cand_rel=${omc_cand_dir#"$omc_cand_root"/} ;;',
+          '  *) exit 0 ;;',
+          'esac',
+          'omc_leader_hook="$omc_leader_root/$omc_rel"',
+          'omc_leader_hook_dir=${omc_leader_hook%/*}',
+          'omc_leader_dir=$(cd -P -- "$omc_leader_hook_dir" 2>/dev/null && pwd -P) || exit 0',
+          'omc_leader_root_real=$(cd -P -- "$omc_leader_root" 2>/dev/null && pwd -P) || exit 0',
+          'case "$omc_leader_dir" in',
+          '  "$omc_leader_root_real") omc_leader_rel_dir=. ;;',
+          '  "$omc_leader_root_real"/*) omc_leader_rel_dir=${omc_leader_dir#"$omc_leader_root_real"/} ;;',
+          '  *) exit 0 ;;',
+          'esac',
+          '[ "$omc_cand_rel" = "$omc_leader_rel_dir" ] || exit 0',
+          leaderExecutableCheck,
+          `case "$omc_leader_rel_dir" in .) omc_tracked=${shellQuote(name)} ;; *) omc_tracked="$omc_leader_rel_dir/${name}" ;; esac`,
+          'for omc_path in "$omc_tracked" "$omc_rel"; do',
+          '  if (cd "$omc_leader_root" 2>/dev/null && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_CONFIG_PARAMETERS && git --literal-pathspecs ls-files --error-unmatch -- "$omc_path" >/dev/null 2>&1); then',
+          '    exit 0',
+          '  fi',
+          'done',
+          'exec "$omc_leader_hook" "$@"',
+          'exit 0',
+        );
+      } else {
+        lines.push(
+          executableCheck,
+          'exec "$hook" "$@"',
+        );
+      }
+      lines.push('');
+      writeFileSync(wrapper, lines.join('\n'), { mode: 0o700 });
       accessSync(wrapper, constants.X_OK); // Fail closed if the temporary directory is mounted noexec.
     }
     return hooksDir;

@@ -2332,7 +2332,13 @@ function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
 
 // Materialize files without running checkout hooks, then run post-checkout once
 // with the arguments native `git worktree add` passes.
-function createMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch: string, detachedFallback?: string): void {
+function createMergerWorktree(
+  repoRoot: string,
+  mergerPath: string,
+  leaderBranch: string,
+  detachedFallback?: string,
+  leaderCheckout?: string,
+): void {
   // --detach: the leader branch may already be checked out in the leader's worktree.
   // Register the worktree without a checkout so the conversions are filtered
   // against the new worktree itself before its files are materialized.
@@ -2349,7 +2355,7 @@ function createMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
     windowsHide: true,
   });
   const headSha = gitOutput(mergerPath, 'rev-parse', 'HEAD');
-  runHook(mergerPath, 'post-checkout', ['0'.repeat(headSha.length), headSha, '1'], settings);
+  runHook(mergerPath, 'post-checkout', ['0'.repeat(headSha.length), headSha, '1'], settings, { leaderCheckout });
 }
 
 // The merger never holds the leader branch. A branch checked out in two worktrees
@@ -2368,7 +2374,7 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
   if (!registered && !leaderContext && !isDetachedHead(repoRoot)) {
     // No worktree holds the leader and repoRoot is on another branch. Create the
     // detached merger first so its configuration is not read from repoRoot's branch.
-    createMergerWorktree(repoRoot, mergerPath, leaderBranch, mergerPath);
+    createMergerWorktree(repoRoot, mergerPath, leaderBranch, mergerPath, leaderContext);
     return;
   }
   if (registered) {
@@ -2395,7 +2401,7 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
     }
     return; // reuse
   }
-  createMergerWorktree(repoRoot, mergerPath, leaderBranch);
+  createMergerWorktree(repoRoot, mergerPath, leaderBranch, undefined, leaderContext);
 }
 
 function leaderBlocker(cwd: string): string | undefined {
@@ -2596,62 +2602,80 @@ class MissingHookShellError extends Error {
  * replayed, so a hook can change repository config before its child Git
  * commands. A missing hook is not an error; a failing hook throws.
  */
-function runHook(cwd: string, hookName: string, hookArgs: string[], settings: string[]): void {
+function runHook(
+  cwd: string,
+  hookName: string,
+  hookArgs: string[],
+  settings: string[],
+  options: { leaderCheckout?: string } = {},
+): void {
   const configArgs = mergeConfigArgs(cwd, settings);
-  if (supportsGitHookCommand(cwd, configArgs)) {
-    execFileSync('git', [...configArgs, 'hook', 'run', '--ignore-missing', hookName, '--', ...hookArgs], {
-      cwd,
-      encoding: 'utf-8',
-      stdio: 'pipe',
-      windowsHide: true,
-    });
-    return;
+  let candidateHooks: string | undefined;
+  if (options.leaderCheckout) {
+    // Route through the same wrapper directory as the candidate merge so a
+    // hook present only as an untracked or ignored file in the leader's hooks
+    // folder still runs from its leader path.
+    candidateHooks = createPostMergeSuppressedHookDir({ leaderCheckout: options.leaderCheckout });
+    configArgs.push('-c', `core.hooksPath=${candidateHooks}`);
   }
-  // Native Git supplies the repository-local hook environment. This is the
-  // exact set a hook sees in a linked worktree (GIT_DIR points at the
-  // worktree's git dir, GIT_PREFIX at the cwd relative to its root, and PATH
-  // starts with Git's exec path); keep child Git commands in this worktree.
-  let hookPath: string;
-  let gitDir: string;
-  let execPath: string;
-  let prefix: string;
   try {
-    hookPath = resolveGitReportedPath(cwd, gitOutput(cwd, ...configArgs, 'rev-parse', '--git-path', `hooks/${hookName}`));
-    gitDir = gitOutput(cwd, ...configArgs, 'rev-parse', '--absolute-git-dir');
-    execPath = gitOutput(cwd, ...configArgs, '--exec-path');
-    prefix = gitOutput(cwd, ...configArgs, 'rev-parse', '--show-prefix');
-  } catch {
-    return;
-  }
-  const stat = statSync(hookPath, { throwIfNoEntry: false });
-  if (!stat?.isFile() || (process.platform !== 'win32' && !(stat.mode & 0o111))) return;
-  const inheritedPath = process.env.PATH ?? '';
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    GIT_DIR: gitDir,
-    GIT_PREFIX: prefix,
-    GIT_EXEC_PATH: execPath,
-    PATH: inheritedPath ? `${execPath}${delimiter}${inheritedPath}` : execPath,
-  };
-  const forwarded = configParameterEnv(configArgs);
-  if (forwarded !== undefined) {
-    const inheritedParameters = process.env.GIT_CONFIG_PARAMETERS;
-    env.GIT_CONFIG_PARAMETERS = inheritedParameters
-      ? `${inheritedParameters} ${forwarded}`
-      : forwarded;
-  }
-  if (process.platform === 'win32') {
-    const shell = findGitShell(cwd, execPath, inheritedPath);
-    if (!shell) {
-      throw new MissingHookShellError(
-        `Could not run ${hookName} hook at ${hookPath}: no sh.exe found from Git's exec path (${execPath}) or PATH`,
-      );
+    if (supportsGitHookCommand(cwd, configArgs)) {
+      execFileSync('git', [...configArgs, 'hook', 'run', '--ignore-missing', hookName, '--', ...hookArgs], {
+        cwd,
+        encoding: 'utf-8',
+        stdio: 'pipe',
+        windowsHide: true,
+      });
+      return;
     }
-    // Git for Windows runs hooks through sh so their shebang decides the interpreter;
-    // passing the path to sh as a script would parse non-shell hooks as shell code.
-    execFileSync(shell, ['-c', '"$0" "$@"', hookPath, ...hookArgs], { cwd, stdio: 'pipe', windowsHide: true, env });
-  } else {
-    execFileSync(hookPath, hookArgs, { cwd, stdio: 'pipe', windowsHide: true, env });
+    // Native Git supplies the repository-local hook environment. This is the
+    // exact set a hook sees in a linked worktree (GIT_DIR points at the
+    // worktree's git dir, GIT_PREFIX at the cwd relative to its root, and PATH
+    // starts with Git's exec path); keep child Git commands in this worktree.
+    let hookPath: string;
+    let gitDir: string;
+    let execPath: string;
+    let prefix: string;
+    try {
+      hookPath = resolveGitReportedPath(cwd, gitOutput(cwd, ...configArgs, 'rev-parse', '--git-path', `hooks/${hookName}`));
+      gitDir = gitOutput(cwd, ...configArgs, 'rev-parse', '--absolute-git-dir');
+      execPath = gitOutput(cwd, ...configArgs, '--exec-path');
+      prefix = gitOutput(cwd, ...configArgs, 'rev-parse', '--show-prefix');
+    } catch {
+      return;
+    }
+    const stat = statSync(hookPath, { throwIfNoEntry: false });
+    if (!stat?.isFile() || (process.platform !== 'win32' && !(stat.mode & 0o111))) return;
+    const inheritedPath = process.env.PATH ?? '';
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_DIR: gitDir,
+      GIT_PREFIX: prefix,
+      GIT_EXEC_PATH: execPath,
+      PATH: inheritedPath ? `${execPath}${delimiter}${inheritedPath}` : execPath,
+    };
+    const forwarded = configParameterEnv(configArgs);
+    if (forwarded !== undefined) {
+      const inheritedParameters = process.env.GIT_CONFIG_PARAMETERS;
+      env.GIT_CONFIG_PARAMETERS = inheritedParameters
+        ? `${inheritedParameters} ${forwarded}`
+        : forwarded;
+    }
+    if (process.platform === 'win32') {
+      const shell = findGitShell(cwd, execPath, inheritedPath);
+      if (!shell) {
+        throw new MissingHookShellError(
+          `Could not run ${hookName} hook at ${hookPath}: no sh.exe found from Git's exec path (${execPath}) or PATH`,
+        );
+      }
+      // Git for Windows runs hooks through sh so their shebang decides the interpreter;
+      // passing the path to sh as a script would parse non-shell hooks as shell code.
+      execFileSync(shell, ['-c', '"$0" "$@"', hookPath, ...hookArgs], { cwd, stdio: 'pipe', windowsHide: true, env });
+    } else {
+      execFileSync(hookPath, hookArgs, { cwd, stdio: 'pipe', windowsHide: true, env });
+    }
+  } finally {
+    if (candidateHooks) rmSync(candidateHooks, { recursive: true, force: true });
   }
 }
 
@@ -4156,6 +4180,7 @@ export async function startMergeOrchestrator(
           ...tips,
           mergeOptions,
           mergeConfig,
+          leaderCheckout: leaderWtBefore,
           canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
             && !gitOutput(mergerPath, 'branch', '--show-current')
             && canProcess(entry, deadline),
