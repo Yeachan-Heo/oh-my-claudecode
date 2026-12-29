@@ -699,9 +699,11 @@ export async function startMergeOrchestrator(
   // Keep unregistered workers' bases through the successor's incremental registration.
   const bases = new Map<string, string>();
   const retired = new Map<string, RetiredBaseEvidence>();
+  // Workers this team instance registered before and this process has not registered yet, with their last tips.
+  const savedShas = new Map<string, string>();
   if (config.instanceId) {
     try {
-      const { verified } = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
+      const { verified, lastShas } = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
       if (verified?.instanceId === config.instanceId && verified.leaderBranch === leaderBranchName) {
         for (const [name, sha] of Object.entries(verified.bases)) {
           if (typeof sha === 'string' && OBJECT_SHA.test(sha)) bases.set(name, sha);
@@ -709,6 +711,7 @@ export async function startMergeOrchestrator(
         for (const [name, evidence] of Object.entries(verified.retiredBases ?? {})) {
           if (isRetiredBaseEvidence(evidence)) retired.set(name, evidence);
         }
+        for (const [name, sha] of Object.entries(lastShas ?? {})) savedShas.set(name, String(sha));
       }
     } catch (error) {
       // Let reconciliation retry I/O failures before registration overwrites the snapshot.
@@ -745,9 +748,10 @@ export async function startMergeOrchestrator(
           ...(nextRetired.size > 0 ? { retiredBases: Object.fromEntries(nextRetired) } : {}),
         },
       } : {}),
-      lastShas: Object.fromEntries(
-        Array.from(workers.values()).map((w) => [w.workerName, w.lastObservedSha]),
-      ),
+      lastShas: Object.fromEntries([
+        ...savedShas,
+        ...Array.from(workers.values()).map((w): [string, string] => [w.workerName, w.lastObservedSha]),
+      ]),
       ...(service ? { service } : {}),
     };
     try {
@@ -1792,7 +1796,11 @@ export async function startMergeOrchestrator(
       const persistedRetired = retired.get(workerName);
       if (persistedRetired) entry.retiredBase = persistedRetired;
       // Pending retirement evidence is verified against live refs; worktree metadata may still name the retired base.
-      const initialBaseSha = persistedRetired ? undefined : freshWorktreeBaseSha;
+      // The creation base only counts for a worker this team instance has not registered before: afterwards the saved
+      // base, or its absence, also records work that was published and then removed from the leader.
+      const savedBaseSha = bases.get(workerName);
+      const known = savedBaseSha !== undefined || savedShas.has(workerName);
+      const initialBaseSha = persistedRetired ? undefined : known ? savedBaseSha : freshWorktreeBaseSha;
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
         const rebaseDir = rebaseStateDir(workerWorktreePath);
@@ -1806,18 +1814,17 @@ export async function startMergeOrchestrator(
           const status = workerStatus(
             entry,
             { workerSha: entry.lastObservedSha, leaderSha },
-            initialBaseSha ?? bases.get(workerName),
+            initialBaseSha ?? savedBaseSha,
           );
           // Leave any eligible work observed during registration for the first poll.
           if (status !== 'eligible') entry.lastCheckedLeaderSha = leaderSha;
         }
       } catch {
         // A live tip can be reconciled on a later poll or drain when Git is readable.
-        if (config.instanceId && !entry.retiredBase && freshWorktreeBaseSha === undefined) {
-          entry.baseSha = bases.get(workerName);
-        }
+        if (!entry.retiredBase) entry.baseSha = initialBaseSha;
       }
       workers.set(workerName, entry);
+      savedShas.delete(workerName);
       persistState();
     },
 
@@ -1827,6 +1834,8 @@ export async function startMergeOrchestrator(
       if (ownership === 'lost') return;
       if (ownership === 'unknown') throw new Error('auto_merge_service_ownership_unknown');
       bases.delete(workerName);
+      retired.delete(workerName);
+      savedShas.delete(workerName);
       if (workers.delete(workerName)) persistState();
     },
 
