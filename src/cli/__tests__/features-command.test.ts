@@ -1242,7 +1242,7 @@ describe('omc features', () => {
       writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: true } }));
       await run('enable', 'notify');
       expect(exitCodeNow()).toBe(0);
-      const changes = vi.mocked(applyChangesWith).mock.calls.flatMap((call) => call[1] as Array<{ target: { feature?: string }; to: string }>);
+      const changes = vi.mocked(applyChangesWith).mock.calls.flatMap((call) => [...call[1]]);
       expect(changes).toContainEqual(expect.objectContaining({ target: { feature: 'notify' }, to: 'on' }));
       expect(output()).not.toContain('not set');
     });
