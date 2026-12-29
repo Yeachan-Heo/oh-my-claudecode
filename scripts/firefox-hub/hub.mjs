@@ -39,6 +39,16 @@ function liveHub(state) {
   return isAlive(state.pid) && compareStartIdentity(state.pid, state.start) !== 'other';
 }
 
+// Sends SIGTERM to a Firefox that this hub started and that is still running.
+function terminateFirefox(pid) {
+  if (!isAlive(pid)) return;
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    // already gone
+  }
+}
+
 function notAnswering(pid) {
   return new Error(`omc-browser: Firefox pid ${pid} does not answer; close it and retry`);
 }
@@ -374,9 +384,13 @@ export async function startHub({
       for (const message of queued) lanes.event(message);
     } catch (error) {
       // A Firefox that this hub started, or one without a window, is quit. A Firefox with a window that this hub only took over keeps
-      // its window and loses this session.
-      if (launched || fx.headless) await fx.quit();
-      else await fx.endSession();
+      // its window and loses this session. A headless Firefox that this hub started and that does not quit is ended with SIGTERM.
+      if (launched || fx.headless) {
+        const quit = await fx.quit();
+        if (!quit && launched && fx.headless) terminateFirefox(fx.pid);
+      } else {
+        await fx.endSession();
+      }
       fx.close();
       throw error;
     }
@@ -411,8 +425,21 @@ export async function startHub({
     if (stale()) return;
     const fx = firefox;
     if (fx) {
-      const tree = await fx.send('browsingContext.getTree', {}).catch(() => null);
+      let answered = true;
+      const tree = await limited(
+        fx.send('browsingContext.getTree', {}).catch(() => null),
+        sessionLimitMs,
+      ).catch(() => {
+        answered = false;
+        return null;
+      });
       if (stale()) return;
+      // A Firefox that does not answer is left with its tabs: this hub closes its connection to it and leaves.
+      if (!answered) {
+        fx.close();
+        exitNow();
+        return;
+      }
       // A failed read says nothing about the user's tabs, so nothing is closed; a Firefox that is no longer this one is checked again too.
       if (firefox !== fx || tree === null || lanes.userTabs(tree.contexts).length > 0) {
         scheduleIdle(userTabPollMs);

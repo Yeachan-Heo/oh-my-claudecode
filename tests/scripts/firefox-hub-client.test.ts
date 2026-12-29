@@ -2,7 +2,7 @@
 // Node process of its own, as every Claude Code session is. No test starts Firefox: the profile names a Firefox that does not exist,
 // and the one test that needs a running Firefox fakes it with a lock link. Every process of the run is ended and checked in afterEach.
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -650,4 +650,147 @@ describe('the hub log, the hub environment and the bytes', () => {
     expect(registrations).toBe(3);
     await session.close();
   }, 40000);
+});
+
+// A ps for a macOS host, as the launchers call it: it prints the start of FAKE_PS_EPOCH in the zone and locale of its caller. Every pid
+// but the caller's own waits FAKE_PS_SLEEP seconds first, the way a slow ps does on a busy host.
+const FAKE_PS = `#!/bin/sh
+pid=""
+while [ $# -gt 0 ]; do [ "$1" = "-p" ] && pid="$2"; shift; done
+if [ "$pid" != "$PPID" ]; then sleep "\${FAKE_PS_SLEEP:-0}"; fi
+LC_ALL=C exec date -d "@$FAKE_PS_EPOCH" '+%a %b %e %H:%M:%S %Y'
+`;
+
+// Runs the launcher as if on macOS: the platform reads as darwin, so the start identity is read with ps.
+const MACOS_PRELOAD = "Object.defineProperty(process, 'platform', { value: 'darwin' });\n";
+
+// A process that stands for another launcher's hub or for a launcher of another user; the test ends it.
+function bystander(): number {
+  const child = spawn('sleep', ['600'], { stdio: 'ignore' });
+  launchers.push(child);
+  return child.pid as number;
+}
+
+function abortableOpen(signal: AbortSignal): Promise<Error | null> {
+  return openFirefoxHubSession({ profile: { name: PROFILE, headless: true }, env: envOf(home), firefoxPath: MISSING_FIREFOX, signal }).then(
+    () => null,
+    (error: Error) => error,
+  );
+}
+
+describe('the start marker, the signal and the abort', () => {
+  it('on macOS, a launcher killed while ps reads the start of its hub leaves a start marker, and the next launcher waits for that hub', async () => {
+    const hang = writeStub('hang-hub.cjs', HANG_HUB);
+    const preload = writeStub('darwin.mjs', MACOS_PRELOAD);
+    const psDir = join(work, 'fake-ps');
+    mkdirSync(psDir, { recursive: true });
+    writeFileSync(join(psDir, 'ps'), FAKE_PS);
+    chmodSync(join(psDir, 'ps'), 0o755);
+    const env = {
+      ...envOf(home),
+      OMC_FIREFOX_HUB_SCRIPT: hang,
+      PATH: `${psDir}:${process.env.PATH ?? ''}`,
+      FAKE_PS_EPOCH: String(Math.floor(Date.now() / 1000)),
+      FAKE_PS_SLEEP: '3',
+    };
+    const first = spawn(process.execPath, ['--import', pathToFileURL(preload).href, join(work, 'tools', 'launcher.mjs'), CLIENT_URL, PROTOCOL_URL], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    launchers.push(first);
+    expect(await eventually(() => existsSync(startingFile(home)), 2000)).toBe(true);
+    first.kill('SIGKILL');
+    await exitOf(first, 5000);
+    const [hub] = pidsWhoseCommandIncludes(hang);
+    expect(JSON.parse(readFileSync(startingFile(home), 'utf8')).pid).toBe(hub);
+
+    spawnLauncher(envOf(home));
+    expect(await eventually(() => pidsWhoseCommandIncludes(bundle).length > 0 || pidsWhoseCommandIncludes(hang).length > 1, 3000)).toBe(false);
+  }, 60000);
+
+  it('an aborted signal ends the wait for the profile lock within a turn, and the lock stays with its owner', async () => {
+    const lock = hubPaths(PROFILE).lock;
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, 'owner'), `${process.pid} ${startTimeOf(process.pid) ?? ''}`);
+    const controller = new AbortController();
+    const started = Date.now();
+    const opening = abortableOpen(controller.signal);
+    await sleep(300);
+    controller.abort();
+    const error = await opening;
+    expect(error?.name).toBe('AbortError');
+    expect(Date.now() - started < 5000).toBe(true);
+    expect(existsSync(join(lock, 'owner'))).toBe(true);
+    rmSync(lock, { recursive: true, force: true });
+  }, 40000);
+
+  it('an aborted signal ends the wait for another launcher start within a turn, and that start is left alone', async () => {
+    const other = bystander();
+    mkdirSync(join(home, '.omc', 'browser', '.state'), { recursive: true });
+    writeFileSync(startingFile(home), JSON.stringify({ pid: other, start: startTimeOf(other) ?? '' }));
+    const controller = new AbortController();
+    const started = Date.now();
+    const opening = abortableOpen(controller.signal);
+    await sleep(300);
+    controller.abort();
+    const error = await opening;
+    expect(error?.name).toBe('AbortError');
+    expect(Date.now() - started < 5000).toBe(true);
+    expect(isAlive(other)).toBe(true);
+  }, 40000);
+
+  it('an aborted signal ends the wait for the hub answer within a turn', async () => {
+    const connections: net.Socket[] = [];
+    const silent = net.createServer((socket) => {
+      connections.push(socket);
+    });
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const other = bystander();
+      mkdirSync(join(home, '.omc', 'browser', '.state'), { recursive: true });
+      writeFileSync(
+        stateFile(home),
+        JSON.stringify({ protocol: HUB_PROTOCOL, pid: other, start: startTimeOf(other) ?? '', port: (silent.address() as net.AddressInfo).port, token: 'silent' }),
+      );
+      const controller = new AbortController();
+      const started = Date.now();
+      const opening = abortableOpen(controller.signal);
+      await sleep(300);
+      controller.abort();
+      const error = await opening;
+      expect(error?.name).toBe('AbortError');
+      expect(Date.now() - started < 3000).toBe(true);
+    } finally {
+      for (const socket of connections) socket.destroy();
+      silent.close();
+    }
+  }, 40000);
+
+  it('a start marker with no start identity is not signalled at the start limit, since its pid may be any process', async () => {
+    const other = bystander();
+    mkdirSync(join(home, '.omc', 'browser', '.state'), { recursive: true });
+    writeFileSync(startingFile(home), JSON.stringify({ pid: other, start: '' }));
+    let message = '';
+    try {
+      await openFirefoxHubSession({ profile: { name: PROFILE, headless: true }, env: envOf(home), firefoxPath: MISSING_FIREFOX });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe(`omc-browser: the Firefox hub did not start; see ${logFile(home)}`);
+    expect(isAlive(other)).toBe(true);
+  }, 60000);
+
+  it('a start marker whose start identity is proven is ended at the start limit', async () => {
+    const other = bystander();
+    mkdirSync(join(home, '.omc', 'browser', '.state'), { recursive: true });
+    writeFileSync(startingFile(home), JSON.stringify({ pid: other, start: startTimeOf(other) ?? '' }));
+    let message = '';
+    try {
+      await openFirefoxHubSession({ profile: { name: PROFILE, headless: true }, env: envOf(home), firefoxPath: MISSING_FIREFOX });
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe(`omc-browser: the Firefox hub did not start; see ${logFile(home)}`);
+    expect(await eventually(() => !isAlive(other), 5000)).toBe(true);
+  }, 60000);
 });

@@ -11,7 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { browserDataDir, refusePersonalProfile } from './browser-profiles.mjs';
 import { firefoxRunning } from './firefox-running.mjs';
-import { isAlive, lockOwnerLive, startTimeOf, withLock } from './browser-session.mjs';
+import { isAlive, lockOwnerLive, ownsPid, startTimeOf, withLock } from './browser-session.mjs';
 import { HUB_PROTOCOL, hubPaths, readHubState, readLine, sendLine } from './firefox-hub-protocol.mjs';
 import { peerAllowed } from './peer-uid.mjs';
 
@@ -51,6 +51,36 @@ function hubEnv(env) {
 }
 
 const closedError = () => new Error('the Firefox hub session is closed');
+
+const PROFILE_LOCK_MS = 30000; // the wait of withLock when no signal is given: browser-session's default
+
+function abortError(signal) {
+  return signal.reason instanceof Error ? signal.reason : Object.assign(new Error('the Firefox hub session was aborted'), { name: 'AbortError' });
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortError(signal);
+}
+
+// Runs `fn` under the profile lock. Without a signal this is withLock. With one, the wait is made of short turns, so that an abort
+// ends it within one turn; the lock is held only while `fn` runs.
+async function lockProfile(lockPath, fn, signal) {
+  if (signal === undefined) return withLock(lockPath, fn);
+  const deadline = Date.now() + PROFILE_LOCK_MS;
+  for (;;) {
+    throwIfAborted(signal);
+    let entered = false;
+    try {
+      return await withLock(lockPath, () => {
+        entered = true;
+        return fn();
+      }, 0);
+    } catch (error) {
+      // withLock throws this text only when the lock stays held; any other failure, or the end of the wait, is passed on.
+      if (entered || Date.now() >= deadline || !error.message.startsWith('browser profile lock is held')) throw error;
+    }
+  }
+}
 
 // The line of the hub log that names the failure. Node ends every crash with a "Node.js v..." line, and that is not the reason.
 function failureText(path) {
@@ -122,10 +152,11 @@ function startingLive(starting) {
   return starting !== null && lockOwnerLive(starting.pid, starting.start);
 }
 
-// Ends a hub that did not finish its start. SIGTERM: the hub has no handler for it, so the hub ends at once and does not ask Firefox to
-// quit. A Firefox that the hub started is detached and keeps running on the profile.
-function abandon(starting) {
-  if (!lockOwnerLive(starting.pid, starting.start)) return;
+// Ends a hub that another launcher started and did not finish its start. SIGTERM: the hub has no handler for it, so the hub ends at once
+// and does not ask Firefox to quit. A Firefox that the hub started is detached and keeps running on the profile. A pid whose identity
+// is not proven is left alone: it may belong to any process of the user.
+function endStarting(starting) {
+  if (!ownsPid(starting.pid, starting.start)) return;
   try {
     process.kill(starting.pid, 'SIGTERM');
   } catch {
@@ -134,17 +165,27 @@ function abandon(starting) {
 }
 
 // Connects to the hub, sends one line and reads the reply line. Resolves with the reply, the socket, which stays open, and the bytes
-// that came after the reply line. Rejects when nothing listens or the reply does not come in time.
-async function exchange(port, line) {
-  const socket = await new Promise((resolve, reject) => {
-    const candidate = net.connect(port, '127.0.0.1');
-    candidate.once('connect', () => resolve(candidate));
-    candidate.once('error', reject);
-  });
-  socket.on('error', () => socket.destroy());
-  sendLine(socket, line);
-  const { value, rest } = await readLine(socket, { timeoutMs: LINE_MS });
-  return { reply: value, socket, rest };
+// that came after the reply line. Rejects when nothing listens or the reply does not come in time. The socket is in `pending` until the
+// exchange ends, so that its owner can end it.
+async function exchange(port, line, pending = new Set()) {
+  const socket = net.connect(port, '127.0.0.1');
+  pending.add(socket);
+  try {
+    await new Promise((resolve, reject) => {
+      socket.once('connect', resolve);
+      socket.once('error', reject);
+      socket.once('close', () => reject(new Error('the connection to the hub closed')));
+    });
+    socket.on('error', () => socket.destroy());
+    sendLine(socket, line);
+    const { value, rest } = await readLine(socket, { timeoutMs: LINE_MS });
+    return { reply: value, socket, rest };
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  } finally {
+    pending.delete(socket);
+  }
 }
 
 // One agent's link to the hub: the registration that the lanes use, and the one connection that keeps it alive.
@@ -152,6 +193,7 @@ class HubLink {
   #options;
   #link = null;
   #pending = null;
+  #exchanges = new Set(); // hub connections that are not answered yet; close ends them
   #closed = false;
   #quick = 0; // drops in a row that came soon after a registration
   #retry = null;
@@ -160,9 +202,10 @@ class HubLink {
     this.#options = options;
   }
 
-  // Connects and registers once, at the start of the session. A failure is thrown to the caller.
-  async open() {
-    this.#adopt(await this.#attach());
+  // Connects and registers once, at the start of the session. A failure is thrown to the caller. An aborted signal ends the waiting,
+  // which the caller ends with close.
+  async open(signal) {
+    this.#adopt(await this.#attach(signal));
   }
 
   // The live registration. When there is none, connects again; concurrent callers share that one attempt. A failed attempt
@@ -176,9 +219,15 @@ class HubLink {
     this.#closed = true;
     clearTimeout(this.#retry);
     this.#retry = null;
+    for (const socket of this.#exchanges) socket.destroy();
+    this.#exchanges.clear();
     const link = this.#link;
     this.#link = null;
     link?.socket.destroy();
+  }
+
+  #exchange(port, line) {
+    return exchange(port, line, this.#exchanges);
   }
 
   #connect() {
@@ -203,8 +252,8 @@ class HubLink {
     return this.#pending;
   }
 
-  #attach() {
-    return withLock(this.#options.lockPath, () => this.#attachLocked());
+  #attach(signal) {
+    return lockProfile(this.#options.lockPath, () => this.#attachLocked(), signal);
   }
 
   #adopt(link) {
@@ -269,7 +318,7 @@ class HubLink {
   async #retire(state) {
     let exchanged;
     try {
-      exchanged = await exchange(state.port, { token: state.token, op: 'shutdown' });
+      exchanged = await this.#exchange(state.port, { token: state.token, op: 'shutdown' });
     } catch {
       return;
     }
@@ -280,14 +329,14 @@ class HubLink {
       throw new Error(`omc-browser: the older Firefox hub refused to stop: ${reply.error}`);
     }
     const deadline = Date.now() + EXIT_MS;
-    while (isAlive(state.pid) && Date.now() < deadline) await sleep(RETRY_MS);
+    while (isAlive(state.pid) && Date.now() < deadline && !this.#closed) await sleep(RETRY_MS);
   }
 
   // Registers the agent with the hub of the state. Resolves with null when the hub does not answer.
   async #register(state) {
     let exchanged;
     try {
-      exchanged = await exchange(state.port, {
+      exchanged = await this.#exchange(state.port, {
         protocol: HUB_PROTOCOL,
         token: state.token,
         op: 'register',
@@ -324,7 +373,7 @@ class HubLink {
         }
       }
       if (Date.now() >= deadline) {
-        abandon(starting);
+        endStarting(starting);
         rmSync(this.#options.startingPath, { force: true });
         throw new Error(`omc-browser: the Firefox hub did not start; see ${this.#options.logPath}`);
       }
@@ -365,9 +414,14 @@ class HubLink {
       exit = { error };
     });
     child.unref();
-    // Written at once, under the lock: if this launcher is killed from here on, the next one waits for this hub instead of starting another.
-    const starting = Number.isInteger(child.pid) ? { pid: child.pid, start: startTimeOf(child.pid) ?? '' } : null;
-    if (starting !== null) writeFileSync(this.#options.startingPath, JSON.stringify(starting));
+    // Written at once, under the lock, with the pid alone: if this launcher is killed from here on, the next one waits for this hub
+    // instead of starting another. The start identity follows as soon as it is read.
+    const starting = Number.isInteger(child.pid) ? { pid: child.pid, start: '' } : null;
+    if (starting !== null) {
+      writeFileSync(this.#options.startingPath, JSON.stringify(starting));
+      starting.start = startTimeOf(child.pid) ?? '';
+      writeFileSync(this.#options.startingPath, JSON.stringify(starting));
+    }
     const deadline = Date.now() + START_MS;
     for (;;) {
       if (this.#closed) throw closedError();
@@ -384,7 +438,8 @@ class HubLink {
         }
       }
       if (Date.now() >= deadline) {
-        if (starting !== null) abandon(starting);
+        // This launcher's own child: it is ended by its handle, whatever its identity.
+        if (exit === null) child.kill('SIGTERM');
         rmSync(this.#options.startingPath, { force: true });
         throw new Error(`omc-browser: the Firefox hub did not start; see ${this.#options.logPath}`);
       }
@@ -459,12 +514,17 @@ function closeLane({ server, connections }) {
 /**
  * Opens the Firefox hub session of one agent for a profile. Resolves with the Marionette port that the agent's firefox-mcp connects
  * to, and `close()`, which ends the registration and the ports. Rejects when the hub cannot be reached or started.
+ *
+ * An aborted `signal` ends the waiting for the profile lock, for another launcher's start and for the hub's answer within one turn of
+ * the wait. The lock is released and the ports are closed, and the call rejects with the abort reason. The signal has no effect once
+ * the session is open.
  */
-export async function openFirefoxHubSession({ profile, env = process.env, firefoxPath }) {
+export async function openFirefoxHubSession({ profile, env = process.env, firefoxPath, signal }) {
   refusePersonalProfile(profile, { env });
+  throwIfAborted(signal);
   const paths = hubPaths(profile.name);
   const dataDir = browserDataDir(profile.name);
-  await withLock(paths.lock, async () => sweepCopies(dataDir));
+  await lockProfile(paths.lock, async () => sweepCopies(dataDir), signal);
 
   let link = null;
   const marionette = await listenLane(() => link, 'marionette');
@@ -485,13 +545,17 @@ export async function openFirefoxHubSession({ profile, env = process.env, firefo
     startingPath: join(dirname(paths.state), `${profile.name}.firefox.starting`),
     logPath: paths.log,
   });
+  const onAbort = () => link.close();
+  signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    await link.open();
+    await link.open(signal);
   } catch (error) {
     link.close();
     await closeLane(marionette);
     await closeLane(bidi);
-    throw error;
+    throw signal?.aborted ? abortError(signal) : error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
   let closed = false;
   return {

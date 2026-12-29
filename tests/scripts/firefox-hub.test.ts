@@ -3,12 +3,13 @@
 // ports. Firefox itself is a fake that answers the commands the hub and the lanes send. Every socket is closed in afterEach, and every hub is
 // shut down there, so no process or state file is left behind.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawn } from 'node:child_process';
 import net from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
-import { startTimeOf } from '../../scripts/lib/browser-session.mjs';
+import { isAlive, startTimeOf } from '../../scripts/lib/browser-session.mjs';
 import { FIREFOX_PROFILE_DIR, writeHubState } from '../../scripts/lib/firefox-hub-protocol.mjs';
 import { adoptFirefox } from '../../scripts/firefox-hub/firefox.mjs';
 import { startHub } from '../../scripts/firefox-hub/hub.mjs';
@@ -46,10 +47,12 @@ type BootOptions = {
   sessionLimitMs?: number;
   answersQuit?: boolean;
   launchedTabs?: Tab[];
+  launchPid?: number;
+  failSubscribe?: boolean;
 };
 
 class FakeFirefox {
-  readonly pid = 4242;
+  readonly pid: number;
   readonly sessionId = 'firefox-session';
   readonly capabilities: Record<string, unknown>;
   readonly log: Array<{ method: string; params: any }> = [];
@@ -70,7 +73,8 @@ class FakeFirefox {
   private eventHandlers: Array<(message: any) => void> = [];
   private closeHandlers: Array<() => void> = [];
 
-  constructor(headless: boolean, tabs: Tab[] = [], options: { answersQuit?: boolean; holdQuit?: boolean } = {}) {
+  constructor(headless: boolean, tabs: Tab[] = [], options: { answersQuit?: boolean; holdQuit?: boolean; pid?: number } = {}) {
+    this.pid = options.pid ?? 4242;
     this.headless = headless;
     this.tabs = [...tabs];
     this.answersQuit = options.answersQuit ?? true;
@@ -260,7 +264,9 @@ function bootHub(options: BootOptions = {}): Promise<Hub> {
       const fx = new FakeFirefox(headless, options.launchedTabs ?? [], {
         answersQuit: options.answersQuit,
         holdQuit: options.holdQuit,
+        pid: options.launchPid,
       });
+      fx.failSubscribe = options.failSubscribe ?? false;
       hub.launches.push(fx);
       return fx;
     },
@@ -871,6 +877,66 @@ describe('background rescue and takeover before a start', () => {
     await startAgent(hub);
     expect(adoptCalls).toBe(2);
     expect(adopted.tabs.map((tab) => tab.context)).toEqual(['fx-1']);
+  });
+});
+
+describe('the idle check and a failed set up', () => {
+  it('a Firefox whose tab tree does not come in time is left with its tabs, and the hub leaves', async () => {
+    const adopted = new FakeFirefox(false, [{ context: 'user-1', url: 'https://example.org/', clientWindow: 'user-win' }]);
+    const hub = await bootHub({ idleMs: 50, adopt: adopted, sessionLimitMs: 100 });
+    await waitForSetUp(adopted);
+    adopted.hangMethods.push('browsingContext.getTree');
+    await waitFor(() => hub.exitCode !== undefined, 3000);
+    expect(hub.exitCode).toBe(0);
+    expect(adopted.quits).toBe(0);
+    expect(adopted.alive).toBe(true);
+    expect(adopted.closed).toBe(1);
+  });
+
+  it('a headless Firefox that this hub started and that does not quit when its set up fails is ended with SIGTERM', async () => {
+    const child = spawn('sleep', ['600'], { stdio: 'ignore' });
+    try {
+      const hub = await bootHub({ launchPid: child.pid, failSubscribe: true, answersQuit: false });
+      const agent = await registerAgent(hub, { headless: true });
+      const { session } = await startSession(agent);
+      await session.catch(() => {});
+      await waitFor(() => child.signalCode !== null, 3000);
+      expect(child.signalCode).toBe('SIGTERM');
+      expect(hub.launches[0].quits).toBe(1);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+
+  it('a Firefox with a window that this hub started and that does not quit when its set up fails is left running', async () => {
+    const child = spawn('sleep', ['600'], { stdio: 'ignore' });
+    try {
+      const hub = await bootHub({ launchPid: child.pid, failSubscribe: true, answersQuit: false });
+      const agent = await registerAgent(hub, { headless: false });
+      const { session } = await startSession(agent);
+      await session.catch(() => {});
+      await waitFor(() => hub.launches.length === 1 && hub.launches[0].quits === 1, 3000);
+      await sleep(100);
+      expect(child.signalCode).toBe(null);
+      expect(isAlive(child.pid as number)).toBe(true);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+
+  it('an adopted headless Firefox that does not quit when its set up fails is left running', async () => {
+    const child = spawn('sleep', ['600'], { stdio: 'ignore' });
+    try {
+      const adopted = new FakeFirefox(true, [], { answersQuit: false, pid: child.pid });
+      adopted.failSubscribe = true;
+      await bootHub({ adopt: adopted });
+      await waitFor(() => adopted.quits === 1, 3000);
+      await sleep(100);
+      expect(child.signalCode).toBe(null);
+      expect(isAlive(child.pid as number)).toBe(true);
+    } finally {
+      child.kill('SIGKILL');
+    }
   });
 });
 
