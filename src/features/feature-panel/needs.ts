@@ -254,6 +254,18 @@ export function envNeedNames(need: Extract<Need, { kind: 'env' }>): string[] {
   return need.anyOf.map((name) => (values[name] === undefined ? name : `${name}=${values[name]}`));
 }
 
+/**
+ * The notification state of a config file, read through the context: the `notifications` section and `notificationProfiles`. A read that
+ * fails or has no key counts as no key. Undefined when the file has neither, so the caller falls back to the plain key check.
+ */
+function notificationsFileOf(context: NeedContext, file: ConfigFile): FileNotificationState | undefined {
+  const keyOf = (path: string): unknown => {
+    const read = context.config(file, path);
+    return read.ok && read.present ? read.value : undefined;
+  };
+  return notificationsFileState({ notifications: keyOf('notifications'), notificationProfiles: keyOf('notificationProfiles') });
+}
+
 /** The sentence for a file with notifications off: the key of the section, and of each profile the file holds. */
 function notificationsOffSentence(state: FileNotificationState): string {
   const keys = ['notifications.enabled', ...state.profiles.map((name) => `notificationProfiles.${name}.enabled`)];
@@ -312,11 +324,11 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
     case 'listed':
       return listed(context.envValue(need.env), need.item, need.unsetItems) ? [] : [`Add ${need.item} to ${need.env}.`];
     case 'config': {
-      // The file's sections and profiles, read as the notify reader reads them: on meets the need, off names the keys to turn on.
-      const state = need.path === 'notifications.enabled' ? notificationsFileState() : undefined;
-      if (state !== undefined) return state.on ? [] : [notificationsOffSentence(state)];
       const read = context.config(need.file, need.path);
       if (!read.ok) return [`The config key ${need.path} cannot be read.`];
+      // The file's sections and profiles, read through the same context as the key above, so the answer follows the file the panel reads.
+      const state = need.path === 'notifications.enabled' ? notificationsFileOf(context, need.file) : undefined;
+      if (state !== undefined) return state.on ? [] : [notificationsOffSentence(state)];
       if (need.path === 'notifications.enabled' && need.blockRequired !== true) {
         // getNotificationConfig reads the notifications block first; without one, the environment alone turns notifications on.
         const block = context.config(need.file, 'notifications');

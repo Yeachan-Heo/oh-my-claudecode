@@ -287,6 +287,54 @@ describe('part 5: a feature need on a feature the panel cannot see (gapsOf)', ()
   });
 });
 
+describe('notifications.enabled need: the file state is read through the context, not from the home directory', () => {
+  const need: Need = { kind: 'config', file: 'omc-config', path: 'notifications.enabled' };
+  // A context whose config reads come from `values`; a key that is not in it is absent. `primaryOk` false makes every read fail.
+  const withConfig = (values: Record<string, unknown>, primaryOk = true): NeedContext => ({
+    envValue: () => undefined,
+    processEnv: { PATH: '/nonexistent-dir' },
+    featureOn: () => false,
+    config: (_file, path) => {
+      if (!primaryOk) return { ok: false, problem: 'unreadable' } as never;
+      return path in values ? ({ ok: true, present: true, value: values[path] } as never) : ({ ok: true, present: false } as never);
+    },
+  });
+
+  it('a profile on in the given context meets the need, although the file in the home directory says off', () => {
+    writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: false } }));
+    const given = withConfig({ notifications: { enabled: false }, notificationProfiles: { desk: { enabled: true } } });
+    expect(missingNeeds([need], given, REGISTRY)).toEqual([]);
+  });
+
+  it('a section on in the given context meets the need, although the file in the home directory says off', () => {
+    writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: false } }));
+    expect(missingNeeds([need], withConfig({ notifications: { enabled: true } }), REGISTRY)).toEqual([]);
+  });
+
+  it('everything off in the given context names each key, although the home directory file is on', () => {
+    writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ notifications: { enabled: true } }));
+    const given = withConfig({ notifications: { enabled: false }, notificationProfiles: { desk: { enabled: false }, phone: { enabled: false } } });
+    expect(missingNeeds([need], given, REGISTRY)).toEqual([
+      'Set notifications.enabled or notificationProfiles.desk.enabled or notificationProfiles.phone.enabled to true in the config file.',
+    ]);
+  });
+
+  it('no section and no profiles in the given context: the environment alone meets the need, as before', () => {
+    expect(missingNeeds([need], withConfig({}), REGISTRY)).toEqual([]);
+  });
+
+  it('no section and no profiles, with blockRequired: the key is missing, as before', () => {
+    const blocking: Need = { kind: 'config', file: 'omc-config', path: 'notifications.enabled', blockRequired: true };
+    expect(missingNeeds([blocking], withConfig({}), REGISTRY)).toEqual(['Set notifications.enabled in the config file.']);
+  });
+
+  it('an unreadable file gives the cannot-be-read sentence, not a state', () => {
+    expect(missingNeeds([need], withConfig({ notifications: { enabled: true } }, false), REGISTRY)).toEqual([
+      'The config key notifications.enabled cannot be read.',
+    ]);
+  });
+});
+
 describe('a tool group that the old OMC_DISABLE_TOOLS of the session names', () => {
   it('gets the note to start a new session, since the session still holds the earlier value', () => {
     writeUserEnv({ OMC_ENABLE_TOOLS: 'homeassistant' });
