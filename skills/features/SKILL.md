@@ -13,7 +13,7 @@ Report and switch OMC features and bundles with `omc features`. Each feature has
 
 Use only these nine commands:
 
-- `omc features list --group <id> --json`: under `features`, the features of one area, each with `id`, `title`, `state` and `missing`. Always pass `--group`.
+- `omc features list --group <id> --json`: under `features`, the features of one area, each with `id`, `title`, `state`, `effective` and `missing`. `effective` is the state with the default counted in (`on`, `off`, `depends` or `custom`); show it when `state` is `not set`. Always pass `--group`.
 - `omc features show <id> --json`: one feature, with its state, `effects` (each with `text`, `when` and an optional `mode`), `missing`, `appliesAfter`, `docs`, `conflicts` (each with `other`, the id of the feature it gets in the way of, and `text`) and, for a feature with modes, `modes` (each with `value` and `label`).
 - `omc features doctor <id> --json`: under `features`, one entry for the feature with its `findings`, each with `status`, `message` and `nextStep`.
 - `omc features enable <id>` and `omc features enable <id> --mode <value>`: turn the feature on, in one of its `modes` when it has any.

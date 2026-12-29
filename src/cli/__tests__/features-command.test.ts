@@ -436,8 +436,25 @@ describe('omc features', () => {
     await run('enable', 'loop-guard', '--mode', 'stop');
     await run('enable', 'loop-guard');
     expect(settingsEnv().OMC_LOOP_GUARD).toBe('stop');
-    await run('enable', 'loop-guard', '--mode', 'warn');
+    await run('disable', 'loop-guard');
+    expect(settingsEnv().OMC_LOOP_GUARD).toBe('off');
+    expect(stdout.join('\n')).toContain('Before it is saved: loop-guard to off.');
+    await run('enable', 'loop-guard');
     expect(settingsEnv().OMC_LOOP_GUARD).toBe('warn');
+  });
+
+  it('a repeated enable takes the mode from settings.json, not an older one from the shell', async () => {
+    writeFileSync(settings, JSON.stringify({ env: { OMC_LOOP_GUARD: 'warn' } }));
+    process.env.OMC_LOOP_GUARD = 'stop';
+    await run('enable', 'loop-guard');
+    expect(settingsEnv().OMC_LOOP_GUARD).toBe('warn');
+  });
+
+  it('a repeated enable of a feature with an adapter, whose switch has no modes, is not refused', async () => {
+    await run('enable', 'guard-set');
+    expect(exitCodeNow()).toBe(0);
+    await run('enable', 'guard-set');
+    expect(exitCodeNow()).toBe(0);
   });
 
   it('list says what the default gives for a feature that is not set', async () => {

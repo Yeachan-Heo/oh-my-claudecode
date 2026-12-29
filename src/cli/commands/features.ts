@@ -612,16 +612,25 @@ interface FeatureChangeOptions {
   force?: boolean;
 }
 
+/**
+ * The mode that the user's settings.json already holds for a switch, so that a repeated enable does not turn a stricter mode into the
+ * first one. A mode from the shell or a project file is not taken: it can be older than the file, and the write is for every project.
+ */
+function savedModeOf(view: SwitchView, sw: Switch | undefined): string | undefined {
+  const saved = savedValueOf(variableOfSwitch(sw));
+  return view.modes?.find((mode) => mode.value === saved)?.value;
+}
+
 async function switchFeature(id: string, to: Change['to'], options: FeatureChangeOptions): Promise<void> {
   const model = loadModel();
   if (model === undefined) return;
   const view = featureOf(model, id);
   if (view === undefined || !modeKnown(view, id, options.mode)) return;
-  // A feature that is on keeps its mode, so a repeated enable does not turn a stricter mode into the first one.
-  const mode = options.mode ?? (view.state === 'on' && view.source !== 'default' ? view.mode : undefined);
+  const sw = REGISTRY.features.find((candidate) => candidate.id === id)?.switch;
+  const mode = options.mode ?? (to === 'on' ? savedModeOf(view, sw) : undefined);
   await change({
     label: id,
-    sw: REGISTRY.features.find((candidate) => candidate.id === id)?.switch,
+    sw,
     target: { feature: id },
     view,
     appliesAfter: view.appliesAfter,
