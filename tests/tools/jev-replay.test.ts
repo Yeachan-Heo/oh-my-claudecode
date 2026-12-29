@@ -859,6 +859,9 @@ describe('jev_replay.mjs helpers', () => {
   it('decides a noul answer by the probability of yes, and compares choices and scores', () => {
     expect(decisionOf({ type: 'noul', noul: 0.5 })).toBe('yes');
     expect(decisionOf({ type: 'noul', noul: 0.49 })).toBe('no');
+    // loop-continuation reads 0.33 or more as yes (its own threshold); other points keep 0.5.
+    expect(decisionOf({ type: 'noul', noul: 0.4 }, undefined, 'loop-continuation')).toBe('yes');
+    expect(decisionOf({ type: 'noul', noul: 0.4 }, undefined, 'learner-extraction')).toBe('no');
     expect(decisionOf({ type: 'noul', noul: true })).toBe('yes');
     expect(decisionOf({ type: 'noul' })).toBeNull();
     expect(decisionOf({ type: 'choice', choice: 'opus' })).toBe('choice:opus');

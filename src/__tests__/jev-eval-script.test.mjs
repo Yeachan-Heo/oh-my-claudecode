@@ -64,6 +64,9 @@ describe('comparePair commensurability', () => {
     expect(comparePair(true, { type: 'noul', noul: 0.92 })).toBe(true);
     expect(comparePair(true, { type: 'noul', noul: 0.5 })).toBe(true);
     expect(comparePair(true, { type: 'noul', noul: 0.08 })).toBe(false);
+    // loop-continuation reads 0.33 or more as yes (its own threshold); other points keep 0.5.
+    expect(comparePair(true, { type: 'noul', noul: 0.4 }, 'loop-continuation')).toBe(true);
+    expect(comparePair(true, { type: 'noul', noul: 0.4 }, 'learner-extraction')).toBe(false);
     expect(comparePair(false, { type: 'noul', noul: 0.08 })).toBe(true);
     expect(comparePair(false, { type: 'noul', noul: Number.NaN })).toBeNull();
     expect(comparePair(false, { type: 'noul' })).toBeNull();
