@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 // @ts-expect-error the script module has no type declarations
-import { commandLabels, deliveryTargets, destructiveCommandTargets, parsedDeliveryStages } from '../../scripts/git-guardrails.mjs';
+import { commandLabels, deliveryTargets, destructiveCommandTargets, guardrailsVerdict, parsedDeliveryStages } from '../../scripts/git-guardrails.mjs';
 
 const REPO_ROOT = resolve(__dirname, '..', '..');
 const GUARD = resolve(REPO_ROOT, 'scripts', 'git-guardrails.mjs');
@@ -209,9 +209,10 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
   it.each([
     ['U+0085 (next line)', '\u0085'],
     ['U+001C (file separator)', '\u001c'],
-    ['a space', ' '],
-  ])('sees a function defined with %s that sources a here-document of an EXIT action', (_name, space) => {
-    const command = `export X=status\nfunction${space}f { . /dev/stdin; }\ntrap 'f <<E\nX=reset\nE\n' EXIT\ngit --config-env=alias.x=X x`;
+    ['U+001F (unit separator)', '\u001f'],
+    ['U+FEFF (byte order mark)', '\ufeff'],
+  ])('sees a function defined with %s that sources a here-document of an EXIT action', (_name, separator) => {
+    const command = `export X=status\nfunction${separator}f { . /dev/stdin; }\ntrap 'f <<E\nX=reset\nE\n' EXIT\ngit --config-env=alias.x=X x`;
     expect(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label)).toContain('git alias to inspect');
   });
 
@@ -475,6 +476,37 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
         clock.mockRestore();
       }
     });
+
+    // Runs the verdict with the clock past the limit only inside a branch check (git branch -f), where a reading that has found targets is cut short.
+    const verdictAtBranchCheck = async (command: string, cwd: string, env: Record<string, string | undefined>) => {
+      const saved = Object.keys(env).map((key) => [key, process.env[key]] as const);
+      const real = Date.now;
+      for (const [key, value] of Object.entries(env)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      Date.now = () => (new Error().stack?.includes('branchMayExist') ? real() + 1e9 : real());
+      try {
+        return await guardrailsVerdict({ tool_name: 'Bash', tool_input: { command }, cwd });
+      } finally {
+        Date.now = real;
+        for (const [key, value] of saved) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    };
+
+    it('keeps the targets read before a branch check runs past the limit', async () => {
+      // The reset is read before the check of git branch -f. Its snapshot is still taken, and a guard that is on still refuses with the limit's label.
+      const other = dirtyRepo();
+      const cwd = mkdtempSync(join(root, 'cwd-'));
+      const command = `git -C ${other} reset --hard; git -C ${other} branch -f b`;
+      const noted = await verdictAtBranchCheck(command, cwd, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' });
+      expect(noted?.note).toContain(`${other}/.git/omc-preserve/`);
+      const refused = await verdictAtBranchCheck(command, cwd, { OMC_GIT_GUARDRAILS: '1', OMC_PRESERVE_DIRTY: undefined });
+      expect(refused?.deny).toContain(slow);
+    }, 30_000);
   });
 
   it('never hides a discard label the same line gives without the trap', () => {
