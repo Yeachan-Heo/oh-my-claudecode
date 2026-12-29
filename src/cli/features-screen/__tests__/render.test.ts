@@ -7,7 +7,7 @@ import type { BundleEntry, Catalog, FeatureView, PanelModel } from '../../../fea
 import { stringWidth, stripAnsi } from '../../../utils/string-width.js';
 import { render, type Size } from '../render.js';
 import { aboutOf, bundleRows, homeRows, isSelectableBundle, isSelectableHome } from '../rows.js';
-import { initialState, update, type KeyName, type ScreenState, type View } from '../state.js';
+import { initialState, listItems, update, type KeyName, type ScreenState, type View } from '../state.js';
 import { fixtureCatalog, fixtureModel } from './bundle-fixture.js';
 
 // How the bundles look: the columns, the description of the row under the cursor, the sizes, and the order of the confirmation.
@@ -225,6 +225,20 @@ describe('features screen: the description of the row', () => {
     expect(aboutOf(screen.state)?.title).toBe('Auto merge');
   });
 
+  it('a need that a waiting switch meets is no "Needs first" in the description of "On now"', () => {
+    const text = 'Turn on route dc first.';
+    const [model, catalog] = changed({ 'chat-ledger': { state: 'on', source: 'settings', missing: [], gaps: [{ kind: 'switch', text, anyOf: ['route-dc'] }] } });
+    const screen = new Screen(model, catalog).at('chat').press('enter').on('route-dc').press(' ', 'escape', 'escape', 'home', 'enter');
+    expect(screen.state.view).toMatchObject({ name: 'list', scope: { kind: 'on' } });
+    const index = listItems(screen.state, screen.state.view as Extract<View, { name: 'list' }>).findIndex(
+      (item) => item.kind === 'feature' && item.feature.id === 'chat-ledger',
+    );
+    expect(index).toBeGreaterThanOrEqual(0);
+    screen.press(...Array.from({ length: index }, () => 'down'));
+    expect(aboutOf(screen.state)?.title).toBe('Chat ledger');
+    expect(aboutOf(screen.state)?.note).toBeUndefined();
+  });
+
   it('shows real descriptions, not the summaries, with their effects', () => {
     const home = join(tmpdir(), 'omc-features-screen-no-such-home');
     const model = loadBundlePanelWith({ ...defaultDeps(), env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude') }, home, cwd: home });
@@ -235,6 +249,17 @@ describe('features screen: the description of the row', () => {
     screen.press('enter').on('notify-compaction');
     expect(flat(screen.text())).toContain(features['notify-compaction']?.does.slice(0, 40));
     expect(screen.text()).toContain('Turning it on: sends data');
+  });
+});
+
+describe('features screen: a long title in a search', () => {
+  it('is cut to its column, and the bundle that lists the feature stays on the row', () => {
+    const [model, catalog] = changed({ 'chat-ledger': { title: 'A very long title for a feature that goes on and on and on past the column '.repeat(2) } });
+    const screen = new Screen(model, catalog).press('/', 'chat-ledger', 'enter');
+    const row = screen.row('A very long title');
+    expect(row).toContain('…');
+    expect(row).toContain('Chat notifications');
+    expect(stringWidth(row)).toBeLessThan(NORMAL.columns);
   });
 });
 

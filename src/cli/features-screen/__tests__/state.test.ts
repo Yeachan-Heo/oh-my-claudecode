@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   EFFECT_KINDS,
@@ -10,13 +12,17 @@ import {
   type SettingView,
   type SwitchView,
 } from '../../../features/feature-panel/types.js';
+import type { PlanLeft } from '../../../features/feature-panel/bundle-plan.js';
+import { defaultDeps, loadPanelWith } from '../../../features/feature-panel/panel.js';
 import { stringWidth, stripAnsi } from '../../../utils/string-width.js';
 import { closingLines, plainLines, render, type Size } from '../render.js';
-import { bundleRows, homeRows, isSelectableBundle, selectableAt, type HomeRow } from '../rows.js';
+import { aboutOf, bundleRows, homeRows, isSelectableBundle, selectableAt, type HomeRow } from '../rows.js';
 import {
+  controlsOf,
   exitCodeOf,
   featuresIn,
   initialState,
+  leftLine,
   listItems,
   openConditions,
   PROTECTION_HINT,
@@ -24,7 +30,9 @@ import {
   update,
   withPending,
   type Command,
+  type Control,
   type KeyName,
+  type PendingChange,
   type ScreenEvent,
   type ScreenState,
 } from '../state.js';
@@ -1253,7 +1261,7 @@ describe('features screen: a bundle and the save', () => {
     const driver = cursorToBundle(new Driver(both, NORMAL, BUNDLE_CATALOG), 'checks-all').press(' ', 'down', 'enter');
     expect(viewName(driver)).toBe('menu');
     expect(driver.state.view).toMatchObject({ title: 'Nothing to turn off here' });
-    expect(flat(driver.text())).toContain(`Gen guard: kept: turning it off removes protection ${PROTECTION_HINT}`);
+    expect(flat(driver.text())).toContain(`Gen guard: kept: turning it off removes protection. ${PROTECTION_HINT}`);
   });
 
   it('turning a bundle off keeps a protecting part, says how to turn it off, and that takes its own confirmation', () => {
@@ -1263,7 +1271,7 @@ describe('features screen: a bundle and the save', () => {
     });
     const off = cursorToBundle(new Driver(protecting, NORMAL, BUNDLE_CATALOG), 'checks-all').press(' ', 'down', 'enter');
     expect(off.state.message).toBe('1 change waiting for Refuse risky file edits. s saves them.');
-    expect(flat(off.press('s').wholeText())).toContain(`Gen guard: kept: turning it off removes protection ${PROTECTION_HINT}`);
+    expect(flat(off.press('s').wholeText())).toContain(`Gen guard: kept: turning it off removes protection. ${PROTECTION_HINT}`);
     const own = cursorToBundle(new Driver(protecting, NORMAL, BUNDLE_CATALOG), 'checks-all').press('enter', 'down', 'down', ' ', 's');
     expect(pendingKeys(own)).toEqual(['feature:gen-guard']);
     expect(own.wholeText()).toContain('! Removes protection');
@@ -1470,5 +1478,143 @@ describe('features screen: the rest of the keys inside a bundle', () => {
     expect((driver.state.view as { id: string }).id).toBe('chat-core');
     driver.press('escape');
     expect(viewName(driver)).toBe('bundle');
+  });
+});
+
+describe('features screen: a bundle that is on only by hand, and not saved yet', () => {
+  it('says so, and offers what fits, when "a" is pressed after the parts were switched by hand', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press('enter', 'down', ' ', 'down', ' ', 'down', ' ', 'a');
+    expect(viewName(driver)).toBe('menu');
+    const text = flat(driver.text());
+    expect(text).toContain('Set by hand and not saved yet; s saves it.');
+    expect(text).not.toContain('This bundle is on.');
+    expect(text).toContain('Turn the bundle off');
+    expect(text).not.toContain('Turn on the rest');
+    expect(pendingKeys(driver)).toEqual(['feature:content-rules', 'feature:gen-guard', 'feature:sec-patterns']);
+  });
+
+  it('still says the bundle is on when the files hold it on, and offers the rest', () => {
+    const driver = cursorToBundle(bundleDriver(), 'solo-one', 'area').press(' ');
+    expect(flat(driver.text())).toContain('This bundle is on.');
+    expect(driver.text()).toContain('Turn on the rest');
+  });
+});
+
+describe('features screen: the line of a plan that leaves a switch on', () => {
+  const left: PlanLeft = { id: 'recall', title: 'Recall notes', role: 'core', text: 'you left it out' };
+
+  it('names the protection only when the plan turns the bundle off', () => {
+    expect(leftLine(sample(), left, 'off')).toBe(`Recall notes: you left it out. ${PROTECTION_HINT}`);
+    expect(leftLine(sample(), left, 'on')).toBe('Recall notes: you left it out');
+  });
+
+  it('puts a full stop before the hint, and does not add a second one to a sentence that has one', () => {
+    expect(leftLine(sample(), { ...left, text: 'Left off: a check is missing.' }, 'off')).toBe(`Recall notes: Left off: a check is missing. ${PROTECTION_HINT}`);
+    expect(leftLine(sample(), { ...left, text: 'you left it out.' }, 'off')).toBe(`Recall notes: you left it out. ${PROTECTION_HINT}`);
+  });
+});
+
+describe('features screen: the cursor after a question over a bundle', () => {
+  const rowUnderCursor = (driver: Driver) => {
+    const rows = bundleRows(driver.state);
+    return rows[selectableAt(rows, (driver.state.view as { cursor: number }).cursor, isSelectableBundle)];
+  };
+
+  it('is on the row it was on when the question of a route opened, when the answer adds a row above the "more" row', () => {
+    const driver = cursorToBundle(bundleDriver(), 'multi', 'area').press('enter', 'down', 'down', 'down', 'down', 'a', 'down', 'down', 'down', 'down', ' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:way-5']);
+    expect(rowUnderCursor(driver)).toMatchObject({ kind: 'more', choice: 'ways' });
+  });
+
+  it('is on the same row after the question is left with Esc', () => {
+    const driver = cursorToBundle(bundleDriver(), 'multi', 'area').press('enter', 'down', 'down', 'down', 'down', 'a', 'escape');
+    expect(viewName(driver)).toBe('bundle');
+    expect(rowUnderCursor(driver)).toMatchObject({ kind: 'more', choice: 'ways' });
+  });
+});
+
+describe('features screen: a route that a bundle took over a change made by hand', () => {
+  it('gets its change by hand back when the bundle is taken back', () => {
+    const driver = new Driver(routeDcOn(), NORMAL, BUNDLE_CATALOG);
+    driver.find('route-dc').press(' ', 'escape');
+    cursorToBundle(driver, 'chat').press(' ', ' ', 'enter');
+    expect(driver.state.pending.get('feature:route-dc')).toMatchObject({ to: 'on', bundle: 'chat' });
+    cursorToBundle(driver, 'chat').press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:route-dc']);
+    expect(driver.state.pending.get('feature:route-dc')).toMatchObject({ to: 'off' });
+    expect(driver.state.pending.get('feature:route-dc')?.bundle).toBeUndefined();
+  });
+});
+
+describe('features screen: the question about money for a switch that a change by hand keeps', () => {
+  // Paid summaries without its add-on: the one part left is the one that a change by hand keeps.
+  const noAddon: Catalog = { ...BUNDLE_CATALOG, bundles: BUNDLE_CATALOG.bundles.map((bundle) => (bundle.id === 'paid' ? { ...bundle, addons: [] } : bundle)) };
+
+  it('is not asked about a core part that was set on in the files and is kept off by hand', () => {
+    const driver = new Driver(patchedModel({ 'paid-core': { state: 'on', source: 'settings' } }), NORMAL, noAddon).find('paid-core').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:paid-core']);
+    cursorToBundle(driver, 'paid').press(' ');
+    expect(driver.text()).not.toContain('Costs money in');
+    expect(driver.state.message).toBe('Nothing more to change for Paid summaries. Paid core stays as you set it by hand.');
+    expect(pendingKeys(driver)).toEqual(['feature:paid-core']);
+  });
+
+  it('is still asked about the money of a part that the bundle will save', () => {
+    const driver = cursorToBundle(new Driver(fixtureModel(), NORMAL, BUNDLE_CATALOG), 'paid').press(' ');
+    expect(driver.text()).toContain('Costs money in Paid summaries?');
+    expect(flat(driver.text())).toContain('Paid core: Each call is billed.');
+  });
+});
+
+describe('features screen: what a waiting switch meets', () => {
+  const waiting = (feature: FeatureView, to: 'on' | 'off' = 'on'): ReadonlyMap<string, PendingChange> =>
+    new Map([[`feature:${feature.id}`, { control: controlsOf(feature)[0] as Control, to, force: false }]]);
+  const withChannel = (channel: Partial<FeatureView>): PanelModel =>
+    sample({ features: sample().features.map((feature) => (feature.id === 'channel' ? { ...feature, ...channel } : feature)) });
+  const gapsOfEmail = (model: PanelModel, pending: ReadonlyMap<string, PendingChange>): number =>
+    withPending(model, pending).features.find((feature) => feature.id === 'email')?.gaps.length ?? -1;
+  // A model whose `gapsAfter` reads the planned changes: the need of email is met only when channel is planned on.
+  const planning = (channel: Partial<FeatureView>): PanelModel => ({
+    ...withChannel(channel),
+    gapsAfter: (feature, changes) =>
+      feature === 'email' && !changes.some((change) => change.id === 'channel' && change.to === 'on') ? [switchGap('Turn on channel first.', 'channel')] : [],
+  });
+
+  it('a switch that waits meets the need of another feature', () => {
+    expect(gapsOfEmail(sample(), waiting(CHANNEL))).toBe(0);
+  });
+
+  it('a switch that another place holds does not meet it while its own change waits', () => {
+    expect(gapsOfEmail(withChannel({ held: 'A project settings file sets this too, and it wins over what is saved here.' }), waiting(CHANNEL))).toBe(1);
+  });
+
+  it('a planned value that another place holds does not take the need of a switch away, when the planned values are read', () => {
+    expect(gapsOfEmail(planning({}), waiting(CHANNEL))).toBe(0);
+    expect(gapsOfEmail(planning({ held: 'A project settings file sets this too, and it wins over what is saved here.' }), waiting(CHANNEL))).toBe(1);
+  });
+
+  it('a switch that another place holds on still meets it, as it did before', () => {
+    expect(gapsOfEmail(withChannel({ state: 'on', source: 'project', held: 'A project settings file sets this too.' }), waiting(WATCH, 'off'))).toBe(0);
+  });
+});
+
+describe('features screen: a need that the planned values decide, in the real panel', () => {
+  const LIMIT = 'Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.';
+  const home = join(tmpdir(), 'omc-features-screen-budget-no-such-home');
+  const panelWith = (env: Record<string, string>): PanelModel =>
+    loadPanelWith({ ...defaultDeps(), env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...env }, home, cwd: home });
+
+  it('turning on "Stop a run at its budget" without a limit shows the missing limit, in the description and in the confirmation', () => {
+    const driver = new Driver(panelWith({}), NORMAL).find('budget-enforce').press(' ', 'enter');
+    expect(driver.state.pending.get('feature:budget-enforce')?.to).toBe('on');
+    expect(aboutOf(driver.state)?.note).toContain(LIMIT);
+    expect(flat(driver.press('s').wholeText())).toContain(LIMIT);
+  });
+
+  it('with a limit in the shell, turning it on shows no missing limit', () => {
+    const driver = new Driver(panelWith({ OMC_RUN_BUDGET_USD: '5' }), NORMAL).find('budget-enforce').press(' ', 'enter');
+    expect(driver.state.pending.get('feature:budget-enforce')?.to).toBe('on');
+    expect(aboutOf(driver.state)?.note ?? '').not.toContain(LIMIT);
+    expect(flat(driver.press('s').wholeText())).not.toContain(LIMIT);
   });
 });

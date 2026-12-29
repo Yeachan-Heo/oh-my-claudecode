@@ -559,7 +559,7 @@ function featuresBody(state: ScreenState, view: Extract<View, { name: 'list' }>,
     if (view.scope.kind === 'group' || room < WHERE_WIDTH) return [...row, titleSpan(feature.title, selected)];
     // In a search the column says where the feature lives: the bundle that lists it, or 'single feature'.
     const where = view.scope.kind === 'search' ? (homes.get(feature.id) ?? 'single feature') : (groupTitle.get(feature.group) ?? '');
-    return [...row, titleSpan(padToWidth(feature.title, titleWidth + 2), selected), [truncateToWidth(where, room, '…'), 'dim']];
+    return [...row, titleSpan(padToWidth(truncateToWidth(feature.title, titleWidth, '…'), titleWidth + 2), selected), [truncateToWidth(where, room, '…'), 'dim']];
   });
   return listBody(rows, view.cursor, height, `${view.cursor + 1} of ${items.length}`);
 }
@@ -891,7 +891,7 @@ function planSections(page: Page, state: ScreenState, changed: ReadonlySet<strin
     'Left as they are',
     plans.flatMap((plan) => [
       ...(removed ? plan.rows.filter((row) => !isChanged(row.id)).map((row) => `${row.title}: you left it out`) : []),
-      ...plan.left.filter((item) => !isChanged(item.id)).map((item) => leftLine(state.model, item)),
+      ...plan.left.filter((item) => !isChanged(item.id)).map((item) => leftLine(state.model, item, plan.to)),
     ]),
     'dim',
   );

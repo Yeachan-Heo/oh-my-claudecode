@@ -14,7 +14,6 @@ import type {
   Effect,
   EffectKind,
   FeatureView,
-  Gap,
   GroupId,
   OptionalTexts,
   PanelModel,
@@ -715,7 +714,9 @@ export function aboutOf(state: ScreenState): About | undefined {
       const item = listItems(state, view)[view.cursor];
       if (item === undefined) return undefined;
       if (item.kind === 'bundle') return aboutOfBundle(state, item.id);
-      const [control] = controlsOf(item.feature);
+      // The feature as it reads with the waiting changes: a need that a waiting switch meets is no gap.
+      const now = featureById(boardOf(state).now, item.feature.id);
+      const [control] = now === undefined ? [] : controlsOf(now);
       if (control === undefined) return undefined;
       const place = placeOf(catalog, item.feature.id);
       const note = memberNote(boardOf(state).now, control, place?.member);

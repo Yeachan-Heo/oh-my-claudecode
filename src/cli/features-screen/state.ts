@@ -28,6 +28,7 @@ import type {
   GroupId,
   Mode,
   PanelModel,
+  PlannedChange,
   Source,
   SwitchView,
 } from '../../features/feature-panel/types.js';
@@ -43,11 +44,13 @@ import {
   limitedKeysOf,
   pickRows,
   rowKey,
+  savedViewOf,
   searchRows,
   sectionStarts,
   selectableAt,
   selectableCount,
   waitingOf,
+  type BundleRow,
   type SearchRow,
 } from './rows.js';
 
@@ -71,6 +74,8 @@ export interface PendingChange {
   force: boolean;
   /** The bundle whose plan added this change. Space on the bundle takes it back; changes made by hand have none. */
   bundle?: string;
+  /** The change made by hand that this bundle change took the place of: taking the bundle back puts it back. */
+  replaced?: PendingChange;
 }
 
 /** The answers that a bundle plan has had so far. `to` is the direction; `leave` drops the part or add-on from the plan. */
@@ -123,7 +128,7 @@ interface Reading {
 export type View =
   | { name: 'groups'; cursor: number; top: number }
   | { name: 'list'; scope: Scope; typing: boolean; cursor: number }
-  | { name: 'bundle'; id: string; cursor: number; top: number; expanded: string[] }
+  | { name: 'bundle'; id: string; cursor: number; top: number; expanded: string[]; at?: string }
   | ({ name: 'bundle-details'; id: string } & Reading)
   | ({ name: 'pick'; bundle: string; question: PlanQuestion; answers: Answers; picked: string[]; cursor: number; query: string; typing: boolean } & Reading)
   | ({ name: 'details'; id: string } & Reading)
@@ -444,7 +449,7 @@ export function openConditions(state: ScreenState, change: PendingChange): OpenC
   if (control.isOption && !feature.offeredByHand && stateAfterSave(state, feature) === 'off') {
     open.push({ text: `${feature.title} is off, and this setting does nothing without it.`, warning: true });
   }
-  for (const gap of feature.gaps) {
+  for (const gap of gapsAfterSave(state.model, plannedOf(state.model, state.pending), feature)) {
     const met = (gap.anyOf ?? []).map((id) => metBySave(state, id)).find((title) => title !== undefined);
     const text = gapText(state.model, gap);
     open.push(met === undefined ? { text } : { text, metBy: met });
@@ -465,6 +470,27 @@ function metBySave(state: ScreenState, id: string): string | undefined {
   return on ? control.feature.title : undefined;
 }
 
+/**
+ * The waiting changes as `gapsAfter` reads them. A switch that another place holds (`held`) is left out: that place decides its state,
+ * so its waiting change gives no value that a need reads.
+ */
+export function plannedOf(model: PanelModel, pending: ReadonlyMap<string, PendingChange>): PlannedChange[] {
+  const planned: PlannedChange[] = [];
+  for (const [key, change] of pending) {
+    // A key is `feature:<id>` for a feature, and `option:<name>` for a setting: the switch id that a PlannedChange names.
+    const id = key.startsWith('feature:') ? key.slice('feature:'.length) : key;
+    // The held state comes from the model, the files and the shell as the panel reads them.
+    if (controlOfSwitch(model, id)?.view.held !== undefined) continue;
+    planned.push({ id, to: change.to, ...(change.mode === undefined ? {} : { mode: change.mode }) });
+  }
+  return planned;
+}
+
+/** The gaps of a feature once the planned changes are saved. A model without `gapsAfter` keeps the gaps it holds. */
+export function gapsAfterSave(model: PanelModel, planned: readonly PlannedChange[], feature: FeatureView): Gap[] {
+  return model.gapsAfter === undefined ? feature.gaps : model.gapsAfter(feature.id, planned);
+}
+
 /** The state with every waiting change applied: what a bundle plan and the lists read. Nothing is written. */
 export function withPending(model: PanelModel, pending: ReadonlyMap<string, PendingChange>): PanelModel {
   if (pending.size === 0) return model;
@@ -473,27 +499,30 @@ export function withPending(model: PanelModel, pending: ReadonlyMap<string, Pend
     const mode = to === 'on' ? change.mode ?? view.mode : undefined;
     return { ...view, state: to, mode, ...(change.to === 'reset' ? { source: 'default' as const } : {}) };
   };
+  // A need that a switch meets is met once that switch is on, also when the switch only waits: the gap goes, in the lists and the bundles alike.
+  // A switch that another place holds (`held`) keeps the state of the files until the save, so its waiting change meets no need.
+  const met = new Set<string>();
+  const meet = (id: string, saved: SwitchView, after: SwitchView, waits: boolean): void => {
+    if ((waits && saved.held !== undefined ? saved : after).state === 'on') met.add(id);
+  };
   const withSwitches = model.features.map((feature) => {
     let next = feature;
     const own = pending.get(`feature:${feature.id}`);
     if (own !== undefined) next = { ...next, ...applied(feature, own) };
+    meet(feature.id, feature, next, own !== undefined);
     const options = feature.settings.map((setting) => {
       const change = pending.get(`option:${setting.name}`);
-      if (change === undefined || setting.control === undefined) return setting;
-      return { ...setting, control: applied(setting.control, change) };
+      if (setting.control === undefined) return setting;
+      meet(`option:${setting.name}`, setting.control, change === undefined ? setting.control : applied(setting.control, change), change !== undefined);
+      return change === undefined ? setting : { ...setting, control: applied(setting.control, change) };
     });
     return { ...next, settings: options };
   });
-  // A need that a switch meets is met once that switch is on, also when the switch only waits: the gap goes, in the lists and the bundles alike.
-  const onNow = (id: string): boolean => {
-    if (id.startsWith('option:')) {
-      const name = id.slice('option:'.length);
-      return withSwitches.some((feature) => feature.settings.some((setting) => setting.name === name && setting.control?.state === 'on'));
-    }
-    return withSwitches.find((feature) => feature.id === id)?.state === 'on';
-  };
+  const onNow = (id: string): boolean => met.has(id);
+  const planned = plannedOf(model, pending);
   const features = withSwitches.map((feature) => {
-    const gaps = feature.gaps.filter((gap) => !(gap.kind === 'switch' && (gap.anyOf ?? []).some(onNow)));
+    // The needs are read with the planned values, so a need that a waiting value fills is no gap, and one that is still open stays.
+    const gaps = gapsAfterSave(model, planned, feature).filter((gap) => !(gap.kind === 'switch' && (gap.anyOf ?? []).some(onNow)));
     return { ...feature, gaps, missing: gaps.map((gap) => gap.text) };
   });
   return { ...model, features };
@@ -557,14 +586,33 @@ function say(state: ScreenState, message: string): ScreenState {
 }
 
 function open(state: ScreenState, view: View): ScreenState {
-  return { ...state, view, back: [...state.back, state.view] };
+  return { ...state, view, back: [...state.back, rowKept(state)] };
+}
+
+/** A bundle view that a question opens over keeps the row its cursor is on, so the answer can put the cursor back on it. */
+function rowKept(state: ScreenState): View {
+  const { view } = state;
+  if (view.name !== 'bundle') return view;
+  const key = rowKeyAt(bundleRowsOf(state, view.id, view.expanded), view.cursor);
+  return key === undefined ? view : { ...view, at: key };
+}
+
+/** The cursor on the row with this key, counted among the rows that take the cursor. A row that is gone leaves the cursor where it is. */
+function cursorOnRow(rows: readonly BundleRow[], key: string, fallback: number): number {
+  const at = rows.findIndex((row) => rowKey(row) === key);
+  return at < 0 ? fallback : rows.slice(0, at).filter(isSelectableBundle).length;
 }
 
 function goBack(state: ScreenState): ScreenState {
   const previous = state.back.at(-1);
   if (previous === undefined) return say(state, 'This is the first view. q quits.');
   // A confirmation is read again from its first line: the changes it lists may have changed since it was left.
-  const view = previous.name === 'confirm' ? { ...previous, read: false, scroll: 0 } : previous;
+  const read = previous.name === 'confirm' ? { ...previous, read: false, scroll: 0 } : previous;
+  // A bundle view comes back on the row its question opened on.
+  const view =
+    read.name === 'bundle' && read.at !== undefined
+      ? { ...read, cursor: cursorOnRow(bundleRowsOf(state, read.id, read.expanded), read.at, read.cursor) }
+      : read;
   // The results of a save are shown until they are closed; then their plans are forgotten.
   const plans = state.view.name === 'results' ? new Map<string, BundlePlan>() : state.plans;
   return { ...state, view, back: state.back.slice(0, -1), plans };
@@ -1062,7 +1110,18 @@ function flow(state: ScreenState, id: string, answers: Answers): Step {
       }),
     };
   }
-  const asked = plan.consent.find((consent) => answers.consent[consent.kind] === undefined);
+  // A change made by hand that waits stays by hand, also when the plan names the switch: it is not added, and the message says so.
+  // The exception is a route that the question picked: the pick is the newer decision, so it takes the place of the hand change.
+  const keptByHand = (key: string): boolean => {
+    const waiting = state.pending.get(key);
+    return waiting !== undefined && waiting.bundle === undefined && !(key.startsWith('feature:') && answers.picks.includes(key.slice('feature:'.length)));
+  };
+  // What stays by hand is not saved by this bundle, so the question about its money or protection is not asked for it.
+  const consents = plan.consent.flatMap((consent) => {
+    const items = consent.items.filter((item) => !keptByHand(item.id.startsWith('option:') ? item.id : `feature:${item.id}`));
+    return items.length === 0 ? [] : [{ ...consent, items }];
+  });
+  const asked = consents.find((consent) => answers.consent[consent.kind] === undefined);
   if (asked !== undefined) return { state: consentMenu(state, id, answers, asked) };
   if (plan.status === 'nothing') return { state: nothingToDo(state, plan) };
   const pending = new Map(state.pending);
@@ -1071,19 +1130,20 @@ function flow(state: ScreenState, id: string, answers: Answers): Step {
   for (const change of plan.changes) {
     const control = controlOfTarget(state.model, change.target);
     if (control === undefined) continue;
-    // A change made by hand that waits stays by hand, also when the plan names the switch: it is not added, and the message says so.
-    // The exception is a route that the question picked: the pick is the newer decision, so it takes the place of the hand change.
-    const picked = 'feature' in change.target && answers.picks.includes(change.target.feature);
-    if (state.pending.get(control.key)?.bundle === undefined && state.pending.has(control.key) && !picked) {
+    if (keptByHand(control.key)) {
       kept.push(control.title);
       continue;
     }
+    // The change made by hand that this one takes the place of is kept, so that taking the bundle back puts it back.
+    const earlier = state.pending.get(control.key);
+    const replaced = earlier === undefined ? undefined : earlier.bundle === undefined ? earlier : earlier.replaced;
     pending.set(control.key, {
       control,
       to: change.to,
       ...(change.mode === undefined ? {} : { mode: change.mode }),
       force: change.force === true,
       bundle: id,
+      ...(replaced === undefined ? {} : { replaced }),
     });
     added += 1;
   }
@@ -1099,16 +1159,22 @@ function flow(state: ScreenState, id: string, answers: Answers): Step {
 /** Added to the line of a switch that a plan leaves on, when turning it off would remove protection: the way to turn it off anyway. */
 export const PROTECTION_HINT = 'Space on its row turns it off; the confirmation asks about the protection again.';
 
-export function leftLine(model: PanelModel, item: PlanLeft): string {
+export function leftLine(model: PanelModel, item: PlanLeft, to: 'on' | 'off'): string {
   const feature = featureById(model, item.id);
   const protects =
-    feature !== undefined && feature.state === 'on' && feature.effects.some((effect) => effect.when === 'off' && effect.kind === 'removes-protection');
-  return `${item.title}: ${item.text}${protects ? ` ${PROTECTION_HINT}` : ''}`;
+    to === 'off' &&
+    feature !== undefined &&
+    feature.state === 'on' &&
+    feature.effects.some((effect) => effect.when === 'off' && effect.kind === 'removes-protection');
+  if (!protects) return `${item.title}: ${item.text}`;
+  // The hint is a sentence of its own, so the text of the item gets its full stop first.
+  const sentence = /[.!?]$/.test(item.text) ? item.text : `${item.text}.`;
+  return `${item.title}: ${sentence} ${PROTECTION_HINT}`;
 }
 
 function nothingToDo(state: ScreenState, plan: BundlePlan): ScreenState {
   const message = plan.to === 'on' ? 'Nothing to turn on here.' : 'Nothing to turn off here.';
-  const reasons = [...plan.byHand.map((item) => `${item.title}: ${item.howTo}`), ...plan.left.map((item) => leftLine(state.model, item))];
+  const reasons = [...plan.byHand.map((item) => `${item.title}: ${item.howTo}`), ...plan.left.map((item) => leftLine(state.model, item, plan.to))];
   if (reasons.length === 0) return say(state, message);
   // The description of the bundle lists the steps by hand and what stays off.
   if (plan.to === 'on') return say(openBundleDetails(state, plan.bundle), message);
@@ -1165,16 +1231,33 @@ function bundleSpace(state: ScreenState, id: string): ScreenState {
   const view = board.views.get(id);
   if (bundle === undefined || view === undefined) return say(state, 'This bundle is not in the catalog.');
   if (waitingOf(state, id) !== undefined) {
-    const pending = new Map([...state.pending].filter(([, change]) => change.bundle !== id));
+    // A change that took the place of a change made by hand gives that change back.
+    const pending = new Map<string, PendingChange>();
+    for (const [key, change] of state.pending) {
+      if (change.bundle !== id) pending.set(key, change);
+      else if (change.replaced !== undefined) pending.set(key, change.replaced);
+    }
     const plans = new Map(state.plans);
     plans.delete(id);
     return say({ ...state, pending, plans }, `Took back the changes of ${bundle.title}. Changes made by hand stay.`);
   }
   if (view.state === 'hand') return openBundleDetails(state, id);
   if (view.state === 'on' || view.state === 'setup') {
+    // The words follow the files: a bundle that is on only through changes that wait is set by hand, and not saved yet.
+    const saved = savedViewOf(state, id)?.state;
+    if (saved !== 'on' && saved !== 'setup') {
+      return openMenu(state, {
+        title: bundle.title,
+        text: ['Set by hand and not saved yet; s saves it.'],
+        options: [
+          { label: 'Turn the bundle off', action: { kind: 'flow', bundle: id, answers: freshAnswers('off') } },
+          { label: 'Leave it as it is', action: { kind: 'close' } },
+        ],
+      });
+    }
     return openMenu(state, {
       title: bundle.title,
-      text: [view.state === 'on' ? 'This bundle is on.' : 'This bundle is on, but something it needs is not set up yet.'],
+      text: [saved === 'on' ? 'This bundle is on.' : 'This bundle is on, but something it needs is not set up yet.'],
       options: [
         { label: 'Turn on the rest', action: { kind: 'flow', bundle: id, answers: freshAnswers('on') } },
         { label: 'Turn the bundle off', action: { kind: 'flow', bundle: id, answers: freshAnswers('off') } },
@@ -1196,15 +1279,33 @@ function rowKeyAt(rows: ReturnType<typeof bundleRowsOf>, cursor: number): string
  * cursor goes back to the row it was on. A change moves the rows, not the cursor's place among them.
  */
 function settleBundle(state: ScreenState, id: string, key: string | undefined): ScreenState {
-  const { view } = state;
-  if (view.name !== 'bundle' || view.id !== id || key === undefined) return state;
   const bundle = state.catalog.bundles.find((candidate) => candidate.id === id);
-  if (bundle === undefined) return state;
+  if (bundle === undefined || key === undefined) return state;
+  const { view } = state;
+  if (view.name !== 'bundle' || view.id !== id) return keepRow(state, id, key);
   const expanded = [...new Set([...view.expanded, ...limitedKeysOf(bundle)])];
-  const rows = bundleRowsOf(state, id, expanded);
-  const at = rows.findIndex((row) => rowKey(row) === key);
-  const cursor = at < 0 ? view.cursor : rows.slice(0, at).filter(isSelectableBundle).length;
-  return { ...state, view: { ...view, expanded, cursor } };
+  return landOn({ ...state, view: { ...view, expanded } }, id, key);
+}
+
+/** The cursor of the bundle view on the row with this key; a question over the bundle view keeps the key for its answer. */
+function landOn(state: ScreenState, id: string, key: string): ScreenState {
+  const { view } = state;
+  if (view.name !== 'bundle' || view.id !== id) return keepRow(state, id, key);
+  return { ...state, view: { ...view, cursor: cursorOnRow(bundleRowsOf(state, id, view.expanded), key, view.cursor) } };
+}
+
+/** The question that is open over the bundle view keeps the row, so that its answer puts the cursor back on it. */
+function keepRow(state: ScreenState, id: string, key: string): ScreenState {
+  const last = state.back.at(-1);
+  if (last?.name !== 'bundle' || last.id !== id) return state;
+  return { ...state, back: [...state.back.slice(0, -1), { ...last, at: key }] };
+}
+
+/** The answer to a question over a bundle view: a change that it made moves the rows, so the cursor goes back to its row. */
+function resumed(step: Step, from: ScreenState): Step {
+  const { view } = from;
+  if (view.name !== 'bundle' || view.at === undefined || step.state.pending === from.pending) return step;
+  return { ...step, state: landOn(step.state, view.id, view.at) };
 }
 
 /** Space on a member inside a bundle: the same switch as on the feature list, with one more rule for a route of `one`. */
@@ -1260,7 +1361,8 @@ function onPick(state: ScreenState, view: Extract<View, { name: 'pick' }>, input
     if (view.picked.length === 0) {
       return { state: say(state, view.question.pick === 'one' ? 'Pick one first.' : 'Pick at least one first.') };
     }
-    return flow(goBack(state), view.bundle, { ...view.answers, picks: [...view.answers.picks, ...view.picked] });
+    const back = goBack(state);
+    return resumed(flow(back, view.bundle, { ...view.answers, picks: [...view.answers.picks, ...view.picked] }), back);
   }
   return { state };
 }
@@ -1298,6 +1400,11 @@ function onBundle(state: ScreenState, view: Extract<View, { name: 'bundle' }>, i
 
 function act(state: ScreenState, action: MenuAction): Step {
   const closed = goBack(state);
+  return resumed(answer(closed, action), closed);
+}
+
+/** What a menu option does, on the state that its menu has closed. */
+function answer(closed: ScreenState, action: MenuAction): Step {
   switch (action.kind) {
     case 'close':
       return { state: closed };
