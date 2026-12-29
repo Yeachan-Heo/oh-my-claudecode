@@ -979,8 +979,9 @@ const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent', 'proxy_
 const REVIEWER_COMMAND_TOOL_NAMES = new Set(['Bash', 'proxy_Bash']);
 /**
  * Cheap line filter before JSON.parse. Reviewer attribution needs a Task
- * tool_use, a codex command, the tool_result that answers one, or the message
- * that hands a subagent's report back; everything else in a multi-megabyte
+ * tool_use, a codex command, the tool_result that answers one, the message
+ * that hands a subagent's report back, or the task notification that completes
+ * a background run; everything else in a multi-megabyte
  * transcript is skipped without parsing.
  */
 const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt', '"handbackReportText"', '<task-notification>'];
@@ -992,8 +993,6 @@ const BACKGROUND_BASH_TASK_ID = /(?:Command running in background with ID: |move
 const BACKGROUND_BASH_OUTPUT_PATH = /Output is being written to: (.+?)(?:\. You will be notified|$)/m;
 const TASK_NOTIFICATION_ID = /<task-id>([^<\n]+)<\/task-id>/;
 const TASK_NOTIFICATION_STATUS = /<status>([^<\n]+)<\/status>/;
-/** Statuses that end a background run in its task notification. Only a completed run has its reply read. */
-const TASK_ENDED_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'killed', 'stopped']);
 
 /**
  * The task id and the output file of a background Bash run; null when either is missing. The tool result's fields come first,
@@ -1526,15 +1525,13 @@ function collectReviewerOutputs(
       const taskId = TASK_NOTIFICATION_ID.exec(notice)?.[1]?.trim();
       const status = TASK_NOTIFICATION_STATUS.exec(notice)?.[1]?.trim();
       const run = codexMode && taskId ? backgroundCodexRuns.get(taskId) : undefined;
-      if (taskId && run && TASK_ENDED_STATUSES.has(status ?? '')) {
-        // Every end closes the run. Only a completed run has a reply to read.
+      // Only a completed run has a reply to read. Other statuses leave nothing to read.
+      if (taskId && run && status === 'completed') {
         backgroundCodexRuns.delete(taskId);
-        if (status === 'completed') {
-          const output = readBackgroundOutput(run.outputPath);
-          const replies = output === null ? [] : readCodexRunReplies(output, artifacts, run.spawnedAt);
-          for (const reply of replies) {
-            outputs.push({ text: reply, spawnedAt: run.spawnedAt, key: taskId, codex: true });
-          }
+        const output = readBackgroundOutput(run.outputPath);
+        const replies = output === null ? [] : readCodexRunReplies(output, artifacts, run.spawnedAt);
+        for (const reply of replies) {
+          outputs.push({ text: reply, spawnedAt: run.spawnedAt, key: taskId, codex: true });
         }
       }
       continue;
