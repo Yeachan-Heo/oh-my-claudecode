@@ -30,7 +30,9 @@ const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash
 // The tools that run a program or another agent. The text of the call does not tell which files it changes or removes. A custom tool of the user
 // has a name of its own, so it is not here.
 const PROGRAM_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell', 'python_repl', 'research_exec', 'debug', 'acp_run', 'sandbox_run', 'sandbox_batch']);
-// The argument that names the directory a program tool runs in. The other tools run in the directory of the session.
+// These run in the directory of the shell, which a cd moves. The other program tools run in the process of the OMC tool server.
+const SHELL_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
+// The argument that names the directory a program tool runs in.
 const DIRECTORY_ARGUMENTS = new Map([['debug', 'cwd'], ['acp_run', 'cwd'], ['python_repl', 'projectDir']]);
 // The OMC tool server names its tools mcp__plugin_oh-my-claudecode_t__<name> in the plugin and mcp__t__<name> in an SDK session.
 const OMC_MCP_PREFIXES = [TOOLPRUNE_MCP_PREFIX, 'mcp__t__'];
@@ -228,21 +230,27 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
   });
 }
 
-/**
- * The directory a program tool runs in: the one the call names (DIRECTORY_ARGUMENTS), else the session's. A relative name starts where the tool
- * server runs, the project directory. A name that is no directory, or one that cannot be entered, counts as none: the tool fails, and the session's
- * work is saved as usual.
- */
-function programDirectory(tool, input, cwd) {
-  const named = input?.[DIRECTORY_ARGUMENTS.get(tool)];
-  if (typeof named !== 'string' || named === '') return cwd;
-  const directory = resolve(process.env.CLAUDE_PROJECT_DIR || cwd, named);
+function canEnter(directory) {
   try {
     accessSync(directory, constants.X_OK);
-    return statSync(directory).isDirectory() ? directory : cwd;
+    return statSync(directory).isDirectory();
   } catch {
-    return cwd;
+    return false;
   }
+}
+
+/**
+ * The directory a program tool runs in. A shell tool runs in `cwd`. The tool server runs in the project directory: its tools start there, or in the
+ * directory the call names (DIRECTORY_ARGUMENTS), relative to it. A name that is no directory, or one that cannot be entered, counts as none: the
+ * tool fails, and the work in the project is saved as usual. Without a usable project directory, `cwd` stands in for it.
+ */
+function programDirectory(tool, input, cwd) {
+  if (SHELL_TOOLS.has(tool)) return cwd;
+  const project = canEnter(process.env.CLAUDE_PROJECT_DIR) ? process.env.CLAUDE_PROJECT_DIR : cwd;
+  const named = input?.[DIRECTORY_ARGUMENTS.get(tool)];
+  if (typeof named !== 'string') return project;
+  const directory = resolve(project, named);
+  return canEnter(directory) ? directory : project;
 }
 
 /**

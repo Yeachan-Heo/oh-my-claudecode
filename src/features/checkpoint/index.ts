@@ -372,14 +372,22 @@ function shadowRepo(cwd: string, deadline?: number): Repo {
   if (!existsSync(join(gitDir, "HEAD"))) {
     mkdirSync(dirname(gitDir), { recursive: true });
     const outside = { ...plainRepo(worktree), deadline };
+    const make = (path: string): void => {
+      git(outside, ["init", "--bare", "-q", path]);
+      git(outside, ["--git-dir", path, "config", "core.bare", "false"]);
+      writeFileSync(join(path, "info", "exclude"), ".git/\nnode_modules/\n.omc/\n");
+    };
+    // Other sessions of the directory use the repository as soon as it is there, so it gets its name only when it is complete.
+    const made = mkdtempSync(`${gitDir}.`);
     try {
-      git(outside, ["init", "--bare", "-q", gitDir]);
-      git(outside, ["--git-dir", gitDir, "config", "core.bare", "false"]);
-      writeFileSync(join(gitDir, "info", "exclude"), ".git/\nnode_modules/\n.omc/\n");
+      make(made);
+      renameSync(made, gitDir);
     } catch (error) {
-      // Half-made, it would pass the test above from now on, without its exclude file.
-      rmSync(gitDir, { recursive: true, force: true });
-      throw error;
+      rmSync(made, { recursive: true, force: true });
+      if (!existsSync(gitDir)) throw error;
+      // With HEAD, another session was first and its repository is complete. Without, a killed `git init` left the directory: complete it there,
+      // because removing it could take the points of a session that does the same.
+      if (!existsSync(join(gitDir, "HEAD"))) make(gitDir);
     }
   }
   return {
