@@ -1,4 +1,5 @@
 import { chmodSync, readdirSync, rmSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 /**
@@ -9,6 +10,14 @@ import { join } from 'node:path';
 export function removeWithPushGuards(root: string): void {
   makeDirsWritable(root);
   rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+/**
+ * Async teardown for a test root that background writes may still reach: rm retries let those writes finish between attempts.
+ */
+export async function removeWithPushGuardsAsync(root: string): Promise<void> {
+  makeDirsWritable(root);
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
 
 function makeDirsWritable(path: string): void {

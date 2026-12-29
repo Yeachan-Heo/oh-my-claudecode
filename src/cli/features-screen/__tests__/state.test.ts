@@ -434,6 +434,7 @@ describe('features screen: collecting changes', () => {
     expect(driver.press('enter').text()).toContain('Also turn on Shell known value');
     expect(driver.press('enter').text()).toContain('Also turn on Channel server');
     driver.press('enter');
+    expect(driver.state.view.name).toBe('list');
     expect([...driver.state.pending.keys()]).toEqual(['feature:needs-three', 'feature:shellknown', 'feature:channel']);
   });
 

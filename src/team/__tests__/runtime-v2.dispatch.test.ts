@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, writeFileSync } from 'fs';
 import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
-import { removeWithPushGuards } from './push-guard-cleanup.js';
+import { removeWithPushGuardsAsync } from './push-guard-cleanup.js';
 
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
@@ -1482,7 +1482,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     restoreFixtureEnv?.();
     restoreFixtureEnv = undefined;
     process.chdir(originalCwd);
-    if (cwd) removeWithPushGuards(cwd);
+    if (cwd) await removeWithPushGuardsAsync(cwd);
   });
 
   it('starts a team from the repository root with its work and state in the root', async () => {

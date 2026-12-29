@@ -1082,6 +1082,9 @@ function gitRootOfDirectory(start) {
 // Once it is reached the search ends and declares nothing.
 const AGENT_DEFINITION_ENTRY_LIMIT = 2000;
 
+// Bytes read from the start of an agent definition file to find its frontmatter; the rest of the file is not read.
+const FRONTMATTER_READ_LIMIT = 64 * 1024;
+
 // Whether agentsDir, or a subdirectory of it, declares <name>: a file <name>.md, or an .md file whose frontmatter `name:` is <name>.
 // A subdirectory counts when it is a directory, or a symlink or junction that leads to one; enterableDirectory says which links are
 // not entered. walk is shared by the agents directories of one call: seen holds the realpath of each directory searched, so a link back
@@ -1127,12 +1130,21 @@ function searchAgentsDir(agentsDir, real, name, walk) {
   }
 }
 
-// Whether an .md file has the frontmatter `name:` <name>; a file that cannot be read does not.
+// Whether an .md file has the frontmatter `name:` <name>; a file that is not a regular file (a FIFO or device would block the read) or cannot be read does not.
 function frontmatterDeclares(path, name) {
+  let fd;
   try {
-    return frontmatterNameOf(stripLeadingUtf8Bom(readFileSync(path, 'utf-8'))) === name;
+    if (!statSync(path).isFile()) return false;
+    fd = openSync(path, 'r');
+    const buffer = Buffer.alloc(FRONTMATTER_READ_LIMIT);
+    const bytes = readSync(fd, buffer, 0, FRONTMATTER_READ_LIMIT, 0);
+    return frontmatterNameOf(stripLeadingUtf8Bom(buffer.toString('utf-8', 0, bytes))) === name;
   } catch {
     return false;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
   }
 }
 

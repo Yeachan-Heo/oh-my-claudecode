@@ -3,7 +3,7 @@
 // and no agents.<name>.model takes the alias of its group. Explicit models and agent models win, forceInherit keeps
 // its own behaviour, and on Bedrock and Vertex the alias never skips the provider denials.
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -282,6 +282,12 @@ describe('own agent definitions in linked subdirectories of .claude/agents', () 
     mkdirSync(join(agentsDir(), 'group'), { recursive: true });
     writeFileSync(join(agentsDir(), 'group', 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
     expect(modelOf()).toBeNull();
+  });
+
+  it.skipIf(process.platform === 'win32')('a FIFO named *.md in the agents directory is skipped: the alias applies when nothing else declares the name', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    execFileSync('mkfifo', [join(agentsDir(), 'other.md')]);
+    expect(modelOf()).toBe('fable');
   });
 
   it('a link back to an agents directory already searched ends the search: the alias applies when nothing declares the name', () => {
