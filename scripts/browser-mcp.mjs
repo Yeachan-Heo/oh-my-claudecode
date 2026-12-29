@@ -106,16 +106,21 @@ async function openWindow(wsUrl) {
   }
 }
 
-// Closes the pages the session opened, then its window. The popups of the session's pages are the session's too: they are found by
-// their opener among the targets now, and join the pages. Each target is closed on its own, so a failure is reported and the rest
-// are still closed. Nothing else is closed: a page that another session or the user opened has another opener.
-async function closeWindow(sessionWindow) {
+// Closes the pages the session opened, then its window. In a browser the skill started (`withPopups`), the popups of the session's
+// pages are closed with the session too: a page opened from one of them (a window.open, a target=_blank link, or a Ctrl+click on a
+// link) has that page as its opener, and popupsOf finds it by the opener chain. A link the user clicks on a session page is closed
+// with the session in this case. In an attached browser (the user's own), the popups are left open: the user may be working in them.
+// Each target is closed on its own, so a failure is reported and the rest are still closed. Nothing else is closed: a page with no
+// opener in the session's chain is not the session's.
+async function closeWindow(sessionWindow, { withPopups }) {
   if (sessionWindow === null) return;
-  try {
-    const popups = popupsOf(await listTargets(sessionWindow.wsUrl), [sessionWindow.targetId, ...sessionWindow.tabs]);
-    for (const targetId of popups) if (!sessionWindow.tabs.includes(targetId)) sessionWindow.tabs.push(targetId);
-  } catch (error) {
-    console.error(`omc-browser: cannot look for the popups of this session: ${redactUrl(error.message)}`);
+  if (withPopups) {
+    try {
+      const popups = popupsOf(await listTargets(sessionWindow.wsUrl), [sessionWindow.targetId, ...sessionWindow.tabs]);
+      for (const targetId of popups) if (!sessionWindow.tabs.includes(targetId)) sessionWindow.tabs.push(targetId);
+    } catch (error) {
+      console.error(`omc-browser: cannot look for the popups of this session: ${redactUrl(error.message)}`);
+    }
   }
   for (const targetId of sessionWindow.tabs) {
     try {
@@ -231,7 +236,7 @@ async function runSession({ profile, env }) {
     await firefoxSession?.close();
     const guardClosed = guard ? guard.close() : Promise.resolve();
     try {
-      await closeWindow(sessionWindow);
+      await closeWindow(sessionWindow, { withPopups: profile.mode !== 'attach' });
       if (acquired) reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
     } finally {
       await guardClosed;
@@ -386,7 +391,7 @@ async function deepCheck({ profile, env, out, npx }) {
   } finally {
     await client.close().catch(() => {});
     await session?.close();
-    await closeWindow(sessionWindow);
+    await closeWindow(sessionWindow, { withPopups: profile.mode !== 'attach' });
     if (!firefox) reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
   }
 }

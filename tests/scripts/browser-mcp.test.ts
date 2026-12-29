@@ -2983,7 +2983,16 @@ const fs = require('fs');
 const path = require('path');
 const root = process.env.FAKE_ROOT;
 const rawLog = path.join(root, 'raw.log');
-const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+// Like the browser maker's server, the answer to a cancelled call is never sent. FAKE_LATE_CANCELLED sends it late anyway, so a
+// test can check that the relay drops it.
+const cancelledIds = new Set();
+const reply = (id, result) => {
+  if (cancelledIds.has(JSON.stringify(id))) {
+    if (process.env.FAKE_LATE_CANCELLED) setTimeout(() => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n'), 300);
+    return;
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+};
 function pagesText() {
   const lines = ['## Pages', '1: https://other.test [selected]'];
   const file = path.join(root, 'evaluated.log');
@@ -3002,6 +3011,7 @@ process.stdin.on('data', (chunk) => {
     buffer = buffer.slice(index + 1);
     fs.appendFileSync(rawLog, line + '\\n');
     const message = JSON.parse(line);
+    if (message.method === 'notifications/cancelled') { cancelledIds.add(JSON.stringify(message.params.requestId)); continue; }
     if (message.method !== 'tools/call') continue;
     if (process.env.FAKE_STRAY_OWN) reply('omc-relay:99', { content: [{ type: 'text', text: 'LEAKED' }] });
     const name = message.params.name;
@@ -3016,19 +3026,27 @@ process.stdin.on('data', (chunk) => {
       if (delay > 0) setTimeout(answer, delay);
       else answer();
     } else if (name === 'new_page') {
-      // FAKE_SERVER_PAGES=n: the server opens n pages (server-pages.log, listed as page targets of the browser); FAKE_NEWPAGE_ISERROR
-      // answers with an error and opens none; FAKE_NEWPAGE_DELAY_MS delays the answer.
+      // FAKE_SERVER_PAGES=n: the server opens n pages at once, on the call (server-pages.log: a line of id and url, listed as page targets of the
+      // browser); FAKE_NEWPAGE_ISERROR answers with an error and opens none; FAKE_NEWPAGE_DELAY_MS delays the answer only.
+      if (!process.env.FAKE_NEWPAGE_ISERROR) {
+        const file = path.join(root, 'server-pages.log');
+        for (let index = 0; index < Number(process.env.FAKE_SERVER_PAGES || 0); index++) {
+          const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\\n').filter((id) => id !== '').length : 0;
+          fs.appendFileSync(file, 'S' + (existing + 1) + ' ' + args.url + '\\n');
+        }
+      }
       const answer = () => {
         if (process.env.FAKE_NEWPAGE_ISERROR) {
           reply(message.id, { isError: true, content: [{ type: 'text', text: 'no page' }] });
           return;
         }
+        // The answer names every page of the server, numbered from 2 after the session's pages: that is how a test checks a page's URL.
         const file = path.join(root, 'server-pages.log');
-        for (let index = 0; index < Number(process.env.FAKE_SERVER_PAGES || 0); index++) {
-          const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\\n').filter((id) => id !== '').length : 0;
-          fs.appendFileSync(file, 'S' + (existing + 1) + '\\n');
-        }
-        reply(message.id, { content: [{ type: 'text', text: 'new_page ok' }] });
+        const pages = fs.existsSync(file) && !process.env.FAKE_ANSWER_NO_PAGES ? fs.readFileSync(file, 'utf8').split('\\n').filter((line) => line !== '') : [];
+        const lines = ['## Pages', '1: https://other.test [selected]'];
+        pages.forEach((page, index) => lines.push((index + 2) + ': ' + page.split(' ')[1]));
+        const text = pages.length === 0 ? 'new_page ok' : 'new_page ok\\n' + lines.join('\\n');
+        reply(message.id, { content: [{ type: 'text', text }] });
       };
       const delay = Number(process.env.FAKE_NEWPAGE_DELAY_MS || 0);
       if (delay > 0) setTimeout(answer, delay);
@@ -3052,6 +3070,7 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     evaluations: Array<{ path: string; expression: string; userGesture: unknown }>;
     tabs: Array<{ targetId: string; url: string }>;
     closed: string[];
+    listings: number;
     // The page targets of the browser: the window W1 and the other session's page, plus what a test adds. Changing it changes
     // what Target.getTargets lists.
     pages: Array<{ targetId: string; type: string; url: string; openerId?: string }>;
@@ -3064,7 +3083,10 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
   function readServerPages(root: string): Array<{ targetId: string; type: string; url: string }> {
     const file = join(root, 'server-pages.log');
     if (!existsSync(file)) return [];
-    return readFileSync(file, 'utf8').split('\n').filter((id) => id !== '').map((targetId) => ({ targetId, type: 'page', url: 'https://made-by-server.test/' }));
+    return readFileSync(file, 'utf8').split('\n').filter((line) => line !== '').map((line) => {
+      const [targetId, url] = line.split(' ');
+      return { targetId, type: 'page', url };
+    });
   }
 
   // A DevTools endpoint for the browser and for its pages, on one port. Runtime.evaluate on a page runs window.open: with a tag it
@@ -3077,6 +3099,7 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     const closed: string[] = [];
     const pages: FakeBrowser['pages'] = [{ targetId: 'W1', type: 'page', url: 'about:blank' }, { targetId: 'OTHER', type: 'page', url: 'https://other.test/' }];
     const created: string[] = [];
+    let listingCount = 0;
     const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     await new Promise<void>((resolveListen) => wss.once('listening', () => resolveListen()));
     const port = (wss.address() as AddressInfo).port;
@@ -3098,6 +3121,7 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
           const result = refuse ? { exceptionDetails: { text: 'Uncaught' } } : { result: { type: 'object' } };
           socket.send(JSON.stringify({ id: message.id, result }));
         } else if (message.method === 'Target.getTargets') {
+          listingCount += 1;
           const open = tabs.filter((tab) => !closed.includes(tab.targetId));
           socket.send(JSON.stringify({ id: message.id, result: { targetInfos: [...pages, ...readServerPages(root), ...open] } }));
         } else if (message.method === 'Target.createTarget') {
@@ -3111,7 +3135,17 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
         }
       });
     });
-    return { wsUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`, evaluations, tabs, closed, pages, created, close: () => wss.close() };
+    return {
+      wsUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`,
+      evaluations,
+      tabs,
+      closed,
+      pages,
+      created,
+      // The listings of the targets so far (Target.getTargets).
+      get listings() { return listingCount; },
+      close: () => wss.close(),
+    };
   }
 
   // A relay between a client (the test) and the fake server. `sessionWindow` is the window the session opened, or null for none.
@@ -3525,6 +3559,88 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       run.kill();
     }
   }, 60_000);
+  it('drops the late answer of a cancelled navigate_page, so the client gets none', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_NAVIGATE_DELAY_MS: '2000', FAKE_LATE_CANCELLED: '1' });
+    try {
+      relay.send(newPage(83, { url: 'https://example.com/late' }));
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"navigate_page"')));
+      const cancelledAt = Date.now();
+      relay.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 83, reason: 'user' } });
+      // The page is closed at once, not when the late answer comes 2 s after the navigate went out.
+      await waitFor(() => browser.closed.length === 1, 1_000);
+      expect(Date.now() - cancelledAt).toBeLessThan(1_000);
+      // The server's answer comes about 2.3 s after the navigate went out, and it is dropped.
+      await new Promise((resolveWait) => setTimeout(resolveWait, 2_500));
+      expect(relay.clientLines()).toEqual([]);
+      expect(browser.closed).toEqual(['T1']);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('does not open the next new_page until the fallback of the one before is answered', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, true);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_NEWPAGE_DELAY_MS: '1000' });
+    try {
+      relay.send(newPage(84, { url: 'https://example.com/w1' }));
+      relay.send(newPage(85, { url: 'https://example.com/w2' }));
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"id":84')));
+      await new Promise((resolveWait) => setTimeout(resolveWait, 400));
+      expect(serverLines(sb).some((line) => line.includes('"id":85'))).toBe(false);
+      await waitFor(() => relay.clientLines().length === 2, 30_000);
+      const sent = serverMessages(sb).filter((message) => message.method === 'tools/call' && (message.id === 84 || message.id === 85));
+      expect(sent.map((message) => message.id)).toEqual([84, 85]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('closes the page of a cancelled fallback when it is the one new page at the cancel and has the URL asked for, and the queue goes on', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, true);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    // The server opens its page on the call and answers 5 s later; the cancel comes before that answer.
+    const relay = startRelay(sb, sessionWindow, { FAKE_SERVER_PAGES: '1', FAKE_NEWPAGE_DELAY_MS: '5000' });
+    try {
+      relay.send(newPage(86, { url: 'https://example.com/x1' }));
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"id":86')));
+      await new Promise((resolveWait) => setTimeout(resolveWait, 200));
+      relay.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 86, reason: 'user' } });
+      await waitFor(() => browser.closed.length === 1);
+      expect(browser.closed).toEqual(['S1']);
+      relay.send(newPage(87, { url: 'https://example.com/x2' }));
+      await waitFor(() => serverLines(sb).some((line) => line.includes('"id":87')), 10_000);
+      expect(relay.clientLines()).toEqual([]);
+      expect(sessionWindow.tabs).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('does not record the page of a fallback whose answer does not name it', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, true);
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_SERVER_PAGES: '1', FAKE_ANSWER_NO_PAGES: '1' });
+    try {
+      relay.send(newPage(88, { url: 'https://example.com/y' }));
+      await waitFor(() => relay.clientLines().length === 1);
+      await waitFor(() => browser.listings >= 3);
+      expect(relay.clientLines()[0].result.content[0].text).toBe('new_page ok');
+      expect(sessionWindow.tabs).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
   // The messages the fake server got, parsed; the stdin end marker is left out.
   const serverMessages = (sb: Sandbox): Array<Record<string, any>> => serverLines(sb).map((line) => JSON.parse(line));
 
@@ -3679,7 +3795,7 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       await waitFor(() => sessionWindow.tabs.length === 1);
       expect(serverLines(sb)).toContain(JSON.stringify(message));
       expect(sessionWindow.tabs).toEqual(['S1']);
-      expect(relay.clientLines()).toEqual([{ jsonrpc: '2.0', id: 75, result: { content: [{ type: 'text', text: 'new_page ok' }] } }]);
+      expect(relay.clientLines()).toEqual([{ jsonrpc: '2.0', id: 75, result: { content: [{ type: 'text', text: 'new_page ok\n## Pages\n1: https://other.test [selected]\n2: https://example.com/q' }] } }]);
     } finally {
       relay.kill();
       browser.close();
@@ -3694,7 +3810,8 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     try {
       relay.send(newPage(77, { url: 'https://example.com/s' }));
       await waitFor(() => relay.clientLines().length === 1);
-      await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+      // Listings: the window check, the listing before the new_page, and the listing after its answer. The answer is judged on the last.
+      await waitFor(() => browser.listings >= 3);
       expect(sessionWindow.tabs).toEqual([]);
     } finally {
       relay.kill();
@@ -3711,7 +3828,7 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       relay.send(newPage(78, { url: 'https://example.com/t' }));
       await waitFor(() => serverLines(sb).some((line) => line.includes('"new_page"')));
       // A page of the user shows up in the browser while the server still works on the new_page.
-      appendFileSync(join(sb.root, 'server-pages.log'), 'USER1\n');
+      appendFileSync(join(sb.root, 'server-pages.log'), 'USER1 https://user.test/\n');
       await waitFor(() => relay.clientLines().length === 1);
       await new Promise((resolveWait) => setTimeout(resolveWait, 300));
       expect(relay.clientLines()[0].result.isError).toBe(true);
@@ -3733,6 +3850,40 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       expect(closedTargets(sb)).toEqual(['T1', 'P1', 'W1']);
     } finally {
       run.kill();
+    }
+  }, 60_000);
+
+  it('the launcher leaves the popups of an attached browser open: the user may be working in them', async () => {
+    // The attached browser is the user's: a fake Chrome that this test starts, and the launcher attaches to its endpoint.
+    const sb = makeSandbox({ chrome: true });
+    const port = await findFreePort();
+    const userChrome = spawn(process.execPath, [join(sb.bin, 'chrome'), `--remote-debugging-port=${port}`], {
+      env: sandboxEnv(sb, { FAKE_CHROME_POPUP: '1' }),
+      stdio: 'ignore',
+    });
+    try {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        try {
+          await fetch(`http://127.0.0.1:${port}/json/version`);
+          break;
+        } catch {
+          await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+        }
+      }
+      writeUserConfig(sb, { browser: { profiles: { att: { mode: 'attach', cdpUrl: `http://127.0.0.1:${port}` } } } });
+      const run = startRelayedRun(sb, { OMC_BROWSER_PROFILE: 'att', FAKE_MCP_MODE: 'relay', FAKE_CHROME_POPUP: '1' });
+      try {
+        run.send(newPage(1, { url: 'https://example.com/pop' }));
+        await waitFor(() => run.responses().length === 1);
+        run.end();
+        expect(await run.exited, run.stderr()).toBe(0);
+        // The session's own page and window are closed; the popup of its page is not.
+        expect(closedTargets(sb)).toEqual(['T1', 'W1']);
+      } finally {
+        run.kill();
+      }
+    } finally {
+      userChrome.kill();
     }
   }, 60_000);
 
@@ -3862,8 +4013,38 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
   }, 180_000);
 });
 
+// The DevTools commands of a browser endpoint, one socket for all of them. The live tests read the windows and pages through it.
+function browserCommands(url: string): { send: (method: string, params?: Record<string, unknown>) => Promise<any>; close: () => void } {
+  const socket = new WebSocket(url);
+  let seq = 0;
+  const waiting = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void }>();
+  socket.on('message', (data) => {
+    const message = JSON.parse(String(data));
+    const pending = waiting.get(message.id);
+    if (pending === undefined) return;
+    waiting.delete(message.id);
+    if (message.error) pending.reject(new Error(message.error.message));
+    else pending.resolve(message.result ?? {});
+  });
+  const opened = new Promise<void>((resolveOpen, rejectOpen) => {
+    socket.once('open', () => resolveOpen());
+    socket.once('error', rejectOpen);
+  });
+  return {
+    send: async (method, params = {}) => {
+      await opened;
+      const id = ++seq;
+      return new Promise((resolveSend, rejectSend) => {
+        waiting.set(id, { resolve: resolveSend, reject: rejectSend });
+        socket.send(JSON.stringify({ id, method, params }));
+      });
+    },
+    close: () => socket.close(),
+  };
+}
+
 describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live browser, native driver (CHROME_PATH set)', () => {
-  it('a session opens its page in its own window: the other session sees the page, but does not count it as its own', async () => {
+  it('a session opens its page in its own window, and a second session gets a window of its own', async () => {
     const sb = makeSandbox({ chrome: false });
     const env: Record<string, string> = {
       PATH: process.env.PATH ?? '',
@@ -3878,21 +4059,63 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
     };
 
     const first = await connect();
+    const cdp = browserCommands(stateFile(sb).webSocketDebuggerUrl);
     try {
-      const opened = textOf(await first.callTool({ name: 'new_page', arguments: { url: 'data:text/html,<p>omc-native-one</p>' } }));
-      expect(opened).toContain("Opened page");
+      const pages = async (): Promise<Array<{ targetId: string; url: string }>> =>
+        (await cdp.send('Target.getTargets')).targetInfos.filter((target: { type: string }) => target.type === 'page');
+      const windowOf = async (targetId: string): Promise<number> => (await cdp.send('Browser.getWindowForTarget', { targetId })).windowId;
+      // The URLs of the pages in one window, sorted.
+      const windowPages = async (windowId: number): Promise<string[]> => {
+        const urls: string[] = [];
+        for (const page of await pages()) if ((await windowOf(page.targetId)) === windowId) urls.push(page.url);
+        return urls.sort();
+      };
+
+      // A window of the user, which no session may touch.
+      const userWindow = (await cdp.send('Target.createTarget', { url: 'data:text/html,omc-user', newWindow: true })).targetId;
+      const userWindowId = await windowOf(userWindow);
+
+      const openedOne = textOf(await first.callTool({ name: 'new_page', arguments: { url: 'data:text/html,omc-native-one' } }));
+      expect(openedOne).toContain('Opened page');
+      const pageOne = (await pages()).find((page) => page.url.includes('omc-native-one'));
+      expect(pageOne).toBeDefined();
+      // The page is in the session's window, which holds the session's start page and this page, and nothing of the user.
+      const windowOne = await windowOf(pageOne!.targetId);
+      expect(windowOne).not.toBe(userWindowId);
+      expect(await windowPages(windowOne)).toEqual(['about:blank', 'data:text/html,omc-native-one']);
       expect(textOf(await first.callTool({ name: 'list_pages', arguments: {} }))).toContain('omc-native-one');
 
+      // A second session: its window is the one new page target of the browser (about:blank), and its page goes into that window.
+      const before = (await pages()).map((page) => page.targetId);
       const second = await connect();
       try {
+        const newWindows = (await pages()).filter((page) => !before.includes(page.targetId) && page.url === 'about:blank');
+        expect(newWindows).toHaveLength(1);
+        const windowTwo = await windowOf(newWindows[0].targetId);
+        expect(windowTwo).not.toBe(windowOne);
+        expect(textOf(await second.callTool({ name: 'new_page', arguments: { url: 'data:text/html,omc-native-two' } }))).toContain('Opened page');
+        const pageTwo = (await pages()).find((page) => page.url.includes('omc-native-two'));
+        expect(await windowOf(pageTwo!.targetId)).toBe(windowTwo);
+        expect(await windowPages(windowTwo)).toEqual(['about:blank', 'data:text/html,omc-native-two']);
+        // list_pages shows every page of the browser; the footer names only the pages this session opened, and that is the one page here.
         const listed = textOf(await second.callTool({ name: 'list_pages', arguments: {} }));
-        expect(listed).toContain('Pages opened by this session: none');
+        const pageTwoNumber = /^\s*(\d+): data:text\/html,omc-native-two/m.exec(listed)?.[1];
+        expect(pageTwoNumber).toBeDefined();
+        expect(listed.endsWith(`Pages opened by this session: ${pageTwoNumber}`)).toBe(true);
       } finally {
         await second.close();
       }
-      // The second session's exit does not close the page of the first one.
+      // The second session's exit closes its own page and window: the first session's page and the user's window stay.
+      for (let attempt = 0; attempt < 100 && (await pages()).some((page) => page.url.includes('omc-native-two')); attempt++) {
+        await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      }
+      expect((await pages()).some((page) => page.url.includes('omc-native-two'))).toBe(false);
+      expect((await pages()).some((page) => page.url.includes('omc-native-one'))).toBe(true);
+      expect((await pages()).some((page) => page.url.includes('omc-user'))).toBe(true);
       expect(textOf(await first.callTool({ name: 'list_pages', arguments: {} }))).toContain('omc-native-one');
+      await cdp.send('Target.closeTarget', { targetId: userWindow });
     } finally {
+      cdp.close();
       await first.close();
     }
   }, 180_000);

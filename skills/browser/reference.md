@@ -39,3 +39,7 @@ chrome --remote-debugging-port=9222 --user-data-dir=/path/to/separate/dir
 ```
 
 Then declare `{"mode": "attach", "cdpUrl": "http://127.0.0.1:9222"}` for a profile in the user config. Recent Chrome versions refuse remote debugging on the default data directory.
+
+## Windows of a native Chrome session
+
+Each native Chrome session opens its own window at start and closes its pages and that window at its end. `new_page` opens its page in that window and moves it to the URL. A cancelled `new_page` closes its page at once: the server answers no cancelled call, so the relay does not wait for it. A call the client cancels after its answer has reached it leaves its page open. In a browser the skill started, popups opened from the session's pages close with the session; in an attached browser they stay open. A page that a fallback `new_page` opened outside the window is closed at the end only when it is certain to be the session's.

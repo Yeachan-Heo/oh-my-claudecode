@@ -4,10 +4,12 @@
  * client and the server, in order, as newline-delimited JSON. Two results change, and nothing else does:
  *   - new_page without isolatedContext opens its page in the session's window (openTabInWindow). The page is found in
  *     Target.getTargets by its tag and recorded in `sessionWindow.tabs`, then its number is read from list_pages and
- *     navigate_page moves it to the URL, keeping the request's _meta. When the number is not found, or the new_page is cancelled
- *     before its answer reaches the client, the marked page is closed and no answer is sent.
- *   - When the window cannot be used, the new_page goes to the server unchanged. The page the server opens is recorded in
- *     `sessionWindow.tabs` only when it is the one new page of that call (recordFallbackPage).
+ *     navigate_page moves it to the URL, keeping the request's _meta. When the number is not found, the marked page is closed.
+ *     A cancel of a new_page whose navigate_page is in flight closes its page at once: the server does not answer a cancelled
+ *     call, and an answer that comes later is dropped.
+ *   - When the window cannot be used, the new_page goes to the server unchanged, and the queue waits for its answer. The page the
+ *     server opened is recorded in `sessionWindow.tabs` only when it is the one new page and the answer names its URL (finishFallback).
+ *     A cancelled one is closed only when its page is the one new page at the time of the cancel and has the URL asked for.
  *   - A window that was closed by someone else is opened again, and that is reported on stderr.
  *   - list_pages names the pages this session opened.
  * While a new_page is being opened, tools/call messages from the client wait behind it. A waiting call the client cancelled is
@@ -113,8 +115,10 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
   let inputEnded = false;
   let serverInputEnded = false;
   let clientGone = false;
-  // Work that settles after the answers (recordFallbackPage); the drain waits for it.
+  // Work that settles after the answers (a closed page, a fallback's page); the drain waits for it.
   const background = new Set();
+  // Keys of calls the client cancelled after they were sent: their answers, if any, never reach the client.
+  const abandoned = new Set();
 
   // A write to a server that has exited fails; the exit ends the session, so the failure is not reported here.
   server.stdin.on('error', () => {});
@@ -169,13 +173,19 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     }
   };
 
-  // The ids of the page targets of the browser now, or null when they cannot be listed.
-  const pageIds = async () => {
+  // The page targets of the browser now, as a Map of targetId to url, or null when they cannot be listed.
+  const pagesByUrl = async () => {
     try {
-      return new Set((await listTargets(sessionWindow.wsUrl)).filter((target) => target.type === 'page').map((target) => target.targetId));
+      return new Map((await listTargets(sessionWindow.wsUrl)).filter((target) => target.type === 'page').map((target) => [target.targetId, target.url]));
     } catch {
       return null;
     }
+  };
+
+  const track = (job) => {
+    background.add(job);
+    job.finally(() => background.delete(job));
+    return job;
   };
 
   // The session window is opened again when its page is gone, as when the user closed it. The new window is reported on stderr.
@@ -220,12 +230,16 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     return null;
   };
 
-  // The new_page goes to the server unchanged. Its answer is recorded by fromServer, which then calls recordFallbackPage.
+  // The new_page goes to the server unchanged, and the queue waits for its answer (finishFallback settles it) or for its cancel.
   const passOn = async (line, message, signal) => {
-    const before = await pageIds();
+    const before = await pagesByUrl();
     if (signal.aborted) return;
-    clientPending.set(keyOf(message.id), { fallback: before });
+    const key = keyOf(message.id);
+    const answered = new Promise((resolveAnswer) => {
+      clientPending.set(key, { fallback: before, args: message.params.arguments, settle: resolveAnswer });
+    });
     toServer(line);
+    await answered;
   };
 
   // Opens the new_page in the session's window and moves that page to the URL. A new_page that cannot use the window goes on
@@ -280,19 +294,50 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     }));
   };
 
-  // The page that a fallback new_page opened is this session's only when exactly one page appeared between the listing before the
-  // request and the listing after its successful answer. With two or more new pages, or none, nothing is recorded and the page
-  // stays open.
-  const recordFallbackPage = (before) => {
-    if (before === null) return;
-    const job = (async () => {
-      const after = await pageIds();
+  // The URLs that a list_pages-style answer names (its lines `N: url`).
+  const urlsNamed = (result) => {
+    const text = (result.content ?? []).filter((block) => block.type === 'text').map((block) => block.text).join('\n');
+    const urls = new Set();
+    for (const line of text.split('\n')) {
+      const match = /^\s*\d+:\s*(\S+)/.exec(line);
+      if (match) urls.add(match[1]);
+    }
+    return urls;
+  };
+
+  // The one page that appeared since `before` and is not one of the session's tabs, or null when there is not exactly one.
+  const freshPage = (before, after) => {
+    const fresh = [...after.keys()].filter((targetId) => !before.has(targetId) && !sessionWindow.tabs.includes(targetId));
+    return fresh.length === 1 ? fresh[0] : null;
+  };
+
+  // A fallback's answer: its page becomes the session's when it is the one fresh page and the answer names that page's URL. Then the
+  // queue moves on. Nothing is recorded when the page is not certain.
+  const finishFallback = async (pending, result) => {
+    try {
+      if (result.isError || pending.fallback === null) return;
+      const after = await pagesByUrl();
       if (after === null) return;
-      const fresh = [...after].filter((targetId) => !before.has(targetId));
-      if (fresh.length === 1) sessionWindow.tabs.push(fresh[0]);
-    })();
-    background.add(job);
-    job.finally(() => background.delete(job));
+      const targetId = freshPage(pending.fallback, after);
+      if (targetId !== null && urlsNamed(result).has(after.get(targetId))) sessionWindow.tabs.push(targetId);
+    } finally {
+      pending.settle();
+    }
+  };
+
+  // A cancelled fallback: the server opened its page itself and answers no cancelled call, so the page is closed only when it is the one
+  // fresh page at the time of the cancel and shows the URL asked for (about:blank while it loads). The queue moves on after that check.
+  const closeCancelledFallback = async (pending) => {
+    try {
+      if (pending.fallback === null) return;
+      const after = await pagesByUrl();
+      if (after === null) return;
+      const targetId = freshPage(pending.fallback, after);
+      const url = targetId === null ? null : after.get(targetId);
+      if (url === 'about:blank' || url === pending.args.url) await closeTab(targetId);
+    } finally {
+      pending.settle();
+    }
   };
 
   const idle = () => opening === null && waiting.length === 0;
@@ -343,11 +388,24 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
   const cancelRequest = (requestId) => {
     if (requestId === undefined) return;
     const key = keyOf(requestId);
+    const pending = clientPending.get(key);
+    // A call that was sent is dropped at once: nothing waits for its answer, and an answer that comes later is ignored.
+    if (pending !== undefined && 'opened' in pending) {
+      clientPending.delete(key);
+      abandoned.add(key);
+      const at = openedPages.indexOf(pending.opened);
+      if (at !== -1) openedPages.splice(at, 1);
+      track(closeTab(pending.targetId));
+      return;
+    }
+    if (pending !== undefined && 'fallback' in pending) {
+      clientPending.delete(key);
+      abandoned.add(key);
+      track(closeCancelledFallback(pending));
+      return;
+    }
     if (opening !== null && opening.key === key) opening.controller.abort();
     else if (waiting.some((item) => keyOf(item.message.id) === key)) cancelled.add(key);
-    // The navigate_page of a new_page is in flight: its page is closed when the answer comes, and the answer is not sent.
-    const pending = clientPending.get(key);
-    if (pending !== undefined && 'opened' in pending) pending.cancelled = true;
   };
 
   const handle = (line) => {
@@ -386,21 +444,17 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
     }
     // An answer to a relay request that is no longer waited for (its search ended) never reaches the client.
     if (typeof message.id === 'string' && message.id.startsWith(OWN_ID_PREFIX)) return;
+    // The answer to a call the client cancelled is dropped.
+    if (abandoned.delete(id)) return;
     const pending = clientPending.get(id);
     if (pending === undefined) {
       toClient(line);
       return;
     }
     clientPending.delete(id);
-    if (pending.cancelled === true) {
-      const at = openedPages.indexOf(pending.opened);
-      if (at !== -1) openedPages.splice(at, 1);
-      closeTab(pending.targetId);
-      return;
-    }
     if ('fallback' in pending) {
       toClient(line);
-      if (message.result !== undefined && !message.result.isError) recordFallbackPage(pending.fallback);
+      track(finishFallback(pending, message.result ?? { isError: true }));
       return;
     }
     if (message.result === undefined || message.result.isError) {
@@ -425,6 +479,7 @@ export function relayStdio({ server, input, output, sessionWindow = null }) {
       serverClosed = true;
       for (const settle of ownPending.values()) settle({ error: { message: 'the server exited' } });
       ownPending.clear();
+      for (const pending of clientPending.values()) if ('settle' in pending) pending.settle();
       whenIdle().then(() => Promise.all(background)).then(() => resolveDrained());
     });
   });
