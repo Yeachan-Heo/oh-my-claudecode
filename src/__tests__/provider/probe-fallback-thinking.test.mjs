@@ -1,4 +1,4 @@
-/* global Buffer, process */
+/* global Buffer, URL, process */
 // Owner probe of the fallback route with thinking blocks (scripts/provider/probe-fallback-thinking.cjs). Every provider is a local
 // stand-in on 127.0.0.1: nothing reaches a real provider, and the keys are placeholders that must never be printed.
 import { describe, expect, it } from 'vitest';
@@ -6,7 +6,6 @@ import { writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { URL } from 'node:url';
 import { PLACEHOLDER_KEY, fakeKeyFile, makeTmp } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);

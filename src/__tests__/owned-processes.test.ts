@@ -257,8 +257,7 @@ describe('owned process registry', () => {
     expect(old.signalCode).toBeNull();
   });
 
-  // Only Linux has PID namespaces: elsewhere such a record belongs to this machine and goes with its process.
-  it.skipIf(process.platform !== 'linux')('keeps a record written before the namespace field while it is younger than 30 days, and removes it once older', async () => {
+  it('keeps a record written before the namespace field while it is younger than 30 days, and removes it once older', async () => {
     const young = writeRecord({ pid: await deadPid(), pidNamespace: undefined, processStart: null, parentPid: process.pid, parentStart: processStartIdentity(process.pid) });
     const old = writeRecord({ pid: await deadPid(), pidNamespace: undefined, processStart: null, parentPid: process.pid, parentStart: processStartIdentity(process.pid), createdAt: daysAgo(31) });
 
