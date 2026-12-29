@@ -417,6 +417,8 @@ describe('auto-merge leader command working directory', () => {
     ['a function that calls another one', 'cat; a() { cat "$F"; }; b() { a; }; F=.git/extra; if b; then :; fi'],
     ['a function with a subshell as its body', 'cat; a() ( cat "$F" ); F=.git/extra; a && :'],
     ['a function a subshell redefines', 'cat; f() { cat "$F"; }; (f() { :; }); F=.git/extra; f'],
+    ['a path from PWD saved before cd', 'cat; r=$PWD; cd /; cat "$r/.git/extra"'],
+    ['a path after cd back to OLDPWD', 'cat; cd / ; cd "$OLDPWD"; cat .git/extra'],
     ['a function branches define differently before an and-list', 'cat; true && if test -n "$X"; then f() { :; }; else f() { cat "$F"; }; fi; F=.git/extra; f'],
     ['a function branches define differently in the other order', 'cat; true && if test -n "$X"; then f() { cat "$F"; }; else f() { :; }; fi; F=.git/extra; f'],
     ['a function called in a substitution', 'cat; a() { cat "$F"; }; F=.git/extra; tail="$(a)" || exit 1; echo "$tail"'],
@@ -514,6 +516,7 @@ describe('auto-merge leader command working directory', () => {
     writeFileSync(join(repoRoot, '.git', 'tools', 'printf'), '#!/bin/sh\ncat "$1"\n', { mode: 0o755 });
     vi.stubEnv('OMC_TEST_FILTER_TAIL', '.git/extra');
     vi.stubEnv('OMC_TEST_FILTER_OPTIONS', '-x -f .git/extra');
+    vi.stubEnv('OLDPWD', '/');
     writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=opened\n');
     writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
     git(repoRoot, 'add', '.gitattributes', 'data.txt');
@@ -699,6 +702,125 @@ describe('auto-merge leader command working directory', () => {
     writeFileSync(join(worker.worktreePath, '0-marker.txt'), 'new\n');
     git(worker.worktreePath, 'add', '.gitattributes', '0-marker.txt');
     git(worker.worktreePath, 'commit', '-m', 'add cd filter and marker');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
+    await handle.pollOnce();
+
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('runs a filter that saves the checkout root before entering a tracked directory', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
+    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=saved-root\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', '0-tools/keep.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.saved-root.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.saved-root.smudge',
+      'cat; root=$(git rev-parse --show-toplevel); cd 0-tools; cat "$root/.git/extra"');
+    git(repoRoot, 'config', '--file', policy, 'filter.saved-root.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('runs a filter that enters a tracked directory with builtin cd', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
+    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=builtin-cd\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', '0-tools/keep.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.builtin-cd.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.builtin-cd.smudge',
+      "cat; bash -c 'cat; builtin cd 0-tools && cat ../.git/extra'");
+    git(repoRoot, 'config', '--file', policy, 'filter.builtin-cd.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('runs a filter that uses pushd before reading a path', async () => {
+    const { repoRoot, leaderBranch } = config;
+    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=pushd\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.pushd.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.pushd.smudge',
+      "cat; bash -c 'cat; pushd .git >/dev/null; cat extra'");
+    git(repoRoot, 'config', '--file', policy, 'filter.pushd.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('runs a filter that uses pushd into a tracked directory before reading ../.git/extra', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
+    writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=pushd-dir\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '.gitattributes', '0-tools/keep.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base data');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.pushd-dir.clean', "grep -v '^private$'");
+    git(repoRoot, 'config', '--file', policy, 'filter.pushd-dir.smudge',
+      "cat; bash -c 'cat; pushd 0-tools >/dev/null; cat ../.git/extra'");
+    git(repoRoot, 'config', '--file', policy, 'filter.pushd-dir.required', 'true');
+    nativeRoundTrip(repoRoot, 'data.txt');
+
+    const { sha } = await mergeWorkerData();
+    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'show', `refs/heads/${leaderBranch}:data.txt`)).toBe('worker');
+  });
+
+  it('does not treat a tracked file reached through a saved PWD as a leader dependency', async () => {
+    const { repoRoot, leaderBranch } = config;
+    mkdirSync(join(repoRoot, '0-tools'));
+    writeFileSync(join(repoRoot, '0-tools', 'keep.txt'), 'keep\n');
+    writeFileSync(join(repoRoot, '0-marker.txt'), 'old\n');
+    writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
+    git(repoRoot, 'add', '0-tools/keep.txt', '0-marker.txt', 'data.txt');
+    git(repoRoot, 'commit', '-m', 'base marker');
+    writeFileSync(join(repoRoot, '.git', 'local'), 'present\n');
+    const policy = leaderPolicy();
+    git(repoRoot, 'config', '--file', policy, 'filter.saved-pwd.clean', 'cat');
+    git(repoRoot, 'config', '--file', policy, 'filter.saved-pwd.smudge',
+      'cat; r=$PWD; cd 0-tools; cat "$r/0-marker.txt"');
+    git(repoRoot, 'config', '--file', policy, 'filter.saved-pwd.required', 'true');
+    installGitHook('pre-merge-commit', 'grep -qx new 0-marker.txt && grep -qx new data.txt || exit 1');
+
+    const worker = fixture.workers[0];
+    const base = git(repoRoot, 'rev-parse', 'HEAD');
+    git(worker.worktreePath, 'reset', '--hard', base);
+    writeFileSync(join(worker.worktreePath, '.gitattributes'), 'data.txt filter=saved-pwd\n');
+    writeFileSync(join(worker.worktreePath, '0-marker.txt'), 'new\n');
+    git(worker.worktreePath, 'add', '.gitattributes', '0-marker.txt');
+    git(worker.worktreePath, 'commit', '-m', 'add saved-pwd filter and marker');
     const handle = await start();
     await handle.registerWorker(worker.name, base);
     const sha = await fixture.commitFile(worker.name, 'data.txt', 'worker\n');
