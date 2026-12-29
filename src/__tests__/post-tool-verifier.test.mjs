@@ -2129,3 +2129,121 @@ describe('blocked WebFetch page recovery hint (OMC_PAGE_RECOVERY)', () => {
     expect(out.hookSpecificOutput?.additionalContext ?? '').not.toContain('blocked-page-recovery');
   });
 });
+
+describe('agent reminder for wider searches (OMC_AGENT_REMINDER)', () => {
+  const REMINDER = 'can be delegated to an agent';
+  const SEARCH_RESPONSES = { Grep: 'src/a.ts:1: match', Glob: 'src/a.ts\nsrc/b.ts', WebFetch: 'page text', WebSearch: 'result one' };
+  const SEARCH_INPUTS = { Grep: { pattern: 'x' }, Glob: { pattern: '**/*.ts' }, WebFetch: { url: 'https://example.com/a' }, WebSearch: { query: 'x' } };
+
+  // One hook call in a session whose stats live in tempDir, so the search counts carry over between calls.
+  const call = (tempDir, sessionId, input, env = { OMC_AGENT_REMINDER: '1' }) => runPostToolVerifier(
+    { cwd: tempDir, session_id: sessionId, ...input },
+    { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: join(tempDir, '.claude'), ...env },
+  );
+  const search = (tempDir, sessionId, toolName, env) => call(tempDir, sessionId, {
+    tool_name: toolName,
+    tool_input: SEARCH_INPUTS[toolName],
+    tool_response: SEARCH_RESPONSES[toolName],
+  }, env);
+  const contextOf = (output) => output.hookSpecificOutput?.additionalContext ?? '';
+  const delegate = (tempDir, sessionId, toolName) => call(tempDir, sessionId, {
+    tool_name: toolName,
+    tool_input: { subagent_type: 'explore', description: 'd', prompt: 'p' },
+    tool_response: 'Agent completed: no issues found.',
+  });
+
+  it('is off by default', () => {
+    withTempDir((tempDir) => {
+      const texts = Array.from({ length: 12 }, () => contextOf(search(tempDir, 'agent-reminder-off', 'Grep', { OMC_AGENT_REMINDER: '' })));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+    });
+  });
+
+  it('does not show before the eleventh search of the session', () => {
+    withTempDir((tempDir) => {
+      const texts = Array.from({ length: 10 }, () => contextOf(search(tempDir, 'agent-reminder-threshold', 'Grep')));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+      expect(contextOf(search(tempDir, 'agent-reminder-threshold', 'Grep'))).toContain(REMINDER);
+    });
+  });
+
+  it('counts Grep, Glob, WebFetch and WebSearch together', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-mixed';
+      const names = ['Grep', 'Grep', 'Grep', 'Grep', 'Glob', 'Glob', 'Glob', 'Glob', 'WebFetch', 'WebFetch'];
+      const before = names.map((name) => contextOf(search(tempDir, sessionId, name)));
+      expect(before.some((text) => text.includes(REMINDER))).toBe(false);
+      expect(contextOf(search(tempDir, sessionId, 'WebSearch'))).toContain(REMINDER);
+    });
+  });
+
+  it('shows the reminder once per session', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-once';
+      const texts = Array.from({ length: 15 }, () => contextOf(search(tempDir, sessionId, 'Grep')));
+      expect(texts.filter((text) => text.includes(REMINDER)).length).toBe(1);
+    });
+  });
+
+  it('never blocks the search', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-no-block';
+      Array.from({ length: 10 }, () => search(tempDir, sessionId, 'Glob'));
+      const out = search(tempDir, sessionId, 'Glob');
+      expect(contextOf(out)).toContain(REMINDER);
+      expect(out.decision).toBe(undefined);
+    });
+  });
+
+  it.each(['Agent', 'Task'])('is not shown once the session has used %s', (toolName) => {
+    withTempDir((tempDir) => {
+      const sessionId = `agent-reminder-after-${toolName}`;
+      Array.from({ length: 2 }, () => search(tempDir, sessionId, 'Grep'));
+      delegate(tempDir, sessionId, toolName);
+      const texts = Array.from({ length: 12 }, () => contextOf(search(tempDir, sessionId, 'Grep')));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+    });
+  });
+
+  it('is not shown for a subagent call, however many searches it makes', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-subagent';
+      const texts = Array.from({ length: 12 }, () => contextOf(call(tempDir, sessionId, {
+        agent_id: 'sub-1',
+        tool_name: 'Grep',
+        tool_input: SEARCH_INPUTS.Grep,
+        tool_response: SEARCH_RESPONSES.Grep,
+      })));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+    });
+  });
+
+  it('does not count a subagent search toward the main session', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-subagent-count';
+      Array.from({ length: 11 }, () => call(tempDir, sessionId, {
+        agent_id: 'sub-1',
+        tool_name: 'Grep',
+        tool_input: SEARCH_INPUTS.Grep,
+        tool_response: SEARCH_RESPONSES.Grep,
+      }));
+      const texts = Array.from({ length: 10 }, () => contextOf(search(tempDir, sessionId, 'Grep')));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+      expect(contextOf(search(tempDir, sessionId, 'Grep'))).toContain(REMINDER);
+    });
+  });
+
+  it('does not treat a subagent Task call as the main session delegating', () => {
+    withTempDir((tempDir) => {
+      const sessionId = 'agent-reminder-subagent-task';
+      call(tempDir, sessionId, {
+        agent_id: 'sub-1',
+        tool_name: 'Task',
+        tool_input: { subagent_type: 'explore', description: 'd', prompt: 'p' },
+        tool_response: 'Agent completed: no issues found.',
+      });
+      const texts = Array.from({ length: 11 }, () => contextOf(search(tempDir, sessionId, 'Grep')));
+      expect(texts.filter((text) => text.includes(REMINDER)).length).toBe(1);
+    });
+  });
+});

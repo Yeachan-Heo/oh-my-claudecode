@@ -316,7 +316,7 @@ function saveStats(stats) {
 }
 
 // Update stats for this session
-function updateStats(toolName, sessionId, projectRoot) {
+function updateStats(toolName, sessionId, projectRoot, agentReminderMain = false) {
   const stats = loadStats();
 
   if (!Object.hasOwn(stats.sessions, sessionId) || !isRecord(stats.sessions[sessionId])) {
@@ -335,6 +335,11 @@ function updateStats(toolName, sessionId, projectRoot) {
   session.updated_at = Math.floor(Date.now() / 1000);
   // Set once: a later call that ran after a `cd` must not move the session to another project.
   if (!session.project && typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
+  // The agent reminder (OMC_AGENT_REMINDER=1) counts only the main session's own searches and delegations, not a subagent's.
+  if (agentReminderMain) {
+    if (AGENT_REMINDER_SEARCH_TOOLS.has(toolName.toLowerCase())) session.agent_reminder_searches = (session.agent_reminder_searches || 0) + 1;
+    if (isAgentDelegationTool(toolName)) session.agent_reminder_delegated = true;
+  }
 
   const sessionEntries = Object.entries(stats.sessions);
   if (sessionEntries.length > MAX_SESSION_STATS) {
@@ -1356,6 +1361,21 @@ function getAgentCompletionSummary(directory, quietLevel = QUIET_LEVEL, sessionI
   return '';
 }
 
+// OMC_AGENT_REMINDER=1 (off by default): a main-session search (Grep, Glob, WebFetch, WebSearch) that comes after more than
+// AGENT_REMINDER_SEARCH_THRESHOLD searches in the session, with no Agent or Task call yet, shows once per session that a wider
+// search can go to an agent. The threshold is the one read-extensive uses (toolCount > 10). The reminder never blocks.
+const AGENT_REMINDER_SEARCH_TOOLS = new Set(['grep', 'glob', 'webfetch', 'websearch']);
+const AGENT_REMINDER_SEARCH_THRESHOLD = 10;
+
+// The main session's searches so far and whether it has delegated, as updateStats has just recorded them.
+function agentReminderCounts(sessionId) {
+  const session = loadStats().sessions[sessionId];
+  return {
+    searches: isRecord(session) ? Number(session.agent_reminder_searches) || 0 : 0,
+    delegated: isRecord(session) && session.agent_reminder_delegated === true,
+  };
+}
+
 // Generate contextual message
 function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, options = {}) {
   const {
@@ -1364,6 +1384,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     structuredWriteSuccess = false,
     structuredWriteFailure = false,
     toolInput = {},
+    agentReminder = null,
   } = options;
   let message = '';
   let advisoryKey = '';
@@ -1480,6 +1501,13 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         advisoryKey = 'glob-no-files';
       }
       break;
+  }
+
+  // The agent reminder only fills an empty message, so it never replaces another note of the same call.
+  if (!message && agentReminder && QUIET_LEVEL === 0 && AGENT_REMINDER_SEARCH_TOOLS.has(toolName.toLowerCase())
+    && !agentReminder.delegated && agentReminder.searches > AGENT_REMINDER_SEARCH_THRESHOLD) {
+    message = 'A wider search can be delegated to an agent (the Agent tool), which keeps its results out of this session.';
+    advisoryKey = 'agent-reminder';
   }
 
   return { message, advisoryKey };
@@ -2318,7 +2346,8 @@ async function main() {
 
     // Update session statistics. The project is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply), as the
     // root SessionStart also uses, so a session run from a subdirectory counts for its repository.
-    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory));
+    const agentReminderMain = process.env.OMC_AGENT_REMINDER === '1' && !data.agent_id && !data.agentId;
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : toolPruneProjectKey(directory), agentReminderMain);
 
     // Opt-in advisor (OMC_ADVISOR=1): a main-session tool call counts toward a detached review of the transcript, and the
     // session's unread review notes are shown with this call's output (scripts/lib/advisor.mjs).
@@ -2511,6 +2540,7 @@ async function main() {
       structuredWriteSuccess,
       structuredWriteFailure,
       toolInput,
+      agentReminder: agentReminderMain ? agentReminderCounts(sessionId) : null,
     });
     const advisoryMessage = generated.advisoryKey && !claimAdvisory(data.session_id || data.sessionId || '', generated.advisoryKey, data.agent_id || data.agentId || '')
       ? ''
