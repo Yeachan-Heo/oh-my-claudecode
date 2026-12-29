@@ -16,6 +16,7 @@ import {
   resolveAutopilotPlanPath,
   resolveOpenQuestionsPlanPath,
 } from "../../config/plan-output.js";
+import { loadPlanOutputConfig } from "./plan-config.js";
 import {
   readAutopilotState,
   writeAutopilotState,
@@ -231,6 +232,12 @@ function isAwaitingConfirmation(state: unknown): boolean {
   return Date.now() - setAtMs < AWAITING_CONFIRMATION_TTL_MS;
 }
 
+// Same condition as isAutopilotPaused in scripts/persistent-mode.mjs: a string that Date.parse reads.
+// Missing, null or unparsable means not paused.
+function isAutopilotPaused(state: AutopilotState): boolean {
+  return typeof state.paused_at === "string" && !Number.isNaN(Date.parse(state.paused_at));
+}
+
 // keyword-detector persists this in place of a prompt that was only a pasted
 // system echo; a state carrying it has no user request to resume (#4250).
 export const PASTED_ECHO_PROMPT_SENTINEL = "(prompt omitted: pasted system echo)";
@@ -295,6 +302,11 @@ export async function checkAutopilot(
 
   // Strict session isolation: only process state for matching session
   if (state.session_id !== sessionId) {
+    return null;
+  }
+
+  // A paused run releases the Stop before any integrity check, counter or write below.
+  if (isAutopilotPaused(state)) {
     return null;
   }
 
@@ -525,11 +537,12 @@ function generateContinuationPrompt(
   state.iteration += 1;
   writeAutopilotState(directory, state, sessionId);
 
+  const planConfig = loadPlanOutputConfig(state.project_path || directory);
   const phasePrompt = getPhasePrompt(state.phase, {
     idea: state.originalIdea || state.prompt || "",
     specPath: state.expansion?.spec_path || `.omc/autopilot/spec.md`,
-    planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
-    openQuestionsPath: resolveOpenQuestionsPlanPath(),
+    planPath: state.planning?.plan_path || resolveAutopilotPlanPath(planConfig),
+    openQuestionsPath: resolveOpenQuestionsPlanPath(planConfig),
   });
 
   const continuationPrompt = `<autopilot-continuation>
@@ -658,13 +671,14 @@ function checkPipelineAutopilot(
       : null;
     const hudLine = updatedTracking ? formatPipelineHUD(updatedTracking) : "";
 
+    const planConfig = loadPlanOutputConfig(state.project_path || directory);
     const context = {
       idea: state.originalIdea || state.prompt || "",
       directory: state.project_path || directory,
       sessionId,
       specPath: state.expansion?.spec_path || ".omc/autopilot/spec.md",
-      planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
-      openQuestionsPath: resolveOpenQuestionsPlanPath(),
+      planPath: state.planning?.plan_path || resolveAutopilotPlanPath(planConfig),
+      openQuestionsPath: resolveOpenQuestionsPlanPath(planConfig),
       config: tracking.pipelineConfig ?? DEFAULT_PIPELINE_CONFIG,
     };
 
@@ -712,13 +726,14 @@ ${stagePrompt}
   const updatedTracking = readPipelineTracking(current);
   const hudLine = updatedTracking ? formatPipelineHUD(updatedTracking) : "";
 
+  const planConfig = loadPlanOutputConfig(state.project_path || directory);
   const context = {
     idea: state.originalIdea || state.prompt || "",
     directory: state.project_path || directory,
     sessionId,
     specPath: state.expansion?.spec_path || ".omc/autopilot/spec.md",
-    planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
-    openQuestionsPath: resolveOpenQuestionsPlanPath(),
+    planPath: state.planning?.plan_path || resolveAutopilotPlanPath(planConfig),
+    openQuestionsPath: resolveOpenQuestionsPlanPath(planConfig),
     config: tracking.pipelineConfig ?? DEFAULT_PIPELINE_CONFIG,
   };
 

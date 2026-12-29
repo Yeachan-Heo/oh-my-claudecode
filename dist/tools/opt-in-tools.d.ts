@@ -1,6 +1,6 @@
 /**
  * Tools of the opt-in groups (OMC_ENABLE_TOOLS). A group is off by default: its tools are registered only when the
- * group is named in OMC_ENABLE_TOOLS and not named in OMC_DISABLE_TOOLS. Each group adds one row to buildOptInTools.
+ * group is named in OMC_ENABLE_TOOLS and not named in OMC_DISABLE_TOOLS; the default-on groups (DEFAULT_ON_GROUPS) need no name and are listed by buildDefaultOnTools. Each group adds one row to buildOptInTools.
  */
 import type { ToolDef } from '../mcp/tool-registry.js';
 /** The environment the registry reads: passed in, so tests do not change process.env. */
@@ -11,6 +11,12 @@ export type OptInEnv = Record<string, string | undefined>;
  *   ...(groupOn(TOOL_CATEGORIES.SQLITE, env) ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
 export declare function buildOptInTools(env?: OptInEnv): ToolDef[];
+/**
+ * Tools of the default-on groups (DEFAULT_ON_GROUPS): registered unless OMC_DISABLE_TOOLS names the group, with no
+ * OMC_ENABLE_TOOLS name needed. Kept apart from buildOptInTools, so buildOptInTools lists only the groups that are enabled by name.
+ * Full registries (buildAllTools, the SDK aggregate in tools/index.ts) add this list next to buildOptInTools.
+ */
+export declare function buildDefaultOnTools(env?: OptInEnv): ToolDef[];
 /**
  * The output tools (output_search, output_fetch) are on with OMC_OUTPUT_INDEX=1, and with the sandbox-run group, whose replies name
  * them. OMC_DISABLE_TOOLS=output still hides them, by their category. Each registry adds them once, from this function.

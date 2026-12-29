@@ -113,12 +113,12 @@ function isOptionalExternalModelsDefaults(value) {
         return true;
     if (!isRecord(value))
         return false;
-    const allowed = new Set(['provider', 'codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel']);
+    const allowed = new Set(['provider', 'codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel']);
     if (Object.keys(value).some(key => !allowed.has(key)))
         return false;
     if (value.provider !== undefined && !['codex', 'gemini', 'antigravity'].includes(value.provider))
         return false;
-    return ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel']
+    return ['codexModel', 'geminiModel', 'grokModel', 'antigravityModel', 'cursorModel', 'opencodeModel']
         .every(key => value[key] === undefined || value[key] === '' || isNonEmptyString(value[key]));
 }
 function isOptionalRoutingRoles(value) {
@@ -142,6 +142,8 @@ function isWorkerInfo(value) {
         return false;
     return (value.role === undefined || typeof value.role === 'string')
         && (value.assigned_tasks === undefined || isStringArray(value.assigned_tasks))
+        && (value.permission_role === undefined || typeof value.permission_role === 'string')
+        && (value.read_guard === undefined || typeof value.read_guard === 'boolean')
         && (value.worker_cli === undefined || isProviderName(value.worker_cli))
         && (value.pid === undefined || (isSafeCounter(value.pid) && value.pid > 0))
         && (value.pane_id === undefined || typeof value.pane_id === 'string')

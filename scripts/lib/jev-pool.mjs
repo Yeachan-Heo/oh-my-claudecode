@@ -3,7 +3,7 @@
 // agents, enforced with hard refusals of Agent/Task calls in PreToolUse, with a reservation per
 // allowed call (the reserveSubagentSpawn pattern). A ceiling on the number of main sessions is
 // read here too (sessionLimit, countSessions) but is enforced only by the session launcher
-// (scripts/jev-session.mjs), not by the Agent/Task refusal. Enabled only with OMC_JEV_POOL=1; with the variable unset nothing here runs
+// (scripts/jev-session.mjs), not by the Agent/Task refusal. Enabled only with OMC_JEV_POOL=1, or with a spend ceiling (its launches reserve here too, see reserveAgent); with both unset nothing here runs
 // (the SubagentStart, SubagentStop and PostToolUseFailure hooks do not even import this module).
 //
 // The state lives in the Jev log directory (OMC_JEV_LOG_DIR, else state/jev under the state root;
@@ -53,6 +53,7 @@ import { resolveJevLogMaxBytes, resolveJevTimeoutMs, rotateJevLog } from '../jev
 import { appendRegularFile, readRegularFile } from './regular-file.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { withStateFileLockAtPathSync } from './atomic-write.mjs';
+import { admit, spendPolicy } from './spend-admission.mjs';
 
 export const DEFAULT_SESSION_LIMIT = 0;
 export const DEFAULT_AGENT_LIMIT = 0;
@@ -98,6 +99,9 @@ export const agentLimit = (env = process.env) => readLimit(env, 'OMC_JEV_POOL_MA
 /** The pool is opt-in: only OMC_JEV_POOL=1 enables it. */
 export const poolEnabled = (env = process.env) => String(env?.OMC_JEV_POOL ?? '').trim() === '1';
 
+/** The reservations are kept while the pool or a spend ceiling (scripts/lib/spend-admission.mjs) is on: the ceiling counts them. */
+export const agentPoolActive = (env = process.env) => poolEnabled(env) || spendPolicy(env) !== null;
+
 /** The directory of the pool state and of pool.jsonl: OMC_JEV_LOG_DIR, else state/jev under the state directory (the rule of shadow.jsonl). */
 export function poolDir(env, stateDir) {
   return env?.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
@@ -141,6 +145,7 @@ function readPool(dir, now) {
       agentId: typeof record.agent_id === 'string' ? record.agent_id : null,
       subagentType: typeof record.subagent_type === 'string' ? record.subagent_type : null,
       label: typeof record.label === 'string' ? record.label : null,
+      boundTokens: Number.isFinite(record.bound_tokens) && record.bound_tokens > 0 ? record.bound_tokens : 0,
     };
     const expired = record.state === 'pending' ? record.ts < now - PENDING_TTL_MS : record.ts < now - ALIVE_TTL_MS;
     if (expired) {
@@ -176,9 +181,15 @@ export function readPoolState(dir, now = Date.now()) {
  * under the lock), {ok: true, file, alive, occupied, limit} on a reservation, and
  * {ok: true, file: null, untracked: true, ...} when the lock was not obtained in time (fail-open:
  * not a refusal). Throws on a file error (the caller fails open).
+ *
+ * With `spend` (the ceiling of scripts/lib/spend-admission.mjs: observed, ceiling, unit, mode, bound, margin) the
+ * admission runs under the same lock, against the bounds of the reservations already held, and the reservation
+ * records its bound_tokens. A refusal is {ok: false, spend: decision}. Here a lock that is not obtained refuses too:
+ * a launch the ceiling cannot account for is not admitted. A warning of a soft launch without a bound comes back
+ * as `warning`.
  */
-export function reserveAgent({ dir, sessionId, toolUseId, subagentType, label, now = Date.now(), env = process.env, lockBudgetMs }) {
-  const limit = agentLimit(env);
+export function reserveAgent({ dir, sessionId, toolUseId, subagentType, label, now = Date.now(), env = process.env, lockBudgetMs, spend = null }) {
+  const limit = spend !== null && !poolEnabled(env) ? 0 : agentLimit(env); // with the pool off, only the spend ceiling counts
   let result = null;
   const ran = underPoolLock(dir, () => {
     const pool = readPool(dir, now);
@@ -188,17 +199,26 @@ export function reserveAgent({ dir, sessionId, toolUseId, subagentType, label, n
       result = { ok: false, alive, occupied, limit };
       return;
     }
+    const decision = spend === null ? null : admit({ ...spend, reservations: [...pool.alive, ...pool.pending].map((entry) => entry.boundTokens) });
+    if (decision !== null && decision.decision === 'deny') {
+      result = { ok: false, alive, occupied, limit, spend: decision };
+      return;
+    }
     mkdirSync(join(dir, RESERVATION_DIR), { recursive: true });
     const file = `${now}-${Math.random().toString(36).slice(2, 10)}.json`;
     const fd = openSync(join(dir, RESERVATION_DIR, file), 'wx'); // never overwrites a reservation of another call
     try {
-      writeFileSync(fd, JSON.stringify({ ts: now, state: 'pending', session_id: sessionId || null, tool_use_id: toolUseId || null, subagent_type: subagentType || null, ...(label ? { label: String(label).slice(0, 200) } : {}) }) + '\n', 'utf8');
+      writeFileSync(fd, JSON.stringify({ ts: now, state: 'pending', session_id: sessionId || null, tool_use_id: toolUseId || null, subagent_type: subagentType || null, ...(label ? { label: String(label).slice(0, 200) } : {}), ...(decision === null ? {} : { bound_tokens: decision.reserve }) }) + '\n', 'utf8');
     } finally {
       closeSync(fd);
     }
-    result = { ok: true, file, alive, occupied, limit };
+    result = { ok: true, file, alive, occupied, limit, warning: decision?.warning ? decision.code : null };
   }, lockBudgetMs);
-  if (!ran || !result) return { ok: true, file: null, alive: 0, occupied: 0, limit, untracked: true };
+  if (!ran || !result) {
+    // A lock that is busy is not an unreadable ledger: it refuses under its own code, in soft mode too (the ceiling cannot be checked without it).
+    if (spend !== null) return { ok: false, alive: 0, occupied: 0, limit, spend: { decision: 'deny', code: 'spend_pool_lock_busy', warning: false, reserve: 0, spent: 0, ceiling: spend.ceiling } };
+    return { ok: true, file: null, alive: 0, occupied: 0, limit, untracked: true };
+  }
   return result;
 }
 
@@ -418,7 +438,7 @@ export function countSessions({ env = process.env, readCmdline = readFileSync } 
  * no-op (fail-open). Returns true when the state changed.
  */
 export async function handlePoolEvent({ event, sessionId, toolUseId, agentId, agentType, label, cwd, env = process.env, now = Date.now() }) {
-  if (!poolEnabled(env)) return false;
+  if (!agentPoolActive(env)) return false;
   try {
     const omcRoot = await resolveOmcStateRoot(cwd || process.cwd());
     const dir = poolDir(env, join(omcRoot, 'state'));
@@ -432,7 +452,7 @@ export async function handlePoolEvent({ event, sessionId, toolUseId, agentId, ag
 /**
  * Runs the pool handler for a parsed hook event object, as read once by the hook that calls this
  * (scripts/subagent-tracker.mjs and scripts/post-tool-use-failure.mjs, which import this module
- * only when OMC_JEV_POOL=1). A value that is not an object is a no-op. Returns true when the
+ * only when agentPoolActive() is true). A value that is not an object is a no-op. Returns true when the
  * state changed.
  */
 export async function handlePoolHookEvent(data, options = {}) {

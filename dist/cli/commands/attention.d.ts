@@ -1,5 +1,6 @@
 /**
- * `omc attention` - the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1).
+ * `omc attention` - the sessions and OMC items that wait for you. The list needs no switch; replies into a session and the
+ * HUD cache stay behind OMC_ATTENTION=1.
  */
 import { type AttentionResult } from '../../features/attention/index.js';
 export interface AttentionArgs {

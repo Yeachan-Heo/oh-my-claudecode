@@ -1,10 +1,12 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
+  admitHostLoadForStart,
   checkHostLoadGate,
   countLiveSessions,
   gateExpensiveOperation,
   getDefaultGateConfig,
   getHostMetrics,
+  hostLoadGateMode,
   parseGateConfig,
   waitForHostLoadGate,
   HostLoadGateConfig,
@@ -548,6 +550,101 @@ describe('host-load-gate', () => {
 
       const result = gateExpensiveOperation('test', config);
       expect(result.message).toContain('OMC_HOST_LOAD_GATE_DISABLED');
+    });
+  });
+
+  describe('hostLoadGateMode', () => {
+    const cleared = {
+      OMC_HOST_LOAD_GATE: undefined,
+      OMC_HOST_LOAD_GATE_DISABLED: undefined,
+      OMC_HOST_LOAD_THRESHOLD: undefined,
+      OMC_FREE_MEMORY_THRESHOLD: undefined,
+      OMC_MAX_SIBLING_SESSIONS: undefined,
+    };
+
+    it('is off without a switch or a threshold', () => {
+      withEnv(cleared, () => {
+        expect(hostLoadGateMode()).toBe('off');
+      });
+    });
+
+    it('warns when only a threshold is set', () => {
+      withEnv({ ...cleared, OMC_FREE_MEMORY_THRESHOLD: '512' }, () => {
+        expect(hostLoadGateMode()).toBe('warn');
+      });
+    });
+
+    it('turns the gate off for OMC_HOST_LOAD_GATE=off or 0 even with a threshold', () => {
+      for (const value of ['off', '0', ' OFF ']) {
+        withEnv({ ...cleared, OMC_HOST_LOAD_GATE: value, OMC_FREE_MEMORY_THRESHOLD: '512' }, () => {
+          expect(hostLoadGateMode()).toBe('off');
+        });
+      }
+    });
+
+    it('writes no stderr line for a saturated host when OMC_HOST_LOAD_GATE=0', () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        withEnv({ ...cleared, OMC_HOST_LOAD_GATE: '0', OMC_FREE_MEMORY_THRESHOLD: '1000000000' }, () => {
+          expect(() => admitHostLoadForStart()).not.toThrow();
+        });
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('unreadable gate variables', () => {
+    const cleared = {
+      OMC_HOST_LOAD_GATE: undefined,
+      OMC_HOST_LOAD_GATE_DISABLED: undefined,
+      OMC_HOST_LOAD_THRESHOLD: undefined,
+      OMC_FREE_MEMORY_THRESHOLD: undefined,
+      OMC_MAX_SIBLING_SESSIONS: undefined,
+    };
+
+    function admitWithStderr(vars: Record<string, string | undefined>): ReturnType<typeof vi.spyOn> {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      withEnv({ ...cleared, ...vars }, () => {
+        expect(() => admitHostLoadForStart()).not.toThrow();
+      });
+      return errorSpy;
+    }
+
+    it('names an unknown OMC_HOST_LOAD_GATE value on stderr while the gate stays off', () => {
+      const errorSpy = admitWithStderr({ OMC_HOST_LOAD_GATE: 'enforced' });
+      try {
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy).toHaveBeenCalledWith(
+          'warning: host load gate: ignoring OMC_HOST_LOAD_GATE="enforced" (use off, warn or enforce)',
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('names an unreadable threshold on stderr', () => {
+      const errorSpy = admitWithStderr({ OMC_FREE_MEMORY_THRESHOLD: '2GB' });
+      try {
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy).toHaveBeenCalledWith(
+          'warning: host load gate: ignoring OMC_FREE_MEMORY_THRESHOLD="2GB" (use a non-negative whole number of MB)',
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('writes nothing for an unset variable, for off, or for 0', () => {
+      for (const vars of [{}, { OMC_HOST_LOAD_GATE: 'off' }, { OMC_HOST_LOAD_GATE: '0' }]) {
+        const errorSpy = admitWithStderr(vars);
+        try {
+          expect(errorSpy).not.toHaveBeenCalled();
+        } finally {
+          errorSpy.mockRestore();
+        }
+      }
     });
   });
 

@@ -5,8 +5,8 @@
  */
 
 import { z } from 'zod';
-import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../features/sandbox/local-worktree.js';
-import { SandboxError } from '../features/sandbox/spi.js';
+import { LOCAL_WORKTREE_HANDLE } from '../features/sandbox/local-worktree.js';
+import { SandboxError, createLocalWorktreeProvider } from '../features/sandbox/index.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 

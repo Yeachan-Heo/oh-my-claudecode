@@ -16,10 +16,13 @@ export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
 export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
+export { clearInjectedRules } from './storage.js';
 export declare function loadMediaUnderstanding(): Promise<{
     transcribeQueued: typeof import("../../voice/stt.js").transcribeQueued;
     mediaSettings: typeof import("../../tools/media-frames.js").mediaSettings;
     writeContactSheet: typeof import("../../tools/media-frames.js").writeContactSheet;
+    extractAudio: typeof import("../../tools/media-frames.js").extractAudio;
+    speechEnv: typeof import("../../tools/media-frames.js").speechEnv;
 }>;
 /**
  * Create a rules injector hook for Claude Code.
@@ -31,7 +34,7 @@ export declare function createRulesInjectorHook(workingDirectory: string): {
     /**
      * Process a tool execution and inject rules if relevant.
      */
-    processToolExecution: (toolName: string, filePath: string, sessionId: string, maxChars?: number, measure?: (text: string) => number, scheduleCommit?: (commit: () => void) => void) => string;
+    processToolExecution: (toolName: string, filePath: string, sessionId: string, maxChars?: number, measure?: (text: string) => number, scheduleCommit?: (commit: () => void) => void, agentId?: string) => string;
     /**
      * Get rules for a specific file without marking as injected.
      */

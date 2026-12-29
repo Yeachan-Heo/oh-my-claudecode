@@ -1,7 +1,7 @@
 ---
 name: cancel
 aliases: [cancel-ralph]
-description: Cancel any active OMC mode (autopilot, ralph, ultragoal, swarm, ultrapilot, pipeline, team) and clean up retired legacy state
+description: "Cancel any OMC mode (autopilot, autoresearch, ralph, ultragoal, swarm, pipeline, team)."
 argument-hint: "[--force] [--all]"
 level: 2
 ---
@@ -39,6 +39,7 @@ concrete id is still read, cancelled, and cleared independently.
 Automatically detects and cancels active modes:
 
 - **Autopilot**: Stops the workflow while preserving progress for resume.
+- **Autoresearch**: Stops the research run; its `.omc/autoresearch/` mission and evaluation artifacts are kept. A cron job that reruns the mission (see `skills/autoresearch/SKILL.md`, Cron_Integration) is not removed by cancel: remove that job separately in the scheduler that holds it.
 - **Ralph**: Stops the persistence loop.
 - **Legacy Ultrawork / UltraQA**: Removes stale upgraded-installation state only;
   neither is a live workflow.
@@ -91,11 +92,11 @@ Replace `MODE` with the specific mode (for example `ralplan`, `ralph`,
 # Emergency fallback: direct file removal for one identified session only.
 SESSION_ID="${OMC_SESSION_ID:-${CLAUDE_SESSION_ID:-${CLAUDECODE_SESSION_ID:-}}}"
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || { d="$PWD"; while [ "$d" != "/" ] && [ ! -d "$d/.omc" ]; do d="$(dirname "$d")"; done; echo "$d"; })"
-sha256portable() { printf '%s' "$1" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16; }
+sha256portable() { (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16; }
 
 if [ -n "${OMC_STATE_DIR:-}" ]; then
   SOURCE="$(git remote get-url origin 2>/dev/null || echo "$REPO_ROOT")"
-  HASH="$(sha256portable "$SOURCE")"
+  HASH="$(printf '%s' "$SOURCE" | sha256portable)"
   DIR_NAME="$(basename "$REPO_ROOT" | sed 's/[^a-zA-Z0-9_-]/_/g')"
   OMC_STATE="$OMC_STATE_DIR/${DIR_NAME}-${HASH}/state"
 elif [ "$REPO_ROOT" != "/" ] && [ -d "$REPO_ROOT/.omc" ]; then
@@ -167,11 +168,12 @@ Use this dependency order when several modes appear in one scoped status:
 2. Standalone Ralph
 3. Retired Ultrawork and UltraQA
 4. Ultragoal runtime guard
-5. Shared Swarm state (global pass only)
-6. Ultrapilot and Pipeline
-7. Native Team
-8. Legacy OMC Teams
-9. Plan Consensus and Self-Improve
+5. Autoresearch
+6. Shared Swarm state (global pass only)
+7. Ultrapilot and Pipeline
+8. Native Team
+9. Legacy OMC Teams
+10. Plan Consensus and Self-Improve
 
 Ralph linked to Team is excluded from the standalone step and is handled only
 after Team succeeds; this prevents the persistence loop from outliving workers.
@@ -206,8 +208,8 @@ dependent failure and retry it in the same session.
    captured team name and active worker labels. Never select a Team from an
    aggregate read.
 2. On graceful paths, signal each named teammate through the active surface,
-   wait up to 15 seconds per member, then reconcile for 5 more seconds. Record
-   acknowledgements and timeouts. Forced paths skip both waits.
+   wait up to `team.ops.shutdownTimeoutMs` (default 15000 ms) per member, then reconcile for 5 more seconds. Record
+   acknowledgements and timeouts. Forced paths skip both waits. The wait comes from `team.ops.shutdownTimeoutMs`, read from the project `.claude/omc.jsonc`, then the user config; the project value wins.
 3. After graceful confirmation/timeouts (or immediately when forced), clear
    `state_clear(mode="team", session_id="<session_id>")`. If the protected
    clear fails for lock, ownership, corruption, or another reason, retain Team
@@ -245,6 +247,12 @@ if Team fails, Ralph remains protected. Both operations use the selected id.
 **Other modes**
 
 - Standalone Ralph: `state_clear(mode="ralph", session_id="<session_id>")`.
+  When a refusal names another project directory, call
+  `state_clear(mode="ralph", session_id="<session_id>", workingDirectory="<that directory>")`
+  once, before any clear of the start directory. The call clears this session's
+  Ralph copies there and then the start directory's copy; it is refused unless
+  the start directory holds this session's own Ralph state for its project.
+- Autoresearch: `state_clear(mode="autoresearch", session_id="<session_id>")`; its `.omc/autoresearch/` artifacts stay. Its cron job, if one was set up, is not touched: remove it separately.
 - Retired Ultrawork: `state_clear(mode="ultrawork", session_id="<session_id>")`
   only for the stale scoped record; never reactivate or route it.
 - Retired UltraQA: `state_clear(mode="ultraqa", session_id="<session_id>")`
@@ -336,6 +344,7 @@ use `--all` to enumerate other sessions and perform the global pass.
 | Mode | Cancellation result |
 |---|---|
 | Autopilot | `active=false` with progress, phase, plan, and verdicts preserved |
+| Autoresearch | Mode state cleared when the scoped operation succeeds; `.omc/autoresearch/` artifacts kept; its cron job not removed |
 | Ralph, Ultrawork, UltraQA, Swarm, Ultrapilot, Pipeline | State cleared when the protected scoped/global operation succeeds |
 | Ultragoal | Runtime guard cleared; durable plan/ledger preserved |
 | Team | Handoffs and uncaptured runtime roots preserved; selected state cleared only after its flow |

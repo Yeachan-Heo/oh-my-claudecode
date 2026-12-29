@@ -11,6 +11,7 @@ import { basename, resolve, dirname, parse, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { resolveDevContainerContext, hostUriToContainerUri, containerUriToHostUri } from './devcontainer.js';
 import { getServerForFile, commandExistsAsync } from './servers.js';
+import { registerOwned, unregisterOwned } from '../../../scripts/lib/owned-processes.mjs';
 /** Decimal magnitude whose integrality can be decided from the text. */
 const DECIMAL_INTEGER_TEXT = /^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 /** Largest timeout delay Node.js timers preserve without overflowing to 1 ms. */
@@ -227,6 +228,8 @@ export class LspClient {
                 windowsHide: true
             });
             const child = this.process;
+            // A dev container's child is the docker CLI, so it is not recorded. No pid (failed spawn): nothing is recorded.
+            const registration = this.devContainerContext ? null : registerOwned({ pid: child.pid ?? 0, kind: 'lsp', group: false });
             child.stdout?.on('data', (data) => {
                 if (this.process !== child || this.connectionGeneration !== connectionGeneration)
                     return;
@@ -252,12 +255,14 @@ export class LspClient {
                 });
             }
             child.on('error', (error) => {
+                unregisterOwned(registration);
                 if (this.process !== child || this.connectionGeneration !== connectionGeneration)
                     return;
                 this.handleTransportFailure(error);
                 reject(new Error(`Failed to start LSP server: ${error.message}`));
             });
             child.on('exit', (code) => {
+                unregisterOwned(registration);
                 if (this.process !== child || this.connectionGeneration !== connectionGeneration)
                     return;
                 this.process = null;
@@ -1417,13 +1422,25 @@ export class LspClientManager {
     inFlightCount = new Map();
     idleDeadlines = new Map();
     idleTimer = null;
+    exitOnSignal;
+    cleanupHandlersRegistered = false;
     /**
      * @param options.exitOnSignal Off by default. When on, a signal that no other listener is left to handle
      *   is re-sent to the process so its default action ends it. Only the process owner should enable it.
      */
     constructor(options = {}) {
         this.startIdleCheck();
-        this.registerCleanupHandlers(options.exitOnSignal === true);
+        this.exitOnSignal = options.exitOnSignal === true;
+    }
+    /**
+     * Registers the cleanup handlers once, when the first LSP server starts. Importing this module or
+     * constructing a manager leaves the process signals alone, so a CLI that never starts a server keeps its own handling.
+     */
+    ensureCleanupHandlers() {
+        if (this.cleanupHandlersRegistered)
+            return;
+        this.cleanupHandlersRegistered = true;
+        this.registerCleanupHandlers(this.exitOnSignal);
     }
     /**
      * Register process exit/signal handlers to kill all spawned LSP server processes.
@@ -1552,6 +1569,7 @@ export class LspClientManager {
         }
         let pending = this.pendingClients.get(key);
         if (!pending) {
+            this.ensureCleanupHandlers();
             const client = new LspClient(workspaceRoot, serverConfig, devContainerContext);
             const generation = this.clientGeneration;
             const promise = client.connect().then(() => {

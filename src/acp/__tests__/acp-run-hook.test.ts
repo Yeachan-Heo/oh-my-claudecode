@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -78,6 +78,21 @@ describe('PreToolUse guard for acp_run', () => {
         agent_type: 'oh-my-claudecode:analyst',
       },
       ACP_ON,
+    );
+
+    expect(output?.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('denies acp_run for an agent definition with CRLF line endings that disallows Write and Edit', () => {
+    const pluginRoot = join(tmp, 'plugin');
+    mkdirSync(join(pluginRoot, 'agents'), { recursive: true });
+    writeFileSync(
+      join(pluginRoot, 'agents', 'acp-crlf-writer.md'),
+      ['---', 'name: acp-crlf-writer', 'description: test agent', 'disallowedTools: Write, Edit', '---', 'Body text.', ''].join('\r\n'),
+    );
+    const output = runHook(
+      { tool_name: ACP_RUN, tool_input: { agent: 'claude', task: 'x' }, permission_mode: 'default', agent_type: 'acp-crlf-writer' },
+      { ...ACP_ON, CLAUDE_PLUGIN_ROOT: pluginRoot },
     );
 
     expect(output?.hookSpecificOutput?.permissionDecision).toBe('deny');

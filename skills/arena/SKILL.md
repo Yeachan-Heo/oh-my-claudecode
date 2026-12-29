@@ -1,6 +1,6 @@
 ---
 name: arena
-description: "Run parallel candidates at one brief and synthesize one artifact: isolated fan-out, rubric-first selection, an available judge from another vendor than the parent, and attributed grafts. Explicit opt-in only."
+description: "Run parallel candidates on one brief, then synthesize one artifact. Explicit opt-in only."
 aliases: []
 metadata:
   credits:

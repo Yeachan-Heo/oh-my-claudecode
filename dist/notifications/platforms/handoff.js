@@ -9,15 +9,18 @@ import { platformSwitchName } from "./registry.js";
 import { presenceCommandOk, readScreenLock } from "../../lib/presence.js";
 /** A probe answer is reused this long, so the adapters of one dispatch share one probe instead of one each. */
 const PROBE_REUSE_MS = 2000;
-/** Wraps a sensor so that a probe runs again only after PROBE_REUSE_MS; the screen probe and each command have their own answer. */
+/**
+ * Wraps a sensor so that a probe runs again only after PROBE_REUSE_MS; the screen probe and each command have their own
+ * answer. Used for one dispatch only: a held notification is not sent again, so a later one must read the lock anew.
+ */
 export function cachedPresenceSensor(sensor, now = Date.now) {
-    let locked;
+    let screen;
     const commands = new Map();
     return {
         screenLock: () => {
-            if (locked === undefined || now() - locked.at >= PROBE_REUSE_MS)
-                locked = { at: now(), value: sensor.screenLock() };
-            return locked.value;
+            if (!screen || now() - screen.at >= PROBE_REUSE_MS)
+                screen = { at: now(), value: sensor.screenLock() };
+            return screen.value;
         },
         presenceCommandOk: (command) => {
             const hit = commands.get(command);

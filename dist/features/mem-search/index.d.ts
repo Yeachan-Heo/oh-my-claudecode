@@ -3,7 +3,7 @@
  * OMC_OBSERVATIONS=1, the observations and summaries of the project's events database. A row is read back by a 10-character id: the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. The kind names the project
  * (a hash of its root), so projects that share one index file never see each other's rows: the id, the state key and every
  * read carry it. Observation and summary rows have the kinds `observation` and `summary`: they come from the events database
- * under the project's own OMC state root, and the ids the session start index shows name them. Only transcript rows whose
+ * under the project's OMC state root, and the ids the session start index shows name them. Only transcript rows whose
  * working directory (`cwd`) lies inside the project's roots are indexed. Secrets are masked
  * before a row is stored.
  */
@@ -49,17 +49,12 @@ export interface MemSearchOptions {
     limit?: number;
 }
 /**
- * The rows of the project that match the query, best first, one per row id. An observation or summary row counts only when its
- * session belongs to the project. The filter runs on the pool that search returns: at most SEARCH_CANDIDATES (50) best sources
- * across both tables. Rows of other projects in that pool take no slot of the result, but they can push this project's own rows
- * out of the pool, so the result may hold fewer than `limit` rows.
+ * The rows of the project that match the query, best first, one per row id (see projectRowFilter). The filter runs on the pool
+ * that search returns: at most SEARCH_CANDIDATES (50) best sources across both tables. Rows of other projects in that pool
+ * take no slot of the result, but they can push this project's own rows out of the pool, so the result may hold fewer than
+ * `limit` rows.
  */
 export declare function searchMem(store: FtsStore | null, projectRoot: string, options: MemSearchOptions): MemHit[];
-/**
- * An observation or summary row has no project of its own. It belongs to the project whose transcripts hold its session: the
- * sources of that session include a transcript row of this project.
- */
-export declare function ownsSession(store: FtsStore, projectRoot: string, session: string | null): boolean;
 /**
  * The row of the project with this id and up to `before` and `after` rows of the same reference around it, in time order.
  * Null for an unknown id and for a row of another project.

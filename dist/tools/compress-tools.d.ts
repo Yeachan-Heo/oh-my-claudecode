@@ -12,7 +12,8 @@ type Reply = {
     }>;
     isError?: boolean;
 };
-declare const ctxCompressTool: {
+/** The compress tools bound to a session's directory, or to the host's project when none is given. */
+export declare function createCompressTools(sessionDirectory?: string): ({
     name: string;
     description: string;
     annotations: {
@@ -26,8 +27,7 @@ declare const ctxCompressTool: {
         content: z.ZodOptional<z.ZodString>;
     };
     handler: (args: unknown) => Promise<Reply>;
-};
-declare const ctxStatsTool: {
+} | {
     name: string;
     description: string;
     annotations: {
@@ -40,5 +40,5 @@ declare const ctxStatsTool: {
         scope: z.ZodOptional<z.ZodEnum<["session", "all"]>>;
     };
     handler: (args: unknown) => Promise<Reply>;
-};
-export { ctxCompressTool, ctxStatsTool };
+})[];
+export {};

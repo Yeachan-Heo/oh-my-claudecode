@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
-import { getRuntimePackageRoot } from '../../../installer/index.js';
+import { getRuntimePackageRoot } from '../../../utils/package-dir.js';
 import { instructionsInstallWorkflowCommand, instructionsPlanCommand } from '../instructions.js';
 import {
   captureLogger,

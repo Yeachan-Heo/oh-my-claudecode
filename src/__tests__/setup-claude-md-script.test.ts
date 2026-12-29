@@ -89,6 +89,21 @@ function coordinatorHandshake(coordinator: string): CoordinatorHandshake {
   return JSON.parse(result.stdout) as CoordinatorHandshake;
 }
 
+// The committed coordinator is refreshed by release builds, so older tracked builds
+// render the bare canonical block while rebuilt builds record the content digest.
+// Accept only those two exact renderings and verify the digest whenever it is present.
+function expectInstalledManagedClaudeMd(installed: string, canonical: string): void {
+  const start = '<!-- OMC:START -->\n';
+  const end = '<!-- OMC:END -->\n';
+  expect(canonical.startsWith(start)).toBe(true);
+  expect(canonical.endsWith(end)).toBe(true);
+  const inner = canonical.slice(start.length, canonical.length - end.length);
+  const digest = createHash('sha256').update(inner, 'utf8').digest('hex');
+  const withDigest = `${start}<!-- OMC:DIGEST:${digest} -->\n${inner}${end}`;
+  if (installed === canonical) return;
+  expect(installed).toBe(withDigest);
+}
+
 // Fixture compilation exercises coordinator behavior with synthetic documents. It
 // does not prove that a clean plugin checkout ships a runnable coordinator; the
 // issue #3476 suite below tests that committed runtime surface.
@@ -185,8 +200,10 @@ describe('setup-claude-md.sh committed plugin shipping surface (issue #3476)', (
     });
 
     expect(result.status).toBe(0);
-    expect(readFileSync(join(fixture.projectRoot, '.claude', 'CLAUDE.md'), 'utf-8'))
-      .toBe(readFileSync(join(fixture.pluginRoot, 'docs', 'CLAUDE.md'), 'utf-8'));
+    expectInstalledManagedClaudeMd(
+      readFileSync(join(fixture.projectRoot, '.claude', 'CLAUDE.md'), 'utf-8'),
+      readFileSync(join(fixture.pluginRoot, 'docs', 'CLAUDE.md'), 'utf-8'),
+    );
     expect(readFileSync(join(fixture.projectRoot, '.claude', 'skills', 'wiki', 'SKILL.md'), 'utf-8'))
       .toBe(readFileSync(join(fixture.pluginRoot, 'skills', 'wiki', 'SKILL.md'), 'utf-8'));
   });
@@ -267,7 +284,7 @@ describe('setup-claude-md.sh committed plugin shipping surface (issue #3476)', (
     const activeHandshake = coordinatorHandshake(join(activeRoot, COMMITTED_COORDINATOR));
     expect(result.status).toBe(0);
     const installed = readFileSync(join(projectRoot, '.claude', 'CLAUDE.md'), 'utf-8');
-    expect(installed).toBe(activeDocs);
+    expectInstalledManagedClaudeMd(installed, activeDocs);
     expect(installed).toContain(`<!-- OMC:VERSION:${activeHandshake.engineVersion} -->`);
   });
 });
@@ -434,7 +451,7 @@ Use the real docs file.
 
     const excludeContents = readFileSync(excludePath, 'utf-8');
     expect(excludeContents).toContain('# BEGIN OMC local artifacts');
-    expect(excludeContents).toContain('!.omc/');
+    expect(excludeContents).toContain('!/.omc/');
     expect(excludeContents).toContain('.omc/*');
     expect(excludeContents).toContain('!.omc/skills/');
     expect(excludeContents).toContain('!.omc/skills/**');
@@ -480,7 +497,7 @@ Use the real docs file.
 
     const excludePath = join(fixture.projectRoot, '.git', 'info', 'exclude');
     const excludeContents = readFileSync(excludePath, 'utf-8');
-    expect(excludeContents).toContain('!.omc/');
+    expect(excludeContents).toContain('!/.omc/');
     expect(excludeContents).toContain('.omc/*');
     expect(excludeContents).toContain('!.omc/skills/');
     expect(excludeContents).toContain('!.omc/skills/**');
@@ -597,7 +614,7 @@ Use the real docs file.
 
     const excludePath = join(fixture.projectRoot, '.git', 'info', 'exclude');
     writeFileSync(excludePath, `# BEGIN OMC local artifacts
-!.omc/
+!/.omc/
 .omc/*
 !.omc/skills/
 !.omc/skills/**
@@ -2078,6 +2095,31 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     expect(result.stderr).toContain('Managed doctor root lacks the required coordinator surface');
     expect(readFileSync(claudeMd, 'utf-8')).toBe('keep me\n');
     expect(readFileSync(companion, 'utf-8')).toBe('keep companion\n');
+  });
+
+  it('keeps an unmarked custom wiki skill untouched during an overwrite run and warns', () => {
+    const fixture = createIssue3743Fixture();
+    const configDir = join(fixture.homeRoot, '.claude');
+    const skillPath = join(configDir, 'skills', 'wiki', 'SKILL.md');
+    mkdirSync(join(configDir, 'skills', 'wiki'), { recursive: true });
+    writeFileSync(skillPath, '# User-managed wiki skill\n');
+
+    // Not a doctor run: the wiki skill install (and its warning) only runs outside OMC_SETUP_DOCTOR_ROOT.
+    const result = spawnSync('bash', [join(fixture.checkoutRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+      cwd: fixture.projectRoot,
+      env: {
+        ...process.env,
+        HOME: fixture.homeRoot,
+        CLAUDE_CONFIG_DIR: configDir,
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(result.status).toBe(0);
+    expect(readFileSync(skillPath, 'utf-8')).toBe('# User-managed wiki skill\n');
+    expect(() => readFileSync(join(configDir, 'skills', 'wiki', '.omc-managed'), 'utf-8')).toThrow();
+    expect(`${result.stdout}\n${result.stderr}`).toContain('user-managed');
   });
 
   it('does not overwrite an existing custom wiki skill during a doctor repair', () => {

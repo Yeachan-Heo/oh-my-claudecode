@@ -1,22 +1,18 @@
 /**
- * Teams as a destination of message_channel. A message goes to one fixed destination set in the environment, so a model
- * cannot pick another one. OMC_TEAMS_DELIVERY_MODE selects how: `incoming_webhook` posts JSON to an incoming webhook
- * URL, and `graph` posts a text message to a chat with the app token. Unset, the destination is off.
+ * Teams as a destination of message_channel. A message goes to one fixed webhook set in the environment, so a model
+ * cannot pick another destination. OMC_TEAMS_DELIVERY_MODE must be `incoming_webhook`, which posts JSON to an incoming
+ * webhook URL. Unset, the destination is off. There is no Graph mode: Graph accepts a chat message from an application
+ * token only for migration imports (Teamwork.Migrate.All), not for a chat in use.
  */
-import { createGraphClient, readGraphCredentials } from './client.js';
 /** Sends one text message to Teams and returns a short result. A failure never prints the webhook URL. */
 export async function sendTeamsMessage(text, deps) {
-    return deliver(text, deps.env ?? process.env, deps);
-}
-async function deliver(text, env, deps) {
+    const { http, env = process.env } = deps;
     const mode = env.OMC_TEAMS_DELIVERY_MODE;
     if (mode === 'incoming_webhook')
-        return postWebhook(text, env, deps.http);
-    if (mode === 'graph')
-        return postChat(text, env, deps.fetch);
+        return postWebhook(text, env, http);
     if (!mode)
-        throw new Error('Teams delivery is off: set OMC_TEAMS_DELIVERY_MODE to incoming_webhook or graph');
-    throw new Error(`OMC_TEAMS_DELIVERY_MODE must be incoming_webhook or graph, not ${mode.slice(0, 40)}`);
+        throw new Error('Teams delivery is off: set OMC_TEAMS_DELIVERY_MODE to incoming_webhook');
+    throw new Error('OMC_TEAMS_DELIVERY_MODE must be incoming_webhook');
 }
 async function postWebhook(text, env, http) {
     const url = env.OMC_TEAMS_WEBHOOK_URL;
@@ -33,13 +29,6 @@ async function postWebhook(text, env, http) {
     if (response.status < 200 || response.status >= 300)
         throw new Error(`Teams webhook: HTTP ${response.status}`);
     return 'sent';
-}
-async function postChat(text, env, fetchFn) {
-    const chatId = env.OMC_TEAMS_CHAT_ID;
-    if (!chatId)
-        throw new Error('OMC_TEAMS_CHAT_ID is not set');
-    const client = createGraphClient({ credentials: readGraphCredentials(env), fetch: fetchFn });
-    return `sent ${await client.postChatMessage(chatId, text)}`;
 }
 function isHttps(value) {
     try {

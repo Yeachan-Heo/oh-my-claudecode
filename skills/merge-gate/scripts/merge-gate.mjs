@@ -9,6 +9,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isProtectedPath } from '../../../scripts/lib/pr-protected-paths.mjs';
+import { normalizeChecks } from '../../pr-program/scripts/collect-snapshot.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -47,6 +48,19 @@ function parseVerdict(stdout) {
   } catch {
     return 'unknown';
   }
+}
+
+// The status checks of a head: each check named under its verdict, and the state of all of them together. An empty list is
+// `none`; a check's verdict is the collector's verdict for a list of that one check.
+function checksOf(rollup) {
+  const items = Array.isArray(rollup) ? rollup : [];
+  const named = { failed: [], pending: [], unknown: [] };
+  for (const item of items) {
+    const verdict = normalizeChecks([item]);
+    if (verdict !== 'passed') named[verdict].push(String(item?.name ?? item?.context ?? ''));
+  }
+  const state = items.length === 0 ? 'none' : normalizeChecks(items);
+  return { state, ...named };
 }
 
 // A glob with `*` (one path segment), `**` (any depth, with `**\/` also matching none) and `?`.
@@ -143,20 +157,25 @@ function repositoryIdOf(run) {
 
 export function decide({ run, ledger, config = {}, args }) {
   const pr = String(args.pr);
+  // The checks are read and shown with --checks, and always with requireChecks, which also holds the merge on them.
+  const showChecks = args.checks === true || config.requireChecks === true;
+  const viewFields = 'headRefOid,baseRefOid,baseRefName,headRefName,state,mergeable,reviewDecision,author';
   const view = parseJson(
-    run('gh', ['pr', 'view', pr, '--json', 'headRefOid,baseRefOid,baseRefName,headRefName,state,mergeable,reviewDecision,author']),
+    run('gh', ['pr', 'view', pr, '--json', showChecks ? `${viewFields},statusCheckRollup` : viewFields]),
     'gh pr view',
   );
   const headSha = view.headRefOid;
   const local = run('git', ['rev-parse', 'HEAD']);
-  // The owner override covers only the `mergeable` state (conflicts), never the review, the verification or the threads.
-  // The gate reads no status checks: --admin is passed to gh, which bypasses branch protection.
+  // The owner override covers only the `mergeable` state (conflicts), never the review, the verification, the threads or the checks.
+  // --admin is passed to gh, which bypasses branch protection; the gate reads the checks only with --checks or requireChecks.
   const overrides = args.admin === true && args.ownerRequested === true;
   const reasons = [];
 
   if (local.code !== 0 || local.stdout.trim() !== headSha) reasons.push('head_mismatch');
   if (view.state !== 'OPEN') reasons.push('not_open');
   if (view.mergeable !== 'MERGEABLE' && !overrides) reasons.push('not_mergeable');
+  const checks = showChecks ? checksOf(view.statusCheckRollup) : null;
+  if (config.requireChecks === true && checks.state !== 'passed') reasons.push(`ci_${checks.state}`);
 
   const repo = parseJson(run('gh', ['repo', 'view', '--json', 'owner,name']), 'gh repo view');
   const owner = repo.owner.login;
@@ -222,21 +241,23 @@ export function decide({ run, ledger, config = {}, args }) {
     head_sha: headSha,
     method: config.mergeMethod ?? 'squash',
     base: view.baseRefName,
+    ...(checks ? { checks } : {}),
   };
 }
 
 function parseArgs(argv) {
-  const parsed = { pr: '', execute: false, admin: false, ownerRequested: false, maintainerAuthorized: false };
+  const parsed = { pr: '', execute: false, admin: false, ownerRequested: false, maintainerAuthorized: false, checks: false };
   for (const arg of argv) {
     if (arg === '--execute') parsed.execute = true;
     else if (arg === '--admin') parsed.admin = true;
     else if (arg === '--owner-requested') parsed.ownerRequested = true;
     else if (arg === '--maintainer-authorized') parsed.maintainerAuthorized = true;
+    else if (arg === '--checks') parsed.checks = true;
     else if (/^\d+$/.test(arg) && parsed.pr === '') parsed.pr = arg;
     else throw new Error(`Unexpected argument: ${arg}`);
   }
   if (parsed.pr === '') {
-    throw new Error('Usage: merge-gate.mjs <pr> [--execute] [--admin --owner-requested] [--maintainer-authorized]');
+    throw new Error('Usage: merge-gate.mjs <pr> [--execute] [--admin --owner-requested] [--maintainer-authorized] [--checks]');
   }
   return parsed;
 }
@@ -248,7 +269,7 @@ function repoRoot(run) {
   return reply.stdout.trim();
 }
 
-// .omc/merge-gate.json of the repository root: optional protectedPaths (glob list) and mergeMethod.
+// .omc/merge-gate.json of the repository root: optional protectedPaths (glob list), mergeMethod and requireChecks (boolean).
 // The project's own .omc directory (getProjectOmcDir in the built plugin), not the state root.
 async function loadConfig(root) {
   const api = await import(pathToFileURL(join(PLUGIN_ROOT, 'dist/lib/worktree-paths.js')).href);
@@ -261,6 +282,9 @@ async function loadConfig(root) {
   if (config.protectedPaths !== undefined
     && !(Array.isArray(config.protectedPaths) && config.protectedPaths.every((item) => typeof item === 'string'))) {
     throw new Error('.omc/merge-gate.json: protectedPaths must be a list of strings');
+  }
+  if (config.requireChecks !== undefined && typeof config.requireChecks !== 'boolean') {
+    throw new Error('.omc/merge-gate.json: requireChecks must be true or false');
   }
   return config;
 }
@@ -311,7 +335,7 @@ export async function main(argv, deps = {}) {
     result = decide({
       run,
       ledger,
-      config: { env, protectedPaths: config.protectedPaths, mergeMethod: config.mergeMethod },
+      config: { env, protectedPaths: config.protectedPaths, mergeMethod: config.mergeMethod, requireChecks: config.requireChecks },
       args: parsed,
     });
   } catch (error) {

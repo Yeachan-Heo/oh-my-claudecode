@@ -12,6 +12,8 @@ export interface SSRFValidationResult {
     allowed: boolean;
     reason?: string;
 }
+/** True for an address outside the public internet, or for a value that is not an IP address at all. */
+export declare function isNonPublicAddress(address: string): boolean;
 /**
  * Validate a URL to prevent SSRF attacks
  * @param urlString The URL to validate
@@ -25,6 +27,11 @@ export interface AnthropicBaseUrlOptions {
      */
     allowLoopbackPort?: number;
 }
+/**
+ * True when the URL is exactly http://127.0.0.1:<port> or http://localhost:<port> with the
+ * given port, no credentials and no cloud metadata path. Nothing else qualifies.
+ */
+export declare function isAllowedLoopbackProxyUrl(urlString: string, port: number | undefined): boolean;
 /**
  * Validate ANTHROPIC_BASE_URL for safe usage
  * This is a convenience function that also enforces HTTPS preference.

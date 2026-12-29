@@ -17,6 +17,11 @@ export function platformAdapter(id) {
 export function platformAdapters() {
     return [...adapters.values()];
 }
+/** The adapter with this id when it can answer in a chat by chat id. */
+export function chatAdapter(id) {
+    const adapter = platformAdapter(id);
+    return adapter?.sendToChat ? adapter : undefined;
+}
 /** The environment switch of a platform: OMC_<ID>, with dashes read as underscores. */
 export function platformSwitchName(id) {
     return `OMC_${id.toUpperCase().replace(/-/g, "_")}`;

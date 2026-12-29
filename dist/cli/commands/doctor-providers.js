@@ -3,22 +3,29 @@
  * the profiles of providers.jsonc, the copilot CLI when OMC_COPILOT_CLI=1 and Jev when it is enabled.
  *
  * Only an explicit call runs it. It reads files, runs each provider CLI with `--version`, and runs
- * `claude auth status` (3 s limit, its output is not printed). It sends no request to a provider.
+ * `claude auth status` (3 s limit, its output is not printed). With OMC_CODEX_DISCOVERY=1 it asks the codex
+ * app-server for its model list and account state (3 s limit; no model call; see codex-model-discovery).
+ * It sends no model request.
  * It never reads a key value: a profile shows only which key source it names. The table exits 0
  * whatever it finds; a config that cannot be loaded exits 1, as `omc doctor team-routing` does.
  */
 import { spawnSync } from 'node:child_process';
+import { resolveExternalModel } from '../../team/stage-router.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { parseJevCore, isJevEnabled } from '../../hooks/jev/config.js';
+import { apiKeyIsSet } from './jev-status.js';
+import { codexDiscoveryTimeoutMs, codexModelListed, discoverCodexModels } from '../../lib/codex-model-discovery.js';
 import { probeCli, probeTeamCli } from '../../team/cli-detection.js';
 import { getCliBinaryName, getContract, resolveDefaultWorkerModel } from '../../team/model-contract.js';
 import { parseJsonc } from '../../utils/jsonc.js';
-import { listKnownProviders } from '../../team/providers.js';
+import { isKnownProvider, listKnownProviders } from '../../team/providers.js';
 const AUTH_TIMEOUT_MS = 3000;
+const CODEX_DISCOVERY_MAX_MS = 3000;
 const VERSION_PATTERN = /(\d+)\.(\d+)(?:\.(\d+))?/;
 const MAX_FIXES = 3;
 // Commands that log a CLI in, per provider. A provider without an entry has no known login command.
@@ -82,16 +89,23 @@ function cliAuth(provider, probe) {
 function modelOf(provider, cfg) {
     const specs = Object.values(cfg.team?.roleRouting ?? {});
     const routed = specs.find((spec) => spec?.provider === provider && nonEmpty(spec.model) !== null);
+    // A tier name (HIGH, MEDIUM, LOW) is the model the worker runs with, so it is resolved here the way the stage router resolves it.
+    if (provider === 'codex' && routed)
+        return resolveExternalModel('codex', routed.model, cfg);
     return nonEmpty(routed?.model) ?? resolveDefaultWorkerModel(provider, process.env, cfg.externalModels?.defaults) ?? '-';
 }
-function cliRow(provider, cfg) {
+async function cliRow(provider, cfg) {
     const probe = probeTeamCli(provider);
     const auth = cliAuth(provider, probe);
     const version = nonEmpty(probe.version) ?? '';
     const floor = cfg.team?.providerMinVersions?.[provider];
     const fixes = [];
     let status = 'ok';
-    if (!probe.found) {
+    if (provider !== 'claude' && isExternalLLMDisabled()) {
+        // The security policy refuses the contract and the probe, so there is nothing to install or log in to.
+        status = 'blocked';
+    }
+    else if (!probe.found) {
         status = 'missing';
         fixes.push({ rank: 2, text: getContract(provider).installInstructions });
     }
@@ -104,17 +118,38 @@ function cliRow(provider, cfg) {
         if (login && (auth === 'expired' || auth === 'none'))
             fixes.push({ rank: 0, text: login });
     }
+    const row = {
+        provider,
+        kind: 'cli',
+        status,
+        auth,
+        model: modelOf(provider, cfg),
+        cost: cfg.team?.providerBilling?.[provider] ?? 'unknown',
+        version: version || '-',
+    };
+    if (provider === 'codex' && process.env.OMC_CODEX_DISCOVERY === '1') {
+        const timeoutMs = Math.min(codexDiscoveryTimeoutMs(), CODEX_DISCOVERY_MAX_MS);
+        row.modelListed = probe.found ? codexModelListed(await discoverCodexModels({ binary: probe.path, timeoutMs }), row.model) : null;
+    }
+    return { row, fixes };
+}
+// muse is an `omc ask` provider that /team does not route, so the table lists it beside the team providers.
+const ASK_ONLY_CLI_PROVIDERS = ['muse'];
+/** A row for an ask-only CLI. Only presence and version are probed, because its login and model sources are not known. */
+function askOnlyRow(name) {
+    const probe = probeCli(name);
     return {
         row: {
-            provider,
+            provider: name,
             kind: 'cli',
-            status,
-            auth,
-            model: modelOf(provider, cfg),
-            cost: cfg.team?.providerBilling?.[provider] ?? 'unknown',
-            version: version || '-',
+            // `omc ask` refuses every provider but claude when external LLMs are disabled.
+            status: isExternalLLMDisabled() ? 'blocked' : probe.found ? 'ok' : 'missing',
+            auth: 'unknown',
+            model: '-',
+            cost: 'unknown',
+            version: nonEmpty(probe.version) ?? '-',
         },
-        fixes,
+        fixes: [],
     };
 }
 /** Whether the process of a gateway state directory is alive: pid and port files valid, signal 0 accepted. */
@@ -184,7 +219,11 @@ function profileRows() {
     const profiles = doc?.profiles;
     if (!profiles || typeof profiles !== 'object')
         return [];
-    return Object.entries(profiles).map(([name, profile]) => {
+    return Object.entries(profiles).map(([name, entry]) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            return { provider: name, kind: 'profile', status: 'missing', auth: 'unreadable', model: '-', cost: 'unknown', version: '-' };
+        }
+        const profile = entry;
         const auth = keySourceOf(profile);
         const stateDir = nonEmpty(process.env.OMC_PROVIDER_STATE_DIR)
             ?? (typeof profile.stateDir === 'string' && nonEmpty(profile.stateDir) ? expandHome(profile.stateDir) : join(homedir(), '.omc', 'state', 'provider', name));
@@ -205,22 +244,26 @@ function copilotRow() {
     if (process.env.OMC_COPILOT_CLI !== '1')
         return null;
     const probe = probeCli('copilot');
-    const found = probe.found;
+    const blocked = isExternalLLMDisabled();
     return {
         row: {
             provider: 'copilot',
             kind: 'copilot',
-            status: found ? 'ok' : 'missing',
+            status: blocked ? 'blocked' : probe.found ? 'ok' : 'missing',
             auth: 'unknown',
             model: '-',
             cost: 'unknown',
             version: nonEmpty(probe.version) ?? '-',
         },
-        fixes: found ? [] : [{ rank: 2, text: 'install the GitHub Copilot CLI (copilot) on PATH, or unset OMC_COPILOT_CLI' }],
+        fixes: blocked || probe.found ? [] : [{ rank: 2, text: 'install the GitHub Copilot CLI (copilot) on PATH, or unset OMC_COPILOT_CLI' }],
     };
 }
 function jevRow() {
     const core = parseJevCore(process.env);
+    // The switch withholds a set key from a remote endpoint: the row stays, blocked, so the key is not reported as missing.
+    if (!core.masterOff && core.endpointProfileReason === 'external_llm_disabled' && apiKeyIsSet(process.env)) {
+        return { provider: 'jev', kind: 'jev', status: 'blocked', auth: 'key', model: '-', cost: 'unknown', version: '-' };
+    }
     if (!isJevEnabled(core))
         return null;
     return { provider: 'jev', kind: 'jev', status: 'ok', auth: core.apiKey !== null ? 'key' : 'loopback', model: '-', cost: 'unknown', version: '-' };
@@ -229,12 +272,19 @@ function jevRow() {
 export function rankFixes(fixes) {
     return [...fixes].sort((a, b) => a.rank - b.rank).slice(0, MAX_FIXES).map((fix) => fix.text);
 }
+function listedNote(listed) {
+    if (listed === undefined)
+        return '';
+    if (listed === null)
+        return ' (no list)';
+    return listed ? ' (listed)' : ' (not listed)';
+}
 function printTable(rows) {
     const cellsOf = (row) => [
         row.provider,
         row.status,
         row.gateway ? `${row.auth} (gateway ${row.gateway})` : row.auth,
-        row.model,
+        `${row.model}${listedNote(row.modelListed)}`,
         row.cost,
         row.version,
     ];
@@ -255,7 +305,11 @@ export async function doctorProvidersCommand(options) {
         console.error(`[OMC] Failed to load config: ${err instanceof Error ? err.message : String(err)}`);
         return 1;
     }
-    const cli = listKnownProviders().map((provider) => cliRow(provider, cfg));
+    // A custom provider named like an ask-only CLI already has its team row.
+    const cli = [
+        ...(await Promise.all(listKnownProviders().map((provider) => cliRow(provider, cfg)))),
+        ...ASK_ONLY_CLI_PROVIDERS.filter((name) => !isKnownProvider(name)).map(askOnlyRow),
+    ];
     const copilot = copilotRow();
     const jev = jevRow();
     const rows = [

@@ -11,7 +11,8 @@ import { maskHighConfidenceSecrets } from './jev-mask.mjs';
 import { jevModeFor, recordJevShadow } from './jev-shadow.mjs';
 import { offRecordMarkedSync } from './off-record-gate.mjs';
 import { INTENT_CHARS } from './content-rule-when.mjs';
-import { loadSecretLiterals, maskStoredSecretsIn, maskStoredSecretsWith } from './secret-literals.mjs';
+import { loadSecretLiterals, maskStoredSecretsIn } from './secret-literals.mjs';
+import { maskStoredSecretsWith } from './secret-mask.mjs';
 
 /** The judgment point the judges ask (scripts/lib/jev-points.mjs). */
 export const JUDGE_POINT = 'content-rule-judge';

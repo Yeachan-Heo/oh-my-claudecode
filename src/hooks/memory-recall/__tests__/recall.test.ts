@@ -10,6 +10,7 @@ import os from 'os';
 import path from 'path';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
 import { deletePage, getWikiDir, serializePage, writePage } from '../../wiki/storage.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { findMemoryDoc, globalWikiDir, searchMemoryWiki } from '../../wiki/memory-index.js';
 import { listLiveClaims, serializeClaim } from '../../wiki/claims.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
@@ -20,7 +21,8 @@ import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlo
 import { runRecall, preCompactText, postCompactClear } from '../recall.js';
 import { readShadowTail, shadowPath } from '../log.js';
 import { emptyState, readState, writeState } from '../state.js';
-import { askJudge, judgeConfigFrom, rerankScores } from '../judge.js';
+import { loadApprovedCandidates } from '../candidates.js';
+import { askJudge, endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
 import { recallForPrompt } from '../bridge.js';
 import { recordFeedback } from '../../memory-utility/record.js';
 import { utilityEffects } from '../../../lib/memory-utility/projection.js';
@@ -108,6 +110,12 @@ describe('gate and query', () => {
     expect(query).not.toContain('sk-abc123');
     expect(query).not.toContain('abcdef123456');
     expect([...query].length).toBeLessThanOrEqual(512);
+  });
+
+  it('masks a token that crosses the old 4096-character cut before the cut', () => {
+    const token = 'Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6';
+    // The token starts at index 4090, so its first six characters are the last six of the old 4096-character window.
+    expect(sanitizeQuery('```x```' + ' '.repeat(4083) + token)).toBe('[redacted]');
   });
 
   it('removes a fenced block that closes beyond the query scan limit', () => {
@@ -676,6 +684,13 @@ describe('approved items, reminders and the deadline', () => {
     expect([...query].length).toBeLessThanOrEqual(512);
   });
 
+  it('masks a dotted JWT and stays linear on a run of eyJ and dashes with no dot', () => {
+    expect(sanitizeQuery('jwt eyJhbGciOi.eyJzdWIiOi.SflKxwRJ end')).toBe('jwt [redacted] end');
+    const started = Date.now();
+    expect(sanitizeQuery('eyJ-'.repeat(100_000))).toBe('[redacted]');
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
   it('reads the judge key only from an OMC_ variable', () => {
     const base = { OMC_MEMORY_JUDGE_URL: 'https://judge.example/v1/chat' };
     expect(judgeConfigFrom({ ...base, OMC_MEMORY_JUDGE_KEY_ENV: 'GITHUB_TOKEN', GITHUB_TOKEN: 'ghp_secret' })?.key).toBeNull();
@@ -753,6 +768,17 @@ describe('approval, past questions and secrets', () => {
     }));
     const result = await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toBeNull();
+  });
+
+  it('keeps a directive whose expiresAt is null or text: only a finite number can lapse', async () => {
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [
+        { id: 'd1', timestamp: 1, directive: 'Null expiry directive', source: 'explicit', priority: 'high', expiresAt: null },
+        { id: 'd2', timestamp: 2, directive: 'Text expiry directive', source: 'explicit', priority: 'high', expiresAt: 'soon' },
+      ],
+    }));
+    const texts = (await loadApprovedCandidates(root, Date.now())).map(candidate => candidate.text);
+    expect(texts).toEqual(['Null expiry directive', 'Text expiry directive']);
   });
 
   it('does not treat the words of a question about the past as a topic match', async () => {
@@ -1049,6 +1075,160 @@ describe('approval, past questions and secrets', () => {
       fetchSpy.mockRestore();
       if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
       else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+});
+
+describe('judge and reranker addresses and requests', () => {
+  it('refuses private, link-local, CGNAT and metadata addresses and keeps the local model', () => {
+    for (const url of [
+      'https://10.0.0.1/v1',
+      'https://169.254.169.254/latest',
+      'https://172.16.0.1/v1',
+      'https://192.168.1.10/v1',
+      'https://100.64.0.1/v1',
+      'https://[fd00::1]/v1',
+      'https://[::ffff:10.0.0.1]/v1',
+      'https://localhost/v1',
+      'https://localhost./v1',
+      'https://api.localhost/v1',
+      'http://x.localhost:8000/v1',
+      'http://10.0.0.1:8000/v1',
+      'http://[fe80::1]:8000/v1',
+    ]) {
+      expect(endpointAllowed(url), url).toBe(false);
+      expect(judgeConfigFrom({ OMC_MEMORY_JUDGE_URL: url }), url).toBeNull();
+      expect(rerankConfigFrom({ OMC_MEMORY_RERANK_URL: url }), url).toBeNull();
+    }
+    for (const url of [
+      'http://127.0.0.1:8000/v1',
+      'http://[::1]:8000/v1',
+      'https://127.0.0.1/v1',
+      'https://judge.example/v1/chat',
+      'https://[2606:2800:220:1::1]/v1',
+    ]) {
+      expect(endpointAllowed(url), url).toBe(true);
+    }
+  });
+
+  it('sends no secret in select, summarize, hint or rerank mode', async () => {
+    const secret = 'hunter2SECRETVALUE';
+    const text = `Deploy checklist. password=${secret} lives here.`;
+    const bodies: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(String(init?.body ?? ''));
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: '{"verdicts":[{"n":1,"verdict":"relevant"}],"changes":true,"sentence":"ok"}' } }],
+        results: [{ index: 0, relevance_score: 0.9 }],
+      }));
+    });
+    const judge = { url: 'http://127.0.0.1:9/judge', model: 'm', key: null, api: 'openai' as const, mode: 'select' as const };
+    try {
+      await selectRelevant(judge, 'deploy', [text], 3000);
+      await summarizeHits({ ...judge, mode: 'summarize' }, 'deploy', [text], 3000);
+      await hintFor(judge, 'deploy', text, 3000);
+      await rerankScores({ url: 'http://127.0.0.1:9', threshold: 0.6 }, 'deploy', [text], 3000);
+      expect(bodies).toHaveLength(4);
+      for (const body of bodies) {
+        expect(body).not.toContain(secret);
+        expect(body).toContain('[redacted]');
+      }
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe('session state paths', () => {
+  it('reads legacy recall state and writes the session-scoped file', async () => {
+    const legacy = path.join(getOmcRoot(root), 'state', 'memory-recall.json');
+    await fsp.mkdir(path.dirname(legacy), { recursive: true });
+    await fsp.writeFile(legacy, JSON.stringify({ ...emptyState(), turn: 7 }));
+
+    expect(readState(root, SESSION).turn).toBe(7);
+    writeState(root, SESSION, { ...emptyState(), turn: 8 });
+
+    const sessionState = path.join(getOmcRoot(root), 'state', 'sessions', SESSION, 'memory-recall.json');
+    expect(JSON.parse(await fsp.readFile(sessionState, 'utf-8')).turn).toBe(8);
+    expect(JSON.parse(await fsp.readFile(legacy, 'utf-8')).turn).toBe(7);
+  });
+});
+
+describe('secrets in previews and hints are masked before the window is cut', () => {
+  const TOKEN = 'Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6';
+  const JUDGE_ENV = { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' };
+
+  function judgeAnswer(content: string): Response {
+    return new Response(JSON.stringify({ choices: [{ message: { content } }] }));
+  }
+
+  it('masks a secret whose key lies before the preview window, before the judge reads it', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    const secret = 'hunter2SECRETVALUE';
+    // `deploy` is at index 76, so the window starts 60 characters before it, at index 16: the first character of the value after
+    // `password=`. The judge gets the window cut after redaction, which starts at index 0 (`Intro. [redacted] ...`).
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', `Intro. password=${secret} ${'ok '.repeat(13)}o deploy ${'ok '.repeat(150)}`, { recall: true }));
+    const bodies: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(String(init?.body ?? ''));
+      return judgeAnswer('{"verdicts":[{"n":1,"verdict":"relevant"}]}');
+    });
+    try {
+      await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      expect(bodies.length).toBeGreaterThan(0);
+      // result.context is not checked: it masks only stored secrets and high-confidence shapes (decision #5980), so a plain `password=` value stays there.
+      for (const body of bodies) expect(body).not.toContain(secret);
+      expect(bodies.join('')).toContain('[redacted]');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('masks a token that a 220-character preview cut would split', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    // The token starts at index 193 of the page and is 32 characters long. The judge text is cut after redaction: the token is one
+    // `[redacted]` marker, and the 218-character window from the hit at index 0 holds it whole.
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', `Deploy ${'ok '.repeat(62)}${TOKEN} end of notes ${'ok '.repeat(80)}`, { recall: true }));
+    const bodies: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(String(init?.body ?? ''));
+      return judgeAnswer('{"verdicts":[{"n":1,"verdict":"relevant"}]}');
+    });
+    try {
+      await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      expect(bodies.length).toBeGreaterThan(0);
+      // result.context is not checked: the token prefix stays there, since only stored secrets and high-confidence shapes are masked (decision #5980).
+      for (const body of bodies) expect(body).not.toContain(TOKEN.slice(0, 10));
+      expect(bodies.join('')).toContain('[redacted]');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
+  });
+
+  it('masks a token that the 500-character hint cut would split', async () => {
+    // The token starts at index 480, so a 500-character cut before masking would leave its first 20 characters.
+    const summary = `Deploy checklist. ${'ok '.repeat(154)}${TOKEN} end`;
+    // The first run records the candidates seen so far; the page written next is new to the hint.
+    await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: summary }));
+    const bodies: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      bodies.push(String(init?.body ?? ''));
+      return judgeAnswer('{"changes":true,"sentence":"ok"}');
+    });
+    try {
+      await runRecall({ root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: JUDGE_ENV, now: Date.now() });
+      expect(bodies.length).toBeGreaterThan(0);
+      for (const body of bodies) expect(body).not.toContain(TOKEN.slice(0, 10));
+      expect(bodies.join('')).toContain('[redacted]');
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

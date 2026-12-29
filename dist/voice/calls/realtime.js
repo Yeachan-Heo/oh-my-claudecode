@@ -67,7 +67,10 @@ export function mediaUpgradeHandler(deps) {
     };
 }
 function findRealtimeCall(manager, secret) {
-    return manager.list().find((call) => call.streamSecret === secret && call.mode === 'realtime' && isOpen(call));
+    // A call with policy none has no agent to answer, so its live session is never bridged.
+    return manager
+        .list()
+        .find((call) => call.streamSecret === secret && call.mode === 'realtime' && call.policy !== 'none' && isOpen(call));
 }
 function isOpen(call) {
     return call.state !== 'completed' && call.state !== 'failed';
@@ -81,8 +84,6 @@ class RealtimeBridge {
     model;
     ready = false;
     closed = false;
-    /** The call policy is none: the agent speaks no line, so the session is neither asked to answer nor heard. */
-    silent = false;
     constructor(deps, callId, twilio) {
         this.deps = deps;
         this.callId = callId;
@@ -101,7 +102,7 @@ class RealtimeBridge {
             this.streamSid = message.start?.streamSid;
             await this.openSession();
         }
-        else if (message.event === 'media' && this.ready && !this.silent && this.model !== undefined && typeof message.media?.payload === 'string') {
+        else if (message.event === 'media' && this.ready && this.model !== undefined && typeof message.media?.payload === 'string') {
             const pcm = upsample8To24(ulawToPcm16(Buffer.from(message.media.payload, 'base64')));
             this.model.send(JSON.stringify({ type: 'session.input_audio.append', audio: pcm16ToBytes(pcm).toString('base64') }));
         }
@@ -111,7 +112,6 @@ class RealtimeBridge {
     }
     async openSession() {
         const call = this.deps.manager.get(this.callId);
-        this.silent = call.policy === 'none';
         const { settings } = this.deps;
         const connect = settings.connect ?? connectWebSocket;
         const model = await connect(settings.url ?? DEFAULT_URL, { Authorization: `Bearer ${settings.apiKey}` });
@@ -158,7 +158,7 @@ class RealtimeBridge {
                 this.respond();
                 return;
             case 'session.output_audio.delta': {
-                if (this.silent || typeof event.delta !== 'string' || this.streamSid === undefined)
+                if (typeof event.delta !== 'string' || this.streamSid === undefined)
                     return;
                 const ulaw = pcm16ToUlaw(downsample24To8(bytesToPcm16(Buffer.from(event.delta, 'base64'))));
                 this.twilio.send(JSON.stringify({ event: 'media', streamSid: this.streamSid, media: { payload: Buffer.from(ulaw).toString('base64') } }));
@@ -204,10 +204,9 @@ class RealtimeBridge {
         }));
         this.respond();
     }
-    /** Asks the session for its next turn. Under the none policy no turn is asked for. */
+    /** Asks the session for its next turn. */
     respond() {
-        if (!this.silent)
-            this.model?.send(JSON.stringify({ type: 'response.create', event_id: `respond_${randomUUID()}` }));
+        this.model?.send(JSON.stringify({ type: 'response.create', event_id: `respond_${randomUUID()}` }));
     }
     fail(failure) {
         if (this.closed)

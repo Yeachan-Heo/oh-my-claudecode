@@ -11,10 +11,11 @@ import { appendJsonLine, bootTimeNow, globalStateRoot, readJsonLinesFile, resume
 import { scanSessions } from '../../features/session-recovery/scan.js';
 import { getDefaultClaudeConfigDir } from '../../utils/config-dir.js';
 import { buildTmuxShellCommandWithEnv, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
+import { takeLoadedSwitches } from '../settings-env.js';
 export const RESUME_WINDOW_MS = 5 * 60_000;
 export const RESUMES_PER_WINDOW = 3;
 export const DEFAULT_MAX_RESUMES = 10;
-export const DEFAULT_RESUME_PROMPT = 'Check the state of the active mode and continue; do not repeat work that is already finished.';
+export const DEFAULT_RESUME_PROMPT = 'Check the state of the active mode and continue. Before repeating a push or a send, check whether its effect already happened (the remote branch, the sent message); do not repeat work that is already finished.';
 function settings(options) {
     const bootOverride = Number(process.env.OMC_RECOVER_BOOT_TIME);
     return {
@@ -113,6 +114,8 @@ function resumeOne(sid, candidate, unknown, globalRoot, options, out) {
         out(`${sid}: resumed ${RESUMES_PER_WINDOW} times in five minutes; operator required`);
         return 3;
     }
+    // A tmux server started here takes its environment from this process: the switches loaded from the default folder stay out of it.
+    takeLoadedSwitches();
     try {
         tmuxExec(['new-session', '-d', '-s', sessionName(sid), '-c', candidate.cwd, command], { stripTmux: true });
     }

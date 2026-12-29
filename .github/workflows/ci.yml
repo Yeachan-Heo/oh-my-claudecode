@@ -30,12 +30,13 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          # Nothing here loads better-sqlite3. On Node 20 `npm ci` spends about a minute on it (12.10+ ships no
-          # Node 20 prebuild); the Node 20 test and build jobs keep that install path tested.
+          # On Node 20 `npm ci` spends about a minute on better-sqlite3 (12.10+ ships no Node 20 prebuild); the
+          # Node 20 test and build jobs keep that install path tested.
           node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies
+        id: install
         run: npm ci
 
       - name: Type check
@@ -46,6 +47,12 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=8192
         run: npm run lint --if-present
+
+      # The test shards run these files too, but report them only when the whole shard ends.
+      # inventory-graph-drift.test.ts stays in the shards: it takes minutes on its own.
+      - name: Contract tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run test:contracts
 
   test-shard:
     name: Test (shard ${{ matrix.shard }}/2)
@@ -82,16 +89,41 @@ jobs:
         if: matrix.shard == 1
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 
-  # Required check. Passes only when every shard succeeded; fails when a shard failed, was cancelled, or was skipped.
+  # Required check. Passes only when every shard and the Node 22 fallback job succeeded; fails when one failed, was cancelled, or was skipped.
   test:
     name: Test
     if: always() && (github.event_name != 'push' || github.ref_type != 'tag')
-    needs: test-shard
+    needs: [test-shard, sqlite-fallback]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every test shard to succeed
-        run: test "${{ needs.test-shard.result }}" = "success"
+        run: test "${{ needs.test-shard.result }}" = "success" && test "${{ needs.sqlite-fallback.result }}" = "success"
+
+  # The stores fall back to node:sqlite when better-sqlite3 does not load (scripts/lib/sqlite-engine.mjs). The `test-shard` jobs
+  # run on Node 20, where that fallback does not exist, so this job runs the fallback suites on Node 22. There they fail, not
+  # skip, when node:sqlite does not load.
+  sqlite-fallback:
+    name: SQLite fallback (Node 22)
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run the node:sqlite fallback suites
+        run: npx vitest run src/__tests__/sqlite-engine.test.ts src/__tests__/sqlite-engine-forced.test.ts
 
   browser-launcher:
     # The browser launcher needs Node.js 22 or newer (scripts/lib/browser-session.mjs). The `test-shard` jobs run on Node 20,
@@ -183,6 +215,7 @@ jobs:
           src/hooks/rules-injector/finder-github-instructions.test.ts
           src/__tests__/windows-prompt-hook-runner.test.ts
           src/__tests__/windows-shim.test.ts
+          src/__tests__/ask-windows-cmd-shell.test.ts
           src/__tests__/post-tool-formatter-cmd-timeout.test.ts
           src/__tests__/post-tool-formatter-windows.test.ts
           src/__tests__/windows-process-table.test.ts
@@ -190,12 +223,18 @@ jobs:
           src/__tests__/rate-limit-wait/panel-quota-tmux.test.ts
           src/__tests__/provider/advisor.test.mjs
           src/__tests__/provider/settings.test.mjs
+          src/__tests__/provider/provider-win32-path.test.mjs
+          src/__tests__/provider/bash-guard-win32-paths.test.mjs
+          src/__tests__/provider/bash-guard-win32-state-dirs.test.mjs
+          src/__tests__/provider/starter-command.test.mjs
+          src/__tests__/provider/quota-guard-darwin-win32.test.mjs
           src/__tests__/png-resize.test.ts
           src/cli/__tests__/extragoal-large-prompt.test.ts
           src/__tests__/run-cjs-generic-timeout.test.ts
           src/__tests__/run-cjs-windows-stdio-contract.test.ts
           src/__tests__/release-boundary.test.ts
           src/__tests__/process-identity.test.ts
+          src/__tests__/owned-processes.test.ts
           src/__tests__/omc-doctor-
           src/installer/__tests__/claude-md-transaction.test.ts
           src/team/__tests__/cli-detection.windows.integration.test.ts
@@ -206,6 +245,7 @@ jobs:
           src/acp/__tests__/sessions-windows.test.ts
           src/acp/__tests__/claim.test.ts
           tests/integration/delivery-check-windows.test.ts
+          src/cli/commands/__tests__/headroom-windows.test.ts
           tests/statechart/native-suite.test.ts
           tests/statechart/windows-smoke.test.ts
           src/__tests__/global-node-modules.test.ts
@@ -456,13 +496,60 @@ jobs:
           path: dist/
           retention-days: 7
 
+  release-build-freshness:
+    name: Release Build Freshness
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Detect release version change
+        id: release-version
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          BASE_VERSION=$(git show "$BASE_SHA:package.json" | node -e "let raw=''; process.stdin.on('data', chunk => raw += chunk).on('end', () => { const value = JSON.parse(raw).version; if (typeof value !== 'string' || !value) process.exit(1); process.stdout.write(value); });")
+          HEAD_VERSION=$(git show "$HEAD_SHA:package.json" | node -e "let raw=''; process.stdin.on('data', chunk => raw += chunk).on('end', () => { const value = JSON.parse(raw).version; if (typeof value !== 'string' || !value) process.exit(1); process.stdout.write(value); });")
+          if [ "$BASE_VERSION" != "$HEAD_VERSION" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Release version changed: $BASE_VERSION -> $HEAD_VERSION"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No release version change ($HEAD_VERSION); skipping release build freshness build."
+          fi
+
+      - name: Install dependencies
+        if: steps.release-version.outputs.changed == 'true'
+        run: npm ci
+
+      - name: Verify committed release build matches a fresh build
+        if: steps.release-version.outputs.changed == 'true'
+        env:
+          TARGET_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci/check-release-build-freshness.mjs --commit "$TARGET_SHA"
+
   no-committed-build-artifacts:
     name: No Committed Build Artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: release-build-freshness
     # This candidate-side classifier is credential-free containment only; it
-    # never authorizes generated artifacts or supplies merge approval.
-    if: github.event_name == 'pull_request'
+    # never authorizes generated artifacts or supplies merge approval. This job
+    # checks out pull-request head code, so the release-freshness acceptance
+    # step below is likewise not an authorization.
+    if: github.event_name == 'pull_request' && always()
     steps:
       - uses: actions/checkout@v4
         with:
@@ -475,7 +562,23 @@ jobs:
         with:
           node-version: '20'
 
+      # A head that predates this script proves nothing, so the hold below applies.
+      - name: Decide whether Release Build Freshness proved the generated delta
+        id: release-freshness
+        if: hashFiles('scripts/ci/release-artifact-acceptance.mjs') != ''
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          FRESHNESS_RESULT: ${{ needs.release-build-freshness.result }}
+        run: node scripts/ci/release-artifact-acceptance.mjs
+
       - name: Hold candidate generated changes
+        if: steps.release-freshness.outputs.accept != 'true'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -731,8 +834,12 @@ jobs:
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify
 
+      # Build from source before tests and publishing, and fail when the committed
+      # plugin runtime closure differs from the fresh build or is missing.
       - name: Build
-        run: npm run build
+        env:
+          TARGET_SHA: ${{ github.sha }}
+        run: node scripts/ci/check-release-build-freshness.mjs --commit "$TARGET_SHA"
 
       - name: Run functional tests
         run: npm test -- --run
@@ -820,7 +927,9 @@ jobs:
           esac
           cd "$SMOKE_PROJECT"
           env -i PATH="$PATH" HOME="$SMOKE_HOME" CLAUDE_CONFIG_DIR="$SMOKE_CLAUDE_CONFIG_DIR" GJC_CONFIG_DIR="$SMOKE_GJC_CONFIG_DIR" OMC_SETUP_PLUGIN_ROOT="$SMOKE_PACKAGE_ROOT" CLAUDE_PLUGIN_ROOT="$SMOKE_PACKAGE_ROOT" bash -c 'bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-claude-md.sh" local'
-          cmp "$SMOKE_PACKAGE_ROOT/docs/CLAUDE.md" "$SMOKE_PROJECT/.claude/CLAUDE.md"
+          # The installer writes the DIGEST marker line on purpose (claude-md-transaction.ts) as the first line inside the managed block, immediately after OMC:START. Require it at that position and strip only that line before comparing.
+          sed -n '2p' "$SMOKE_PROJECT/.claude/CLAUDE.md" | grep -Eq '^<!-- OMC:DIGEST:[0-9a-f]{64} -->$'
+          sed '2d' "$SMOKE_PROJECT/.claude/CLAUDE.md" | cmp "$SMOKE_PACKAGE_ROOT/docs/CLAUDE.md" -
           cmp "$SMOKE_PACKAGE_ROOT/skills/wiki/SKILL.md" "$SMOKE_PROJECT/.claude/skills/wiki/SKILL.md"
           COORDINATOR_SHA256=$(sha256sum "$SMOKE_PACKAGE_ROOT/bridge/claude-md-coordinator.cjs" | cut -d ' ' -f 1)
           test "$FINAL_TARBALL_SHA256" = "$(sha256sum "$FINAL_TARBALL" | cut -d ' ' -f 1)"

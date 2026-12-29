@@ -4,7 +4,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { createHash } from 'crypto';
 
-import { closeoutPath, isCloseoutSatisfied, readCloseout, writeCloseout } from '../closeout.js';
+import { closeoutPath, deactivateRalphStateForCloseout, isCloseoutSatisfied, readCloseout, writeCloseout } from '../closeout.js';
+import { resolveSessionStatePaths } from '../../../lib/worktree-paths.js';
 
 const tempRoots: string[] = [];
 
@@ -94,5 +95,47 @@ describe('ralph closeout record', () => {
     const stored = JSON.parse(readFileSync(path, 'utf8'));
     expect(stored.criteriaRevision).toBe(revision);
     expect(existsSync(path)).toBe(true);
+  });
+});
+
+describe('ralph closeout state deactivation', () => {
+  it('deactivates the canonical session-scoped ralph state under the resolved root', () => {
+    const root = tempRoot();
+    const sessionId = 'session-closeout-state';
+    const now = new Date('2026-11-03T00:00:00.000Z');
+    const statePath = resolveSessionStatePaths('ralph', sessionId, undefined, { omcRoot: root }).effectiveWrite;
+    mkdirSync(join(root, 'state', 'sessions', sessionId), { recursive: true });
+    writeFileSync(statePath, JSON.stringify({ active: true, session_id: sessionId, iteration: 3 }, null, 2));
+
+    expect(deactivateRalphStateForCloseout(root, sessionId, now)).toBe('written');
+
+    const state = JSON.parse(readFileSync(statePath, 'utf8'));
+    expect(state.active).toBe(false);
+    expect(state.completed_at).toBe('2026-11-03T00:00:00.000Z');
+    expect(state.iteration).toBe(3);
+  });
+
+  it('does not deactivate a ralph state owned by another session', () => {
+    const root = tempRoot();
+    const sessionId = 'session-closeout-owner';
+    const statePath = resolveSessionStatePaths('ralph', sessionId, undefined, { omcRoot: root }).effectiveWrite;
+    mkdirSync(join(root, 'state', 'sessions', sessionId), { recursive: true });
+    writeFileSync(statePath, JSON.stringify({ active: true, session_id: 'other-session' }, null, 2));
+
+    expect(deactivateRalphStateForCloseout(root, sessionId)).not.toBe('written');
+    expect(JSON.parse(readFileSync(statePath, 'utf8')).active).toBe(true);
+  });
+
+  it('skips deactivation when the canonical ralph state does not exist', () => {
+    const root = tempRoot();
+    const sessionId = 'session-closeout-missing';
+    // The closeout record does not create or imply a ralph state file.
+    writeCloseout(closeoutPath(root, sessionId), {
+      sessionId,
+      deslop: 'completed',
+      criteriaRevision: 'sha256:abc',
+    });
+
+    expect(deactivateRalphStateForCloseout(root, sessionId)).toBe('skipped');
   });
 });

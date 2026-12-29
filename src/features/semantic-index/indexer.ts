@@ -72,7 +72,7 @@ export async function buildIndex(options: BuildOptions): Promise<BuildResult> {
     for (const file of files) {
       const text = readIndexableText(file.absolute);
       if (text === null) continue;
-      const sha256 = createHash('sha256').update(text).digest('hex');
+      const sha256 = contentHash(text);
       if (stored.get(file.path) === sha256) {
         present.add(file.path);
         continue;
@@ -120,6 +120,17 @@ export async function buildIndex(options: BuildOptions): Promise<BuildResult> {
   } finally {
     db.close();
   }
+}
+
+/** The version of the masking applied to a file before it is chunked; it is part of the stored hash. */
+export const MASK_VERSION = 2;
+
+/**
+ * The hash that decides whether a file is indexed again. The masking version is part of it, so a file indexed before a change of the
+ * masking rules (its text in the index may hold a secret that the current rules mask) is indexed again on the next build.
+ */
+export function contentHash(text: string): string {
+  return createHash('sha256').update(`mask-v${MASK_VERSION}\n`).update(text).digest('hex');
 }
 
 export function indexStatus(dbPath: string): IndexStatus {

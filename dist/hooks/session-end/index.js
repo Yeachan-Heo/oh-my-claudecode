@@ -8,6 +8,7 @@ import { secretsEnvironment } from '../../notifications/secrets-helper.js';
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
+import { sweepStaleCheckpoints, sweepStaleSessionState } from './stale-state.js';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
 import { presenceProfileForState, presenceProfilesConfigured } from '../../lib/presence.js';
@@ -244,26 +245,8 @@ export function cleanupTransientState(directory, endingSessionId) {
             // Ignore removal errors
         }
     }
-    // Clean stale checkpoints (older than 24 hours)
-    const checkpointsDir = path.join(omcDir, 'checkpoints');
-    if (fs.existsSync(checkpointsDir)) {
-        const now = Date.now();
-        const oneDayAgo = now - 24 * 60 * 60 * 1000;
-        try {
-            const files = fs.readdirSync(checkpointsDir);
-            for (const file of files) {
-                const filePath = path.join(checkpointsDir, file);
-                const stats = fs.statSync(filePath);
-                if (stats.mtimeMs < oneDayAgo) {
-                    fs.unlinkSync(filePath);
-                    filesRemoved++;
-                }
-            }
-        }
-        catch (_error) {
-            // Ignore cleanup errors
-        }
-    }
+    // Clean checkpoints older than 24 hours whose session is gone (see stale-state.ts)
+    filesRemoved += sweepStaleCheckpoints(path.join(omcDir, 'state'));
     // Remove .tmp files in .omc/. Only files older than the in-flight grace
     // window are deleted: atomic writers publish via write-then-rename within
     // milliseconds, so a fresh temp may belong to a concurrent session that is
@@ -302,6 +285,8 @@ export function cleanupTransientState(directory, endingSessionId) {
         }
     };
     removeTmpFiles(omcDir);
+    // State files of sessions that show no life sign (session-end/stale-state.ts). Pruning moved here from the setup hook.
+    filesRemoved += sweepStaleSessionState(path.join(omcDir, 'state'), new Set([...SESSION_END_MODE_STATE_FILES.map((entry) => entry.file), 'ultrawork-state.json']));
     // Remove transient state files that accumulate across sessions
     const stateDir = path.join(omcDir, 'state');
     if (fs.existsSync(stateDir)) {
@@ -370,6 +355,8 @@ export function cleanupTransientState(directory, endingSessionId) {
                 // Finalize gate markers: the armed session marker and its per-HEAD block counter.
                 /^finalize-required\.json$/,
                 /^finalize-gate\.json$/,
+                // Source of a downscaled Read (scripts/lib/png-resize.mjs) that failed, so PostToolUse never took it.
+                /^image-source-[0-9a-f]{12}-state\.json$/,
             ];
             // Directories of the ending session only: the pending subagent questions (scripts/lib/subagent-need.mjs), one file per
             // agent. These are removed with their contents; the file patterns above remove files only.
@@ -1124,8 +1111,6 @@ export async function processSessionEnd(input) {
         return { continue: true };
     });
 }
-/** Wiki producer has no foreground lock or write; it only seals a durable capture/no-op intent. */
-export { publishWikiSessionEndBootstrap as processWikiSessionEnd } from './wiki-foreground-bootstrap.js';
 export async function handleSessionEnd(input) {
     return processSessionEnd(input);
 }

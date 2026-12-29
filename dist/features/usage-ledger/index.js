@@ -23,6 +23,7 @@ function packageFile(relative) {
 }
 let ledgerModule;
 let planModule;
+let spendModule;
 function usageLedger() {
     ledgerModule ??= import(pathToFileURL(packageFile(join('scripts', 'lib', 'usage-ledger.mjs'))).href);
     return ledgerModule;
@@ -31,11 +32,21 @@ function budgetPlan() {
     planModule ??= import(pathToFileURL(packageFile(join('scripts', 'lib', 'budget-plan.mjs'))).href);
     return planModule;
 }
+function spendLaunch() {
+    spendModule ??= import(pathToFileURL(packageFile(join('scripts', 'lib', 'spend-launch.mjs'))).href);
+    return spendModule;
+}
 /** Usage per ultragoal goal and in total for the state root (the .omc directory). */
 export async function usageSummaryOf(stateRoot, options = {}) {
     const ledger = await usageLedger();
     const prices = ledger.pricesFor(options.pricingFile || undefined);
     return ledger.usageSummary({ stateRoot, prices, nowMs: options.nowMs ?? Date.now() });
+}
+/** Prices of a message at the list prices of OMC_PRICING_FILE, else the bundled Anthropic table. Throws on a malformed pricing file. */
+export async function costOfLoaderOf() {
+    const ledger = await usageLedger();
+    const prices = ledger.pricesFor(process.env.OMC_PRICING_FILE || undefined);
+    return (row) => ledger.costOf(row, prices);
 }
 export async function readBudgetPlanOf(stateRoot) {
     return (await budgetPlan()).readBudgetPlan(stateRoot);
@@ -45,4 +56,22 @@ export async function writeBudgetPlanOf(stateRoot, input) {
 }
 export async function decideBudgetPlanOf(stateRoot, nowMs) {
     return (await budgetPlan()).decideBudgetPlan({ stateRoot, nowMs });
+}
+/** The spend ceiling of the environment over the state root, or null when no ceiling is set. */
+export async function spendCeilingStatusOf(stateRoot, nowMs) {
+    return (await spendLaunch()).spendStatusOf({ stateRoot, env: process.env, nowMs });
+}
+/**
+ * Admits a team start against the spend ceiling (its workers reserve launch bounds in the agent pool under stateRoot). The
+ * reservation belongs to the team's own state root (teamStateRoot), so the same team name elsewhere does not share it.
+ */
+export async function admitTeamStartOf(stateRoot, input) {
+    return (await spendLaunch()).admitTeamStart({ stateRoot, env: process.env, ...input });
+}
+/**
+ * Releases a team's reservations at its shutdown, or with a startId only the one of a start that failed. Only reservations of
+ * teamStateRoot are released.
+ */
+export async function releaseTeamStartOf(stateRoot, input) {
+    (await spendLaunch()).releaseTeamStart({ stateRoot, env: process.env, ...input });
 }

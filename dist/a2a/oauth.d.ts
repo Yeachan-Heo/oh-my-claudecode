@@ -28,16 +28,16 @@ declare const storedTokensSchema: z.ZodObject<{
     token_url: string;
     expires_at?: number | undefined;
     refresh_token?: string | undefined;
-    token_type?: string | undefined;
     agent_card_url?: string | undefined;
+    token_type?: string | undefined;
 }, {
     client_id: string;
     access_token: string;
     token_url: string;
     expires_at?: number | undefined;
     refresh_token?: string | undefined;
-    token_type?: string | undefined;
     agent_card_url?: string | undefined;
+    token_type?: string | undefined;
 }>;
 export type StoredTokens = z.infer<typeof storedTokensSchema>;
 export declare function oauthTokenFile(name: string): string;

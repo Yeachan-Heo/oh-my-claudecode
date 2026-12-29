@@ -81,23 +81,28 @@ function channelContentBudget(source: string): number {
 }
 
 /**
- * Sends one channel notification. The content is framed as untrusted data from `source`, and the whole
- * frame fits CHANNEL_CONTENT_MAX_BYTES. Meta keys that do not match the key rule are dropped with a warning.
+ * Sends an event as channel notifications. The content is framed as untrusted data from `source`, and the whole
+ * frame of each notification fits CHANNEL_CONTENT_MAX_BYTES. Content over that limit is split into parts on
+ * character and line boundaries; the meta of each part carries `part` and `parts`. Meta keys that do not match the
+ * key rule are dropped with a warning.
  */
 export async function sendChannelEvent(
   server: Server,
   event: { source: string; content: string; meta: Record<string, unknown> },
 ): Promise<void> {
   const frame = { tool: 'channel', source: event.source };
-  const budget = channelContentBudget(event.source);
-  const notification = {
-    method: CHANNEL_NOTIFICATION,
-    params: {
-      content: frameUntrusted(truncateUtf8(event.content, budget), frame),
-      meta: channelMeta(event.meta),
-    },
-  } as unknown as ServerNotification;
-  await server.notification(notification);
+  const pieces = splitUtf8(event.content, channelContentBudget(event.source));
+  for (const [index, piece] of pieces.entries()) {
+    const meta = pieces.length === 1 ? event.meta : { ...event.meta, part: index + 1, parts: pieces.length };
+    const notification = {
+      method: CHANNEL_NOTIFICATION,
+      params: {
+        content: frameUntrusted(piece, frame),
+        meta: channelMeta(meta),
+      },
+    } as unknown as ServerNotification;
+    await server.notification(notification);
+  }
 }
 
 /**

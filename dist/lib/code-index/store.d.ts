@@ -1,7 +1,8 @@
 /**
  * The SQLite store of the code index, at <omcRoot>/state/code-index/index.sqlite. Definitions and text windows are rows of
  * `chunks`, searched through the FTS5 table `chunks_fts`; references and Markdown backtick names have their own tables.
- * better-sqlite3 is loaded when the store opens, so a missing native binding fails the code tools only.
+ * The SQLite engine (better-sqlite3, or node:sqlite as the fallback) is loaded when the store opens, so a missing native
+ * binding fails the code tools only.
  */
 import type { Database } from 'better-sqlite3';
 import type { ParsedFile } from './parse.js';

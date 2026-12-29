@@ -5,7 +5,7 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { wikiAddTool } from '../wiki-tools.js';
 import { memoryConflictsTool } from '../memory-guard-tools.js';
-import { projectMemoryAddNoteTool } from '../memory-tools.js';
+import { addProjectNote } from './memory-note-fixture.js';
 import { addBlacklistEntry } from '../../lib/memory-guard/blacklist.js';
 import { onSessionStart } from '../../hooks/wiki/session-hooks.js';
 import { readPage } from '../../hooks/wiki/storage.js';
@@ -141,9 +141,9 @@ describe('memory_conflicts', () => {
     try {
       execFileSync('git', ['worktree', 'add', '-q', '--detach', worktree], { cwd: root });
       writeProjectMemory({ customNotes: [] });
-      await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_SCHEDULE, workingDirectory: worktree });
+      await addProjectNote(worktree, 'deploy', DEPLOY_SCHEDULE);
       await tick();
-      await projectMemoryAddNoteTool.handler({ category: 'deploy', content: DEPLOY_PLAN, workingDirectory: worktree });
+      await addProjectNote(worktree, 'deploy', DEPLOY_PLAN);
 
       const listed = await memoryConflictsTool.handler({ action: 'list', workingDirectory: worktree });
 

@@ -1,6 +1,7 @@
 /**
  * Read-only scan for sessions a restart or a crash interrupted. A session is listed only with proof that it is not
- * running: its run ledger has a `start` edge with no `end` edge, its mode state for that run is still `active: true`, and
+ * running: its run ledger has a `start` edge with no `end` edge and its mode state for that run is still `active: true`, or its
+ * turn was started and not ended (turn.json, written by the UserPromptSubmit and Stop hooks), and
  * its recover record names a claude host process (pid and start time) that is gone, or whose pid now belongs to another
  * process. A session without that proof is not listed: a live session is never reported as interrupted.
  *

@@ -282,9 +282,7 @@ class AcpAgentServer {
                 return await this.graphPrompt(live, text);
             const stopReason = await live.session.prompt(text, {
                 onEvent: (event) => {
-                    const update = eventUpdate(event);
-                    if (update)
-                        this.peer.notify('session/update', { sessionId, update });
+                    this.peer.notify('session/update', { sessionId, update: eventUpdate(event) });
                 },
                 onPermission: (request) => this.requestPermission(sessionId, request),
             });
@@ -480,9 +478,6 @@ function eventUpdate(event) {
                 status: event.status,
                 ...(event.output !== undefined ? { content: [{ type: 'content', content: { type: 'text', text: event.output } }] } : {}),
             };
-        case 'steer_dropped':
-            // Only the HTTP serve layer steers an AgentSession, so ACP sessions never receive this event.
-            return undefined;
     }
 }
 /** ACP mcpServers (stdio, http or sse) mapped to the SDK's server configs. */

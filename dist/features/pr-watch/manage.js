@@ -9,5 +9,5 @@ export async function addPrWatch(ref, binding, runner = runGh, root = prWatchRoo
 /** Stops watching a PR. Returns false when it was not watched. */
 export async function removePrWatch(ref, cwd, runner = runGh, root = prWatchRoot()) {
     const pr = await resolvePrRef(ref, runner, cwd);
-    return removeWatch(pr.owner, pr.repo, pr.number, root);
+    return removeWatch(pr, root);
 }

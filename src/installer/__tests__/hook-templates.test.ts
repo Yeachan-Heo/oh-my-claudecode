@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { readdirSync } from 'fs';
@@ -1069,6 +1069,43 @@ describe('pre-tool-use packaged artifacts', () => {
     }
   });
 
+  it('denies team-worker Task and Agent delegation in both runtimes', () => {
+    const templatePath = join(packageRoot, 'templates', 'hooks', 'pre-tool-use.mjs');
+    const runtimePath = join(packageRoot, 'scripts', 'pre-tool-enforcer.mjs');
+    const tempDir = mkdtempSync(join(tmpdir(), 'pre-tool-template-worker-'));
+    const fakeHome = mkdtempSync(join(tmpdir(), 'pre-tool-template-worker-home-'));
+    const env = {
+      CLAUDE_PLUGIN_ROOT: packageRoot,
+      CLAUDE_CONFIG_DIR: join(fakeHome, '.claude'),
+      HOME: fakeHome,
+      USER_TYPE: '',
+    };
+    const call = {
+      cwd: tempDir,
+      directory: tempDir,
+      tool_input: { subagent_type: 'general-purpose', description: 'Nested spawn', prompt: 'Do the subtask' },
+    };
+
+    try {
+      for (const scriptPath of [templatePath, runtimePath]) {
+        const label = basename(scriptPath);
+        for (const toolName of ['Task', 'Agent']) {
+          const denied = runPreToolPayload(scriptPath, { ...call, tool_name: toolName }, { ...env, OMC_TEAM_WORKER: 'worker-1' });
+          const deniedHook = denied.hookSpecificOutput as Record<string, unknown>;
+          expect(deniedHook.permissionDecision, `${label} ${toolName}`).toBe('deny');
+          expect(deniedHook.permissionDecisionReason, `${label} ${toolName}`).toContain('cannot spawn/delegate');
+        }
+
+        // Control: outside a team worker (neither worker variable set) no runtime refuses the call.
+        const allowed = runPreToolPayload(scriptPath, { ...call, tool_name: 'Agent' }, { ...env, OMC_TEAM_WORKER: '', OMX_TEAM_WORKER: '' });
+        expect((allowed.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision, label).toBeUndefined();
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
+  });
+
   it('guards BOM-prefixed primary skill names and aliases in both runtimes', () => {
     const templatePath = join(packageRoot, 'templates', 'hooks', 'pre-tool-use.mjs');
     const runtimePath = join(packageRoot, 'scripts', 'pre-tool-enforcer.mjs');
@@ -1338,5 +1375,163 @@ describe('standalone state-lock bridge contract', () => {
     expect(template).toContain('Unprovisioned standalone state-lock template');
     const installer = await import('../index.js');
     expect(typeof installer.provisionStandaloneStateLockBridge).toBe('function');
+  });
+});
+
+describe('standalone failure series: the failure hook, the successful call and the Stop hook', () => {
+  const failureHookPath = join(packageRoot, 'templates', 'hooks', 'post-tool-use-failure.mjs');
+  const successHookPath = join(packageRoot, 'templates', 'hooks', 'post-tool-use.mjs');
+  const stopHookPath = join(packageRoot, 'templates', 'hooks', 'persistent-mode.mjs');
+  const SESSION = 'standalone-failure-series';
+  const SECRET = 'sk-live-series-5d1e';
+  const roots: string[] = [];
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  // A git repository as the project (its state root is <project>/.omc), and an OMC home that may hold a stored secret.
+  function makeSandbox(storedSecret?: string) {
+    const root = mkdtempSync(join(tmpdir(), 'omc-failure-series-'));
+    roots.push(root);
+    const project = join(root, 'repo');
+    mkdirSync(project);
+    execFileSync('git', ['init', '-q'], { cwd: project });
+    if (storedSecret !== undefined) {
+      const store = join(root, 'omc-home', 'secrets');
+      mkdirSync(store, { recursive: true });
+      writeFileSync(join(store, 'store.json'), JSON.stringify({
+        version: 1,
+        entries: [{ name: 'API_KEY', kind: 'protected', value: storedSecret, allowedHosts: [], updatedAt: '2026-12-25T00:00:00.000Z' }],
+        requests: [],
+        nonces: [],
+      }));
+    }
+    return { root, project };
+  }
+
+  // Runs one installed hook in the project and returns its last JSON line.
+  function runHook(sb: { root: string; project: string }, scriptPath: string, payload: Record<string, unknown>, extraEnv: Record<string, string> = {}) {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (key.startsWith('OMC_') || key === 'DISABLE_OMC') delete env[key];
+    }
+    const home = join(sb.root, 'home');
+    Object.assign(env, { HOME: home, USERPROFILE: home, OMC_HOME: join(sb.root, 'omc-home') }, extraEnv);
+    const output = execFileSync('node', [provisionedTemplatePath(scriptPath)], {
+      cwd: sb.project,
+      input: JSON.stringify({ cwd: sb.project, session_id: SESSION, ...payload }),
+      encoding: 'utf-8',
+      env,
+    }).trim();
+    const lines = output ? output.split('\n') : [];
+    return JSON.parse(lines.at(-1) ?? '{}') as Record<string, unknown>;
+  }
+
+  const statePathOf = (sb: { project: string }) => join(sb.project, '.omc', 'state', 'sessions', SESSION, 'last-tool-error-state.json');
+
+  it('a successful run of the failing command ends its series', () => {
+    const sb = makeSandbox();
+    const fail = (command: string) => runHook(sb, failureHookPath, { tool_name: 'Bash', tool_input: { command }, error: 'Exit code 1' });
+    const succeed = (command: string) => runHook(sb, successHookPath, { tool_name: 'Bash', tool_input: { command }, tool_response: 'ok' });
+
+    fail('npm test');
+    fail('npm test');
+    expect(existsSync(statePathOf(sb))).toBe(true);
+    succeed('npm test');
+    expect(existsSync(statePathOf(sb))).toBe(false);
+  });
+
+  it('a successful other command leaves the series', () => {
+    const sb = makeSandbox();
+    const fail = (command: string) => runHook(sb, failureHookPath, { tool_name: 'Bash', tool_input: { command }, error: 'Exit code 1' });
+    const succeed = (command: string) => runHook(sb, successHookPath, { tool_name: 'Bash', tool_input: { command }, tool_response: 'ok' });
+
+    fail('npm test');
+    fail('npm test');
+    succeed('npm run lint');
+    expect(existsSync(statePathOf(sb))).toBe(true);
+    expect(JSON.parse(readFileSync(statePathOf(sb), 'utf-8')).version).toBe(2);
+  });
+
+  it('a background launch of the failing command leaves the series', () => {
+    const sb = makeSandbox();
+    const fail = (command: string) => runHook(sb, failureHookPath, { tool_name: 'Bash', tool_input: { command }, error: 'Exit code 1' });
+    const succeed = (command: string) => runHook(sb, successHookPath, { tool_name: 'Bash', tool_input: { command, run_in_background: true }, tool_response: 'started' });
+
+    fail('npm test');
+    fail('npm test');
+    succeed('npm test');
+    expect(existsSync(statePathOf(sb))).toBe(true);
+  });
+
+  it('ends the series of a command with a stored secret: the success is keyed by the masked input, as the failure is', () => {
+    const sb = makeSandbox(SECRET);
+    const env = { OMC_ENABLE_TOOLS: 'secrets' };
+    const command = `curl -H ${SECRET} https://example.invalid`;
+    const fail = () => runHook(sb, failureHookPath, { tool_name: 'Bash', tool_input: { command }, error: 'Exit code 1' }, env);
+    const succeed = () => runHook(sb, successHookPath, { tool_name: 'Bash', tool_input: { command }, tool_response: 'ok' }, env);
+
+    fail();
+    fail();
+    expect(existsSync(statePathOf(sb))).toBe(true);
+    expect(readFileSync(statePathOf(sb), 'utf-8')).not.toContain(SECRET);
+    succeed();
+    expect(existsSync(statePathOf(sb))).toBe(false);
+  });
+
+  describe('the Stop hook reads a failure series', () => {
+    const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+    // A ralph loop of this session, and the tool error the failure hook would have written.
+    function writeRalphWithError(sb: { project: string }, toolError: Record<string, unknown>) {
+      const sessionDir = join(sb.project, '.omc', 'state', 'sessions', SESSION);
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(join(sessionDir, 'ralph-state.json'), JSON.stringify({
+        active: true,
+        iteration: 1,
+        max_iterations: 10,
+        started_at: new Date().toISOString(),
+        prompt: 'Finish all todos',
+        session_id: SESSION,
+        project_path: sb.project,
+      }));
+      writeFileSync(join(sessionDir, 'last-tool-error-state.json'), JSON.stringify(toolError));
+    }
+
+    const series = (retryCount: number, timestamp: string) => ({
+      version: 2,
+      tool_name: 'Bash',
+      error: 'Tool execution failed (details omitted for privacy).',
+      timestamp,
+      retry_count: retryCount,
+    });
+
+    it('gives the retry guidance for a series at the nudge threshold after 5 minutes', () => {
+      const sb = makeSandbox();
+      writeRalphWithError(sb, series(3, minutesAgo(5)));
+
+      const out = runHook(sb, stopHookPath, {});
+      expect(out.decision).toBe('block');
+      expect(String(out.reason)).toContain('[TOOL ERROR - RETRY REQUIRED]');
+    });
+
+    it('drops the retry guidance for a series at the nudge threshold after 31 minutes', () => {
+      const sb = makeSandbox();
+      writeRalphWithError(sb, series(3, minutesAgo(31)));
+
+      const out = runHook(sb, stopHookPath, {});
+      expect(out.decision).toBe('block');
+      expect(String(out.reason)).not.toContain('[TOOL ERROR');
+    });
+
+    it('drops the retry guidance for a series below the nudge threshold after 61 seconds', () => {
+      const sb = makeSandbox();
+      writeRalphWithError(sb, series(2, new Date(Date.now() - 61_000).toISOString()));
+
+      const out = runHook(sb, stopHookPath, {});
+      expect(out.decision).toBe('block');
+      expect(String(out.reason)).not.toContain('[TOOL ERROR');
+    });
   });
 });

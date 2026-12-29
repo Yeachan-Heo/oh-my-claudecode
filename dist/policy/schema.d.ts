@@ -10,7 +10,7 @@
 import type { PolicyFinding } from './types.js';
 export declare const POLICY_RELATIVE_PATH: string;
 export declare const POLICY_INVALID_CHECK = "policy/policy-jsonc-invalid";
-export type PolicyDocument = {
+export type PolicySections = {
     permissions?: {
         allowModes?: string[];
         requireDeny?: string[];
@@ -42,6 +42,29 @@ export type PolicyDocument = {
     omc?: {
         requireSecurity?: string[];
     };
+    team?: {
+        roleRouting?: {
+            allowProviders?: string[];
+            denyProviders?: string[];
+        };
+        workers?: {
+            allowPermissionProfiles?: string[];
+        };
+    };
+    ingress?: {
+        reply?: {
+            requireAuthorizedUsers?: boolean;
+            allowPlatforms?: string[];
+        };
+    };
+};
+/** A scope names team roles (its permissions, sandbox and team sections apply to them) or reply channels (its ingress applies). */
+export type PolicyScope = Pick<PolicySections, 'permissions' | 'sandbox' | 'team' | 'ingress'> & {
+    roles?: string[];
+    channels?: string[];
+};
+export type PolicyDocument = PolicySections & {
+    scopes?: Record<string, PolicyScope>;
 };
 /**
  * Parses the text of a policy file. A valid file gives the document and no findings; an invalid one gives no document

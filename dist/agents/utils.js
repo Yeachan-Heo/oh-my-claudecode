@@ -6,7 +6,7 @@
  *
  * Ported from oh-my-opencode's agent utils.
  */
-import { readFileSync } from 'fs';
+import { readdirSync, readFileSync } from 'fs';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { fileURLToPath } from 'url';
 import { parseFrontmatter } from '../utils/frontmatter.js';
@@ -246,6 +246,13 @@ function parseAgentFrontmatterList(agentName, extract) {
  */
 export function parseDisallowedTools(agentName) {
     return parseAgentFrontmatterList(agentName, extractDisallowedTools);
+}
+/** Names of the agent definitions shipped in the agents directory (the file names without `.md`). */
+export function listAgentNames() {
+    return readdirSync(join(getPackageDir(), 'agents'))
+        .filter((file) => file.endsWith('.md'))
+        .map((file) => file.slice(0, -'.md'.length))
+        .sort();
 }
 /**
  * Prefix of the MCP server names that exist only inside a plugin session.

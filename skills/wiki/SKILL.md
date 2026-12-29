@@ -57,12 +57,10 @@ Pages are organized by category: `architecture`, `decision`, `pattern`, `debuggi
 - Pages: `.omc/wiki/*.md` (markdown with YAML frontmatter)
 - Index: `.omc/wiki/index.md` (auto-maintained catalog)
 - Log: `.omc/wiki/log.md` (append-only operation chronicle)
+- `recall` and `conflicted` in a page's frontmatter accept `true`, `True`, `yes` or `on`.
 
 ## Cross-References
 Use `[[page-name]]` wiki-link syntax to create cross-references between pages.
-
-## Auto-Capture
-At session end, significant discoveries are automatically captured as session-log pages. Configure via `wiki.autoCapture` in `.omc-config.json` (default: enabled).
 
 ## Hard Constraints
 - NO vector embeddings — query uses keyword + tag matching only

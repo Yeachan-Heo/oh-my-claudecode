@@ -5,15 +5,19 @@
  * Regression guard for duplicate command registration (e.g. 'team' registered twice).
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { readFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_ENTRY = join(__dirname, '../../../bridge/cli.cjs');
 const CLI_SOURCE = join(__dirname, '../index.ts');
+// The CLI reads its settings from CLAUDE_CONFIG_DIR. The spawned runs use this empty directory, not the developer's.
+const CONFIG_DIR = mkdtempSync(join(tmpdir(), 'omc-cli-boot-config-'));
+afterAll(() => rmSync(CONFIG_DIR, { recursive: true, force: true }));
 
 // ---------------------------------------------------------------------------
 // Static: no duplicate sibling command names in src/cli/index.ts
@@ -50,7 +54,7 @@ describe('CLI runtime boot', () => {
     const result = execFileSync('node', [CLI_ENTRY, '--help'], {
       timeout: 10_000,
       encoding: 'utf-8',
-      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+      env: { ...process.env, NODE_NO_WARNINGS: '1', CLAUDE_CONFIG_DIR: CONFIG_DIR },
     });
 
     expect(result).toContain('Usage:');
@@ -61,7 +65,7 @@ describe('CLI runtime boot', () => {
     const result = execFileSync('node', [CLI_ENTRY, '--version'], {
       timeout: 10_000,
       encoding: 'utf-8',
-      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+      env: { ...process.env, NODE_NO_WARNINGS: '1', CLAUDE_CONFIG_DIR: CONFIG_DIR },
     });
 
     // Should output a semver-like version string
@@ -74,7 +78,7 @@ describe('CLI runtime boot', () => {
     const run = spawnSync('node', [CLI_ENTRY, '--version'], {
       timeout: 10_000,
       encoding: 'utf-8',
-      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+      env: { ...process.env, NODE_NO_WARNINGS: '1', CLAUDE_CONFIG_DIR: CONFIG_DIR },
     });
 
     expect(run.status).toBe(0);
@@ -83,8 +87,8 @@ describe('CLI runtime boot', () => {
   });
 });
 
-describe('scheduled-cron, plans, team-report and mobile command switches', () => {
-  const SWITCHES = ['OMC_CRON', 'OMC_PLANS', 'OMC_TEAM_REPORT', 'OMC_MOBILE'] as const;
+describe('scheduled-cron, plans, team-report, mobile and tracker command switches', () => {
+  const SWITCHES = ['OMC_CRON', 'OMC_PLANS', 'OMC_TEAM_REPORT', 'OMC_MOBILE', 'OMC_TRACKER'] as const;
   const saved = new Map<string, string | undefined>();
 
   beforeEach(() => {
@@ -113,6 +117,7 @@ describe('scheduled-cron, plans, team-report and mobile command switches', () =>
     const names = await commandNames({});
     expect(names).not.toContain('cron');
     expect(names).not.toContain('plans');
+    expect(names).not.toContain('tracker');
   });
 
   it('registers cron only when OMC_CRON is exactly 1', async () => {
@@ -137,6 +142,11 @@ describe('scheduled-cron, plans, team-report and mobile command switches', () =>
     expect(await commandNames({ OMC_PLANS: '1' })).toEqual(expect.arrayContaining(['plans']));
     expect(await commandNames({ OMC_PLANS: '1' })).not.toContain('cron');
     expect(await commandNames({ OMC_PLANS: '0' })).not.toContain('plans');
+  });
+
+  it('registers tracker only when OMC_TRACKER is exactly 1', async () => {
+    expect(await commandNames({ OMC_TRACKER: '1' })).toContain('tracker');
+    expect(await commandNames({ OMC_TRACKER: '0' })).not.toContain('tracker');
   });
 });
 
@@ -190,7 +200,7 @@ describe('CLI launch flags', () => {
       execFileSync('node', [CLI_ENTRY, '--madmax'], {
         timeout: 10_000,
         encoding: 'utf-8',
-        env: { ...process.env, NODE_NO_WARNINGS: '1' },
+        env: { ...process.env, NODE_NO_WARNINGS: '1', CLAUDE_CONFIG_DIR: CONFIG_DIR },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (err: unknown) {

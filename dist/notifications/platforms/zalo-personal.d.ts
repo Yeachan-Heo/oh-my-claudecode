@@ -1,8 +1,9 @@
 /**
  * Zalo personal-account adapter over zca-js, an unofficial client for the personal Zalo API. It is optional: the package
  * is an optionalDependency and is loaded only when OMC_ZALO_PERSONAL=1. The session credentials are kept under
- * OMC_ZALO_PERSONAL_AUTH_DIR (default: the OMC state directory); the first run writes a QR code for
- * pairing to pairing-qr.png there and logs its path. Inbound: user and group messages with text from allowed senders. Outbound: text to OMC_ZALO_PERSONAL_HOME_CHANNEL
+ * OMC_ZALO_PERSONAL_AUTH_DIR (default: the OMC state directory); the first run pairs with a QR code, written to pairing-qr.png
+ * in that directory (owner-only) and logged by path. Inbound: user and group messages with text, from any sender; the
+ * listener's sender gate and pairing decide who gets an answer. Outbound: text to OMC_ZALO_PERSONAL_HOME_CHANNEL
  * (a thread id), with the thread type set by OMC_ZALO_PERSONAL_HOME_TYPE ("user" or "group", default "user").
  * zca-js is not an official Zalo API; the account can be restricted for automation, and this is stated in the setup notes.
  */
@@ -26,13 +27,20 @@ export interface ZcaModule {
         Group: number;
     };
 }
-/** A zca-js login-QR event: a new code carries its PNG image as base64, the login carries the session credentials. */
+/**
+ * The zca-js login-QR events the adapter uses: the code to scan (QRCodeGenerated, 0; data.image is the PNG as base64,
+ * without its data-URL prefix), an expired code (QRCodeExpired, 1; actions.retry asks for a new one) and the session
+ * credentials (GotLoginInfo, 4).
+ */
 export interface LoginEvent {
     type: number;
-    data?: unknown;
+    data?: {
+        image: string;
+    } | StoredCredentials | null;
     actions?: {
-        retry(): unknown;
-    } | null;
+        retry: () => unknown;
+        abort: () => unknown;
+    };
 }
 /** What zca-js needs to log in again without a QR scan: the device id, the cookie jar and the user agent. */
 export interface StoredCredentials {
@@ -43,6 +51,7 @@ export interface StoredCredentials {
 export interface ZcaApi {
     listener: {
         on(event: "message", handler: (message: unknown) => void): void;
+        on(event: "error", handler: (error: unknown) => void): void;
         start(options?: {
             retryOnClose?: boolean;
         }): void;
@@ -68,7 +77,6 @@ export declare function runZaloPersonalInbound(options: {
     onMessage: InboundHandler;
     signal: AbortSignal;
     log: (message: string) => void;
-    senderAllowed: (senderId: string) => boolean;
     loadModule?: () => Promise<ZcaModule>;
 }): Promise<void>;
 /** Sends the notification to the home thread through a logged-in session. */

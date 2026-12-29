@@ -8,12 +8,17 @@
 import { hardenWindowsExeSearch } from "../utils/windows-search.js";
 import { readStdin, writeStdinCache, readStdinCache, getContextPercent, getModelId, getEffortLevel, getModelName, getRateLimitsFromStdin, stabilizeContextPercent, } from "./stdin.js";
 import { parseTranscript } from "./transcript.js";
+import { lockPathFor, withFileLockSync } from "../lib/file-lock.js";
+import { atomicWriteJsonSync } from "../lib/atomic-write.js";
+import { statSync as statSpawnStamp } from "fs";
+import { isProcessAlive } from "../platform/index.js";
 import { hudTodos } from "../lib/task-list-read.js";
 import { readHudState, readHudConfig, readHudConfigWithSettings, getRunningTasks, writeHudState, initializeHUDState, } from "./state.js";
 import { readRalphStateForHud, readPrdStateForHud, readAutopilotStateForHud, readJevStateForHud, } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
 import { accountPoolView, accountsStateDir, noticeCommandOf } from "./accounts-pool.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
+import { isHudDebugOn } from "./debug.js";
 import { alignHudOutput, render } from "./render.js";
 import { resolveCostForecastSettings, updateCostForecast } from "./cost-forecast.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
@@ -102,26 +107,68 @@ function readSessionSummary(stateDir, sessionId) {
         return null;
     }
 }
-/**
- * Track the timestamp of the last spawned session-summary process to prevent
- * unbounded accumulation of detached processes when summarization takes >60s.
- */
-let lastSummarySpawnTimestamp = 0;
-/**
- * Track the PID of the spawned session-summary child process.
- * Before spawning a new process, we check if this PID is still alive
- * using process.kill(pid, 0). This prevents process accumulation even
- * when summarization runs longer than the timestamp-based throttle window.
- */
-let summaryProcessPid = null;
-/** @internal Reset spawn guard — used by tests only. */
-export function _resetSummarySpawnTimestamp() {
-    lastSummarySpawnTimestamp = 0;
-    summaryProcessPid = null;
+/** Throttle window for the session summary. Shared by every HUD process through the state dir. */
+const SESSION_SUMMARY_SPAWN_WINDOW_MS = 120_000;
+/** A live child PID blocks a new spawn only this long after the stamp was written; a longer run is not waited on. */
+const SESSION_SUMMARY_PID_MAX_MS = 15 * 60_000;
+function sessionSummarySpawnStamp(stateDir, sessionId) {
+    return join(stateDir, `session-summary-spawn-${sessionId}.json`);
 }
-/** @internal Get the tracked summary process PID — used by tests only. */
-export function _getSummaryProcessPid() {
-    return summaryProcessPid;
+/**
+ * Reads the spawn stamp. A stamp that exists but cannot be parsed (a write cut short) counts as a claim made at its
+ * mtime, so a concurrent HUD process does not spawn a second child while the stamp is inside the window.
+ */
+function readSessionSummarySpawnStamp(stamp) {
+    try {
+        const raw = readFileSync(stamp, "utf-8");
+        try {
+            const parsed = JSON.parse(raw);
+            if (typeof parsed.at === "number" && typeof parsed.pid === "number") {
+                return { at: parsed.at, pid: parsed.pid };
+            }
+        }
+        catch {
+            // Unparseable: fall through to the mtime below.
+        }
+        return { at: statSpawnStamp(stamp).mtimeMs, pid: 0 };
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * Claims the session-summary spawn under the file lock, so two HUD processes cannot both spawn it.
+ * Refused while the last spawn of this session is inside the window, or while its child is still alive and the stamp
+ * is younger than SESSION_SUMMARY_PID_MAX_MS. Each session has its own stamp, so two sessions in one repo do not block each other.
+ * @internal Exported for tests.
+ */
+export function claimSessionSummarySpawn(stateDir, sessionId) {
+    try {
+        mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+        const stamp = sessionSummarySpawnStamp(stateDir, sessionId);
+        return withFileLockSync(lockPathFor(stamp), () => {
+            const prev = readSessionSummarySpawnStamp(stamp);
+            const pidBlocks = prev !== null && prev.pid > 0 && Date.now() - prev.at < SESSION_SUMMARY_PID_MAX_MS && isProcessAlive(prev.pid);
+            if (prev && (Date.now() - prev.at < SESSION_SUMMARY_SPAWN_WINDOW_MS || pidBlocks)) {
+                return false;
+            }
+            atomicWriteJsonSync(stamp, { at: Date.now(), pid: 0 });
+            return true;
+        }, { timeoutMs: 1000 });
+    }
+    catch {
+        return false;
+    }
+}
+/** Records the spawned child's PID in the stamp, so a later HUD process sees that the summary is still running. */
+function recordSessionSummaryPid(stateDir, sessionId, pid) {
+    const stamp = sessionSummarySpawnStamp(stateDir, sessionId);
+    try {
+        withFileLockSync(lockPathFor(stamp), () => atomicWriteJsonSync(stamp, { at: Date.now(), pid: pid ?? 0 }), { timeoutMs: 1000 });
+    }
+    catch {
+        // Best effort: the claim stamp still blocks new spawns for the window.
+    }
 }
 /**
  * Whether the HUD spawns the session summary now. Debounced: the cache must be absent or older than 60 seconds, so the
@@ -136,35 +183,18 @@ export function sessionSummarySpawnDue(sessionId, sessionSummary, now) {
 /**
  * Spawn the session-summary script in the background to generate/update summary.
  * Fire-and-forget: does not block HUD rendering.
- * Guards against duplicate spawns by tracking the last spawn timestamp.
+ * Guards against duplicate spawns with a claim in the state dir, shared by every HUD process.
  */
 function spawnSessionSummaryScript(transcriptPath, stateDir, sessionId) {
-    // Check if a previously spawned summary process is still alive.
-    // This prevents accumulation of detached processes when summarization
-    // takes longer than the timestamp-based throttle window.
-    if (summaryProcessPid !== null) {
-        try {
-            process.kill(summaryProcessPid, 0);
-            // Process is still alive — skip spawning a new one
-            return;
-        }
-        catch {
-            // Process is dead (ESRCH) — clear PID and allow respawn
-            summaryProcessPid = null;
-        }
-    }
-    // Secondary guard: prevent rapid re-spawns via timestamp (within 120s).
-    const now = Date.now();
-    if (now - lastSummarySpawnTimestamp < 120_000) {
+    // Each statusline render is a new process, so the claim lives in the state dir, not in memory.
+    if (!claimSessionSummarySpawn(stateDir, sessionId))
         return;
-    }
-    lastSummarySpawnTimestamp = now;
     // Resolve the script path relative to this file's location
     // In compiled output: dist/hud/index.js -> ../../scripts/session-summary.mjs
     const thisDir = dirname(fileURLToPath(import.meta.url));
     const scriptPath = join(thisDir, "..", "..", "scripts", "session-summary.mjs");
     if (!existsSync(scriptPath)) {
-        if (process.env.OMC_DEBUG) {
+        if (isHudDebugOn()) {
             console.error("[HUD] session-summary script not found:", scriptPath);
         }
         return;
@@ -175,12 +205,11 @@ function spawnSessionSummaryScript(transcriptPath, stateDir, sessionId) {
             detached: true,
             env: { ...process.env, CLAUDE_CODE_ENTRYPOINT: "session-summary" },
         });
-        summaryProcessPid = child.pid ?? null;
         child.unref();
+        recordSessionSummaryPid(stateDir, sessionId, child.pid);
     }
     catch (error) {
-        summaryProcessPid = null;
-        if (process.env.OMC_DEBUG) {
+        if (isHudDebugOn()) {
             console.error("[HUD] Failed to spawn session-summary:", error instanceof Error ? error.message : error);
         }
     }
@@ -383,7 +412,7 @@ async function mainImpl(watchMode = false, skipInit = false) {
         }
         catch (error) {
             // Ignore version detection errors
-            if (process.env.OMC_DEBUG) {
+            if (isHudDebugOn()) {
                 console.error("[HUD] Version detection error:", error instanceof Error ? error.message : error);
             }
         }
@@ -408,7 +437,7 @@ async function mainImpl(watchMode = false, skipInit = false) {
         }
         catch (error) {
             // Ignore update cache read errors - expected if file doesn't exist yet
-            if (process.env.OMC_DEBUG) {
+            if (isHudDebugOn()) {
                 console.error("[HUD] Update cache read error:", error instanceof Error ? error.message : error);
             }
         }
@@ -524,7 +553,7 @@ async function mainImpl(watchMode = false, skipInit = false) {
             sessionId: stdin.session_id,
         };
         // Debug: log data if OMC_DEBUG is set
-        if (process.env.OMC_DEBUG) {
+        if (isHudDebugOn()) {
             console.error("[HUD DEBUG] stdin.context_window:", JSON.stringify(stdin.context_window));
             console.error("[HUD DEBUG] sessionHealth:", JSON.stringify(context.sessionHealth));
         }
@@ -547,7 +576,7 @@ async function mainImpl(watchMode = false, skipInit = false) {
             }
             catch (error) {
                 // Silent failure — don't break HUD rendering
-                if (process.env.OMC_DEBUG) {
+                if (isHudDebugOn()) {
                     console.error("[HUD] Auto-compact trigger write error:", error instanceof Error ? error.message : error);
                 }
             }

@@ -3,7 +3,8 @@
  * server (startToolsHttpServer) and `omc tools call` both go through it, so they answer alike.
  *
  * Policy: a tool runs when it is read-only (annotations.readOnlyHint, outside the opt-in and desktop groups), when it is named in
- * the fixed read-only list, or when OMC_TOOLS_HTTP_ALLOW names it. python_repl and the secrets group never run here.
+ * the fixed read-only list, or when OMC_TOOLS_HTTP_ALLOW names it. The external memory read tools need the allow entry.
+ * python_repl, external_memory_forget and the secrets group never run here, and tools that send data out do not run in an off-record session.
  * A tool whose group is off in OMC_DISABLE_TOOLS answers 404, the same as a tool that is not registered.
  */
 import { type Server } from 'node:http';

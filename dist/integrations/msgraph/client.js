@@ -14,11 +14,12 @@ export const SUBSCRIPTION_LIFETIME_MS = 70 * HOUR_MS;
 export const RENEW_WITHIN_MS = 24 * HOUR_MS;
 /** A token is renewed this long before it expires. */
 const TOKEN_MARGIN_MS = 60_000;
-/** The timeout of one Graph call; the download of a recording gets the longer one. */
+/** The timeout of one Graph call. */
 const JSON_TIMEOUT_MS = 30_000;
+/** The timeout of a recording download, which can be large. */
 const RECORDING_TIMEOUT_MS = 10 * 60_000;
-/** A recording above this size is refused: the speech-to-text path reads the whole file into memory. */
-const MAX_RECORDING_BYTES = 1024 ** 3;
+/** A recording above this size is refused before it is stored. */
+export const MAX_RECORDING_BYTES = 1024 ** 3;
 export class GraphError extends Error {
     status;
     constructor(message, status) {
@@ -95,8 +96,7 @@ export function createGraphClient(options) {
             const response = await request('POST', `${GRAPH_BASE_URL}/subscriptions`, {
                 changeType: 'created',
                 notificationUrl: input.notificationUrl,
-                // Graph refuses a transcript subscription of more than one hour without it. The receiver takes both kinds.
-                lifecycleNotificationUrl: input.notificationUrl,
+                lifecycleNotificationUrl: input.lifecycleNotificationUrl,
                 resource: input.resource,
                 expirationDateTime: input.expirationDateTime,
                 clientState: input.clientState,
@@ -124,56 +124,62 @@ export function createGraphClient(options) {
             await expectOk(response, 'renew subscription');
             return (await response.json());
         },
-        async transcriptContent(meeting, transcriptId) {
-            const response = await request('GET', `${meetingUrl(meeting)}/transcripts/${encodeURIComponent(transcriptId)}/content?$format=text/vtt`, undefined, 'text/vtt');
+        async transcriptContent(userId, meetingId, transcriptId) {
+            const path = `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/transcripts/${encodeURIComponent(transcriptId)}/content`;
+            let response = await request('GET', `${path}?$format=text/vtt`, undefined, 'text/vtt');
+            // A tenant that turns speaker attribution off refuses the VTT format. The same transcript comes back as plain text without it.
+            if (response.status === 403 && (await innerErrorCode(response.clone())) === 'SpeakerAttributionNotAllowed') {
+                response = await request('GET', path, undefined, 'application/vnd.microsoft.graph.transcript+text');
+            }
             if (response.status === 404)
                 return null;
             await expectOk(response, 'transcript content');
             return response.text();
         },
-        async recordingIds(meeting) {
-            const response = await request('GET', `${meetingUrl(meeting)}/recordings`);
-            if (response.status === 404)
-                return [];
-            await expectOk(response, 'list recordings');
-            const page = (await response.json());
-            return (page.value ?? []).flatMap((item) => (typeof item.id === 'string' ? [item.id] : []));
+        async recordingCorrelationId(userId, meetingId, recordingId) {
+            const response = await request('GET', `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/recordings/${encodeURIComponent(recordingId)}`);
+            await expectOk(response, 'get recording');
+            const recording = (await response.json());
+            return typeof recording.contentCorrelationId === 'string' ? recording.contentCorrelationId : undefined;
         },
-        async recordingContent(meeting, recordingId) {
-            const response = await request('GET', `${meetingUrl(meeting)}/recordings/${encodeURIComponent(recordingId)}/content`, undefined, undefined, RECORDING_TIMEOUT_MS);
+        async transcriptCorrelationIds(userId, meetingId) {
+            const ids = [];
+            let url = `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/transcripts`;
+            while (url !== undefined) {
+                // The token is sent only to Graph, so a next link that points elsewhere is refused.
+                if (!url.startsWith(`${GRAPH_BASE_URL}/`))
+                    throw new GraphError('list transcripts: next link is not a Graph URL', 0);
+                const response = await request('GET', url);
+                await expectOk(response, 'list transcripts');
+                const page = (await response.json());
+                for (const item of page.value ?? []) {
+                    if (typeof item.contentCorrelationId === 'string')
+                        ids.push(item.contentCorrelationId);
+                }
+                url = page['@odata.nextLink'];
+            }
+            return ids;
+        },
+        async recordingContent(userId, meetingId, recordingId) {
+            const response = await request('GET', `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}/recordings/${encodeURIComponent(recordingId)}/content`, undefined, undefined, RECORDING_TIMEOUT_MS);
             await expectOk(response, 'recording content');
-            if (Number(response.headers.get('content-length') ?? 0) > MAX_RECORDING_BYTES)
-                throw recordingTooLarge();
-            const bytes = new Uint8Array(await response.arrayBuffer());
-            if (bytes.byteLength > MAX_RECORDING_BYTES)
-                throw recordingTooLarge();
-            return bytes;
-        },
-        async postChatMessage(chatId, text) {
-            const response = await request('POST', `${GRAPH_BASE_URL}/chats/${encodeURIComponent(chatId)}/messages`, {
-                body: { contentType: 'text', content: text },
-            });
-            await expectOk(response, 'post chat message');
-            const message = (await response.json());
-            if (typeof message.id !== 'string')
-                throw new GraphError('post chat message: Graph returned no message id', response.status);
-            return message.id;
+            if (Number(response.headers.get('content-length') ?? 0) > MAX_RECORDING_BYTES) {
+                throw new GraphError('recording is larger than 1 GiB', 413);
+            }
+            return response;
         },
     };
 }
 /**
- * Renews the subscriptions that expire within RENEW_WITHIN_MS of `nowMs`, to SUBSCRIPTION_LIFETIME_MS from it. With
- * `acceptedResources`, only subscriptions on those resources are renewed (an entry ending in `*` matches by prefix).
- * Nothing is scheduled here: the caller runs it from cron or a timer.
+ * Renews every subscription of the app that expires within RENEW_WITHIN_MS of `nowMs`, to SUBSCRIPTION_LIFETIME_MS from
+ * it. Nothing is scheduled here: the caller runs it from cron or a timer.
  */
-export async function renewDueSubscriptions(client, nowMs, acceptedResources) {
+export async function renewDueSubscriptions(client, nowMs) {
     const newExpiry = new Date(nowMs + SUBSCRIPTION_LIFETIME_MS).toISOString();
     const result = { renewed: [], failed: [] };
     for (const subscription of await client.listSubscriptions()) {
         const expires = Date.parse(subscription.expirationDateTime);
         if (!Number.isFinite(expires) || expires - nowMs > RENEW_WITHIN_MS)
-            continue;
-        if (acceptedResources !== undefined && !matchesAny(subscription.resource, acceptedResources))
             continue;
         try {
             result.renewed.push(await client.updateSubscriptionExpiration(subscription.id, newExpiry));
@@ -183,17 +189,6 @@ export async function renewDueSubscriptions(client, nowMs, acceptedResources) {
         }
     }
     return result;
-}
-function matchesAny(resource, accepted) {
-    if (resource === undefined)
-        return false;
-    return accepted.some((entry) => (entry.endsWith('*') ? resource.startsWith(entry.slice(0, -1)) : resource === entry));
-}
-function meetingUrl({ userId, meetingId }) {
-    return `${GRAPH_BASE_URL}/users/${encodeURIComponent(userId)}/onlineMeetings/${encodeURIComponent(meetingId)}`;
-}
-function recordingTooLarge() {
-    return new GraphError('recording is too large for speech-to-text (over 1 GiB)', 413);
 }
 /** Addresses that a Graph notification URL must not use: loopback, private, link-local, and unique-local ranges. */
 const NON_PUBLIC = new BlockList();
@@ -239,6 +234,17 @@ async function expectOk(response, what) {
     if (response.ok)
         return;
     throw new GraphError(`${what}: HTTP ${response.status}${await errorCode(response)}`, response.status);
+}
+/** The innerError code of a failed Graph response, or nothing. The message of the error is never copied. */
+async function innerErrorCode(response) {
+    try {
+        const body = (await response.json());
+        const code = body.error?.innerError?.code;
+        return typeof code === 'string' ? code : '';
+    }
+    catch {
+        return '';
+    }
 }
 /** The Graph error code of a failed response, or nothing. The message of the error is never copied. */
 async function errorCode(response) {

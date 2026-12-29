@@ -1,4 +1,4 @@
-import { readFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { describe, expect, it } from "vitest";
 
@@ -16,6 +16,7 @@ const FUNCTIONAL_SCRIPTS = {
   "test:ui": ["vitest", "--ui"],
   "test:coverage": ["vitest", "run", "--coverage"],
 } as const;
+const CONTRACT_SCRIPT = "test:contracts";
 
 function readRepoFile(path: string): string {
   return readFileSync(join(REPO_ROOT, path), "utf8");
@@ -150,11 +151,26 @@ describe("subagent-lock test contract", () => {
     for (const [name, command] of Object.entries(pkg.scripts)) {
       if (/(?:^|\s)vitest(?:\s|$)/.test(command)) {
         expect(
-          Object.keys(FUNCTIONAL_SCRIPTS),
+          [...Object.keys(FUNCTIONAL_SCRIPTS), CONTRACT_SCRIPT],
           `unclassified Vitest script: ${name}`,
         ).toContain(name);
       }
     }
+  });
+
+  it("keeps the contract script out of perf and its paths existing", () => {
+    const pkg = JSON.parse(readRepoFile("package.json")) as {
+      scripts: Record<string, string>;
+    };
+    const command = pkg.scripts[CONTRACT_SCRIPT];
+    expect(command).toMatch(/^vitest run /);
+    expect(command).toContain(`--exclude ${QUOTED_PERF_GLOB}`);
+
+    // Vitest skips a path that matches no file without an error, so a renamed test would drop out unnoticed.
+    const paths = tokens(command)
+      .slice(2)
+      .filter((token) => !token.startsWith("--") && token !== QUOTED_PERF_GLOB);
+    expect(paths.filter((path) => !existsSync(join(REPO_ROOT, path)))).toEqual([]);
   });
 
   it("does not publish a subagent-lock benchmark script", () => {
@@ -183,7 +199,8 @@ describe("subagent-lock test contract", () => {
     );
     const required = extractJob(ci, "test");
     expect(required).toMatch(/^    name: Test$/m);
-    expect(required).toMatch(/^    needs: test-shard$/m);
+    expect(required).toMatch(/^    needs: \[test-shard, sqlite-fallback\]$/m);
+    expect(required).toContain('"${{ needs.sqlite-fallback.result }}" = "success"');
     expect(required).toMatch(/^    if: always\(\)/m);
     expect(required).toContain('"${{ needs.test-shard.result }}" = "success"');
   });

@@ -11,6 +11,11 @@ vi.mock('node:child_process', async (importOriginal) => ({
 import { execFileSync } from 'node:child_process';
 const mockExecFileSync = vi.mocked(execFileSync);
 
+// git() prefixes `-c core.fsmonitor=false`; the mocks below match the git subcommand that follows it.
+function gitSub(args?: readonly string[]): string {
+  return (args ?? []).slice(2).join(' ');
+}
+
 describe('git elements', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -60,7 +65,7 @@ describe('git elements', () => {
       getGitRepoName('/some/path');
       expect(mockExecFileSync).toHaveBeenCalledWith(
         'git',
-        ['remote', 'get-url', 'origin'],
+        ['-c', 'core.fsmonitor=false', 'remote', 'get-url', 'origin'],
         expect.objectContaining({ cwd: '/some/path', windowsHide: true })
       );
     });
@@ -94,7 +99,7 @@ describe('git elements', () => {
       getGitBranch('/some/path');
       expect(mockExecFileSync).toHaveBeenCalledWith(
         'git',
-        ['branch', '--show-current'],
+        ['-c', 'core.fsmonitor=false', 'branch', '--show-current'],
         expect.objectContaining({ cwd: '/some/path', windowsHide: true })
       );
     });
@@ -126,8 +131,8 @@ describe('git elements', () => {
   describe('getWorktreeInfo', () => {
     it('returns isWorktree false for normal repo', () => {
       mockExecFileSync.mockImplementation((_file: string, args?: readonly string[]) => {
-        if (args?.join(' ') === 'rev-parse --git-dir') return '.git\n';
-        if (args?.join(' ') === 'rev-parse --git-common-dir') return '.git\n';
+        if (gitSub(args) === 'rev-parse --git-dir') return '.git\n';
+        if (gitSub(args) === 'rev-parse --git-common-dir') return '.git\n';
         return '';
       });
       const result = getWorktreeInfo('/some/repo');
@@ -137,8 +142,8 @@ describe('git elements', () => {
 
     it('detects linked worktree and extracts worktree name from git-dir', () => {
       mockExecFileSync.mockImplementation((_file: string, args?: readonly string[]) => {
-        if (args?.join(' ') === 'rev-parse --git-dir') return '/main-repo/.git/worktrees/my-wt\n';
-        if (args?.join(' ') === 'rev-parse --git-common-dir') return '/main-repo/.git\n';
+        if (gitSub(args) === 'rev-parse --git-dir') return '/main-repo/.git/worktrees/my-wt\n';
+        if (gitSub(args) === 'rev-parse --git-common-dir') return '/main-repo/.git\n';
         return '';
       });
 
@@ -149,8 +154,8 @@ describe('git elements', () => {
 
     it('extracts worktree name with nested path segments', () => {
       mockExecFileSync.mockImplementation((_file: string, args?: readonly string[]) => {
-        if (args?.join(' ') === 'rev-parse --git-dir') return '/repo/.git/worktrees/feature-NAVERCAFE-12345\n';
-        if (args?.join(' ') === 'rev-parse --git-common-dir') return '/repo/.git\n';
+        if (gitSub(args) === 'rev-parse --git-dir') return '/repo/.git/worktrees/feature-NAVERCAFE-12345\n';
+        if (gitSub(args) === 'rev-parse --git-common-dir') return '/repo/.git\n';
         return '';
       });
 
@@ -170,15 +175,15 @@ describe('git elements', () => {
 
     it('caches result for same cwd', () => {
       mockExecFileSync.mockImplementation((_file: string, args?: readonly string[]) => {
-        if (args?.join(' ') === 'rev-parse --git-dir') return '.git\n';
-        if (args?.join(' ') === 'rev-parse --git-common-dir') return '.git\n';
+        if (gitSub(args) === 'rev-parse --git-dir') return '.git\n';
+        if (gitSub(args) === 'rev-parse --git-common-dir') return '.git\n';
         return '';
       });
 
       getWorktreeInfo('/cached/path');
       getWorktreeInfo('/cached/path');
 
-      const gitDirCalls = mockExecFileSync.mock.calls.filter(c => Array.isArray(c[1]) && c[1].join(' ') === 'rev-parse --git-dir');
+      const gitDirCalls = mockExecFileSync.mock.calls.filter(c => Array.isArray(c[1]) && gitSub(c[1]) === 'rev-parse --git-dir');
       expect(gitDirCalls).toHaveLength(1);
     });
   });
@@ -212,9 +217,9 @@ describe('git elements', () => {
 
     it('shows worktree suffix with worktree name when in a linked worktree', () => {
       mockExecFileSync.mockImplementation((_file: string, args?: readonly string[]) => {
-        if (args?.join(' ') === 'branch --show-current') return 'feature-x\n';
-        if (args?.join(' ') === 'rev-parse --git-dir') return '/main/.git/worktrees/my-wt\n';
-        if (args?.join(' ') === 'rev-parse --git-common-dir') return '/main/.git\n';
+        if (gitSub(args) === 'branch --show-current') return 'feature-x\n';
+        if (gitSub(args) === 'rev-parse --git-dir') return '/main/.git/worktrees/my-wt\n';
+        if (gitSub(args) === 'rev-parse --git-common-dir') return '/main/.git\n';
         return '';
       });
 
@@ -228,9 +233,9 @@ describe('git elements', () => {
 
     it('does not show worktree suffix in normal repo', () => {
       mockExecFileSync.mockImplementation((_file: string, args?: readonly string[]) => {
-        if (args?.join(' ') === 'branch --show-current') return 'main\n';
-        if (args?.join(' ') === 'rev-parse --git-dir') return '.git\n';
-        if (args?.join(' ') === 'rev-parse --git-common-dir') return '.git\n';
+        if (gitSub(args) === 'branch --show-current') return 'main\n';
+        if (gitSub(args) === 'rev-parse --git-dir') return '.git\n';
+        if (gitSub(args) === 'rev-parse --git-common-dir') return '.git\n';
         return '';
       });
 

@@ -135,9 +135,13 @@ export function loadGuardsConfig(workspace?: string): GuardsConfig {
  */
 export function shouldUseStrictMode(
   projectName: string,
-  patterns: string[],
+  patterns: unknown,
 ): boolean {
+  // The value comes from user-written config: anything but a list matches nothing,
+  // and entries that are not strings are skipped.
+  if (!Array.isArray(patterns)) return false;
   for (const pattern of patterns) {
+    if (typeof pattern !== 'string') continue;
     // Only `*` and `?` are wildcards; escape every other regex metacharacter
     // so names such as `my.app` or `app(1)` match literally and never throw.
     const source = pattern

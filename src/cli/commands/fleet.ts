@@ -1,5 +1,5 @@
 /**
- * Fleet command: the registry of PRs under babysit and the escalation to a
+ * Fleet command: the registry of PRs under the PR fix loop and the escalation to a
  * human (src/features/pr-fleet). Off unless OMC_FLEET=1.
  *
  *   omc fleet record --repo <[HOST/]owner/repo> --pr <N> --round <K> --verdict <V>
@@ -65,14 +65,14 @@ function runFleet(action: (ctx: FleetContext) => string): void {
 
 export function fleetCommand(): Command {
   const cmd = new Command('fleet');
-  cmd.description('Registry of PRs under babysit, with escalation to a human (requires OMC_FLEET=1)');
+  cmd.description('Registry of PRs under the PR fix loop, with escalation to a human (requires OMC_FLEET=1)');
 
   cmd
     .command('record')
-    .description('Record one babysit round for a PR (the first record takes the PR over; the stop escalates it)')
+    .description('Record one fix-loop round for a PR (the first record takes the PR over; the stop escalates it)')
     .requiredOption('--repo <[HOST/]owner/repo>', 'repository of the PR')
     .requiredOption('--pr <number>', 'PR number')
-    .requiredOption('--round <number>', 'babysit round number (1-based)')
+    .requiredOption('--round <number>', 'fix-loop round number (1-based)')
     .requiredOption('--verdict <verdict>', `round verdict: ${FLEET_VERDICTS.join(', ')}`)
     .action((options: { repo: string; pr: string; round: string; verdict: string }) => {
       runFleet((ctx) => {

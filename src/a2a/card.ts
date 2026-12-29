@@ -11,7 +11,26 @@ import { verifyAgentCardSignature } from './signature.js';
 import type { A2aAgentEntry } from './registry.js';
 
 const MAX_AUTH_RETRIES = 2;
+const MAX_REDIRECTS = 5;
 const AUTH_STATUSES = new Set([401, 403]);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** A request that was refused before it left, with the reason code the caller reports. */
+export class A2aRefusal extends Error {
+  readonly code: 'cross_origin_redirect' | 'a2a_url_not_https';
+
+  constructor(code: 'cross_origin_redirect' | 'a2a_url_not_https', message: string) {
+    super(message);
+    this.name = 'A2aRefusal';
+    this.code = code;
+  }
+}
+
+/** HTTPS, or plain HTTP only on the loopback interface. */
+export function isAllowedEndpoint(url: URL): boolean {
+  return url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
+}
 
 function hasAuth(agent: A2aAgentEntry): boolean {
   return agent.auth !== undefined;
@@ -29,14 +48,19 @@ export async function fetchWithAuthRetry(
   url: string,
   init: RequestInit,
   env: NodeJS.ProcessEnv = process.env,
+  followRedirects = true,
 ): Promise<Response> {
   const retries = hasAuth(agent) ? MAX_AUTH_RETRIES : 0;
-  let response = await sendOnce(agent, url, init, env, false);
+  const send = async (forceRefresh: boolean): Promise<Response> =>
+    followRedirects
+      ? sendFollowingRedirects(agent, url, init, env, forceRefresh)
+      : (await sendOnce(agent, url, init, env, forceRefresh)).response;
+  let response = await send(false);
   for (let attempt = 0; attempt < retries && AUTH_STATUSES.has(response.status); attempt++) {
     // A 401 refuses the token itself, so an OAuth token is refreshed before the retry; a 403 is retried as it is.
     const refreshToken = response.status === 401;
     await response.body?.cancel();
-    response = await sendOnce(agent, url, init, env, refreshToken);
+    response = await send(refreshToken);
   }
   if (AUTH_STATUSES.has(response.status)) {
     throw new Error(`remote agent "${agent.name}" refused the request with HTTP ${response.status}`);
@@ -44,24 +68,77 @@ export async function fetchWithAuthRetry(
   return response;
 }
 
-async function sendOnce(
+/**
+ * Follow redirects by hand, so the next hop is checked before it is sent. Every hop must be https, or http on the loopback
+ * interface. A credentialed request never follows to another origin, and a request with a body never follows to another
+ * origin. A refused hop sends nothing.
+ */
+async function sendFollowingRedirects(
   agent: A2aAgentEntry,
   url: string,
   init: RequestInit,
   env: NodeJS.ProcessEnv,
   forceRefresh: boolean,
 ): Promise<Response> {
+  let target = url;
+  let request = init;
+  for (let hop = 0; ; hop++) {
+    // A forced token refresh applies to the first hop only; the next hops send the token it stored.
+    const { response, credentialed } = await sendOnce(agent, target, request, env, forceRefresh && hop === 0);
+    if (!REDIRECT_STATUSES.has(response.status)) return response;
+    const location = response.headers.get('location');
+    if (location === null) return response;
+    if (hop >= MAX_REDIRECTS) {
+      await response.body?.cancel();
+      throw new Error(`remote agent "${agent.name}" followed more than ${MAX_REDIRECTS} redirects`);
+    }
+    const next = new URL(location, target);
+    const crossOrigin = next.origin !== new URL(target).origin;
+    if (credentialed && crossOrigin) {
+      throw new A2aRefusal('cross_origin_redirect', `remote agent "${agent.name}" redirected a credentialed request to another origin`);
+    }
+    if (!isAllowedEndpoint(next)) {
+      throw new A2aRefusal('a2a_url_not_https', `remote agent "${agent.name}" redirected to a non-https address`);
+    }
+    if (crossOrigin && request.body !== undefined && request.body !== null) {
+      throw new A2aRefusal('cross_origin_redirect', `remote agent "${agent.name}" redirected a request with a body to another origin`);
+    }
+    await response.body?.cancel();
+    target = next.href;
+    request = redirectedInit(request, response.status);
+  }
+}
+
+/** The request for the next hop: 303, and 301/302 after POST, become GET without a body, as fetch does. */
+function redirectedInit(init: RequestInit, status: number): RequestInit {
+  const method = (init.method ?? 'GET').toUpperCase();
+  const becomesGet = status === 303 || ((status === 301 || status === 302) && method === 'POST');
+  if (!becomesGet) return init;
+  const next: RequestInit = { ...init, method: 'GET' };
+  delete next.body;
+  return next;
+}
+
+/** One request with the credential, not following redirects. `credentialed` says whether a credential was sent. */
+async function sendOnce(
+  agent: A2aAgentEntry,
+  url: string,
+  init: RequestInit,
+  env: NodeJS.ProcessEnv,
+  forceRefresh: boolean,
+): Promise<{ response: Response; credentialed: boolean }> {
   const headers = new Headers(init.headers);
-  for (const [key, value] of Object.entries(await buildAuthHeaders(agent, url, env, { forceRefresh }))) {
+  const auth = await buildAuthHeaders(agent, url, env, { forceRefresh });
+  for (const [key, value] of Object.entries(auth)) {
     headers.set(key, value);
   }
-  // A redirect is not followed: the credential headers would go wherever it points, for example to another origin.
-  return fetch(url, {
+  const response = await fetch(url, {
     ...init,
     headers,
     redirect: 'manual',
     signal: AbortSignal.timeout(agent.timeoutSeconds * 1000),
   });
+  return { response, credentialed: Object.keys(auth).length > 0 };
 }
 
 /**
@@ -91,7 +168,7 @@ export async function fetchAgentCard(
         `agent card for "${agent.name}" is protected (HTTP ${anonymous.status}); set authorization_url and token_url in the entry, then run omc a2a login again`,
       );
     }
-    response = await fetchWithAuthRetry(agent, url, {}, env);
+    response = await fetchWithAuthRetry(agent, url, {}, env, false);
   }
   if (response.status >= 300 && response.status < 400) {
     await response.body?.cancel();

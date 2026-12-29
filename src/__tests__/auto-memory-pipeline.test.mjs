@@ -14,13 +14,13 @@ import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 const PIPELINE = fileURLToPath(new URL('../../scripts/auto-memory.mjs', import.meta.url));
 
 describe('auto memory transcript and private tags', () => {
-  it('leaves a private block out of the condensed transcript only with OMC_PRIVATE_TAGS=1', () => {
+  it('leaves a private block out of the condensed transcript, with or without OMC_PRIVATE_TAGS', () => {
     const entries = [{ kind: 'user', text: 'Deploy <private>secret plan</private> now.' }];
     const previous = process.env.OMC_PRIVATE_TAGS;
     try {
       delete process.env.OMC_PRIVATE_TAGS;
-      expect(condense(entries)).toContain('secret plan');
-      process.env.OMC_PRIVATE_TAGS = '1';
+      expect(condense(entries)).not.toContain('secret plan');
+      process.env.OMC_PRIVATE_TAGS = '0';
       expect(condense(entries)).not.toContain('secret plan');
     } finally {
       if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
@@ -525,4 +525,92 @@ describe('condense masks a secret before it cuts the text', () => {
     expect(out.length).toBeLessThanOrEqual(60000);
     expect(out).not.toContain('IOSFOD');
   });
+});
+
+describe('auto memory consent per project and private blocks', () => {
+  // git in a fixture repository, with a fixed identity for the commits.
+  const git = (cwd, args) => {
+    const result = spawnSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd, encoding: 'utf8' });
+    if (result.status !== 0) throw new Error(result.stderr);
+  };
+
+  it('another project without consent runs nothing; the subdirectory and the linked worktree of a consented repository share its day', () => {
+    const box = sandbox();
+    const repo = box.project;
+    git(repo, ['init', '-q']);
+    git(repo, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    const sub = join(repo, 'sub');
+    mkdirSync(sub);
+    const worktree = join(box.root, 'worktree');
+    git(repo, ['worktree', 'add', '-q', worktree, '-b', 'side']);
+    const other = join(box.root, 'other');
+    mkdirSync(other);
+    writeSession(box, other, 'other-old', { idleMs: 20 * HOUR });
+    writeSession(box, sub, 'sub-old', { idleMs: 20 * HOUR });
+
+    expect(rebuild(box, other, [], { OMC_AUTO_MEMORY: '' }).status).toBe(2);
+    expect(calls(box)).toHaveLength(0);
+
+    expect(run(box, ['consent', 'on', '--project', repo]).status).toBe(0);
+    const first = rebuild(box, sub, ['--daily'], { OMC_AUTO_MEMORY: '' });
+    expect(first.status).toBe(0);
+    expect(JSON.parse(first.stdout).status).toBe('ok');
+    const afterFirst = calls(box).length;
+    expect(afterFirst).toBeGreaterThan(0);
+
+    expect(JSON.parse(rebuild(box, worktree, ['--daily'], { OMC_AUTO_MEMORY: '' }).stdout).status).toBe('today');
+    expect(JSON.parse(rebuild(box, repo, ['--daily'], { OMC_AUTO_MEMORY: '' }).stdout).status).toBe('today');
+    expect(calls(box)).toHaveLength(afterFirst);
+    expect(rebuild(box, other, [], { OMC_AUTO_MEMORY: '' }).status).toBe(2);
+  }, 120000);
+
+  it('OMC_AUTO_MEMORY=0 or false turns the rebuild off even with the consent of the project', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    expect(run(box, ['consent', 'on', '--project', box.project]).status).toBe(0);
+    for (const value of ['0', 'false']) {
+      expect(rebuild(box, box.project, [], { OMC_AUTO_MEMORY: value }).status).toBe(2);
+    }
+    expect(calls(box)).toHaveLength(0);
+  }, 120000);
+
+  it('private blocks never reach the model, with or without OMC_PRIVATE_TAGS', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'secret', { idleMs: 20 * HOUR, firstUser: 'Fix the build. <private>SECRET-PLAN-42</private>' });
+    const result = rebuild(box, box.project, [], { OMC_PRIVATE_TAGS: '' });
+    expect(result.status).toBe(0);
+    const logged = JSON.stringify(calls(box));
+    expect(logged).toContain('Fix the build');
+    expect(logged).not.toContain('SECRET-PLAN-42');
+  }, 120000);
+});
+
+describe('auto memory daily run and consent', () => {
+  it('--daily runs once a local day: a second daily run finds the day marked and reads nothing; a manual rebuild has no daily limit', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const first = rebuild(box, box.project, ['--daily']);
+    expect(first.status).toBe(0);
+    expect(JSON.parse(first.stdout).status).toBe('ok');
+    writeSession(box, box.project, 'later', { idleMs: 20 * HOUR });
+    const second = rebuild(box, box.project, ['--daily']);
+    expect(second.status).toBe(0);
+    expect(JSON.parse(second.stdout).status).toBe('today');
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'later.md'))).toBe(false);
+    const manual = rebuild(box, box.project);
+    expect(JSON.parse(manual.stdout).status).toBe('ok');
+    expect(existsSync(join(storeOf(box, box.project), 'raw', 'later.md'))).toBe(true);
+  }, 120000);
+
+  it('consent turns the rebuild on for its project; without consent and without the variable it exits with 2 and reads nothing', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const off = rebuild(box, box.project, [], { OMC_AUTO_MEMORY: '' });
+    expect(off.status).toBe(2);
+    expect(calls(box)).toHaveLength(0);
+    run(box, ['consent', 'on', '--project', box.project]);
+    const on = rebuild(box, box.project, [], { OMC_AUTO_MEMORY: '' });
+    expect(on.status).toBe(0);
+    expect(calls(box).length).toBeGreaterThan(0);
+  }, 120000);
 });

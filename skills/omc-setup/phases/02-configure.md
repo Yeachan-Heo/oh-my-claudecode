@@ -97,7 +97,29 @@ fi
 
 **Note:** Never write a new `defaultExecutionMode` value. Generic keywords no longer route through a configured execution mode; invoke `/oh-my-claudecode:execute` or `/oh-my-claudecode:team` directly instead.
 
-**Resume-only boundary:** If `RESUMED_PHASE_TWO_BOUNDARY` is `true`, stop Phase 2 after this cleanup. Do not execute Steps 2.5, 2.6, or 2.7, do not prompt for task-tool or team settings again, and do not save a new progress value. Return to the setup orchestrator with the original `RESUME_LAST_COMPLETED_STEP` unchanged.
+**Resume-only boundary:** If `RESUMED_PHASE_TWO_BOUNDARY` is `true`, stop Phase 2 after this cleanup, except Step 2.4b below, which still runs. Do not execute Steps 2.5, 2.6, or 2.7, do not prompt for task-tool or team settings again, and do not save a new progress value. Return to the setup orchestrator with the original `RESUME_LAST_COMPLETED_STEP` unchanged.
+
+## Step 2.4a: Contained-Filesystem Addon (macOS)
+
+A plugin installed from git on macOS has no `native/contained-fs-darwin-*.node`, and `omc graph run` refuses to start without it. On macOS run the package's postinstall script with `--repair`. It returns at once when the addon exists. A failed build prints the repair command and setup goes on:
+
+```bash
+if [ "$(node -p process.platform)" = "darwin" ]; then
+  node "${CLAUDE_PLUGIN_ROOT}/scripts/postinstall-contained-fs.mjs" --repair
+fi
+```
+
+Show the script's output to the user. On other platforms this step does nothing and asks nothing.
+
+## Step 2.4b: SQLite Native Module
+
+The full-text and code indexes load the `better-sqlite3` native module for the Node that runs Claude Code. Claude Code installs the plugin's dependencies from `bun.lock` and never runs build scripts; without Bun it does not fall back to npm, so the module can be absent in a new plugin version directory. This step builds it when it is missing and prints one status line: `ready`, `built`, `not built`, or `package missing`.
+
+```bash
+node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/rebuild-better-sqlite3.mjs"
+```
+
+Run it with a Bash timeout of 600000 ms and show the output. Setup goes on when the status is `not built` or `package missing`; the line says how to fix it.
 
 ## Step 2.5: OMC CLI Hint
 
@@ -189,43 +211,59 @@ echo "Task tool set to: USER_CHOICE"
 
 **Note:** The beads context instructions will be injected automatically on the next session start.
 
-## Step 2.7: Star Request
+## Step 2.8: Guard Set
+
+The guard set is off by default and setup does not ask about it. It refuses a download piped into a shell or interpreter, `terraform destroy`, `kubectl` and cloud deletes, and it refuses reading and writing `.env` files. Its five rules start in observe mode: calls go through and are logged, and the rules you already have are not changed. Leave the switch files alone during setup. To turn the set on later, run `omc tool-policy guard-set enable` and report the file it wrote; `omc tool-policy guard-set disable` turns it off.
+
+## Step 2.8: Auto Lint and Test After Edits
+
+Off by default. Ask once per repository; nothing is enabled or saved without an explicit yes. Skip the whole step when the hook is not installed: an install without the plugin has no `auto-check.mjs` under `${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts`. Say in one sentence that the auto check comes with the plugin and is not installed here, then go on to the next step.
+
+1. From the project directory, run `node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-check.mjs" detect`. It prints JSON with `repo` (the repository root), `preset` (`eslint`, `ruff`, `golangci-lint`, `rubocop`, or null) and `test` (an argv, or null).
+2. If both `preset` and `test` are null, skip this step.
+3. Show the user the repository root and the detected commands. The answer covers the main repository and all its git worktrees, including a checkout of another branch in one of them: its lint and test commands run that checkout's code. Then use AskUserQuestion, one question per detected field:
+   - Lint, offered first and marked recommended: "Run the `<preset>` lint after each edit in `<repo>`? A failure goes back to Claude as a fix report."
+   - Tests, offered second and not recommended: "Also run `<test>` when Claude stops after an edit in `<repo>`? A failure blocks the stop up to three times in a row."
+4. Save every detected field: a yes sends its value, a no sends `null` for that field, and a field left out keeps its saved value: `echo '<json>' | node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-check.mjs" save`, with `<json>` such as `{"preset":"eslint"}` or `{"preset":"eslint","test":["npm","test"]}`. The command writes `autoCheck.repos.<repo>` to the user config and keeps the other keys; an entry left without fields is removed. Nothing else is written, and the commands never run in other repositories.
+5. Tell the user that the hook now runs for this repository and its git worktrees, and that `OMC_AUTO_CHECK=0` in the environment turns it off everywhere.
+
+## Step 2.8: Autonomous Memory (background summaries)
 
 On a resumed Phase 2 boundary, skip this step (see the Resume-only boundary at the end of Step 2.4).
 
+Preview first, read-only: run `omc memory gaps` in the project directory. It lists the sessions of the last 30 days (idle for 12 hours to 30 days) that have no memory extract yet. Tell the user how many it lists; the first run reads at most 8 of them.
+
 Use AskUserQuestion, once:
 
-**Question:** "Show a one-time request at the start of a session to star oh-my-claudecode on GitHub? It is shown once per install, from a later session start after a background check finds the repository unstarred (this needs a logged-in `gh`). You can change it later with `omc config-star-reminder on|off`."
+**Question:** "Read earlier sessions of this project in the background and keep a summary and skill drafts? Limits: at most 9 model calls per project per day (8 earlier sessions and 1 summary), and the content of the earlier sessions is sent to the model haiku. A git repository, its worktrees and its subdirectories are one project; one run per day, started only by a main session's start (not after /clear or compaction, not by subagents or workers). Skill drafts stay inactive until you promote them with `omc memory skills promote <name>`. Without the plugin (a `--no-plugin` install) this does not exist and does not run. Nothing runs without your yes."
 
 **Options:**
-1. **No (default)** - Show nothing.
-2. **Yes** - Show the request once per install at a session start.
+1. **No (default)** - Nothing runs.
+2. **Yes** - Enable the background summaries for this project only (the answer is saved for the project of the current directory).
 
-Store the answer as `STAR_CHOICE` (`off` or `on`) with the same `setup-json.mjs` pattern as Step 2.6, using the `star` action:
+Save the answer for this project with the `consent` command of `scripts/auto-memory.mjs`, run in the project directory. Set `AUTO_MEMORY_CHOICE` to `on` (Yes) or `off` (No):
 
 ```bash
-CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-case "$CONFIG_DIR" in
-  "~") CONFIG_DIR="$HOME" ;;
-  "~/"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~/}" ;;
-  "~\\"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~\\}" ;;
-esac
-CONFIG_FILE="$CONFIG_DIR/.omc-config.json"
-mkdir -p "$(dirname "$CONFIG_FILE")"
-TEMP_FILE=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
-trap 'rm -f "$TEMP_FILE"' EXIT
-if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" star "$CONFIG_FILE" "$TEMP_FILE" "STAR_CHOICE" \
-  && [ -s "$TEMP_FILE" ] \
-  && mv "$TEMP_FILE" "$CONFIG_FILE"; then
-  :
-else
-  echo "ERROR: Failed to update $CONFIG_FILE. Existing config was not modified."
-  rm -f "$TEMP_FILE"
-  exit 1
-fi
-trap - EXIT
-echo "Star request set to: STAR_CHOICE"
+node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/auto-memory.mjs" consent "AUTO_MEMORY_CHOICE" --project "$PWD" || { echo "ERROR: Failed to save the autonomous memory answer."; exit 1; }
+echo "Autonomous memory for this project set to: AUTO_MEMORY_CHOICE"
 ```
+
+## Step 2.9: Optional Features
+
+On a resumed Phase 2 boundary, skip this step (see the Resume-only boundary at the end of Step 2.4).
+
+This step changes nothing without the user's yes. Some features are on by default; this step does not change their defaults. Before each question, show the effects, the missing parts and when the change applies. Run the commands from the project directory. If `omc` is not in `PATH`, replace `omc` with `node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/bridge/cli.cjs"`. These are the only `omc features` commands this step uses: `list --group <id> --json`, `show <id> --json`, `enable <id>`, `enable <id> --mode <value>` and `doctor <id> --json`.
+
+Never print a value read from a settings or config file; report only `set` or `not set`. Never ask the user to paste a key, token or secret.
+
+1. **Browser.** Run `omc features show browser --json` and `omc features doctor browser --json`. Tell the user the effects, the missing parts and whether it works now. Then use AskUserQuestion: "Turn on browser control?" Options: **No (default)** - Nothing changes. **Yes** - Turn the browser switch on now. Run `omc features enable browser` only after Yes, and show its output. If its `show` output lists `modes`, ask for the mode as in item 4 instead.
+2. **Areas.** Use AskUserQuestion with multiSelect in three questions, four areas each. Question A: Memory and knowledge (`memory`), Messages and notifications (`messages`), Browser, media and tools (`browser`), Teams and agents (`teams`). Question B: Planning and tasks (`planning`), Long-running work (`long-running`), Safety and privacy (`safety`), Code and skills (`code`). Question C: Git and pull requests (`git`), Cost and context (`cost`), Models and providers (`models`), Sessions and diagnostics (`sessions`). If nothing is selected, skip steps 3 to 5.
+3. **Features in each chosen area.** For each chosen area, run `omc features list --group <id> --json` and show a numbered list with the title, the state and the number of missing parts. The user answers with numbers. Choosing a number only picks the feature to look at; nothing is changed here.
+4. **Consent per feature.** For each chosen feature, run `omc features show <id> --json` and show its effects, its missing parts and its `appliesAfter`.
+   - No `modes` in the output: use AskUserQuestion (at most 4 per call): **No (default)** - Nothing changes. **Yes** - Turn it on. Run `omc features enable <id>` only after Yes, and show the output of each one.
+   - `modes` in the output: show the effects of each mode from the `omc features show <id> --json` output first; an effect with `mode` applies only in that mode. Then use AskUserQuestion with one option per entry of `modes`, labeled with its `label`, plus **No (default)** - Nothing changes. Run `omc features enable <id> --mode <value>` only after the user picks that mode, and show its output. If there are more modes than one question holds, ask in several calls. Never run `enable` without `--mode` for such a feature.
+   - Show a non-zero exit output verbatim.
+5. **Restart.** Tell the user which changed features apply after a restart (`appliesAfter` is `restart`) and which apply to the next `omc` command (`next-command`).
 
 ## Save Progress
 

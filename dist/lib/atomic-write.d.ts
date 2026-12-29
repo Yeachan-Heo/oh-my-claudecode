@@ -82,7 +82,7 @@ export declare function atomicWriteSync(filePath: string, content: string, hooks
  * @param content String content to write, or bytes that are written as they are
  * @throws Error if write operation fails
  */
-export declare function atomicWriteFileSync(filePath: string, content: string | Uint8Array, hooks?: AtomicWriteHooks, operations?: AtomicWriteOperations): void;
+export declare function atomicWriteFileSync(filePath: string, content: string | Uint8Array, hooks?: AtomicWriteHooks, operations?: AtomicWriteOperations, requirePrivateMode?: boolean): void;
 /**
  * The path a write to a user file lands in. A symlink is followed to its target so the link survives.
  * A dangling link is followed hop by hop, each relative target resolved against the real directory that
@@ -132,7 +132,7 @@ export declare function atomicReplaceUserFileSync(filePath: string, content: str
  * @param data Data to serialize as JSON
  * @throws Error if JSON serialization fails or write operation fails
  */
-export declare function atomicWriteJsonSync(filePath: string, data: unknown, hooks?: AtomicWriteHooks, operations?: AtomicWriteOperations): void;
+export declare function atomicWriteJsonSync(filePath: string, data: unknown, hooks?: AtomicWriteHooks, operations?: AtomicWriteOperations, requirePrivateMode?: boolean): void;
 /**
  * Bounded set of independently atomic writes. This is not a multi-file
  * transaction: a crash between renames can expose a prefix of the batch.

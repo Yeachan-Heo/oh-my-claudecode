@@ -196,7 +196,7 @@ function tableRows(table, grid) {
     return rows;
 }
 function tooManyGridFields() {
-    return new Error(`The tables of the document have more than ${MAX_GRID_FIELDS} fields. Extract a part of it with a dedicated tool.`);
+    return new Error(`The tables of the document have more than ${MAX_GRID_FIELDS} fields; extract a part of it with a dedicated tool.`);
 }
 /** A colspan or rowspan attribute as a whole number, or NaN when its value is not one. */
 function wholeNumber(value) {

@@ -3,7 +3,7 @@
  * Tests the functions that read tool error state and generate retry messages
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { existsSync, readFileSync } from 'fs';
 import { join, resolve } from 'path';
 import {
@@ -404,5 +404,55 @@ describe('Edge cases and error handling', () => {
     const result = readLastToolError('/test');
 
     expect(result).toBeNull();
+  });
+});
+
+describe('readLastToolError: failure series window (version 2)', () => {
+  const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+  function stateFile(state: Record<string, unknown>) {
+    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
+    (readFileSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(JSON.stringify(state));
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('reads a series at the nudge threshold after 5 minutes', () => {
+    stateFile({ version: 2, tool_name: 'Bash', error: 'Tool execution failed', timestamp: minutesAgo(5), retry_count: 3 });
+
+    expect(readLastToolError('/test')).not.toBeNull();
+  });
+
+  it('ignores a series at the nudge threshold after 31 minutes', () => {
+    stateFile({ version: 2, tool_name: 'Bash', error: 'Tool execution failed', timestamp: minutesAgo(31), retry_count: 3 });
+
+    expect(readLastToolError('/test')).toBeNull();
+  });
+
+  it('ignores a series below the nudge threshold after 61 seconds', () => {
+    const timestamp = new Date(Date.now() - 61_000).toISOString();
+    stateFile({ version: 2, tool_name: 'Bash', error: 'Tool execution failed', timestamp, retry_count: 2 });
+
+    expect(readLastToolError('/test')).toBeNull();
+  });
+
+  it('ignores a state without a version after 61 seconds, even at the threshold', () => {
+    const timestamp = new Date(Date.now() - 61_000).toISOString();
+    stateFile({ tool_name: 'Bash', error: 'Tool execution failed', timestamp, retry_count: 3 });
+
+    expect(readLastToolError('/test')).toBeNull();
+  });
+
+  it('follows OMC_JEV_FAILURE_SERIES_NUDGE for the threshold', () => {
+    vi.stubEnv('OMC_JEV_FAILURE_SERIES_NUDGE', '2');
+    stateFile({ version: 2, tool_name: 'Bash', error: 'Tool execution failed', timestamp: minutesAgo(5), retry_count: 2 });
+
+    expect(readLastToolError('/test')).not.toBeNull();
   });
 });

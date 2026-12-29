@@ -58,16 +58,15 @@ vi.mock('../../../lib/worktree-paths.js', async () => {
 });
 
 import { publishSessionEndBootstrap, type SessionEndBootstrapInput } from '../foreground-bootstrap.js';
-import { publishWikiSessionEndBootstrap } from '../wiki-foreground-bootstrap.js';
 import { runSessionEndCallbacks, runSessionEndNotifications, runSessionEndOpenClaw } from '../index.js';
-import { readSessionEndJob } from '../cleanup-manifest.js';
+import { readSessionEndJob, sealWikiManifest } from '../cleanup-manifest.js';
 import { getOMCConfig } from '../../../features/auto-update.js';
 import { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } from '../../../notifications/config.js';
 import { notify } from '../../../notifications/index.js';
 import { wakeOpenClaw } from '../../../openclaw/index.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 
-// The plugin path: scripts/session-end.mjs seals the wiki intent, then publishSessionEndBootstrap prepares the job the deferred actions read.
+// The plugin path: scripts/session-end.mjs seals the wiki producer with no work, then publishSessionEndBootstrap prepares the job the deferred actions read.
 describe('plugin SessionEnd path and the off-record switch', () => {
   let tmpDir: string;
 
@@ -113,9 +112,9 @@ describe('plugin SessionEnd path and the off-record switch', () => {
     };
   }
 
-  // The SessionEnd hook seals the wiki capture intent before the core bootstrap, in this order.
+  // The SessionEnd hook seals the wiki producer with no work before the core bootstrap, in this order.
   async function publishSessionEnd(sessionId: string) {
-    await publishWikiSessionEndBootstrap({ session_id: sessionId, cwd: tmpDir });
+    sealWikiManifest(tmpDir, sessionId);
     await publishSessionEndBootstrap(sessionEnd(sessionId));
   }
 

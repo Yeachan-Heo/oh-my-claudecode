@@ -747,6 +747,16 @@ function unpin(profile, env, { session = null, source = 'unpin', now = Date.now(
   });
 }
 
+// Whether the pin that applies to a session is strict: the session's own pin wins over the global pin, so a soft session pin
+// is not strict even under a strict global pin. False when neither pin is set. Reads the state, writes nothing.
+function isStrictPinned(profile, env, session = null) {
+  const name = session === null ? null : checkName(session, 'session');
+  const state = readState(accountsDir(profile, env));
+  const entry = name === null ? undefined : own(state.sessions, name);
+  const holder = entry?.pin ?? state.globalPin ?? null;
+  return holder !== null && holder.strict === true;
+}
+
 // Clears benches: of one account (its account bench and every model bench), of one model of one account, or of all
 // accounts when no account is given. Each cleared bench is a journal row with the account in `to`.
 function clearBench(profile, env, { account = null, model = null, source = 'clearBench', now = Date.now() } = {}) {
@@ -846,6 +856,7 @@ module.exports = {
   unpin,
   clearBench,
   recordFallback,
+  isStrictPinned,
   lease,
   releaseLease,
   withAccountsLock,

@@ -149,8 +149,7 @@ const SKILL_PROTECTION: Record<string, SkillProtectionLevel> = {
   deepinit: 'heavy',
 };
 
-// Retired names keep no protection. The eleven that ship as pointer stubs (SKILL.md announces the removal and runs the successor's task) are
-// listed here too: a stub keeps no state, so a leftover record for one must never make the Stop hook block.
+// Retired names keep no protection. They are listed here too: a retired name has no skill and keeps no state, so a leftover record for one must never make the Stop hook block.
 const RETIRED_SKILL_NAMES = new Set([
   'ultrawork', 'ultraqa', 'ccg', 'deep-dive', 'sciomc', 'learner', 'mcp-setup', 'merge-readiness',
   'omc-reference', 'omc-teams', 'writer-memory',

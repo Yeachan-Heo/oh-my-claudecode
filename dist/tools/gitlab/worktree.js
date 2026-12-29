@@ -3,12 +3,14 @@
  * under .omc/state/gitlab-worktrees, and mr_push pushes that worktree only to the source project of the merge request.
  */
 import { existsSync, mkdirSync, realpathSync } from 'fs';
-import { dirname, resolve, sep } from 'path';
+import { dirname, isAbsolute, resolve, sep } from 'path';
 import { projectOmcRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { GIT_ENV, glabJson, parseRemote, projectEndpoint, runProcess } from './glab.js';
 // Fetches and pushes of a large repository or a slow link may take minutes; they are not held to the glab limit.
 const GIT_TIMEOUT_MS = 300_000;
 const BRANCH_PATTERN = /^\w[\w./-]*$/;
+// Turns off the hooks of a merge request's commits; hookArgs decides when that is needed.
+const NO_HOOKS = ['-c', 'core.hooksPath=/dev/null'];
 const repoRoot = () => validateWorkingDirectory();
 /** The ssh command of git: the user's GIT_SSH_COMMAND, else core.sshCommand, else ssh. Batch mode makes a missing key fail instead of prompting. */
 async function sshCommand() {
@@ -31,6 +33,24 @@ async function git(args) {
         timeoutMs: GIT_TIMEOUT_MS,
     };
     return runProcess('git', args, '', options);
+}
+/**
+ * The hooks of a merge request's commits can run only from a relative core.hooksPath: that path names a directory of each
+ * worktree, which holds the tree of the merge request. An absolute or unset core.hooksPath keeps the user's own hooks, such
+ * as the pre-push of .git/hooks, so nothing is turned off for them.
+ */
+async function hookArgs(cwd) {
+    let hooksPath = '';
+    try {
+        hooksPath = (await git(['-C', cwd, 'config', '--type=path', '--get', 'core.hooksPath'])).trim();
+    }
+    catch {
+        // git exits 1 when core.hooksPath is not set
+    }
+    if (hooksPath === '')
+        return [];
+    // An absolute path goes on the command line: a relative core.hooksPath set by an includeIf of the merge request's worktree cannot win over it.
+    return isAbsolute(hooksPath) ? ['-c', `core.hooksPath=${hooksPath}`] : NO_HOOKS;
 }
 /** The worktree of a merge request: host, project and number under WORKTREE_ROOT. A path outside that directory is refused. */
 export function worktreePath(target, iid) {
@@ -107,7 +127,7 @@ async function updateWorktree(path, iid) {
     if (current === head)
         return `worktree ${path} is at the merge request head`;
     if (await isAncestor(current, head)) {
-        await git(['-C', path, 'merge', '--ff-only', '--no-overwrite-ignore', head]);
+        await git(['-C', path, ...(await hookArgs(path)), 'merge', '--ff-only', '--no-overwrite-ignore', head]);
         return `worktree ${path} moved to the merge request head ${head.slice(0, 8)}`;
     }
     if (await isAncestor(head, current)) {
@@ -133,7 +153,7 @@ export async function checkoutMergeRequest(target, iid) {
     const head = await fetchMergeRequestHead(iid);
     const useBranch = sourceIsTarget(mr) && !(await localBranchExists(branch));
     const add = useBranch ? ['worktree', 'add', '-b', branch, path, head] : ['worktree', 'add', '--detach', path, head];
-    await git(['-C', repoRoot(), ...add]);
+    await git(['-C', repoRoot(), ...(await hookArgs(repoRoot())), ...add]);
     return useBranch
         ? `worktree ${path} on branch ${branch}`
         : `worktree ${path} detached at the merge request head; no branch ${branch} was made`;
@@ -166,6 +186,6 @@ export async function pushMergeRequest(target, iid) {
     if (!allSource) {
         throw new Error('the push remote of the worktree is not the source project of the merge request; nothing was pushed');
     }
-    await git(['-C', path, 'push', 'origin', `HEAD:${branch}`]);
+    await git(['-C', path, ...(await hookArgs(path)), 'push', 'origin', `HEAD:${branch}`]);
     return `pushed HEAD to ${branch} of ${source.path_with_namespace ?? ''}`;
 }

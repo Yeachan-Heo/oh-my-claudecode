@@ -1,5 +1,6 @@
 {
   "description": "OMC orchestration hooks with async capabilities",
+  "modules": ["./message-ref-ui.mjs"],
   "hooks": {
     "UserPromptSubmit": [
       {
@@ -101,34 +102,6 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/session-archive.mjs"
-            ]
-          }
-        ]
-      },
-      {
-        "matcher": "init",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 30,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/setup-init.mjs"
-            ]
-          }
-        ]
-      },
-      {
-        "matcher": "maintenance",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 60,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/setup-maintenance.mjs"
             ]
           }
         ]
@@ -325,7 +298,7 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 3,
+            "timeout": 30,
             "async": true,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
@@ -597,15 +570,6 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 10,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"
-            ]
-          },
-          {
-            "type": "command",
-            "command": "node",
             "timeout": 130,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
@@ -620,6 +584,15 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/stop-dispatch.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 10,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-capture.mjs"
             ]
           },
           {
@@ -666,6 +639,15 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/channel-stream-hook.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/stop-failure-record.mjs"
             ]
           }
         ]

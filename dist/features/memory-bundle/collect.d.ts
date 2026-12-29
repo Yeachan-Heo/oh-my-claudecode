@@ -7,6 +7,8 @@ export interface CollectOptions {
     events?: boolean;
     /** Receives what the bundle does not carry, as `path: reason`. */
     skipped?: string[];
+    /** Receives the locations of the skill files and folders and of the notepad that cannot be read, instead of failing the collection. */
+    unreadable?: string[];
 }
 /** The ISO time of a stored time (epoch milliseconds or an ISO string); the epoch when it cannot be read. */
 export declare function isoOf(value: unknown): string;

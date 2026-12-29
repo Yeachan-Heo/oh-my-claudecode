@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 
@@ -48,6 +48,24 @@ import {
 
 import { readAutopilotState, writeAutopilotState } from "../state.js";
 import { checkAutopilot } from "../enforcement.js";
+
+// Runs the body with an empty user config. loadConfig reads the user config from the XDG or APPDATA config directory,
+// so the developer's own settings cannot change the plan path under test.
+async function withEmptyUserConfig<T>(body: () => T | Promise<T>): Promise<T> {
+  const configHome = mkdtempSync(join(tmpdir(), "pipeline-config-home-"));
+  const previous = { xdg: process.env.XDG_CONFIG_HOME, appData: process.env.APPDATA };
+  process.env.XDG_CONFIG_HOME = configHome;
+  process.env.APPDATA = configHome;
+  try {
+    return await body();
+  } finally {
+    if (previous.xdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = previous.xdg;
+    if (previous.appData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = previous.appData;
+    rmSync(configHome, { recursive: true, force: true });
+  }
+}
 
 describe("Pipeline Types", () => {
   it("should have 4 stages in canonical order", () => {
@@ -174,6 +192,25 @@ describe("Stage Adapters", () => {
       expect(prompt).toContain("Solo Mode");
       expect(prompt).toContain(EXECUTION_COMPLETION_SIGNAL);
       expect(prompt).toContain("short execution summary under 100 words");
+    });
+
+    it("gives the ralplan and execution prompts the configured plan directory when the context has no plan path", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "exec-plan-path-"));
+      try {
+        mkdirSync(join(dir, ".claude"), { recursive: true });
+        writeFileSync(join(dir, ".claude", "omc.jsonc"), '{"planOutput":{"directory":"docs/plans"}}');
+        const context = { idea: "test", directory: dir, config: DEFAULT_PIPELINE_CONFIG };
+        const prompts = await withEmptyUserConfig(() => [
+          ralplanAdapter.getPrompt(context),
+          executionAdapter.getPrompt(context),
+        ]);
+        for (const prompt of prompts) {
+          expect(prompt).toContain("docs/plans/autopilot-impl.md");
+          expect(prompt).not.toContain(".omc/plans/autopilot-impl.md");
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 
@@ -697,6 +734,67 @@ describe("Pipeline Orchestrator (with state)", () => {
 
       expect(result?.phase).toBe("failed");
       expect(result?.message).not.toContain("AUTOPILOT COMPLETE");
+    });
+  });
+
+  describe("plan output settings in the Stop prompt", () => {
+    const sessionId = "22222222-2222-4222-8222-222222222222";
+
+    function writeProjectConfig(text: string): void {
+      mkdirSync(join(testDir, ".claude"), { recursive: true });
+      writeFileSync(join(testDir, ".claude", "omc.jsonc"), text);
+    }
+
+    it("names the configured plan directory in the Stop prompt", async () => {
+      writeProjectConfig('{"planOutput":{"directory":"docs/plans"}}');
+      const result = await withEmptyUserConfig(async () => {
+        initPipeline(testDir, "test", sessionId);
+        return checkAutopilot(sessionId, testDir);
+      });
+      expect(result?.shouldBlock).toBe(true);
+      expect(result?.message).toContain("docs/plans/autopilot-impl.md");
+      expect(result?.message).not.toContain(".omc/plans/autopilot-impl.md");
+    });
+
+    it("keeps blocking Stop and uses the default plan path when the project config is rejected", async () => {
+      writeProjectConfig('{"planOutput":{"directory":"docs/plans"},"team":{"accounts":[]}}');
+      const result = await withEmptyUserConfig(async () => {
+        initPipeline(testDir, "test", sessionId);
+        return checkAutopilot(sessionId, testDir);
+      });
+      expect(result?.shouldBlock).toBe(true);
+      expect(result?.message).toContain(".omc/plans/autopilot-impl.md");
+      expect(result?.message).not.toContain("docs/plans");
+    });
+
+    it("names the configured plan directory in the prompt built by the pipeline", async () => {
+      writeProjectConfig('{"planOutput":{"directory":"docs/plans"}}');
+      const prompt = await withEmptyUserConfig(() => {
+        initPipeline(testDir, "test", sessionId);
+        return generatePipelinePrompt(testDir, sessionId);
+      });
+      expect(prompt).toContain("docs/plans/autopilot-impl.md");
+      expect(prompt).not.toContain(".omc/plans/autopilot-impl.md");
+    });
+  });
+
+  describe("plan output settings of another type", () => {
+    const sessionId = "33333333-3333-4333-8333-333333333333";
+
+    it.each([
+      { name: "a numeric directory", json: '{"planOutput":{"directory":42}}' },
+      { name: "an array directory", json: '{"planOutput":{"directory":["docs"]}}' },
+      { name: "a boolean filenameTemplate", json: '{"planOutput":{"filenameTemplate":true}}' },
+      { name: "a numeric filenameTemplate", json: '{"planOutput":{"filenameTemplate":42}}' },
+    ])("keeps blocking Stop with $name and uses the default plan path", async ({ json }) => {
+      mkdirSync(join(testDir, ".claude"), { recursive: true });
+      writeFileSync(join(testDir, ".claude", "omc.jsonc"), json);
+      const result = await withEmptyUserConfig(async () => {
+        initPipeline(testDir, "test", sessionId);
+        return checkAutopilot(sessionId, testDir);
+      });
+      expect(result?.shouldBlock).toBe(true);
+      expect(result?.message).toContain(".omc/plans/autopilot-impl.md");
     });
   });
 

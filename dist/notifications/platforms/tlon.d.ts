@@ -25,6 +25,8 @@ export declare function tlonDirectMessage(event: unknown, ownShip: string): {
     sender: string;
     text: string;
 } | null;
+/** The @ud text of the @da of `ms`, the form Tlon writs carry in their id: decimal digits grouped by threes with dots. */
+export declare function tlonDaUd(ms: number): string;
 export interface TlonInboundOptions {
     settings: {
         url: string;

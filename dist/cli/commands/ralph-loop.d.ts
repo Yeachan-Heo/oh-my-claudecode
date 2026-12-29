@@ -9,7 +9,9 @@
  * `omc ralph verify` passes for the iteration's session, with every PRD gate command exiting 0.
  *
  * Exit codes: 0 a SHIP the gate verified, 1 iteration limit or a failed
- * session, 2 the worker wrote RALPH-BLOCKED.md.
+ * session, 2 the worker wrote RALPH-BLOCKED.md. A SIGINT, SIGTERM or SIGHUP
+ * during a session kills that session's process tree and exits with 128 plus
+ * the signal number.
  */
 import type { Command } from 'commander';
 import { type PRD } from '../../hooks/ralph/prd.js';
@@ -51,6 +53,10 @@ export interface RalphLoopDeps {
     /** Env var that pins a session's own `omc ralph verify` to no commands (ralph's AFK feedback env). */
     feedbackEnv: string;
 }
+export interface SessionRun {
+    stdout: string;
+    failure?: string;
+}
 export declare function ralphLoopCommand(cmd: Command, deps: RalphLoopDeps): Command;
 /**
  * Copy the PRD and the verify baseline from one session directory to another.
@@ -65,6 +71,11 @@ export declare function carryLoopState(directory: string, fromSessionId: string,
  */
 export declare function parseReviewVerdict(output: string): ReviewJudgment;
 /**
+ * Unset or empty means the default bound; `0` means no bound; any other value must be a whole number of seconds up to the
+ * largest setTimeout accepts. Null for anything else.
+ */
+export declare function parseSessionTimeoutMs(raw: string | undefined): number | undefined | null;
+/**
  * The argv and stdin for `claude` on Windows. The npm-installed claude is a .cmd shim, which CreateProcess cannot start, so it runs
  * through cmd.exe with the prompt on stdin, the way defaultSpawnFn runs it for the factory chain.
  */
@@ -73,4 +84,10 @@ export declare function claudeCmdInvocation(args: string[]): {
     args: string[];
     input: string | undefined;
 };
+/**
+ * Runs one headless claude session and resolves with its stdout and the failure that ended it, if any.
+ * On POSIX the session leads its own process group, so a timeout, the stdout cap or a signal to the loop kills the whole tree.
+ * A signal to the loop also ends the loop with exit code 128 plus the signal number; the handlers are removed when the session ends.
+ */
+export declare function runClaudeSession(bin: string, args: string[], directory: string, env: NodeJS.ProcessEnv, timeoutMs: number | undefined): Promise<SessionRun>;
 export {};

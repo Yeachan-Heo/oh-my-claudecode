@@ -10,8 +10,10 @@ export declare function createChannelServer(extraInstructions?: readonly string[
 /** Adds a tool that the connected session can call. The name must be unique on the server. */
 export declare function registerChannelTool(server: Server, tool: ChannelToolDefinition): void;
 /**
- * Sends one channel notification. The content is framed as untrusted data from `source`, and the whole
- * frame fits CHANNEL_CONTENT_MAX_BYTES. Meta keys that do not match the key rule are dropped with a warning.
+ * Sends an event as channel notifications. The content is framed as untrusted data from `source`, and the whole
+ * frame of each notification fits CHANNEL_CONTENT_MAX_BYTES. Content over that limit is split into parts on
+ * character and line boundaries; the meta of each part carries `part` and `parts`. Meta keys that do not match the
+ * key rule are dropped with a warning.
  */
 export declare function sendChannelEvent(server: Server, event: {
     source: string;

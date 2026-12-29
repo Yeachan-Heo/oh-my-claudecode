@@ -68,14 +68,13 @@ export { isOmcStatusLine };
  * Shared helpers copied from scripts/lib/ into the standalone hooks/lib directory.
  * state-lock.mjs is not listed: the installer provisions it as a bridge.
  */
-export declare const STANDALONE_HOOK_LIB_FILES: readonly ["atomic-write.mjs", "beads-detect.mjs", "bounded-git-timeout.mjs", "cache-occupancy.mjs", "completion-claim.mjs", "conflict-scan.mjs", "config-dir.mjs", "context-text-sanitize.mjs", "discipline.mjs", "end-gates.mjs", "finalize-config.mjs", "finalize-receipts.mjs", "finalize-verdict.mjs", "kernel-path.mjs", "effect-accept.mjs", "edit-apply.mjs", "edit-file-targets.mjs", "effect-guard.mjs", "model-routing-override-message.mjs", "patch-targets.mjs", "precompact-publisher.mjs", "precompact-restore.mjs", "private-tags.mjs", "regular-file.mjs", "research-gate.mjs", "session-guard.mjs", "skill-curator-lock.mjs", "shell-options.mjs", "shell-parse.mjs", "shell-wrappers.mjs", "skill-entitlements.mjs", "skill-state-gates.mjs", "skill-states.mjs", "state-root.mjs", "stdin.mjs", "tool-groups.mjs", "utf8-bom.mjs", "windows-search.mjs", "wishlist.mjs", "whats-new-manifest.mjs", "whats-new-notice.mjs", "work-context.mjs", "workflow-profile-runtime.mjs", "workflow-stage-prompts.mjs"];
+export declare const STANDALONE_HOOK_LIB_FILES: readonly ["agent-model-config.mjs", "atomic-write.mjs", "beads-detect.mjs", "bounded-git-timeout.mjs", "cache-occupancy.mjs", "completion-claim.mjs", "conflict-scan.mjs", "config-dir.mjs", "context-text-sanitize.mjs", "discipline.mjs", "end-gates.mjs", "failure-series-state.mjs", "finalize-config.mjs", "finalize-receipts.mjs", "finalize-verdict.mjs", "jev-failure-series.mjs", "jev-failure-signature.mjs", "jev-mask.mjs", "kernel-path.mjs", "effect-accept.mjs", "edit-apply.mjs", "edit-file-targets.mjs", "effect-guard.mjs", "model-routing-override-message.mjs", "off-record-gate.mjs", "onepassword.mjs", "patch-targets.mjs", "precompact-publisher.mjs", "precompact-restore.mjs", "private-tags.mjs", "regular-file.mjs", "research-gate.mjs", "sandbox-guard.mjs", "secret-audit.mjs", "secret-command.cjs", "secret-hook.mjs", "secret-literals.mjs", "secret-mask.mjs", "secret-store.mjs", "secret-substitute.mjs", "session-guard.mjs", "skill-curator-lock.mjs", "shell-options.mjs", "shell-parse.mjs", "shell-wrappers.mjs", "skill-entitlements.mjs", "skill-state-gates.mjs", "skill-states.mjs", "state-root.mjs", "stdin.mjs", "tool-groups.mjs", "tool-output-redact.mjs", "utf8-bom.mjs", "windows-search.mjs", "wishlist.mjs", "whats-new-manifest.mjs", "whats-new-notice.mjs", "work-context.mjs", "workflow-profile-runtime.mjs", "workflow-stage-prompts.mjs"];
 /**
  * Detect whether a hook command belongs to oh-my-claudecode.
  *
  * Recognition strategy (any match is sufficient):
- * 1. Command path contains "omc" as a path/word segment (e.g. `omc-hook.mjs`, `/omc/`)
- * 2. Command path contains "oh-my-claudecode"
- * 3. Command references a known OMC hook filename inside .claude/hooks/
+ * 1. Command path contains "oh-my-claudecode"
+ * 2. Command references a known OMC hook filename inside .claude/hooks/
  *
  * @param command - The hook command string
  * @returns true if the command belongs to OMC
@@ -124,10 +123,13 @@ export type HookEntry = {
     command: string;
 };
 export type HookGroup = {
+    matcher?: string;
     hooks: HookEntry[];
 };
+export declare const STANDALONE_HOOK_TEMPLATE_FILES: readonly ["keyword-detector.mjs", "session-start.mjs", "session-end.mjs", "pre-tool-use.mjs", "post-tool-use.mjs", "post-tool-use-failure.mjs", "persistent-mode.mjs", "code-simplifier.mjs", "skill-state-expansion.mjs"];
 export declare function provisionStandaloneStateLockBridge(packageDir: string, targetPath: string): void;
 export declare function provisionStandaloneEscalationStartBridge(packageDir: string, targetPath: string): void;
+export declare function provisionStandaloneOpenClawWakeBridge(packageDir: string, targetPath: string): void;
 export declare function mergeHookGroups(eventType: string, existingGroups: HookGroup[], newOmcGroups: HookGroup[], options: {
     force?: boolean;
     forceHooks?: boolean;
@@ -198,7 +200,8 @@ export declare function hasPluginProvidedAgentFiles(): boolean;
 export declare function hasPluginProvidedSkillFiles(): boolean;
 export declare function hasPluginProvidedHookFiles(): boolean;
 export declare function hasEnabledOmcPlugin(): boolean;
-export declare function getRuntimePackageRoot(): string;
+/** Digests OMC may own in a skill directory: the marker's records and the digests of the bundled skill's files. */
+export declare function ownedSkillSums(skillDir: string, sourceDir: string | null): Set<string>;
 /**
  * Extract the embedded OMC version from a CLAUDE.md file.
  *

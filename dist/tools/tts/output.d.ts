@@ -16,3 +16,11 @@ export declare function outputFile(outputPath: string): string;
  * the speech request in between can last up to a minute, and a link may appear at the file name meanwhile.
  */
 export declare function writeAudio(file: string, bytes: Buffer): number;
+/**
+ * The word-timing file beside the audio, checked before any request: it must not be the audio file itself, a symbolic
+ * link, or an existing file, so an existing package.json is never replaced.
+ * @throws Error when the timing file would be the audio file, is a symbolic link, or already exists.
+ */
+export declare function checkTimingFile(audio: string, timing: string): void;
+/** Writes a text file beside the audio, with mode 0600. The file must be new: `wx` refuses an existing file or link. */
+export declare function writeSidecar(file: string, text: string): void;

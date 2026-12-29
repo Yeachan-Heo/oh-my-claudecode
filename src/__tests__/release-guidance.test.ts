@@ -36,6 +36,16 @@ describe('plugin shipping release guidance', () => {
     );
   });
 
+  it('runs the release build freshness check on main release PRs and the release tag job', () => {
+    expect(CI_WORKFLOW).toContain('name: Release Build Freshness');
+    expect(CI_WORKFLOW).toContain("github.base_ref == 'main'");
+    expect(CI_WORKFLOW).toContain('node scripts/ci/check-release-build-freshness.mjs --commit "$TARGET_SHA"');
+    expect(CI_WORKFLOW.match(/node scripts\/ci\/check-release-build-freshness\.mjs/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(CI_WORKFLOW).toContain('needs: release-build-freshness');
+    expect(CONTRIBUTING).toContain('npm run build');
+    expect(CONTRIBUTING).toContain('Release Build Freshness');
+  });
+
   it('keeps candidate artifact containment non-authoritative and credential-free', () => {
     const ciJobs = CI_WORKFLOW.slice(0, CI_WORKFLOW.indexOf('\n  release:'));
     expect(PACKAGE_JSON.scripts?.['plugin:shipping:check-pr']).toBe(
@@ -61,7 +71,8 @@ describe('plugin shipping release guidance', () => {
     expect(CONTRIBUTING).toContain('fresh eligible event');
     expect(CONTRIBUTING).toContain('remove this ordinary candidate check from required checks or supersede it');
     expect(CONTRIBUTING).not.toContain('cryptographically signed by that owner');
-    expect(CONTRIBUTING).not.toContain('plugin:shipping:stage');
+    expect(CONTRIBUTING).toContain('npm run plugin:shipping:stage');
+    expect(CONTRIBUTING).toContain('Release Build Freshness');
   });
 
   it('uses the narrow signed maintainer transaction instead of broad staging or protected pushes', () => {

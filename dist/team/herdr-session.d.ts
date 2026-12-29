@@ -147,6 +147,11 @@ export declare function listHerdrAgents(options?: {
     env?: NodeJS.ProcessEnv;
     execFn?: HerdrExecOptions["execFn"];
 }): Promise<HerdrAgentLikeInfo[]>;
+/** Live labelled team workers for the herdr-core transport. */
+export declare function listHerdrCoreAgents(options?: {
+    env?: NodeJS.ProcessEnv;
+    execFn?: HerdrExecOptions["execFn"];
+}): Promise<HerdrAgentLikeInfo[]>;
 /**
  * Capture worker output for the shared pane-text classifiers
  * (`paneLooksReady` / `paneHasActiveTask`, src/scripts/tmux-hook-engine).

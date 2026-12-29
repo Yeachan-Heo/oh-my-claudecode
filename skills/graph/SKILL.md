@@ -1,6 +1,6 @@
 ---
 name: graph
-description: Deterministic orchestration graph runtime - declarative DAG pipelines with journal-based crash recovery
+description: "Deterministic orchestration graph runtime: declarative DAG pipelines, journal crash recovery."
 argument-hint: "<descriptor.json | describe the pipeline> [--runs-root <dir>]"
 aliases: []
 level: 4

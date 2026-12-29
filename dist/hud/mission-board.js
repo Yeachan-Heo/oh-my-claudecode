@@ -52,6 +52,7 @@ function readJsonLinesSafe(path) {
  *   - OMC_MIGRATE_LEGACY_STATE=1 is set, AND
  *   - the session-scoped file does not yet exist, AND
  *   - a legacy file exists.
+ * Copies only the mission board file (paths.legacy to paths.sessionScoped); other legacy state is not copied.
  * Uses a `.migrating` sentinel + atomic rename for crash safety.
  * No caller opt-in is exposed — gated solely on the env var because
  * mission-board callers don't thread a migration flag through the call stack.

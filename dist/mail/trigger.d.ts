@@ -1,13 +1,10 @@
 import type { IngressResult, IngressRoute } from '../ingress/http.js';
-import type { ChannelEvent } from '../mcp/channel-sources.js';
+import { type LeaseOwner } from '../mcp/channel-lease.js';
 import { type EmailEnvelope } from '../mcp/sources/email-message.js';
-import { type AdmitConfig } from './admit.js';
+import { type AdmitConfig, type MailauthLoader } from './admit.js';
 type RunHimalaya = (args: readonly string[]) => Promise<string>;
-/**
- * The waits before the second, third and fourth attempt of a push that the session did not take. A push that is still
- * pending after them stays in the state file: a relay retry or a restart delivers it.
- */
-export declare const PUSH_RETRY_DELAYS_MS: readonly number[];
+/** The owner's bot channels that a reply can go to. */
+export type NotifyPlatform = 'telegram' | 'discord-bot';
 export interface TriggerConfig {
     admit: AdmitConfig;
     /** `isolated`: one claude run per mail. `inject`: the envelope goes to the session. */
@@ -20,68 +17,76 @@ export interface TriggerConfig {
         token: string;
     };
 }
-/** The thread of a mail that the session took: a reply to its chat id goes to the sender, in the thread of the mail. */
-export interface MailThread {
-    to: string;
+/** One admitted mail as the session gets it. The mailbox source builds the channel event from it. */
+export interface SessionMail {
+    /** Mailbox id of the mail. Absent for a pushed mail, which has no mailbox entry and so no attachments. */
+    envelopeId: number | undefined;
+    hasAttachment: boolean;
+    /** The event id in the session. */
+    eventId: string;
+    sender: string;
     subject: string;
     messageId: string | undefined;
     references: string;
+    /** Builds the content from the attachments directory, when the attachments were saved. */
+    content: (attachments: string | undefined) => string;
 }
 export interface MailTrigger {
-    /** Lowercase address of the mailbox. It names the cursor file. */
+    /** Lowercase address of the mailbox. It names the state files, and it is the own address that is never admitted. */
     account: string;
     /** `<claude config dir>/.omc/mail`. */
     stateDir: string;
     config: TriggerConfig;
-    emit: (event: ChannelEvent) => Promise<boolean>;
-    /** Keeps the thread of a mail that the session took, so a reply to its chat id reaches the sender. */
-    remember: (chatId: string, thread: MailThread) => void;
-    notify: (text: string) => Promise<void>;
+    /** Sends one admitted mail to the session by the source's path. False: the channel gate refused it. */
+    session: (mail: SessionMail) => Promise<boolean>;
+    /** The normal path of the source for one envelope, for the mail that the trigger hands over. */
+    passThrough: (envelope: EmailEnvelope) => Promise<void>;
+    /** The lastId of the project's `email/state.json` from before the account cursor. Read only while that cursor does not exist. */
+    legacyCursor: () => number | undefined;
+    /** The owner's enabled bot channels. Throws when none is enabled. */
+    platforms: () => NotifyPlatform[];
+    /** Sends one piece of text to the owner over one channel. Throws when that channel does not deliver. */
+    notify: (text: string, platform: NotifyPlatform) => Promise<void>;
     log: (line: string) => void;
-    /** The waits before each retry of a push. Absent: PUSH_RETRY_DELAYS_MS. */
-    retryDelaysMs?: readonly number[];
+    /** Wait between two attempts of a failed job. Absent: RETRY_DELAY_MS. */
+    retryDelayMs?: number;
+    /** The owner of the account lease. Absent: the process. Tests give each session its own. */
+    lease?: LeaseOwner;
 }
 export declare function mailStateDir(): string;
 /**
  * Reads `<stateDir>/trigger.json`. It is absent until the owner writes it, and then the trigger does nothing. Unknown or
- * malformed values are refused with the name of the field. Token values never appear in an error message.
+ * malformed values are refused with the name of the field. Token values never appear in an error message. `min` verified
+ * needs the mailauth package: the check loads it through `load`, the same import that admission uses.
  */
-export declare function readTriggerConfig(stateDir: string, authservId: string | undefined): TriggerConfig | undefined;
+export declare function readTriggerConfig(stateDir: string, authservId: string | undefined, load?: MailauthLoader): Promise<TriggerConfig | undefined>;
+/** True while a mail job of this session runs or waits in its queue. The mailbox source keeps the account lease until then. */
+export declare function mailJobsPending(trigger: MailTrigger): boolean;
 /**
- * One pass over the envelopes of a poll. Returns the UIDs that the trigger owns in inject mode, the mail the session took
- * or is still owed: the mailbox source does not send those again. The cursor moves past each mail after it is handled. A
- * mail that the channel gate refuses is deferred and retried on the next polls, so it does not hold back later mail; a
- * failed mail is logged and skipped, so one bad mail does not hold the mailbox.
+ * One poll of the mailbox. The stored cursor is the account's cursor, shared with the normal path, so a mail that the normal
+ * path already handled is not handled again, and a mail that waited while no session ran is not lost. The cursor moves only
+ * on a renumbering; the waiting mail of the pending list is queued first, then each UID above the cursor. The poll returns
+ * before any mail runs, so a claude run never holds the tick or the account lock.
  */
-export declare function runTriggerPoll(trigger: MailTrigger, envelopes: readonly EmailEnvelope[], run: RunHimalaya): Promise<Set<number>>;
-/** One admitted mail, ready for its delivery. */
-export interface MailDelivery {
-    /** The envelope text of the mail, as claude or the session reads it. */
-    envelope: string;
-    key: string;
-    sender: string;
-    chatId: string;
-    thread: MailThread;
-    meta: Record<string, string | number>;
-}
+export declare function runTriggerPoll(trigger: MailTrigger, envelopes: readonly EmailEnvelope[], run: RunHimalaya): Promise<void>;
+/** Cuts a text into pieces of at most `limit` UTF-16 units, never inside a character. Empty text gives no piece. */
+export declare function splitReply(text: string, limit: number): string[];
+/** The owner's bot channels that are enabled. Throws when none is. */
+export declare function enabledNotifyPlatforms(): NotifyPlatform[];
 /**
- * Hands one admitted mail to the configured delivery. Inject: the session takes it with its chat id, and false means the
- * channel gate refused it. Isolated: one claude run answers it, and a run whose reply file exists is not repeated, so a
- * retry after a failed notify does not run claude again.
+ * Sends one text to the owner over one bot channel. Throws when that channel is not enabled or does not deliver, and sends
+ * nothing from an off-record session.
  */
-export declare function deliverMail(trigger: MailTrigger, delivery: MailDelivery): Promise<boolean>;
-/** Sends a text to the owner over the enabled Telegram and Discord bot channels. Throws when none is enabled. */
-export declare function notifyOwner(text: string): Promise<void>;
+export declare function notifyOwner(text: string, platform: NotifyPlatform): Promise<void>;
 /** The push route: POST /hook/mail, for a relay that posts new mail as JSON. */
 export declare function mailWebhookRoute(trigger: MailTrigger): IngressRoute;
 /**
- * Takes the mail of one push. A mail id already delivered answers 200 and runs nothing. New mail, or mail whose earlier
- * delivery did not settle, answers 202 and stays pending in the state file until it is delivered. The ids live in their
- * own file, so a push never creates the mailbox cursor.
+ * Takes the mail of one push. A mail already handled, or already queued, answers 200 and runs nothing. New mail, and mail that
+ * waits in the pending list but is not queued, is written to the list and queued, and answers 202. It is admitted and delivered
+ * in the queue, and only then recorded as handled.
  */
 export declare function acceptPush(trigger: MailTrigger, body: unknown): Promise<IngressResult>;
-/** Retries the mail of an earlier push that was accepted but never settled, so a restart does not lose it. */
-export declare function resumePendingPushes(trigger: MailTrigger): Promise<void>;
-/** Serializes the work of one account: the poll and the push route share its state files. */
+export declare function assertSafeAccount(account: string): void;
+/** Serializes the short state-file updates of one account. A mail run never holds it. */
 export declare function withAccountLock<T>(account: string, task: () => Promise<T>): Promise<T>;
 export {};

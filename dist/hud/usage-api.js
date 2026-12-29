@@ -22,6 +22,7 @@ import https from 'https';
 import { validateAnthropicBaseUrl } from '../utils/ssrf-guard.js';
 import { DEFAULT_HUD_USAGE_POLL_INTERVAL_MS, } from './types.js';
 import { readHudConfig } from './state.js';
+import { isHudDebugOn } from './debug.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
 // Cache configuration
 const CACHE_TTL_FAILURE_MS = 15 * 1000; // 15 seconds for non-transient failures
@@ -774,7 +775,7 @@ function refreshAccessToken(refreshToken) {
                         // JSON parse failed
                     }
                 }
-                if (process.env.OMC_DEBUG) {
+                if (isHudDebugOn()) {
                     console.error(`[usage-api] Token refresh failed: HTTP ${res.statusCode}`);
                 }
                 resolve(null);
@@ -852,7 +853,7 @@ function fetchUsageFromApi(accessToken, clientVersion) {
                     }
                 }
                 else if (res.statusCode === 429) {
-                    if (process.env.OMC_DEBUG) {
+                    if (isHudDebugOn()) {
                         console.error(`[usage-api] Anthropic API returned 429 (rate limited)`);
                     }
                     resolve({ data: null, rateLimited: true });
@@ -916,7 +917,7 @@ function fetchUsageFromZai() {
                         }
                     }
                     else if (res.statusCode === 429) {
-                        if (process.env.OMC_DEBUG) {
+                        if (isHudDebugOn()) {
                             console.error(`[usage-api] z.ai API returned 429 (rate limited)`);
                         }
                         resolve({ data: null, rateLimited: true });
@@ -983,7 +984,7 @@ function writeKeychainCredentials(creds) {
     }
     catch {
         // Silent failure - Keychain write-back is best-effort
-        if (process.env.OMC_DEBUG) {
+        if (isHudDebugOn()) {
             console.error('[usage-api] Failed to write back refreshed credentials to Keychain');
         }
     }
@@ -1050,7 +1051,7 @@ function writeBackCredentials(creds) {
     }
     catch {
         // Silent failure - credential write-back is best-effort
-        if (process.env.OMC_DEBUG) {
+        if (isHudDebugOn()) {
             console.error('[usage-api] Failed to write back refreshed credentials');
         }
     }
@@ -1348,7 +1349,7 @@ export function parseZaiResponse(response) {
         fiveHourBucket = sorted[0];
         weeklyBucket = sorted[1];
     }
-    if (allTokensLimits.length > 2 && process.env.OMC_DEBUG) {
+    if (allTokensLimits.length > 2 && isHudDebugOn()) {
         console.error(`[usage-api] z.ai returned ${allTokensLimits.length} TOKENS_LIMIT entries; using unit-based classification`);
     }
     const result = {
@@ -1407,7 +1408,7 @@ function fetchUsageFromMinimax(apiKey) {
                         }
                     }
                     else if (res.statusCode === 429) {
-                        if (process.env.OMC_DEBUG) {
+                        if (isHudDebugOn()) {
                             console.error(`[usage-api] MiniMax API returned 429 (rate limited)`);
                         }
                         resolve({ data: null, rateLimited: true });
@@ -1440,7 +1441,7 @@ export function parseMinimaxResponse(response) {
     // Find the primary coding model (first match, case-insensitive)
     const codingModel = models.find(m => m.model_name.toLowerCase().startsWith('minimax-m'));
     if (!codingModel) {
-        if (process.env.OMC_DEBUG) {
+        if (isHudDebugOn()) {
             console.error('[usage-api] No MiniMax-M* model found in coding plan response');
         }
         return null;
@@ -1501,7 +1502,7 @@ function fetchUsageFromKimi(apiKey) {
             const hostname = new URL(baseUrl).hostname.toLowerCase();
             // Provider detection accepts any *.kimi.com host; the credential does not.
             if (!KIMI_USAGE_HOSTNAMES.has(hostname)) {
-                if (process.env.OMC_DEBUG) {
+                if (isHudDebugOn()) {
                     console.error(`[usage-api] Refusing to send Kimi credentials to non-canonical host '${hostname}'`);
                 }
                 resolve({ data: null });
@@ -1535,7 +1536,7 @@ function fetchUsageFromKimi(apiKey) {
                         }
                     }
                     else if (res.statusCode === 429) {
-                        if (process.env.OMC_DEBUG) {
+                        if (isHudDebugOn()) {
                             console.error(`[usage-api] Kimi API returned 429 (rate limited)`);
                         }
                         resolve({ data: null, rateLimited: true });
@@ -1696,7 +1697,7 @@ export function parseKimiResponse(response) {
         filledFiveHour = true;
         break;
     }
-    if (!filledFiveHour && sawOtherWindow && process.env.OMC_DEBUG) {
+    if (!filledFiveHour && sawOtherWindow && isHudDebugOn()) {
         console.error(`[usage-api] Kimi limits[] carried no ${KIMI_FIVE_HOUR_WINDOW_MINUTES}-minute window — 5h bucket left empty`);
     }
     // Extra (metered) usage: booster wallet monthly spend vs monthly cap.

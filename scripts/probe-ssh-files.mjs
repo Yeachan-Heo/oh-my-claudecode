@@ -15,7 +15,7 @@ if (!name) {
   process.exit(2);
 }
 
-const { sshFileTools } = await import(new URL('../dist/tools/ssh-file-tools.js', import.meta.url).href);
+const { sshFileTools } = await import('../dist/tools/ssh-file-tools.js');
 const tool = (toolName) => {
   const found = sshFileTools.find((candidate) => candidate.name === toolName);
   if (!found) throw new Error(`no tool named ${toolName} in the build`);

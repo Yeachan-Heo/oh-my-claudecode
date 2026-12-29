@@ -1,6 +1,6 @@
 ---
 name: figure-it-out
-description: "Design a rigorous bespoke playbook for a task no bundled skill fits — steps that each end in a check, verification commands, failure branches — stored where the checker validates and anchor-validated. For recurring unusual task shapes."
+description: "Design a bespoke playbook for a task no bundled skill fits. For recurring unusual task shapes."
 aliases: []
 metadata:
   credits:

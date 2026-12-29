@@ -225,7 +225,7 @@ describe('observation capture with the secrets group on', () => {
     }
   });
 
-  it('keeps no text of a call while the secret store cannot be read', async () => {
+  it('records nothing while the secret store cannot be read', async () => {
     mkdirSync(secretsDir(), { recursive: true });
     writeFileSync(join(secretsDir(), 'store.json'), '{ "version": 1, "entries": [');
     const stored = await captureObservation(
@@ -238,14 +238,7 @@ describe('observation capture with the secrets group on', () => {
       { env: ON, directory: join(root, 'project'), omcRoot, isOff: notOff },
     );
 
-    expect(stored).toBe(true);
-    const db = openEvents(omcRoot, { create: false });
-    try {
-      const [row] = pendingEvents(db!, 's1', 10);
-      expect(row).toMatchObject({ tool: 'Bash', command: null, paths: null, exit_code: null, result_tail: '' });
-      expect(JSON.stringify(row)).not.toContain('KLUCZ');
-    } finally {
-      closeEvents(db);
-    }
+    expect(stored).toBe(false);
+    expect(openEvents(omcRoot, { create: false })).toBeNull();
   });
 });

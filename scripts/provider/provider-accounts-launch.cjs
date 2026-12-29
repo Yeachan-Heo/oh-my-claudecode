@@ -152,7 +152,11 @@ function resumeOn(profile, env, account, session) {
 // Runs claude with the child environment; the starter ends with the exit code of the child. `cleanup` names what to remove: `unstarted` when the
 // child cannot start, `ended` when it ends.
 function runChild(claude, args, env, cleanup) {
-  const child = spawn(claude, args, { stdio: 'inherit', env });
+  let child;
+  try {
+    const invocation = settingsLib.starterCommand(claude, args);
+    child = spawn(invocation.file, invocation.args, { stdio: 'inherit', env });
+  } catch (e) { cleanup.unstarted(); fail(127, `cannot start ${claude}: ${e.message}`); }
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, (name) => { try { child.kill(name); } catch { /* already ended */ } });
   child.on('error', (e) => { cleanup.unstarted(); fail(127, `cannot start ${claude}: ${e.code || e.message}`); });
   child.on('exit', (code, signal) => {

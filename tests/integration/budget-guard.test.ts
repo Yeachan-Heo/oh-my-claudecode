@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 
 const root = process.cwd();
 const script = join(root, 'scripts', 'budget-guard.mjs');
+const persistentModeScript = join(root, 'scripts', 'persistent-mode.mjs');
+const runCjs = join(root, 'scripts', 'run.cjs');
 const fixtures: string[] = [];
 
 afterAll(() => {
@@ -53,9 +55,18 @@ interface RunResult {
   stderr: string;
 }
 
-function runHook(payload: Record<string, unknown>, env: Record<string, string>): Promise<RunResult> {
+function runHook(payload: Record<string, unknown>, env: Record<string, string>, hookScript = script): Promise<RunResult> {
+  return spawnNode([hookScript], payload, env);
+}
+
+// Starts the hook the way hooks/hooks.json does: through scripts/run.cjs.
+function runThroughRunner(payload: Record<string, unknown>, env: Record<string, string>, hookScript = script): Promise<RunResult> {
+  return spawnNode([runCjs, hookScript], payload, env);
+}
+
+function spawnNode(args: string[], payload: Record<string, unknown>, env: Record<string, string>): Promise<RunResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [script], {
+    const child = spawn('node', args, {
       cwd: root,
       env: { ...process.env, ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -219,6 +230,19 @@ describe('budget-guard hook', () => {
     expect(shadowLog(fx)).toEqual([]);
   });
 
+  it('keeps the usage ledger without a token limit through persistent-mode, with the rows budget-guard writes', async () => {
+    // With no positive token limit run.cjs does not start budget-guard, so persistent-mode keeps the ledger.
+    const usage = [{ input_tokens: 700, output_tokens: 350 }];
+    const guarded = makeFixture({ active: false, usage });
+    const persisted = makeFixture({ active: false, usage });
+    const session = { session_id: 'budget-test' };
+    expect((await runHook(payload(guarded, session), {})).code).toBe(0);
+    expect((await runHook(payload(persisted, session), {}, persistentModeScript)).code).toBe(0);
+    const ledger = (fx: Fixture) => readFileSync(join(fx.dir, '.omc', 'usage', 'budget-test.jsonl'), 'utf8');
+    expect(ledger(persisted)).not.toBe('');
+    expect(ledger(persisted)).toBe(ledger(guarded));
+  }, 30_000);
+
   it('does nothing when OMC_BUDGET_ENFORCE=off', async () => {
     const fx = makeFixture({ active: true, usage: [{ input_tokens: 5000, output_tokens: 0 }] });
     const result = await runHook(payload(fx), { OMC_RUN_BUDGET_TOKENS: '1000', OMC_BUDGET_ENFORCE: 'off' });
@@ -240,4 +264,114 @@ describe('budget-guard hook', () => {
     const log = shadowLog(fx);
     expect(log.at(-1)?.outcome).toBe('degraded');
   });
+});
+
+describe('usage ledger through scripts/run.cjs', () => {
+  const session = { session_id: 'budget-test' };
+  const limitEnv = { OMC_RUN_BUDGET_TOKENS: '1000', OMC_BUDGET_ENFORCE: 'active' };
+
+  // Ledger files of the fixture, whatever their session key (a payload without session_id is keyed by its transcript).
+  function ledgerFiles(fx: Fixture): string[] {
+    const dir = join(fx.dir, '.omc', 'usage');
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir).filter((name) => name.endsWith('.jsonl')).map((name) => join(dir, name));
+  }
+
+  function ledgerText(fx: Fixture): string {
+    return ledgerFiles(fx).map((file) => readFileSync(file, 'utf8')).join('');
+  }
+
+  function ledgerRows(fx: Fixture): Array<{ agent: string; input: number }> {
+    return ledgerText(fx).split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  }
+
+  // Subagent transcript of the fixture: <transcript name>/subagents/agent-*.jsonl next to the main transcript.
+  function addSubagent(fx: Fixture): void {
+    const dir = join(fx.dir, 'transcript', 'subagents');
+    mkdirSync(dir, { recursive: true });
+    const record = { type: 'assistant', message: { role: 'assistant', id: 'sub-message-1', usage: { input_tokens: 40, output_tokens: 10 } } };
+    writeFileSync(join(dir, 'agent-sub1.jsonl'), `${JSON.stringify(record)}\n`);
+  }
+
+  it('writes the same rows through persistent-mode as budget-guard, and counts subagent transcripts', async () => {
+    const usage = [{ input_tokens: 700, output_tokens: 350 }];
+    const persisted = makeFixture({ active: false, usage });
+    const guarded = makeFixture({ active: false, usage });
+    addSubagent(persisted);
+    addSubagent(guarded);
+    expect((await runThroughRunner(payload(persisted, session), {}, persistentModeScript)).code).toBe(0);
+    // With no limit, run.cjs starts budget-guard only when persistent-mode is skipped, so the reference run skips it.
+    expect((await runThroughRunner(payload(guarded, session), { OMC_SKIP_HOOKS: 'persistent-mode' })).code).toBe(0);
+    expect(ledgerRows(persisted).map((row) => row.agent)).toEqual(['main', 'agent-sub1']);
+    expect(ledgerRows(persisted)[0].input).toBe(700);
+    expect(ledgerText(persisted)).toBe(ledgerText(guarded));
+  }, 60_000);
+
+  it('writes no duplicate rows on a second Stop', async () => {
+    const fx = makeFixture({ active: false, usage: [{ input_tokens: 700, output_tokens: 350 }] });
+    addSubagent(fx);
+    expect((await runThroughRunner(payload(fx, session), {}, persistentModeScript)).code).toBe(0);
+    const afterFirst = ledgerText(fx);
+    expect((await runThroughRunner(payload(fx, session), {}, persistentModeScript)).code).toBe(0);
+    expect(ledgerText(fx)).toBe(afterFirst);
+    expect(ledgerRows(fx)).toHaveLength(2);
+  }, 60_000);
+
+  it('writes no ledger under OMC_BUDGET_ENFORCE=off, from either hook', async () => {
+    const fx = makeFixture({ active: false, usage: [{ input_tokens: 700, output_tokens: 350 }] });
+    const off = { OMC_BUDGET_ENFORCE: 'off' };
+    expect((await runThroughRunner(payload(fx, session), off)).code).toBe(0);
+    expect((await runThroughRunner(payload(fx, session), off, persistentModeScript)).code).toBe(0);
+    expect(ledgerFiles(fx)).toEqual([]);
+  }, 60_000);
+
+  it.each(['persistent-mode', 'stop-continuation'])('writes the ledger from budget-guard when OMC_SKIP_HOOKS names %s', async (skipped) => {
+    const fx = makeFixture({ active: false, usage: [{ input_tokens: 700, output_tokens: 350 }] });
+    expect((await runThroughRunner(payload(fx, session), { OMC_SKIP_HOOKS: skipped })).code).toBe(0);
+    expect(ledgerRows(fx)).toHaveLength(1);
+  }, 60_000);
+
+  it('scans only in budget-guard when a token limit is set', async () => {
+    const stopFx = makeFixture({ active: false, usage: [{ input_tokens: 100, output_tokens: 0 }] });
+    expect((await runThroughRunner(payload(stopFx, session), limitEnv, persistentModeScript)).code).toBe(0);
+    expect(ledgerFiles(stopFx)).toEqual([]);
+    const guardFx = makeFixture({ active: true, usage: [{ input_tokens: 100, output_tokens: 0 }] });
+    expect((await runThroughRunner(payload(guardFx, session), limitEnv)).code).toBe(0);
+    expect(ledgerRows(guardFx)).toHaveLength(1);
+  }, 60_000);
+
+  it('warns at 90% and blocks at 100% through run.cjs', async () => {
+    const warnFx = makeFixture({ active: true, usage: [{ input_tokens: 920, output_tokens: 0 }] });
+    const warn = await runThroughRunner(payload(warnFx), limitEnv);
+    expect(warn.code).toBe(0);
+    expect(warn.stdout).toContain('[BUDGET]');
+    expect(warn.stdout).toContain('92%');
+    const blockFx = makeFixture({ active: true, usage: [{ input_tokens: 700, output_tokens: 350 }] });
+    const block = await runThroughRunner(payload(blockFx), limitEnv);
+    expect(block.code).toBe(2);
+    expect(block.stderr).toContain('Run budget exhausted');
+    expect(block.stderr).toContain('105%');
+    expect(shadowLog(blockFx).at(-1)?.outcome).toBe('block');
+  }, 60_000);
+
+  it('writes the ledger on a context-limit Stop, and does not block it', async () => {
+    const fx = makeFixture({ active: true, usage: [{ input_tokens: 300, output_tokens: 0 }] });
+    const result = await runThroughRunner(payload(fx, { session_id: 'budget-test', stop_reason: 'context_limit' }), {}, persistentModeScript);
+    expect(result.code).toBe(0);
+    expect(result.stdout).not.toContain('"decision":"block"');
+    expect(ledgerRows(fx)[0]?.input).toBe(300);
+  }, 60_000);
+
+  it('does not block on a missing transcript', async () => {
+    const guardFx = makeFixture({ active: true, usage: [{ input_tokens: 10, output_tokens: 10 }] });
+    const guard = await runThroughRunner({ cwd: guardFx.dir, transcript_path: join(guardFx.dir, 'missing.jsonl') }, limitEnv);
+    expect(guard.code).toBe(0);
+    expect(guard.stderr).toBe('');
+    expect(shadowLog(guardFx).at(-1)?.outcome).toBe('degraded');
+    const stopFx = makeFixture({ active: false, usage: [] });
+    const stop = await runThroughRunner({ cwd: stopFx.dir, transcript_path: join(stopFx.dir, 'missing.jsonl'), session_id: 'budget-test' }, {}, persistentModeScript);
+    expect(stop.code).toBe(0);
+    expect(stop.stdout).not.toContain('"decision":"block"');
+    expect(ledgerFiles(stopFx)).toEqual([]);
+  }, 60_000);
 });

@@ -9,7 +9,11 @@ import type { Readable, Writable } from 'node:stream';
 export declare const ACP_MESSAGE_TOO_LARGE = "ACP_MESSAGE_TOO_LARGE";
 export declare class AcpError extends Error {
     readonly code: string;
-    constructor(code: string, message: string);
+    /** The agent's JSON-RPC error code, for ACP_RPC_ERROR. */
+    readonly rpcCode?: number | undefined;
+    constructor(code: string, message: string, 
+    /** The agent's JSON-RPC error code, for ACP_RPC_ERROR. */
+    rpcCode?: number | undefined);
 }
 /** A handler failure that answers the request with this JSON-RPC error code (for example -32601). */
 export declare class JsonRpcError extends Error {

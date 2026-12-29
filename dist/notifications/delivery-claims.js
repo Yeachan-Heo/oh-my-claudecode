@@ -45,6 +45,39 @@ export function markSent(store, key) {
  * but not confirmed, or whose effect threw, is marked unknown and is not sent again.
  */
 export function deliver(store, key, effect) {
+    const early = startDelivery(store, key);
+    if (early)
+        return early;
+    try {
+        effect();
+    }
+    catch (error) {
+        setStatus(store, key, "sending", "unknown");
+        return { outcome: "unknown", error: error instanceof Error ? error.message : String(error) };
+    }
+    markSent(store, key);
+    return { outcome: "sent" };
+}
+/** `deliver` for an effect that returns a promise, such as a network send. Same states and same guarantees. */
+export async function deliverAsync(store, key, effect) {
+    const early = startDelivery(store, key);
+    if (early)
+        return early;
+    try {
+        await effect();
+    }
+    catch (error) {
+        setStatus(store, key, "sending", "unknown");
+        return { outcome: "unknown", error: error instanceof Error ? error.message : String(error) };
+    }
+    markSent(store, key);
+    return { outcome: "sent" };
+}
+/**
+ * The first step of a delivery. Returns the outcome when the effect must not run: the key was sent, or its send was
+ * started and not confirmed (marked unknown). Otherwise the key is claimed and marked sending, and the caller runs it.
+ */
+function startDelivery(store, key) {
     checkKey(key);
     const status = claimStatus(store, key);
     if (status === "sent")
@@ -57,15 +90,7 @@ export function deliver(store, key, effect) {
     }
     claimDelivery(store, key);
     markSending(store, key);
-    try {
-        effect();
-    }
-    catch (error) {
-        setStatus(store, key, "sending", "unknown");
-        return { outcome: "unknown", error: error instanceof Error ? error.message : String(error) };
-    }
-    markSent(store, key);
-    return { outcome: "sent" };
+    return undefined;
 }
 function checkKey(key) {
     if (key.length === 0 || key.length > MAX_KEY_LENGTH) {

@@ -7,8 +7,10 @@
  * Failed merges are always aborted to prevent leaving the repo dirty.
  */
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { withFileLockSync } from '../lib/file-lock.js';
+import { atomicWriteJson } from './fs-utils.js';
 import { listTeamWorktrees } from './git-worktree.js';
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
 /**
@@ -39,40 +41,157 @@ export const HARNESS_MERGE_PATHS = ['AGENTS.md', '.claude/**'];
  * worktrees share the common git dir, so a single call from a team merge
  * entry point covers the merger worktree and all worker worktrees.
  *
- * Idempotent: re-registers the driver (a no-op set) and only appends
- * attribute lines that are not already present.
+ * Returns the lease to pass to `removeHarnessMergeAttributes`. The attributes stay until the last lease is released.
  */
-export function configureHarnessMergeAttributes(repoRoot) {
-    // Register the trivial "ours" merge driver. `true` always succeeds and
-    // leaves the current (HEAD-side) content in place.
-    execFileSync('git', ['config', 'merge.ours.driver', 'true'], {
-        cwd: repoRoot,
-        stdio: 'pipe',
-        windowsHide: true,
-    });
+/** Ledger in the shared git dir of what OMC added, so every team in the repo works from one record. */
+const HARNESS_MERGE_LEDGER = 'omc-harness-merge.json';
+/** Guards the ledger, the repo's merge driver and its attributes against other teams. Held for one ledger edit, not for a whole merge. */
+const HARNESS_MERGE_LOCK = 'omc-harness-merge.lock';
+const HARNESS_MERGE_LOCK_OPTS = { timeoutMs: 5_000 };
+let harnessLeaseSeq = 0;
+function gitCommonDirOf(repoRoot) {
     const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
         cwd: repoRoot,
         encoding: 'utf-8',
         stdio: 'pipe',
         windowsHide: true,
     }).trim();
-    const resolvedCommonDir = isAbsolute(commonDir) ? commonDir : join(repoRoot, commonDir);
-    const infoDir = join(resolvedCommonDir, 'info');
-    mkdirSync(infoDir, { recursive: true });
-    const attrPath = join(infoDir, 'attributes');
-    let existing = '';
+    return isAbsolute(commonDir) ? commonDir : join(repoRoot, commonDir);
+}
+function readHarnessMergeLedger(ledgerPath) {
+    let raw;
     try {
-        existing = readFileSync(attrPath, 'utf-8');
+        raw = readFileSync(ledgerPath, 'utf-8');
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return undefined;
+        throw error;
+    }
+    try {
+        return JSON.parse(raw);
+    }
+    catch (error) {
+        // An unreadable record is not an absent one: starting over would keep OMC's driver and attribute lines for good.
+        throw new Error(`harness merge ledger ${ledgerPath} is unreadable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+}
+/** A lease whose process has exited belongs to a crashed run; it must not keep the attributes forever. */
+function isLiveLease(lease) {
+    try {
+        process.kill(Number(lease.split(':')[0]), 0);
+        return true;
+    }
+    catch (error) {
+        return error.code === 'EPERM';
+    }
+}
+function readMergeOursDriver(repoRoot) {
+    try {
+        return execFileSync('git', ['config', '--local', '--get', 'merge.ours.driver'], {
+            cwd: repoRoot,
+            encoding: 'utf-8',
+            stdio: 'pipe',
+            windowsHide: true,
+        }).trim();
     }
     catch {
-        // No attributes file yet — start fresh.
+        // Exit status 1: the key is not set.
+        return null;
     }
-    const existingLines = new Set(existing.split('\n').map((l) => l.trim()));
-    const missing = HARNESS_MERGE_PATHS.map((p) => `${p} merge=ours`).filter((line) => !existingLines.has(line));
-    if (missing.length === 0)
-        return;
-    const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
-    appendFileSync(attrPath, `${prefix}${missing.join('\n')}\n`, 'utf-8');
+}
+export function configureHarnessMergeAttributes(repoRoot) {
+    const commonDir = gitCommonDirOf(repoRoot);
+    const ledgerPath = join(commonDir, HARNESS_MERGE_LEDGER);
+    harnessLeaseSeq += 1;
+    const lease = `${process.pid}:${harnessLeaseSeq}`;
+    return withFileLockSync(join(commonDir, HARNESS_MERGE_LOCK), () => {
+        const stored = readHarnessMergeLedger(ledgerPath);
+        // A recorded ledger keeps the driver and lines from before OMC touched the repo, even when only dead leases remain. The current
+        // config is read only when nothing is recorded, because OMC has already overwritten it.
+        const ledger = stored
+            ? { ...stored, leases: [...stored.leases.filter(isLiveLease), lease] }
+            : { leases: [lease], driver: readMergeOursDriver(repoRoot), lines: [] };
+        const attrPath = join(commonDir, 'info', 'attributes');
+        let existing = '';
+        try {
+            existing = readFileSync(attrPath, 'utf-8');
+        }
+        catch {
+            // No attributes file yet — start fresh.
+        }
+        const existingLines = new Set(existing.split('\n').map((l) => l.trim()));
+        const missing = HARNESS_MERGE_PATHS.map((p) => `${p} merge=ours`).filter((line) => !existingLines.has(line));
+        ledger.lines = [...new Set([...ledger.lines, ...missing])];
+        // The record goes down before the repo changes, so a crash in between leaves it for the next run to restore.
+        atomicWriteJson(ledgerPath, ledger);
+        // Register the trivial "ours" merge driver where the repo has none. `true` always succeeds and keeps the current version.
+        if (readMergeOursDriver(repoRoot) === null) {
+            execFileSync('git', ['config', '--local', 'merge.ours.driver', 'true'], {
+                cwd: repoRoot,
+                stdio: 'pipe',
+                windowsHide: true,
+            });
+        }
+        if (missing.length > 0) {
+            mkdirSync(join(commonDir, 'info'), { recursive: true });
+            const prefix = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+            appendFileSync(attrPath, `${prefix}${missing.join('\n')}\n`, 'utf-8');
+        }
+        return lease;
+    }, HARNESS_MERGE_LOCK_OPTS);
+}
+/**
+ * Release a lease from `configureHarnessMergeAttributes`. When the last lease goes, restore the `ours` driver to its value before OMC
+ * and drop only the attribute lines OMC appended. A driver or line the user set stays.
+ */
+export function removeHarnessMergeAttributes(repoRoot, lease) {
+    const commonDir = gitCommonDirOf(repoRoot);
+    const ledgerPath = join(commonDir, HARNESS_MERGE_LEDGER);
+    withFileLockSync(join(commonDir, HARNESS_MERGE_LOCK), () => {
+        const ledger = readHarnessMergeLedger(ledgerPath);
+        if (!ledger)
+            return;
+        const leases = ledger.leases.filter((held) => held !== lease && isLiveLease(held));
+        if (leases.length > 0) {
+            atomicWriteJson(ledgerPath, { ...ledger, leases });
+            return;
+        }
+        // The record keeps the driver and lines until the restore is done, and is removed last, so a crash before that is picked up by the next run.
+        atomicWriteJson(ledgerPath, { ...ledger, leases: [] });
+        if (ledger.driver === null) {
+            // OMC set the driver to `true`. A value the user has set since then is theirs and stays.
+            if (readMergeOursDriver(repoRoot) === 'true') {
+                execFileSync('git', ['config', '--local', '--unset', 'merge.ours.driver'], {
+                    cwd: repoRoot,
+                    stdio: 'pipe',
+                    windowsHide: true,
+                });
+            }
+        }
+        else if (readMergeOursDriver(repoRoot) === 'true') {
+            // The pre-OMC driver goes back only while the value is still the `true` that OMC left. Any other value is the user's and stays.
+            execFileSync('git', ['config', '--local', 'merge.ours.driver', ledger.driver], {
+                cwd: repoRoot,
+                stdio: 'pipe',
+                windowsHide: true,
+            });
+        }
+        const attrPath = join(commonDir, 'info', 'attributes');
+        let existing = '';
+        try {
+            existing = readFileSync(attrPath, 'utf-8');
+        }
+        catch {
+            // No attributes file: nothing to drop.
+        }
+        const added = new Set(ledger.lines);
+        const lines = existing.split('\n');
+        const kept = lines.filter((line) => !added.has(line.trim()));
+        if (kept.length !== lines.length)
+            writeFileSync(attrPath, kept.join('\n'), 'utf-8');
+        unlinkSync(ledgerPath);
+    }, HARNESS_MERGE_LOCK_OPTS);
 }
 /**
  * Conflicting paths in one `git merge-tree --write-tree` CONFLICT line. Each
@@ -236,14 +355,19 @@ export function mergeAllWorkerBranches(teamName, repoRoot, baseBranch) {
     validateBranchName(base);
     // Keep harness overlay files (AGENTS.md, .claude/**) from blocking the merge
     // fan-out on infrastructure that has nothing to do with the task (#3224).
-    configureHarnessMergeAttributes(repoRoot);
+    const lease = configureHarnessMergeAttributes(repoRoot);
     const results = [];
-    for (const wt of worktrees) {
-        const result = mergeWorkerBranch(wt.branch, base, repoRoot);
-        results.push(result);
-        // Stop on first failure to prevent cascading issues
-        if (!result.success)
-            break;
+    try {
+        for (const wt of worktrees) {
+            const result = mergeWorkerBranch(wt.branch, base, repoRoot);
+            results.push(result);
+            // Stop on first failure to prevent cascading issues
+            if (!result.success)
+                break;
+        }
+    }
+    finally {
+        removeHarnessMergeAttributes(repoRoot, lease);
     }
     return results;
 }

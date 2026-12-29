@@ -272,6 +272,55 @@ describe('team api compatibility (task + mailbox legacy formats)', () => {
     expect(completedData.task?.delegation_compliance?.detail).toContain('spawned 2 native subagents');
   });
 
+  it('accepts a skip reason for a required plan without skip_allowed_reason_required', async () => {
+    const taskPath = join(getOmcRoot(cwd), 'state', 'team', teamName, 'tasks', 'task-1.json');
+    await writeFile(taskPath, JSON.stringify({
+      id: '1',
+      subject: 'Review focused regression',
+      description: 'Audit one already-isolated failing test',
+      status: 'pending',
+      owner: 'worker-1',
+      created_at: new Date().toISOString(),
+      version: 1,
+      delegation: {
+        mode: 'required',
+      },
+    }, null, 2));
+
+    const claimResult = await executeTeamApiOperation('claim-task', {
+      team_name: teamName,
+      task_id: '1',
+      worker: 'worker-1',
+    }, cwd);
+    expect(claimResult.ok).toBe(true);
+    if (!claimResult.ok) return;
+    const claimData = claimResult.data as { ok?: boolean; claimToken?: string };
+    expect(claimData.ok).toBe(true);
+
+    const completed = await executeTeamApiOperation('transition-task-status', {
+      team_name: teamName,
+      task_id: '1',
+      from: 'in_progress',
+      to: 'completed',
+      claim_token: claimData.claimToken,
+      result: [
+        'Verification:',
+        'PASS - focused regression',
+        'Subagent skip reason: worker protocol forbids nested subagents; completed focused regression in-session',
+      ].join('\n'),
+    }, cwd);
+
+    expect(completed.ok).toBe(true);
+    if (!completed.ok) return;
+    const completedData = completed.data as {
+      ok?: boolean;
+      task?: { delegation_compliance?: { status?: string; detail?: string } };
+    };
+    expect(completedData.ok).toBe(true);
+    expect(completedData.task?.delegation_compliance?.status).toBe('skipped');
+    expect(completedData.task?.delegation_compliance?.detail).toContain('worker protocol forbids nested subagents');
+  });
+
   it('accepts documented skip reason when broad delegated task allows skipping', async () => {
     const taskPath = join(getOmcRoot(cwd), 'state', 'team', teamName, 'tasks', 'task-1.json');
     await writeFile(taskPath, JSON.stringify({

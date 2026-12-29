@@ -3,6 +3,7 @@
  */
 import { notifyCustomToolsChanged, reloadCustomTools } from './state.js';
 import { errorResult } from './shared.js';
+/** @deprecated The custom_tools_reload tool is deprecated. Removed in the next major; see docs/MIGRATION.md. */
 export const customToolsReloadTool = {
     name: 'custom_tools_reload',
     description: 'Loads the custom tools again from their directories. Module files run as code in this server, and command files run their command. Added, changed and removed tools take effect at once, and the host is told that the tool list changed.',

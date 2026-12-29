@@ -7,3 +7,7 @@ export interface PolicyFinding {
     /** What to do about it; never empty. */
     fixHint: string;
 }
+/** The level of a finding: an error, or a warning that the reader should look at. Both fail `omc policy check`; `--severity-min error` hides the warnings. */
+export type FindingSeverity = 'error' | 'warn';
+export declare function severityOf(finding: PolicyFinding): FindingSeverity;
+export declare function isFindingSeverity(value: string): value is FindingSeverity;

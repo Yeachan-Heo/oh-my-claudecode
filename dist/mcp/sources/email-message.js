@@ -24,14 +24,22 @@ export function parseMessage(raw) {
 export function headerValue(headers, name) {
     return headers.find((header) => header.name === name)?.value;
 }
-/** The address in a header value: the one in angle brackets when there is one. Lowercase. */
+const ADDRESS = /^[^\s@<>"]+@[^\s@<>"]+$/;
+/**
+ * The one address that a header value names, lowercase. A display name, a comment or a quoted string never counts as the
+ * address. A value with more than one mailbox, or one that does not read as a single mailbox, has no address.
+ */
 export function addressOf(value) {
-    const found = /<([^<>\s]+@[^<>\s]+)>/.exec(value)?.[1] ?? /([^\s<>"',;]+@[^\s<>"',;]+)/.exec(value)?.[1];
-    return found?.toLowerCase();
+    const mailboxes = splitOutside(value, ',');
+    if (mailboxes.length !== 1)
+        return undefined;
+    const address = mailboxAddress(mailboxes[0]);
+    return address !== undefined && ADDRESS.test(address) ? address.toLowerCase() : undefined;
 }
+/** The sender: the address of the single From header. Two From headers, or two mailboxes in one, leave no sender. */
 export function senderAddress(headers) {
-    const from = headerValue(headers, 'from');
-    return from === undefined ? undefined : addressOf(from);
+    const from = headers.filter((header) => header.name === 'from');
+    return from.length === 1 ? addressOf(from[0].value) : undefined;
 }
 /** Why mail is dropped before it reaches the session, or undefined when it may pass. */
 export function dropReason(headers, ownAddress) {
@@ -52,27 +60,60 @@ export function dropReason(headers, ownAddress) {
         return 'automatic mail';
     return undefined;
 }
-/** Parses the output of `himalaya envelope list --output json`. Ids may be numbers or digit strings. */
+/** Parses the output of `himalaya envelope list --json`. Ids are the digit strings of the backend, IMAP UIDs for this source. */
 export function parseEnvelopeList(text) {
     const raw = JSON.parse(text);
-    if (!Array.isArray(raw))
-        throw new Error('himalaya envelope list did not print a JSON array');
-    return raw.map((item) => {
-        if (typeof item !== 'object' || item === null)
-            throw new Error('himalaya envelope list has a non-object entry');
-        const record = item;
-        const id = typeof record.id === 'number' ? record.id : typeof record.id === 'string' && /^\d+$/.test(record.id) ? Number(record.id) : 0;
-        if (!Number.isSafeInteger(id) || id < 1)
-            throw new Error('himalaya envelope has no usable id');
-        const from = typeof record.from === 'string' ? record.from : record.from?.addr;
+    const list = raw;
+    if (typeof list !== 'object' || list === null || !Array.isArray(list.envelopes)) {
+        throw new Error('himalaya envelope list did not print an envelopes array');
+    }
+    return {
+        envelopes: list.envelopes.map(parseEnvelope),
+        nextPage: typeof list.nextPage === 'string' ? list.nextPage : undefined,
+    };
+}
+/** The `errors` of a himalaya listing: the entries it could not list. A listing without the array has none. */
+export function parseItemErrors(text) {
+    const list = JSON.parse(text);
+    if (typeof list !== 'object' || list === null || !Array.isArray(list.errors))
+        return [];
+    return list.errors.map((item) => {
+        const record = (typeof item === 'object' && item !== null ? item : {});
+        const id = typeof record.id === 'string' && /^\d+$/.test(record.id) ? Number(record.id) : Number.NaN;
         return {
-            id,
-            from: typeof from === 'string' ? addressOf(from) : undefined,
-            subject: typeof record.subject === 'string' ? record.subject : '',
-            hasAttachment: record.has_attachment === true || record.hasAttachment === true,
-            uidValidity: typeof record.uid_validity === 'number' ? record.uid_validity : undefined,
+            id: Number.isSafeInteger(id) ? id : undefined,
+            code: typeof record.code === 'string' ? record.code : undefined,
         };
     });
+}
+/** The date of a list entry as himalaya prints it (`2026-12-22 23:04+01:00`), in ms. Undefined when it is no date. */
+function listDate(value) {
+    if (typeof value !== 'string')
+        return undefined;
+    // Date.parse reads a date without a zone as local time, so such a date is left to the Date header of the message.
+    if (!/(?:z|[+-]\d{2}:?\d{2})$/i.test(value.trim()))
+        return undefined;
+    const text = /^\d{4}-\d{2}-\d{2} /.test(value) ? value.replace(' ', 'T') : value;
+    const ms = Date.parse(text);
+    return Number.isNaN(ms) ? undefined : ms;
+}
+function parseEnvelope(item) {
+    if (typeof item !== 'object' || item === null)
+        throw new Error('himalaya envelope list has a non-object entry');
+    const record = item;
+    const id = typeof record.id === 'string' && /^\d+$/.test(record.id) ? Number(record.id) : 0;
+    if (!Number.isSafeInteger(id) || id < 1)
+        throw new Error('himalaya envelope has no usable id');
+    // `from` lists the senders as { name, email }; an envelope with one sender keeps that address.
+    const senders = Array.isArray(record.from) ? record.from : [];
+    const sole = senders.length === 1 ? senders[0] : null;
+    return {
+        id,
+        from: typeof sole?.email === 'string' ? addressOf(sole.email) : undefined,
+        subject: typeof record.subject === 'string' ? record.subject : '',
+        hasAttachment: record.hasAttachment === true,
+        sentMs: listDate(record.date),
+    };
 }
 /**
  * The text of a message: its text/plain part, or when there is none its text/html part with the tags removed.
@@ -158,11 +199,33 @@ function decodeCharset(bytes, charset) {
 /** The subject of a reply: exactly one `Re:` in front of the subject, whatever the original already carries. */
 export function replySubject(subject) {
     const rest = subject.replace(/^(\s*re:\s*)+/i, '').trim();
-    return rest === '' ? 'Re:' : `Re: ${rest}`;
+    if (rest === '')
+        return 'Re:';
+    return /^[\x20-\x7e]*$/.test(rest) ? `Re: ${rest}` : `Re: =?UTF-8?B?${Buffer.from(rest, 'utf8').toString('base64')}?=`;
 }
-/** The MIME message that `himalaya template send` reads. Header values come from the thread, never from the body. */
+const MAX_MESSAGE_ID = 255;
+/** A Message-ID in the form `<local@domain>`, without spaces or quotes, at most 255 characters. Anything else has no id. */
+export function messageIdOf(value) {
+    if (value === undefined || value.length > MAX_MESSAGE_ID)
+        return undefined;
+    return /^<[^\s<>@"]+@[^\s<>@"]+>$/.test(value) ? value : undefined;
+}
+/** Decodes the RFC 2047 encoded words of a header value, `=?charset?B?...?=` and `=?charset?Q?...?=`. Other text stays. */
+export function decodeHeaderWords(value) {
+    return value
+        .replace(/\?=\s+(?==\?)/g, '?=')
+        .replace(/=\?([^?\s]+)\?([bBqQ])\?([^?\s]*)\?=/g, (_word, charset, encoding, text) => {
+        const bytes = encoding.toUpperCase() === 'B'
+            ? Buffer.from(text, 'base64')
+            : Buffer.from(text
+                .replace(/_/g, ' ')
+                .replace(/=([0-9A-Fa-f]{2})/g, (_hex, digits) => String.fromCharCode(Number.parseInt(digits, 16))), 'latin1');
+        return decodeCharset(bytes, charset);
+    });
+}
+/** The MIME message that `himalaya message send` reads from standard input. Header values come from the thread, never from the body. */
 export function replyMessage(input) {
-    // himalaya compiles MML on 'template send': a directive in the body would attach a local file. Refused, not escaped.
+    // An MML directive is refused, not escaped: a reply never carries one, whatever the send command does with it.
     if (input.body.includes('<#'))
         throw new Error('reply body contains an MML directive (<#), which is refused');
     const headers = [`From: ${input.from}`, `To: ${input.to}`, `Subject: ${input.subject}`];
@@ -184,13 +247,14 @@ export function authenticationResult(headers, authservId, sender) {
     if (header === undefined)
         return { ok: false, reason: `no Authentication-Results header from ${authservId}` };
     const domain = domainOf(sender);
-    for (const clause of header.value.split(';').slice(1)) {
+    for (const clause of splitOutside(header.value, ';').slice(1)) {
         const tokens = clause.trim().split(/\s+/);
         const [method, result] = (tokens[0] ?? '').toLowerCase().split('=');
         if (result !== 'pass')
             continue;
-        if (method === 'dmarc')
-            return { ok: true, reason: 'dmarc pass' };
+        if (method === 'dmarc' && property(tokens, 'header.from') === domain) {
+            return { ok: true, reason: 'dmarc pass for the From domain' };
+        }
         if (method === 'dkim' && property(tokens, 'header.d') === domain)
             return { ok: true, reason: 'dkim pass for the From domain' };
         if (method === 'spf' && domainOf(property(tokens, 'smtp.mailfrom') ?? '') === domain) {
@@ -200,7 +264,8 @@ export function authenticationResult(headers, authservId, sender) {
     return { ok: false, reason: `no pass for the From domain ${domain}` };
 }
 function authservOf(value) {
-    return (value.split(';')[0].trim().split(/\s+/)[0] ?? '').toLowerCase();
+    const [first = ''] = splitOutside(value, ';');
+    return (first.trim().split(/\s+/)[0] ?? '').toLowerCase();
 }
 function property(tokens, key) {
     const token = tokens.find((candidate) => candidate.toLowerCase().startsWith(`${key}=`));
@@ -209,6 +274,80 @@ function property(tokens, key) {
 function domainOf(address) {
     const clean = address.replace(/[<>]/g, '').toLowerCase();
     return clean.slice(clean.lastIndexOf('@') + 1);
+}
+/** The address of one mailbox: the text in angle brackets outside quoted strings, or the whole mailbox when there are none. */
+function mailboxAddress(mailbox) {
+    const found = [];
+    let quoted = false;
+    let open = -1;
+    for (let i = 0; i < mailbox.length; i++) {
+        const char = mailbox[i];
+        if (quoted && char === '\\') {
+            i++;
+        }
+        else if (char === '"') {
+            quoted = !quoted;
+        }
+        else if (!quoted && char === '<') {
+            if (open !== -1)
+                return undefined;
+            open = i;
+        }
+        else if (!quoted && char === '>') {
+            if (open === -1)
+                return undefined;
+            found.push(mailbox.slice(open + 1, i).trim());
+            open = -1;
+        }
+    }
+    if (open !== -1 || found.length > 1)
+        return undefined;
+    return found.length === 1 ? found[0] : mailbox.trim();
+}
+/**
+ * Splits a header value at each `separator` outside quoted strings and comments. Comments are removed from the pieces;
+ * quoted strings stay as they are, so a separator inside one does not split.
+ */
+function splitOutside(value, separator) {
+    const pieces = [];
+    let current = '';
+    let quoted = false;
+    let depth = 0;
+    for (let i = 0; i < value.length; i++) {
+        const char = value[i];
+        if (char === '\\' && i + 1 < value.length) {
+            if (depth === 0)
+                current += value.slice(i, i + 2);
+            i++;
+        }
+        else if (quoted) {
+            current += char;
+            if (char === '"')
+                quoted = false;
+        }
+        else if (depth > 0) {
+            if (char === '(')
+                depth++;
+            else if (char === ')')
+                depth--;
+        }
+        else if (char === '(') {
+            depth = 1;
+        }
+        else if (char === '"') {
+            quoted = true;
+            current += char;
+        }
+        else if (char === separator) {
+            pieces.push(current);
+            current = '';
+        }
+        else {
+            current += char;
+        }
+    }
+    pieces.push(current);
+    return pieces;
 }
 /** The value of a parameter in a header value, such as boundary in `multipart/mixed; boundary="x"`. */
 function parameter(value, name) {

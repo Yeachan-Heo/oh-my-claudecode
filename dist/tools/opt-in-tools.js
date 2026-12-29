@@ -1,6 +1,6 @@
 /**
  * Tools of the opt-in groups (OMC_ENABLE_TOOLS). A group is off by default: its tools are registered only when the
- * group is named in OMC_ENABLE_TOOLS and not named in OMC_DISABLE_TOOLS. Each group adds one row to buildOptInTools.
+ * group is named in OMC_ENABLE_TOOLS and not named in OMC_DISABLE_TOOLS; the default-on groups (DEFAULT_ON_GROUPS) need no name and are listed by buildDefaultOnTools. Each group adds one row to buildOptInTools.
  */
 import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
@@ -9,6 +9,8 @@ import { ocPathTool } from './oc-path-tools.js';
 import { ipLookupTool } from './geoip-tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { sshTools } from './ssh-tools.js';
+import { editTools } from './edit-tools.js';
+import { debugTools } from './debug/tool.js';
 import { patchTools } from './patch-tools.js';
 import { encodingTools } from './encoding-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
@@ -25,11 +27,10 @@ import { sqliteTools } from './sqlite-tools.js';
 import { gitlabTools } from './gitlab-tools.js';
 import { telegramTools } from './telegram-tools.js';
 import { xReadTools } from './x-read-tools.js';
-import { mediaFrameTool } from './media-tools.js';
+import { mediaFrameTool, mediaReadTool } from './media-tools.js';
 import { remoteTools } from './remote-tools.js';
-import { editTools } from './edit-tools.js';
-import { debugTools } from './debug/tool.js';
 import { githubTools } from './github-tools.js';
+import { githubPublishTools } from './github-publish.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { documentTools } from './document-tools.js';
 import { getCustomTools } from './custom/state.js';
@@ -38,17 +39,20 @@ import { xSearchKeyConfigured, xSearchTools } from './x-search-tools.js';
 import { codeIndexTools } from './code-index-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
-import { ctxCompressTool, ctxStatsTool } from './compress-tools.js';
-import { outputFetchTool } from './output-tools.js';
 import { sshFileTools } from './ssh-file-tools.js';
 import { conflictTools } from './conflict-tools.js';
 import { roomTools } from './room-tools.js';
 import { jqTools } from './jq-tools.js';
+import { createCompressTools } from './compress-tools.js';
+import { outputFetchTool } from './output-tools.js';
 import { memTools } from './mem-tools.js';
 import { sandboxTools } from './sandbox/sandbox-tools.js';
 import { offloadTools } from './offload-tools.js';
+import { homeassistantTools } from './homeassistant-tools.js';
+import { voiceTools } from './voice-call-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
+import { a2aTools } from './a2a-tools.js';
 import { testReportTools } from './test-report-tools.js';
 import { buildWebSearchTools } from './web-search-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
@@ -56,10 +60,12 @@ import { imageTools } from './image/tool.js';
 import { ttsTools } from './tts/tool.js';
 import { omcInfoTool } from './info-tools.js';
 import { mediaToolsFor } from './media/tool.js';
+import { musicTools } from './media/music.js';
 import { meetingsTools } from './meetings-tool.js';
 import { visionTools } from './vision/index.js';
-import { homeassistantTools } from './homeassistant-tools.js';
-import { voiceTools } from './voice-call-tools.js';
+// github_publish writes and has a group of its own; github_identity_status only reads and stays in the github group.
+const githubWriteTools = githubPublishTools.filter((tool) => tool.name === 'github_publish');
+const githubStatusTools = githubPublishTools.filter((tool) => tool.name !== 'github_publish');
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
  * Each group step adds one row, for example:
@@ -70,6 +76,7 @@ export function buildOptInTools(env = process.env) {
         ...(isToolGroupEnabled(TOOL_CATEGORIES.PATH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory([ocPathTool], TOOL_CATEGORIES.PATH)
             : []),
+        ...(groupOn(TOOL_CATEGORIES.CHANNELS, env) ? tagCategory(roomTools, TOOL_CATEGORIES.CHANNELS) : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.GEOIP, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory([ipLookupTool], TOOL_CATEGORIES.GEOIP)
             : []),
@@ -78,6 +85,12 @@ export function buildOptInTools(env = process.env) {
             : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
+            : []),
+        ...(isToolGroupEnabled(TOOL_CATEGORIES.EDIT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+            ? tagCategory(editTools, TOOL_CATEGORIES.EDIT)
+            : []),
+        ...(isToolGroupEnabled(TOOL_CATEGORIES.DEBUG, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+            ? tagCategory(debugTools, TOOL_CATEGORIES.DEBUG)
             : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.PATCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(patchTools, TOOL_CATEGORIES.PATCH)
@@ -108,18 +121,16 @@ export function buildOptInTools(env = process.env) {
             ? tagCategory(archiveTools, TOOL_CATEGORIES.ARCHIVE) : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(binaryTools, TOOL_CATEGORIES.BINARY) : []),
-        ...(isToolGroupEnabled(TOOL_CATEGORIES.EDIT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-            ? tagCategory(editTools, TOOL_CATEGORIES.EDIT)
-            : []),
-        ...(isToolGroupEnabled(TOOL_CATEGORIES.DEBUG, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-            ? tagCategory(debugTools, TOOL_CATEGORIES.DEBUG)
-            : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(worktreeSandboxTools, TOOL_CATEGORIES.SANDBOX) : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-            ? tagCategory(githubTools, TOOL_CATEGORIES.GITHUB)
+            ? tagCategory([...githubTools, ...githubStatusTools], TOOL_CATEGORIES.GITHUB)
+            : []),
+        // Writes are a group of their own, off unless named: enabling the read group does not ship merge, close or edit.
+        ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB_WRITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+            ? tagCategory(githubWriteTools, TOOL_CATEGORIES.GITHUB_WRITE)
             : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH_FILES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(sshFileTools, TOOL_CATEGORIES.SSH_FILES)
@@ -136,9 +147,10 @@ export function buildOptInTools(env = process.env) {
         ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(conflictTools, TOOL_CATEGORIES.CONFLICT)
             : []),
-        ...(isToolGroupEnabled(TOOL_CATEGORIES.CHANNELS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-            ? tagCategory(roomTools, TOOL_CATEGORIES.CHANNELS)
+        ...(groupOn(TOOL_CATEGORIES.HOMEASSISTANT, env)
+            ? tagCategory(homeassistantTools, TOOL_CATEGORIES.HOMEASSISTANT)
             : []),
+        ...(groupOn(TOOL_CATEGORIES.VOICE, env) ? tagCategory(voiceTools, TOOL_CATEGORIES.VOICE) : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.JQ, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(jqTools, TOOL_CATEGORIES.JQ) : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.IMAGE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
@@ -151,11 +163,11 @@ export function buildOptInTools(env = process.env) {
         ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
             : []),
+        ...(isToolGroupEnabled(TOOL_CATEGORIES.MUSIC, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+            ? tagCategory(musicTools, TOOL_CATEGORIES.MUSIC)
+            : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.MEDIA, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(mediaToolsFor(env), TOOL_CATEGORIES.MEDIA)
-            : []),
-        ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-            ? tagCategory(documentTools, TOOL_CATEGORIES.DOCUMENT)
             : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.CODE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(codeIndexTools, TOOL_CATEGORIES.CODE)
@@ -165,10 +177,10 @@ export function buildOptInTools(env = process.env) {
             : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.MEM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(memTools, TOOL_CATEGORIES.MEM) : []),
-        ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-            ? tagCategory(sandboxTools, TOOL_CATEGORIES.SANDBOX_RUN) : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.COMPRESS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? compressGroupTools(env) : []),
+        ...(isToolGroupEnabled(TOOL_CATEGORIES.SANDBOX_RUN, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+            ? tagCategory(sandboxTools, TOOL_CATEGORIES.SANDBOX_RUN) : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.INFO, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory([omcInfoTool], TOOL_CATEGORIES.INFO)
             : []),
@@ -177,8 +189,12 @@ export function buildOptInTools(env = process.env) {
             : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.SECRETS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(secretTools, TOOL_CATEGORIES.SECRETS) : []),
+        ...(groupOn(TOOL_CATEGORIES.A2A, env) ? tagCategory(a2aTools, TOOL_CATEGORIES.A2A) : []),
         // The media group is not named in OMC_ENABLE_TOOLS: its tool follows the media switch of the prompt hook.
         ...(env.OMC_MEDIA_UNDERSTANDING === '1' ? tagCategory([mediaFrameTool], TOOL_CATEGORIES.MEDIA) : []),
+        // media_read also sends the audio to the speech recognizer, so it needs the speech switch as well.
+        ...(env.OMC_MEDIA_UNDERSTANDING === '1' && env.OMC_MEDIA_VIDEO_SPEECH === '1'
+            ? tagCategory([mediaReadTool], TOOL_CATEGORIES.MEDIA) : []),
         ...(groupOn(TOOL_CATEGORIES.MEETINGS, env)
             ? tagCategory(meetingsTools, TOOL_CATEGORIES.MEETINGS)
             : []),
@@ -187,10 +203,18 @@ export function buildOptInTools(env = process.env) {
             : []),
         ...(isToolGroupEnabled(TOOL_CATEGORIES.WEB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
             ? tagCategory(buildWebSearchTools(env), TOOL_CATEGORIES.WEB) : []),
-        ...(groupOn(TOOL_CATEGORIES.HOMEASSISTANT, env)
-            ? tagCategory(homeassistantTools, TOOL_CATEGORIES.HOMEASSISTANT)
+    ];
+}
+/**
+ * Tools of the default-on groups (DEFAULT_ON_GROUPS): registered unless OMC_DISABLE_TOOLS names the group, with no
+ * OMC_ENABLE_TOOLS name needed. Kept apart from buildOptInTools, so buildOptInTools lists only the groups that are enabled by name.
+ * Full registries (buildAllTools, the SDK aggregate in tools/index.ts) add this list next to buildOptInTools.
+ */
+export function buildDefaultOnTools(env = process.env) {
+    return [
+        ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+            ? tagCategory(documentTools, TOOL_CATEGORIES.DOCUMENT)
             : []),
-        ...(groupOn(TOOL_CATEGORIES.VOICE, env) ? tagCategory(voiceTools, TOOL_CATEGORIES.VOICE) : []),
     ];
 }
 /**
@@ -211,9 +235,8 @@ export function buildCustomTools(env = process.env) {
         : [];
 }
 /**
- * Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1, the meetings group needs
- * OMC_MEETINGS=1, and the voice group the voice switch OMC_VOICE_CALL=1. The homeassistant group is also switched on by
- * OMC_HOMEASSISTANT=1.
+ * Named in OMC_ENABLE_TOOLS and not disabled. The acp group also needs the ACP switch OMC_ACP=1; the meetings group needs OMC_MEETINGS=1.
+ * The voice group needs the voice switch OMC_VOICE_CALL=1. The homeassistant group is also switched on by OMC_HOMEASSISTANT=1.
  */
 function groupOn(group, env = process.env) {
     const enableList = group === TOOL_CATEGORIES.HOMEASSISTANT && env.OMC_HOMEASSISTANT === '1'
@@ -233,9 +256,10 @@ function groupOn(group, env = process.env) {
 // by their hash. output_fetch keeps the output category, and it is left out when OMC_OUTPUT_INDEX=1 or the sandbox-run group
 // already registers it.
 function compressGroupTools(env) {
+    const compressTools = createCompressTools().filter((tool) => env.OMC_COMPRESS_STATS !== 'off' || tool.name !== 'ctx_stats');
     return [
-        ...tagCategory([ctxCompressTool, ...(env.OMC_COMPRESS_STATS === 'off' ? [] : [ctxStatsTool])], TOOL_CATEGORIES.COMPRESS),
-        ...(outputToolsEnabled(env) ? [] : tagCategory([outputFetchTool], TOOL_CATEGORIES.OUTPUT)),
+        ...tagCategory(compressTools, TOOL_CATEGORIES.COMPRESS),
+        ...(outputToolsEnabled(env) ? [] : tagCategory([outputFetchTool()], TOOL_CATEGORIES.OUTPUT)),
     ];
 }
 /**

@@ -5,7 +5,7 @@
  */
 import { spawn } from 'node:child_process';
 import { killProcessTree } from '../../platform/process-utils.js';
-import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { toolProjectRoot } from '../../lib/worktree-paths.js';
 export const RUN_TIMEOUT_MS = 30_000;
 // After a timeout, the run is answered this long later even when a process that left the group still holds the pipes open.
 const KILL_GRACE_MS = 2_000;
@@ -16,12 +16,16 @@ const INTERPRETERS = {
     node: { command: process.execPath, args: ['-'], codeInArgs: false },
     bash: { command: 'bash', args: ['-c'], codeInArgs: true },
 };
-/** Runs `code` in the project directory and resolves with its output, or rejects when the process cannot start. */
-export function runProgram(language, code) {
+/**
+ * Runs `code` in the project directory and resolves with its output, or rejects when the process cannot start. `extraEnv` is added
+ * to the environment of the child.
+ */
+export function runProgram(language, code, workingDirectory, extraEnv = {}) {
     const { command, args, codeInArgs } = INTERPRETERS[language];
     return new Promise((resolve, reject) => {
-        const cwd = validateWorkingDirectory();
-        const child = spawn(command, codeInArgs ? [...args, code] : args, { cwd, env: process.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+        const cwd = toolProjectRoot(workingDirectory);
+        const env = { ...process.env, ...extraEnv };
+        const child = spawn(command, codeInArgs ? [...args, code] : args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
         const out = [];
         const err = [];
         let outSize = 0;

@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { loadAllSkills } from '../../hooks/learner/loader.js';
+import { projectSkillsDisabledBySecurity } from '../../hooks/learner/constants.js';
 import { listSessionArtifacts } from '../session-artifacts.js';
 import { askTunerModel, describeRefusal } from './model.js';
 import { DAY_MS, isTunerOn, readTunerState, tunerProjectRoot, writeTunerState } from './state.js';
@@ -216,7 +217,12 @@ export async function revertSkill({ directory, name }: { directory: string; name
   const projectRoot = tunerProjectRoot(directory);
   if (!SAFE_SKILL_NAME.test(name)) throw new Error(`not a skill name: ${name}`);
   const skill = loadAllSkills(projectRoot, { scope: 'project' }).find((candidate) => candidate.metadata.name === name);
-  if (!skill) throw new Error(`no skill named ${name}`);
+  if (!skill) {
+    const blocked = projectSkillsDisabledBySecurity(projectRoot)
+      ? ' (project skills are blocked by security.disableProjectSkills or OMC_SECURITY=strict)'
+      : '';
+    throw new Error(`no skill named ${name}${blocked}`);
+  }
   const dir = backupDirOf(projectRoot, name);
   const backups = existsSync(dir) ? readdirSync(dir).filter((file) => file.endsWith('.md')).sort() : [];
   if (backups.length === 0) throw new Error(`no backup of skill ${name}`);

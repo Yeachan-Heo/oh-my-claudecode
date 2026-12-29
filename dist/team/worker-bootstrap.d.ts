@@ -24,6 +24,11 @@ export interface WorkerBootstrapParams {
      * the workflow then publishes the worker branch as a pull request before the task transition.
      */
     prFlowBaseBranch?: string;
+    /**
+     * The worker runs as a read role (isReadOnlyTeamWorker). writeWorkerOverlay then creates the worker's protocol files before
+     * the launch, and the overlay tells the worker to change them with Edit at absolute paths, with no mkdir or touch.
+     */
+    readOnlyRole?: boolean;
 }
 export declare function generateTriggerMessage(teamName: string, workerName: string, teamStateRoot?: string): string;
 export declare function generatePromptModeStartupPrompt(teamName: string, workerName: string, teamStateRoot?: string, cliOutputContract?: string): string;
@@ -79,3 +84,10 @@ export declare function ensureWorkerStateDir(teamName: string, workerName: strin
  * This is separate from the project AGENTS.md — it will be passed to the worker via inbox.
  */
 export declare function writeWorkerOverlay(params: WorkerBootstrapParams): Promise<string>;
+/**
+ * Creates the protocol files of a read-role worker before its launch: the ready sentinel, and the files it changes with Edit
+ * (status, heartbeat, shutdown ack). An existing file keeps its content. Each placeholder reads as no state: the heartbeat {}
+ * has no last_turn_at, so teamReadWorkerHeartbeat and the nudge hook take it as a missing file; the status is the unknown state;
+ * an ack that is neither accept nor reject reads as no ack (readShutdownAck).
+ */
+export declare function ensureReadOnlyWorkerFiles(teamName: string, workerName: string, cwd: string): Promise<void>;

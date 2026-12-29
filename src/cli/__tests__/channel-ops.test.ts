@@ -7,12 +7,24 @@ import { ingressQueuePath } from '../../notifications/channel-state.js';
 import { openIngressQueue } from '../../notifications/ingress-queue.js';
 
 // The status command reads the daemon and the probes; both are stubbed so the tests need no daemon and no network.
-const status = vi.hoisted(() => ({ daemon: null as unknown, probes: {} as Record<string, unknown> }));
+const status = vi.hoisted(() => ({
+  daemon: null as unknown,
+  probes: {} as Record<string, unknown>,
+  // Telegram and Discord are configured; the tokens are fake and nothing is sent.
+  config: {
+    pollIntervalMs: 3000,
+    telegramBotToken: 't',
+    telegramChatId: 'c',
+    discordBotToken: 'd',
+    discordChannelId: 'c',
+    authorizedDiscordUserIds: ['u'],
+  } as Record<string, unknown> | null,
+}));
 
 vi.mock('../../notifications/reply-listener.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../notifications/reply-listener.js')>()),
   getReplyListenerStatus: () => ({ success: true, message: '', state: status.daemon }),
-  buildDaemonConfig: async () => ({ pollIntervalMs: 3000 }),
+  buildDaemonConfig: async () => status.config,
 }));
 
 vi.mock('../../notifications/channel-probe.js', async (importOriginal) => ({
@@ -153,6 +165,60 @@ describe('omc channel status', () => {
       liveness: null,
     });
     expect(process.exitCode ?? 0).toBe(0);
+  });
+
+  it('is not partial when the only startup failure is of a platform that is not configured', async () => {
+    status.config = { pollIntervalMs: 3000 };
+    status.daemon = {
+      isRunning: false,
+      pid: null,
+      lastPollAt: null,
+      messagesInjected: 0,
+      errors: 0,
+      lastError: null,
+      startupFailures: [{ platform: 'discord', reason: 'HTTP 401' }],
+    };
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await channelCommand().parseAsync(['status', '--json'], { from: 'user' });
+
+    expect(JSON.parse(String(log.mock.calls[0][0]))).toMatchObject({ startupVerdict: 'unconfigured', partial: false });
+  });
+
+  it('is not partial when every configured platform failed at startup', async () => {
+    status.config = { pollIntervalMs: 3000, discordBotToken: 'd', discordChannelId: 'c', authorizedDiscordUserIds: ['u'] };
+    status.daemon = {
+      isRunning: false,
+      pid: null,
+      lastPollAt: null,
+      messagesInjected: 0,
+      errors: 0,
+      lastError: null,
+      startupFailures: [{ platform: 'discord', reason: 'HTTP 401' }],
+    };
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await channelCommand().parseAsync(['status', '--json'], { from: 'user' });
+
+    expect(JSON.parse(String(log.mock.calls[0][0]))).toMatchObject({ startupVerdict: 'all-failed', partial: false });
+  });
+
+  it('prints the refusals in text mode when every configured platform failed', async () => {
+    status.config = { pollIntervalMs: 3000, discordBotToken: 'd', discordChannelId: 'c', authorizedDiscordUserIds: ['u'] };
+    status.daemon = {
+      isRunning: false,
+      pid: null,
+      lastPollAt: null,
+      messagesInjected: 0,
+      errors: 0,
+      lastError: null,
+      startupFailures: [{ platform: 'discord', reason: 'HTTP 401' }],
+    };
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await channelCommand().parseAsync(['status'], { from: 'user' });
+
+    expect(log).toHaveBeenCalledWith('all-failed: discord refused at startup');
   });
 
   it('exits with 1 when the probe refuses a platform token', async () => {

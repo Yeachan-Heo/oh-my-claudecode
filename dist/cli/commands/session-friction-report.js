@@ -56,7 +56,7 @@ export function formatSessionFrictionReport(report, matchingSessions = report.se
         if (session.projectPath)
             lines.push(`   Project: ${session.projectPath}`);
         lines.push(`   Size/turns: ${formatBytes(session.transcriptBytes)}, ${session.userTurns} user turns, ${session.assistantTurns} assistant turns`);
-        lines.push(`   Tools/errors: ${session.toolCalls + session.replayToolCalls} tool events, ${session.errorResults + session.replayAgentsFailed} error/failure markers`);
+        lines.push(`   Tools/errors: ${Math.max(session.toolCalls, session.replayToolCalls)} tool events, ${session.errorResults + session.replayAgentsFailed} error/failure markers`);
         lines.push(`   Context estimate: ${context}; largest message: ${formatBytes(session.largestMessageBytes)}`);
         if (session.hygiene)
             lines.push(...formatHygiene(session.hygiene));

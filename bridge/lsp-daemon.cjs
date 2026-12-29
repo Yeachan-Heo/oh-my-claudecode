@@ -51,6 +51,13 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   mod
 ));
 
+// scripts/lib/regular-file.mjs
+var init_regular_file = __esm({
+  "scripts/lib/regular-file.mjs"() {
+    "use strict";
+  }
+});
+
 // node_modules/zod/v3/helpers/util.js
 var util, objectUtil, ZodParsedType, getParsedType;
 var init_util = __esm({
@@ -476,15 +483,15 @@ var init_parseUtil = __esm({
           message: issueData.message
         };
       }
-      let errorMessage2 = "";
+      let errorMessage3 = "";
       const maps = errorMaps.filter((m) => !!m).slice().reverse();
       for (const map of maps) {
-        errorMessage2 = map(fullIssue, { data, defaultError: errorMessage2 }).message;
+        errorMessage3 = map(fullIssue, { data, defaultError: errorMessage3 }).message;
       }
       return {
         ...issueData,
         path: fullPath,
-        message: errorMessage2
+        message: errorMessage3
       };
     };
     EMPTY_PATH = [];
@@ -4221,7 +4228,22 @@ function writeAllSync(fd, content, label, position = null) {
     throw new Error(`${label} size verification failed`);
   }
 }
-function verifyPrivateTempFile(fd, tempPath, label, operations) {
+function privateModeEnforced(fd) {
+  if (process.platform === "win32") return true;
+  const before = Number(fsSync.fstatSync(fd).mode) & 511;
+  if (before === 384) return true;
+  try {
+    fsSync.fchmodSync(fd, 384);
+  } catch (error) {
+    if (MODE_UNSUPPORTED_CODES.has(error.code ?? "")) return false;
+    throw error;
+  }
+  const after = Number(fsSync.fstatSync(fd).mode) & 511;
+  if (after === before) return false;
+  fsSync.fchmodSync(fd, before);
+  return true;
+}
+function verifyPrivateTempFile(fd, tempPath, label, operations, modeEnforced = true) {
   const fdStats = descriptorStats(fd, operations);
   let pathStats;
   try {
@@ -4230,7 +4252,7 @@ function verifyPrivateTempFile(fd, tempPath, label, operations) {
     throw new Error(`${label} temporary file was replaced before rename`);
   }
   const isWindows = process.platform === "win32";
-  const isPrivateRegularSingleLink = (stats) => stats.isFile() && (isWindows ? Number(stats.nlink) <= 1 : Number(stats.nlink) === 1) && (isWindows || (Number(stats.mode) & 511) === 384);
+  const isPrivateRegularSingleLink = (stats) => stats.isFile() && (isWindows ? Number(stats.nlink) <= 1 : Number(stats.nlink) === 1) && (isWindows || !modeEnforced || (Number(stats.mode) & 511) === 384);
   if (!isPrivateRegularSingleLink(fdStats) || !isPrivateRegularSingleLink(pathStats)) {
     throw new Error(
       `${label} temporary file must be a private regular single-link file`
@@ -4362,10 +4384,11 @@ function atomicWriteBatchSync(writes, hooks) {
     for (const write of pending) {
       const fd = fsSync.openSync(write.tempPath, "wx", 384);
       write.fd = fd;
+      const modeEnforced = privateModeEnforced(fd);
       try {
         writeAllSync(fd, write.content, "atomic batch write");
         fsSync.fsyncSync(fd);
-        verifyPrivateTempFile(fd, write.tempPath, "atomic batch write");
+        verifyPrivateTempFile(fd, write.tempPath, "atomic batch write", void 0, modeEnforced);
       } catch (error) {
         fsSync.closeSync(fd);
         write.fd = null;
@@ -4431,22 +4454,16 @@ function atomicWriteBatchSync(writes, hooks) {
     }
   }
 }
-var fsSync, path, crypto, ATOMIC_BATCH_MAX_WRITES, ATOMIC_BATCH_MAX_CONTENT_BYTES;
+var fsSync, path, crypto, MODE_UNSUPPORTED_CODES, ATOMIC_BATCH_MAX_WRITES, ATOMIC_BATCH_MAX_CONTENT_BYTES;
 var init_atomic_write = __esm({
   "src/lib/atomic-write.ts"() {
     "use strict";
     fsSync = __toESM(require("fs"), 1);
     path = __toESM(require("path"), 1);
     crypto = __toESM(require("crypto"), 1);
+    MODE_UNSUPPORTED_CODES = /* @__PURE__ */ new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL"]);
     ATOMIC_BATCH_MAX_WRITES = 64;
     ATOMIC_BATCH_MAX_CONTENT_BYTES = 1024 * 1024;
-  }
-});
-
-// scripts/lib/regular-file.mjs
-var init_regular_file = __esm({
-  "scripts/lib/regular-file.mjs"() {
-    "use strict";
   }
 });
 
@@ -4482,7 +4499,7 @@ function canonicalRootAliases(root) {
   } catch {
   }
   try {
-    const real = (0, import_fs7.realpathSync)(root);
+    const real = (0, import_fs8.realpathSync)(root);
     aliases.add(real);
     aliases.add((0, import_url4.pathToFileURL)(real).href);
   } catch {
@@ -4509,12 +4526,12 @@ function redactErrorStack(stack, providedRoot, trustedRoot) {
   const [header, ...frames] = lines;
   return [header, ...frames.map((frame) => redactCanonicalRoots(frame, providedRoot, trustedRoot))].join(newline);
 }
-var import_node_async_hooks, import_fs7, import_path8, import_url4, canonicalWorkingDirectoryRoots, worktreePathRenderScope, projectIdentifierOperationScope, ForeignWorkingDirectoryError;
+var import_node_async_hooks, import_fs8, import_path8, import_url4, canonicalWorkingDirectoryRoots, worktreePathRenderScope, projectIdentifierOperationScope, ForeignWorkingDirectoryError;
 var init_worktree_paths = __esm({
   "src/lib/worktree-paths.ts"() {
     "use strict";
     import_node_async_hooks = require("node:async_hooks");
-    import_fs7 = require("fs");
+    import_fs8 = require("fs");
     import_path8 = require("path");
     import_url4 = require("url");
     init_regular_file();
@@ -4922,15 +4939,28 @@ function getRuntimeDir() {
   } else if (platform === "linux") {
     return perUserRuntimeDir("/tmp");
   } else if (platform === "win32") {
-    const localAppData = process.env.LOCALAPPDATA || path3.join(os.homedir(), "AppData", "Local");
-    return path3.join(localAppData, "omc", "runtime");
+    return path3.join(os.tmpdir(), "omc", "runtime");
   }
   return perUserRuntimeDir(os.tmpdir());
 }
 function perUserRuntimeDir(base) {
   const uid = process.getuid?.();
   const user = uid !== void 0 ? String(uid) : os.userInfo().username.replace(/[^A-Za-z0-9_.-]/g, "_");
-  return path3.join(base, `omc-${user}`, "runtime");
+  const userRoot = path3.join(base, `omc-${user}`);
+  ensurePrivateDir(userRoot);
+  const dir = path3.join(userRoot, "runtime");
+  ensurePrivateDir(dir);
+  return dir;
+}
+function ensurePrivateDir(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 448 });
+  const entry = fs.lstatSync(dir);
+  if (entry.isDirectory() && entry.uid === process.getuid?.()) {
+    fs.chmodSync(dir, 448);
+  }
+  if (!isSecureRuntimeDir(dir)) {
+    throw new Error(`${dir} is not a private directory owned by this user`);
+  }
 }
 function shortenSessionId(sessionId) {
   return crypto2.createHash("sha256").update(sessionId).digest("hex").slice(0, SHORT_SESSION_ID_LENGTH);
@@ -5076,14 +5106,14 @@ async function getProcessStartTimeLinux(pid, deadlineAt) {
     return void 0;
   }
 }
-var import_child_process5, import_util4, fsPromises, execFileAsync;
+var import_child_process6, import_util4, fsPromises, execFileAsync;
 var init_process_utils = __esm({
   "src/platform/process-utils.ts"() {
     "use strict";
-    import_child_process5 = require("child_process");
+    import_child_process6 = require("child_process");
     import_util4 = require("util");
     fsPromises = __toESM(require("fs/promises"), 1);
-    execFileAsync = (0, import_util4.promisify)(import_child_process5.execFile);
+    execFileAsync = (0, import_util4.promisify)(import_child_process6.execFile);
   }
 });
 
@@ -5260,7 +5290,7 @@ async function canBreakLock(lockInfo) {
 function sleep(ms) {
   return new Promise((resolve11) => setTimeout(resolve11, ms));
 }
-var fs2, fsSync2, path4, os2, crypto3, import_child_process6, import_util5, execFileAsync2, STALE_LOCK_AGE_MS, DEFAULT_ACQUIRE_TIMEOUT_MS, LOCK_RETRY_INTERVAL_MS, REMOTE_LOCK_STALE_AGE_MS, LockTimeoutError, LockError, SessionLock;
+var fs2, fsSync2, path4, os2, crypto3, import_child_process7, import_util5, execFileAsync2, STALE_LOCK_AGE_MS, DEFAULT_ACQUIRE_TIMEOUT_MS, LOCK_RETRY_INTERVAL_MS, REMOTE_LOCK_STALE_AGE_MS, LockTimeoutError, LockError, SessionLock;
 var init_session_lock = __esm({
   "src/tools/python-repl/session-lock.ts"() {
     "use strict";
@@ -5269,12 +5299,12 @@ var init_session_lock = __esm({
     path4 = __toESM(require("path"), 1);
     os2 = __toESM(require("os"), 1);
     crypto3 = __toESM(require("crypto"), 1);
-    import_child_process6 = require("child_process");
+    import_child_process7 = require("child_process");
     import_util5 = require("util");
     init_atomic_write();
     init_paths();
     init_platform();
-    execFileAsync2 = (0, import_util5.promisify)(import_child_process6.execFile);
+    execFileAsync2 = (0, import_util5.promisify)(import_child_process7.execFile);
     STALE_LOCK_AGE_MS = 6e4;
     DEFAULT_ACQUIRE_TIMEOUT_MS = 3e4;
     LOCK_RETRY_INTERVAL_MS = 100;
@@ -5310,15 +5340,17 @@ var init_session_lock = __esm({
        * Blocks until lock is acquired or timeout is reached.
        *
        * @param timeout - Maximum time to wait in milliseconds
+       * @param signal - Ends the wait early; the lock is then not held and the call throws LockError
        * @throws LockTimeoutError if lock cannot be acquired within timeout
        */
-      async acquire(timeout = DEFAULT_ACQUIRE_TIMEOUT_MS) {
+      async acquire(timeout = DEFAULT_ACQUIRE_TIMEOUT_MS, signal) {
         if (this.held) {
           throw new LockError("Lock already held by this instance");
         }
         const startTime = Date.now();
         let lastHolder;
         while (Date.now() - startTime < timeout) {
+          if (signal?.aborted) throw new LockError("Lock wait cancelled");
           const result = await this.tryAcquire();
           if (result.acquired) {
             return;
@@ -5457,35 +5489,43 @@ var init_session_lock = __esm({
 });
 
 // src/graph/runtime/native-contained-fs.ts
-function getNativeContainedFs() {
-  if (loaded) return loaded;
-  let directory = (0, import_node_path.dirname)((0, import_node_url2.fileURLToPath)(importMetaUrl));
+function findPackageDir() {
+  let directory = (0, import_node_path3.dirname)((0, import_node_url2.fileURLToPath)(importMetaUrl));
   for (; ; ) {
-    const manifest = (0, import_node_path.join)(directory, "package.json");
-    if ((0, import_node_fs.existsSync)(manifest)) {
-      const metadata = JSON.parse((0, import_node_fs.readFileSync)(manifest, "utf8"));
-      if (metadata.name === "oh-my-claude-sisyphus") {
-        const binary = (0, import_node_path.join)(directory, "native", `contained-fs-${process.platform}-${process.arch}.node`);
-        try {
-          loaded = (0, import_node_module.createRequire)(importMetaUrl)(binary);
-          return loaded;
-        } catch (cause) {
-          throw new Error(`The contained filesystem backend is unavailable at ${binary}. Build it with node scripts/build-contained-fs.mjs (from the installed package directory) before running graph or team commands.`, { cause });
-        }
-      }
+    const manifest = (0, import_node_path3.join)(directory, "package.json");
+    if ((0, import_node_fs2.existsSync)(manifest)) {
+      const metadata = JSON.parse((0, import_node_fs2.readFileSync)(manifest, "utf8"));
+      if (metadata.name === "oh-my-claude-sisyphus") return directory;
     }
-    const parent = (0, import_node_path.dirname)(directory);
-    if (parent === directory) throw new Error("Cannot locate the OMC package for the contained filesystem backend");
+    const parent = (0, import_node_path3.dirname)(directory);
+    if (parent === directory) return null;
     directory = parent;
   }
 }
-var import_node_fs, import_node_module, import_node_path, import_node_url2, loaded;
+function containedFsRepairCommand() {
+  const packageDir = findPackageDir();
+  const script = packageDir ? (0, import_node_path3.join)(packageDir, "scripts", "postinstall-contained-fs.mjs") : (0, import_node_path3.join)("scripts", "postinstall-contained-fs.mjs");
+  return `node "${script}" --repair`;
+}
+function getNativeContainedFs() {
+  if (loaded) return loaded;
+  const packageDir = findPackageDir();
+  if (!packageDir) throw new Error("Cannot locate the OMC package for the contained filesystem backend");
+  const binary = (0, import_node_path3.join)(packageDir, "native", `contained-fs-${process.platform}-${process.arch}.node`);
+  try {
+    loaded = (0, import_node_module.createRequire)(importMetaUrl)(binary);
+    return loaded;
+  } catch (cause) {
+    throw new Error(`The contained filesystem backend is unavailable at ${binary}. Repair it with ${containedFsRepairCommand()} before running graph or team commands.`, { cause });
+  }
+}
+var import_node_fs2, import_node_module, import_node_path3, import_node_url2, loaded;
 var init_native_contained_fs = __esm({
   "src/graph/runtime/native-contained-fs.ts"() {
     "use strict";
-    import_node_fs = require("node:fs");
+    import_node_fs2 = require("node:fs");
     import_node_module = require("node:module");
-    import_node_path = require("node:path");
+    import_node_path3 = require("node:path");
     import_node_url2 = require("node:url");
   }
 });
@@ -5507,7 +5547,7 @@ function darwinProcessStartFromKinfo(raw, nowSeconds = Math.floor(Date.now() / 1
   return `${seconds}:${micros}`;
 }
 function processStartIdentityForPlatform(pid, platform = process.platform, exec = import_node_child_process.execFileSync, timeoutMs) {
-  return probeProcessStartIdentityForPlatform(pid, platform, exec, import_fs9.readFileSync, false, timeoutMs).identity;
+  return probeProcessStartIdentityForPlatform(pid, platform, exec, import_fs10.readFileSync, false, timeoutMs).identity;
 }
 function darwinProcessStartIdentityFromNative(pid) {
   try {
@@ -5609,11 +5649,11 @@ function isProcessIdentityDead(record, timeoutMs) {
   const observed = currentProcessStartIdentity(record.pid, timeoutMs);
   return isValidProcessStartIdentity(observed) && !processStartIdentitiesMayMatch(record.process_started_at, observed);
 }
-var import_fs9, import_node_child_process;
+var import_fs10, import_node_child_process;
 var init_team_owner_epoch = __esm({
   "src/team/team-owner-epoch.ts"() {
     "use strict";
-    import_fs9 = require("fs");
+    import_fs10 = require("fs");
     import_node_child_process = require("node:child_process");
     init_native_contained_fs();
     init_state_paths();
@@ -5623,7 +5663,7 @@ var init_team_owner_epoch = __esm({
 // src/team/process-identity-lock.ts
 function readLock(path7) {
   try {
-    const record = JSON.parse((0, import_node_fs2.readFileSync)(path7, "utf8"));
+    const record = JSON.parse((0, import_node_fs3.readFileSync)(path7, "utf8"));
     return record.schema_version === 1 && Number.isSafeInteger(record.pid) && record.pid > 0 && isValidProcessStartIdentity(record.process_started_at) && typeof record.nonce === "string" && record.nonce.length > 0 ? record : null;
   } catch {
     return null;
@@ -5631,18 +5671,18 @@ function readLock(path7) {
 }
 async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4, probeTimeoutMs) {
   const reclaimPath = `${lockPath}.reclaim`;
-  (0, import_node_fs2.mkdirSync)((0, import_node_path2.dirname)(lockPath), { recursive: true, mode: 448 });
+  (0, import_node_fs3.mkdirSync)((0, import_node_path4.dirname)(lockPath), { recursive: true, mode: 448 });
   const processStartedAt = currentProcessStartIdentity(process.pid, probeTimeoutMs);
   if (!processStartedAt) throw new Error("process_start_identity_unavailable");
   const owner = {
     schema_version: 1,
     pid: process.pid,
     process_started_at: processStartedAt,
-    nonce: (0, import_node_crypto.randomUUID)(),
+    nonce: (0, import_node_crypto2.randomUUID)(),
     created_at: (/* @__PURE__ */ new Date()).toISOString()
   };
   const tempPath = `${lockPath}.${owner.nonce}.tmp`;
-  (0, import_node_fs2.writeFileSync)(tempPath, JSON.stringify(owner), { encoding: "utf8", mode: 384, flush: true });
+  (0, import_node_fs3.writeFileSync)(tempPath, JSON.stringify(owner), { encoding: "utf8", mode: 384, flush: true });
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
   try {
@@ -5651,7 +5691,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4, probeT
       if (reclaimer) {
         if (isProcessIdentityDead(reclaimer, probeTimeoutMs)) {
           try {
-            (0, import_node_fs2.unlinkSync)(reclaimPath);
+            (0, import_node_fs3.unlinkSync)(reclaimPath);
           } catch {
           }
           continue;
@@ -5661,19 +5701,19 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4, probeT
         continue;
       }
       try {
-        (0, import_node_fs2.linkSync)(tempPath, lockPath);
+        (0, import_node_fs3.linkSync)(tempPath, lockPath);
         acquired = true;
       } catch (error) {
         if (error.code !== "EEXIST") throw error;
         const existing = readLock(lockPath);
         if (existing && isProcessIdentityDead(existing, probeTimeoutMs)) {
           try {
-            (0, import_node_fs2.linkSync)(tempPath, reclaimPath);
+            (0, import_node_fs3.linkSync)(tempPath, reclaimPath);
             try {
               const current = readLock(lockPath);
-              if (current?.nonce === existing.nonce && isProcessIdentityDead(current, probeTimeoutMs)) (0, import_node_fs2.unlinkSync)(lockPath);
+              if (current?.nonce === existing.nonce && isProcessIdentityDead(current, probeTimeoutMs)) (0, import_node_fs3.unlinkSync)(lockPath);
             } finally {
-              if (readLock(reclaimPath)?.nonce === owner.nonce) (0, import_node_fs2.unlinkSync)(reclaimPath);
+              if (readLock(reclaimPath)?.nonce === owner.nonce) (0, import_node_fs3.unlinkSync)(reclaimPath);
             }
             continue;
           } catch (reclaimError) {
@@ -5687,30 +5727,30 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4, probeT
     return await fn();
   } finally {
     try {
-      (0, import_node_fs2.unlinkSync)(tempPath);
+      (0, import_node_fs3.unlinkSync)(tempPath);
     } catch {
     }
     if (acquired && readLock(lockPath)?.nonce === owner.nonce) {
       try {
-        (0, import_node_fs2.unlinkSync)(lockPath);
+        (0, import_node_fs3.unlinkSync)(lockPath);
       } catch {
       }
     }
     if (readLock(reclaimPath)?.nonce === owner.nonce) {
       try {
-        (0, import_node_fs2.unlinkSync)(reclaimPath);
+        (0, import_node_fs3.unlinkSync)(reclaimPath);
       } catch {
       }
     }
   }
 }
-var import_node_fs2, import_node_path2, import_node_crypto;
+var import_node_fs3, import_node_path4, import_node_crypto2;
 var init_process_identity_lock = __esm({
   "src/team/process-identity-lock.ts"() {
     "use strict";
-    import_node_fs2 = require("node:fs");
-    import_node_path2 = require("node:path");
-    import_node_crypto = require("node:crypto");
+    import_node_fs3 = require("node:fs");
+    import_node_path4 = require("node:path");
+    import_node_crypto2 = require("node:crypto");
     init_team_owner_epoch();
   }
 });
@@ -5724,7 +5764,7 @@ async function waitForPendingShutdowns(socketPath) {
     await Promise.allSettled([...pending]);
   }
 }
-function errorMessage(error) {
+function errorMessage2(error) {
   try {
     const message = error instanceof Error ? error.message : error;
     return typeof message === "string" ? message : String(message);
@@ -5930,7 +5970,7 @@ function encodeCallReply(id, outcome) {
     }
     return line + "\n";
   } catch (error) {
-    return encodeErrorReply(id, `LSP tool result cannot be encoded: ${errorMessage(error)}`);
+    return encodeErrorReply(id, `LSP tool result cannot be encoded: ${errorMessage2(error)}`);
   }
 }
 async function startLspDaemonServer(options) {
@@ -6003,7 +6043,7 @@ async function startLspDaemonServer(options) {
       inFlight.set(request.id, token);
       Promise.resolve().then(() => tool.handler(request.args, request.context)).then(
         (result) => finish(request.id, token, { result }),
-        (error) => finish(request.id, token, { error: errorMessage(error) })
+        (error) => finish(request.id, token, { error: errorMessage2(error) })
       );
     };
     socket.on("data", (chunk) => {
@@ -6162,7 +6202,7 @@ async function startLspDaemonServer(options) {
     return closePromise;
   };
   const stop = () => {
-    close().catch((error) => console.error(`LSP daemon stop failed: ${errorMessage(error)}`));
+    close().catch((error) => console.error(`LSP daemon stop failed: ${errorMessage2(error)}`));
   };
   scheduleIdle();
   return { leaseCount: () => leases.size, close };
@@ -6240,7 +6280,7 @@ function assertSocketOwner(socketPath, stat = (target) => fs4.lstatSync(target))
     throw new Error(`LSP daemon socket ${socketPath} belongs to uid ${owner}, not ${uid}; refusing to connect`);
   }
 }
-function ensurePrivateDir(dir) {
+function ensurePrivateDir2(dir) {
   fs4.mkdirSync(dir, { recursive: true, mode: 448 });
   if (process.platform === "win32") return;
   const stat = fs4.lstatSync(dir);
@@ -6325,7 +6365,7 @@ async function attachOrStart(options) {
     const raced = await attachRunning();
     if (raced) return raced;
     await removeStaleDaemon(paths, pipe);
-    ensurePrivateDir(paths.dir);
+    ensurePrivateDir2(paths.dir);
     const endpoint = nextPipeName ? nextPipeName() : paths.socketPath;
     (options.spawnDaemon ?? ((started) => spawnDetachedDaemon(options.entryPath, started, paths.pidPath)))(endpoint);
     return await waitForDaemon(endpoint, paths.pidPath, checkSocketOwner, pipe);
@@ -6472,8 +6512,8 @@ function hardenWindowsExeSearch() {
 
 // src/tools/lsp/client.ts
 var import_async_hooks = require("async_hooks");
-var import_child_process3 = require("child_process");
-var import_fs3 = require("fs");
+var import_child_process4 = require("child_process");
+var import_fs4 = require("fs");
 var import_path4 = require("path");
 var import_url2 = require("url");
 
@@ -7155,6 +7195,245 @@ async function getAllServers() {
   }));
 }
 
+// scripts/lib/owned-processes.mjs
+var import_node_crypto = require("node:crypto");
+var import_node_fs = require("node:fs");
+var import_node_path2 = require("node:path");
+
+// scripts/lib/global-state-root.mjs
+var import_node_os = require("node:os");
+var import_node_path = require("node:path");
+function userHomeDir() {
+  if (process.platform === "win32") {
+    return process.env.USERPROFILE || process.env.HOME || (0, import_node_os.homedir)();
+  }
+  return process.env.HOME || (0, import_node_os.homedir)();
+}
+function stateDir() {
+  if (process.platform === "win32") {
+    return process.env.LOCALAPPDATA || (0, import_node_path.join)((0, import_node_os.homedir)(), "AppData", "Local");
+  }
+  return process.env.XDG_STATE_HOME || (0, import_node_path.join)((0, import_node_os.homedir)(), ".local", "state");
+}
+function getGlobalOmcStateRoot() {
+  const explicitRoot = process.env.OMC_HOME?.trim();
+  if (explicitRoot) {
+    return (0, import_node_path.join)(explicitRoot, "state");
+  }
+  if (process.platform !== "win32" && process.platform !== "darwin") {
+    return (0, import_node_path.join)(stateDir(), "omc");
+  }
+  return (0, import_node_path.join)(userHomeDir(), ".omc", "state");
+}
+function getGlobalOmcStatePath(...segments) {
+  return (0, import_node_path.join)(getGlobalOmcStateRoot(), ...segments);
+}
+
+// scripts/lib/state-lock.mjs
+var import_fs3 = require("fs");
+var import_child_process3 = require("child_process");
+init_regular_file();
+var import_module = require("module");
+var require2 = (0, import_module.createRequire)(importMetaUrl);
+var SQLITE_NATIVE_BINDING = "better_sqlite3.node";
+var SQLITE_NATIVE_BINDING_REMEDIATION = "Run `npm rebuild better-sqlite3` in the OMC plugin directory, then restart Claude Code.";
+var Database = null;
+var sqliteBindingLoadError = null;
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+function nativeBindingDiagnostic(detail) {
+  const normalizedDetail = detail?.split(/\r?\n/, 1)[0].replace(/\s+/g, " ").trim().slice(0, 240);
+  const suffix = normalizedDetail ? ` Loader error: ${normalizedDetail}` : "";
+  return `better-sqlite3 native binding (${SQLITE_NATIVE_BINDING}) is unavailable. State mutation is using the file-lock fallback. ${SQLITE_NATIVE_BINDING_REMEDIATION}${suffix}`;
+}
+try {
+  const loaded2 = require2("better-sqlite3");
+  const candidate = typeof loaded2 === "function" ? loaded2 : loaded2?.default;
+  if (typeof candidate !== "function") throw new Error("better-sqlite3 did not export a Database constructor");
+  Database = candidate;
+} catch (error) {
+  sqliteBindingLoadError = nativeBindingDiagnostic(errorMessage(error));
+}
+function processStartIdentity(pid, timeoutMs = 3e3) {
+  if (process.env.NODE_ENV === "test" && process.env.OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID === String(pid)) return null;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (process.platform === "linux") {
+    try {
+      const stat = (0, import_fs3.readFileSync)(`/proc/${pid}/stat`, "utf8");
+      const end = stat.lastIndexOf(")");
+      const fields = end < 0 ? [] : stat.slice(end + 2).trim().split(/\s+/);
+      return fields[19] && /^\d+$/.test(fields[19]) ? fields[19] : null;
+    } catch (error) {
+      return error?.code === "ENOENT" ? "absent" : null;
+    }
+  }
+  if (process.platform === "darwin") {
+    if (timeoutMs <= 0) return null;
+    try {
+      const result = (0, import_child_process3.spawnSync)("ps", ["-p", String(pid), "-o", "lstart="], {
+        encoding: "utf8",
+        timeout: Math.max(1, Math.min(2e3, Math.floor(timeoutMs))),
+        env: { ...process.env, LC_ALL: "C" }
+      });
+      if (result.status === 0 && result.stdout) {
+        const time = new Date(result.stdout.trim()).getTime();
+        if (!Number.isNaN(time)) return String(time);
+      }
+    } catch {
+    }
+  }
+  if (process.platform === "win32") {
+    if (timeoutMs <= 0) return null;
+    try {
+      const result = (0, import_child_process3.spawnSync)("powershell", [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `$p = Get-Process -Id ${pid} -ErrorAction Stop; if ($p -and $p.StartTime) { $p.StartTime.ToUniversalTime().Ticks }`
+      ], { encoding: "utf8", timeout: Math.max(1, Math.min(3e3, Math.floor(timeoutMs))), windowsHide: true });
+      const ticks = result.status === 0 ? result.stdout.trim().match(/^\d+$/)?.[0] : null;
+      if (ticks) return `ticks:${ticks}`;
+    } catch {
+    }
+  }
+  try {
+    process.kill(pid, 0);
+    return null;
+  } catch (error) {
+    return error?.code === "ESRCH" ? "absent" : null;
+  }
+}
+
+// scripts/lib/owned-processes.mjs
+var REGISTRY_DIR = "processes";
+var RECORD_VERSION = 1;
+var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+var ownStartCache = null;
+function ownProcessStart() {
+  if (ownStartCache === null) {
+    const start = processStartIdentity(process.pid);
+    if (typeof start === "string" && start !== "absent") ownStartCache = start;
+    return start;
+  }
+  return ownStartCache;
+}
+function isPid(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+function isStartOrNull(value) {
+  return value === null || typeof value === "string" && value !== "";
+}
+function readRecord(path7) {
+  let value;
+  try {
+    value = JSON.parse((0, import_node_fs.readFileSync)(path7, "utf8"));
+  } catch {
+    return null;
+  }
+  if (value?.version !== RECORD_VERSION || !isPid(value.pid) || value.pid === 1 || !isPid(value.parentPid) || !isStartOrNull(value.processStart) || !isStartOrNull(value.parentStart) || typeof value.kind !== "string" || typeof value.group !== "boolean" || typeof value.createdAt !== "string" || !Number.isFinite(Date.parse(value.createdAt))) return null;
+  return value;
+}
+function pidExists(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+function groupAlive(pid) {
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(-pid, 0);
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+  return process.platform !== "linux" || procGroupHasLiveMember(pid);
+}
+function procGroupHasLiveMember(pid) {
+  let names;
+  try {
+    names = (0, import_node_fs.readdirSync)("/proc");
+  } catch {
+    return true;
+  }
+  let members = 0;
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat;
+    try {
+      stat = (0, import_node_fs.readFileSync)(`/proc/${name}/stat`, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ESRCH") continue;
+      return true;
+    }
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const [state, , group] = fields;
+    if (group !== String(pid)) continue;
+    members += 1;
+    if (state !== "Z" && state !== "X") return true;
+    if (state === "Z" && Number(fields[17]) > 1) return true;
+  }
+  return members === 0;
+}
+function registryDir() {
+  return getGlobalOmcStatePath(REGISTRY_DIR);
+}
+function registerOwned({ pid, kind, group }) {
+  if (process.env.OMC_PROCESS_REGISTRY !== "1" || !isPid(pid)) return null;
+  try {
+    const processStart = processStartIdentity(pid);
+    if (processStart === "absent") return null;
+    const record = {
+      version: RECORD_VERSION,
+      pid,
+      processStart,
+      parentPid: process.pid,
+      parentStart: ownProcessStart(),
+      kind: String(kind),
+      group: group === true,
+      createdAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    sweepGone();
+    const id = (0, import_node_crypto.randomUUID)();
+    const dir = registryDir();
+    (0, import_node_fs.mkdirSync)(dir, { recursive: true, mode: 448 });
+    (0, import_node_fs.writeFileSync)((0, import_node_path2.join)(dir, `${id}.json`), `${JSON.stringify(record)}
+`, { flag: "wx", mode: 384 });
+    return { id, pid, group: record.group };
+  } catch {
+    return null;
+  }
+}
+function unregisterOwned(registration) {
+  if (!registration || !UUID.test(registration.id)) return;
+  if (registration.group && groupAlive(registration.pid)) return;
+  removeRecord(registration.id);
+}
+function removeRecord(id) {
+  try {
+    (0, import_node_fs.unlinkSync)((0, import_node_path2.join)(registryDir(), `${id}.json`));
+  } catch {
+  }
+}
+function sweepGone() {
+  let names;
+  try {
+    names = (0, import_node_fs.readdirSync)(registryDir());
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const id = name.endsWith(".json") ? name.slice(0, -".json".length) : "";
+    if (!UUID.test(id)) continue;
+    const record = readRecord((0, import_node_path2.join)(registryDir(), name));
+    if (!record || pidExists(record.pid)) continue;
+    if (record.group && groupAlive(record.pid)) continue;
+    removeRecord(id);
+  }
+}
+
 // src/tools/lsp/client.ts
 var DECIMAL_INTEGER_TEXT = /^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 var MAX_NODE_TIMER_DELAY_MS = 2147483647;
@@ -7205,10 +7484,10 @@ function documentKey(filePath) {
   const absolute = (0, import_path4.resolve)(filePath);
   let real;
   try {
-    real = (0, import_fs3.realpathSync)(absolute);
+    real = (0, import_fs4.realpathSync)(absolute);
   } catch {
     try {
-      real = (0, import_path4.join)((0, import_fs3.realpathSync)((0, import_path4.dirname)(absolute)), (0, import_path4.basename)(absolute));
+      real = (0, import_path4.join)((0, import_fs4.realpathSync)((0, import_path4.dirname)(absolute)), (0, import_path4.basename)(absolute));
     } catch {
       real = absolute;
     }
@@ -7323,13 +7602,14 @@ Install with: ${this.serverConfig.installHint}`
     return new Promise((resolve11, reject) => {
       const command = this.devContainerContext ? "docker" : this.serverConfig.command;
       const args = this.devContainerContext ? ["exec", "-i", "-w", this.devContainerContext.containerWorkspaceRoot, this.devContainerContext.containerId, this.serverConfig.command, ...this.serverConfig.args] : this.serverConfig.args;
-      this.process = (0, import_child_process3.spawn)(command, args, {
+      this.process = (0, import_child_process4.spawn)(command, args, {
         cwd: this.workspaceRoot,
         stdio: ["pipe", "pipe", "pipe"],
         shell: !this.devContainerContext && process.platform === "win32",
         windowsHide: true
       });
       const child = this.process;
+      const registration = this.devContainerContext ? null : registerOwned({ pid: child.pid ?? 0, kind: "lsp", group: false });
       child.stdout?.on("data", (data) => {
         if (this.process !== child || this.connectionGeneration !== connectionGeneration) return;
         this.handleData(data);
@@ -7351,11 +7631,13 @@ Install with: ${this.serverConfig.installHint}`
         });
       }
       child.on("error", (error) => {
+        unregisterOwned(registration);
         if (this.process !== child || this.connectionGeneration !== connectionGeneration) return;
         this.handleTransportFailure(error);
         reject(new Error(`Failed to start LSP server: ${error.message}`));
       });
       child.on("exit", (code) => {
+        unregisterOwned(registration);
         if (this.process !== child || this.connectionGeneration !== connectionGeneration) return;
         this.process = null;
         this.handleTransportFailure(new Error(`LSP server exited (code ${code})`));
@@ -7863,10 +8145,10 @@ ${content}`;
     const connectionGeneration = this.connectionGeneration;
     const hostUri = fileUri(filePath);
     const uri = this.toServerUri(hostUri);
-    if (!(0, import_fs3.existsSync)(filePath)) {
+    if (!(0, import_fs4.existsSync)(filePath)) {
       throw new Error(`File not found: ${filePath}`);
     }
-    const content = (0, import_fs3.readFileSync)(filePath, "utf-8");
+    const content = (0, import_fs4.readFileSync)(filePath, "utf-8");
     const languageId = this.getLanguageId(filePath);
     const pendingOpen = { content };
     this.pendingOpenTexts.set(key, pendingOpen);
@@ -7914,10 +8196,10 @@ ${content}`;
     const hostUri = this.openDocuments.get(key);
     if (sentText === void 0 || hostUri === void 0) return false;
     this.throwIfTerminal();
-    if (!(0, import_fs3.existsSync)(filePath)) {
+    if (!(0, import_fs4.existsSync)(filePath)) {
       throw new Error(`File not found: ${filePath}`);
     }
-    const content = (0, import_fs3.readFileSync)(filePath, "utf-8");
+    const content = (0, import_fs4.readFileSync)(filePath, "utf-8");
     if (content === sentText) return false;
     const child = this.process;
     const connectionGeneration = this.connectionGeneration;
@@ -7988,7 +8270,7 @@ ${content}`;
         const hostUri = this.openDocuments.get(key);
         if (hostUri === void 0) return;
         const filePath = (0, import_url2.fileURLToPath)(hostUri);
-        if (!(0, import_fs3.existsSync)(filePath)) {
+        if (!(0, import_fs4.existsSync)(filePath)) {
           changed = true;
           this.invalidateOpenDocumentDiagnostics(hostUri);
           await this.closeTransientDocument(filePath);
@@ -8008,7 +8290,7 @@ ${content}`;
       const filePath = (0, import_url2.fileURLToPath)(hostUri);
       await this.queueDocumentOperation(key, async () => {
         await this.closeTransientDocument(filePath);
-        if ((0, import_fs3.existsSync)(filePath)) await this.ensureDocumentOpen(filePath);
+        if ((0, import_fs4.existsSync)(filePath)) await this.ensureDocumentOpen(filePath);
       });
     }
   }
@@ -8424,13 +8706,24 @@ var LspClientManager = class {
   inFlightCount = /* @__PURE__ */ new Map();
   idleDeadlines = /* @__PURE__ */ new Map();
   idleTimer = null;
+  exitOnSignal;
+  cleanupHandlersRegistered = false;
   /**
    * @param options.exitOnSignal Off by default. When on, a signal that no other listener is left to handle
    *   is re-sent to the process so its default action ends it. Only the process owner should enable it.
    */
   constructor(options = {}) {
     this.startIdleCheck();
-    this.registerCleanupHandlers(options.exitOnSignal === true);
+    this.exitOnSignal = options.exitOnSignal === true;
+  }
+  /**
+   * Registers the cleanup handlers once, when the first LSP server starts. Importing this module or
+   * constructing a manager leaves the process signals alone, so a CLI that never starts a server keeps its own handling.
+   */
+  ensureCleanupHandlers() {
+    if (this.cleanupHandlersRegistered) return;
+    this.cleanupHandlersRegistered = true;
+    this.registerCleanupHandlers(this.exitOnSignal);
   }
   /**
    * Register process exit/signal handlers to kill all spawned LSP server processes.
@@ -8546,6 +8839,7 @@ var LspClientManager = class {
     }
     let pending = this.pendingClients.get(key);
     if (!pending) {
+      this.ensureCleanupHandlers();
       const client = new LspClient(workspaceRoot, serverConfig, devContainerContext);
       const generation = this.clientGeneration;
       const promise = client.connect().then(() => {
@@ -8660,7 +8954,7 @@ var LspClientManager = class {
       }
       for (const marker of markers) {
         const markerPath = (0, import_path4.join)(dir, marker);
-        if ((0, import_fs3.existsSync)(markerPath)) {
+        if ((0, import_fs4.existsSync)(markerPath)) {
           return dir;
         }
       }
@@ -9035,7 +9329,7 @@ function countEdits(edit) {
 }
 
 // src/tools/lsp/apply-edit.ts
-var import_fs4 = require("fs");
+var import_fs5 = require("fs");
 var import_path5 = require("path");
 var import_url3 = require("url");
 init_atomic_write();
@@ -9124,16 +9418,16 @@ function applyTextEdits(content, edits, path7) {
 function planFile(path7, batches, rootReal, serverText) {
   let real;
   try {
-    real = (0, import_fs4.realpathSync)(path7);
+    real = (0, import_fs5.realpathSync)(path7);
   } catch {
     refuse(`file not found: ${path7}`);
   }
   if (!isInside(rootReal, real)) refuse(`outside workspace root: ${path7}`);
-  const stat = (0, import_fs4.statSync)(real);
+  const stat = (0, import_fs5.statSync)(real);
   if (!stat.isFile()) refuse(`not a regular file: ${path7}`);
   let text;
   try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode((0, import_fs4.readFileSync)(real));
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode((0, import_fs5.readFileSync)(real));
   } catch {
     refuse(`not UTF-8: ${path7}`);
   }
@@ -9146,7 +9440,7 @@ function planFile(path7, batches, rootReal, serverText) {
   };
 }
 function applyWorkspaceEdit(edit, options) {
-  const rootReal = (0, import_fs4.realpathSync)((0, import_path5.resolve)(options.workspaceRoot));
+  const rootReal = (0, import_fs5.realpathSync)((0, import_path5.resolve)(options.workspaceRoot));
   const planned = [];
   const seen = /* @__PURE__ */ new Set();
   for (const [path7, batches] of groupEdits(edit)) {
@@ -9165,17 +9459,17 @@ function applyWorkspaceEdit(edit, options) {
 }
 
 // src/tools/diagnostics/index.ts
-var import_fs8 = require("fs");
+var import_fs9 = require("fs");
 var import_path9 = require("path");
 
 // src/tools/diagnostics/tsc-runner.ts
-var import_child_process4 = require("child_process");
-var import_fs5 = require("fs");
+var import_child_process5 = require("child_process");
+var import_fs6 = require("fs");
 var import_path6 = require("path");
 var TSC_ARGS = ["--noEmit", "--pretty", "false"];
 function execFileCapture(file, args, options) {
   return new Promise((resolve11, reject) => {
-    (0, import_child_process4.execFile)(file, args, { encoding: "utf-8", windowsHide: true, ...options }, (error, stdout, stderr) => {
+    (0, import_child_process5.execFile)(file, args, { encoding: "utf-8", windowsHide: true, ...options }, (error, stdout, stderr) => {
       if (error) {
         const failure = error;
         if (failure.stdout === void 0) failure.stdout = stdout;
@@ -9197,7 +9491,7 @@ async function isOnWindowsPath(command) {
 }
 async function runTscDiagnostics(directory) {
   const tsconfigPath = (0, import_path6.join)(directory, "tsconfig.json");
-  if (!(0, import_fs5.existsSync)(tsconfigPath)) {
+  if (!(0, import_fs6.existsSync)(tsconfigPath)) {
     return {
       success: true,
       diagnostics: [],
@@ -9207,7 +9501,7 @@ async function runTscDiagnostics(directory) {
   }
   const typescriptRoot = findTypeScriptPackageRoot(directory);
   const localTscPath = typescriptRoot ? (0, import_path6.join)(typescriptRoot, "bin", "tsc") : null;
-  const localTsc = localTscPath && (0, import_fs5.existsSync)(localTscPath) ? localTscPath : null;
+  const localTsc = localTscPath && (0, import_fs6.existsSync)(localTscPath) ? localTscPath : null;
   const viaCmd = !localTsc && process.platform === "win32";
   if (viaCmd && !await isOnWindowsPath("tsc")) {
     return tscNotFound(directory, "where.exe found no 'tsc'");
@@ -9272,7 +9566,7 @@ function parseTscOutput(output) {
 }
 
 // src/tools/diagnostics/lsp-aggregator.ts
-var import_fs6 = require("fs");
+var import_fs7 = require("fs");
 var import_path7 = require("path");
 var LSP_DIAGNOSTICS_CONCURRENCY = 8;
 async function mapWithConcurrency(items, concurrency, mapper) {
@@ -9293,11 +9587,11 @@ function findFiles(directory, extensions, ignoreDirs = []) {
   const ignoreDirSet = new Set(ignoreDirs);
   function walk(dir) {
     try {
-      const entries = (0, import_fs6.readdirSync)(dir).sort();
+      const entries = (0, import_fs7.readdirSync)(dir).sort();
       for (const entry of entries) {
         const fullPath = (0, import_path7.join)(dir, entry);
         try {
-          const stat = (0, import_fs6.statSync)(fullPath);
+          const stat = (0, import_fs7.statSync)(fullPath);
           if (stat.isDirectory()) {
             if (!ignoreDirSet.has(entry)) {
               walk(fullPath);
@@ -9400,7 +9694,7 @@ function currentOutputContext() {
 var LSP_DIAGNOSTICS_WAIT_MS = 300;
 async function runDirectoryDiagnostics(directory, strategy = "auto", grouped = isGroupedOutputEnabled()) {
   const tsconfigPath = (0, import_path9.join)(directory, "tsconfig.json");
-  const hasTsconfig = (0, import_fs8.existsSync)(tsconfigPath);
+  const hasTsconfig = (0, import_fs9.existsSync)(tsconfigPath);
   let useStrategy;
   if (strategy === "auto") {
     useStrategy = hasTsconfig ? "tsc" : "lsp";
@@ -9783,7 +10077,7 @@ Note: Use the Edit tool to apply these changes.`;
 };
 var lspReplaceSymbolTool = {
   name: "lsp_replace_symbol",
-  description: "Replace the full range of one named symbol (declaration included) with new_body and write the file. Requires OMC_LSP_APPLY=1. Fails unless exactly one symbol in the file has that name. Returns diagnostics for the file after the write.",
+  description: "[DEPRECATED: use Read, then Edit] Replace the full range of one named symbol (declaration included) with new_body and write the file. Requires OMC_LSP_APPLY=1. Fails unless exactly one symbol in the file has that name. Returns diagnostics for the file after the write.",
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   schema: {
     file: external_exports.string().describe("Path to the source file"),

@@ -3,7 +3,7 @@ import * as nodeFs from 'node:fs';
 import * as nativePath from 'node:path';
 import { basename, dirname, resolve } from 'node:path';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
-import { analyzeLegacyClaudeMd, decodeClaudeMdUtf8 as decodeClaudeMdUtf8PreservingBom, OMC_END_MARKER, OMC_START_MARKER, parseClaudeMdMarkers, removeClaudeMdRanges } from './claude-md-analysis.js';
+import { analyzeLegacyClaudeMd, decodeClaudeMdUtf8 as decodeClaudeMdUtf8PreservingBom, OMC_END_MARKER, OMC_START_MARKER, omcBlockDigestState, omcBlockLineDiff, parseClaudeMdMarkers, removeClaudeMdRanges } from './claude-md-analysis.js';
 
 export const CLAUDE_MD_IMPORT_START = '<!-- OMC:IMPORT:START -->';
 export const CLAUDE_MD_IMPORT_END = '<!-- OMC:IMPORT:END -->';
@@ -111,8 +111,9 @@ function cleanCanonical(source: string): string {
   return source.slice(range.contentStart, range.contentEnd).replace(/\r?\n$/, '');
 }
 function renderManaged(canonical: string, version?: string): string {
-  const body = cleanCanonical(canonical).replace(/<!-- OMC:VERSION:[^\s]*? -->\r?\n?/g, '');
-  return `${OMC_START_MARKER}\n${version ? `<!-- OMC:VERSION:${version} -->\n` : ''}${body}\n${OMC_END_MARKER}\n`;
+  const body = cleanCanonical(canonical).replace(/<!-- OMC:(?:VERSION|DIGEST):[^\s]*? -->\r?\n?/g, '');
+  const inner = `${version ? `<!-- OMC:VERSION:${version} -->\n` : ''}${body}\n`;
+  return `${OMC_START_MARKER}\n<!-- OMC:DIGEST:${omcBlockDigestState(inner).actual} -->\n${inner}${OMC_END_MARKER}\n`;
 }
 function importRanges(content: string): Array<{ start: number; end: number }> {
   const lines = parseClaudeMdMarkers(content).lines;
@@ -204,6 +205,30 @@ export function isClaudeMdEnabledInConfig(configRoot: string, fs: Pick<ClaudeMdT
   } catch { return true; }
 }
 
+const HAND_EDIT_DIFF_LINES = 40;
+
+/**
+ * Warns when a managed block that this update replaces was edited by hand: the digest OMC recorded no longer matches
+ * the block's text. The warning shows the block as found against the block about to be written, and the backup of the file.
+ */
+function handEditWarnings(path: string, text: string | null, rendered: string, backupPath: string | undefined): string[] {
+  if (text === null || backupPath === undefined) return [];
+  const renderedRange = parseClaudeMdMarkers(rendered).managedRanges[0];
+  const next = omcBlockDigestState(rendered.slice(renderedRange.contentStart, renderedRange.contentEnd)).body;
+  const warnings: string[] = [];
+  for (const range of parseClaudeMdMarkers(text).managedRanges) {
+    const current = omcBlockDigestState(text.slice(range.contentStart, range.contentEnd));
+    if (current.recorded === null || current.recorded === current.actual) continue;
+    const changed = omcBlockLineDiff(current.body, next);
+    // Removed lines (the user's edit) come first and are never cut; only added lines are capped.
+    const removed = changed.filter(line => line.startsWith('- '));
+    const added = changed.filter(line => line.startsWith('+ '));
+    const note = (count: number) => count > HAND_EDIT_DIFF_LINES ? [`... ${count - HAND_EDIT_DIFF_LINES} more added lines`] : [];
+    warnings.push([`${basename(path)}: the OMC block was edited by hand after OMC last wrote it. The earlier file is kept at ${backupPath}. Block changes (- before, + after):`, ...removed, ...added.slice(0, HAND_EDIT_DIFF_LINES), ...note(added.length)].join('\n'));
+  }
+  return warnings;
+}
+
 export function executeClaudeMdTransaction(request: ClaudeMdTransactionRequest): ClaudeMdTransactionResult {
   const fs = request.fs ?? defaultFs;
   let capturedRoot: CapturedRoot; let sourcePath: string;
@@ -247,6 +272,10 @@ export function executeClaudeMdTransaction(request: ClaudeMdTransactionRequest):
       verifyCapturedRoot(capturedRoot, fs, true);
       for (const state of states.values()) if (state.existedBefore) { state.backupPath = exclusiveVerifiedBackup(state, capturedRoot, fs); result.backups.push(state.backupPath); }
     } catch (error) { result.exitCode = 4; result.error = message(error); result.failedPhase = 'backup'; return result; }
+    const rendered = renderManaged(canonical, request.version);
+    const companionText = companionBytes ? decodeClaudeMdUtf8(companionBytes, companion) : null;
+    result.warnings.push(...handEditWarnings(main, mainText, rendered, states.get(main)?.backupPath));
+    if (request.mode !== 'local') result.warnings.push(...handEditWarnings(companion, companionText, rendered, states.get(companion)?.backupPath));
     try {
       for (const operation of effectiveOperations) {
         validateTransactionTarget(capturedRoot, operation.path, true, fs, true);

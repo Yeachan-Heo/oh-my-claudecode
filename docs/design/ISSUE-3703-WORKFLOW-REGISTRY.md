@@ -29,7 +29,12 @@ workflow surface classification:
 - **Warning policy:** concise actionable warning, once per session, with
   automation opt-out — implemented by the merged #3706 resolver
   (`maybeGetAliasWarning`, `isWarningOptedOut`); this registry supplies the
-  per-entry metadata and does not re-implement warning state.
+  per-entry metadata and does not re-implement warning state. No alias of the
+  alias-resolver table shows that warning today: its two aliases, `psm` and
+  `release`, are both in `UNWARNED_ALIASES` in `src/workflow/alias-resolver.ts`.
+  The keyword-detector hook loads the alias modules when
+  `OMC_ALIAS_RESOLVER_ENABLED` or `OMC_WORKFLOW_REGISTRY` is on, and it resolves
+  through `registryAliasLookup`, so a registry alias that is not in `UNWARNED_ALIASES` can still warn.
 - **Release maintainer boundary:** `release` (skill + command) is an
   `alias-deprecate` entry targeting maintainer-only `omc-release`, risk class
   `release-authority` (fail closed), `maintainerOnly: true`. No tag, publish,

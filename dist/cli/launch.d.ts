@@ -15,6 +15,15 @@ export declare function extractNotifyFlag(args: string[]): {
     remainingArgs: string[];
 };
 /**
+ * Extract the OMC-specific --headroom flag from launch args (presence-based, like --madmax).
+ * It routes the session through the local Headroom proxy (resolveHeadroomLaunch); the flag
+ * must be stripped before passing args to Claude CLI.
+ */
+export declare function extractHeadroomFlag(args: string[]): {
+    headroomEnabled: boolean;
+    remainingArgs: string[];
+};
+/**
  * Extract the OMC-specific --openclaw flag from launch args.
  * Purely presence-based (like --madmax/--yolo):
  *   --openclaw        -> enable OpenClaw (OMC_OPENCLAW=1)
@@ -67,6 +76,7 @@ export declare function extractDiscordFlag(args: string[]): {
  * Selects the omc profile directory for this launch and is stripped before Claude CLI.
  * Throws when the flag has no value. Stops at the `--` terminator: it and every argument after it
  * pass through unchanged, so task text after `--` is never read as an OMC option.
+ * @deprecated The --profile flag is deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function extractProfileFlag(args: string[]): {
     profileName: string | undefined;

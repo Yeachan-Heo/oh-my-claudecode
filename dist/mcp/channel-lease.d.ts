@@ -26,3 +26,10 @@ export declare function acquireLease(path: string, owner: LeaseOwner): boolean;
  */
 export declare function refreshLease(path: string, owner: LeaseOwner): boolean;
 export declare function releaseLease(path: string, owner: LeaseOwner): void;
+/** True when `owner` holds the lease at `path`, whatever its refresh time. */
+export declare function holdsLease(path: string, owner: LeaseOwner): boolean;
+/**
+ * Refreshes the lease every LEASE_REFRESH_MS (unref) until the returned function is called, so an operation longer than
+ * LEASE_TTL_MS keeps the lease. A failed refresh is retried by the next tick.
+ */
+export declare function startLeaseKeepAlive(path: string, owner: LeaseOwner): () => void;

@@ -186,6 +186,18 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     expect(readJournal(f.dir).filter((r) => r.reason === 'pinned_exhausted')).toEqual([]);
   });
 
+  it('isStrictPinned: the session pin wins over the global pin, so a soft session pin is not strict under a strict global pin', () => {
+    const f = fixture(join(tmp.dir, 'strict-pinned'));
+    expect(accounts.isStrictPinned(f.profile, f.env, 's1')).toBe(false);
+    accounts.pin(f.profile, f.env, { account: 'b', strict: true, now: T0 });
+    expect(accounts.isStrictPinned(f.profile, f.env, 's1')).toBe(true);
+    expect(accounts.isStrictPinned(f.profile, f.env, null)).toBe(true);
+    accounts.pin(f.profile, f.env, { session: 's1', account: 'a', now: T0 });
+    expect(accounts.isStrictPinned(f.profile, f.env, 's1')).toBe(false);
+    expect(accounts.isStrictPinned(f.profile, f.env, 's2')).toBe(true);
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 })).toEqual({ ok: true, account: 'a', reason: 'pinned' });
+  });
+
   it('a repeated markFailure with the same reason and reset writes one journal row', () => {
     const f = fixture(join(tmp.dir, 'dedupe'));
     for (let i = 0; i < 13; i += 1) {

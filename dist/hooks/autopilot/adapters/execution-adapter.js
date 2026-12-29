@@ -8,6 +8,7 @@
  */
 import { resolveAutopilotPlanPath } from "../../../config/plan-output.js";
 import { registerTeamCustomProviders } from "../../../config/loader.js";
+import { loadPlanOutputConfig } from "../plan-config.js";
 import { isBuiltinAgentType, isKnownProvider } from "../../../team/providers.js";
 export const EXECUTION_COMPLETION_SIGNAL = "PIPELINE_EXECUTION_COMPLETE";
 /** Every launchable provider except Claude, which runs as the lead session rather than a CLI team worker. */
@@ -76,7 +77,7 @@ export const executionAdapter = {
         return false;
     },
     getPrompt(context) {
-        const planPath = context.planPath || resolveAutopilotPlanPath();
+        const planPath = context.planPath || resolveAutopilotPlanPath(loadPlanOutputConfig(context.directory));
         const isTeam = context.config.execution === "team";
         const configuredAgentTypes = uniqueRequestedAgentTypes(context.config.team?.agentTypes);
         const unavailableAgentTypes = registerStageCustomProviders(configuredAgentTypes, context.directory);

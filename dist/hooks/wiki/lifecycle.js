@@ -18,15 +18,15 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { listClaims, readClaim, writeClaimUnsafe } from './claims.js';
 import { appendSnapshotUnsafe, historyEnabled, readHistoryRows, readSnapshotBytes, recordedSince, revisionAfterRows, sha256Hex, unarchiveHistoryUnsafe, } from './history.js';
-import { appendLogUnsafe, ensureWikiDir, extractWikiLinkNames, getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages, readPage, resolvePageFilename, updateIndexUnsafe, withWikiLock, writePageUnsafe, } from './storage.js';
+import { appendLogUnsafe, ensureWikiDir, extractWikiLinkNames, getWikiDir, isActivePage, isPageFilename, pageFileExists, parseFrontmatter, readAllPages, readPage, resolvePageFilename, updateIndexUnsafe, withWikiLock, writePageUnsafe, } from './storage.js';
 import { WIKI_SCHEMA_VERSION } from './types.js';
 /** Directory of request receipts under the wiki directory; claim writes share it. */
 export const RECEIPTS_DIR = '.receipts';
 const ARCHIVE_DIR = 'archive';
 /** Most pages one supersede operation may replace. */
+export const MAX_SUPERSEDED_PAGES = 25;
 /** The frontmatter fields that hold the lifecycle state of a page. */
 export const STATE_KEYS = ['lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'];
-export const MAX_SUPERSEDED_PAGES = 25;
 /** The shape of a request id; a receipt is stored under it. */
 export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 /** The link fields of a claim: its subject, and the from and to of a relation claim. */
@@ -198,6 +198,9 @@ function correct(root, request, requestId, effects) {
         throw new Error('the replacement needs another title than the page it replaces');
     if (existing)
         throw new Error(`a page already exists: ${filename}`);
+    // A page file whose frontmatter does not parse reads as null: replacing it would overwrite the user's text.
+    if (pageFileExists(root, filename))
+        throw new Error(`a page already exists but cannot be read: ${filename}`);
     const now = nowIso();
     const relations = (original.frontmatter.relations ?? []).filter(relation => content.includes(relation.evidence));
     const aliases = (original.frontmatter.aliases ?? []).filter(alias => alias !== request.title);

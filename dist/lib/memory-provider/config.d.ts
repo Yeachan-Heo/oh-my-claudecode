@@ -121,10 +121,27 @@ export interface ProviderConfig {
     } | null;
 }
 /**
- * The configuration named by the environment, or null when it is off or invalid. projectRoot is the project whose
- * settings may name the file; the default is the nearest directory with a .git entry above the working directory.
+ * The project of a working directory: the nearest directory above it, from its real path, that holds a .git entry, or
+ * the directory itself when there is none. A submodule's .git file does not end the project: the superproject above it
+ * does, so the superproject's configuration lies inside the project. The filesystem is read, not git: GIT_* variables
+ * from project settings (GIT_WORK_TREE) would move the root to a subdirectory, so the file of a repository would pass
+ * as outside it.
  */
+export declare function projectRootOf(cwd: string): string;
+/** The configuration of mem0 or http, or null when it is off, invalid, or names claude-mem. */
 export declare function loadProviderConfig(env?: NodeJS.ProcessEnv, projectRoot?: string): ProviderConfig | null;
+/** The claude-mem provider: its context endpoint, the project slug of the repository, and the recall scope. */
+export interface ClaudeMemConfig {
+    /** Origin of the service (scheme, host, port). */
+    baseUrl: string;
+    tokenEnv: string;
+    /** The `project` parameter: the name of the repository root, reduced to safe characters. */
+    project: string;
+    repositoryRoot: string;
+    timeoutMs: number;
+}
+/** The claude-mem configuration with automatic recall, or null when it is off, invalid, or names another provider. */
+export declare function loadClaudeMemConfig(env?: NodeJS.ProcessEnv, projectRoot?: string): ClaudeMemConfig | null;
 /**
  * Whether cwd is the repository root or below it. Both sides are resolved with realpath first; a textual prefix is
  * never enough (`/repo-other` is not inside `/repo`).

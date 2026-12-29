@@ -23,6 +23,7 @@ export function msgraphCommand() {
         const subscription = await graphClient().createSubscription({
             resource: options.resource,
             notificationUrl: options.url,
+            lifecycleNotificationUrl: options.url,
             clientState,
             expirationDateTime: new Date(Date.now() + SUBSCRIPTION_LIFETIME_MS).toISOString(),
         });
@@ -59,13 +60,9 @@ export function msgraphCommand() {
         .action(() => run(async () => print(await graphClient().tokenHealth())));
     msgraph
         .command('maintain')
-        .description('Renew the subscriptions that expire within 24 hours')
+        .description('Renew every subscription of the app that expires within 24 hours')
         .action(() => run(async () => {
-        const accepted = (process.env.OMC_MSGRAPH_ACCEPTED_RESOURCES ?? '')
-            .split(',')
-            .map((entry) => entry.trim())
-            .filter((entry) => entry.length > 0);
-        const result = await renewDueSubscriptions(graphClient(), Date.now(), accepted.length > 0 ? accepted : undefined);
+        const result = await renewDueSubscriptions(graphClient(), Date.now());
         print({
             renewed: result.renewed.map((item) => ({ id: item.id, expirationDateTime: item.expirationDateTime })),
             failed: result.failed,

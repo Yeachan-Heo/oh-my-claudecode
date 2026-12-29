@@ -331,6 +331,9 @@ declare const planFileAt: {
 };
 /** A plan file as the model reads it from cwd: relative to cwd, and the same file wherever the state root is (git root, OMC_STATE_DIR). */
 export declare function planPathFromCwd(cwd: string, planId: string | undefined, file: keyof typeof planFileAt): string;
-/** `cwd` is the directory the instruction is shown from; the CLI runs in it. */
-export declare function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd?: string): string;
+/**
+ * The /goal handoff for the goal. `cwd` is the directory the instruction is shown from; the CLI runs in it. `replanHints` is the
+ * advisory [REPLAN HINTS] block (OMC_REPLAN_HINTS=1), appended after the handoff; it never changes which goal is started.
+ */
+export declare function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan, cwd?: string, replanHints?: string): string;
 export {};

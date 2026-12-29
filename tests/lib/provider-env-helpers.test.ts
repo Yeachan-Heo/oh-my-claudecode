@@ -99,3 +99,62 @@ describe('scripts/lib/provider-env-helpers.mjs: isTruthyProviderFlag()', () => {
     });
   });
 });
+
+describe('scripts/lib/provider-env-helpers.mjs: isTransparentLoopbackProxyUrl()', () => {
+  const transparent = { OMC_PROXY_TRANSPARENT: '1', OMC_ALLOW_LOOPBACK_PROXY_PORT: '18787' };
+
+  it('accepts the exact loopback proxy that omc --headroom sets up', async () => {
+    const { isTransparentLoopbackProxyUrl } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isTransparentLoopbackProxyUrl('http://127.0.0.1:18787', transparent)).toBe(true);
+    expect(isTransparentLoopbackProxyUrl('http://localhost:18787', transparent)).toBe(true);
+  });
+
+  it('needs the transparent marker set to 1', async () => {
+    const { isTransparentLoopbackProxyUrl } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isTransparentLoopbackProxyUrl('http://127.0.0.1:18787', { OMC_ALLOW_LOOPBACK_PROXY_PORT: '18787' })).toBe(false);
+    expect(isTransparentLoopbackProxyUrl('http://127.0.0.1:18787', { ...transparent, OMC_PROXY_TRANSPARENT: 'true' })).toBe(false);
+  });
+
+  it('needs the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and nothing else', async () => {
+    const { isTransparentLoopbackProxyUrl } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isTransparentLoopbackProxyUrl('http://127.0.0.1:19999', transparent)).toBe(false);
+    expect(isTransparentLoopbackProxyUrl('http://127.0.0.1:18787', { OMC_PROXY_TRANSPARENT: '1' })).toBe(false);
+    expect(isTransparentLoopbackProxyUrl('http://127.0.0.1:18787', { ...transparent, OMC_ALLOW_LOOPBACK_PROXY_PORT: '18x' })).toBe(false);
+  });
+
+  it('refuses other hosts, https, credentials, a missing port and cloud metadata paths', async () => {
+    const { isTransparentLoopbackProxyUrl } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isTransparentLoopbackProxyUrl('http://10.0.0.5:18787', transparent)).toBe(false);
+    expect(isTransparentLoopbackProxyUrl('https://127.0.0.1:18787', transparent)).toBe(false);
+    expect(isTransparentLoopbackProxyUrl('http://user:pw@127.0.0.1:18787', transparent)).toBe(false);
+    expect(isTransparentLoopbackProxyUrl('http://127.0.0.1', transparent)).toBe(false);
+    expect(isTransparentLoopbackProxyUrl('http://127.0.0.1:18787/latest/meta-data', transparent)).toBe(false);
+    expect(isTransparentLoopbackProxyUrl('https://api.anthropic.com', transparent)).toBe(false);
+  });
+});
+
+describe('scripts/lib/provider-env-helpers.mjs: isNonClaudeModelName()', () => {
+  it.each(['deepseek-chat', 'gpt-4o', ' deepseek-chat ', 'deepseek-chat[1m]', 'my-opus-proxy', 'acme-large[200k]'])('counts %j as a non-Claude model', async (value) => {
+    const { isNonClaudeModelName } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isNonClaudeModelName(value)).toBe(true);
+  });
+
+  it.each(['opus', 'sonnet', 'haiku', 'fable', 'opus[1m]', 'sonnet[1m]', 'opusplan', 'default', 'best', 'OPUS', ' best '])('does not count the Claude name %j', async (value) => {
+    const { isNonClaudeModelName } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isNonClaudeModelName(value)).toBe(false);
+  });
+
+  it('does not count a Claude model ID or a blank value', async () => {
+    const { isNonClaudeModelName } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isNonClaudeModelName('claude-sonnet-4-6')).toBe(false);
+    expect(isNonClaudeModelName('claude-opus-4-8[1m]')).toBe(false);
+    expect(isNonClaudeModelName('')).toBe(false);
+    expect(isNonClaudeModelName('   ')).toBe(false);
+  });
+
+  it('counts provider-specific IDs, Bedrock and Vertex alike', async () => {
+    const { isNonClaudeModelName } = await import(pathToFileURL(HELPER_PATH).href);
+    expect(isNonClaudeModelName('us.anthropic.claude-sonnet-4-6-v1:0')).toBe(true);
+    expect(isNonClaudeModelName('vertex_ai/claude-sonnet-4-6')).toBe(true);
+  });
+});

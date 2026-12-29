@@ -11,7 +11,7 @@
 import { Command } from 'commander';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
-import { getRuntimePackageRoot } from '../../installer/index.js';
+import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getMemoryPath, loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import { getGitTopLevel } from '../../lib/worktree-paths.js';
 import { checkInstructionBytes, chooseInstructionTarget, InstructionsError, refuseClearingBlock } from '../../lib/instructions/file.js';

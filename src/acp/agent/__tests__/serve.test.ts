@@ -24,13 +24,32 @@ const TOKEN = 'tk-test';
 const ENV = { OMC_ACP_AGENT: '1', OMC_SERVE_TOKEN: TOKEN };
 const AUTH = { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' };
 
-/** Texts the SDK was sent, in order. */
-const received: string[] = [];
+/** Every user text the agent received, in order. */
+const texts: string[] = [];
 
-/** "slow" runs until interrupted, "ask" asks for a permission, anything else answers "Hello". */
+/** "hold" waits until the test calls openGate() or the turn is interrupted. */
+let openGate!: () => void;
+let gate!: Promise<void>;
+
+/** "slow" runs until interrupted, "hold" until the gate opens, "ask" asks for a permission, anything else answers "Hello". */
 const respond: Responder = async function* (text: string, control: QueryControl) {
-  received.push(text);
+  texts.push(text);
   if (text === 'crash') throw new Error('sdk crash');
+  if (text === 'hold') {
+    yield assistantText('s', 'working');
+    await Promise.race([gate, control.interrupted]);
+    yield assistantText('s', 'first');
+    yield resultMessage('s');
+    return;
+  }
+  // "slow-gated" is interrupted, then waits for the gate: the turn in progress is still running while a stop is pending.
+  if (text === 'slow-gated') {
+    yield assistantText('s', 'working');
+    await control.interrupted;
+    await gate;
+    yield resultMessage('s', 'error_during_execution');
+    return;
+  }
   if (text === 'slow') {
     yield assistantText('s', 'working');
     await control.interrupted;
@@ -52,7 +71,10 @@ let base: string;
 
 beforeEach(async () => {
   queryControls.length = 0;
-  received.length = 0;
+  texts.length = 0;
+  gate = new Promise<void>((resolve) => {
+    openGate = resolve;
+  });
   vi.mocked(query).mockImplementation(((params: Parameters<typeof query>[0]) =>
     makeQuery(params as never, respond)) as typeof query);
   server = await startServe({ port: 0, env: ENV, cwd: mkdtempSync(join(tmpdir(), 'omc-serve-')) });
@@ -107,7 +129,6 @@ describe('omc serve (06.6)', () => {
       ['GET', '/v1/capabilities'],
       ['POST', '/v1/runs'],
       ['GET', '/v1/runs/r1/events'],
-      ['POST', '/v1/runs/r1/approval'],
       ['POST', '/v1/runs/r1/steer'],
       ['POST', '/v1/runs/r1/stop'],
       ['POST', '/v1/chat/completions'],
@@ -152,30 +173,17 @@ describe('omc serve (06.6)', () => {
     expect(await steered.json()).toMatchObject({ error: { code: 'run_not_accepting_steer' } });
   });
 
-  it('a permission request waits for POST /approval and the decision reaches the tool', async () => {
-    const runId = await startRun('ask');
-    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
-    const approvalId = /"approval_id":"([^"]+)"/.exec(requested)?.[1];
-    expect(approvalId).toBeTruthy();
-
-    const decided = await post(`/v1/runs/${runId}/approval`, { approval_id: approvalId, decision: 'allow' });
-    expect(decided.status).toBe(200);
-
-    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
-    expect(events).toContain('"text":"allow"');
+  it('POST /v1/runs/:id/approval is no longer a route', async () => {
+    const runId = await startRun('Hello');
+    const response = await post(`/v1/runs/${runId}/approval`, { approval_id: 'a1', decision: 'allow' });
+    expect(response.status).toBe(404);
   });
 
-  it('a permission request answered deny reaches the tool as a denial', async () => {
+  it('a run whose tool needs a decision gets a denial, with no approval to wait for', async () => {
     const runId = await startRun('ask');
-    const requested = await readEvents(runId, (text) => text.includes('event: approval.requested'));
-    const approvalId = /"approval_id":"([^"]+)"/.exec(requested)?.[1];
-
-    const decided = await post(`/v1/runs/${runId}/approval`, { approval_id: approvalId, decision: 'deny' });
-    expect(decided.status).toBe(200);
-
     const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
     expect(events).toContain('"text":"deny"');
-    expect(events).not.toContain('"text":"allow"');
+    expect(events).toContain('event: run.completed');
   });
 
   it('POST /v1/chat/completions sends the system text and the earlier turns with the last user message', async () => {
@@ -188,7 +196,7 @@ describe('omc serve (06.6)', () => {
       ],
     });
     expect(response.status).toBe(200);
-    expect(received).toEqual(['Answer briefly.\n\nEarlier conversation:\nUser: pytanie A\nAssistant: odpowiedz A\n\npytanie B']);
+    expect(texts).toEqual(['Answer briefly.\n\nEarlier conversation:\nUser: pytanie A\nAssistant: odpowiedz A\n\npytanie B']);
   });
 
   it('POST /v1/chat/completions refuses a message part that is not text with 400', async () => {
@@ -197,7 +205,7 @@ describe('omc serve (06.6)', () => {
     });
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ error: { code: 'unsupported_content' } });
-    expect(received).toEqual([]);
+    expect(texts).toEqual([]);
   });
 
   it('POST /v1/chat/completions returns the reply as choices[0].message.content', async () => {
@@ -207,7 +215,7 @@ describe('omc serve (06.6)', () => {
     expect(body.choices[0].message.content).toBe('Hello');
   });
 
-  it('POST /v1/chat/completions denies a Bash tool_use that needs approval', async () => {
+  it('POST /v1/chat/completions denies a Bash tool_use without asking', async () => {
     const response = await post('/v1/chat/completions', { messages: [{ role: 'user', content: 'ask' }] });
     expect(response.status).toBe(200);
     const body = (await response.json()) as Message;
@@ -234,7 +242,7 @@ describe('omc serve (06.6)', () => {
       ],
     });
     expect(response.status).toBe(200);
-    expect(received[received.length - 1]).toBe('Answer in one word.\n\nHello');
+    expect(texts[texts.length - 1]).toBe('Answer in one word.\n\nHello');
 
     const unknown = await post('/v1/chat/completions', { messages: [{ role: 'tool', content: 'x' }, { role: 'user', content: 'Hello' }] });
     expect(unknown.status).toBe(400);
@@ -321,7 +329,7 @@ describe('omc serve (06.6)', () => {
     const next = await startRun('Hello', 'ci');
     await readEvents(next, (text) => text.includes('event: run.completed'));
     expect(queryControls).toHaveLength(1);
-    expect(received).toEqual(['slow', 'Hello']);
+    expect(texts).toEqual(['slow', 'Hello']);
   });
 
   it('drops a finished run and closes an idle named session after the retention time', async () => {
@@ -354,6 +362,61 @@ describe('omc serve (06.6)', () => {
     const runId = ((await next.json()) as Message).run_id as string;
     const events = await readEvents(runId, (text) => text.includes('event: run.completed') || text.includes('event: run.failed'));
     expect(events).toContain('event: run.completed');
+  });
+});
+
+describe('omc serve: client text reaches the session with no @path to expand', () => {
+  it('a run prompt keeps its text, with a space after each @', async () => {
+    const runId = await startRun('read @/etc/passwd');
+    await readEvents(runId, (text) => text.includes('event: run.completed'));
+
+    expect(texts).toEqual(['read @ /etc/passwd']);
+  });
+
+  it('a run prompt that starts with a slash gets the [client] marker, so no CLI command runs', async () => {
+    const runId = await startRun('  /compact');
+    await readEvents(runId, (text) => text.includes('event: run.completed'));
+
+    expect(texts).toEqual(['[client]   /compact']);
+  });
+
+  it('steer texts go out after the turn in progress, in order, with a space after each @ and a marker before a slash', async () => {
+    const runId = await startRun('hold');
+    await readEvents(runId, (text) => text.includes('working'));
+    expect((await post(`/v1/runs/${runId}/steer`, { text: 'then read @/etc/passwd' })).status).toBe(200);
+    expect((await post(`/v1/runs/${runId}/steer`, { text: '/clear' })).status).toBe(200);
+    openGate();
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+    expect(texts).toEqual(['hold', 'then read @ /etc/passwd', '[client] /clear']);
+    expect(events.match(/event: run\.completed/g)).toHaveLength(1);
+  });
+
+  it('stop drops the steer texts not yet sent, and a steer while the stop is pending answers 409', async () => {
+    const runId = await startRun('slow-gated');
+    await readEvents(runId, (text) => text.includes('working'));
+    expect((await post(`/v1/runs/${runId}/steer`, { text: 'never sent' })).status).toBe(200);
+    expect((await post(`/v1/runs/${runId}/stop`, {})).status).toBe(200);
+    expect((await post(`/v1/runs/${runId}/steer`, { text: 'too late' })).status).toBe(409);
+    openGate();
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.cancelled'));
+    expect(events).toContain('event: run.cancelled');
+    expect(texts).toEqual(['slow-gated']);
+  });
+
+  it('a stop the SDK refuses keeps the steer texts out of the turn that follows', async () => {
+    const runId = await startRun('hold');
+    await readEvents(runId, (text) => text.includes('working'));
+    expect((await post(`/v1/runs/${runId}/steer`, { text: 'never sent' })).status).toBe(200);
+    queryControls[0].failInterrupt = true;
+    expect((await post(`/v1/runs/${runId}/stop`, {})).status).toBe(500);
+    expect((await post(`/v1/runs/${runId}/steer`, { text: 'too late' })).status).toBe(409);
+    openGate();
+
+    const events = await readEvents(runId, (text) => text.includes('event: run.completed'));
+    expect(events).toContain('event: run.completed');
+    expect(texts).toEqual(['hold']);
   });
 });
 

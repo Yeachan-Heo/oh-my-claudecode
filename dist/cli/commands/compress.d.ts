@@ -13,6 +13,7 @@ export interface CompressStatsOptions {
     since?: string;
     by?: string;
     json?: boolean;
+    csv?: boolean;
 }
 export interface CompressSimulateOptions {
     tool?: string;
@@ -47,3 +48,33 @@ export interface CompressTrustOptions extends CompressCommandOptions {
  * interactive terminal. Returns 1 when the file is missing or does not check, when there is no terminal, or when the answer is not yes.
  */
 export declare function compressTrustCommand(options?: CompressTrustOptions): Promise<number>;
+export interface CompressRulesTestOptions extends CompressCommandOptions {
+    /** Runs the tests of this rule only. */
+    rule?: string;
+}
+/**
+ * `omc compress rules test [--rule <id>]`: runs the tests of the built-in rules (ported from rtk), the user rules and the
+ * trusted project rules. Each failing test prints its rule id, its name and both texts. Returns 1 when a test fails or the
+ * named rule does not exist, or a rules file does not load; 0 otherwise.
+ */
+export declare function compressRulesTestCommand(options?: CompressRulesTestOptions): number;
+export interface CompressDiscoverOptions {
+    json?: boolean;
+    since?: string;
+    by?: string;
+    csv?: boolean;
+}
+export interface CompressDiscoverPlace {
+    /** The project directory; the working directory when omitted. */
+    cwd?: string;
+    /** The home directory of the user rules file and the trust file; the user home when omitted. The transcripts are read from CLAUDE_CONFIG_DIR. */
+    home?: string;
+}
+/**
+ * `omc compress stats --discover`: the Bash commands of this project's session transcripts that no rule or filter cuts and
+ * whose result is 1 KiB or more, grouped by their first two words, largest first (20 groups). A call without a result in its
+ * transcript is left out and counted on stderr. When no call has a result, the calls are counted from the savings log instead:
+ * the rows of the last 30 days with rule null, one group with no command names. Returns 1 when the options name a stats flag
+ * (--since, --by or --csv), or when no transcript exists or the transcripts or the savings log cannot be read.
+ */
+export declare function compressDiscoverCommand(options?: CompressDiscoverOptions, place?: CompressDiscoverPlace): Promise<number>;

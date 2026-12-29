@@ -65,6 +65,13 @@ export function getConfigDir(): string {
 }
 
 /**
+ * The user config file of omc: `<config dir>/claude-omc/config.jsonc`. Read by the config loader and by the feature panel.
+ */
+export function getUserConfigPath(): string {
+  return join(getConfigDir(), 'claude-omc', 'config.jsonc');
+}
+
+/**
  * Get Windows-appropriate state directory.
  */
 export function getStateDir(): string {

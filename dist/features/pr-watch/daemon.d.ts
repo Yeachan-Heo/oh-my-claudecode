@@ -9,11 +9,11 @@ export interface PrWatchConfig {
     readonly limit: number;
     readonly budgetReserve: number;
 }
-/** State the loop keeps between cycles (the rotating window and the error backoff). */
+/** State the loop keeps between cycles: the rotating window, the error backoff and one budget gate per GitHub host. */
 export interface DaemonState {
     offset: number;
     errors: number;
-    budget?: BudgetGate;
+    budgets: Record<string, BudgetGate>;
 }
 export interface PrWatchCycleContext {
     readonly root: string;
@@ -27,7 +27,10 @@ export interface CycleReport {
     readonly polled: number;
     readonly skipped?: 'budget';
 }
-/** Environment of the detached daemon: the allowlist only, so no other secret reaches it. */
+/**
+ * Environment of the detached daemon: the allowlist only, so no other secret reaches it. Passed through childEnv(), which
+ * keeps the Windows exe-search guard (NoDefaultCurrentDirectoryInExePath) in the child, since gh runs in the watched repo.
+ */
 export declare function createPrWatchDaemonEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
 /** The switch: the watch is off unless OMC_PR_WATCH is exactly 1. */
 export declare function prWatchEnabled(env: NodeJS.ProcessEnv): boolean;
@@ -41,6 +44,11 @@ export declare function runPrWatchCycle(ctx: PrWatchCycleContext, state: DaemonS
 export declare function runDaemonLoop(root: string, env: NodeJS.ProcessEnv): Promise<void>;
 /** Entry point of the detached process: the root and the environment are the ones it was started with. */
 export declare function runDaemonProcess(): Promise<void>;
+/**
+ * The start time of a process, so a pid the OS later hands to another process is not taken for the daemon.
+ * Linux reads /proc, Windows asks PowerShell, other systems ask ps. Undefined when it cannot be read.
+ */
+export declare function processStartToken(pid: number): string | undefined;
 export interface DaemonStatus {
     readonly running: boolean;
     readonly pid?: number;

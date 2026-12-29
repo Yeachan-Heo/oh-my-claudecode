@@ -197,13 +197,13 @@ export declare const graphHumanAskNodeSchema: z.ZodObject<{
     id: string;
     kind: "human-ask";
     title: string;
+    timeout_ms: number;
     fields: {
         name: string;
         type: "string" | "number" | "boolean" | "enum" | "filepath";
         required: boolean;
         values?: string[] | undefined;
     }[];
-    timeout_ms: number;
     publish?: string[] | undefined;
 }, {
     prompt: string;
@@ -297,8 +297,6 @@ export declare const graphGateNodeSchema: z.ZodObject<{
 }, "strict", z.ZodTypeAny, {
     id: string;
     kind: "gate";
-    title: string;
-    escalate: boolean;
     gate: {
         type: "timer";
         wait_ms: number;
@@ -311,12 +309,13 @@ export declare const graphGateNodeSchema: z.ZodObject<{
         type: "gh_pr";
         repo?: string | undefined;
     };
+    title: string;
+    escalate: boolean;
     timeout_ms: number;
     poll_interval_ms: number;
 }, {
     id: string;
     kind: "gate";
-    title: string;
     gate: {
         type: "timer";
         wait_ms: number;
@@ -329,6 +328,7 @@ export declare const graphGateNodeSchema: z.ZodObject<{
         type: "gh_pr";
         repo?: string | undefined;
     };
+    title: string;
     escalate?: boolean | undefined;
     timeout_ms?: number | undefined;
     poll_interval_ms?: number | undefined;
@@ -531,13 +531,13 @@ export declare const graphNodeSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObje
     id: string;
     kind: "human-ask";
     title: string;
+    timeout_ms: number;
     fields: {
         name: string;
         type: "string" | "number" | "boolean" | "enum" | "filepath";
         required: boolean;
         values?: string[] | undefined;
     }[];
-    timeout_ms: number;
     publish?: string[] | undefined;
 }, {
     prompt: string;
@@ -596,8 +596,6 @@ export declare const graphNodeSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObje
 }, "strict", z.ZodTypeAny, {
     id: string;
     kind: "gate";
-    title: string;
-    escalate: boolean;
     gate: {
         type: "timer";
         wait_ms: number;
@@ -610,12 +608,13 @@ export declare const graphNodeSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObje
         type: "gh_pr";
         repo?: string | undefined;
     };
+    title: string;
+    escalate: boolean;
     timeout_ms: number;
     poll_interval_ms: number;
 }, {
     id: string;
     kind: "gate";
-    title: string;
     gate: {
         type: "timer";
         wait_ms: number;
@@ -628,6 +627,7 @@ export declare const graphNodeSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObje
         type: "gh_pr";
         repo?: string | undefined;
     };
+    title: string;
     escalate?: boolean | undefined;
     timeout_ms?: number | undefined;
     poll_interval_ms?: number | undefined;
@@ -658,13 +658,13 @@ export declare const graphFixedEdgeSchema: z.ZodObject<{
 }, "strict", z.ZodTypeAny, {
     id: string;
     kind: "fixed";
-    to: string;
     from: string;
+    to: string;
 }, {
     id: string;
     kind: "fixed";
-    to: string;
     from: string;
+    to: string;
 }>;
 export declare const graphConditionalEdgeSchema: z.ZodObject<{
     kind: z.ZodLiteral<"conditional">;
@@ -675,14 +675,14 @@ export declare const graphConditionalEdgeSchema: z.ZodObject<{
 }, "strict", z.ZodTypeAny, {
     id: string;
     kind: "conditional";
-    to: string;
     from: string;
+    to: string;
     route: string;
 }, {
     id: string;
     kind: "conditional";
-    to: string;
     from: string;
+    to: string;
     route: string;
 }>;
 export declare const graphFanOutEdgeSchema: z.ZodObject<{
@@ -695,15 +695,15 @@ export declare const graphFanOutEdgeSchema: z.ZodObject<{
 }, "strict", z.ZodTypeAny, {
     id: string;
     kind: "fan_out";
-    to: string;
     from: string;
+    to: string;
     branch_id: string;
     owner_join_id: string;
 }, {
     id: string;
     kind: "fan_out";
-    to: string;
     from: string;
+    to: string;
     branch_id: string;
     owner_join_id: string;
 }>;
@@ -717,15 +717,15 @@ export declare const graphBackEdgeSchema: z.ZodObject<{
 }, "strict", z.ZodTypeAny, {
     id: string;
     kind: "back_edge";
-    to: string;
     from: string;
+    to: string;
     route: string;
     max_traversals: number;
 }, {
     id: string;
     kind: "back_edge";
-    to: string;
     from: string;
+    to: string;
     route: string;
     max_traversals: number;
 }>;
@@ -737,13 +737,13 @@ export declare const graphEdgeSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObje
 }, "strict", z.ZodTypeAny, {
     id: string;
     kind: "fixed";
-    to: string;
     from: string;
+    to: string;
 }, {
     id: string;
     kind: "fixed";
-    to: string;
     from: string;
+    to: string;
 }>, z.ZodObject<{
     kind: z.ZodLiteral<"conditional">;
     route: z.ZodString;
@@ -753,14 +753,14 @@ export declare const graphEdgeSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObje
 }, "strict", z.ZodTypeAny, {
     id: string;
     kind: "conditional";
-    to: string;
     from: string;
+    to: string;
     route: string;
 }, {
     id: string;
     kind: "conditional";
-    to: string;
     from: string;
+    to: string;
     route: string;
 }>, z.ZodObject<{
     kind: z.ZodLiteral<"fan_out">;
@@ -772,15 +772,15 @@ export declare const graphEdgeSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObje
 }, "strict", z.ZodTypeAny, {
     id: string;
     kind: "fan_out";
-    to: string;
     from: string;
+    to: string;
     branch_id: string;
     owner_join_id: string;
 }, {
     id: string;
     kind: "fan_out";
-    to: string;
     from: string;
+    to: string;
     branch_id: string;
     owner_join_id: string;
 }>, z.ZodObject<{
@@ -793,15 +793,15 @@ export declare const graphEdgeSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObje
 }, "strict", z.ZodTypeAny, {
     id: string;
     kind: "back_edge";
-    to: string;
     from: string;
+    to: string;
     route: string;
     max_traversals: number;
 }, {
     id: string;
     kind: "back_edge";
-    to: string;
     from: string;
+    to: string;
     route: string;
     max_traversals: number;
 }>]>;
@@ -989,13 +989,13 @@ export declare const graphDescriptorSchema: z.ZodObject<{
         id: string;
         kind: "human-ask";
         title: string;
+        timeout_ms: number;
         fields: {
             name: string;
             type: "string" | "number" | "boolean" | "enum" | "filepath";
             required: boolean;
             values?: string[] | undefined;
         }[];
-        timeout_ms: number;
         publish?: string[] | undefined;
     }, {
         prompt: string;
@@ -1054,8 +1054,6 @@ export declare const graphDescriptorSchema: z.ZodObject<{
     }, "strict", z.ZodTypeAny, {
         id: string;
         kind: "gate";
-        title: string;
-        escalate: boolean;
         gate: {
             type: "timer";
             wait_ms: number;
@@ -1068,12 +1066,13 @@ export declare const graphDescriptorSchema: z.ZodObject<{
             type: "gh_pr";
             repo?: string | undefined;
         };
+        title: string;
+        escalate: boolean;
         timeout_ms: number;
         poll_interval_ms: number;
     }, {
         id: string;
         kind: "gate";
-        title: string;
         gate: {
             type: "timer";
             wait_ms: number;
@@ -1086,6 +1085,7 @@ export declare const graphDescriptorSchema: z.ZodObject<{
             type: "gh_pr";
             repo?: string | undefined;
         };
+        title: string;
         escalate?: boolean | undefined;
         timeout_ms?: number | undefined;
         poll_interval_ms?: number | undefined;
@@ -1116,13 +1116,13 @@ export declare const graphDescriptorSchema: z.ZodObject<{
     }, "strict", z.ZodTypeAny, {
         id: string;
         kind: "fixed";
-        to: string;
         from: string;
+        to: string;
     }, {
         id: string;
         kind: "fixed";
-        to: string;
         from: string;
+        to: string;
     }>, z.ZodObject<{
         kind: z.ZodLiteral<"conditional">;
         route: z.ZodString;
@@ -1132,14 +1132,14 @@ export declare const graphDescriptorSchema: z.ZodObject<{
     }, "strict", z.ZodTypeAny, {
         id: string;
         kind: "conditional";
-        to: string;
         from: string;
+        to: string;
         route: string;
     }, {
         id: string;
         kind: "conditional";
-        to: string;
         from: string;
+        to: string;
         route: string;
     }>, z.ZodObject<{
         kind: z.ZodLiteral<"fan_out">;
@@ -1151,15 +1151,15 @@ export declare const graphDescriptorSchema: z.ZodObject<{
     }, "strict", z.ZodTypeAny, {
         id: string;
         kind: "fan_out";
-        to: string;
         from: string;
+        to: string;
         branch_id: string;
         owner_join_id: string;
     }, {
         id: string;
         kind: "fan_out";
-        to: string;
         from: string;
+        to: string;
         branch_id: string;
         owner_join_id: string;
     }>, z.ZodObject<{
@@ -1172,15 +1172,15 @@ export declare const graphDescriptorSchema: z.ZodObject<{
     }, "strict", z.ZodTypeAny, {
         id: string;
         kind: "back_edge";
-        to: string;
         from: string;
+        to: string;
         route: string;
         max_traversals: number;
     }, {
         id: string;
         kind: "back_edge";
-        to: string;
         from: string;
+        to: string;
         route: string;
         max_traversals: number;
     }>]>, "many">;
@@ -1190,6 +1190,9 @@ export declare const graphDescriptorSchema: z.ZodObject<{
     descriptor_hash: z.ZodOptional<z.ZodString>;
 }, "strict", z.ZodTypeAny, {
     goal: string;
+    descriptor_version: 1;
+    run_id: string;
+    revision_id: string;
     nodes: ({
         id: string;
         kind: "agent";
@@ -1236,19 +1239,17 @@ export declare const graphDescriptorSchema: z.ZodObject<{
         id: string;
         kind: "human-ask";
         title: string;
+        timeout_ms: number;
         fields: {
             name: string;
             type: "string" | "number" | "boolean" | "enum" | "filepath";
             required: boolean;
             values?: string[] | undefined;
         }[];
-        timeout_ms: number;
         publish?: string[] | undefined;
     } | {
         id: string;
         kind: "gate";
-        title: string;
-        escalate: boolean;
         gate: {
             type: "timer";
             wait_ms: number;
@@ -1261,6 +1262,8 @@ export declare const graphDescriptorSchema: z.ZodObject<{
             type: "gh_pr";
             repo?: string | undefined;
         };
+        title: string;
+        escalate: boolean;
         timeout_ms: number;
         poll_interval_ms: number;
     } | {
@@ -1270,32 +1273,29 @@ export declare const graphDescriptorSchema: z.ZodObject<{
         fan_out_node_id: string;
         input_branch_ids: string[];
     })[];
-    descriptor_version: 1;
-    run_id: string;
-    revision_id: string;
     edges: ({
         id: string;
         kind: "fixed";
-        to: string;
         from: string;
+        to: string;
     } | {
         id: string;
         kind: "conditional";
-        to: string;
         from: string;
+        to: string;
         route: string;
     } | {
         id: string;
         kind: "fan_out";
-        to: string;
         from: string;
+        to: string;
         branch_id: string;
         owner_join_id: string;
     } | {
         id: string;
         kind: "back_edge";
-        to: string;
         from: string;
+        to: string;
         route: string;
         max_traversals: number;
     })[];
@@ -1305,6 +1305,9 @@ export declare const graphDescriptorSchema: z.ZodObject<{
     descriptor_hash?: string | undefined;
 }, {
     goal: string;
+    descriptor_version: 1;
+    run_id: string;
+    revision_id: string;
     nodes: ({
         id: string;
         kind: "agent";
@@ -1362,7 +1365,6 @@ export declare const graphDescriptorSchema: z.ZodObject<{
     } | {
         id: string;
         kind: "gate";
-        title: string;
         gate: {
             type: "timer";
             wait_ms: number;
@@ -1375,6 +1377,7 @@ export declare const graphDescriptorSchema: z.ZodObject<{
             type: "gh_pr";
             repo?: string | undefined;
         };
+        title: string;
         escalate?: boolean | undefined;
         timeout_ms?: number | undefined;
         poll_interval_ms?: number | undefined;
@@ -1385,32 +1388,29 @@ export declare const graphDescriptorSchema: z.ZodObject<{
         fan_out_node_id: string;
         input_branch_ids: string[];
     })[];
-    descriptor_version: 1;
-    run_id: string;
-    revision_id: string;
     edges: ({
         id: string;
         kind: "fixed";
-        to: string;
         from: string;
+        to: string;
     } | {
         id: string;
         kind: "conditional";
-        to: string;
         from: string;
+        to: string;
         route: string;
     } | {
         id: string;
         kind: "fan_out";
-        to: string;
         from: string;
+        to: string;
         branch_id: string;
         owner_join_id: string;
     } | {
         id: string;
         kind: "back_edge";
-        to: string;
         from: string;
+        to: string;
         route: string;
         max_traversals: number;
     })[];
@@ -1452,8 +1452,8 @@ export declare const graphNodeResultSchema: z.ZodObject<{
     }>, "many">;
     external_idempotency_key: z.ZodOptional<z.ZodString>;
 }, "strict", z.ZodTypeAny, {
-    outcome: "failed" | "succeeded";
     attempt_id: string;
+    outcome: "failed" | "succeeded";
     evidence_refs: {
         kind: "command" | "file" | "url" | "test" | "human";
         ref: string;
@@ -1463,8 +1463,8 @@ export declare const graphNodeResultSchema: z.ZodObject<{
     output_summary?: string | undefined;
     external_idempotency_key?: string | undefined;
 }, {
-    outcome: "failed" | "succeeded";
     attempt_id: string;
+    outcome: "failed" | "succeeded";
     evidence_refs: {
         kind: "command" | "file" | "url" | "test" | "human";
         ref: string;

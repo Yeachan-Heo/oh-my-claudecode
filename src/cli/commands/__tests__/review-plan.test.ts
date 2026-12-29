@@ -4,8 +4,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { reviewCommand } from '../review.js';
 
@@ -103,5 +103,120 @@ describe('omc review plan', () => {
     await reviewCommand(['plan', '--frobnicate'], cwd);
 
     expect(process.exitCode).toBe(1);
+  });
+
+  describe('unit suggestion (OMC_REVIEW_SUGGEST_UNITS)', () => {
+    const savedSwitch = process.env.OMC_REVIEW_SUGGEST_UNITS;
+
+    // One new file per entry, with the given number of lines; the change is only these files.
+    const writeFiles = async (sizes: Record<string, number>): Promise<void> => {
+      for (const [path, lines] of Object.entries(sizes)) {
+        await mkdir(dirname(join(cwd, path)), { recursive: true });
+        await writeFile(join(cwd, path), 'export const v = 1;\n'.repeat(lines));
+      }
+    };
+    const fortyFiles = (): Record<string, number> =>
+      Object.fromEntries(
+        Array.from({ length: 40 }, (_, index): [string, number] => [`dir-${index % 8}/file-${index}.ts`, 1]),
+      );
+    const sizedFiles = (sizes: number[]): Record<string, number> =>
+      Object.fromEntries(sizes.map((lines, index): [string, number] => [`part-${index}.ts`, lines]));
+
+    beforeEach(() => {
+      // Put the tracked a.ts back, so the change holds only the files that each test writes.
+      git('checkout', '--', 'a.ts');
+    });
+
+    afterEach(() => {
+      if (savedSwitch === undefined) delete process.env.OMC_REVIEW_SUGGEST_UNITS;
+      else process.env.OMC_REVIEW_SUGGEST_UNITS = savedSwitch;
+    });
+
+    it('suggests units for 40 files in 8 directories, and each file appears in one unit', async () => {
+      process.env.OMC_REVIEW_SUGGEST_UNITS = '1';
+      await writeFiles(fortyFiles());
+
+      await reviewCommand(['plan', '--json'], cwd);
+
+      const plan = JSON.parse(logged.join('\n')) as {
+        units: Array<{ files: string[] }>;
+        uncovered: string[];
+        suggestUnits: boolean;
+        extraPasses: number;
+      };
+      expect(plan.suggestUnits).toBe(true);
+      expect(plan.extraPasses).toBe(plan.units.length * 2);
+      expect(plan.uncovered).toEqual([]);
+      expect(plan.units.flatMap((unit) => unit.files).sort()).toEqual(Object.keys(fortyFiles()).sort());
+    });
+
+    it('does not suggest for 29 files and 1499 changed lines', async () => {
+      process.env.OMC_REVIEW_SUGGEST_UNITS = '1';
+      await writeFiles(sizedFiles([...Array(28).fill(52), 43]));
+
+      await reviewCommand(['plan', '--json'], cwd);
+
+      const plan = JSON.parse(logged.join('\n')) as { suggestUnits: boolean; extraPasses: number };
+      expect(plan.suggestUnits).toBe(false);
+      expect(plan.extraPasses).toBe(0);
+    });
+
+    it('suggests for 29 files that reach 1500 changed lines', async () => {
+      process.env.OMC_REVIEW_SUGGEST_UNITS = '1';
+      await writeFiles(sizedFiles([...Array(28).fill(52), 44]));
+
+      await reviewCommand(['plan', '--json'], cwd);
+
+      expect((JSON.parse(logged.join('\n')) as { suggestUnits: boolean }).suggestUnits).toBe(true);
+    });
+
+    it('does not count excluded files toward the file or line limits', async () => {
+      process.env.OMC_REVIEW_SUGGEST_UNITS = '1';
+      await writeFiles({
+        ...sizedFiles(Array(27).fill(1)),
+        'package-lock.json': 3000,
+        'node_modules/pkg/index.js': 1,
+        'vendor/lib.ts': 1,
+        '.omc/state/session.json': 1,
+      });
+
+      await reviewCommand(['plan', '--json'], cwd);
+
+      const plan = JSON.parse(logged.join('\n')) as {
+        excluded: Array<{ reason: string }>;
+        suggestUnits: boolean;
+      };
+      expect(plan.excluded.map((entry) => entry.reason).sort()).toEqual(['lockfile', 'omc-state', 'vendored', 'vendored']);
+      expect(plan.suggestUnits).toBe(false);
+    });
+
+    it('adds no suggestion keys to the JSON plan while the switch is off', async () => {
+      delete process.env.OMC_REVIEW_SUGGEST_UNITS;
+      await writeFiles(fortyFiles());
+
+      await reviewCommand(['plan', '--json'], cwd);
+
+      const plan = JSON.parse(logged.join('\n')) as Record<string, unknown>;
+      expect(plan).not.toHaveProperty('suggestUnits');
+      expect(plan).not.toHaveProperty('extraPasses');
+    });
+
+    it('adds no suggestion line to the text plan while the switch is off', async () => {
+      delete process.env.OMC_REVIEW_SUGGEST_UNITS;
+      await writeFiles(fortyFiles());
+
+      await reviewCommand(['plan'], cwd);
+
+      expect(logged.join('\n')).not.toContain('Suggest units');
+    });
+
+    it('prints the suggestion in the text plan while the switch is on', async () => {
+      process.env.OMC_REVIEW_SUGGEST_UNITS = '1';
+      await writeFiles(fortyFiles());
+
+      await reviewCommand(['plan'], cwd);
+
+      expect(logged.join('\n')).toMatch(/Suggest units: yes, \d+ extra passes/);
+    });
   });
 });

@@ -2,14 +2,15 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { randomUUID } from 'crypto';
 import { spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { constants as osConstants, tmpdir } from 'os';
 import { join } from 'path';
 import { Command } from 'commander';
 import { AFK_INCLUDE_USER_SETTINGS_ENV } from '../../hooks/session-end/spawn-next.js';
 import { getSessionStateDir } from '../../lib/worktree-paths.js';
 import { getPrdPath, type PRD } from '../../hooks/ralph/prd.js';
+import { isProcessAlive } from '../../platform/process-utils.js';
 import { loopGateCommands, prepareRalphSkill, ralphAfkArgv, ralphCommand, RALPH_AFK_FEEDBACK_ENV } from '../commands/ralph.js';
-import { carryLoopState, claudeCmdInvocation, parseReviewVerdict, ralphLoopCommand, type RalphLoopDeps } from '../commands/ralph-loop.js';
+import { carryLoopState, claudeCmdInvocation, parseReviewVerdict, parseSessionTimeoutMs, ralphLoopCommand, type RalphLoopDeps } from '../commands/ralph-loop.js';
 
 type SessionCall = {
   role: 'worker' | 'reviewer';
@@ -115,6 +116,46 @@ function stdinIsTty(value: boolean): () => void {
     if (previous) Object.defineProperty(process.stdin, 'isTTY', previous);
     else delete (process.stdin as { isTTY?: boolean }).isTTY;
   };
+}
+
+/**
+ * A fake worker that starts a grandchild in the session's process group, writes the grandchild's pid to
+ * FAKE_GRANDCHILD_PID_FILE, and then busy-waits for `ms` milliseconds. The grandchild exits on its own after 20 s.
+ */
+function grandchildWorker(ms: number): string {
+  return String.raw`if (role === 'worker') {
+  const grandchild = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' });
+  fs.writeFileSync(process.env.FAKE_GRANDCHILD_PID_FILE, String(grandchild.pid));
+  const started = Date.now();
+  while (Date.now() - started < ${ms}) { /* busy */ }
+}
+`;
+}
+
+/** Whether a pid still names a running process; an exited process that is not reaped yet (a zombie) counts as gone. */
+function processRunning(pid: number): boolean {
+  if (!isProcessAlive(pid)) return false;
+  try {
+    return !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+  } catch {
+    return true;
+  }
+}
+
+/** Asserts that the process is gone, allowing a moment for the kill to land and for init to reap it. */
+async function expectDead(pid: number): Promise<void> {
+  for (let attempt = 0; attempt < 50 && processRunning(pid); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  expect(processRunning(pid), `process ${pid} is still running`).toBe(false);
+}
+
+/** Polls until the condition holds; the assertion fails after about 10 s. */
+async function waitUntil(condition: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200 && !condition(); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  expect(condition()).toBe(true);
 }
 
 const verify = vi.fn((_sessionId: string, _directory: string, _commands: string[]) => 0);
@@ -401,14 +442,77 @@ describe('omc ralph loop', () => {
     expect(readCalls(logPath)).toEqual([]);
   });
 
-  it('ends a worker session that outlives OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS with exit 1 and starts no reviewer', async () => {
-    writeFakeClaude(bin, `if (role === 'worker') { const started = Date.now(); while (Date.now() - started < 10000) { /* busy */ } }\n` + ALWAYS_SHIP);
+  it('ends a worker session that outlives OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS with exit 1, kills its grandchild and starts no reviewer', async () => {
+    const grandchildPidFile = join(bin, 'grandchild.pid');
+    writeFakeClaude(bin, grandchildWorker(10_000) + ALWAYS_SHIP);
+    vi.stubEnv('FAKE_GRANDCHILD_PID_FILE', grandchildPidFile);
     vi.stubEnv('OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS', '1');
     await runLoop(['add tests', '--yes', '--max-iterations', '1']);
 
     expect(process.exitCode).toBe(1);
     expect(splitCalls(logPath).reviewers).toHaveLength(0);
+    expect(existsSync(grandchildPidFile), 'the worker started its grandchild').toBe(true);
+    await expectDead(Number(readFileSync(grandchildPidFile, 'utf8')));
   }, 30_000);
+
+  it('parses the session timeout: unset is 7200 s, 0 is no limit, and anything else must be a whole number of seconds', () => {
+    expect(parseSessionTimeoutMs(undefined)).toBe(7_200_000);
+    expect(parseSessionTimeoutMs('  ')).toBe(7_200_000);
+    expect(parseSessionTimeoutMs('0')).toBeUndefined();
+    expect(parseSessionTimeoutMs('1')).toBe(1_000);
+    expect(parseSessionTimeoutMs('2147483')).toBe(2_147_483_000);
+    expect(parseSessionTimeoutMs('2147484')).toBeNull();
+    expect(parseSessionTimeoutMs('abc')).toBeNull();
+    expect(parseSessionTimeoutMs('1.5')).toBeNull();
+    expect(parseSessionTimeoutMs('-1')).toBeNull();
+  });
+
+  it('accepts 0 as no session limit and runs a normal session', async () => {
+    writeFakeClaude(bin, PRD_WRITER + ALWAYS_SHIP);
+    vi.stubEnv('OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS', '0');
+    await runLoop(['add tests', '--yes', '--max-iterations', '1']);
+
+    expect(process.exitCode).toBe(0);
+    expect(splitCalls(logPath).reviewers).toHaveLength(1);
+  }, 20_000);
+
+  it('refuses a session timeout that is not a whole number of seconds, with exit 1 and no session', async () => {
+    writeFakeClaude(bin, PRD_WRITER + ALWAYS_SHIP);
+    vi.stubEnv('OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS', 'abc');
+    await runLoop(['add tests', '--yes', '--max-iterations', '1']);
+
+    expect(process.exitCode).toBe(1);
+    expect(readCalls(logPath)).toEqual([]);
+  });
+
+  it('ends the session tree when SIGTERM reaches the loop, exits 143 and leaves no child alive', async () => {
+    const grandchildPidFile = join(bin, 'grandchild.pid');
+    writeFakeClaude(bin, grandchildWorker(10_000) + ALWAYS_SHIP);
+    vi.stubEnv('FAKE_GRANDCHILD_PID_FILE', grandchildPidFile);
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    try {
+      const loop = runLoop(['add tests', '--yes', '--max-iterations', '1']);
+      await waitUntil(() => existsSync(grandchildPidFile));
+      // Delivered in-process: a real SIGTERM would also reach the test runner.
+      process.emit('SIGTERM', 'SIGTERM');
+      await loop;
+
+      expect(exit).toHaveBeenCalledWith(128 + osConstants.signals.SIGTERM);
+    } finally {
+      exit.mockRestore();
+    }
+    await expectDead(Number(readFileSync(grandchildPidFile, 'utf8')));
+  }, 30_000);
+
+  it('removes its signal handlers when a session ends', async () => {
+    const counts = (): number[] => ['SIGHUP', 'SIGINT', 'SIGTERM'].map((signal) => process.listenerCount(signal));
+    const before = counts();
+    writeFakeClaude(bin, PRD_WRITER + ALWAYS_SHIP);
+    await runLoop(['add tests', '--yes', '--max-iterations', '1']);
+
+    expect(process.exitCode).toBe(0);
+    expect(counts()).toEqual(before);
+  }, 20_000);
 
   /** Runs the loop with the real `omc ralph verify` gate: the project PRD supplies the gate commands and the reviewer's criteria. */
   async function runLoopWithRealGate(args: string[]): Promise<void> {

@@ -26,6 +26,13 @@ export declare function activeProfileName(root?: string): string | undefined;
  * Directory for `omc launch`: an explicit --profile wins, then a CLAUDE_CONFIG_DIR
  * set by the caller, then the sticky profile from `omc profile use`. Returns
  * undefined when none applies.
+ * @deprecated The --profile flag is deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function resolveLaunchProfileDir(explicitName: string | undefined): string | undefined;
+/**
+ * The environment of `omc setup` for a profile. Switches loaded from the default folder's settings.json are removed, so
+ * they do not reach the profile. A shell value stays.
+ */
+export declare function profileSetupEnv(profileDir: string, env?: NodeJS.ProcessEnv, loaded?: ReadonlyMap<string, string>): NodeJS.ProcessEnv;
+/** @deprecated The omc profile command and --profile flag are deprecated. Removed in the next major; see docs/MIGRATION.md. */
 export declare function profileCommand(deps?: ProfileCommandDeps): Command;

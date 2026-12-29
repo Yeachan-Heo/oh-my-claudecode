@@ -19,7 +19,7 @@ import {
   advanceWorkerWorktreeToBase,
   assertWorkerWorktreeHasBase,
   autoCommitWorkerWorktree,
-  untrackedFilesUnder,
+  CLAUDE_HOOK_SETTINGS_PATH,
   getWorktreePath,
   isInstalledRootAgentsOverlay,
   workerWorktreeChangesOutside,
@@ -479,7 +479,9 @@ export async function teamReadWorkerHeartbeat(
   cwd: string,
 ): Promise<WorkerHeartbeat | null> {
   const p = absPath(cwd, TeamPaths.heartbeat(teamName, workerName));
-  return readJsonSafe<WorkerHeartbeat>(p);
+  const heartbeat = await readJsonSafe<WorkerHeartbeat>(p);
+  // A file without last_turn_at holds no heartbeat yet (a read role's placeholder is {}): it reads as a missing file.
+  return heartbeat && typeof heartbeat.last_turn_at === 'string' ? heartbeat : null;
 }
 
 export async function teamUpdateWorkerHeartbeat(
@@ -853,13 +855,31 @@ export async function teamClaimTask(
 }
 
 /**
- * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
- * overlay, and untracked `.claude/` content. A tracked change in `.claude/` is the worker's own work.
+ * Track record write for a finished task. The switch is decided at team start and stored in the config:
+ * worker processes never get OMC_TEAM_TRACK_RECORD. Shared by the status transition and the CLI verdict publish.
  */
-function isHarnessOverlayEntry(statusPath: string, status: string, agentsIsOverlay: boolean): boolean {
+export async function recordTeamTrackRecordOutcome(
+  teamName: string,
+  cwd: string,
+  owner: string,
+  outcome: 'completed' | 'failed',
+  durationMs: number,
+): Promise<void> {
+  const config = await teamReadConfig(teamName, cwd);
+  if (!config || config.track_record_enabled !== true) return;
+  const worker = config.workers.find((candidate) => candidate.name === owner);
+  if (!worker?.worker_cli) return;
+  await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
+}
+
+/**
+ * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
+ * overlay, and `.claude/settings.local.json`, the OMC hook file, always. Other `.claude/` content, settings.json included, is the worker's own work.
+ */
+function isHarnessOverlayEntry(statusPath: string, agentsIsOverlay: boolean): boolean {
   const path = statusPath.replace(/\/$/, '');
   if (path === 'AGENTS.md') return agentsIsOverlay;
-  return (path === '.claude' || path.startsWith('.claude/')) && status === '??';
+  return path === CLAUDE_HOOK_SETTINGS_PATH;
 }
 
 /** Completion retries its commit and status check while another git process holds the index lock. */
@@ -880,23 +900,18 @@ async function completionRefusalFor(
   wtPath: string,
   autoMerge: boolean,
 ): Promise<string | undefined> {
-  // The new .claude files are listed before every commit attempt and kept across the retries: a file an earlier attempt staged no
-  // longer lists as untracked, so a retry after a failed unstage would commit it unless the earlier listing still counts.
-  const claudeNewFiles = new Set<string>();
   for (let attempt = 1; ; attempt += 1) {
     const blocked = workerWorktreeCommitBlock(wtPath);
     const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
     let commitError: string | undefined;
     if (blocked === undefined && autoMerge) {
-      const listed = untrackedFilesUnder(wtPath, ['.claude']);
-      if ('error' in listed) {
-        commitError = listed.error;
-      } else {
-        for (const file of listed.files) claudeNewFiles.add(file);
-        commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], [...claudeNewFiles], COMPLETION_COMMIT_MESSAGE);
-      }
+      commitError = autoCommitWorkerWorktree(
+        wtPath,
+        agentsIsOverlay ? ['AGENTS.md', CLAUDE_HOOK_SETTINGS_PATH] : [CLAUDE_HOOK_SETTINGS_PATH],
+        COMPLETION_COMMIT_MESSAGE,
+      );
     }
-    const check = workerWorktreeChangesOutside(wtPath, (statusPath, status) => isHarnessOverlayEntry(statusPath, status, agentsIsOverlay));
+    const check = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay));
     const retry = blocked !== undefined || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? '');
     if (retry && attempt < COMPLETION_ATTEMPTS) {
       await new Promise<void>((resolve) => setTimeout(resolve, COMPLETION_RETRY_MS));
@@ -937,24 +952,6 @@ export async function completionMetadataFor(
   if (refusal !== undefined) return { worktree_completion_refusal: refusal };
   const head = workerWorktreeHead(wtPath);
   return head ? { worktree_completion_commit: head } : undefined;
-}
-
-/**
- * Track record write for a finished task. The switch is decided at team start and stored in the config:
- * worker processes never get OMC_TEAM_TRACK_RECORD. Shared by the status transition and the CLI verdict publish.
- */
-export async function recordTeamTrackRecordOutcome(
-  teamName: string,
-  cwd: string,
-  owner: string,
-  outcome: 'completed' | 'failed',
-  durationMs: number,
-): Promise<void> {
-  const config = await teamReadConfig(teamName, cwd);
-  if (!config || config.track_record_enabled !== true) return;
-  const worker = config.workers.find((candidate) => candidate.name === owner);
-  if (!worker?.worker_cli) return;
-  await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
 }
 
 export async function teamTransitionTaskStatus(

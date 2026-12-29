@@ -788,11 +788,14 @@ describe.runIf(process.platform !== "win32")("omc graph status", () => {
     rmSync(projection);
     makeFifo(projection);
 
+    // The CLI reads its settings from CLAUDE_CONFIG_DIR: the child gets an empty directory of its own, not the developer's.
+    const configDir = realpathSync(mkdtempSync(join(tmpdir(), "graph-status-config-")));
+    tempDirs.push(configDir);
     // Run in a child process: an open() that blocks on a FIFO would hang the test worker itself.
     const cli = spawnSync(
       process.execPath,
       ["--import", "tsx", CLI_ENTRY, "graph", "status", "st-fifo", "--runs-root", runs],
-      { cwd: REPO_ROOT, encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" },
+      { cwd: REPO_ROOT, encoding: "utf8", env: { ...process.env, CLAUDE_CONFIG_DIR: configDir }, timeout: 60_000, killSignal: "SIGKILL" },
     );
     expect(cli.signal, `the command hung on the FIFO: ${cli.stderr}`).toBeNull();
     expect(cli.status, cli.stderr).toBe(4);

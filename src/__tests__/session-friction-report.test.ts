@@ -115,6 +115,35 @@ describe('session friction report', () => {
     expect(session?.replayToolCalls).toBe(1);
   });
 
+  it('counts a tool call once when the transcript and the replay trace both record it', async () => {
+    const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+    const toolUse = { type: 'tool_use', name: 'Read', input: { file_path: 'src/index.ts' } };
+    writeJsonl(join(currentProjectDir, 'session-both.jsonl'), [
+      { sessionId: 'session-both', cwd: repoRoot, type: 'assistant', timestamp: '2026-03-09T12:00:00.000Z', message: { role: 'assistant', content: [toolUse] } },
+      { sessionId: 'session-both', cwd: repoRoot, type: 'assistant', timestamp: '2026-03-09T12:01:00.000Z', message: { role: 'assistant', content: [toolUse] } },
+      { sessionId: 'session-both', cwd: repoRoot, type: 'assistant', timestamp: '2026-03-09T12:02:00.000Z', message: { role: 'assistant', content: [toolUse] } },
+    ]);
+    const replayDir = join(getOmcRoot(repoRoot), 'state');
+    writeJsonl(join(replayDir, 'agent-replay-session-both.jsonl'), [
+      { sessionId: 'session-both', event: 'tool_end', agent: 'agent-1', tool: 'Read', duration_ms: 10 },
+      { sessionId: 'session-both', event: 'tool_end', agent: 'agent-1', tool: 'Read', duration_ms: 10 },
+      { sessionId: 'session-both', event: 'tool_end', agent: 'agent-1', tool: 'Read', duration_ms: 10 },
+    ]);
+    writeJsonl(join(replayDir, 'agent-replay-session-trace-only.jsonl'), [
+      { sessionId: 'session-trace-only', event: 'tool_end', agent: 'agent-1', tool: 'Bash', duration_ms: 10 },
+    ]);
+
+    const both = await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId: 'session-both' });
+    expect(both.sessions[0].toolCalls).toBe(3);
+    expect(both.sessions[0].replayToolCalls).toBe(3);
+    expect(both.totals.toolCalls).toBe(3);
+    expect(formatSessionFrictionReport(both)).toContain('   Tools/errors: 3 tool events');
+
+    const traceOnly = await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId: 'session-trace-only' });
+    expect(traceOnly.sessions[0].replayToolCalls).toBe(1);
+    expect(traceOnly.totals.toolCalls).toBe(1);
+  });
+
   it.each(['other-project', 'OTHER-PROJECT'])('scans transcripts for a named project filter outside the working directory (%s)', async (project) => {
     const otherProject = join(tempRoot, 'workspace', 'other-project');
     const otherProjectDir = join(claudeDir, 'projects', encodeProjectPath(otherProject));

@@ -1,6 +1,7 @@
 /**
  * Attention queue: the sessions that wait for a person, as the host lists them (`claude agents --json --all`), plus the
- * OMC items that wait for one (ultragoal goals to review and blocked mission workers). The callers check OMC_ATTENTION=1.
+ * OMC items that wait for one (ultragoal goals to review, blocked mission workers) and the sessions a restart or a crash
+ * interrupted (recovery records, see src/features/session-recovery). The HUD checks OMC_ATTENTION=1; the command does not.
  */
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -10,7 +11,9 @@ import { claudeInvocation } from '../../platform/claude-invocation.js';
 import { DEFAULT_MISSION_BOARD_CONFIG, listMissionBoardSessionIds, mergeMissionBoardStates, readMissionBoardState, } from '../../hud/mission-board.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
 import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
-import { openWishes } from '../../../scripts/lib/wishlist.mjs';
+import { openAsks, openWishes, sharedProjectDir } from '../../../scripts/lib/wishlist.mjs';
+import { globalStateRoot } from '../../../scripts/lib/session-recover.mjs';
+import { scanRecoverableSessions } from '../session-recovery/scan.js';
 import { listUltragoalPlanIds, readUltragoalPlan, ultragoalGoalsPath, } from '../../ultragoal/artifacts.js';
 /** The host read gets this long; a host that takes longer is reported as `timeout`. */
 export const HOST_READ_TIMEOUT_MS = 2000;
@@ -249,6 +252,40 @@ function missionItems(cwd, location, host, hasPanel) {
         ];
     });
 }
+const INTERRUPTED_WHAT = {
+    interrupted_turn: 'a turn was running',
+    interrupted_prompt: 'a prompt got no answer',
+    degraded_history: 'the transcript is unreadable',
+};
+function interruptedSummary(candidate) {
+    const why = candidate.reason === 'boot-changed' ? 'the machine restarted' : 'the claude host exited';
+    return `${INTERRUPTED_WHAT[candidate.kind]}; ${why}`;
+}
+/**
+ * Sessions a restart or a crash interrupted: the recovery scan lists them only with proof that they stopped (a started turn
+ * and a claude host that is gone). Recovery records exist only while OMC_RECOVER=1. A scan that fails adds no items.
+ */
+function recoverItems(env) {
+    let candidates;
+    try {
+        candidates = scanRecoverableSessions({ globalRoot: globalStateRoot(env) });
+    }
+    catch {
+        return [];
+    }
+    return candidates.map((candidate) => ({
+        source: 'recover',
+        kind: 'interrupted',
+        severity: 'medium',
+        waiting_on: 'user',
+        session_id: candidate.sessionId,
+        location: locationOf(candidate.cwd),
+        started_at: null,
+        summary: interruptedSummary(candidate),
+        recommended_action: 'omc recover',
+        operator_question: null,
+    }));
+}
 function compareTimes(a, b) {
     if (a === b)
         return 0;
@@ -263,10 +300,11 @@ function compareItems(a, b) {
     return bySeverity !== 0 ? bySeverity : compareTimes(a.started_at, b.started_at);
 }
 /**
- * Collects the attention queue: one host read, one read of each OMC source, sorted by severity and then by start time.
+ * Collects the attention queue: one host read, one read of each OMC source and of the recovery records, sorted by severity
+ * and then by start time.
  * Without `all`, only the items of the location of `cwd` are kept. A host that fails is reported in `host`; the OMC
- * items are listed either way. The open wishes of the project come in `wishes` when OMC_WISHLIST=1; they do not touch
- * the queue.
+ * items are listed either way. The open wishes and the open questions of the agents (`asks`) of the project come when
+ * OMC_WISHLIST=1; they do not touch the queue.
  */
 export async function collectAttention(options) {
     const cwd = resolve(options.cwd);
@@ -287,21 +325,24 @@ export async function collectAttention(options) {
         if (entry)
             hostItems.push(entry);
     }
-    const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, host, hasPanel)]
+    const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, host, hasPanel), ...recoverItems(env)]
         .filter((entry) => options.all === true || entry.location === here)
         .sort(compareItems);
     let wishes = [];
+    let asks = [];
     if (env.OMC_WISHLIST === '1') {
         try {
             // the omc root of the project, not of the subdirectory `cwd` (same root as `omc wish`)
             const worktreeRoot = (env.OMC_STATE_DIR ? getGitTopLevel(cwd) : getWorktreeRoot(cwd)) ?? cwd;
             wishes = openWishes(getOmcRoot(worktreeRoot, env));
+            // the questions live under the shared root of the repository, not under the worktree's own
+            asks = openAsks(getOmcRoot(sharedProjectDir(cwd), env));
         }
         catch {
-            // an unreadable wish file adds no wishes; the queue stays as collected
+            // an unreadable wish or ask file adds nothing; the queue stays as collected
         }
     }
-    return { host: host.host, items, wishes };
+    return { host: host.host, items, wishes, asks };
 }
 /** One cache per directory (keyed by its realpath), so the HUD of a directory never shows the items of another one. */
 export function attentionCachePath(cwd) {
@@ -348,6 +389,7 @@ export function writeAttentionCache(result, cwd, now = new Date()) {
         host: result.host,
         items: result.items,
         wishes: result.wishes,
+        asks: result.asks,
     };
     const path = attentionCachePath(cwd);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -361,7 +403,9 @@ export function readAttentionCache(cwd) {
         const parsed = JSON.parse(readFileSync(attentionCachePath(cwd), 'utf8'));
         const valid = typeof parsed.generatedAt === 'string' && Array.isArray(parsed.items);
         // a cache written before the wish section has no `wishes`: it reads as none
-        return valid ? { ...parsed, wishes: Array.isArray(parsed.wishes) ? parsed.wishes : [] } : null;
+        return valid
+            ? { ...parsed, wishes: Array.isArray(parsed.wishes) ? parsed.wishes : [], asks: Array.isArray(parsed.asks) ? parsed.asks : [] }
+            : null;
     }
     catch {
         return null;

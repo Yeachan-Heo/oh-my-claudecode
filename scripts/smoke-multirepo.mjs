@@ -443,13 +443,20 @@ assert(
   'warnSiblingRetrofit must never write to legacy state dirs'
 );
 
-// (iii) Warning includes copy-pasteable migration command
+// (iii) Warning tells the user to copy legacy state by hand and does not promise that the flag copies it
 assert(
-  retrofitStderr.includes('OMC_MIGRATE_LEGACY_STATE=1'),
-  'Retrofit warning includes OMC_MIGRATE_LEGACY_STATE=1 migration command',
-  'Retrofit warning missing OMC_MIGRATE_LEGACY_STATE=1 migration hint',
+  retrofitStderr.includes('copy its state files by hand'),
+  'Retrofit warning tells the user to copy legacy state by hand',
+  'Retrofit warning missing the manual copy instruction',
   `stderr: ${retrofitStderr.slice(0, 300)}`,
-  'Warning must guide user to migration path'
+  'Warning must guide user to copy the legacy state to the shared directory'
+);
+assert(
+  !retrofitStderr.includes('To migrate legacy state: OMC_MIGRATE_LEGACY_STATE=1'),
+  'Retrofit warning does not promise that OMC_MIGRATE_LEGACY_STATE migrates legacy state',
+  'Retrofit warning promises that OMC_MIGRATE_LEGACY_STATE migrates legacy state (it does not)',
+  `stderr: ${retrofitStderr.slice(0, 300)}`,
+  'OMC_MIGRATE_LEGACY_STATE only copies mission-state.json within one state root'
 );
 
 rmSync(retrofitFixture, { recursive: true, force: true });

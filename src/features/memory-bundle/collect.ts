@@ -6,7 +6,7 @@
  * from its masked text, so the same element has the same id on every device and in every import.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
@@ -41,6 +41,8 @@ export interface CollectOptions {
   events?: boolean;
   /** Receives what the bundle does not carry, as `path: reason`. */
   skipped?: string[];
+  /** Receives the locations of the skill files and folders and of the notepad that cannot be read, instead of failing the collection. */
+  unreadable?: string[];
 }
 
 /** The ISO time of a stored time (epoch milliseconds or an ISO string); the epoch when it cannot be read. */
@@ -191,9 +193,14 @@ const LINK_SKIPPED =
 /**
  * The skill files the learner finds under the project root: `.md` files at any depth of the skill folders, read as the learner reads them.
  * A symbolic link named like a skill, or whose target is not a regular file (a folder, a broken or looping link), is not followed; it is added to
- * `skipped`, with the other entries the bundle cannot carry.
+ * `skipped`, with the other entries the bundle cannot carry. A folder that cannot be read fails the walk, unless `unreadable` is given: then its
+ * location is named there and its files are left out.
  */
-function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: string; path: string; location: string }> {
+function projectSkillFiles(
+  projectRoot: string,
+  skipped: string[],
+  unreadable: string[] | undefined,
+): Array<{ id: string; path: string; location: string }> {
   const found: Array<{ id: string; path: string; location: string }> = [];
   const leftOut = leftOutSkillRoots(projectRoot);
   for (const rel of SKILL_ROOTS) {
@@ -205,7 +212,14 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
     }
     const walk = (dir: string, depth: number): void => {
       if (depth > SKILL_DEPTH || !existsSync(dir)) return;
-      const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      let entries: Dirent[];
+      try {
+        entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      } catch (error) {
+        if (unreadable === undefined) throw error;
+        unreadable.push(join(rel, relative(root, dir)).split(sep).join('/'));
+        return;
+      }
       for (const entry of entries) {
         const path = join(dir, entry.name);
         if (entry.isSymbolicLink()) {
@@ -225,20 +239,31 @@ function projectSkillFiles(projectRoot: string, skipped: string[]): Array<{ id: 
   return found;
 }
 
-function skillElements(projectRoot: string, skipped: string[]): BundleElement[] {
-  return projectSkillFiles(projectRoot, skipped).map(({ id, path, location }) => ({
-    kind: 'skill',
-    id,
-    updated: fileTime(path),
-    body: readFileSync(path, 'utf8'),
-    meta: { location },
-  }));
+/** The text of a file. A file that cannot be read fails the collection, unless `unreadable` is given: then it is named there and left out. */
+function readTextOf(path: string, name: string, unreadable: string[] | undefined): string | undefined {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (error) {
+    if (unreadable === undefined) throw error;
+    unreadable.push(name);
+    return undefined;
+  }
 }
 
-function notepadElement(projectRoot: string): BundleElement | null {
+function skillElements(projectRoot: string, skipped: string[], unreadable: string[] | undefined): BundleElement[] {
+  const elements: BundleElement[] = [];
+  for (const { id, path, location } of projectSkillFiles(projectRoot, skipped, unreadable)) {
+    const body = readTextOf(path, location, unreadable);
+    if (body !== undefined) elements.push({ kind: 'skill', id, updated: fileTime(path), body, meta: { location } });
+  }
+  return elements;
+}
+
+function notepadElement(projectRoot: string, unreadable: string[] | undefined): BundleElement | null {
   const path = getWorktreeNotepadPath(projectRoot);
   if (!existsSync(path)) return null;
-  return { kind: 'notepad', id: 'notepad', updated: fileTime(path), body: readFileSync(path, 'utf8'), meta: {} };
+  const body = readTextOf(path, 'notepad', unreadable);
+  return body === undefined ? null : { kind: 'notepad', id: 'notepad', updated: fileTime(path), body, meta: {} };
 }
 
 function observationElements(omcRoot: string): BundleElement[] {
@@ -294,12 +319,12 @@ export function maskElement(element: BundleElement): BundleElement {
 export async function collectElements(projectRoot: string, options: CollectOptions = {}): Promise<BundleElement[]> {
   const memory = await loadProjectMemory(projectRoot);
   const pages = await readAllPages(projectRoot);
-  const notepad = notepadElement(projectRoot);
+  const notepad = notepadElement(projectRoot, options.unreadable);
   const elements: BundleElement[] = [
     ...(memory?.customNotes ?? []).map(noteElement),
     ...(memory?.userDirectives ?? []).map(directiveElement),
     ...pages.map(wikiElement),
-    ...skillElements(projectRoot, options.skipped ?? []),
+    ...skillElements(projectRoot, options.skipped ?? [], options.unreadable),
     ...(notepad ? [notepad] : []),
     ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
   ];

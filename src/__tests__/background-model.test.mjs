@@ -143,6 +143,38 @@ describe('background model: endpoint backend', () => {
     }
   });
 
+  it('under security.disableExternalLLM a remote fallback is left out: the local primary answers and no remote request or record is made', async () => {
+    const b = box();
+    const srv = await server();
+    const realFetch = globalThis.fetch;
+    const remoteCalls = [];
+    vi.stubGlobal('fetch', async (url, init) => {
+      if (String(url).startsWith('https://')) {
+        remoteCalls.push(String(url));
+        return new Response('{}', { status: 500 });
+      }
+      return realFetch(url, init);
+    });
+    try {
+      const file = join(b.root, 'endpoints.jsonc');
+      writeFileSync(file, JSON.stringify({
+        primary: 'main',
+        fallback: 'remote',
+        profiles: {
+          main: { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm', keySlots: [1] },
+          remote: { baseUrl: 'https://example.test/v1', model: 'm2', keySlots: [2], remoteOk: true },
+        },
+      }));
+      const answer = await completeInBackground({ purpose: 'test', messages: messages(), env: env(b, { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file, OMC_SECURITY: 'strict' }), holdFile: b.hold });
+      expect(answer.text).toBe('endpoint says hi');
+      expect(remoteCalls).toHaveLength(0);
+      expect(existsSync(join(b.root, 'state', 'endpoint-first-use.json'))).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      await srv.close();
+    }
+  });
+
   it('the first call records every remote profile of the pool in the state directory, a fallback that is not reached included', async () => {
     const b = box();
     const srv = await server();

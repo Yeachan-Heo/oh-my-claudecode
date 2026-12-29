@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile, fakeClaude, processAlive, waitProcessGone } from './_helpers.mjs';
@@ -14,6 +15,23 @@ import { makeTmp, writeProfile, fakeClaude, processAlive, waitProcessGone } from
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
 const SERVICE_CLI = fileURLToPath(new URL('../../../scripts/provider/provider-local-service.cjs', import.meta.url));
 const WORKER = fileURLToPath(new URL('../../../scripts/provider/provider-worker.cjs', import.meta.url));
+
+// The leader of a server that ends its main thread with a raw exit syscall: it stays a zombie while its other thread sleeps. Linux, python3,
+// and the exit syscall numbers of x86_64 or aarch64 only.
+const ZOMBIE_LEADER = [
+  'import ctypes, platform, threading, time',
+  'threading.Thread(target=lambda: time.sleep(30)).start()',
+  "ctypes.CDLL(None).syscall({'x86_64': 60, 'aarch64': 93}[platform.machine()], 0)",
+].join('\n');
+const canLeaveZombieLeader = process.platform === 'linux' && ['x64', 'arm64'].includes(process.arch) && spawnSync('python3', ['-c', ''], { stdio: 'ignore' }).status === 0;
+const isZombie = (pid) => {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+  } catch {
+    return false;
+  }
+};
 
 // Replaces a record file whole (a temp file, then rename), as the supervisor does: a reader never sees a half-written record.
 function writeRecord(file, record) {
@@ -37,11 +55,12 @@ function nextEvent(dir, name) {
   });
 }
 
-// Polls until the condition holds (a wait on an event, not a delay); fails after 10 s.
+// Polls until the condition holds (a wait on an event, not a delay); fails after 10 s. The deadline is monotonic, so a wall-clock
+// adjustment cannot end the wait early.
 async function waitUntil(condition) {
-  const deadline = Date.now() + 10_000;
+  const deadline = performance.now() + 10_000;
   while (!condition()) {
-    if (Date.now() > deadline) throw new Error('the awaited event did not happen within 10 s');
+    if (performance.now() > deadline) throw new Error('the awaited event did not happen within 10 s');
     await new Promise((done) => setTimeout(done, 20));
   }
 }
@@ -259,7 +278,14 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     const f = await fixture({ wrapper: true, idleStopMs: 1000 });
     const r = await launch(f);
     expect(r.status, r.stderr).toBe(0);
-    expect(await waitProcessGone(serverPid(f), 4000)).toBe(true);
+    // Wait for the supervisor's idle-stop decision instead of a fixed bound from the launch: on a slow runner its tick and health probe
+    // can be delayed. The decision is recorded in the service log before the server is signalled; the server must then end, and the
+    // supervisor allows TERM_WAIT_MS before it escalates to SIGKILL.
+    await waitUntil(() => {
+      const log = findFile(f.dir, 'service.log');
+      return log !== null && readFileSync(log, 'utf8').includes('stopping the server: idle for 1000 ms without leases');
+    });
+    expect(await waitProcessGone(serverPid(f), 10000)).toBe(true);
     expect(JSON.parse(cli(f, 'status').stdout)).toMatchObject({ healthy: false, server: 'stopped' });
   });
 
@@ -273,6 +299,22 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(stop.status, stop.stderr).toBe(0);
     expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
   });
+
+  it.skipIf(!canLeaveZombieLeader)('(15) a server whose leader is a zombie while another thread runs counts as running in status', async () => {
+    const f = await fixture({ idleStopMs: 0 });
+    const leader = spawn('python3', ['-c', ZOMBIE_LEADER], { detached: true, stdio: 'ignore' });
+    const pid = leader.pid;
+    try {
+      await waitUntil(() => isZombie(pid));
+      // A record that names the server by its pid alone (no start identity): status judges it by the pid and then by its group.
+      const pidFile = join(f.dir, 'state', 'local-service', 'service.pid');
+      mkdirSync(dirname(pidFile), { recursive: true });
+      writeFileSync(pidFile, JSON.stringify({ runner: null, server: { pid }, ready: true, ts: Date.now() }));
+      expect(JSON.parse(cli(f, 'status').stdout)).toMatchObject({ server: 'running' });
+    } finally {
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* the group has already ended */ }
+    }
+  }, 30000);
 
   it('(5) a relative command: exit 2 before any start, the service is not started', async () => {
     const f = await fixture({ localService: { command: 'stub-llm' } });
@@ -299,10 +341,10 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
 
   it('(11) a server that ends at once: the launcher exits 6 with the masked tail well before readyTimeoutMs, and only one server is started', async () => {
     const f = await fixture({ mode: 'exit', readyTimeoutMs: 60000 });
-    const began = Date.now();
+    const began = performance.now();
     const r = await launch(f);
     expect(r.status, r.stderr).toBe(6);
-    expect(Date.now() - began).toBeLessThan(15000);
+    expect(performance.now() - began).toBeLessThan(15000);
     expect(r.called).toBe(false);
     expect(r.stderr).toContain('stub: bad argument');
     expect(r.stderr).not.toContain('sk-test123456');
@@ -330,7 +372,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   // saved record says ready before they make a ready service fail, so the failure hits a service that is ready. A fixed sleep is not enough
   // on a loaded machine: the wait polls the record and fails after 10 s.
   const waitReady = async (f) => {
-    const deadline = Date.now() + 10_000;
+    const deadline = performance.now() + 10_000;
     for (;;) {
       const pidFile = findFile(f.dir, 'service.pid');
       if (pidFile !== null) {
@@ -340,7 +382,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
           // the record is being written: read it again
         }
       }
-      if (Date.now() > deadline) throw new Error('the service record never became ready');
+      if (performance.now() > deadline) throw new Error('the service record never became ready');
       await new Promise((done) => setTimeout(done, 100));
     }
   };

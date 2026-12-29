@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
@@ -12,6 +12,9 @@ const REPO_ROOT = join(__dirname, '..', '..', '..');
 const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli', 'index.ts');
 const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 const REVIEW_TIMEOUT_MS = 120_000;
+// The CLI reads its settings from CLAUDE_CONFIG_DIR. The spawned runs use this empty directory, not the developer's.
+const CONFIG_DIR = mkdtempSync(join(tmpdir(), 'omc-extragoal-config-'));
+afterAll(() => rmSync(CONFIG_DIR, { recursive: true, force: true }));
 
 interface CliResult {
   status: number | null;
@@ -111,7 +114,7 @@ function runCli(root: string, args: readonly string[], env: Record<string, strin
   const result = spawnSync(process.execPath, ['--import', TSX_LOADER, CLI_ENTRY, ...args], {
     cwd: root,
     encoding: 'utf8',
-    env: { ...process.env, CLAUDECODE: '', ...env },
+    env: { ...process.env, CLAUDECODE: '', CLAUDE_CONFIG_DIR: CONFIG_DIR, ...env },
   });
   return { status: result.status, stdout: result.stdout || '', stderr: result.stderr || '' };
 }

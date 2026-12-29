@@ -29,6 +29,8 @@ export interface McpServerEvidence {
     ocPath: string;
 }
 export interface PolicyEvidence {
+    /** The repository directory the evidence was read for. */
+    cwd: string;
     /** Settings sources, highest precedence first. */
     settings: SettingsSource[];
     mcpServers: McpServerEvidence[];

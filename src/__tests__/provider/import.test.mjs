@@ -136,6 +136,107 @@ describe.skipIf(process.platform === 'win32')('provider import', () => {
     expect(existsSync(`${s.file}.bak`)).toBe(false);
   });
 
+  // A local server's manifest file (Ollama-like): one model, OpenAI-compatible chat, the given base_url.
+  function localSource(s, baseUrl = 'http://127.0.0.1:11434/v1', extra = {}) {
+    const path = join(s.dir, 'local.json');
+    const provider = { name: 'Ollama Local', base_url: baseUrl, protocol: 'openai_chat_completions', models: ['qwen2.5-coder:7b'], ...extra };
+    writeFileSync(path, JSON.stringify({ provider }), { mode: 0o600 });
+    return path;
+  }
+
+  it('--loopback --context-window writes a keyless profile from a file on a loopback host, and the profile loads with its window', async () => {
+    const s = setup('loopback', EXISTING);
+    const result = await run(['--file', localSource(s), '--loopback', '--context-window', '32768', '--yes'], { env: s.env });
+    expect(result.code, result.all).toBe(0);
+    expect(result.out).toContain('address: http://127.0.0.1:11434/v1');
+    expect(result.out).toContain('window: 32768');
+    expect(result.out).toContain('key: none');
+    const profile = parsed(s.file).profiles['ollama-local'];
+    expect(profile.apiKey).toEqual({ none: true });
+    expect(profile.contextWindow).toBe(32768);
+    expect(profile.baseUrl).toBe('http://127.0.0.1:11434/v1');
+    expect(profile.models.sonnet).toEqual({ id: 'qwen2.5-coder:7b', wireApi: 'chat-completions' });
+    expect(parsed(s.file).profiles.a.baseUrl).toBe('https://a.example.test/anthropic');
+    expect(loadProfile(s.env, { name: 'ollama-local' }).profile.contextWindow).toBe(32768);
+  });
+
+  it('--loopback accepts localhost and [::1], over http or https', async () => {
+    for (const [index, base] of ['http://localhost:11434/v1', 'https://[::1]:11434/v1'].entries()) {
+      const s = setup(`loopbackhost${index}`);
+      const result = await run(['--file', localSource(s, base), '--loopback', '--context-window', '8192', '--yes'], { env: s.env });
+      expect(result.code, base).toBe(0);
+      expect(parsed(s.file).profiles['ollama-local'].baseUrl).toBe(base);
+    }
+  });
+
+  it('--loopback needs --context-window above 0: missing, zero or not a whole number is refused, and nothing is written', async () => {
+    const s = setup('window', EXISTING);
+    const source = localSource(s);
+    const cases = [['--loopback'], ['--loopback', '--context-window', '0'], ['--loopback', '--context-window', 'abc'], ['--loopback', '--context-window', '-5'], ['--loopback', '--context-window', '1.5']];
+    for (const flags of cases) {
+      const result = await run(['--file', source, ...flags, '--yes'], { env: s.env });
+      expect(result.code, flags.join(' ')).toBe(2);
+    }
+    const missing = await run(['--file', source, '--loopback', '--yes'], { env: s.env });
+    expect(missing.all).toContain('--context-window N');
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('--context-window without --loopback is refused: nothing is written', async () => {
+    const s = setup('windowalone', EXISTING);
+    const result = await run(['--file', localSource(s), '--context-window', '8192', '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    expect(result.all).toContain('--context-window needs --loopback');
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('--loopback refuses a link and a --manifest as the source, before any fetch: exit 2, nothing is written', async () => {
+    const s = setup('loopbacksource', EXISTING);
+    const flags = ['--loopback', '--context-window', '8192', '--yes'];
+    const link = await run([LINK_EXAMPLE, ...flags], { env: s.env });
+    expect(link.code).toBe(2);
+    expect(link.all).toContain('--loopback takes only --file PATH');
+    const manifest = await run(['--manifest', 'https://example.com/local.json', ...flags], { env: s.env });
+    expect(manifest.code).toBe(2);
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('--loopback refuses a home network address (192.168.1.5), another private address, a loopback address outside the list, a remote name and user info', async () => {
+    const s = setup('loopbackaddr', EXISTING);
+    const bases = ['http://192.168.1.5:11434/v1', 'http://10.0.0.5:11434/v1', 'http://127.0.0.2:11434/v1', 'https://api.example.com/v1', 'http://internal.test:11434/v1', 'http://user:pw@127.0.0.1:11434/v1'];
+    for (const base of bases) {
+      const result = await run(['--file', localSource(s, base), '--loopback', '--context-window', '8192', '--yes'], { env: s.env });
+      expect(result.code, base).toBe(2);
+      expect(result.all).not.toContain('user:pw');
+    }
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('--loopback refuses every key flag, and a key in the file: exit 2, nothing is written, and the key is not shown', async () => {
+    const s = setup('loopbackkey', EXISTING);
+    const keyFile = join(s.dir, 'key.txt');
+    writeFileSync(keyFile, 'sk-loopback-secret', { mode: 0o600 });
+    const source = localSource(s);
+    for (const flags of [['--key-env', 'K'], ['--key-file', keyFile], ['--key-slot', '1']]) {
+      const result = await run(['--file', source, '--loopback', '--context-window', '8192', ...flags, '--yes'], { env: s.env });
+      expect(result.code, flags[0]).toBe(2);
+      expect(result.all).not.toContain('sk-loopback-secret');
+    }
+    const keyed = localSource(s, 'http://127.0.0.1:11434/v1', { api_key: 'sk-in-file' });
+    const result = await run(['--file', keyed, '--loopback', '--context-window', '8192', '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    expect(result.all).not.toContain('sk-in-file');
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+  });
+
+  it('--loopback writes only the providers target', async () => {
+    const s = setup('loopbacktarget', EXISTING);
+    const result = await run(['--file', localSource(s), '--loopback', '--context-window', '8192', '--target', 'endpoints', '--key-slot', '1', '--yes'], { env: s.env });
+    expect(result.code).toBe(2);
+    expect(readFileSync(s.file, 'utf8')).toBe(EXISTING);
+    expect(existsSync(s.endpoints)).toBe(false);
+  });
+
   it('refuses a key in the link: exit 2, file unchanged, and the message does not show the key', async () => {
     const s = setup('linkkey', EXISTING);
     const link = 'omc://provider?name=X&base_url=https%3A%2F%2Fapi.example.com%2Fv1&protocol=openai_chat_completions&models=m1&api_key=sk-x';

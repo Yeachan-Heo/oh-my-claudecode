@@ -19,11 +19,17 @@ export declare function normalizeGhHost(host: string): string;
  * instead of counting as absent.
  */
 export declare function resolveDefaultGhHost(cwd?: string, strictRead?: boolean): string | undefined;
+/** The variable gh reads the token of `host` from: GH_TOKEN for github.com and ghe.com, GH_ENTERPRISE_TOKEN for any other host. */
+export declare function tokenVariableForHost(host: string): 'GH_TOKEN' | 'GH_ENTERPRISE_TOKEN';
 export interface ResolvedAuth {
     key: string;
     credential: ViewCredential;
 }
-export declare function resolveAuth(repo?: string, cwd?: string): Promise<ResolvedAuth | undefined>;
+/**
+ * The view-cache key and bound credential of a read in the environment `env` (the process environment by default, a
+ * GitHub identity profile environment for a read under a profile).
+ */
+export declare function resolveAuth(repo?: string, cwd?: string, env?: NodeJS.ProcessEnv): Promise<ResolvedAuth | undefined>;
 /**
  * Fingerprint of the gh credentials of the requested repository host, or undefined when there is none, and then
  * nothing is stored. It hashes the target host, its effective token variable or active token from gh, and the gh hosts

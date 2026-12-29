@@ -3,8 +3,10 @@
  * pane (or session) its route names. This module is pure: no network, no tmux, and no clock except the injected one.
  */
 import { platformAdapter } from "./platforms/registry.js";
-const ROUTE_PLATFORMS = ["telegram", "discord-bot", "slack-bot"];
+const ROUTE_PLATFORMS = ["telegram", "discord-bot", "slack-bot", "feishu"];
 const DEFAULT_HISTORY_LIMIT = 50;
+/** Lark groups keep fewer waiting messages: the injected context is short by design. */
+const DEFAULT_FEISHU_HISTORY_LIMIT = 8;
 const DEFAULT_MAX_INJECT_CHARS = 4000;
 function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -56,6 +58,12 @@ function parseRoute(entry, index) {
     if (scope === "thread" && thread === undefined) {
         throw new Error(`${field}: scope "thread" needs a thread`);
     }
+    // The Lark reply path carries no thread id, so a thread route could never match: it is refused
+    if (platform === "feishu" && thread !== undefined) {
+        throw new Error(`${field}: a Lark route cannot name a thread (the Lark reply path has no thread id)`);
+    }
+    // A Lark route names its app: the same chat is read through one app only.
+    const appId = platform === "feishu" ? idString(entry.appId, `${field}.appId`) : undefined;
     // Every route needs a sender check: an empty allowFrom would open the chat to anyone who can write to it.
     const allowFrom = idList(entry.allowFrom, `${field}.allowFrom`);
     if (allowFrom.length === 0)
@@ -80,8 +88,10 @@ function parseRoute(entry, index) {
     if (platform === "slack-bot" && activation === "mention" && mentionPatterns.length === 0) {
         throw new Error(`${field}: a slack-bot route with activation mention needs mentionPatterns`);
     }
+    const defaultHistoryLimit = platform === "feishu" ? DEFAULT_FEISHU_HISTORY_LIMIT : DEFAULT_HISTORY_LIMIT;
     return {
         platform,
+        ...(appId !== undefined ? { appId } : {}),
         chat: idString(entry.chat, `${field}.chat`),
         thread,
         target,
@@ -89,7 +99,7 @@ function parseRoute(entry, index) {
         allowFrom,
         activation,
         mentionPatterns: mentionPatterns,
-        historyLimit: positiveInt(entry.historyLimit, DEFAULT_HISTORY_LIMIT, `${field}.historyLimit`),
+        historyLimit: positiveInt(entry.historyLimit, defaultHistoryLimit, `${field}.historyLimit`),
         maxInjectChars: positiveInt(entry.maxInjectChars, DEFAULT_MAX_INJECT_CHARS, `${field}.maxInjectChars`),
         visibleReplies: "auto",
     };
@@ -103,7 +113,18 @@ export function parseReplyRoutes(raw) {
         return [];
     if (!Array.isArray(raw))
         throw new Error("notifications.reply.routes must be an array");
-    return raw.map((entry, index) => parseRoute(entry, index));
+    const routes = raw.map((entry, index) => parseRoute(entry, index));
+    const bindings = new Set();
+    for (const route of routes) {
+        if (route.platform !== "feishu")
+            continue;
+        const binding = `${route.appId}|${route.chat}`;
+        if (bindings.has(binding)) {
+            throw new Error("notifications.reply.routes: two routes for one Lark app and chat; keep one");
+        }
+        bindings.add(binding);
+    }
+    return routes;
 }
 /** Key of the conversation a message belongs to, for the scope of its route. */
 export function conversationKey(message, scope) {
@@ -132,6 +153,8 @@ export function resolveRoute(message, routes, paneOfSession) {
     for (const [index, route] of routes.entries()) {
         if (route.platform !== message.platform || route.chat !== message.chat)
             continue;
+        if (route.appId !== undefined && route.appId !== message.appId)
+            continue;
         if (route.thread !== undefined && route.thread !== message.thread)
             continue;
         if (!route.allowFrom.includes(message.senderId))
@@ -156,7 +179,8 @@ export function debounceMsFromEnv() {
 }
 /**
  * Drops repeated messages and debounces the texts of one sender in one conversation. A text that starts with "/"
- * is a command: it is not debounced. Time comes from the injected clock, so tests drive it.
+ * is a command: it is not debounced, and with `slashKeepsOrder` the texts of its sender that still wait go out first.
+ * Time comes from the injected clock, so tests drive it.
  */
 export class InboundBatcher {
     options;
@@ -188,11 +212,18 @@ export class InboundBatcher {
     /** Queues a message that was accepted: a command at once, a text after its debounce. */
     enqueue(message, match) {
         const now = this.options.now();
+        const key = `${match.key}|${message.senderId}`;
         if (message.text.startsWith("/")) {
+            // A command runs after the texts this sender sent before it. Those texts are due now, so they reach the task
+            // that was selected when they were sent.
+            const waiting = this.options.slashKeepsOrder?.() ? this.pending.get(key) : undefined;
+            if (waiting) {
+                this.pending.delete(key);
+                this.immediate.push(waiting);
+            }
             this.immediate.push({ match, messages: [message], dueAt: now });
             return;
         }
-        const key = `${match.key}|${message.senderId}`;
         const batch = this.pending.get(key);
         if (batch) {
             batch.match = match;

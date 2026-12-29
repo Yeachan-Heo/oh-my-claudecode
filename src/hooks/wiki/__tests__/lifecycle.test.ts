@@ -87,6 +87,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(listPages(tempDir).sort()).toEqual(['auth-v2.md', 'auth.md']);
     expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
     expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.supersedes).toEqual(['auth.md']);
+    expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.lifecycle_at).toBeDefined();
   });
 
   it('refuses an expected revision that is not the current one, and changes nothing', () => {
@@ -104,6 +105,26 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     const page = readPage(tempDir, 'auth.md');
     expect(page?.frontmatter.revision).toBe(2);
     expect(page?.frontmatter.lifecycle).toBeUndefined();
+  });
+
+  it('refuses a correct whose new title names a page file with a broken header, and changes neither file', () => {
+    seed('auth.md', 'Auth', 'old text');
+    fs.writeFileSync(wikiPath('auth-v2.md'), '# Auth v2\n\nno frontmatter here\n');
+    const originalBefore = sha256Hex(fs.readFileSync(wikiPath('auth.md')));
+    const brokenBefore = sha256Hex(fs.readFileSync(wikiPath('auth-v2.md')));
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-broken-target',
+      reason: 'fixed the flow',
+    })).toThrow(/a page already exists but cannot be read: auth-v2\.md/);
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('auth.md')))).toBe(originalBefore);
+    expect(sha256Hex(fs.readFileSync(wikiPath('auth-v2.md')))).toBe(brokenBefore);
   });
 
   it('keeps superseded and withdrawn pages out of query and index unless asked for', () => {
@@ -1156,7 +1177,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(resolvePageReference(tempDir, 'southeast-university.md')).not.toBe('southeast-university.md');
   });
 
-  it('keeps a block list under supersedes through the next write', () => {
+  it('keeps the items of a block list under supersedes through the next write', () => {
     seed('auth.md', 'Auth', 'old text');
     const text = fs.readFileSync(wikiPath('auth.md'), 'utf-8');
     fs.writeFileSync(wikiPath('auth.md'), text.replace('\n---\n', '\nsupersedes:\n  - old-adr\n---\n'));
@@ -1169,7 +1190,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       reason: 'wrong source',
     });
 
-    expect(fs.readFileSync(wikiPath('auth.md'), 'utf-8')).toContain('supersedes:\n  - old-adr');
+    expect(fs.readFileSync(wikiPath('auth.md'), 'utf-8')).toContain('supersedes: ["old-adr"]');
   });
 
   it('refuses a request id used before for a different request, and changes nothing', () => {

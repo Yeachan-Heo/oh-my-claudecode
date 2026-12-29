@@ -459,3 +459,24 @@ describe('issue-create and contribute-fix text', () => {
     expect(skill).not.toContain('"$work"');
   });
 });
+
+describe('issue diag on Windows', () => {
+  it.skipIf(process.platform === 'win32')('reads the Claude Code version through cmd.exe, which also starts claude.cmd', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'issue-diag-comspec-'));
+    const comspec = join(home, 'cmd.sh');
+    writeFileSync(comspec, '#!/bin/sh\n[ "$1 $2 $3" = "/d /s /c" ] && [ "$4" = "claude --version" ] && echo "9.9.9 (Claude Code)"\n', { mode: 0o755 });
+    const platform = process.platform;
+    const saved = process.env.COMSPEC;
+    try {
+      const { collect } = await loadDiag();
+      process.env.COMSPEC = comspec;
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      expect(collect({ env: { CLAUDE_CONFIG_DIR: home } }).claude).toBe('9.9.9 (Claude Code)');
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform });
+      if (saved === undefined) delete process.env.COMSPEC;
+      else process.env.COMSPEC = saved;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});

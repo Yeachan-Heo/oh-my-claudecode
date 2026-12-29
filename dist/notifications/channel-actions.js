@@ -102,7 +102,7 @@ export async function runChannelAction(input, deps) {
 }
 /** Home Assistant has no chat: a reply is a persistent notification titled OMC. */
 /** The Home Assistant channel is on with the tool group switch, or with the source named in the channel source list. */
-function homeassistantSwitchOn(env) {
+export function homeassistantSwitchOn(env) {
     const named = (value) => (value ?? '').split(',').map((entry) => entry.trim());
     return (env.OMC_HOMEASSISTANT === '1' || named(env.OMC_ENABLE_TOOLS).includes('homeassistant') || named(env.OMC_CHANNEL_SOURCES).includes('homeassistant'));
 }

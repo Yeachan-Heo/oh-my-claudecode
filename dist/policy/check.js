@@ -4,10 +4,28 @@
  */
 import { CATEGORY_CREDENTIAL, classifyPrivateText } from '../../scripts/lib/public-safe-text.mjs';
 import { effectiveSetting, ocPathOf, settingValues, } from './evidence.js';
+import { defaultOmcState } from './omc-state.js';
+import { effectiveDocument } from './scopes.js';
+import { allowListCovers, CANONICAL_TEAM_ROLES, PROFILE_LIST_PATH, REPLY_PLATFORMS } from './vocabulary.js';
 /** The label of the managed settings sources in the evidence (evidence.ts). */
 const MANAGED_SETTINGS_LABEL = 'settings.managed';
 function finding(checkId, ocPath, message, fixHint) {
     return { checkId, ocPath, message, fixHint };
+}
+/** The finding of a rule whose OMC state cannot be read: the rule is not passed, the reader must fix the state. */
+function unobservable(rule, reason) {
+    return finding('policy/omc-state-unobservable', `omc:${rule}`, `the policy names ${rule}, but its evidence cannot be read: ${reason.slice(0, 200)}`, 'Fix the OMC configuration or environment named in the message, or remove the rule from the policy');
+}
+/** Runs a rule on the OMC state it reads. A state that cannot be read is one unobservable finding. */
+function withEvidence(rule, read, check) {
+    let value;
+    try {
+        value = read();
+    }
+    catch (error) {
+        return [unobservable(rule, error instanceof Error ? error.message : String(error))];
+    }
+    return check(value);
 }
 /** The strings of a setting list across every source (an array-valued setting merges across sources). */
 function listAcrossSources(evidence, path) {
@@ -197,24 +215,113 @@ function securityRules(ctx, flags) {
         .filter((flag) => security[flag] !== true)
         .map((flag) => finding('policy/omc-security-weaker', `omc:security.${flag}`, `the OMC security switch ${flag} is off, and the policy requires it`, `Set security.${flag} to true in ~/.config/claude-omc/config.jsonc or .claude/omc.jsonc`));
 }
+/** The provider rules of one checked role, on the provider that the runtime routes it to (see omc-state.ts roleRouting). */
+function roleRoutingRules(role, section, routing) {
+    const provider = routing[role];
+    const ocPath = `team.roleRouting.${role}.provider`;
+    const findings = [];
+    if (section.allowProviders !== undefined && !section.allowProviders.includes(provider)) {
+        findings.push(finding('policy/team-role-provider-disallowed', ocPath, `the ${role} role routes to "${provider}", which the policy does not allow`, `Route the ${role} role to one of: ${section.allowProviders.join(', ')}`));
+    }
+    if (section.denyProviders?.includes(provider)) {
+        findings.push(finding('policy/team-role-provider-denied', ocPath, `the ${role} role routes to "${provider}", which the policy denies`, `Route the ${role} role to a provider that the policy does not deny`));
+    }
+    return findings;
+}
+/** The permission profile of a checked role's team worker, when the policy names the profiles it may run. */
+function workerProfileRules(allowed, role, profile) {
+    if (allowListCovers(PROFILE_LIST_PATH, allowed, profile))
+        return [];
+    return [finding('policy/team-worker-profile-disallowed', 'team.workers.allowPermissionProfiles', `the ${role} worker runs the "${profile}" permission profile in the environment of this check, which the policy does not allow`, `Give the ${role} worker one of the profiles: ${allowed.join(', ')}`)];
+}
+function openReply(platform, ocPath) {
+    return finding('policy/ingress-reply-open', ocPath, `reply platform "${platform}" is enabled with no authorized user, so OMC ignores every reply on it`, `Add an authorized user id for ${platform} to the OMC reply configuration`);
+}
+/**
+ * The reply rules of one enabled platform. Only the Discord and Slack user lists are read, so the user rule of every other
+ * input cannot be observed. An input outside the policy vocabulary is never named by an allow-list, which always excludes it.
+ */
+function ingressRules(reply, platform, state) {
+    const findings = [];
+    if (reply.allowPlatforms !== undefined && !reply.allowPlatforms.some((allowed) => allowed === platform)) {
+        findings.push(finding('policy/ingress-reply-platform-disallowed', 'notifications.reply.platforms', `reply platform "${platform}" is enabled, but the policy does not allow it`, !REPLY_PLATFORMS.includes(platform)
+            ? `Disable the ${platform} reply platform; the policy cannot name it in ingress.reply.allowPlatforms`
+            : `Disable the ${platform} reply platform or add it to ingress.reply.allowPlatforms`));
+    }
+    if (reply.requireAuthorizedUsers === true) {
+        if (platform === 'discord-bot' && state.authorizedDiscordUserIds.length === 0) {
+            findings.push(openReply(platform, 'notifications.reply.authorizedDiscordUserIds'));
+        }
+        else if (platform === 'slack-bot' && state.authorizedSlackUserIds.length === 0) {
+            findings.push(openReply(platform, 'notifications.reply.authorizedSlackUserIds'));
+        }
+        else if (platform === 'telegram') {
+            findings.push(unobservable('ingress.reply', 'OMC keeps no Telegram user list to check requireAuthorizedUsers against'));
+        }
+        else if (platform === 'feishu') {
+            findings.push(unobservable('ingress.reply', 'OMC does not check the Feishu authorized open IDs against requireAuthorizedUsers'));
+        }
+        else if (platform !== 'discord-bot' && platform !== 'slack-bot') {
+            findings.push(unobservable('ingress.reply', `OMC does not check the ${platform} authorized users against requireAuthorizedUsers`));
+        }
+    }
+    return findings;
+}
 /** Every rule the policy names, run against the evidence. Findings are sorted by check id, then by path. */
 export function checkPolicy(policy, evidence, options) {
-    const ctx = { evidence, security: options.security };
+    const ctx = { evidence, security: options.security, omc: options.omc ?? defaultOmcState(evidence.cwd) };
+    // The global rules, with the scopes of the checked role merged in (the global rules alone without a role).
+    const doc = effectiveDocument(policy, options.role === undefined ? undefined : { role: options.role });
     const findings = [];
-    if (policy.permissions)
-        findings.push(...permissionRules(ctx, policy.permissions));
-    if (policy.sandbox)
-        findings.push(...sandboxRules(ctx, policy.sandbox));
-    if (policy.mcp)
-        findings.push(...mcpRules(ctx, policy.mcp));
-    if (policy.hooks)
-        findings.push(...hookRules(ctx, policy.hooks));
-    if (policy.env)
-        findings.push(...envRules(ctx, policy.env));
-    if (policy.plugins)
-        findings.push(...pluginRules(ctx, policy.plugins));
-    if (policy.omc?.requireSecurity && policy.omc.requireSecurity.length > 0) {
-        findings.push(...securityRules(ctx, policy.omc.requireSecurity));
+    if (doc.permissions)
+        findings.push(...permissionRules(ctx, doc.permissions));
+    if (doc.sandbox)
+        findings.push(...sandboxRules(ctx, doc.sandbox));
+    if (doc.mcp)
+        findings.push(...mcpRules(ctx, doc.mcp));
+    if (doc.hooks)
+        findings.push(...hookRules(ctx, doc.hooks));
+    if (doc.env)
+        findings.push(...envRules(ctx, doc.env));
+    if (doc.plugins)
+        findings.push(...pluginRules(ctx, doc.plugins));
+    if (doc.omc?.requireSecurity && doc.omc.requireSecurity.length > 0) {
+        findings.push(...securityRules(ctx, doc.omc.requireSecurity));
+    }
+    // Team rules depend on the role: each checked role is judged on the scopes that select it. The orchestrator is not checked,
+    // since it is pinned to claude and takes no worker profile. Without a role, every other canonical role is checked.
+    const roles = options.role === undefined ? CANONICAL_TEAM_ROLES : [options.role];
+    const checkedRoles = roles.filter((role) => role !== 'orchestrator');
+    const routed = checkedRoles.flatMap((role) => {
+        const roleRouting = effectiveDocument(policy, { role }).team?.roleRouting;
+        return roleRouting === undefined ? [] : [{ role, roleRouting }];
+    });
+    if (routed.length > 0) {
+        findings.push(...withEvidence('team.roleRouting', () => ctx.omc.roleRouting(), (routing) => routed.flatMap(({ role, roleRouting }) => roleRoutingRules(role, roleRouting, routing))));
+    }
+    // An unreadable state is the same for every role, so one unobservable finding stands for all of them.
+    let workersUnreadable = false;
+    for (const role of checkedRoles) {
+        const allowedProfiles = effectiveDocument(policy, { role }).team?.workers?.allowPermissionProfiles;
+        if (allowedProfiles === undefined || workersUnreadable)
+            continue;
+        const found = withEvidence('team.workers', () => ctx.omc.workerProfile(role), (profile) => workerProfileRules(allowedProfiles, role, profile));
+        // An unreadable state is the same for every role, so one unobservable finding stands for all of them.
+        workersUnreadable = found.some((item) => item.checkId === 'policy/omc-state-unobservable');
+        findings.push(...found);
+    }
+    // Reply channels: a channel scope applies to its own platform, so each enabled platform gets its own effective rules.
+    const hasChannelScope = Object.values(policy.scopes ?? {}).some((scope) => scope.channels !== undefined);
+    if (policy.ingress !== undefined || hasChannelScope) {
+        findings.push(...withEvidence('ingress.reply', () => ctx.omc.reply(), (state) => {
+            if (state === null)
+                return [];
+            const platforms = [...state.platforms, ...(state.feishu === true ? ['feishu'] : []), ...(state.adapters ?? [])];
+            return platforms.flatMap((platform) => {
+                const reply = effectiveDocument(policy, { channel: platform }).ingress?.reply;
+                return reply === undefined ? [] : ingressRules(reply, platform, state);
+            });
+        }));
     }
     return findings.sort((a, b) => a.checkId.localeCompare(b.checkId) || a.ocPath.localeCompare(b.ocPath));
 }

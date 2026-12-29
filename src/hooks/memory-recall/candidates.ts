@@ -17,6 +17,7 @@ import { listLiveClaims } from '../wiki/claims.js';
 import { hasActiveLifecycle, readAllPages } from '../wiki/storage.js';
 import { publicMemoryItemId } from '../wiki/memory-index.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
+import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
 
 export interface Candidate {
   /** Public id: wiki:<slug>, claim:<id>, directive:<timestamp> or note:<timestamp>. */
@@ -69,7 +70,7 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
     // The id is assigned for every entry, before the filters, so it matches the memory index.
     const id = publicMemoryItemId(seenIds, 'directive', timestampOf(directive.timestamp), index);
     if (directive.conflicted) return;
-    if (directive.expiresAt !== undefined && directive.expiresAt <= now) return;
+    if (!isDirectiveActive(directive, now)) return;
     add(id, directive.directive, directive.directive);
   });
   (memory?.customNotes ?? []).forEach((note, index) => {

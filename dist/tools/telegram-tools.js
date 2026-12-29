@@ -1,6 +1,7 @@
 /**
- * telegram_send_file: send a file from the project to the configured Telegram chat as a document. Opt-in group
- * `telegram` (OMC_ENABLE_TOOLS). The chat and bot token come from the notification config, the same source as the
+ * telegram_send_file: send a file from the project to the configured Telegram chat. By default it goes as a document;
+ * `kind` asks for a photo, a video or a voice note, and the bytes must match that kind. Opt-in group `telegram`
+ * (OMC_ENABLE_TOOLS). The chat and bot token come from the notification config, the same source as the
  * notifications. Files are refused when they lie outside the project, are secret or VCS state, or exceed the Bot API
  * limit. The result is framed as untrusted output.
  */
@@ -9,7 +10,8 @@ import { basename, isAbsolute, join } from 'path';
 import { z } from 'zod';
 import { getNotificationConfig } from '../notifications/config.js';
 import { loadSecretsHelper } from '../notifications/secrets-helper.js';
-import { sendTelegramDocument } from '../notifications/dispatcher.js';
+import { sendTelegramFile } from '../notifications/dispatcher.js';
+import { readMediaKind } from '../notifications/media-classify.js';
 import { redactTokens } from '../notifications/redact.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
@@ -20,11 +22,29 @@ const FRAME_META = { tool: TOOL_NAME, source: 'telegram' };
 // The whole framed result, frame included, stays within this many bytes.
 const RESULT_CAP_BYTES = 300;
 const FRAME_OVERHEAD = Buffer.byteLength(frameUntrusted('', FRAME_META), 'utf8');
+const kindSchema = z.enum(['file', 'auto', 'image', 'video', 'voice']);
 const telegramSendFileSchema = {
-    path: z.string().min(1).describe('Project file: relative to the project root, or absolute inside it.'),
-    caption: z.string().max(1024).optional(),
+    path: z.string().min(1).describe('Project file, relative or absolute.'),
+    caption: z.string().max(1024).optional().describe('Caption, max 1024 chars.'),
+    kind: kindSchema
+        .optional()
+        .describe('file (default), auto (photo for PNG/JPEG, else document), image, video (MP4), voice (Ogg). Bytes must match.'),
 };
 const argsSchema = z.object(telegramSendFileSchema);
+/** The Telegram upload for a choice, from the bytes of the file. A refusal names what the bytes are not. */
+function uploadKindFor(choice, filePath) {
+    if (choice === 'file')
+        return { upload: 'document' };
+    const kind = readMediaKind(filePath);
+    const isImage = kind === 'png' || kind === 'jpeg';
+    if (choice === 'auto')
+        return { upload: isImage ? 'photo' : 'document' };
+    if (choice === 'image')
+        return isImage ? { upload: 'photo' } : { refusal: 'kind image needs a PNG or JPEG file' };
+    if (choice === 'video')
+        return kind === 'mp4' ? { upload: 'video' } : { refusal: 'kind video needs an MP4 file' };
+    return kind === 'ogg' ? { upload: 'voice' } : { refusal: 'kind voice needs an Ogg file' };
+}
 function reply(text, isError) {
     const bounded = capToolText(redactTokens(text, { keyShapes: true }), RESULT_CAP_BYTES - FRAME_OVERHEAD);
     return {
@@ -49,6 +69,7 @@ async function handler(args) {
     }
     let filePath;
     let size;
+    let upload;
     try {
         const root = validateWorkingDirectory();
         const requested = isAbsolute(parsed.data.path) ? parsed.data.path : join(root, parsed.data.path);
@@ -57,12 +78,17 @@ async function handler(args) {
         if ('refusal' in verdict)
             return reply(`File refused: ${verdict.refusal}.`, true);
         size = statSync(filePath).size;
+        const chosen = uploadKindFor(parsed.data.kind ?? 'file', filePath);
+        if ('refusal' in chosen)
+            return reply(`File refused: ${chosen.refusal}.`, true);
+        upload = chosen.upload;
     }
     catch (error) {
         return reply(`File refused: ${error.message}`, true);
     }
     const name = basename(filePath);
-    const result = await sendTelegramDocument(telegram, {
+    const result = await sendTelegramFile(telegram, {
+        kind: upload,
         filePath,
         fileName: name,
         caption: parsed.data.caption,
@@ -74,7 +100,7 @@ async function handler(args) {
 export const telegramTools = [
     {
         name: TOOL_NAME,
-        description: 'Send a project file to Telegram as a document. Needs OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_CHAT_ID or the notification config. Refused: files under .git, .omc, .claude, .env*, *.pem, id_rsa*, and files over 50 MiB. Other secret files are not refused.',
+        description: 'Send a project file to Telegram. Needs OMC_TELEGRAM_BOT_TOKEN and OMC_TELEGRAM_CHAT_ID. Refuses .env*, *.pem, id_rsa*, .git, .omc, .claude and files over 50 MiB; other secret files are not refused.',
         annotations: { openWorldHint: true },
         schema: telegramSendFileSchema,
         handler,

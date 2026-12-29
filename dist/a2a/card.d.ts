@@ -6,6 +6,13 @@
  * credentials, so a publicly readable card needs no secret.
  */
 import type { A2aAgentEntry } from './registry.js';
+/** A request that was refused before it left, with the reason code the caller reports. */
+export declare class A2aRefusal extends Error {
+    readonly code: 'cross_origin_redirect' | 'a2a_url_not_https';
+    constructor(code: 'cross_origin_redirect' | 'a2a_url_not_https', message: string);
+}
+/** HTTPS, or plain HTTP only on the loopback interface. */
+export declare function isAllowedEndpoint(url: URL): boolean;
 /**
  * Send `init` to `url` with the agent's credential. Retries 401 and 403 with a
  * freshly resolved credential, at most MAX_AUTH_RETRIES times. Without an auth
@@ -13,7 +20,7 @@ import type { A2aAgentEntry } from './registry.js';
  * Throws when the final response is still 401 or 403; other statuses are
  * returned for the caller to check.
  */
-export declare function fetchWithAuthRetry(agent: A2aAgentEntry, url: string, init: RequestInit, env?: NodeJS.ProcessEnv): Promise<Response>;
+export declare function fetchWithAuthRetry(agent: A2aAgentEntry, url: string, init: RequestInit, env?: NodeJS.ProcessEnv, followRedirects?: boolean): Promise<Response>;
 /**
  * The agent card: the inline `agent_card_json` when given, otherwise the card at
  * `agent_card_url`. The URL is fetched without credentials first; only a 401 or

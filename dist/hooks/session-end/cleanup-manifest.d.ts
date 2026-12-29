@@ -111,8 +111,8 @@ export declare function updateSessionEndActionPayload(directory: string, session
 export declare function setSessionEndOffRecord(directory: string, sessionId: string, offRecord: boolean): SessionEndJobV1 | null;
 /**
  * Prepares the core manifest of a session end and returns it. The off-record flag is read here, where the hook still has the
- * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end gets the job of the first end
- * back, so the flag of this end is written to the egress actions when it differs.
+ * real environment: the deferred actions run in children without OMC_OFF_RECORD. A repeated end of an unfinished round gets that round's job
+ * back, and a completed job is replaced only for a resumed session, so the flag of this end is written to the egress actions when it differs.
  */
 export declare function prepareSessionEndManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null;
 export declare function prepareCoreManifest(directory: string, sessionId: string, payload: Record<string, unknown>): SessionEndJobV1 | null;

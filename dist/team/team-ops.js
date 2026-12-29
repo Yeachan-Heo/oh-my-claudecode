@@ -13,7 +13,7 @@ import { existsSync } from 'node:fs';
 import { appendFile, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { TeamPaths, absPath } from './state-paths.js';
-import { advanceWorkerWorktreeToBase, assertWorkerWorktreeHasBase, autoCommitWorkerWorktree, untrackedFilesUnder, getWorktreePath, isInstalledRootAgentsOverlay, workerWorktreeChangesOutside, workerWorktreeHead, } from './git-worktree.js';
+import { advanceWorkerWorktreeToBase, assertWorkerWorktreeHasBase, autoCommitWorkerWorktree, CLAUDE_HOOK_SETTINGS_PATH, getWorktreePath, isInstalledRootAgentsOverlay, workerWorktreeChangesOutside, workerWorktreeHead, } from './git-worktree.js';
 import { workerWorktreeCommitBlock } from './worker-commit-cadence.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
@@ -344,7 +344,9 @@ export async function teamWriteWorkerIdentity(teamName, workerName, identity, cw
 }
 export async function teamReadWorkerHeartbeat(teamName, workerName, cwd) {
     const p = absPath(cwd, TeamPaths.heartbeat(teamName, workerName));
-    return readJsonSafe(p);
+    const heartbeat = await readJsonSafe(p);
+    // A file without last_turn_at holds no heartbeat yet (a read role's placeholder is {}): it reads as a missing file.
+    return heartbeat && typeof heartbeat.last_turn_at === 'string' ? heartbeat : null;
 }
 export async function teamUpdateWorkerHeartbeat(teamName, workerName, heartbeat, cwd) {
     const p = absPath(cwd, TeamPaths.heartbeat(teamName, workerName));
@@ -669,14 +671,27 @@ export async function teamClaimTask(teamName, taskId, workerName, expectedVersio
     });
 }
 /**
- * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
- * overlay, and untracked `.claude/` content. A tracked change in `.claude/` is the worker's own work.
+ * Track record write for a finished task. The switch is decided at team start and stored in the config:
+ * worker processes never get OMC_TEAM_TRACK_RECORD. Shared by the status transition and the CLI verdict publish.
  */
-function isHarnessOverlayEntry(statusPath, status, agentsIsOverlay) {
+export async function recordTeamTrackRecordOutcome(teamName, cwd, owner, outcome, durationMs) {
+    const config = await teamReadConfig(teamName, cwd);
+    if (!config || config.track_record_enabled !== true)
+        return;
+    const worker = config.workers.find((candidate) => candidate.name === owner);
+    if (!worker?.worker_cli)
+        return;
+    await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
+}
+/**
+ * Whether a worker worktree status entry is leader overlay that completion ignores: the root AGENTS.md while it is still the installed
+ * overlay, and `.claude/settings.local.json`, the OMC hook file, always. Other `.claude/` content, settings.json included, is the worker's own work.
+ */
+function isHarnessOverlayEntry(statusPath, agentsIsOverlay) {
     const path = statusPath.replace(/\/$/, '');
     if (path === 'AGENTS.md')
         return agentsIsOverlay;
-    return (path === '.claude' || path.startsWith('.claude/')) && status === '??';
+    return path === CLAUDE_HOOK_SETTINGS_PATH;
 }
 /** Completion retries its commit and status check while another git process holds the index lock. */
 const COMPLETION_ATTEMPTS = 5;
@@ -689,25 +704,14 @@ const INDEX_LOCK_FAILURE = /index\.lock/;
  * auto-merge enabled the pending work is committed first.
  */
 async function completionRefusalFor(teamName, cwd, ownerName, wtPath, autoMerge) {
-    // The new .claude files are listed before every commit attempt and kept across the retries: a file an earlier attempt staged no
-    // longer lists as untracked, so a retry after a failed unstage would commit it unless the earlier listing still counts.
-    const claudeNewFiles = new Set();
     for (let attempt = 1;; attempt += 1) {
         const blocked = workerWorktreeCommitBlock(wtPath);
         const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
         let commitError;
         if (blocked === undefined && autoMerge) {
-            const listed = untrackedFilesUnder(wtPath, ['.claude']);
-            if ('error' in listed) {
-                commitError = listed.error;
-            }
-            else {
-                for (const file of listed.files)
-                    claudeNewFiles.add(file);
-                commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md'] : [], [...claudeNewFiles], COMPLETION_COMMIT_MESSAGE);
-            }
+            commitError = autoCommitWorkerWorktree(wtPath, agentsIsOverlay ? ['AGENTS.md', CLAUDE_HOOK_SETTINGS_PATH] : [CLAUDE_HOOK_SETTINGS_PATH], COMPLETION_COMMIT_MESSAGE);
         }
-        const check = workerWorktreeChangesOutside(wtPath, (statusPath, status) => isHarnessOverlayEntry(statusPath, status, agentsIsOverlay));
+        const check = workerWorktreeChangesOutside(wtPath, (statusPath) => isHarnessOverlayEntry(statusPath, agentsIsOverlay));
         const retry = blocked !== undefined || INDEX_LOCK_FAILURE.test(commitError ?? check.error ?? '');
         if (retry && attempt < COMPLETION_ATTEMPTS) {
             await new Promise((resolve) => setTimeout(resolve, COMPLETION_RETRY_MS));
@@ -743,19 +747,6 @@ export async function completionMetadataFor(teamName, cwd, ownerName) {
         return { worktree_completion_refusal: refusal };
     const head = workerWorktreeHead(wtPath);
     return head ? { worktree_completion_commit: head } : undefined;
-}
-/**
- * Track record write for a finished task. The switch is decided at team start and stored in the config:
- * worker processes never get OMC_TEAM_TRACK_RECORD. Shared by the status transition and the CLI verdict publish.
- */
-export async function recordTeamTrackRecordOutcome(teamName, cwd, owner, outcome, durationMs) {
-    const config = await teamReadConfig(teamName, cwd);
-    if (!config || config.track_record_enabled !== true)
-        return;
-    const worker = config.workers.find((candidate) => candidate.name === owner);
-    if (!worker?.worker_cli)
-        return;
-    await recordTrackRecordOutcome(cwd, trackRecordKey(worker.worker_cli, worker.role), { kind: outcome, durationMs });
 }
 export async function teamTransitionTaskStatus(teamName, taskId, from, to, claimToken, cwd, terminalData) {
     return transitionTaskStatusImpl(taskId, from, to, claimToken, terminalData, {

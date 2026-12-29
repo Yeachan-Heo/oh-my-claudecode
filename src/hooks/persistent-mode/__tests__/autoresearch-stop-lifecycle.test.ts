@@ -82,12 +82,32 @@ describe.each(['registered', 'template', 'TypeScript'])('autoresearch Stop lifec
     return { ...result, path, state, saved: JSON.parse(await readFile(path, 'utf8')) };
   }
 
+  async function writeRunningBackgroundTask() {
+    const path = resolveSessionStatePaths('hud', sessionId, repo).sessionScoped;
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify({
+      sessionId,
+      backgroundTasks: [{ status: 'running', startedAt: new Date().toISOString() }],
+    }));
+  }
+
   it('blocks a running shared mission until the explicit deadline', async () => {
     const result = await run({ max_runtime_ms: 1 }, { shared: true });
     expect(result.shouldBlock).toBe(true);
     expect(result.message).toContain('AUTORESEARCH - STATEFUL MISSION ACTIVE');
     expect(result.message).toContain('Mission: missions-demo');
-    expect(result.saved).toEqual(result.state);
+    expect(result.saved).toEqual({ ...result.state, last_checked_at: expect.any(String) });
+  });
+
+  it('blocks a mission started 3 h ago whose heartbeat is 1 h old, and refreshes the heartbeat', async () => {
+    const heartbeat = new Date(Date.now() - 60 * 60_000).toISOString();
+    const result = await run({
+      started_at: new Date(Date.now() - 3 * 60 * 60_000).toISOString(),
+      last_checked_at: heartbeat,
+    });
+    expect(result.shouldBlock).toBe(true);
+    expect(Date.parse(result.saved.last_checked_at)).toBeGreaterThan(Date.parse(heartbeat));
+    expect(result.saved).toEqual({ ...result.state, last_checked_at: expect.any(String) });
   });
 
   it('continues a session mission without a known deadline', async () => {
@@ -161,7 +181,7 @@ describe.each(['registered', 'template', 'TypeScript'])('autoresearch Stop lifec
       expect(shouldBlock).toBe(true);
       const reentry = { stop_hook_active: true };
       expect((await stop(reentry)).shouldBlock).toBe(false);
-      expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(state);
+      expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({ ...state, last_checked_at: expect.any(String) });
 
       const expired = { ...state, deadline_at: new Date(0).toISOString() };
       await writeFile(path, JSON.stringify(expired));
@@ -178,6 +198,50 @@ describe.each(['registered', 'template', 'TypeScript'])('autoresearch Stop lifec
       });
     });
   }
+
+  if (entry !== 'TypeScript') {
+    it('keeps the heartbeat on re-entry and blocks again once it is an hour old', async () => {
+      const { path, shouldBlock } = await run();
+      expect(shouldBlock).toBe(true);
+      expect((await stop({ stop_hook_active: true })).shouldBlock).toBe(false);
+      const heartbeat = JSON.parse(await readFile(path, 'utf8'));
+      expect(heartbeat.last_checked_at).toEqual(expect.any(String));
+
+      await writeFile(path, JSON.stringify({ ...heartbeat, last_checked_at: new Date(Date.now() - 60 * 60_000).toISOString() }));
+      expect((await stop({})).shouldBlock).toBe(true);
+    });
+  }
+
+  it('releases on pending background work and refreshes the heartbeat', async () => {
+    await writeRunningBackgroundTask();
+    const result = await run();
+    expect(result.shouldBlock).toBe(false);
+    expect(result.saved).toEqual({ ...result.state, last_checked_at: expect.any(String) });
+  });
+
+  it('releases on pending background work without refreshing a 3 h old mission', async () => {
+    await writeRunningBackgroundTask();
+    const result = await run({ started_at: new Date(Date.now() - 3 * 60 * 60_000).toISOString() });
+    expect(result.shouldBlock).toBe(false);
+    expect(result.saved).toEqual(result.state);
+  });
+
+  it("leaves another session's mission unchanged while async work is pending", async () => {
+    await writeRunningBackgroundTask();
+    const result = await run({ _meta: { sessionId: 'other' } }, { shared: true });
+    expect(result.shouldBlock).toBe(false);
+    expect(result.saved).toEqual(result.state);
+  });
+
+  it('leaves the mission unchanged under a fresh cancel signal while async work is pending', async () => {
+    await writeRunningBackgroundTask();
+    const signal = resolveSessionStatePaths('cancel-signal', sessionId, repo).effectiveWrite;
+    await mkdir(dirname(signal), { recursive: true });
+    await writeFile(signal, JSON.stringify({ active: true, requested_at: new Date().toISOString() }));
+    const result = await run();
+    expect(result.shouldBlock).toBe(false);
+    expect(result.saved).toEqual(result.state);
+  });
 
   it('keeps Ralph blocking ahead of autoresearch', async () => {
     const path = resolveSessionStatePaths('ralph', sessionId, repo).effectiveWrite;

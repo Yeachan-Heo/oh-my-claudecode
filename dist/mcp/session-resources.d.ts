@@ -6,14 +6,22 @@
  * slim.ts), redacted and capped at 32000 characters.
  */
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { type ServerCapabilities } from '@modelcontextprotocol/sdk/types.js';
+/** A request for a session resource that does not name one of this project's sessions. */
+export declare class SessionResourceError extends Error {
+}
 export declare function sessionResourcesEnabled(): boolean;
-/** Server capabilities: `resources` is declared only with the switch on. */
-export declare function serverCapabilities(enabled: boolean): ServerCapabilities;
 /** A transcript is read only when its real path stays inside its own project directory. */
 export declare function isConfinedTranscript(filePath: string): boolean;
 /**
- * Registers the list and read handlers. Call only when `resources` was declared in the capabilities.
- * `projectDir` is the directory Claude Code was started in (CLAUDE_PROJECT_DIR); its sessions are listed too when it is inside `projectRoot`.
+ * The resources of this project's newest sessions, named by their title or first prompt. `projectDir` is the directory
+ * Claude Code was started in (CLAUDE_PROJECT_DIR); its sessions are listed too when it is inside `projectRoot`.
  */
+export declare function listSessionResources(projectRoot: string, projectDir?: string): Promise<{
+    uri: string;
+    name: string;
+    mimeType: string;
+}[]>;
+/** The slimmed text of one session of this project, under a header that names it. Throws SessionResourceError. */
+export declare function readSessionResource(projectRoot: string, uri: string, projectDir?: string): Promise<string>;
+/** Registers the SDK 1.x list and read handlers. Call only when `resources` was declared in the capabilities. */
 export declare function registerSessionResources(server: Server, projectRoot: string, projectDir?: string): void;

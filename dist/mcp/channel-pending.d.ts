@@ -17,9 +17,19 @@ export declare class PendingChannelStore {
     private readonly dir;
     private readonly pendingPath;
     private readonly deadPath;
+    /** Ids whose send went out in this process. Cleared when the event is acknowledged, so it is bounded by the pending rows. */
+    private readonly sent;
+    /** Sends in flight by id: a repeat that arrives meanwhile waits for the first send instead of sending again. */
+    private readonly sending;
     constructor(dir: string);
     /** Stores the event as pending. Returns false, and stores nothing, when an event with this id is already pending. */
     append(event: Omit<PendingChannelEvent, 'redeliveries'>): boolean;
+    /**
+     * Stores the event as pending and sends it through `send`. An id whose send already went out in this process is not sent
+     * again. An id whose send failed, or that a previous start left pending, is sent now. A failed send rejects and leaves
+     * the event pending.
+     */
+    deliver(event: Omit<PendingChannelEvent, 'redeliveries'>, send: () => Promise<void>): Promise<void>;
     /** Removes the event. Returns false when no pending event has this id. */
     ack(eventId: string): boolean;
     /**

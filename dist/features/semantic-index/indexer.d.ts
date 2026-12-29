@@ -30,6 +30,13 @@ export interface IndexStatus {
     lastRunAt: string | null;
 }
 export declare function buildIndex(options: BuildOptions): Promise<BuildResult>;
+/** The version of the masking applied to a file before it is chunked; it is part of the stored hash. */
+export declare const MASK_VERSION = 2;
+/**
+ * The hash that decides whether a file is indexed again. The masking version is part of it, so a file indexed before a change of the
+ * masking rules (its text in the index may hold a secret that the current rules mask) is indexed again on the next build.
+ */
+export declare function contentHash(text: string): string;
 export declare function indexStatus(dbPath: string): IndexStatus;
 /** Deletes the index file, its WAL files and the record of a failed automatic build. */
 export declare function clearIndex(dbPath: string): void;

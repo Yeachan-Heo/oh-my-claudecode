@@ -15,6 +15,7 @@ import { DEFAULT_PIPELINE_CONFIG, STAGE_ORDER, DEPRECATED_MODE_ALIASES, } from "
 import { ALL_ADAPTERS, getAdapterById } from "./adapters/index.js";
 import { readAutopilotState, writeAutopilotState, initAutopilot, } from "./state.js";
 import { resolveAutopilotPlanPath, resolveOpenQuestionsPlanPath, } from "../../config/plan-output.js";
+import { loadPlanOutputConfig } from "./plan-config.js";
 import { validateNamedWorkflowStateStructure } from "./named-workflow-resume-validator.js";
 // ============================================================================
 // CONFIGURATION
@@ -570,6 +571,10 @@ function advanceTrackingRevision(_state, tracking) {
  */
 function buildContext(state, tracking) {
     const namedWorkflow = hasNamedWorkflowMarkers(state);
+    // A named workflow passes no plan path, so its adapters read the plan settings themselves.
+    const planConfig = namedWorkflow
+        ? undefined
+        : loadPlanOutputConfig(state.project_path || process.cwd());
     return {
         idea: namedWorkflow
             ? state.prompt || ""
@@ -580,8 +585,8 @@ function buildContext(state, tracking) {
             ? {}
             : {
                 specPath: state.expansion?.spec_path || ".omc/autopilot/spec.md",
-                planPath: state.planning?.plan_path || resolveAutopilotPlanPath(),
-                openQuestionsPath: resolveOpenQuestionsPlanPath(),
+                planPath: state.planning?.plan_path || resolveAutopilotPlanPath(planConfig),
+                openQuestionsPath: resolveOpenQuestionsPlanPath(planConfig),
             }),
         config: tracking.pipelineConfig ?? DEFAULT_PIPELINE_CONFIG,
     };

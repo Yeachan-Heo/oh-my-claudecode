@@ -16,6 +16,12 @@ describe('ha_call_service refuses targets and domains it must not reach', () => 
     expect(result.content[0].text).toContain('Invalid arguments');
   });
 
+  it.each(['entity_id', 'device_id', 'area_id', 'floor_id', 'label_id'])('refuses a target key %s in data', async (key) => {
+    const result = await call({ domain: 'lock', service: 'unlock', data: { [key]: 'ground' } });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('the target goes in entity_id');
+  });
+
   it.each(['script', 'automation', 'homeassistant'])('refuses the %s domain', async (domain) => {
     const result = await call({ domain, service: 'turn_on' });
     expect(result.isError).toBe(true);

@@ -4,6 +4,7 @@
  * two do not have: working, completed, stalled, awaiting_input, api_error, context_full and pane_dead.
  */
 import { hasLiveResumeMenuPrompt, hasLiveWaitAndContinuePrompt } from '../features/rate-limit-wait/tmux-detector.js';
+import { observePane } from '../team/pane-readiness.js';
 export const PANE_CLASSES = [
     'working',
     'completed',
@@ -32,6 +33,13 @@ export const ASKS_FOR_INPUT_PATTERNS = [
     /\(y\/n\)|\[y\/n\]/i,
     /\ballow (?:once|always)\b/i,
 ];
+/**
+ * A selected option of a numbered menu, such as "❯ 1. Yes" or "│ ❯ 1. Yes │" in a frame. Such a menu waits for a key
+ * whatever its question says.
+ */
+const SELECTED_OPTION_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[❯>]\s*\d+[.)]\s/u;
+/** The non-empty screen lines at the bottom where a numbered menu is read: its options, their wrapped lines and its footer. */
+const MENU_BLOCK_LINES = 12;
 /**
  * The OMC HUD footer lines. They mirror OMC_HUD_STATUS_LINE_PATTERN and OMC_HUD_MODE_LINE_PATTERN in tmux-detector.ts.
  */
@@ -73,16 +81,41 @@ export function hasLiveLimitMenu(observation) {
     return hasLiveResumeMenuPrompt(lines) || hasLiveWaitAndContinuePrompt(lines);
 }
 /**
- * A question or a trust dialog that waits for a key. It needs no quiet window: the start prompt checks it before anything
- * is typed into the pane.
+ * A numbered menu with a selected option at the bottom of the screen, or a trust dialog: a window that waits for a key.
+ * The whole menu block is read, so wrapped options and a footer do not hide the selected option. A selected option with
+ * an empty input field below it is a reply or an echoed command, not a menu. A live limit menu is not one either: the
+ * limit has its own rule (hasLiveLimitMenu).
+ */
+export function screenShowsMenu(observation) {
+    if (observation.state.kind === 'trust')
+        return true;
+    return !hasLiveLimitMenu(observation) && selectedOptionIsMenu(observation.content);
+}
+function selectedOptionIsMenu(content) {
+    const lines = screenLines(content).slice(-MENU_BLOCK_LINES);
+    const selected = lines.findLastIndex((line) => SELECTED_OPTION_LINE.test(line));
+    if (selected < 0)
+        return false;
+    // An empty input field anywhere below the selected option marks a reply or an echo, not a menu.
+    return !lines.slice(selected + 1).some((line) => isEmptyInputField(line));
+}
+/** The provider's idle prompt with nothing typed after it, in an optional frame: the place where the next message goes. */
+function isEmptyInputField(line) {
+    if (!observePane(line, 'claude').idlePrompt)
+        return false;
+    return line.replace(/[│┃║▌▐▏▕╎┆┊]/gu, '').replace(/^\s*[›>❯]/u, '').trim() === '';
+}
+/**
+ * A question, a menu or a trust dialog that waits for a key. It needs no quiet window: the start prompt checks it before
+ * anything is typed into the pane.
  */
 export function screenAsksForInput(observation) {
-    return observation.state.kind === 'trust' || asksForInput(decisionTail(observation.content));
+    return screenShowsMenu(observation) || asksForInput(decisionTail(observation.content));
 }
 /**
  * One class for the observation. The order decides when several apply: a dead pane first, then a window the transcript
- * shows open, then a limit: the transcript's own limit row, or a live limit menu in a turn that has not ended. Then, once
- * the pane and its transcript are quiet, a provider error, a full context, a question at the bottom of the screen, and the
+ * shows open, then a limit: the transcript's own limit row, or a live limit menu on the screen, whether or not the turn ended. Then, once
+ * the pane and its transcript are quiet, a provider error, a full context, a question or a numbered menu at the bottom of the screen, and the
  * quiet rules. Anything not decided yet is working. Earlier output and a working pane carry the same words, so the error
  * and question patterns only count on a quiet screen and only in its last lines. A turn that has ended with assistant text
  * is not stopped by an error or a question word: the summary may name one.
@@ -98,7 +131,7 @@ export function classify(observation) {
     if (observation.lastEntry === 'usage_limit')
         return 'rate_limited';
     const turnEnded = observation.lastEntry === 'assistant_text';
-    if (!turnEnded && hasLiveLimitMenu(observation))
+    if (hasLiveLimitMenu(observation))
         return 'rate_limited';
     const transcriptQuiet = observation.transcriptUnchangedMs === null || observation.transcriptUnchangedMs >= QUIET_AFTER_MS;
     const quiet = observation.paneUnchangedMs >= QUIET_AFTER_MS && transcriptQuiet;
@@ -111,7 +144,7 @@ export function classify(observation) {
         if (observation.lastEntry === 'api_error' || API_ERROR_PATTERN.test(tail))
             return 'api_error';
     }
-    if (observation.state.kind === 'trust' || (!turnEnded && asksForInput(tail))) {
+    if (screenShowsMenu(observation) || (!turnEnded && asksForInput(tail))) {
         return 'awaiting_input';
     }
     return turnEnded ? 'completed' : 'stalled';

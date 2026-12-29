@@ -1,0 +1,49 @@
+{
+  "id": "poetry-install",
+  "source": "rtk/src/filters/poetry-install.toml",
+  "match_command": "^poetry\\s+(install|lock|update)\\b",
+  "chain": [
+    "ansi",
+    {
+      "match_output": [
+        {
+          "pattern": "No dependencies to install or update|No changes\\.",
+          "message": "ok (up to date)"
+        }
+      ]
+    },
+    {
+      "strip_lines_matching": [
+        "^\\s*$",
+        "^  [-•] Downloading ",
+        "^  [-•] Installing .* \\(",
+        "^Creating virtualenv",
+        "^Using virtualenv"
+      ]
+    },
+    {
+      "max_lines": 30
+    }
+  ],
+  "tests": [
+    {
+      "name": "up to date short-circuits",
+      "input": "Installing dependencies from lock file\n\nNo dependencies to install or update\n",
+      "expected": "ok (up to date)"
+    },
+    {
+      "name": "poetry 2.x bullet syntax short-circuits to ok",
+      "input": "• Installing requests (2.31.0)\n• Installing certifi (2023.11.17)\n\nNo changes.\n",
+      "expected": "ok (up to date)"
+    },
+    {
+      "name": "install strips download lines",
+      "input": "Installing dependencies from lock file\n\n  - Downloading requests-2.31.0-py3-none-any.whl (62.6 kB)\n  - Installing certifi (2023.11.17)\n  - Installing charset-normalizer (3.3.2)\n  - Installing idna (3.6)\n  - Installing urllib3 (2.1.0)\n  - Installing requests (2.31.0)\n\nWriting lock file\n",
+      "expected": "Installing dependencies from lock file\nWriting lock file"
+    }
+  ],
+  "savings": {
+    "command": "poetry install",
+    "file": "rtk-poetry-install.txt"
+  }
+}

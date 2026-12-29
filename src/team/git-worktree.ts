@@ -13,7 +13,7 @@
  * worker changes.
  */
 
-import { existsSync, realpathSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
@@ -87,6 +87,8 @@ interface WorktreeRootAgentsBackup {
   worktreePath: string;
   hadOriginal: boolean;
   originalContent?: string;
+  /** Target of a symlinked AGENTS.md, recorded by the first install. Restored as a link, even when the target is missing. */
+  originalLink?: string;
   installedContent: string;
   installedAt: string;
 }
@@ -219,7 +221,7 @@ function isRegisteredWorktreePath(repoRoot: string, wtPath: string): boolean {
  * Returns the owning common dir, or undefined when the path is not registered elsewhere or the registration its pointer names is gone. Fails closed: an unreadable
  * pointer or an undeterminable gitRoot counts as foreign, so the caller preserves the directory.
  */
-function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | undefined {
+export function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | undefined {
   const dotGit = join(wtPath, '.git');
   if (!existsSync(dotGit) || !statSync(dotGit).isFile()) return undefined;
   const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
@@ -235,6 +237,41 @@ function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | 
     return owner;
   }
   return canonicalPathForComparison(owner) === canonicalPathForComparison(ours) ? undefined : owner;
+}
+
+/**
+ * Refusal reason for running host git inside the worker worktree at wtPath, or undefined when git may run there.
+ * The worker controls its `.git`, so git runs there only when `.git` is a regular file whose `gitdir:` pointer names a
+ * registration of repoRoot that names this file back. A missing `.git`, a directory, a symlink (including a dangling one) or a pointer to another
+ * repository or to a vanished registration, to the main `.git` or to a registration that does not name this file back is refused and returns the offending path.
+ */
+export function untrustedWorktreeGit(repoRoot: string, wtPath: string): string | undefined {
+  const dotGit = join(wtPath, '.git');
+  const entry = lstatSync(dotGit, { throwIfNoEntry: false });
+  if (!entry || !entry.isFile()) return dotGit;
+  let gitdir: string;
+  try {
+    const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
+    if (!pointer) return dotGit;
+    gitdir = resolve(wtPath, pointer[1]);
+  } catch {
+    return dotGit;
+  }
+  if (!existsSync(gitdir) || !registrationPointsBack(gitdir, dotGit)) return dotGit;
+  const foreign = foreignWorktreeRegistration(repoRoot, wtPath);
+  if (foreign) return foreign;
+  return isRegisteredWorktreePath(repoRoot, wtPath) ? undefined : dotGit;
+}
+
+/** True when the registration at gitdir names dotGit back, the only registration that belongs to that `.git` file. */
+function registrationPointsBack(gitdir: string, dotGit: string): boolean {
+  try {
+    const back = join(gitdir, 'gitdir');
+    return existsSync(back)
+      && canonicalPathForComparison(resolve(gitdir, readFileSync(back, 'utf-8').trim())) === canonicalPathForComparison(dotGit);
+  } catch {
+    return false;
+  }
 }
 
 function isDetached(wtPath: string): boolean {
@@ -369,30 +406,41 @@ export function installWorktreeRootAgents(
   ensureDirWithMode(getWorkerStateDir(repoRoot, teamName, workerName));
 
   const previous = readRootAgentsBackup(repoRoot, teamName, workerName);
+  const linkTarget = lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()
+    ? readlinkSync(agentsPath)
+    : undefined;
   const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
-  if (previous && currentContent !== undefined && currentContent !== previous.installedContent) {
+  // A link moved off its original target is a change, even when the new target is missing.
+  const relinked = linkTarget !== undefined && linkTarget !== previous?.originalLink;
+  if (previous && (relinked || (currentContent !== undefined && currentContent !== previous.installedContent))) {
     const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
     (error as Error & { code?: string }).code = 'agents_dirty';
     throw error;
   }
 
+  const originalLink = previous ? undefined : linkTarget;
   const backup: WorktreeRootAgentsBackup = previous
     ? { ...previous, worktreePath, installedContent: overlayContent, installedAt: new Date().toISOString() }
     : {
       worktreePath,
       hadOriginal: currentContent !== undefined,
       ...(currentContent !== undefined ? { originalContent: currentContent } : {}),
+      ...(originalLink !== undefined ? { originalLink } : {}),
       installedContent: overlayContent,
       installedAt: new Date().toISOString(),
     };
   atomicWriteJson(backupPath, backup);
+  // Never write through a symlinked AGENTS.md (e.g. one pointing at the user's CLAUDE.md):
+  // drop the link first so the overlay is written to the worktree file itself.
+  if (lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(agentsPath);
   writeFileSync(agentsPath, overlayContent, 'utf-8');
 }
 
 /**
  * Restore or remove a managed worktree-root AGENTS.md when it is still unchanged.
  * If a worker edited AGENTS.md, leave it and report agents_dirty so cleanup can
- * preserve the worktree instead of overwriting user changes.
+ * preserve the worktree instead of overwriting user changes. A link is kept only
+ * while it still points at the original target; any other link is agents_dirty.
  */
 export function restoreWorktreeRootAgents(
   teamName: string,
@@ -416,18 +464,40 @@ export function restoreWorktreeRootAgents(
   }
 
   const agentsPath = join(resolvedWorktreePath, 'AGENTS.md');
+  // lstat before any branch: a link is judged by its own target and is never read through or replaced.
+  // A replaced link is reported before validateResolvedPath, which would follow it and reject a target outside the worktree.
+  const agentsStat = lstatSync(agentsPath, { throwIfNoEntry: false });
+  const linkTarget = agentsStat?.isSymbolicLink() ? readlinkSync(agentsPath) : undefined;
+  if (linkTarget !== undefined && linkTarget !== backup.originalLink) {
+    return { restored: false, reason: 'agents_dirty' };
+  }
+  // Checked before any content read or write. A kept link is only resolved here, never read or written through.
   validateResolvedPath(agentsPath, resolvedWorktreePath);
-  const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
+  const currentContent = agentsStat && linkTarget === undefined ? readFileSync(agentsPath, 'utf-8') : undefined;
 
   const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? '');
   if (currentContent !== undefined && currentContent !== backup.installedContent && !isPartialInstallOriginal) {
     return { restored: false, reason: 'agents_dirty' };
   }
 
-  if (backup.hadOriginal) {
-    writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
-  } else if (existsSync(agentsPath)) {
-    unlinkSync(agentsPath);
+  // A link that still points at the original target, left by an interrupted install, is kept and never written through.
+  if (linkTarget === undefined) {
+    if (backup.originalLink !== undefined) {
+      if (agentsStat) unlinkSync(agentsPath);
+      try {
+        symlinkSync(backup.originalLink, agentsPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code ?? 'unknown';
+        process.stderr.write(`[omc] warning: could not recreate worktree AGENTS.md link to ${backup.originalLink}: ${code}\n`);
+        // No permission to create links (e.g. Windows): restore the content as a plain file instead.
+        if (backup.hadOriginal) writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
+      }
+    } else if (backup.hadOriginal) {
+      // Content already equal to the original needs no write.
+      if (!isPartialInstallOriginal) writeFileSync(agentsPath, backup.originalContent ?? '', 'utf-8');
+    } else if (agentsStat) {
+      unlinkSync(agentsPath);
+    }
   }
 
   try {
@@ -461,6 +531,11 @@ function readMetadata(repoRoot: string, teamName: string): WorktreeInfo[] {
   return readMetadataResult(repoRoot, teamName).entries;
 }
 
+/** Commit a worker worktree was started from, from the team metadata. Undefined when none is recorded. */
+export function workerWorktreeBaseCommit(repoRoot: string, teamName: string, workerName: string): string | undefined {
+  return readMetadata(repoRoot, teamName).find((entry) => entry.workerName === workerName)?.baseCommit;
+}
+
 /** The current HEAD commit of a worker worktree, used to record a per-task baseline when the task is claimed. */
 export function workerWorktreeHead(wtPath: string): string | undefined {
   try {
@@ -473,6 +548,8 @@ export function workerWorktreeHead(wtPath: string): string | undefined {
 
 /** The .omc/state hook bookkeeping of a worker worktree, which its status and its auto-commits leave out. */
 const OMC_STATE_PATH = '.omc/state';
+/** The file OMC writes its auto-commit hook into, relative to the worktree root. Worker edits to .claude/settings.json are the worker's own work. */
+export const CLAUDE_HOOK_SETTINGS_PATH = '.claude/settings.local.json';
 const OMC_STATE_EXCLUDE = `:(exclude)${OMC_STATE_PATH}`;
 
 /** Git's stderr for a failed git command, or the error message when git wrote none. */
@@ -498,7 +575,7 @@ export function workerWorktreeChangesOutside(
   isOverlay: (statusPath: string, status: string) => boolean,
 ): WorkerWorktreeChangeCheck {
   try {
-    const entries = execFileSync('git', ['status', '--porcelain', '--', '.', OMC_STATE_EXCLUDE], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
+    const entries = execFileSync('git', ['status', '--porcelain', '--untracked-files=all', '--', '.', OMC_STATE_EXCLUDE], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
       .split('\n')
       .filter(line => line.trim().length > 0);
     return { changed: entries.some(line => !isOverlay(statusEntryPath(line), line.slice(0, 2))) };
@@ -508,36 +585,21 @@ export function workerWorktreeChangesOutside(
 }
 
 /**
- * The untracked files under the pathspecs: the files `add -A` would stage there. The caller reads them before the first commit attempt,
- * so a retry after a failed unstage still knows them, although the staged files no longer list as untracked. With git's failure
- * message when the listing fails.
- */
-export function untrackedFilesUnder(wtPath: string, pathspecs: readonly string[]): { files: string[] } | { error: string } {
-  try {
-    const listed = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '-z', '--', ...pathspecs], { cwd: wtPath, stdio: 'pipe', windowsHide: true, encoding: 'utf-8' });
-    return { files: listed.split('\0').filter(path => path.length > 0) };
-  } catch (error) {
-    return { error: gitFailureText(error) };
-  }
-}
-
-/**
- * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the work to leave out is
- * unstaged: the `leaveOut` paths whole, and the `untracked` files the caller listed before the first attempt, so tracked changes there still count
- * as work. The .omc/state bookkeeping is always left out. Exclude pathspecs are not given to `add`: git refuses one that names an
+ * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the files OMC writes are
+ * unstaged, tracked or not: the `leaveOut` paths. The .omc/state bookkeeping is always left out.
+ * Other `.claude/` files are the worker's work and are committed. Exclude pathspecs are not given to `add`: git refuses one that names an
  * ignored path, and that refusal fails the whole add. Returns git's failure message when a step fails, undefined when the work is
  * committed or nothing was pending.
  */
 export function autoCommitWorkerWorktree(
   wtPath: string,
   leaveOut: readonly string[],
-  untracked: readonly string[],
   message: string,
 ): string | undefined {
   const options = { cwd: wtPath, stdio: 'pipe' as const, windowsHide: true };
   try {
     execFileSync('git', ['add', '-A', '--', '.'], options);
-    const unstage = [OMC_STATE_PATH, ...leaveOut, ...untracked];
+    const unstage = [OMC_STATE_PATH, ...leaveOut];
     execFileSync('git', ['--literal-pathspecs', 'reset', '-q', '--', ...unstage], options);
   } catch (error) {
     return gitFailureText(error);
@@ -845,6 +907,11 @@ export function advanceWorkerWorktreeToBase(
   if (isWorktreeDirtyExcept(wtPath, backup ? ['AGENTS.md'] : []).dirty) fail(`worktree of ${workerName} has uncommitted changes`);
   if (backup) {
     const agentsPath = join(wtPath, 'AGENTS.md');
+    const agentsStat = lstatSync(agentsPath, { throwIfNoEntry: false });
+    // A link is read through, so a link to a file with the same text would pass the content check: only the link saved at install counts.
+    if (agentsStat?.isSymbolicLink() && readlinkSync(agentsPath) !== backup.originalLink) {
+      fail(`agents_dirty: ${workerName} replaced the managed root AGENTS.md with a link`);
+    }
     let current = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
     // A missing overlay of a worktree that had no AGENTS.md of its own is what a stopped install leaves behind: it is
     // installed again from the saved copy. When that fails, the error names the saved copy and what to do with it.
@@ -926,6 +993,13 @@ export function checkWorkerWorktreeRemovalSafety(
   let ignoreRootAgents = false;
   if (backup) {
     const agentsPath = join(wtPath, 'AGENTS.md');
+    // A link is judged by its own target before validateResolvedPath, which would follow it and reject a target outside the worktree.
+    const agentsStat = lstatSync(agentsPath, { throwIfNoEntry: false });
+    if (agentsStat?.isSymbolicLink() && readlinkSync(agentsPath) !== backup.originalLink) {
+      const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
+      (error as Error & { code?: string }).code = 'agents_dirty';
+      throw error;
+    }
     validateResolvedPath(agentsPath, wtPath);
     const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
     const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? '');
@@ -1012,6 +1086,7 @@ export function removeWorkerWorktree(
     if (preserving) {
       const snapshot = preserveDirtyWorktree(wtPath, {
         commonDirOf: gitRoot,
+        workTreeRoot: true,
         maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
       });
       if (preserveMode === 'require' && !snapshot.snapshotComplete) {

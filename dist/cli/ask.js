@@ -1,20 +1,22 @@
 import { spawnSync } from 'child_process';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync } from 'fs';
 import { readFile, readdir } from 'fs/promises';
 import { constants as osConstants } from 'os';
 import { basename, dirname, isAbsolute, join } from 'path';
 import { fileURLToPath } from 'url';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 export const ASK_USAGE = [
-    'Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> <question or task>',
-    '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> -p "<prompt>"',
-    '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> --print "<prompt>"',
-    '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> --prompt "<prompt>"',
-    '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> --agent-prompt <role> "<prompt>"',
-    '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot> --agent-prompt=<role> --prompt "<prompt>"',
+    'Usage: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> <question or task>',
+    '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> -p "<prompt>"',
+    '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --print "<prompt>"',
+    '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --prompt "<prompt>"',
+    '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --agent-prompt <role> "<prompt>"',
+    '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --agent-prompt=<role> --prompt "<prompt>"',
     'Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; --allow-write gives write access.',
 ].join('\n');
-const ASK_PROVIDERS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse', 'copilot'];
+const ASK_PROVIDERS = [
+    'claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse', 'copilot', 'opencode', 'blackbox', 'openhands',
+];
 const ASK_PROVIDER_SET = new Set(ASK_PROVIDERS);
 const ASK_AGENT_PROMPT_FLAG = '--agent-prompt';
 const ASK_READ_ONLY_FLAG = '--read-only';
@@ -63,22 +65,13 @@ export function getPackageRoot() {
         return process.cwd();
     }
 }
-function resolveAskPromptsDir(cwd, packageRoot, env = process.env) {
-    const codexHomeOverride = env.CODEX_HOME?.trim();
-    if (codexHomeOverride) {
-        return join(codexHomeOverride, 'prompts');
-    }
-    try {
-        const scopePath = join(cwd, '.omx', 'setup-scope.json');
-        if (existsSync(scopePath)) {
-            const parsed = JSON.parse(readFileSync(scopePath, 'utf-8'));
-            if (parsed.scope === 'project' || parsed.scope === 'project-local') {
-                return join(cwd, '.codex', 'prompts');
-            }
-        }
-    }
-    catch {
-        // Ignore malformed persisted scope and fall back to package agents.
+/** The directory of a role prompt: $CODEX_HOME/prompts when it holds the role's file, else the package agents. */
+function resolveAskPromptsDir(role, packageRoot, env) {
+    const codexHome = env.CODEX_HOME?.trim();
+    const normalizedRole = role?.trim().toLowerCase();
+    if (codexHome && normalizedRole && SAFE_ROLE_PATTERN.test(normalizedRole)
+        && existsSync(join(codexHome, 'prompts', `${normalizedRole}.md`))) {
+        return join(codexHome, 'prompts');
     }
     return join(packageRoot, 'agents');
 }
@@ -227,7 +220,7 @@ export async function askCommand(args) {
     }
     const packageRoot = getPackageRoot();
     const advisorScriptPath = resolveAskAdvisorScriptPath(packageRoot);
-    const promptsDir = resolveAskPromptsDir(process.cwd(), packageRoot, process.env);
+    const promptsDir = resolveAskPromptsDir(parsed.agentPromptRole, packageRoot, process.env);
     if (!existsSync(advisorScriptPath)) {
         throw new Error(`[ask] advisor script not found: ${advisorScriptPath}`);
     }

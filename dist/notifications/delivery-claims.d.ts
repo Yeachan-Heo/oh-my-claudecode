@@ -33,3 +33,5 @@ export declare function markSent(store: ClaimStore, key: string): void;
  * but not confirmed, or whose effect threw, is marked unknown and is not sent again.
  */
 export declare function deliver(store: ClaimStore, key: string, effect: () => void): DeliveryResult;
+/** `deliver` for an effect that returns a promise, such as a network send. Same states and same guarantees. */
+export declare function deliverAsync(store: ClaimStore, key: string, effect: () => Promise<void>): Promise<DeliveryResult>;

@@ -288,3 +288,140 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(text).toContain('run-1');
   });
 });
+
+// The stale and reconcile steps run on one advisory child with real timers. Each mock appends "<step> <pid>" to a log, so a test can
+// see which child ran which step. A body is the statements that follow the log line; it ends with a return.
+const STALE_TEXT = '[STALE RUN] stale advisory';
+const RECONCILE_TEXT = '[RUN RECONCILIATION] reconcile advisory';
+// SESSION_START_HOOK_TIMEOUT_MS in session-start.mjs.
+const SESSION_START_HOOK_LIMIT_MS = 5000;
+const HANG = 'return new Promise(() => {});';
+const answer = (text: string) => `return ${JSON.stringify(text)};`;
+// Replies, then exits: the reply is flushed before the child goes away, so the parent's next step finds the child gone.
+const REPLY_THEN_EXIT = `
+  const send = process.send.bind(process);
+  process.send = (message) => send(message, () => process.exit(0));
+  return ${JSON.stringify(RECONCILE_TEXT)};`;
+
+function absorbedHook(staleBody: string, reconcileBody: string) {
+  const dir = fixture();
+  const scripts = join(dir, 'scripts');
+  const home = join(dir, 'home');
+  const log = join(dir, 'steps.log');
+  mkdirSync(home, { recursive: true });
+  cpSync(fileURLToPath(new URL('../../scripts/', import.meta.url)), scripts, { recursive: true });
+  const stepModule = (step: string, exportName: string, body: string) => `
+    import { appendFileSync } from 'node:fs';
+    export async function ${exportName}() {
+      appendFileSync(${JSON.stringify(log)}, '${step} ' + process.pid + '\\n');
+      ${body}
+    }
+  `;
+  writeFileSync(join(scripts, 'stale-run-reporter.mjs'), stepModule('stale', 'staleRunContext', staleBody));
+  writeFileSync(join(scripts, 'runs-reconciler.mjs'), stepModule('reconcile', 'runsReconciliationContext', reconcileBody));
+  return { dir, home, log };
+}
+
+function runSessionStart(dir: string, home: string) {
+  return spawnSync(process.execPath, [join(dir, 'scripts', 'session-start.mjs')], {
+    cwd: dir,
+    input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'one-child', cwd: dir }),
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: {
+      PATH: process.env.PATH,
+      HOME: home,
+      USERPROFILE: home,
+      CLAUDE_CONFIG_DIR: join(home, '.claude'),
+      XDG_CONFIG_HOME: join(home, '.config'),
+      OMC_DISABLE_MULTIREPO: '1',
+      OMC_NOTIFY: '0',
+      OMC_HOOK_BACKGROUND_CHILD: '1',
+    },
+  });
+}
+
+function loggedSteps(log: string): Array<[string, number]> {
+  if (!existsSync(log)) return [];
+  return readFileSync(log, 'utf8').trim().split('\n').map((line): [string, number] => {
+    const [step, pid] = line.split(' ');
+    return [step, Number(pid)];
+  });
+}
+
+// Whether a process with this pid is still running. A zombie that is waiting to be reaped counts as gone.
+function processRunning(pid: number): boolean {
+  if (process.platform === 'win32') {
+    return spawnSync('tasklist', ['/FI', `PID eq ${pid}`, '/NH'], { encoding: 'utf8' }).stdout.includes(String(pid));
+  }
+  const state = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
+  return state !== '' && !state.startsWith('Z');
+}
+
+async function waitUntilGone(pid: number): Promise<boolean> {
+  for (let i = 0; i < 30 && processRunning(pid); i++) await new Promise((done) => setTimeout(done, 100));
+  return !processRunning(pid);
+}
+
+describe('stale and reconcile advisories on one advisory child', () => {
+  it('hung stale still gives the reconcile text, and no child remains', async () => {
+    const { dir, home, log } = absorbedHook(HANG, answer(RECONCILE_TEXT));
+    const result = runSessionStart(dir, home);
+
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    const context = JSON.parse(result.stdout.trim()).hookSpecificOutput.additionalContext;
+    expect(context).toContain(RECONCILE_TEXT);
+    expect(context).not.toContain(STALE_TEXT);
+    const steps = loggedSteps(log);
+    expect(steps.map(([step]) => step).sort()).toEqual(['reconcile', 'stale']);
+    expect(new Set(steps.map(([, pid]) => pid)).size).toBe(1);
+    for (const [, pid] of steps) expect(await waitUntilGone(pid)).toBe(true);
+  }, 15_000);
+
+  it('ends a hung reconcile within the hook limit, and no child remains', async () => {
+    const { dir, home, log } = absorbedHook(answer(STALE_TEXT), HANG);
+    const started = Date.now();
+    const result = runSessionStart(dir, home);
+    const elapsed = Date.now() - started;
+
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    expect(elapsed).toBeLessThan(SESSION_START_HOOK_LIMIT_MS);
+    const output = JSON.parse(result.stdout.trim());
+    expect(output.hookSpecificOutput.additionalContext).not.toContain(RECONCILE_TEXT);
+    const steps = loggedSteps(log);
+    expect(steps.map(([step]) => step)).toContain('reconcile');
+    for (const [, pid] of steps) expect(await waitUntilGone(pid)).toBe(true);
+  }, 15_000);
+
+  it('runs both steps on one child and keeps the old text order, stale first', () => {
+    const { dir, home, log } = absorbedHook(answer(STALE_TEXT), answer(RECONCILE_TEXT));
+    const result = runSessionStart(dir, home);
+
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    const context = JSON.parse(result.stdout.trim()).hookSpecificOutput.additionalContext;
+    expect(context).toContain(STALE_TEXT);
+    expect(context).toContain(RECONCILE_TEXT);
+    expect(context.indexOf(STALE_TEXT)).toBeLessThan(context.indexOf(RECONCILE_TEXT));
+    expect(new Set(loggedSteps(log).map(([, pid]) => pid)).size).toBe(1);
+  }, 15_000);
+
+  it('gives stale a child of its own when the shared child exits after the reconcile reply', () => {
+    const { dir, home, log } = absorbedHook(answer(STALE_TEXT), REPLY_THEN_EXIT);
+    const result = runSessionStart(dir, home);
+
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    const context = JSON.parse(result.stdout.trim()).hookSpecificOutput.additionalContext;
+    expect(context.indexOf(STALE_TEXT)).toBeGreaterThanOrEqual(0);
+    expect(context.indexOf(STALE_TEXT)).toBeLessThan(context.indexOf(RECONCILE_TEXT));
+    const steps = loggedSteps(log);
+    const reconcilePid = steps.find(([step]) => step === 'reconcile')?.[1];
+    const stalePid = steps.find(([step]) => step === 'stale')?.[1];
+    expect(reconcilePid).toBeDefined();
+    expect(stalePid).toBeDefined();
+    expect(stalePid).not.toBe(reconcilePid);
+  }, 15_000);
+});

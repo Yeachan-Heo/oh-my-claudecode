@@ -264,7 +264,7 @@ describe("graph runtime safe filesystem", () => {
     if (process.platform === "darwin") {
       expect(() => assertContainedFsSupported("darwin")).not.toThrow();
     } else {
-      expect(() => assertContainedFsSupported("darwin")).toThrow();
+      expect(() => assertContainedFsSupported("darwin")).toThrow("--repair");
     }
     expect(() => assertContainedFsSupported("linux")).not.toThrow();
     expect(() => assertContainedFsSupported("win32")).toThrow(

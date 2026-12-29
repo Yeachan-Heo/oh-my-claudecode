@@ -1,6 +1,6 @@
 /**
- * PR fleet: the registry of PRs that babysit keeps moving, and the escalation
- * of a PR to a human when babysit stops on it.
+ * PR fleet: the registry of PRs that the PR fix loop keeps moving, and the escalation
+ * of a PR to a human when the fix loop stops on it.
  *
  * Idea credit: qwen-code (Apache-2.0), takeover fleet visibility: a
  * `needs-human` label set on a stop, a second table of takeovers, and an
@@ -334,7 +334,7 @@ function escalate(ctx, entry, retry) {
             NEEDS_HUMAN_MARKER,
             marker,
             '',
-            `Automated babysit stopped on this PR after ${entry.rounds} rounds, with ${entry.consecutiveFailures} failed rounds in a row. It is labelled \`${FLEET_NEEDS_HUMAN_LABEL}\` for a person to look at.`,
+            `Automated PR fix loop stopped on this PR after ${entry.rounds} rounds, with ${entry.consecutiveFailures} failed rounds in a row. It is labelled \`${FLEET_NEEDS_HUMAN_LABEL}\` for a person to look at.`,
         ].join('\n');
         run(ctx, ['pr', 'comment', String(entry.pr), '--repo', entry.repo, '--body', body]);
     }
@@ -678,7 +678,7 @@ function releaseStoppedPr(ctx, repo, pr, cutoff) {
     const body = [
         AUTO_RELEASE_MARKER,
         '',
-        `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
+        `The takeover of this PR was released automatically: the fix loop has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
     ].join('\n');
     run(ctx, ['pr', 'comment', String(pr), '--repo', repo, '--body', body]);
     // The intent to restore is on disk before the label goes: if anything after the removal fails, the next sweep

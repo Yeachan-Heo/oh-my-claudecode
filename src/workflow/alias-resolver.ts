@@ -282,7 +282,8 @@ export function resolveWorkflowAlias(rawInput: string): AliasResolution {
   };
 }
 
-// Adapter seam for future registry (#3703): callers can inject a lookup function
+// Adapter seam for the workflow registry (#3703): callers inject a lookup. Names the lookup does not serve fall back to
+// the merged table above.
 export type AliasRegistryLookup = (normalized: string) => AliasEntry | undefined;
 export function resolveWorkflowAliasViaRegistry(rawInput: string, lookup: AliasRegistryLookup): AliasResolution {
   const normalized = normalizeWorkflowInput(rawInput);
@@ -302,7 +303,7 @@ export function resolveWorkflowAliasViaRegistry(rawInput: string, lookup: AliasR
       enabled: false,
     };
   }
-  const entry = lookup(normalized);
+  const entry = lookup(normalized) ?? aliasLookup.get(normalized);
   if (entry) {
     const isAlias = entry.alias.toLowerCase() !== entry.canonical.toLowerCase() || !CANONICAL_SET.has(normalized);
     if (entry.alias.toLowerCase() === entry.canonical.toLowerCase() && CANONICAL_SET.has(normalized)) {
@@ -608,12 +609,22 @@ export function clearAliasWarningsForTests(sessionId?: string, worktreeRoot?: st
 // Hook integration helper (narrow seam for bridge/keyword-detector)
 // ---------------------------------------------------------------------------
 
-export function resolveWorkflowInputWithWarning(rawInput: string, sessionId?: string, worktreeRoot?: string): AliasResolution & { warningToEmit: string | null } {
-  const res = resolveWorkflowAlias(rawInput);
-  let warningToEmit: string | null = null;
-  if (res.isAlias && res.warning) {
-    warningToEmit = maybeGetAliasWarning(res, sessionId, worktreeRoot);
-    // Record telemetry regardless of whether warning was emitted (suppressed warnings still counted)
+/**
+ * Aliases that are routed but never shown a warning. `release`: no `omc release` command exists (src/cli has none), so the
+ * warning would name a command the user cannot run. `psm`: the owner keeps the short name (registry: "retained by owner
+ * direction"). The resolution still carries the text; only the warning the user sees is dropped here.
+ */
+const UNWARNED_ALIASES: ReadonlySet<string> = new Set(['psm', 'release']);
+
+export function resolveWorkflowInputWithWarning(rawInput: string, sessionId?: string, worktreeRoot?: string, lookup?: AliasRegistryLookup): AliasResolution & { warningToEmit: string | null } {
+  const res = lookup ? resolveWorkflowAliasViaRegistry(rawInput, lookup) : resolveWorkflowAlias(rawInput);
+  // Resolver off (OMC_ALIAS_RESOLVER_ENABLED=0): nothing is warned, counted or written.
+  if (!res.enabled) return { ...res, warningToEmit: null };
+  if (res.isAlias) {
+    const warningToEmit = res.warning && !UNWARNED_ALIASES.has(res.normalized)
+      ? maybeGetAliasWarning(res, sessionId, worktreeRoot)
+      : null;
+    // Telemetry counts every alias use, shown warning or not
     recordAliasTelemetry({
       alias: res.input,
       normalized: res.normalized,
@@ -623,19 +634,19 @@ export function resolveWorkflowInputWithWarning(rawInput: string, sessionId?: st
       warned: warningToEmit !== null,
       release: res.isRelease,
     }, worktreeRoot);
-  } else {
-    // Record canonical usage for receipts (helps retirement 95% calc)
-    if (res.isCanonical && res.canonical) {
-      recordAliasTelemetry({
-        alias: res.input,
-        normalized: res.normalized,
-        canonical: res.canonical,
-        tier0: res.tier0,
-        sessionId,
-        warned: false,
-        release: false,
-      }, worktreeRoot);
-    }
+    return { ...res, warningToEmit };
   }
-  return { ...res, warningToEmit };
+  // Record canonical usage for receipts (helps retirement 95% calc)
+  if (res.isCanonical && res.canonical) {
+    recordAliasTelemetry({
+      alias: res.input,
+      normalized: res.normalized,
+      canonical: res.canonical,
+      tier0: res.tier0,
+      sessionId,
+      warned: false,
+      release: false,
+    }, worktreeRoot);
+  }
+  return { ...res, warningToEmit: null };
 }

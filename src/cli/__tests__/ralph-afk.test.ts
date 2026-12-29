@@ -603,10 +603,10 @@ operable program or batch file.`);
     }
   }, 20000);
 
-  it('treats a timeout recorded in the baseline as environment noise', () => {
+  it('treats a timeout recorded in the baseline as a failing gate', () => {
     writePackage('node -e "setTimeout(() => {}, 3000)"');
     expect(ralphVerify({ session: 'sess-timeout-baseline', writeBaseline: true, timeoutMs: 500 }, dir)).toBe(0);
-    expect(ralphVerify({ session: 'sess-timeout-baseline', timeoutMs: 500 }, dir)).toBe(0);
+    expect(ralphVerify({ session: 'sess-timeout-baseline', timeoutMs: 500 }, dir)).toBe(1);
   }, 30000);
 
   it('serializes timedOutCommands in JSON when the baseline has no entry for the command', () => {
@@ -648,14 +648,14 @@ operable program or batch file.`);
     }
   }, 20000);
 
-  it('serializes a baseline-only timeout in JSON but exits 0', () => {
+  it('serializes a baseline-only timeout in JSON and exits 1', () => {
     writePackage('node -e "setTimeout(() => {}, 3000)"');
     expect(ralphVerify({ session: 'sess-timeout-json-baseline', writeBaseline: true, timeoutMs: 500 }, dir)).toBe(0);
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
-      // Same timedOutCommands as a new timeout; the exit code is what tells the
-      // consumer this one was already present in the baseline.
-      expect(ralphVerify({ session: 'sess-timeout-json-baseline', json: true, timeoutMs: 500 }, dir)).toBe(0);
+      // The baseline marks this timeout as known, but the gate still could not
+      // run it, so the exit code is 1 as for a new timeout.
+      expect(ralphVerify({ session: 'sess-timeout-json-baseline', json: true, timeoutMs: 500 }, dir)).toBe(1);
       const result = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0])) as {
         baselinePresent: boolean;
         newFailures: string[];

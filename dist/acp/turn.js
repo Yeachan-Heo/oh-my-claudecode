@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { AcpConnection, withAdapterStderr, withDeadline } from './client.js';
+import { storedProviderCredentials } from './credentials.js';
 import { listenControl } from './control.js';
 import { AcpError } from './jsonrpc.js';
 import { processStartedAt } from './process-identity.js';
@@ -80,6 +81,7 @@ export async function runAcpTurn(options) {
             spec: options.spec,
             cwd,
             ...(options.env ? { env: options.env } : {}),
+            credentials: storedProviderCredentials(options.alias, options.spec, options.env ?? process.env),
             onUpdate: (params) => {
                 appendFileSync(eventsPath, `${JSON.stringify({ method: 'session/update', params })}\n`);
                 // params may be missing in a malformed update: the optional chain keeps that from throwing into the stream.
@@ -130,7 +132,7 @@ export async function runAcpTurn(options) {
             });
         }
         if (options.model)
-            await withDeadline(connection.setModel(sessionId, options.model), options.timeoutMs, 'session/set_model');
+            await withDeadline(connection.setModel(sessionId, options.model), options.timeoutMs, 'the model selection');
         stopReason = await promptWithLimits(connection, sessionId, options.task, cancelled, options.timeoutMs);
         while (queue.length > 0 && !cancelRequested) {
             const instruction = queue.shift();

@@ -157,4 +157,8 @@ describe('ingress receiver', () => {
     const route = { method: 'POST' as const, path: '/hook', handle: async () => ({ status: 200 }) };
     await expect(startIngress({ port: 0, token: '', routes: [route] })).rejects.toThrow(/token/);
   });
+
+  it('refuses to start without a token', async () => {
+    await expect(startIngress({ port: 0, token: '', routes: [] })).rejects.toThrow(/token/);
+  });
 });

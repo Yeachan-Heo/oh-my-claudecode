@@ -14,5 +14,8 @@ export interface RunResult {
     /** True when a stream was longer than STREAM_MAX_BYTES and was cut. */
     cut: boolean;
 }
-/** Runs `code` in the project directory and resolves with its output, or rejects when the process cannot start. */
-export declare function runProgram(language: SandboxLanguage, code: string): Promise<RunResult>;
+/**
+ * Runs `code` in the project directory and resolves with its output, or rejects when the process cannot start. `extraEnv` is added
+ * to the environment of the child.
+ */
+export declare function runProgram(language: SandboxLanguage, code: string, workingDirectory?: string, extraEnv?: Record<string, string>): Promise<RunResult>;

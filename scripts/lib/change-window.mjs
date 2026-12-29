@@ -233,7 +233,7 @@ function git(cwd, args) {
 
 function gitOptional(cwd, args) {
   try {
-    return git(cwd, args);
+    return git(cwd, ['-c', 'core.fsmonitor=false', ...args]);
   } catch {
     return null;
   }

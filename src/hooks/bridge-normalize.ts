@@ -92,8 +92,6 @@ interface RawHookInput {
 /** Hooks where unknown fields are dropped (strict allowlist only) */
 const SENSITIVE_HOOKS = new Set([
   'permission-request',
-  'setup-init',
-  'setup-maintenance',
   'session-end',
 ]);
 

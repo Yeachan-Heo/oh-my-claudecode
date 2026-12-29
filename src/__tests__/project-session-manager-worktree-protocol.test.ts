@@ -191,15 +191,17 @@ cmd_feature demo 'Demo Feature'
 
     for (const entry of cases) {
       const body = functionBody(source, entry.name);
-      const capture = `worktree_result=$(%s`.replace('%s', entry.creator);
+      // One command substitution per consumer. cmd_review puts the creator on its own line inside it (consent env first).
+      const capture = 'worktree_result=$(';
       const captureOffset = body.indexOf(capture);
       expect(captureOffset).toBeGreaterThanOrEqual(0);
       expect(body.indexOf(capture, captureOffset + 1)).toBe(-1);
-      const captureLineEnd = body.indexOf('\n', captureOffset);
-      expect(body.slice(captureOffset, captureLineEnd)).toContain('|| worktree_rc=');
 
       const readOffset = body.indexOf("IFS='|' read -r", captureOffset);
       expect(readOffset).toBeGreaterThan(captureOffset);
+      const substitution = body.slice(captureOffset, readOffset);
+      expect(substitution).toContain(entry.creator);
+      expect(substitution).toMatch(/\) \|\| worktree_rc=\$\?/);
       const validator = 'psm_validate_worktree_result "$worktree_result"';
       const validatorOffset = body.indexOf(validator, readOffset);
       expect(validatorOffset).toBeGreaterThan(readOffset);

@@ -1,6 +1,7 @@
 /**
- * PR comments for the watch: reads the issue and review comments newer than a cursor, and turns them into one event per
- * cycle. After a long pause, or when there are more comments than one event carries, they become one digest instead.
+ * PR comments for the watch. Issue comments and review-line comments are read with `since` from a per-endpoint cursor;
+ * reviews are read whole (the API has no `since` for them). Every page is read, so nothing hides behind the first 100.
+ * The daemon keeps the keys it has handled, so an edit of an already handled comment does not wake the session.
  */
 import { createHash } from 'node:crypto';
 const PAGE_SIZE = 100;
@@ -9,7 +10,9 @@ const DIGEST_CHARS = 6000;
 const LINE_CHARS = 200;
 const TAIL_RESERVE_CHARS = 40;
 const MIN_PAUSE_MS = 10 * 60_000;
-const ANCHOR = /#(issuecomment-\d+|discussion_r\d+)$/;
+/** A cursor starts this long before the newest comment its endpoint returned, so a comment written during a read is read again (keys drop the repeat). */
+const CURSOR_OVERLAP_MS = 60_000;
+const ANCHOR = /#(issuecomment-\d+|discussion_r\d+|pullrequestreview-\d+)$/;
 /** A pause longer than max(10 minutes, 5 cycles) turns the comments into a digest. */
 export function isGapExceeded(lastPollMs, nowMs, cycleMs) {
     if (lastPollMs === undefined)
@@ -20,49 +23,81 @@ function oneLine(text, chars) {
     const flat = text.replace(/\s+/g, ' ').trim();
     return flat.length > chars ? `${flat.slice(0, chars - 3)}...` : flat;
 }
-async function listComments(runner, cwd, path, fallbackKind) {
-    const result = await runner(['api', path], { cwd });
-    if (result.code !== 0)
-        throw new Error(`gh api ${path} failed: ${result.stderr.trim()}`);
-    const rows = JSON.parse(result.stdout);
-    return rows.map((row) => {
-        const anchor = ANCHOR.exec(row.html_url ?? '');
-        return {
-            key: anchor ? anchor[1] : `${fallbackKind}-${row.id}`,
-            login: row.user?.login ?? 'unknown',
-            body: row.body ?? '',
-            updatedAt: row.updated_at,
-        };
-    });
+function commentLine(comment) {
+    const label = comment.state === undefined ? comment.key : `${comment.key}, ${comment.state}`;
+    return `- ${comment.login} (${label}): ${oneLine(comment.body, LINE_CHARS)}`;
 }
-/** Every page of one comment list, read until a short page. The cursor may only move past comments that were all read. */
-async function listAllComments(runner, cwd, path, fallbackKind) {
-    const comments = [];
+/** Every page of a list endpoint, read with per_page and page. `path` may already carry a query string. */
+async function listAll(runner, cwd, host, path) {
+    const rows = [];
     for (let page = 1;; page += 1) {
-        const batch = await listComments(runner, cwd, `${path}&page=${page}`, fallbackKind);
-        comments.push(...batch);
+        const separator = path.includes('?') ? '&' : '?';
+        const result = await runner(['api', '--hostname', host, `${path}${separator}per_page=${PAGE_SIZE}&page=${page}`], { cwd });
+        if (result.code !== 0)
+            throw new Error(`gh api ${path} failed: ${result.stderr.trim()}`);
+        const batch = JSON.parse(result.stdout);
+        rows.push(...batch);
         if (batch.length < PAGE_SIZE)
-            return comments;
+            return rows;
     }
 }
-/**
- * Comments of a PR updated after the cursor (ISO time), oldest first. Both the conversation and the review comments are read,
- * every page of each; a comment listed twice is kept once.
- */
-export async function fetchPrComments(owner, repo, number, cursor, runner, cwd) {
-    const since = cursor === undefined ? '' : `&since=${encodeURIComponent(cursor)}`;
-    const issues = await listAllComments(runner, cwd, `repos/${owner}/${repo}/issues/${number}/comments?per_page=${PAGE_SIZE}${since}`, 'issuecomment');
-    const reviews = await listAllComments(runner, cwd, `repos/${owner}/${repo}/pulls/${number}/comments?per_page=${PAGE_SIZE}${since}`, 'discussion_r');
-    const byKey = new Map();
-    for (const comment of [...issues, ...reviews])
-        byKey.set(comment.key, comment);
-    return [...byKey.values()]
-        .filter((comment) => cursor === undefined || comment.updatedAt > cursor)
-        .sort((a, b) => (a.updatedAt < b.updatedAt ? -1 : a.updatedAt > b.updatedAt ? 1 : 0));
+function toComment(row, fallbackKind) {
+    const anchor = ANCHOR.exec(row.html_url ?? '');
+    return {
+        key: anchor ? anchor[1] : `${fallbackKind}-${row.id}`,
+        login: row.user?.login ?? 'unknown',
+        body: row.body ?? '',
+        updatedAt: row.updated_at ?? row.submitted_at ?? '',
+        state: row.state,
+    };
 }
-/** The newest update time among the comments, or undefined when there are none. */
-export function newestUpdate(comments) {
-    return comments.reduce((newest, comment) => (newest === undefined || comment.updatedAt > newest ? comment.updatedAt : newest), undefined);
+/**
+ * Comments and reviews of one PR, oldest first, and the cursors for the next read. Issue and review-line comments are
+ * limited to those updated after their cursor. Reviews are all returned (the caller keeps the keys it has handled);
+ * a pending review is never shown, and an empty review is shown only when it asks for changes.
+ */
+export async function fetchPrComments(pr, cursors, runner, cwd) {
+    const base = `repos/${pr.owner}/${pr.repo}/`;
+    const query = (cursor) => (cursor === undefined ? '' : `?since=${encodeURIComponent(cursor)}`);
+    const issueRows = await listAll(runner, cwd, pr.host, `${base}issues/${pr.number}/comments${query(cursors.issues)}`);
+    const lineRows = await listAll(runner, cwd, pr.host, `${base}pulls/${pr.number}/comments${query(cursors.pulls)}`);
+    const reviewRows = await listAll(runner, cwd, pr.host, `${base}pulls/${pr.number}/reviews`);
+    const byKey = new Map();
+    const fresh = (rows, cursor, kind) => {
+        for (const comment of rows.map((row) => toComment(row, kind))) {
+            if (cursor === undefined || comment.updatedAt > cursor)
+                byKey.set(comment.key, comment);
+        }
+    };
+    fresh(issueRows, cursors.issues, 'issuecomment');
+    fresh(lineRows, cursors.pulls, 'discussion_r');
+    for (const row of reviewRows) {
+        if (row.state === 'PENDING')
+            continue;
+        if ((row.body ?? '').trim() === '' && row.state !== 'CHANGES_REQUESTED')
+            continue;
+        const review = toComment(row, 'pullrequestreview');
+        byKey.set(review.key, review);
+    }
+    const comments = [...byKey.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? -1 : a.updatedAt > b.updatedAt ? 1 : 0));
+    return { comments, cursors: { issues: nextCursor(issueRows, cursors.issues), pulls: nextCursor(lineRows, cursors.pulls) } };
+}
+/**
+ * The next `since` of one list endpoint: the newest updated_at it returned, less the overlap. The clock is GitHub's, so a local
+ * clock that runs ahead or behind changes nothing. A read that returns nothing keeps the cursor it had.
+ */
+function nextCursor(rows, previous) {
+    let newest = '';
+    for (const row of rows) {
+        const at = row.updated_at ?? '';
+        if (at > newest)
+            newest = at;
+    }
+    const newestMs = Date.parse(newest);
+    if (Number.isNaN(newestMs))
+        return previous;
+    const candidate = new Date(newestMs - CURSOR_OVERLAP_MS).toISOString();
+    return previous === undefined || candidate > previous ? candidate : previous;
 }
 function digestEvent(number, comments) {
     const newestFirst = [...comments].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
@@ -72,7 +107,7 @@ function digestEvent(number, comments) {
     const budget = DIGEST_CHARS - TAIL_RESERVE_CHARS;
     let length = header.length;
     for (const comment of newestFirst) {
-        const line = `- ${comment.login} (${comment.key}): ${oneLine(comment.body, LINE_CHARS)}`;
+        const line = commentLine(comment);
         if (length + line.length + 1 > budget)
             break;
         lines.push(line);
@@ -88,8 +123,8 @@ function digestEvent(number, comments) {
     };
 }
 /**
- * Events for one read. Comments the session posted itself (postedKeys) are dropped. A long pause, or more comments than
- * EVENT_LIMIT, gives one digest; otherwise one event lists every new comment.
+ * Events for one read. Comments whose key is in postedKeys (the session's own, or already handled) are dropped. A long
+ * pause, or more comments than EVENT_LIMIT, gives one digest; otherwise one event lists every new comment.
  */
 export function commentsEvents(input) {
     const fresh = input.comments.filter((comment) => !input.postedKeys.has(comment.key));
@@ -97,7 +132,7 @@ export function commentsEvents(input) {
         return [];
     if (input.gapExceeded || fresh.length > EVENT_LIMIT)
         return [digestEvent(input.number, fresh)];
-    const lines = fresh.map((comment) => `- ${comment.login} (${comment.key}): ${oneLine(comment.body, LINE_CHARS)}`);
+    const lines = fresh.map(commentLine);
     const keys = fresh.map((comment) => comment.key).join(',');
     return [{
             kind: 'comments',

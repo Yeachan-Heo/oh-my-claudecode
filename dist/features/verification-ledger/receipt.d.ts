@@ -30,41 +30,41 @@ declare const receiptSchema: z.ZodEffects<z.ZodObject<{
     }, "strict", z.ZodTypeAny, {
         command: string;
         exitCode: 0;
+        executed: true;
         startedAt: string;
         evidence: {
             sha256: string;
             artifact: string;
         };
         finishedAt: string;
-        executed: true;
     }, {
         command: string;
         exitCode: 0;
+        executed: true;
         startedAt: string;
         evidence: {
             sha256: string;
             artifact: string;
         };
         finishedAt: string;
-        executed: true;
     }>, "many">;
 }, "strict", z.ZodTypeAny, {
     source: "committed-head";
+    verdict: "live-ui-verified" | "unit-test-verified" | "type-check-only" | "enforcement-verified" | "formally-verified";
+    baseSha: string;
     checks: {
         command: string;
         exitCode: 0;
+        executed: true;
         startedAt: string;
         evidence: {
             sha256: string;
             artifact: string;
         };
         finishedAt: string;
-        executed: true;
     }[];
     schemaVersion: 1;
-    verdict: "live-ui-verified" | "unit-test-verified" | "type-check-only" | "enforcement-verified" | "formally-verified";
     headSha: string;
-    baseSha: string;
     repositoryId: string;
     authorIds: string[];
     verificationMode: "non-author" | "self";
@@ -72,21 +72,21 @@ declare const receiptSchema: z.ZodEffects<z.ZodObject<{
     verifiedAt: string;
 }, {
     source: "committed-head";
+    verdict: "live-ui-verified" | "unit-test-verified" | "type-check-only" | "enforcement-verified" | "formally-verified";
+    baseSha: string;
     checks: {
         command: string;
         exitCode: 0;
+        executed: true;
         startedAt: string;
         evidence: {
             sha256: string;
             artifact: string;
         };
         finishedAt: string;
-        executed: true;
     }[];
     schemaVersion: 1;
-    verdict: "live-ui-verified" | "unit-test-verified" | "type-check-only" | "enforcement-verified" | "formally-verified";
     headSha: string;
-    baseSha: string;
     repositoryId: string;
     authorIds: string[];
     verificationMode: "non-author" | "self";
@@ -94,21 +94,21 @@ declare const receiptSchema: z.ZodEffects<z.ZodObject<{
     verifiedAt: string;
 }>, {
     source: "committed-head";
+    verdict: "live-ui-verified" | "unit-test-verified" | "type-check-only" | "enforcement-verified" | "formally-verified";
+    baseSha: string;
     checks: {
         command: string;
         exitCode: 0;
+        executed: true;
         startedAt: string;
         evidence: {
             sha256: string;
             artifact: string;
         };
         finishedAt: string;
-        executed: true;
     }[];
     schemaVersion: 1;
-    verdict: "live-ui-verified" | "unit-test-verified" | "type-check-only" | "enforcement-verified" | "formally-verified";
     headSha: string;
-    baseSha: string;
     repositoryId: string;
     authorIds: string[];
     verificationMode: "non-author" | "self";
@@ -116,21 +116,21 @@ declare const receiptSchema: z.ZodEffects<z.ZodObject<{
     verifiedAt: string;
 }, {
     source: "committed-head";
+    verdict: "live-ui-verified" | "unit-test-verified" | "type-check-only" | "enforcement-verified" | "formally-verified";
+    baseSha: string;
     checks: {
         command: string;
         exitCode: 0;
+        executed: true;
         startedAt: string;
         evidence: {
             sha256: string;
             artifact: string;
         };
         finishedAt: string;
-        executed: true;
     }[];
     schemaVersion: 1;
-    verdict: "live-ui-verified" | "unit-test-verified" | "type-check-only" | "enforcement-verified" | "formally-verified";
     headSha: string;
-    baseSha: string;
     repositoryId: string;
     authorIds: string[];
     verificationMode: "non-author" | "self";
@@ -150,44 +150,44 @@ declare const contextSchema: z.ZodEffects<z.ZodObject<{
     maxAgeMs: z.ZodNumber;
 }, "strict", z.ZodTypeAny, {
     source: "committed-head";
+    baseSha: string;
     now: string;
     headSha: string;
-    baseSha: string;
-    maxAgeMs: number;
     repositoryId: string;
     authorIds: string[];
     verificationMode: "non-author" | "self";
     verifierId: string;
+    maxAgeMs: number;
 }, {
     source: "committed-head";
+    baseSha: string;
     now: string;
     headSha: string;
-    baseSha: string;
-    maxAgeMs: number;
     repositoryId: string;
     authorIds: string[];
     verificationMode: "non-author" | "self";
     verifierId: string;
+    maxAgeMs: number;
 }>, {
     source: "committed-head";
+    baseSha: string;
     now: string;
     headSha: string;
-    baseSha: string;
-    maxAgeMs: number;
     repositoryId: string;
     authorIds: string[];
     verificationMode: "non-author" | "self";
     verifierId: string;
+    maxAgeMs: number;
 }, {
     source: "committed-head";
+    baseSha: string;
     now: string;
     headSha: string;
-    baseSha: string;
-    maxAgeMs: number;
     repositoryId: string;
     authorIds: string[];
     verificationMode: "non-author" | "self";
     verifierId: string;
+    maxAgeMs: number;
 }>;
 /** Declared execution evidence, not authenticated execution or authorship. */
 export type VerificationReceipt = z.infer<typeof receiptSchema>;

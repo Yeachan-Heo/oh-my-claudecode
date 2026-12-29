@@ -5,6 +5,7 @@
  * backward compatibility with the old stopHookCallbacks format.
  */
 import type { NotificationConfig, NotificationEvent, NotificationPlatform, VerbosityLevel } from "./types.js";
+import { type FollowThroughPolicy } from "../features/commitments/store.js";
 /**
  * Validate Discord mention format: <@USER_ID> or <@&ROLE_ID>.
  * Returns the mention string if valid, undefined otherwise.
@@ -58,6 +59,8 @@ export declare function getVerbosity(config: NotificationConfig): VerbosityLevel
  * Invalid values are ignored (fall back to config or default).
  */
 export declare function getTmuxTailLines(config: NotificationConfig): number;
+/** True for the events sent by `omc event-watch`: they take no chat reply and no pane. */
+export declare function isEventWatchEvent(event: NotificationEvent): boolean;
 /**
  * Check if an event is allowed by the given verbosity level.
  *
@@ -82,6 +85,11 @@ export declare function isCompactionEventSwitchedOn(config: NotificationConfig |
  */
 export declare function shouldIncludeTmuxTail(verbosity: VerbosityLevel): boolean;
 /**
+ * Environment a session-end process needs to deliver and record a notification: the outbox and ledger switches and,
+ * with the outbox on, the variables that any configured webhook names in secretEnv.
+ */
+export declare function deliveryEnvironmentKeys(env?: NodeJS.ProcessEnv): string[];
+/**
  * Get the notification configuration.
  *
  * When a profile name is provided (or set via OMC_NOTIFY_PROFILE env var),
@@ -95,8 +103,13 @@ export declare function shouldIncludeTmuxTail(verbosity: VerbosityLevel): boolea
  * Returns null if no notification config is found.
  *
  * @param profileName - Optional profile name (overrides OMC_NOTIFY_PROFILE env var)
+ * @param environment - Where the platform secrets come from. The default adds the secrets helper, which starts a program
+ *   when OMC_SECRETS_HELPER=1; a caller that must start no program passes the process environment.
+ * @param options - `quiet` drops the warning for a profile that is not found; the config is the same either way.
  */
-export declare function getNotificationConfig(profileName?: string): NotificationConfig | null;
+export declare function getNotificationConfig(profileName?: string, environment?: () => NodeJS.ProcessEnv, options?: {
+    quiet?: boolean;
+}): NotificationConfig | null;
 /**
  * The raw `escalation` section of .omc-config.json (same file as `notifications`), or undefined when absent.
  * Validation and defaults live in escalation.ts (getEscalationSettings).
@@ -135,12 +148,41 @@ export declare function getReplyListenerPlatformConfig(config: NotificationConfi
     authorizedFeishuOpenIds?: string[];
 };
 /**
+ * The reply-capable platforms (discord-bot, telegram, slack-bot) that are enabled. Empty when notifications are
+ * disabled. Supports event-level platform config (not just top-level defaults).
+ */
+export declare function getReplyPlatforms(): ("discord-bot" | "telegram" | "slack-bot")[];
+/** Whether Feishu is an enabled reply platform. getReplyPlatforms does not list it. */
+export declare function isFeishuReplyEnabled(): boolean;
+/**
+ * `notifications.followThrough` of .omc-config.json: the owner's platform id and the chats whose messages may be read.
+ * Throws on a malformed source so a typo never widens what is read.
+ */
+export declare function getFollowThroughConfig(): FollowThroughPolicy;
+/**
+ * What the reply listener daemon runs, or null when there is nothing to run.
+ *
+ * With reply listening on, it is the full reply config with the platform tokens. With reply listening off and a relay
+ * configured, it is the relay inbound alone (relayOnly): no platform tokens, no routes, no X, and no other platform polled.
+ * An explicit OMC_REPLY_ENABLED=false turns the whole daemon off, relay included.
+ */
+export declare function getReplyListenerConfig(): (import("./types.js").ReplyConfig & ReturnType<typeof getReplyListenerPlatformConfig>) | null;
+/**
+ * Whether reply listening is on: OMC_REPLY_ENABLED=false turns it off, =true turns it on, and an unset variable falls back to
+ * `notifications.reply.enabled`. Reads only the given environment and the reply section.
+ */
+export declare function replyEnabledOf(env: NodeJS.ProcessEnv, replyRaw: {
+    enabled?: unknown;
+} | undefined): boolean;
+/** replyEnabledOf with the reply section of the config file. Starts no process. */
+export declare function replyEnabledFromConfig(env: NodeJS.ProcessEnv): boolean;
+/**
  * Get reply injection configuration.
  *
  * Returns null when:
  * - Reply listening is disabled
  * - No reply-capable platform is configured: a bot platform (discord-bot, telegram, slack-bot, feishu) or an
- *   active chat adapter that takes input (startInbound)
+ *   active chat adapter that takes input (startInbound); the relay adapter counts only with its URL set
  * - Notifications are globally disabled
  *
  * Reads from .omc-config.json notifications.reply section.
@@ -149,6 +191,7 @@ export declare function getReplyListenerPlatformConfig(config: NotificationConfi
  * - OMC_REPLY_POLL_INTERVAL_MS: polling interval in ms (default: 3000)
  * - OMC_REPLY_RATE_LIMIT: max messages per minute (default: 10)
  * - OMC_REPLY_DISCORD_USER_IDS: comma-separated authorized Discord user IDs
+ * - OMC_REPLY_TELEGRAM_USER_IDS: comma-separated authorized Telegram user IDs (required for group chats)
  * - OMC_REPLY_INCLUDE_PREFIX: include visual prefix (default: true)
  *
  * SECURITY: Logs warning when Discord bot is enabled but authorizedDiscordUserIds is empty.

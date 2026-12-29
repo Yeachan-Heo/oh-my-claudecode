@@ -293,10 +293,13 @@ function rejectIntegrity(evaluation) {
   return evaluation;
 }
 
+// Switch OMC_PROVIDER_DENIAL_NOTICE=1: the names of refused tools go into the result warnings and the task header.
+const denialNoticeOn = (env = process.env) => env.OMC_PROVIDER_DENIAL_NOTICE === '1';
+
 // Result validator. Takes the OMC task (omc team api read-task / list-tasks), the worker status
 // (workers/<name>/status.json), the task file of the provider-task command, the journal facts and the
 // heartbeat. Returns { status, cause, gaps, required, unverified, evidence, points, escalation,
-// heartbeat_age_s, handoff, errors }. heartbeat_age_s is the age of last_turn_at in whole seconds (null
+// heartbeat_age_s, handoff, errors, and warnings (only with refused tools and OMC_PROVIDER_DENIAL_NOTICE=1) }. heartbeat_age_s is the age of last_turn_at in whole seconds (null
 // without a heartbeat or with a bad date). No side effects.
 function evaluateResult({ task = null, workerStatus = null, taskFile = null, facts = null, heartbeat = null } = {}, { now = Date.now() } = {}) {
   const evaluation = { status: vocab.STATUSES.UNKNOWN, cause: null, gaps: null, required: null, unverified: null, evidence: null, points: null, escalation: null, heartbeat_age_s: null, handoff: false, errors: [] };
@@ -367,6 +370,11 @@ function evaluateResult({ task = null, workerStatus = null, taskFile = null, fac
   if ([vocab.STATUSES.FAILED, vocab.STATUSES.CAPPED, vocab.STATUSES.UNKNOWN].includes(evaluation.status)) evaluation.handoff = true;
   // An abandon with a reason does not change the status but forces a handoff to the lead.
   if (taskFile?.abandon) evaluation.handoff = true;
+  // Refused tools (the journal facts, given only with OMC_PROVIDER_DENIAL_NOTICE=1): a note for the reviewer, the status stays.
+  // The names may be wrong (a Bash timeout is sometimes stored as user-rejected), hence 'may'.
+  if (denialNoticeOn() && Array.isArray(facts?.denied_tools) && facts.denied_tools.length) {
+    evaluation.warnings = [`Task finished, but these tools may have been refused: ${facts.denied_tools.join(', ')}`];
+  }
   return evaluation;
 }
 

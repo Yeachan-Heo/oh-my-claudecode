@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 /* global process, console, Buffer */
 /**
- * Controlled browser for OMC: Playwright MCP driving a Chrome that this launcher owns or attaches to.
+ * Controlled browser for OMC: Playwright MCP driving a Chrome that this launcher owns or attaches to, or (browser "firefox")
+ * a Firefox that Playwright MCP starts itself.
  *
  *   run [--profile <name>]           serve MCP over stdio (the command `enable` registers)
  *   enable | disable                 add or remove the user-scope MCP server "omc-browser" (claude CLI)
- *   doctor [--deep] [--profile <n>]  check Chrome, npx, the endpoint and the profile directory
+ *   doctor [--deep] [--profile <n>]  check the browser, npx, the endpoint and the profile directory
  *
  * The profile is --profile, else OMC_BROWSER_PROFILE, else "omc". Profiles are declared under browser.profiles in
  * the user config (claude-omc/config.jsonc) or in .claude/omc.jsonc, which may add managed profiles only (see
  * scripts/lib/browser-profiles.mjs).
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -22,12 +24,13 @@ import {
   profileWarnings,
   readBrowserProfiles,
   redactUrl,
-  profileExecutable,
   refusePersonalProfile,
   resolveNpx,
   selectProfile,
   browserDataDir,
+  PLAYWRIGHT_MCP_VERSION,
 } from './lib/browser-profiles.mjs';
+import { findPlaywrightFirefox, profileExecutable } from './lib/browser-detect.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
 import { loadBrowserPackage } from './lib/browser-packages.mjs';
 import {
@@ -102,21 +105,25 @@ async function runSession({ profile, env }) {
   process.on('SIGINT', onSigint);
   process.on('SIGTERM', onSigterm);
   try {
-    const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
-    acquired = true;
-    if (requestedSignal !== null) return signalExitCode(requestedSignal);
+    // A Firefox profile has no Chrome to acquire and no DevTools endpoint for the dialog guard: Playwright MCP starts Firefox.
+    let wsEndpoint;
+    if (profile.browser !== 'firefox') {
+      ({ wsEndpoint } = await acquireBrowser({ profile, ownerPid, env }));
+      acquired = true;
+      if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
-    guard = await startDialogGuard({
-      wsUrl: wsEndpoint,
-      policy: profile.dialogPolicy,
-      signal: controller.signal,
-      onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
-    }).catch((error) => {
-      if (requestedSignal === null) {
-        console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);
-      }
-      return null;
-    });
+      guard = await startDialogGuard({
+        wsUrl: wsEndpoint,
+        policy: profile.dialogPolicy,
+        signal: controller.signal,
+        onFailure: (error) => console.error(`omc-browser: dialog guard stopped: ${redactUrl(error.message)}`),
+      }).catch((error) => {
+        if (requestedSignal === null) {
+          console.error(`omc-browser: dialog guard unavailable: ${redactUrl(error.message)}`);
+        }
+        return null;
+      });
+    }
     if (requestedSignal !== null) return signalExitCode(requestedSignal);
 
     child = spawn(npx.command, [...npx.prefix, ...buildPlaywrightArgs({ profile, wsEndpoint })], { stdio: 'inherit', env });
@@ -164,32 +171,108 @@ function runClaude(invocation, options) {
 
 // Every `claude mcp remove` names the user scope: without it the CLI removes the name from whichever scope holds it, which
 // can be a checked-in or local entry this launcher did not add, and refuses when the name sits in several scopes.
-function registerServer(env, profile, platform) {
+const REMOVE_ARGS = ['mcp', 'remove', '--scope', 'user', SERVER_NAME];
+
+function addArgs(command, args) {
+  return ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', command, ...args];
+}
+
+// claude keeps its user-scope servers in .claude.json: in CLAUDE_CONFIG_DIR when it is set, else in the home folder.
+function claudeConfigFile(env) {
+  return join(env.CLAUDE_CONFIG_DIR?.trim() || homedir(), '.claude.json');
+}
+
+// The user-scope entry of omc-browser as claude stores it, or null when there is none. Read from the file, so no claude
+// program starts. The file text is never put in an error: a JSON parse error quotes part of it.
+function readUserEntry(env) {
+  let text;
+  try {
+    text = readFileSync(claudeConfigFile(env), 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error(`cannot read the claude config file (${error.code ?? 'unknown error'})`);
+  }
+  let config;
+  try {
+    config = JSON.parse(text);
+  } catch {
+    throw new Error('the claude config file is not valid JSON');
+  }
+  return config?.mcpServers?.[SERVER_NAME] ?? null;
+}
+
+// The command and args of an entry that enable can write back word for word. An entry with environment variables, a remote
+// transport or a value that is not a string is refused: writing it back would drop or change part of it. Nothing is removed.
+function restorableEntry(entry) {
+  const refuse = (why) => new Error(`cannot replace the registered entry: it ${why}; remove it with: claude ${REMOVE_ARGS.join(' ')}`);
+  if ((entry.type ?? 'stdio') !== 'stdio' || entry.url !== undefined) throw refuse('uses a transport other than stdio');
+  const variables = entry.env ?? {};
+  if (typeof variables !== 'object' || Array.isArray(variables) || Object.keys(variables).length > 0) {
+    throw refuse('sets environment variables');
+  }
+  const args = entry.args ?? [];
+  if (typeof entry.command !== 'string' || entry.command === '' || !Array.isArray(args) || args.some((arg) => typeof arg !== 'string')) {
+    throw refuse('has a command or arguments that are not strings');
+  }
+  return { command: entry.command, args };
+}
+
+// The profile an entry runs with: the value after --profile in its args.
+function profileOf(args) {
+  const index = args.indexOf('--profile');
+  return index === -1 ? undefined : args[index + 1];
+}
+
+// One word of the repair command: a plain word stays as it is, any other word is quoted for the platform.
+function shellWord(word, platform) {
+  if (/^[\w@+=:,./-]+$/.test(word)) return word;
+  return platform === 'win32' ? `"${word}"` : `'${word.replaceAll("'", "'\\''")}'`;
+}
+
+// Replaces the user-scope entry of omc-browser. Without --profile the saved profile is kept. When the add fails, the earlier
+// entry is added back with its own command and args. When that fails too, the message gives the command that restores it.
+function enableServer(env, requested, platform) {
+  const entry = readUserEntry(env);
+  const previous = entry === null ? null : restorableEntry(entry);
+  const profile = requested ?? (previous === null ? undefined : profileOf(previous.args));
   // The registered command carries the profile, so every session the server starts uses the profile named at enable.
   const runArgs = profile === undefined ? ['run'] : ['run', '--profile', profile];
   // Built before anything is removed: a refused argument stops the enable with the earlier entry still registered.
-  const add = claudeInvocation(
-    ['mcp', 'add', '--scope', 'user', SERVER_NAME, '--', 'node', SCRIPT_PATH, ...runArgs],
-    platform,
-  );
-  // `claude mcp add` refuses a name that is already registered, and a plugin update changes SCRIPT_PATH, so an entry an
-  // earlier enable left is dropped first. Dropping a name that is not registered fails, which is expected, so it is silent.
-  const remove = claudeInvocation(['mcp', 'remove', '--scope', 'user', SERVER_NAME], platform);
-  const previous = runClaude(remove, { stdio: 'ignore', env });
-  if (previous.error) throw new Error(`cannot run claude: ${previous.error.message}`);
-  return runClaude(add, { stdio: 'inherit', env });
+  const add = claudeInvocation(addArgs('node', [SCRIPT_PATH, ...runArgs]), platform);
+  const restore = previous === null ? null : claudeInvocation(addArgs(previous.command, previous.args), platform);
+  if (previous !== null) {
+    // `claude mcp add` refuses a name that is already registered, and a plugin update changes SCRIPT_PATH, so the earlier
+    // entry is removed first. It stays registered when the removal fails, and nothing else has changed then.
+    const removed = runClaude(claudeInvocation(REMOVE_ARGS, platform), { stdio: 'ignore', env });
+    if (removed.error) throw new Error(`cannot run claude: ${removed.error.message}`);
+    if (removed.status !== 0) throw new Error(`cannot remove the registered entry, nothing was changed; remove it with: claude ${REMOVE_ARGS.join(' ')}`);
+  }
+  const added = runClaude(add, { stdio: 'inherit', env });
+  if (!added.error && added.status === 0) return 0;
+  if (previous === null) {
+    if (added.error) throw new Error(`cannot run claude: ${added.error.message}`);
+    return added.status ?? 1;
+  }
+  const restored = runClaude(restore, { stdio: 'inherit', env });
+  if (!restored.error && restored.status === 0) {
+    console.error('omc-browser: enable failed; the previous entry is registered again');
+    return added.status ?? 1;
+  }
+  const repair = ['claude', ...addArgs(previous.command, previous.args)].map((word) => shellWord(word, platform)).join(' ');
+  console.error(`omc-browser: enable failed and the previous entry could not be restored. Restore it with: ${repair}`);
+  return 1;
 }
 
 function unregisterServer(env, platform) {
-  const remove = claudeInvocation(['mcp', 'remove', '--scope', 'user', SERVER_NAME], platform);
-  return runClaude(remove, { stdio: 'inherit', env });
+  return runClaude(claudeInvocation(REMOVE_ARGS, platform), { stdio: 'inherit', env });
 }
 
 async function deepCheck({ profile, env, out, npx }) {
   const { Client } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/index.js');
   const { StdioClientTransport } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/stdio.js');
   const ownerPid = process.pid;
-  const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
+  const firefox = profile.browser === 'firefox';
+  const wsEndpoint = firefox ? undefined : (await acquireBrowser({ profile, ownerPid, env })).wsEndpoint;
   const client = new Client({ name: 'omc-browser-doctor', version: '1' });
   try {
     await client.connect(new StdioClientTransport({
@@ -208,7 +291,7 @@ async function deepCheck({ profile, env, out, npx }) {
     out(`ok tools/list: ${tools.length} tools, ${total} bytes of input schemas`);
   } finally {
     await client.close().catch(() => {});
-    reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
+    if (!firefox) reportUnstoppedChrome(await releaseBrowser({ profile, ownerPid }));
   }
 }
 
@@ -239,7 +322,13 @@ async function doctor({ profile, deep, env, out, problem }) {
 
   if (problem !== null) report('fail', 'node', problem);
 
-  if (profile.mode === 'managed') {
+  if (profile.browser === 'firefox') {
+    const folder = findPlaywrightFirefox({ env });
+    if (folder !== null) report('ok', 'firefox', folder);
+    else {
+      report('warn', 'firefox', `no firefox-<number> folder in PLAYWRIGHT_BROWSERS_PATH or Playwright's default folder; install it with: npx @playwright/mcp@${PLAYWRIGHT_MCP_VERSION} install-browser firefox`);
+    }
+  } else if (profile.mode === 'managed') {
     try {
       const chrome = profileExecutable(profile, env);
       report('ok', 'chrome', `${chrome.name} ${chrome.path}`);
@@ -261,7 +350,7 @@ async function doctor({ profile, deep, env, out, problem }) {
     } catch (error) {
       report('fail', 'cdp', error.message);
     }
-  } else {
+  } else if (profile.browser !== 'firefox') {
     const state = managedState(profile.name);
     if (state?.running) report('ok', 'cdp', `running on port ${state.port}`);
     else if (state?.unverified) {
@@ -310,11 +399,7 @@ export async function main(argv, {
     console.error(`omc-browser: ${problem}`);
     return 1;
   }
-  if (options.command === 'enable') {
-    const result = registerServer(env, options.profile, platform);
-    if (result.error) throw new Error(`cannot run claude: ${result.error.message}`);
-    return result.status ?? 1;
-  }
+  if (options.command === 'enable') return enableServer(env, options.profile, platform);
   if (options.command === 'disable') {
     const result = unregisterServer(env, platform);
     if (result.error) throw new Error(`cannot run claude: ${result.error.message}`);

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
-import { inferPhase, type PhaseableTask } from '../phase-controller.js';
+import { inferPhase, toPhaseableTaskMetadata, type PhaseableTask } from '../phase-controller.js';
 
 const SWITCH = 'OMC_TEAM_PHASE_STRICT_FAILURES';
 
@@ -139,5 +139,28 @@ describe('inferPhase with OMC_TEAM_PHASE_STRICT_FAILURES=1', () => {
       task('completed'),
       task('completed', { permanentlyFailed: true, retryCount: 3, maxRetries: 3 }),
     ])).toBe('failed');
+  });
+});
+
+describe('toPhaseableTaskMetadata', () => {
+  it('undefined metadata → maxRetries 0 and no other fields', () => {
+    expect(toPhaseableTaskMetadata(undefined)).toEqual({ maxRetries: 0 });
+  });
+
+  it('copies well-typed fields unchanged', () => {
+    expect(toPhaseableTaskMetadata({ permanentlyFailed: true, retryCount: 1, maxRetries: 5 }))
+      .toEqual({ permanentlyFailed: true, retryCount: 1, maxRetries: 5 });
+  });
+
+  it('drops fields of the wrong type and defaults maxRetries to 0', () => {
+    expect(toPhaseableTaskMetadata({
+      permanentlyFailed: 'yes',
+      retryCount: '2',
+      maxRetries: Number.NaN,
+    })).toEqual({ maxRetries: 0 });
+  });
+
+  it('a failed task built from empty metadata has no retries left', () => {
+    expect(inferPhase([task('failed', toPhaseableTaskMetadata(undefined))])).toBe('failed');
   });
 });

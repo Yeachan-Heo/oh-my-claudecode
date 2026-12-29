@@ -29,6 +29,7 @@ export declare const TOOL_CATEGORIES: {
     readonly ARCHIVE: "archive";
     readonly CONFLICT: "conflict";
     readonly GITHUB: "github";
+    readonly GITHUB_WRITE: "github-write";
     readonly GITLAB: "gitlab";
     readonly TELEGRAM: "telegram";
     readonly CODEGRAPH: "codegraph";
@@ -56,18 +57,20 @@ export declare const TOOL_CATEGORIES: {
     readonly SANDBOX_RUN: "sandbox-run";
     readonly EFFECT: "effect";
     readonly ARTIFACT: "artifact";
-    readonly CHANNELS: "channels";
-    readonly HOMEASSISTANT: "homeassistant";
-    readonly VOICE: "voice";
     readonly X: "x";
     readonly MEDIA: "media";
+    readonly HOMEASSISTANT: "homeassistant";
+    readonly VOICE: "voice";
+    readonly CHANNELS: "channels";
     readonly CUSTOM: "custom";
     readonly DOCUMENT: "document";
     readonly SKILL_MCP: "skill-mcp";
     readonly MEM: "mem";
     readonly COMPRESS: "compress";
+    readonly STUCK_REPORT: "stuck-report";
     readonly REVIEW: "review";
     readonly SECRETS: "secrets";
+    readonly A2A: "a2a";
     readonly TEST_REPORT: "testreport";
     readonly WEB: "web";
     readonly OFFLOAD: "offload";
@@ -76,6 +79,7 @@ export declare const TOOL_CATEGORIES: {
     readonly EXT: "ext";
     readonly MEETINGS: "meetings";
     readonly TTS: "tts";
+    readonly MUSIC: "music";
 };
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 export declare const HOOK_EVENTS: {

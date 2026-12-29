@@ -45,7 +45,7 @@ export function newDocument(): Document {
 }
 
 export function tooManyUnits(): Error {
-  return new Error(`Document has more than ${MAX_DOCUMENT_UNITS} units. Extract a part of it with a dedicated tool.`);
+  return new Error(`Document has more than ${MAX_DOCUMENT_UNITS} units; extract a part of it with a dedicated tool.`);
 }
 
 function pushUnit(doc: Document, unit: Unit): void {
@@ -63,7 +63,7 @@ function takeBytes(doc: Document, bytes: number): void {
   doc.bytes += bytes;
   if (doc.bytes > MAX_DOCUMENT_TEXT_BYTES) {
     throw new Error(
-      `Document too large: its text exceeds ${MAX_DOCUMENT_TEXT_BYTES} bytes. Extract a part of it with a dedicated tool.`,
+      `Document too large: its text exceeds ${MAX_DOCUMENT_TEXT_BYTES} bytes; extract a part of it with a dedicated tool.`,
     );
   }
 }

@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryImportFromCommand } from '../../../cli/commands/memory-bundle.js';
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
-import { readAllPages } from '../../../hooks/wiki/storage.js';
+import { readAllPages, withWikiLock, writePageUnsafe } from '../../../hooks/wiki/storage.js';
 import { startWatchRootsInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
 import { sessionStartLaunchArgs } from './session-start-launch.js';
 import { watchRootsFromEnv } from '../claude-auto.js';
@@ -40,6 +40,20 @@ describe('omc memory import --from claude-auto and watch roots', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
+  });
+
+  it('keeps the lifecycle state of a page when a new version of its source is stored', () => {
+    const item = { key: 'v1', title: 'deploy rule', tags: ['imported'], content: 'Deploy on Fridays', source: 'import:other:deploy' };
+    storeImported(project, 'other', [item]);
+    const [page] = readAllPages(project);
+    const state = { lifecycle: 'withdrawn' as const, lifecycle_at: '2026-12-24T00:00:00.000Z', lifecycle_reason: 'wrong' };
+    withWikiLock(project, () => writePageUnsafe(project, { ...page, frontmatter: { ...page.frontmatter, ...state } }));
+
+    expect(storeImported(project, 'other', [{ ...item, key: 'v2', content: 'Deploy on Mondays' }]).written).toBe(1);
+
+    const [after] = readAllPages(project);
+    expect(after.content).toContain('Deploy on Mondays');
+    expect(after.frontmatter).toMatchObject(state);
   });
 
   it('dry-run reports the files it would store and the ones it skips, and ignores MEMORY.md', async () => {

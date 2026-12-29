@@ -11,12 +11,18 @@ function logDir(root) {
 export function shadowPath(root) {
     return join(logDir(root), 'shadow.jsonl');
 }
+export function recallFailedLogPath(root) {
+    return join(logDir(root), 'recall-failed.jsonl');
+}
 function appendLine(path, value) {
     mkdirSync(join(path, '..'), { recursive: true });
     appendFileSync(path, `${JSON.stringify(value)}\n`);
 }
 export function appendShadow(root, row) {
     appendLine(shadowPath(root), row);
+}
+export function appendRecallFailed(root, row) {
+    appendLine(recallFailedLogPath(root), row);
 }
 /** The last `count` shadow rows, oldest first. Lines that do not parse are skipped. */
 export function readShadowTail(root, count) {

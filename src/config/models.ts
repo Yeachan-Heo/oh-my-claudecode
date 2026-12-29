@@ -1,4 +1,4 @@
-import { validateAnthropicBaseUrl } from '../utils/ssrf-guard.js';
+import { isAllowedLoopbackProxyUrl, validateAnthropicBaseUrl } from '../utils/ssrf-guard.js';
 
 /**
  * Loopback proxy port that ANTHROPIC_BASE_URL may point to, from
@@ -28,12 +28,21 @@ function isAccountPoolGateway(baseUrl: string): boolean {
   }
 }
 
+/**
+ * True for the loopback proxy that `omc --headroom` sets up (OMC_PROXY_TRANSPARENT=1). The address
+ * must pass the loopback-port rule of validateAnthropicBaseUrl, so only that proxy is exempt from
+ * the foreign-provider check; any other address keeps its meaning.
+ */
+function isTransparentLoopbackProxy(baseUrl: string): boolean {
+  return process.env.OMC_PROXY_TRANSPARENT === '1' && isAllowedLoopbackProxyUrl(baseUrl, loopbackProxyPort());
+}
+
 export type ModelTier = 'LOW' | 'MEDIUM' | 'HIGH';
 export type ClaudeModelFamily = 'HAIKU' | 'SONNET' | 'OPUS' | 'FABLE';
 
 const DIRECT_MODEL_ENV_KEYS = ['CLAUDE_MODEL', 'ANTHROPIC_MODEL'] as const;
 const INHERIT_TIER_PRIORITY: readonly ModelTier[] = ['MEDIUM', 'HIGH', 'LOW'];
-const CLAUDE_TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable']);
+const CLAUDE_TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable', 'opusplan', 'default', 'best']);
 
 const TIER_ENV_KEYS: Record<ModelTier, readonly string[]> = {
   LOW: [
@@ -401,7 +410,8 @@ function hasVertexModelId(modelIds: readonly string[]): boolean {
 
 function hasNonClaudeModelId(modelIds: readonly string[]): boolean {
   for (const modelId of modelIds) {
-    const lower = modelId.toLowerCase();
+    // A context-window suffix ([1m], [200k]) is not part of the model name.
+    const lower = modelId.toLowerCase().replace(/\[\d+[mk]\]$/, '');
     if (!lower.includes('claude') && !CLAUDE_TIER_ALIASES.has(lower)) {
       return true;
     }
@@ -456,7 +466,7 @@ export function isNonClaudeProvider(): boolean {
       // Treat invalid URLs as non-Claude to prevent potential SSRF
       return true;
     }
-    if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) {
+    if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxy(baseUrl)) {
       return true;
     }
   }
@@ -499,7 +509,7 @@ export function shouldAutoForceInherit(): boolean {
       console.error(`[SSRF Guard] Rejecting ANTHROPIC_BASE_URL: ${validation.reason}`);
       return true;
     }
-    if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) {
+    if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl) && !isTransparentLoopbackProxy(baseUrl)) {
       return true;
     }
   }

@@ -5,6 +5,7 @@
  * address, so a redirect to an internal address is refused before it is requested.
  */
 import { z } from 'zod';
+export declare const LABEL_PATTERN: RegExp;
 type Reply = {
     content: Array<{
         type: 'text';
@@ -12,7 +13,7 @@ type Reply = {
     }>;
     isError?: boolean;
 };
-export declare const storeAddTool: {
+export declare const createStoreAddTool: (workingDirectory?: string) => {
     name: string;
     description: string;
     schema: {

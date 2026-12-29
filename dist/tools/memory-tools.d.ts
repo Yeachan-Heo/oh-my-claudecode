@@ -14,11 +14,6 @@ export declare const projectMemoryWriteTool: ToolDefinition<{
     merge: z.ZodOptional<z.ZodBoolean>;
     workingDirectory: z.ZodOptional<z.ZodString>;
 }>;
-export declare const projectMemoryAddNoteTool: ToolDefinition<{
-    category: z.ZodString;
-    content: z.ZodString;
-    workingDirectory: z.ZodOptional<z.ZodString>;
-}>;
 export declare const projectMemoryAddDirectiveTool: ToolDefinition<{
     directive: z.ZodString;
     context: z.ZodOptional<z.ZodString>;
@@ -41,10 +36,6 @@ export declare const memoryTools: (ToolDefinition<{
 }> | ToolDefinition<{
     memory: z.ZodRecord<z.ZodString, z.ZodUnknown>;
     merge: z.ZodOptional<z.ZodBoolean>;
-    workingDirectory: z.ZodOptional<z.ZodString>;
-}> | ToolDefinition<{
-    category: z.ZodString;
-    content: z.ZodString;
     workingDirectory: z.ZodOptional<z.ZodString>;
 }> | ToolDefinition<{
     directive: z.ZodString;

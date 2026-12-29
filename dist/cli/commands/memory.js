@@ -12,6 +12,8 @@ import { writeLintReport } from '../../hooks/wiki/lint-report.js';
 import { formatPageHistory, isTimeText, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
 import { collectMemoryDocs, memoryIndexEnabled, memoryIndexPath, memoryIndexProbe, memoryScopes, memoryVectorState, openMemoryIndex, searchMemoryWiki, } from '../../hooks/wiki/memory-index.js';
 import { FtsUnavailableError } from '../../lib/fts-store.js';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { stripAnsi } from '../../utils/string-width.js';
 /** Longest title or file name printed on one line. */
 const TERMINAL_TEXT_MAX = 200;
@@ -45,6 +47,16 @@ function removeIndexFiles(root) {
     }
 }
 const KINDS = ['wiki', 'note', 'directive', 'notepad'];
+/**
+ * Whether the security policy is what keeps the embedding endpoint off: OMC_EMBED_URL names a valid remote endpoint
+ * and disableExternalLLM is set for `root`.
+ */
+function embedderBlockedByPolicy(root) {
+    const url = process.env.OMC_EMBED_URL?.trim();
+    if (!url || !isExternalLLMDisabled(root) || isLoopbackJevEndpoint(url))
+        return false;
+    return URL.canParse(url);
+}
 /** `omc memory status`: the switch, the index file, the document counts and the vector state. */
 export async function memoryStatusCommand(root, logger = console) {
     const dbPath = memoryIndexPath(root);
@@ -53,7 +65,8 @@ export async function memoryStatusCommand(root, logger = console) {
     logger.log(`index: ${dbPath} (${existsSync(dbPath) ? 'present' : 'absent'})`);
     logger.log(`searched root: ${root}`);
     logger.log(`scope: ${memoryScopes().join(', ')}`);
-    logger.log(`vectors: ${vectors.state === 'off' ? 'off'
+    logger.log(`vectors: ${vectors.state === 'off'
+        ? (embedderBlockedByPolicy(root) ? 'off (security.disableExternalLLM blocks the remote embedder)' : 'off')
         : vectors.state === 'unavailable' ? 'unavailable (better-sqlite3 or FTS5 is missing; run omc memory diagnose)'
             : vectors.state === 'paused' ? `paused (stored ${vectors.model}, configured ${vectors.configuredModel})`
                 : vectors.state === 'empty' ? `empty (configured ${vectors.configuredModel})`

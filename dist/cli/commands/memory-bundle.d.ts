@@ -53,6 +53,14 @@ export interface MemoryImportFromOptions {
     retry?: boolean;
     /** codex: cancel the condensing job; a later run needs --retry. */
     cancel?: boolean;
+    /** gbrain: send the pages; without it only the preview runs. */
+    apply?: boolean;
+    /** gbrain: pages taken in this run (default 50). */
+    limit?: number;
+    /** gbrain: only pages of this type. */
+    type?: string;
+    /** gbrain: only pages whose slug starts with this. */
+    slugPrefix?: string;
 }
 /**
  * `omc memory import --from claude-auto|watch`: imports host memory files as wiki pages. Sources are read only; a repeat import stores
@@ -63,11 +71,26 @@ export declare function memoryImportFromCommand(from: string, options?: MemoryIm
 export declare function memoryImportCommand(target: string, options?: MemoryImportOptions): Promise<number>;
 export interface MemorySyncOptions {
     project?: string;
-    dir: string;
+    /** The shared folder: exactly one of `dir` and `git` is given. */
+    dir?: string;
+    /** A git remote name of the project, or an address. */
+    git?: string;
     push?: boolean;
     pull?: boolean;
+    yes?: boolean;
+    allowProjectRemote?: boolean;
+    allowNonPrivate?: boolean;
 }
-/** `omc memory sync --dir <folder> [--push|--pull]`: both directions when neither is given. Exit 2 when a bundle was rejected. */
+/**
+ * `omc memory sync --dir <folder> [--push|--pull]` or `omc memory sync --git <remote> [--yes]`. Without a flag both directions run for --dir.
+ * Exit 1 for a usage error, 2 when a bundle was rejected, 3 when approval is needed for --git.
+ */
 export declare function memorySyncCommand(options: MemorySyncOptions): Promise<number>;
+export interface MemorySyncStatusOptions {
+    project?: string;
+    json?: boolean;
+}
+/** `omc memory sync-status [--json]`: the state of the git sync, read locally. It makes no network exchange and works before the first sync. */
+export declare function memorySyncStatusCommand(options: MemorySyncStatusOptions): number;
 /** Registers `omc memory export|lint|import` under the memory command. */
 export declare function registerMemoryBundleCommands(memoryCmd: Command): void;

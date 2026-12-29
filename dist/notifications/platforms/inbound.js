@@ -65,7 +65,7 @@ export function adapterMessageKey(platform, messageId) {
 export function allowFilePath(platform) {
     return getGlobalOmcStatePath("notify", `allow-${platform}.json`);
 }
-function readAllowFile(path) {
+export function readAllowFile(path) {
     if (!existsSync(path))
         return [];
     try {

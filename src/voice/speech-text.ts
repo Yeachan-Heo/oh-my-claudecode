@@ -496,7 +496,7 @@ export function buildClaudeSpawn(args: string[], platform: NodeJS.Platform = pro
 function spawnClaude(launch: ClaudeSpawn, cwd: string, env: NodeJS.ProcessEnv) {
   return spawn(launch.command, launch.args, {
     cwd,
-    env: childEnv({ ...env, DISABLE_OMC: "1" }),
+    env: childEnv({ ...env, DISABLE_OMC: "1", CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" }),
     detached: process.platform !== "win32",
     stdio: ["pipe", "pipe", "ignore"],
     windowsHide: true,
@@ -524,8 +524,9 @@ function usesModelRewrite(env: NodeJS.ProcessEnv): boolean {
  *
  * The reply text is untrusted input (it can quote web pages or files), so the call gets the provider advisor's restriction
  * set: no tools, no project or user settings, no slash commands, no MCP servers, plan permission mode. It runs in an empty
- * directory, so project settings of the speaking session are not read. On POSIX the call is its own process group, and a
- * timeout or an over-long reply kills the whole group: `claude` may be a shim whose child keeps the output pipe open.
+ * directory, so project settings of the speaking session are not read, and CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 keeps CLAUDE.md
+ * files out of the call: the task is only to speak the text, so no project rules apply. On POSIX the call is its own process
+ * group, and a timeout or an over-long reply kills the whole group: `claude` may be a shim whose child keeps the output pipe open.
  */
 function rewriteWithModel(text: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string | null> {
   return new Promise((resolve) => {

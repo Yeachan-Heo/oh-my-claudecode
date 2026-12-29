@@ -7,7 +7,7 @@
 import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import process from 'node:process';
 import { deflateSync, inflateSync } from 'node:zlib';
 
@@ -27,6 +27,8 @@ const MAX_MAX_PX = 8000;
 const COPY_NAME = /^[0-9a-f]{12}\.png$/;
 const COPY_TEMP_NAME = /^[0-9a-f]{12}\.png\.[0-9a-f]{12}\.tmp$/;
 const COPY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+// The copies are kept in this directory of the state directory.
+const IMAGES_DIR = 'images';
 
 const CRC_TABLE = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
@@ -220,6 +222,15 @@ export function imageMaxPx(raw) {
   return value >= MIN_MAX_PX && value <= MAX_MAX_PX ? value : DEFAULT_MAX_PX;
 }
 
+/**
+ * The path of the copy of `bytes` at the bound `maxPx`: `<stateDir>/images/<sha12>.png`, sha12 the hash of the bound and the bytes. The copy of
+ * one picture at one bound always has this path, so a copy is recognised by its path alone.
+ */
+export function downscaledCopyPath(stateDir, bytes, maxPx) {
+  const sha12 = createHash('sha256').update(`${maxPx}\n`).update(bytes).digest('hex').slice(0, 12);
+  return join(stateDir, IMAGES_DIR, `${sha12}.png`);
+}
+
 // The first 24 bytes of a file: the signature and the IHDR chunk, which is all the size needs.
 function readPngHeader(path) {
   const fd = openSync(path, 'r');
@@ -232,11 +243,49 @@ function readPngHeader(path) {
   }
 }
 
+/** Whether a path can be the source of a downscaled copy: a regular file of at most MAX_SOURCE_BYTES. */
+export function isDownscaleSource(path) {
+  try {
+    const stats = statSync(path);
+    return stats.isFile() && stats.size <= MAX_SOURCE_BYTES;
+  } catch {
+    return false;
+  }
+}
+
 function isRegularFile(path) {
   try {
     return lstatSync(path).isFile();
   } catch {
     return false;
+  }
+}
+
+/**
+ * The session state name for the source of one downscaled Read; the hooks resolve its path with resolveSessionStatePathsForHook. Two source paths with
+ * the same bytes share one copy (its name hashes the bytes) and their Reads can run in parallel, so each tool call has a state file of its own.
+ */
+export function downscaledSourceStateName(toolUseId) {
+  return `image-source-${createHash('sha256').update(String(toolUseId ?? '')).digest('hex').slice(0, 12)}`;
+}
+
+/** Records in the session state file `statePath` that a Read gets `copy` in place of `source`, so PostToolUse can name the file it was made from. */
+export function rememberDownscaledSource(statePath, copy, source) {
+  mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
+  const temp = `${statePath}.${randomBytes(6).toString('hex')}.tmp`;
+  writeFileSync(temp, JSON.stringify({ copy, source }), { mode: 0o600, flag: 'wx' });
+  renameSync(temp, statePath);
+}
+
+/** The source recorded in `statePath` for `copy`, or null. The record belongs to one Read, so it is removed once that Read has taken it. */
+export function takeDownscaledSource(statePath, copy) {
+  try {
+    const record = JSON.parse(readFileSync(statePath, 'utf8'));
+    if (record?.copy !== copy || typeof record.source !== 'string') return null;
+    unlinkSync(statePath);
+    return record.source;
+  } catch {
+    return null;
   }
 }
 
@@ -280,8 +329,7 @@ export function isDownscaleCandidate({ toolName, toolInput, cwd, env = process.e
   if (typeof input.file_path !== 'string' || input.file_path === '' || input.offset !== undefined || input.limit !== undefined) return false;
   const original = isAbsolute(input.file_path) ? input.file_path : resolve(cwd || process.cwd(), input.file_path);
   try {
-    const stats = statSync(original);
-    if (!stats.isFile() || stats.size > MAX_SOURCE_BYTES) return false;
+    if (!isDownscaleSource(original)) return false;
     const size = pngSize(readPngHeader(original));
     return Boolean(size) && Math.max(size.width, size.height) > imageMaxPx(env.OMC_IMAGE_MAX_PX);
   } catch {
@@ -303,8 +351,7 @@ export function downscaledReadInput({ toolName, toolInput, cwd, stateDir, env = 
   const original = isAbsolute(input.file_path) ? input.file_path : resolve(cwd || process.cwd(), input.file_path);
   try {
     // The file is judged before it is opened: opening a FIFO waits for a writer, and a directory or a large file is not read at all.
-    const stats = statSync(original);
-    if (!stats.isFile() || stats.size > MAX_SOURCE_BYTES) return null;
+    if (!isDownscaleSource(original)) return null;
     const maxPx = imageMaxPx(env.OMC_IMAGE_MAX_PX);
     const size = pngSize(readPngHeader(original));
     if (!size || Math.max(size.width, size.height) <= maxPx) return null;
@@ -312,10 +359,9 @@ export function downscaledReadInput({ toolName, toolInput, cwd, stateDir, env = 
     const image = decodePng(bytes);
     if (!image) return null;
     const copy = resizeRgba(image, maxPx);
-    const sha12 = createHash('sha256').update(`${maxPx}\n`).update(bytes).digest('hex').slice(0, 12);
-    const dir = join(stateDir, 'images');
+    const dir = join(stateDir, IMAGES_DIR);
     if (!isPlainDirectoryOrAbsent(dir)) return null;
-    const target = join(dir, `${sha12}.png`);
+    const target = downscaledCopyPath(stateDir, bytes, maxPx);
     if (isRegularFile(target)) {
       // A reused copy gets a fresh mtime, so the cleanup of writeCopy (copies older than COPY_MAX_AGE_MS) cannot remove it before the host reads it.
       const now = new Date();

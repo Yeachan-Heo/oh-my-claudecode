@@ -36,6 +36,15 @@ assert_contains() {
     fi
 }
 
+assert_not_contains() {
+    local desc="$1" needle="$2" haystack="$3"
+    if [[ "$haystack" != *"$needle"* ]]; then
+        pass "$desc"
+    else
+        fail "$desc" "expected not to contain: '$needle'"
+    fi
+}
+
 # ── Setup ─────────────────────────────────────────────────────────────────────
 
 TMP_ROOT="$(mktemp -d)"
@@ -302,7 +311,7 @@ wt="${home}/.psm/worktrees/demo/pr-1"
 
 run_psm_review "$home" "$bin"
 assert_equals "refused review exits 1" "1" "$RUN_RC"
-assert_contains "refused review names the refused file" "Refusing to write .psm/review.md" "$(cat "${home}/stderr")"
+assert_contains "refused review names the tracked .psm" "This PR tracks files under .psm/; review refused." "$(cat "${home}/stderr")"
 if [[ -e "$wt" || -L "$wt" ]]; then
     fail "refused review removes the fresh worktree" "still at $wt"
 else
@@ -489,8 +498,6 @@ STUB
         echo "feature_name=\"${BLOCK_FEATURE_NAME-}\""
         echo "local_path=\"${repo}\""
         echo "no_claude=\"${BLOCK_NO_CLAUDE:-false}\""
-        echo "source \"${SCRIPT_DIR}/../lib/config.sh\""
-        echo "psm_init >/dev/null"
         extract_skill_block "$marker"
     } > "$script"
     BLOCK_RC=0
@@ -655,6 +662,7 @@ CTX_TITLE="$hostile_title" run_skill_block psm-fix-branch "$case_dir" "$home" "$
 meta="${home}/.psm/worktrees/demo/issue-1/.psm-session.json"
 assert_equals "hostile issue title: fix block succeeds" "0" "$BLOCK_RC"
 assert_equals "hostile issue title: no command ran" "0" "$(find "$case_dir" -name 'PWN-*' | wc -l | tr -d ' ')"
+assert_equals "fix block: the new worktree is clean after .psm-session.json is written" "" "$(git -C "${home}/.psm/worktrees/demo/issue-1" status --porcelain)"
 assert_equals "hostile issue title: branch name is a-z0-9 and dashes" "1" "$(git -C "$repo" for-each-ref --format='%(refname:short)' 'refs/heads/fix/1-*' | grep -cE '^fix/1-[a-z0-9-]+$')"
 assert_equals "hostile issue title is stored verbatim" "$hostile_title" "$(jq -r '.github.issue_title' "$meta")"
 
@@ -673,6 +681,52 @@ CTX_TITLE="" run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
 assert_equals "fix empty title: block stops with 1" "1" "$BLOCK_RC"
 assert_contains "fix empty title: block names the empty field" "empty issue field" "$BLOCK_OUT"
 assert_equals "fix empty title: no worktree is created" "missing" "$(kind_of "${home}/.psm/worktrees/demo/issue-1")"
+
+case_dir="$(new_case "fix-broken-root")"
+home="${case_dir}/home"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "${home}/.psm"
+printf '{ broken' > "${home}/.psm/projects.json"
+run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "fix broken projects.json: block stops with a non-zero code" "yes" "$([[ "$BLOCK_RC" != 0 ]] && echo yes || echo no)"
+assert_contains "fix broken projects.json: block names defaults.worktree_root" "defaults.worktree_root" "$BLOCK_OUT"
+assert_equals "fix broken projects.json: no session metadata is written" "0" "$(find "$case_dir" -name '.psm-session.json' | wc -l | tr -d ' ')"
+assert_equals "fix broken projects.json: no fix branch is created" "0" "$(git -C "$repo" for-each-ref --format='%(refname)' 'refs/heads/fix/1-*' | wc -l | tr -d ' ')"
+
+echo ""
+echo "=== fix and feature blocks use defaults.worktree_root from projects.json ==="
+
+case_dir="$(new_case "fix-custom-root")"
+home="${case_dir}/home"
+custom="${case_dir}/custom-root"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "${home}/.psm"
+jq -n --arg root "$custom" '{aliases: {}, defaults: {worktree_root: $root}}' > "${home}/.psm/projects.json"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "fix custom root: branch block succeeds" "0" "$BLOCK_RC"
+assert_equals "fix custom root: metadata is written under the configured root" "file" "$(kind_of "${custom}/demo/issue-1/.psm-session.json")"
+assert_equals "fix custom root: no worktree under HOME" "missing" "$(kind_of "${home}/.psm/worktrees/demo/issue-1")"
+BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-fix-send "$case_dir" "$home" "$repo"
+log="$(cat "${case_dir}/tmux.log")"
+assert_equals "fix custom root: send block succeeds" "0" "$BLOCK_RC"
+assert_contains "fix custom root: send block finds the metadata under the configured root" "Fix issue #1. Read .psm-session.json" "$log"
+
+case_dir="$(new_case "feature-custom-root")"
+home="${case_dir}/home"
+custom="${case_dir}/custom-root"
+repo="$(make_context_fixture "$case_dir")"
+mkdir -p "${home}/.psm"
+jq -n --arg root "$custom" '{aliases: {}, defaults: {worktree_root: $root}}' > "${home}/.psm/projects.json"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+BLOCK_FEATURE_NAME="auth/oauth" run_skill_block psm-feature-branch "$case_dir" "$home" "$repo"
+assert_equals "feature custom root: branch block succeeds" "0" "$BLOCK_RC"
+assert_equals "feature custom root: worktree is under the configured root" "dir" "$(kind_of "${custom}/demo/feat-auth/oauth")"
+assert_equals "feature custom root: no worktree under HOME" "missing" "$(kind_of "${home}/.psm/worktrees/demo/feat-auth/oauth")"
+BLOCK_FEATURE_NAME="auth/oauth" BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-feature-send "$case_dir" "$home" "$repo"
+log="$(cat "${case_dir}/tmux.log")"
+assert_equals "feature custom root: send block succeeds" "0" "$BLOCK_RC"
+assert_contains "feature custom root: send block finds the worktree under the configured root" "Branch: feature/auth/oauth." "$log"
 
 echo ""
 echo "=== send blocks: the prompt names the number and the metadata file, never PR or issue text ==="
@@ -884,6 +938,83 @@ if _psm_pane_has_claude_prompt "$frame_pane" zsh; then
 else
     pass "recorded input box in a zsh pane is not the prompt"
 fi
+
+echo ""
+echo "=== a relative defaults.worktree_root counts from HOME, whatever the directory ==="
+
+case_dir="$(new_case "relative-root")"
+home="${case_dir}/home"
+mkdir -p "${home}/.psm"
+jq -n '{aliases: {}, defaults: {worktree_root: "custom/wt"}}' > "${home}/.psm/projects.json"
+root_here="$(cd "$case_dir" && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
+root_elsewhere="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
+assert_equals "relative root from the case directory is HOME/custom/wt" "${home}/custom/wt" "$root_here"
+assert_equals "relative root from / is HOME/custom/wt" "${home}/custom/wt" "$root_elsewhere"
+
+jq -n '{aliases: {}, defaults: {worktree_root: "D:/psm"}}' > "${home}/.psm/projects.json"
+root_drive="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
+assert_equals "drive-letter root D:/psm is absolute and unchanged" "D:/psm" "$root_drive"
+
+jq -n --arg root 'C:\psm' '{aliases: {}, defaults: {worktree_root: $root}}' > "${home}/.psm/projects.json"
+root_backslash_drive="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
+assert_equals "drive-letter root C:\\psm is absolute and unchanged" 'C:\psm' "$root_backslash_drive"
+
+jq -n --arg root '\\server\share\psm' '{aliases: {}, defaults: {worktree_root: $root}}' > "${home}/.psm/projects.json"
+root_unc="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)"
+assert_equals "UNC root \\\\server\\share\\psm is absolute and unchanged" '\\server\share\psm' "$root_unc"
+
+echo ""
+echo "=== an unreadable or empty defaults.worktree_root is refused; a missing key keeps the default ==="
+
+case_dir="$(new_case "root-no-file")"
+home="${case_dir}/home"
+rc=0
+root_nofile="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root 2>/dev/null)" || rc=$?
+assert_equals "missing projects.json: psm_get_worktree_root exits 1" "1" "$rc"
+assert_equals "missing projects.json: psm_get_worktree_root prints no root" "" "$root_nofile"
+
+case_dir="$(new_case "root-broken-json")"
+home="${case_dir}/home"
+mkdir -p "${home}/.psm"
+printf '{ broken' > "${home}/.psm/projects.json"
+rc=0
+root_broken="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root 2>/dev/null)" || rc=$?
+assert_equals "broken projects.json: psm_get_worktree_root exits 1" "1" "$rc"
+assert_equals "broken projects.json: psm_get_worktree_root prints no root" "" "$root_broken"
+
+case_dir="$(new_case "root-empty")"
+home="${case_dir}/home"
+mkdir -p "${home}/.psm"
+jq -n '{aliases: {}, defaults: {worktree_root: ""}}' > "${home}/.psm/projects.json"
+rc=0
+root_empty="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root 2>/dev/null)" || rc=$?
+assert_equals "empty worktree_root: psm_get_worktree_root exits 1" "1" "$rc"
+assert_equals "empty worktree_root: psm_get_worktree_root prints no root" "" "$root_empty"
+
+case_dir="$(new_case "root-missing-key")"
+home="${case_dir}/home"
+mkdir -p "${home}/.psm"
+jq -n '{aliases: {}, defaults: {}}' > "${home}/.psm/projects.json"
+rc=0
+root_default="$(cd / && export HOME="$home" && source "${PSM_LIB_DIR}/config.sh" && psm_get_worktree_root)" || rc=$?
+assert_equals "missing worktree_root: psm_get_worktree_root exits 0" "0" "$rc"
+assert_equals "missing worktree_root: the default is HOME/.psm/worktrees" "${home}/.psm/worktrees" "$root_default"
+
+echo ""
+echo "=== psm status with a broken projects.json: a readable error and no root from an empty value ==="
+
+case_dir="$(new_case "status-broken-root")"
+home="${case_dir}/home"
+mkdir -p "${home}/.psm"
+printf '{ broken' > "${home}/.psm/projects.json"
+echo '{"version":1,"sessions":{},"stats":{"total_created":0,"total_cleaned":0}}' > "${home}/.psm/sessions.json"
+printf '{"marker":"status-session-of-empty-root"}\n' > "${case_dir}/.psm-session.json"
+status_rc=0
+status_out="$(cd "$case_dir" && HOME="$home" bash "$PSM_SH" status 2>"${home}/stderr")" || status_rc=$?
+status_err="$(cat "${home}/stderr")"
+assert_equals "psm status with broken projects.json exits 1" "1" "$status_rc"
+assert_contains "psm status with broken projects.json names defaults.worktree_root" "Cannot read defaults.worktree_root" "$status_err"
+assert_not_contains "psm status with broken projects.json prints no session" "status-session-of-empty-root" "$status_out"
 
 echo "Results: ${PASS} passed, ${FAIL} failed"
 

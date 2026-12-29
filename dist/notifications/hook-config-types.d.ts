@@ -34,6 +34,7 @@ export interface HookNotificationConfig {
         "session-start"?: HookEventConfig;
         "session-end"?: HookEventConfig;
         "session-idle"?: HookEventConfig;
+        "session-stop"?: HookEventConfig;
         "approval-request"?: HookEventConfig;
         "human-ask"?: HookEventConfig;
         "ask-user-question"?: HookEventConfig;
@@ -41,7 +42,17 @@ export interface HookNotificationConfig {
         escalation?: HookEventConfig;
         "compact-start"?: HookEventConfig;
         "cron-output"?: HookEventConfig;
+        "agent-stuck"?: HookEventConfig;
         "script-message"?: HookEventConfig;
+        "git-commit"?: HookEventConfig;
+        "git-branch"?: HookEventConfig;
+        "tmux-stale"?: HookEventConfig;
+        "tmux-keyword"?: HookEventConfig;
+        "github-pr"?: HookEventConfig;
+        "github-run"?: HookEventConfig;
+        "github-status"?: HookEventConfig;
+        "ws-event"?: HookEventConfig;
+        "deploy-drift"?: HookEventConfig;
     };
     /** Global default template (fallback when event has no template) */
     defaultTemplate?: string;

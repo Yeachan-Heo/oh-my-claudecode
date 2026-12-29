@@ -61,8 +61,11 @@ interface ClaimTaskDeps extends TaskReadDeps {
     isClaimFenced?: () => Promise<boolean>;
     /** Re-checked under the claim lock on the locked task read; false refuses the claim. */
     claimGate?: (task: TeamTaskV2) => Promise<boolean>;
+    /** Lease window for claim and renewal; defaults to taskLeaseMs(). */
+    leaseMs?: number;
 }
 export declare function claimTask(taskId: string, workerName: string, expectedVersion: number | null, deps: ClaimTaskDeps): Promise<ClaimTaskResult>;
+export declare function requiresDelegationComplianceEvidence(task: Pick<TeamTaskV2, 'delegation'>): boolean;
 interface TransitionDeps extends ClaimTaskDeps {
     canTransitionTaskStatus: (from: TeamTaskStatus, to: TeamTaskStatus) => boolean;
     appendTeamEvent: (teamName: string, event: {

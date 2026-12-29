@@ -348,7 +348,7 @@ psm_tmux_session_exists() {
 
 # Get current tmux session name
 psm_current_tmux_session() {
-    if [[ -n "$TMUX" ]]; then
+    if [[ -n "${TMUX:-}" ]]; then
         tmux display-message -p "#{session_name}" 2>/dev/null
     fi
 }

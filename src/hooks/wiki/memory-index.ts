@@ -150,6 +150,11 @@ export interface MemoryWikiOptions {
   /** Cancels index builds, vector filling and query embedding when the caller gives up. */
   signal?: AbortSignal;
   limit: number;
+  /**
+   * Masks the page text before the preview window and the citation are cut out of it, so a secret that the cut would
+   * split is masked whole. Without it the stored text is used as it is.
+   */
+  mask?: (text: string) => string;
 }
 
 export interface MemoryWikiSearch {
@@ -172,7 +177,7 @@ export interface MemoryVectorState {
 }
 
 export function memoryVectorState(root: string): MemoryVectorState {
-  const config = configuredEmbedding();
+  const config = configuredEmbedding(root);
   const dbPath = memoryIndexPath(root);
   if (!config) return { state: 'off', model: null, configuredModel: null };
   if (!existsSync(dbPath)) return { state: 'empty', model: null, configuredModel: config.model };
@@ -710,11 +715,12 @@ function decodeVector(blob: Buffer): Float32Array {
 /**
  * The embedding configuration, or null when vectors are off: in an off-record session, and for a bad configuration (one warning).
  * Every embedding request goes through here, so the off-record gate covers the index build and both query paths.
+ * `root` is the project whose security configuration applies.
  */
-function configuredEmbedding(): EmbedConfig | null {
+function configuredEmbedding(root: string): EmbedConfig | null {
   if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) return null;
   try {
-    return readEmbedConfig();
+    return readEmbedConfig(process.env, root);
   } catch (error) {
     warnOnce('embed-config', `[omc] vector search is off: ${error instanceof Error ? error.message : String(error)}`);
     return null;
@@ -729,8 +735,8 @@ function configuredEmbedding(): EmbedConfig | null {
  * differs from the stored one (latched in the meta table by the first request that shows it). This rule follows
  * openclaw docs/concepts/memory-builtin.md (MIT).
  */
-async function fillVectors(db: FtsDatabase['db'], signal?: AbortSignal): Promise<void> {
-  const config = configuredEmbedding();
+async function fillVectors(db: FtsDatabase['db'], root: string, signal?: AbortSignal): Promise<void> {
+  const config = configuredEmbedding(root);
   if (!config || signal?.aborted) return;
   const storedModel = metaValue(db, 'embed_model');
   if (storedModel !== null && storedModel !== config.model) return;
@@ -907,7 +913,7 @@ async function buildIndex(root: string, fingerprint: string, force: boolean, sig
       for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
       insertDocs(db, docs);
       db.exec('DELETE FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents); DELETE FROM rejected WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents);');
-      await fillVectors(db, signal);
+      await fillVectors(db, root, signal);
       setMeta(db, 'fingerprint', fingerprint);
       db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
     } finally {
@@ -939,7 +945,7 @@ export async function openMemoryIndex(root: string, options: { force?: boolean; 
     if (state && state.version === MEMORY_INDEX_SCHEMA_VERSION && state.fingerprint === fingerprint) {
       const store = openIndexDatabase(dbPath);
       try {
-        await fillVectors(store.db, options.signal);
+        await fillVectors(store.db, root, options.signal);
       } catch (error) {
         store.close();
         throw error;
@@ -1026,6 +1032,7 @@ export function rankMatches(
     now: number;
     mmr: boolean;
     tokens: readonly string[];
+    mask?: (text: string) => string;
     /** Multiplier of a document's score (memory utility, OMC_MEMORY_UTILITY=1); 1 when omitted. */
     factorOf?: (doc: MemoryDoc) => number;
   },
@@ -1058,12 +1065,13 @@ export function rankMatches(
     picked.push(rest.splice(best, 1)[0]);
   }
   return picked.map((c) => {
-    const hit = hitOffset(c.doc.content, options.tokens);
+    const text = options.mask ? options.mask(c.doc.content) : c.doc.content;
+    const hit = hitOffset(text, options.tokens);
     return {
       doc: c.doc,
       score: Math.round(c.score * 1000) / 1000,
-      preview: previewOf(c.doc.content, hit),
-      citation: citationOf(c.doc, hit),
+      preview: previewOf(text, hit, c.doc.content.length),
+      citation: citationOf(c.doc, text, hit),
     };
   });
 }
@@ -1074,24 +1082,27 @@ function hitOffset(content: string, tokens: readonly string[]): number {
   return tokenSpans(content).find(span => wanted.has(span.token))?.start ?? 0;
 }
 
-/** A window of at most PREVIEW_CHARS around the hit, with `…` where the content goes on. */
-function previewOf(content: string, hit: number): MemoryPreview {
-  const length = content.length;
+/**
+ * A window of at most PREVIEW_CHARS around the hit, with `…` where the text goes on. `text` is the page text the hit was
+ * found in (the stored content or its masked form); `fullLength` is the stored length.
+ */
+function previewOf(text: string, hit: number, fullLength: number): MemoryPreview {
+  const length = text.length;
   let start = Math.max(0, hit - PREVIEW_BEFORE);
   const end = Math.min(length, start + PREVIEW_CHARS);
   start = Math.max(0, end - PREVIEW_CHARS);
-  const body = content.slice(start, end).replace(/\s+/g, ' ').trim();
+  const body = text.slice(start, end).replace(/\s+/g, ' ').trim();
   return {
     text: `${start > 0 ? '…' : ''}${body}${end < length ? '…' : ''}`,
     truncated: start > 0 || end < length,
-    fullLength: length,
+    fullLength,
   };
 }
 
-/** Path, lines, snippet and sha256 of the file that hold the hit. */
-function citationOf(doc: MemoryDoc, hit: number): MemoryCitation {
-  const end = Math.min(doc.content.length, hit + SNIPPET_CHARS);
-  const newlinesBefore = (index: number) => doc.content.slice(0, index).split('\n').length - 1;
+/** Path, lines, snippet and sha256 of the file that hold the hit; `text` is the page text the hit was found in. */
+function citationOf(doc: MemoryDoc, text: string, hit: number): MemoryCitation {
+  const end = Math.min(text.length, hit + SNIPPET_CHARS);
+  const newlinesBefore = (index: number) => text.slice(0, index).split('\n').length - 1;
   // A note or directive is one entry of the memory file, so its lines are the entry's, not the newlines of its content.
   const lines = doc.lineEnd === null
     ? { start: doc.lineStart + newlinesBefore(hit), end: doc.lineStart + newlinesBefore(end) }
@@ -1101,7 +1112,7 @@ function citationOf(doc: MemoryDoc, hit: number): MemoryCitation {
     line_start: lines.start,
     line_end: lines.end,
     offset: hit,
-    snippet: doc.content.slice(hit, end),
+    snippet: text.slice(hit, end),
     sha256: doc.sha256,
   };
 }
@@ -1123,8 +1134,8 @@ interface QueryVector {
  * Embed the query for vector search. Paused when the stored model or dimension
  * differs from the configured one; a failed request gives no vector, with one warning.
  */
-async function embedQuery(db: FtsDatabase['db'], queryText: string, signal?: AbortSignal): Promise<QueryVector> {
-  const config = configuredEmbedding();
+async function embedQuery(db: FtsDatabase['db'], root: string, queryText: string, signal?: AbortSignal): Promise<QueryVector> {
+  const config = configuredEmbedding(root);
   if (!config) return { vector: null, paused: false, model: null };
   if (signal?.aborted) return { vector: null, paused: false, model: config.model };
   const storedModel = metaValue(db, 'embed_model');
@@ -1204,7 +1215,7 @@ function vectorsFor(
 
 /**
  * Search wiki pages through the index. Returns null when the index cannot be
- * used (no better-sqlite3 binding or no FTS5); the caller then keeps the
+ * used (no SQLite engine with FTS5); the caller then keeps the
  * keyword search, and the one-line warning is printed once per process.
  * With OMC_EMBED_URL set, BM25 and cosine rankings are fused by reciprocal rank.
  */
@@ -1228,7 +1239,7 @@ export async function searchMemoryWiki(
     const queryTokens = tokensOf(queryText);
     const match = matchExpression(queryTokens, options.mode ?? 'any');
     const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
-    const query = await embedQuery(store.db, queryText, options.signal);
+    const query = await embedQuery(store.db, root, queryText, options.signal);
     if (options.signal?.aborted) return null;
 
     const now = Date.now();
@@ -1293,6 +1304,7 @@ export async function searchMemoryWiki(
       now,
       mmr: process.env.OMC_MEMORY_MMR !== '0',
       tokens: queryTokens,
+      mask: options.mask,
       factorOf: effects ? doc => effects.get(doc.id)?.factor ?? 1 : undefined,
     });
     return { matches, vectorPaused: query.paused, searched: searched.n };

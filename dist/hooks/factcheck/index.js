@@ -10,8 +10,10 @@
  *   - manual:   Same as declared
  *   - quick:    Skips cwd parity check by default
  */
+import { basename, resolve } from 'path';
 import { checkMissingFields, checkMissingGates, getFalseGates, sourceFileCount, checkPaths, checkCommands, checkCwdParity, } from './checks.js';
-import { loadGuardsConfig } from './config.js';
+import { loadGuardsConfig, shouldUseStrictMode } from './config.js';
+import { getWorktreeRoot } from '../../lib/worktree-paths.js';
 export { loadGuardsConfig, shouldUseStrictMode } from './config.js';
 // ---------------------------------------------------------------------------
 // Severity ranking
@@ -83,7 +85,7 @@ export function runChecks(claims, mode, policy, runtimeCwd) {
     // H/C. Path checks
     mismatches.push(...checkPaths(claims, policy, runtimeCwd));
     // H. Command checks
-    mismatches.push(...checkCommands(claims, policy));
+    mismatches.push(...checkCommands(claims, policy, runtimeCwd));
     // CWD parity
     const claimsCwd = String(claims.cwd ?? '').trim();
     const cwdMismatch = checkCwdParity(claimsCwd, runtimeCwd ?? process.cwd(), mode, policy);
@@ -110,10 +112,24 @@ export function runChecks(claims, mode, policy, runtimeCwd) {
     };
 }
 /**
+ * The mode of a run that names none: strict when the project directory name matches
+ * guards.factcheck.strict_project_patterns, otherwise guards.factcheck.mode.
+ */
+function defaultModeOf(workspace, config) {
+    const patterns = config.factcheck.strict_project_patterns;
+    // Only a non-empty list costs a git probe; without the key the mode is unchanged.
+    if (Array.isArray(patterns) && patterns.length > 0) {
+        const projectDir = getWorktreeRoot(workspace) ?? workspace;
+        if (shouldUseStrictMode(basename(projectDir), patterns))
+            return 'strict';
+    }
+    return config.factcheck.mode;
+}
+/**
  * Convenience wrapper: load config and run checks in one call.
  */
 export function runFactcheck(claims, options) {
     const config = loadGuardsConfig(options?.workspace);
-    const mode = options?.mode ?? config.factcheck.mode;
+    const mode = options?.mode ?? defaultModeOf(resolve(options?.workspace ?? process.cwd()), config);
     return runChecks(claims, mode, config.factcheck, options?.runtimeCwd);
 }

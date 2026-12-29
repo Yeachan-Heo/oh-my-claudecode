@@ -392,6 +392,26 @@ describe("Stop Hook Blocking Contract", () => {
       expect(result.mode).toBe("none");
     });
 
+    // Regression pin for the current behavior: the existing session_id check in persistent-mode/index.ts already rejects
+    // a numeric owner, so this test does not depend on a change of this patch.
+    it("pins that legacy autoresearch with a numeric session_id is not applied to another session", async () => {
+      const sessionId = "autoresearch-session-c";
+      writeLegacyModeState(tempDir, "autoresearch-state.json", {
+        active: true,
+        session_id: 42,
+        mission_slug: "malformed-owner-demo",
+        current_phase: "running",
+        started_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        deadline_at: new Date(Date.now() + 60_000).toISOString(),
+        iteration: 1,
+      });
+
+      const result = await checkPersistentModes(sessionId, tempDir);
+      expect(result.shouldBlock).toBe(false);
+      expect(result.mode).toBe("none");
+    });
+
     it("releases expired autoresearch discovered through the legacy shared bridge", async () => {
       const sessionId = "autoresearch-legacy-expired";
       const statePath = join(tempDir, ".omc", "state", "autoresearch-state.json");

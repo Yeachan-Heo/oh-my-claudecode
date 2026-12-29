@@ -33,13 +33,13 @@ export interface CommandExecutionOutput extends NodeExecutionOutput {
     readonly external_idempotency_key?: string;
 }
 export declare class CommandNodeExecutor implements NodeExecutor {
-    readonly kinds: readonly ExecutableKind[];
-    private readonly target?;
     private readonly cwd;
+    private readonly target?;
+    readonly kinds: readonly ExecutableKind[];
     /**
-     * Without a target, command nodes run on this host through the local shell in `cwd`.
-     * With a target, command nodes run through that target's client.
+     * `cwd` is the working directory of local commands: the process working directory unless given.
+     * Without a target, command nodes run on this host through the local shell.
      */
-    constructor(targetOrCwd?: ResolvedGraphTarget | string, cwd?: string);
+    constructor(cwd?: string, target?: ResolvedGraphTarget | undefined);
     execute(context: NodeExecutionContext): Promise<NodeExecutionOutput>;
 }

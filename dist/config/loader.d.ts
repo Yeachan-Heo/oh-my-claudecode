@@ -27,6 +27,12 @@ export declare function getConfigPaths(workingDirectory?: string): {
     user: string;
     project: string;
 };
+/** verify-pr evidence target. Read from the user config only: a project config must not redirect uploads. */
+export interface UserVerifyPrConfig {
+    assetsRepo?: string;
+    assetsBranch?: string;
+}
+export declare function readUserVerifyPrConfig(): UserVerifyPrConfig;
 /**
  * Load and parse a JSONC file
  */
@@ -50,6 +56,7 @@ export declare function validateAutopilotConfig(config: PluginConfig): void;
  * the project file must not stop recovery, repair, scale-up or the Stop hook.
  */
 export declare function registerTeamCustomProviders(teamCwd: string): void;
+/** Load and merge all configuration sources */
 export declare function loadConfig(workingDirectory?: string): PluginConfig;
 export declare function compactOmcStartupGuidance(content: string): string;
 /**

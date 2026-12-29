@@ -46,6 +46,8 @@ declare const Node: z.ZodObject<{
 }, "strict", z.ZodTypeAny, {
     id: string;
     owner: string;
+    from: string | string[];
+    to: string | string[];
     evidence: ({
         type: "test";
         ref: string;
@@ -53,12 +55,12 @@ declare const Node: z.ZodObject<{
         reason: string;
         type: "not_applicable";
     })[];
-    to: string | string[];
-    from: string | string[];
     note?: string | undefined;
 }, {
     id: string;
     owner: string;
+    from: string | string[];
+    to: string | string[];
     evidence: ({
         type: "test";
         ref: string;
@@ -66,8 +68,6 @@ declare const Node: z.ZodObject<{
         reason: string;
         type: "not_applicable";
     })[];
-    to: string | string[];
-    from: string | string[];
     note?: string | undefined;
 }>;
 declare const Tree: z.ZodObject<{
@@ -101,6 +101,8 @@ declare const Tree: z.ZodObject<{
     }, "strict", z.ZodTypeAny, {
         id: string;
         owner: string;
+        from: string | string[];
+        to: string | string[];
         evidence: ({
             type: "test";
             ref: string;
@@ -108,12 +110,12 @@ declare const Tree: z.ZodObject<{
             reason: string;
             type: "not_applicable";
         })[];
-        to: string | string[];
-        from: string | string[];
         note?: string | undefined;
     }, {
         id: string;
         owner: string;
+        from: string | string[];
+        to: string | string[];
         evidence: ({
             type: "test";
             ref: string;
@@ -121,8 +123,6 @@ declare const Tree: z.ZodObject<{
             reason: string;
             type: "not_applicable";
         })[];
-        to: string | string[];
-        from: string | string[];
         note?: string | undefined;
     }>, "many">;
 }, "strict", z.ZodTypeAny, {
@@ -131,6 +131,8 @@ declare const Tree: z.ZodObject<{
     nodes: {
         id: string;
         owner: string;
+        from: string | string[];
+        to: string | string[];
         evidence: ({
             type: "test";
             ref: string;
@@ -138,8 +140,6 @@ declare const Tree: z.ZodObject<{
             reason: string;
             type: "not_applicable";
         })[];
-        to: string | string[];
-        from: string | string[];
         note?: string | undefined;
     }[];
 }, {
@@ -148,6 +148,8 @@ declare const Tree: z.ZodObject<{
     nodes: {
         id: string;
         owner: string;
+        from: string | string[];
+        to: string | string[];
         evidence: ({
             type: "test";
             ref: string;
@@ -155,8 +157,6 @@ declare const Tree: z.ZodObject<{
             reason: string;
             type: "not_applicable";
         })[];
-        to: string | string[];
-        from: string | string[];
         note?: string | undefined;
     }[];
 }>;

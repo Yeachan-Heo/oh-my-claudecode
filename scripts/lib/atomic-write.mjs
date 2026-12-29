@@ -3,8 +3,8 @@
  * Self-contained module with no external dependencies.
  */
 
-import { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, mkdirSync, existsSync, readFileSync, readdirSync, linkSync, statSync, fstatSync, constants } from 'fs';
-import { dirname, basename, join } from 'path';
+import { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, mkdirSync, existsSync, readFileSync, readdirSync, linkSync, statSync, fstatSync, constants, realpathSync, lstatSync } from 'fs';
+import { dirname, basename, isAbsolute, join, relative, sep } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { processStartIdentity, acquireStateFileLockSync, acquireStateFileLockAtPathSync, releaseStateFileLockSync, withStateFileLockSync, withStateFileLockAtPathSync, isStateFileLockingSupported, isExclusiveStateLockingAvailable, getStateFileLockDiagnostic, getStateFileLockFailureMessage, getStateFileLockFailureKind, acquireRecoveryClaim, readRecoveryClaim, releaseRecoveryClaim, sameRecoveryClaim, isEmergencyOwnerLive } from './state-lock.mjs';
 export { acquireStateFileLockSync, acquireStateFileLockAtPathSync, releaseStateFileLockSync, withStateFileLockSync, withStateFileLockAtPathSync, isStateFileLockingSupported, isExclusiveStateLockingAvailable, getStateFileLockDiagnostic, getStateFileLockFailureMessage, getStateFileLockFailureKind };
@@ -143,6 +143,52 @@ export function atomicWriteFileSync(filePath, content) {
       } catch {
         // Ignore cleanup errors
       }
+    }
+  }
+}
+
+/**
+ * Refuses a write whose target folder resolves outside the output folder. Both paths go through symlinks, so a link to a
+ * folder outside the output folder is caught before anything is written. A link at the file itself is not followed:
+ * atomicWriteFileSync renames over it.
+ *
+ * The folder of filePath may not exist yet: the nearest existing entry above it is resolved and checked.
+ *
+ * @param {string} outRoot Output folder as given by the user
+ * @param {string} filePath File the caller is about to write
+ */
+export function assertWriteInside(outRoot, filePath) {
+  const root = realpathSync(outRoot);
+  const folder = relative(root, realpathSync(nearestExistingEntry(dirname(filePath))));
+  if (folder === '..' || folder.startsWith(`..${sep}`) || isAbsolute(folder)) {
+    throw new Error(`refusing to write ${filePath}: its folder resolves outside ${outRoot}`);
+  }
+}
+
+/**
+ * Refuses a path that is a link: writeFileSync would follow it and write outside the output folder. A missing path is allowed.
+ *
+ * @param {string} path File the caller is about to write
+ */
+export function refuseLinkAt(path) {
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) throw new Error(`refusing to write ${path}: it is a link`);
+}
+
+// The first entry from the path upwards that exists. A link counts as an entry; the caller resolves it with realpathSync.
+function nearestExistingEntry(path) {
+  for (let probe = path; ; probe = dirname(probe)) {
+    try {
+      lstatSync(probe);
+      return probe;
+    } catch (error) {
+      if (dirname(probe) === probe) throw error;
     }
   }
 }

@@ -124,6 +124,28 @@ NEVER stop at first result - be exhaustive.
 ---
 `;
 
+// Added for a custom magicKeywords.ultrathink word only: no built-in ultrathink trigger exists in this hook.
+// Same instructions as src/features/magic-keywords.ts.
+const ULTRATHINK_MESSAGE = `<ultrathink-mode>
+[ULTRATHINK MODE - EXTENDED REASONING ACTIVATED]
+
+## Deep Thinking Instructions
+- Take your time to think through this problem thoroughly
+- Consider multiple approaches before settling on a solution
+- Identify edge cases, risks, and potential issues
+- Think step-by-step through complex logic
+- Question your assumptions
+- Consider what could go wrong
+- Evaluate trade-offs between different solutions
+- Look for patterns from similar problems
+
+IMPORTANT: Do not rush. Quality of reasoning matters more than speed.
+Use maximum cognitive effort before responding.
+</ultrathink-mode>
+
+---
+`;
+
 // Extract prompt from various JSON structures
 function extractPrompt(input) {
   try {
@@ -207,7 +229,7 @@ function applyRalphRalplanGate(matches, text, ralplanOff) {
 }
 
 function isExplicitAskSlashInvocation(prompt) {
-  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(prompt);
+  return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot|opencode|blackbox|openhands)\b/i.test(prompt);
 }
 
 function isRetiredSlashInvocation(prompt) {
@@ -274,7 +296,8 @@ function sanitizeForKeywordDetection(text) {
     // 4. Strip file paths — uses lookbehind (Node.js supports it). Requires at least one
     // slash-terminated directory segment (?:SEG+\/)+ so bare slash-commands like /ralph are NOT
     // stripped (the .mjs has no pre-sanitization slash handler for them). Directory/stem segments
-    // are Unicode-aware (\w.- plus the NON_LATIN_SCRIPT_PATTERN ranges) so CJK file names like
+    // are Unicode-aware (\w.-, Latin letters beyond ASCII such as ą and ł, and the NON_LATIN_SCRIPT_PATTERN ranges)
+    // so CJK file names like
     // docs/コードレビュー.md are stripped. The final segment is bounded: a CJK-capable stem ending
     // in a .ext, OR an ASCII-only extensionless name — so a no-space CJK directive following a path
     // (e.g. src/auth.tsをコードレビューして) is NOT consumed by a greedy CJK tail and the alias
@@ -283,7 +306,7 @@ function sanitizeForKeywordDetection(text) {
     // second lookbehind every character of a long run of them would start another scan of the rest of
     // the run. A position right after a U+3000 that is itself a possible start never wins over that
     // earlier one, so it is skipped.
-    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, targetBoundary)
+    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, targetBoundary)
     // 5. Strip markdown code blocks (existing)
     .replace(/```[\s\S]*?```/g, targetBoundary)
     // 6. Strip inline code (existing)
@@ -333,6 +356,8 @@ function stripPastedCommandPayloads(text) {
 
   for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
+    // Patterns that end in `$` are tested on the line without its CR, so CRLF input matches like LF.
+    const bare = line.replace(/\r$/, '');
 
     // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
     // A stop that is the first payload line stays payload, as on dev: the echo of a cancel is that line.
@@ -359,7 +384,7 @@ function stripPastedCommandPayloads(text) {
         continue;
       }
 
-      if (USER_REQUEST_LINE_PATTERN.test(line)) {
+      if (USER_REQUEST_LINE_PATTERN.test(bare)) {
         magicBlockSawUserRequest = true;
         magicBlockSawRequestPayload = false;
         continue;
@@ -386,7 +411,7 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
-    if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
+    if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(bare)) {
       insideMagicKeywordBlock = true;
       sawPastedMagicHeader = true;
       magicBlockSawUserRequest = false;
@@ -416,12 +441,12 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
-    if (USER_REQUEST_LINE_PATTERN.test(line) || SKILL_TRANSCRIPT_LINE_PATTERN.test(line)) {
-      previousLineWasUserRequest = USER_REQUEST_LINE_PATTERN.test(line);
+    if (USER_REQUEST_LINE_PATTERN.test(bare) || SKILL_TRANSCRIPT_LINE_PATTERN.test(bare)) {
+      previousLineWasUserRequest = USER_REQUEST_LINE_PATTERN.test(bare);
       continue;
     }
 
-    if (SHELL_TRANSCRIPT_LINE_PATTERN.test(line) && !/^\s*\$\w/.test(line)) {
+    if (SHELL_TRANSCRIPT_LINE_PATTERN.test(bare) && !/^\s*\$\w/.test(bare)) {
       continue;
     }
 
@@ -593,7 +618,7 @@ const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /(?<![\d\\])"(?:[^"\\\n]|\\[^\n]){1,400}"|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\\\n]|\\[^\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
+  /(?<![\d\\])"(?:[^"\\\n]|\\[^\n]){1,400}"|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\\\n]|\\[^\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|„[^”\n]{1,400}”|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
   // A retelling request quotes an instruction; it does not ask to run the mode.
   /(?<![\p{L}\p{N}_])перескажи(?:те)?(?![\p{L}\p{N}_])/iu,
@@ -772,7 +797,7 @@ function insideWrappedQuote(text, position) {
     // SQL and Python literal prefixes are not contractions.
     // A trailing inch mark (12" wide) cannot open a multiline quotation.
     // Escaped quote literals (\" and \') are not delimiters.
-    const quotes = /«[^«»]*»|“[^“”]*”|(?<![\d\\])"(?:[^"\\]|\\[\s\S])*"|‘(?:[^‘’]|(?<=[\p{L}\p{N}])’(?=\p{L}))*’|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
+    const quotes = /«[^«»]*»|“[^“”]*”|„[^„”]*”|(?<![\d\\])"(?:[^"\\]|\\[\s\S])*"|‘(?:[^‘’]|(?<=[\p{L}\p{N}])’(?=\p{L}))*’|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
     // Prefixed openers share the next non-word apostrophe. Cache even
     // failed searches so each suffix is scanned at most once.
     const delimiter = /(?<!\\)(?:(?<![\p{L}\p{N}])'|'(?!\p{L}))/gu;
@@ -1575,8 +1600,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const leadingPrefix = hasDirectInvocationPrefix(text, position);
   if (leadingPrefix && /[$/!:]/.test(text.slice(0, position))) return true;
   const { start: lineStart, end: lineEnd } = getLineBounds(text, position);
-  // $, ! and slash directly before the alias on its line is explicit invocation syntax, also on a later line.
-  if (/^[ \t]*[$/!]$/.test(text.slice(lineStart, position))) return true;
+  // $, ! and slash directly before the alias on its line, and force: opening the line, are explicit invocation syntax, also on a later line.
+  if (/^(?:[ \t]*[$/!]|force:[ \t]*)$/i.test(text.slice(lineStart, position))) return true;
   const headStart = Math.max(lineStart, position - 80);
   const tail = text.slice(headStart, position);
   const afterKeyword = text.slice(position + keywordLength, position + keywordLength + 60);
@@ -1706,6 +1731,8 @@ function hasActionableAutopilotKeyword(text, pattern) {
     const linePrefix = searchText.slice(getLineBounds(searchText, match.index).start, match.index);
     if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^[ \t]*[$/!]$/.test(linePrefix)) return true;
     if (insideWrappedQuote(searchText, match.index)) continue;
+    // A force: opening the line is an invocation too, but not inside a wrapped quote (checked above).
+    if (/^force:[ \t]*$/i.test(linePrefix)) return true;
     // A command that opens its line with a command verb is judged on its own line, so a help question on an
     // earlier line does not veto it; every other mention is judged on a bounded window around it.
     const { start: lineStart, end: lineEnd } = getLineBounds(searchText, match.index);
@@ -2364,6 +2391,55 @@ function offRecordNotInStandalone(prompt) {
   return undefined;
 }
 
+// Defaults of src/config/loader.ts magicKeywords. A configured word equal to a default of its own category adds nothing. Any other
+// word becomes a trigger, including grep and debug from the documented example.
+const MAGIC_KEYWORD_DEFAULTS = {
+  search: ['search', 'find', 'locate'],
+  analyze: ['analyze', 'investigate', 'examine'],
+  ultrathink: ['ultrathink', 'think', 'reason', 'ponder'],
+};
+
+/**
+ * Custom magicKeywords words per category, read from the raw config files the way loadDisabledKeywords reads them: the
+ * project `.claude/omc.jsonc` first, then the user config. A value that is not an array counts as unset for that layer.
+ * Non-string entries and the category's defaults are dropped; the rest are lowercased.
+ * @param {string} directory project working directory
+ * @returns {{ search: string[], analyze: string[], ultrathink: string[] }}
+ */
+function loadCustomMagicKeywords(directory) {
+  const configs = [
+    loadJsoncConfig(join(directory || process.cwd(), '.claude', 'omc.jsonc')),
+    loadJsoncConfig(join(getOmcUserConfigDir(), 'claude-omc', 'config.jsonc')),
+  ];
+  const custom = { search: [], analyze: [], ultrathink: [] };
+  for (const category of Object.keys(custom)) {
+    const words = configs.map((config) => config?.magicKeywords?.[category]).find(Array.isArray);
+    if (!words) continue;
+    custom[category] = words
+      .filter((word) => typeof word === 'string')
+      .map((word) => word.trim().toLowerCase())
+      .filter((word) => word !== '' && !MAGIC_KEYWORD_DEFAULTS[category].includes(word));
+  }
+  return custom;
+}
+
+/**
+ * Whole-word pattern for custom words. Each side follows its own edge character: an edge that is an ASCII letter, digit or underscore keeps \b, so a word next to
+ * Hangul, Chinese or Japanese text still matches as the built-in words do; any other edge (a non-ASCII letter such as the "ź" of "znajdź", or ASCII punctuation such as the "#" of "#deep" or the "+" of "c++") uses
+ * the Unicode letter test, since \b sees only ASCII letters. Returns null when there are no words.
+ * @param {string[]} words lowercased custom words
+ * @returns {RegExp | null}
+ */
+function customMagicKeywordPattern(words) {
+  if (words.length === 0) return null;
+  const alternatives = words.map((word) => {
+    const start = /^[A-Za-z0-9_]/.test(word) ? '\\b' : '(?<![\\p{L}\\p{N}_])';
+    const end = /[A-Za-z0-9_]$/.test(word) ? '\\b' : '(?![\\p{L}\\p{N}_])';
+    return `${start}${escapeRegExp(word)}${end}`;
+  }).join('|');
+  return new RegExp(`(?:${alternatives})`, 'iu');
+}
+
 // Main
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
@@ -2399,6 +2475,10 @@ async function main() {
     let data = {};
     try { data = JSON.parse(input); } catch {}
     const directory = data.cwd || data.directory || process.cwd();
+    // OpenClaw wake (OMC_OPENCLAW=1 only; not awaited).
+    if (process.env.OMC_OPENCLAW === '1' && (data.session_id || data.sessionId)) {
+      import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('keyword-detector', { sessionId: data.session_id || data.sessionId, projectPath: directory, prompt: process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input) }), () => {});
+    }
 
     // One wish turn per user prompt (OMC_WISHLIST=1). Counted before the prompt checks below, as in scripts/keyword-detector.mjs.
     if (process.env.OMC_WISHLIST === '1') {
@@ -2601,6 +2681,17 @@ async function main() {
       matches.push({ name: 'analyze', args: '' });
     }
 
+    // Custom magicKeywords words join the built-in trigger of their mode. Code blocks and inline code do not count,
+    // as in src/features/magic-keywords.ts. keywordDetector.disabled still applies below, by mode name.
+    const customMagicKeywords = loadCustomMagicKeywords(directory);
+    const customPromptText = cleanPrompt.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`]+`/g, ' ');
+    for (const [category, name] of [['search', 'deepsearch'], ['analyze', 'analyze'], ['ultrathink', 'ultrathink']]) {
+      const pattern = customMagicKeywordPattern(customMagicKeywords[category]);
+      if (pattern && hasActionableKeyword(customPromptText, pattern)) {
+        matches.push({ name, args: '' });
+      }
+    }
+
     // Drop user-disabled keywords, then pass through if nothing is left.
     const disabledKeywords = loadDisabledKeywords(directory);
     const enabledMatches = disabledKeywords.size > 0
@@ -2674,6 +2765,7 @@ async function main() {
       ['tdd', TDD_MESSAGE],
       ['code-review', CODE_REVIEW_MESSAGE],
       ['security-review', SECURITY_REVIEW_MESSAGE],
+      ['ultrathink', ULTRATHINK_MESSAGE],
     ]) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {

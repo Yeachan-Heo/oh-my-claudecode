@@ -48,6 +48,16 @@ describe('transitionPr', () => {
     expect(step(cleared.memory, conflict).events.map((e) => e.kind)).toEqual(['merge_conflict']);
   });
 
+  it('keeps the conflict memory while GitHub still computes mergeability', () => {
+    const conflict = { ...green, mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' };
+    const rising = step({ lastHead: 'aaa111', lastState: 'OPEN' }, conflict);
+    const computing = { ...green, mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' };
+    const unknown = step(rising.memory, computing);
+    expect(unknown.events).toEqual([]);
+    expect(unknown.memory.conflicting).toBe(true);
+    expect(step(unknown.memory, conflict).events).toEqual([]);
+  });
+
   it('reports a head change unless the local clone pushed that head', () => {
     const memory = { lastHead: 'aaa111', lastState: 'OPEN', conflicting: false };
     expect(step(memory, { ...green, headRefOid: 'bbb222' }).events.map((e) => e.kind)).toEqual(['head_change']);

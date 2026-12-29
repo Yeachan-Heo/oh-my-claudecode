@@ -85,7 +85,8 @@ vi.mock("https", async () => {
 const mockSendToPane = vi.fn((_paneId: string, _text: string, _enter: boolean) => true);
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  capturePaneContent: () => "$ ready",
+  providerRunningInPane: vi.fn(() => true),
+  capturePaneContent: () => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
   sendToPaneOutcome: (paneId: string, text: string, enter: boolean) =>
     mockSendToPane(paneId, text, enter) ? "delivered" : "not_attempted",
@@ -93,6 +94,7 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
 
 const TOKEN = "123456:ABC_def-GHI";
 const CHAT_ID = "-1001";
+const SENDER_ID = "555";
 const OVER_LIMIT_BYTES = 21 * 1024 * 1024;
 
 type ReplyModule = typeof import("../reply-listener.js");
@@ -154,6 +156,7 @@ function voiceUpdate(updateId: number, media: Record<string, unknown>): Record<s
     message: {
       message_id: 500 + updateId,
       chat: { id: Number(CHAT_ID) },
+      from: { id: Number(SENDER_ID) },
       reply_to_message: { message_id: 77 },
       voice: media,
     },
@@ -170,6 +173,7 @@ function daemonConfig(): ReplyListenerDaemonConfig {
     telegramBotToken: TOKEN,
     telegramChatId: CHAT_ID,
     authorizedDiscordUserIds: [],
+    authorizedTelegramUserIds: [SENDER_ID],
     authorizedSlackUserIds: [],
   };
 }
@@ -443,7 +447,7 @@ describe("Telegram voice messages with OMC_CHANNELS_OPS=1", () => {
 describe("Telegram text messages", () => {
   it("cuts a long reply at maxMessageLength even when the sender types the separator", async () => {
     telegram.batches.push([
-      { update_id: 60, message: { message_id: 560, chat: { id: Number(CHAT_ID) }, reply_to_message: { message_id: 77 }, text: `${"x".repeat(30)}\uE000tail` } },
+      { update_id: 60, message: { message_id: 560, chat: { id: Number(CHAT_ID) }, from: { id: Number(SENDER_ID) }, reply_to_message: { message_id: 77 }, text: `${"x".repeat(30)}\uE000tail` } },
     ]);
 
     await reply.pollTelegram({ ...daemonConfig(), includePrefix: false, maxMessageLength: 20 }, daemonState(), new reply.RateLimiter(60));

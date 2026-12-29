@@ -33,6 +33,16 @@ describe('turn reply contract', () => {
     expect(prompt.trimEnd().endsWith('{"spoken":"<the sentence to say>"}.')).toBe(true);
   });
 
+  it('puts the owner instructions before the task, under the same label as a live session', () => {
+    const prompt = turnPrompt({ ...input, instructions: 'Nie podawaj ceny.' });
+    const label = "The owner's standing instructions for this call. Follow them.";
+    expect(prompt).toContain(`${label}\nNie podawaj ceny.\nTask: umów wizytę`);
+  });
+
+  it('leaves the owner instructions out of a brief that has none', () => {
+    expect(turnPrompt(input)).not.toContain('standing instructions');
+  });
+
   it('opens the conversation when the call has just been answered', () => {
     expect(turnPrompt({ ...input, transcript: [], heard: null })).toContain(
       'The call has just been answered. Open the conversation.',

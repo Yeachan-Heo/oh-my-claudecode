@@ -122,7 +122,7 @@ export type TeamPaneProvider = "tmux" | "cmux" | "herdr";
  * (callers that already loaded plugin config), then OMC_TEAM_MULTIPLEXER,
  * then team.ops.multiplexer from the plugin config, then tmux.
  */
-export declare function resolveTeamMultiplexer(explicit?: "tmux" | "herdr", env?: NodeJS.ProcessEnv): "tmux" | "herdr";
+export declare function resolveTeamMultiplexer(explicit?: "tmux" | "herdr" | "herdr-core", env?: NodeJS.ProcessEnv): "tmux" | "herdr" | "herdr-core";
 /** Herdr pane ids look like `wN:pM` (workspace-qualified, never `%N`). */
 export declare const isHerdrPaneId: typeof _isHerdrPaneId;
 /** Herdr team sessions are persisted as `herdr:<workspace_id>`. */
@@ -210,7 +210,7 @@ export declare class TeamSessionCreationError extends Error {
 export interface CreateTeamSessionOptions {
     newWindow?: boolean;
     /** Team multiplexer backend; defaults to config/env resolution inside. */
-    multiplexer?: "tmux" | "herdr";
+    multiplexer?: "tmux" | "herdr" | "herdr-core";
 }
 export interface WorkerPaneConfig {
     teamName: string;
@@ -468,7 +468,7 @@ export type StartupPaneReadyResult = {
     ok: true;
 } | {
     ok: false;
-    reason: "attempt_inactive" | "ownership_mismatch" | "copy_mode" | "copy_mode_unknown" | "capture_failed" | "selector_unsupported" | "selector_persistent" | "cursor_workspace_untrusted" | "codex_workspace_untrusted" | "codex_resume_picker_active" | "claude_bypass_permissions_consent_required" | "claude_onboarding_required" | "pane_busy" | "provider_exited" | "readiness_timeout";
+    reason: "attempt_inactive" | "ownership_mismatch" | "copy_mode" | "copy_mode_unknown" | "capture_failed" | "selector_unsupported" | "selector_persistent" | "cursor_workspace_untrusted" | "codex_workspace_untrusted" | "codex_resume_picker_active" | "claude_bypass_permissions_consent_required" | "claude_directory_consent_required" | "claude_onboarding_required" | "pane_busy" | "provider_exited" | "readiness_timeout";
 };
 export declare function startupProviderExited(context: StartupPaneContext): Promise<boolean>;
 export declare function waitForStartupPaneReady(context: StartupPaneContext, opts?: WaitForPaneReadyOptions): Promise<StartupPaneReadyResult>;

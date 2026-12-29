@@ -3,6 +3,15 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  appendJsonLine,
+  bootTimeNow,
+  hostnameNow,
+  machineIdNow,
+  pidNamespaceNow,
+  recoverIndexPath,
+  sessionDir,
+} from '../../scripts/lib/session-recover.mjs';
 import { wishesPath } from '../../scripts/lib/wishlist.mjs';
 import { attentionCommand, attentionReply } from '../cli/commands/attention.js';
 import {
@@ -22,7 +31,7 @@ import { ultragoalGoalsPath } from '../ultragoal/artifacts.js';
 
 vi.mock('../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../features/rate-limit-wait/tmux-detector.js')>();
-  return { ...actual, capturePaneContent: vi.fn(() => 'prompt'), sendToPane: vi.fn(() => true) };
+  return { ...actual, capturePaneContent: vi.fn(() => '─'.repeat(40) + '\n❯ \n' + '─'.repeat(40) + '\n'), providerRunningInPane: vi.fn(() => true), sendToPane: vi.fn(() => true) };
 });
 
 vi.mock('../notifications/session-registry.js', async (importOriginal) => {
@@ -137,7 +146,7 @@ beforeEach(() => {
   mkdirSync(bin);
   execFileSync('git', ['init', '-q', repo]);
   process.env.OMC_HOME = join(root, 'home');
-  env = { ...process.env, PATH: `${bin}:${originalPath}`, OMC_ATTENTION: '1' };
+  env = { ...process.env, PATH: `${bin}:${originalPath}`, OMC_ATTENTION: '1', OMC_STATE_DIR: join(root, 'global') };
   vi.mocked(loadAllMappings).mockReturnValue([]);
   vi.mocked(sendToPane).mockClear();
 });
@@ -334,6 +343,42 @@ describe('omc attention: OMC sources', () => {
   });
 });
 
+describe('omc attention: interrupted sessions', () => {
+  /** A session the hooks recorded (OMC_RECOVER=1) with a claude host that is gone; `turn` is the state the Stop hook left. */
+  function writeRecoverState(sessionId: string, turn: 'started' | 'ended'): void {
+    const omcRoot = getOmcRoot(repo);
+    const dir = sessionDir(omcRoot, sessionId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'recover.json'),
+      JSON.stringify({
+        cwd: repo,
+        transcript_path: null,
+        bootTime: bootTimeNow(),
+        machineId: machineIdNow(),
+        hostname: hostnameNow(),
+        pidNamespace: pidNamespaceNow(),
+        hostPid: 999999999,
+        hostStart: 'Mon Jan  1 00:00:00 2024',
+        hostUnreadable: false,
+      }),
+    );
+    writeFileSync(join(dir, 'turn.json'), JSON.stringify({ state: turn, ts: NOW }));
+    appendJsonLine(recoverIndexPath(join(root, 'global')), { projectRoot: repo, omcRoot, ts: NOW });
+  }
+
+  it('lists a session whose turn was running when its host went, and not one whose turn ended', async () => {
+    hostRows([]);
+    writeRecoverState('K', 'started');
+    writeRecoverState('E', 'ended');
+
+    const result = await collectAttention({ cwd: repo, env });
+
+    expect(result.items.map((entry) => [entry.session_id, entry.source, entry.kind])).toEqual([['K', 'recover', 'interrupted']]);
+    expect(result.items[0].recommended_action).toBe('omc recover');
+  });
+});
+
 describe('omc attention reply', () => {
   it('sends the reply into the panel of a session that has one', async () => {
     vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
@@ -487,18 +532,35 @@ describe('omc attention reply: target and consent', () => {
 });
 
 describe('omc attention switch and HUD cache', () => {
-  it('prints the switch requirement and gives the HUD no state while OMC_ATTENTION is unset', async () => {
+  it('lists the queue without OMC_ATTENTION, while the HUD gets no state and no reply is offered', async () => {
     const off: NodeJS.ProcessEnv = { ...env };
     delete off.OMC_ATTENTION;
+    vi.mocked(loadAllMappings).mockReturnValue([mapping('A', '%7')]);
     hostRows([{ sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'input needed', cwd: repo }]);
     await attentionCommand({ refreshCache: true }, { cwd: repo, env });
 
     const result = await attentionCommand({}, { cwd: repo, env: off });
 
     expect(result.code).toBe(0);
-    expect(result.stdout).toContain('OMC_ATTENTION=1');
+    expect(result.stdout).toContain('A');
+    expect(result.stdout).not.toContain('omc attention reply');
     expect(readAttentionForHud(off, repo)).toBeNull();
     expect(readAttentionForHud(env, repo)?.items).toHaveLength(1);
+  });
+
+  it('states in one sentence that a host with an unknown answer lists no sessions, and keeps the OMC items', async () => {
+    writeFakeClaude(`echo '{"unexpected": true}'`);
+    writeUltragoalPlan([
+      { id: 'g1', title: 'Ship it', objective: 'ship', status: 'review_blocked', attempt: 1, createdAt: NOW, updatedAt: NOW, reviewBlockedAt: NOW, failureReason: 'tests red' },
+    ]);
+
+    const result = await attentionCommand({}, { cwd: repo, env });
+    const collected = await collectAttention({ cwd: repo, env });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('claude agents gave no session list');
+    expect(collected.host).toBe('unavailable');
+    expect(collected.items.map((entry) => entry.source)).toEqual(['ultragoal']);
   });
 
   it('writes the cache the HUD reads when refreshed', async () => {
@@ -517,8 +579,8 @@ describe('omc attention switch and HUD cache', () => {
     const other = join(root, 'other');
     mkdirSync(other);
     execFileSync('git', ['init', '-q', other]);
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'A' })], wishes: [] }, repo);
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'B' })], wishes: [] }, other);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'A' })], wishes: [], asks: [] }, repo);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'B' })], wishes: [], asks: [] }, other);
 
     expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['A']);
     expect(readAttentionForHud(env, other)?.items.map((entry) => entry.session_id)).toEqual(['B']);
@@ -566,10 +628,10 @@ describe('omc attention switch and HUD cache', () => {
   });
 
   it('gives the HUD no cache once the cache is older than a minute', () => {
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'OLD' })], wishes: [] }, repo, new Date(Date.now() - 120_000));
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'OLD' })], wishes: [], asks: [] }, repo, new Date(Date.now() - 120_000));
     expect(readAttentionForHud(env, repo)).toBeNull();
 
-    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'NEW' })], wishes: [] }, repo);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'NEW' })], wishes: [], asks: [] }, repo);
     expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['NEW']);
   });
 });
@@ -608,6 +670,7 @@ describe('HUD attention element', () => {
       host: 'ok',
       items: [item({ session_id: 's1', kind: 'permission' }), item({ session_id: 's2', kind: 'blocked', severity: 'medium' })],
       wishes: [],
+      asks: [],
     });
 
     expect(line).toContain('ATTN 2');
@@ -616,6 +679,6 @@ describe('HUD attention element', () => {
 
   it('renders nothing without items', () => {
     expect(renderAttention(null)).toBeNull();
-    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [], wishes: [] })).toBeNull();
+    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [], wishes: [], asks: [] })).toBeNull();
   });
 });

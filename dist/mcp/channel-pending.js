@@ -10,6 +10,10 @@ export class PendingChannelStore {
     dir;
     pendingPath;
     deadPath;
+    /** Ids whose send went out in this process. Cleared when the event is acknowledged, so it is bounded by the pending rows. */
+    sent = new Set();
+    /** Sends in flight by id: a repeat that arrives meanwhile waits for the first send instead of sending again. */
+    sending = new Map();
     constructor(dir) {
         this.dir = dir;
         this.pendingPath = join(dir, 'pending.jsonl');
@@ -24,12 +28,34 @@ export class PendingChannelStore {
         appendFileSync(this.pendingPath, `${JSON.stringify(row)}\n`, { mode: 0o600 });
         return true;
     }
+    /**
+     * Stores the event as pending and sends it through `send`. An id whose send already went out in this process is not sent
+     * again. An id whose send failed, or that a previous start left pending, is sent now. A failed send rejects and leaves
+     * the event pending.
+     */
+    deliver(event, send) {
+        const running = this.sending.get(event.eventId);
+        if (running)
+            return running;
+        if (!this.append(event) && this.sent.has(event.eventId))
+            return Promise.resolve();
+        const attempt = send()
+            .then(() => {
+            this.sent.add(event.eventId);
+        })
+            .finally(() => {
+            this.sending.delete(event.eventId);
+        });
+        this.sending.set(event.eventId, attempt);
+        return attempt;
+    }
     /** Removes the event. Returns false when no pending event has this id. */
     ack(eventId) {
         const rows = this.read();
         const kept = rows.filter((row) => row.eventId !== eventId);
         if (kept.length === rows.length)
             return false;
+        this.sent.delete(eventId);
         this.write(kept);
         return true;
     }

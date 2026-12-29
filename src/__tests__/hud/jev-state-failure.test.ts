@@ -21,7 +21,7 @@ afterEach(() => {
 describe('readJevStateForHud when the read fails', () => {
   it('returns null instead of throwing', () => {
     vi.stubEnv('CLAUDE_CONFIG_DIR', '/nonexistent/jev-hud-failure-test');
-    const env = { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' };
+    const env = { TYPESAFE_API_KEY: KEY, OMC_JEV: 'content-rule-judge' };
     expect(() => readJevStateForHud(env, Date.now())).not.toThrow();
     expect(readJevStateForHud(env, Date.now())).toBeNull();
   });

@@ -1,15 +1,16 @@
 /**
  * Read-only scan for sessions a restart or a crash interrupted. A session is listed only with proof that it is not
- * running: its run ledger has a `start` edge with no `end` edge, its mode state for that run is still `active: true`, and
+ * running: its run ledger has a `start` edge with no `end` edge and its mode state for that run is still `active: true`, or its
+ * turn was started and not ended (turn.json, written by the UserPromptSubmit and Stop hooks), and
  * its recover record names a claude host process (pid and start time) that is gone, or whose pid now belongs to another
  * process. A session without that proof is not listed: a live session is never reported as interrupted.
  *
  * The kind says what the transcript ends with. The scan never writes. The recovery records come from
  * scripts/lib/session-recover.mjs (written by the hooks).
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { BOOT_CHANGE_TOLERANCE_SECONDS, bootTimeNow, globalStateRoot, foreignHost, hostAlive, isSafeSessionId, processInfo, readJsonLinesFile, readRecoverRecord, recoverIndexPath, sessionDir, } from '../../../scripts/lib/session-recover.mjs';
+import { BOOT_CHANGE_TOLERANCE_SECONDS, bootTimeNow, globalStateRoot, foreignHost, hostAlive, isSafeSessionId, processInfo, readJsonLinesFile, readRecoverRecord, readTurnState, recoverIndexPath, sessionDir, } from '../../../scripts/lib/session-recover.mjs';
 function asObject(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : undefined;
 }
@@ -67,7 +68,30 @@ function classify(transcriptPath) {
         return 'degraded_history';
     return isUnansweredPrompt(last) ? 'interrupted_prompt' : 'interrupted_turn';
 }
-/** Sessions with an open start, an active mode and a recovery record, in index order, that are not known to be running. */
+/** Names of the session directories of a state root; none when the root has no sessions. */
+function sessionDirNames(omcRoot) {
+    try {
+        return readdirSync(join(omcRoot, 'state', 'sessions')).filter((name) => isSafeSessionId(name));
+    }
+    catch {
+        return [];
+    }
+}
+/**
+ * The sessions of one state root that may be interrupted: an active mode with an open start edge, or a started turn that no Stop
+ * ended. A session whose last turn ended and that has no active mode has neither, so it is never listed.
+ */
+function openSessions(omcRoot) {
+    const sessions = new Set();
+    for (const open of openStarts(omcRoot))
+        if (modeStillActive(omcRoot, open))
+            sessions.add(open.sessionId);
+    for (const sessionId of sessionDirNames(omcRoot))
+        if (readTurnState(omcRoot, sessionId) === 'started')
+            sessions.add(sessionId);
+    return [...sessions];
+}
+/** Sessions with an open start or turn and a recovery record, in index order, that are not known to be running. */
 function judgeSessions(options) {
     const globalRoot = options.globalRoot ?? globalStateRoot();
     const lookup = options.processInfo ?? processInfo;
@@ -83,18 +107,18 @@ function judgeSessions(options) {
         if (typeof projectRoot !== 'string' || typeof omcRoot !== 'string' || readRoots.has(omcRoot))
             continue;
         readRoots.add(omcRoot);
-        for (const open of openStarts(omcRoot)) {
-            if (gone.has(open.sessionId) || !modeStillActive(omcRoot, open))
+        for (const sessionId of openSessions(omcRoot)) {
+            if (gone.has(sessionId))
                 continue;
-            const record = readRecoverRecord(omcRoot, open.sessionId);
+            const record = readRecoverRecord(omcRoot, sessionId);
             if (!record)
                 continue;
             const alive = hostAlive(record, lookup);
             if (alive === true)
                 continue;
             if (alive === false)
-                gone.add(open.sessionId);
-            judged.push({ open, record, projectRoot, omcRoot, alive });
+                gone.add(sessionId);
+            judged.push({ sessionId, record, projectRoot, omcRoot, alive });
         }
     }
     return judged;
@@ -118,7 +142,7 @@ function candidateOf(session, bootTime) {
     const transcriptPath = typeof record.transcript_path === 'string' ? record.transcript_path : undefined;
     const restarted = restartedSince(record, bootTime);
     return {
-        sessionId: session.open.sessionId,
+        sessionId: session.sessionId,
         kind: classify(transcriptPath),
         reason: restarted ? 'boot-changed' : 'host-exited',
         projectRoot: session.projectRoot,
@@ -140,16 +164,16 @@ export function scanSessions(options = {}) {
     const unknown = [];
     for (const session of judgeSessions(options)) {
         // A session is listed once, even when more than one state root holds it with a gone host.
-        if (candidates.some((candidate) => candidate.sessionId === session.open.sessionId))
+        if (candidates.some((candidate) => candidate.sessionId === session.sessionId))
             continue;
         // A host that could not be read is unknown, unless the machine restarted since: the restart ended that host too.
         const lostAcrossRestart = session.record.hostUnreadable === true && restartedSince(session.record, bootTime) && !foreignHost(session.record);
         if (session.alive === false || lostAcrossRestart) {
             candidates.push(candidateOf(session, bootTime));
         }
-        else if (hostUnknown(session.record) && !foreignHost(session.record) && !unknown.some((u) => u.sessionId === session.open.sessionId)) {
+        else if (hostUnknown(session.record) && !foreignHost(session.record) && !unknown.some((u) => u.sessionId === session.sessionId)) {
             unknown.push({
-                sessionId: session.open.sessionId,
+                sessionId: session.sessionId,
                 projectRoot: session.projectRoot,
                 cwd: typeof session.record.cwd === 'string' ? session.record.cwd : session.projectRoot,
             });

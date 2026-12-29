@@ -30,7 +30,10 @@
 // Redaction (mask) is applied to every text field of the row and of the header: no task text, answers, paths or secrets.
 // Zero counted from the transcript stays zero in the row and the header ("failures 0", "turns 0"), and null means
 // only "could not be determined" (no transcript file): tokens_*, turns, bash_calls and bash_failures are null only
-// without a transcript file; bash_last_code is unchanged (null = no Bash results in the transcript).
+// without a transcript file; bash_last_code is unchanged (null = no Bash results in the transcript). denied_tools (only with
+// OMC_PROVIDER_DENIAL_NOTICE=1 and at least one refusal): the names of the tools refused in the transcript, unique, in order;
+// names only, never arguments. A refusal is a user row with toolDenialKind (undocumented by Claude Code); its is_error
+// tool_results name the refused tools. Interrupted and cancelled kinds and toolDenialByPerson: true do not count.
 // With require the module exports { taskRow, writeRow, resultHeader } and does nothing else (main runs only with require.main === module).
 'use strict';
 const { appendFileSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync } = require('node:fs');
@@ -48,6 +51,14 @@ const SHORT_RUN_S = 45;
 const DEFAULT_WINDOW = 200_000;
 const has1m = (s) => typeof s === 'string' && s.includes('[1m]');
 const without1m = (s) => String(s).replace(/\[1m\]$/, '');
+
+// Switch OMC_PROVIDER_DENIAL_NOTICE=1: the refused tools are added to the row and the header.
+const denialNoticeOn = (env) => env.OMC_PROVIDER_DENIAL_NOTICE === '1';
+// Refusal kinds that are not a refusal of the tool (the call was interrupted or cancelled).
+const NOT_REFUSAL_KINDS = new Set(['interrupted', 'cancelled']);
+// Refusal of a user row (Claude Code 2.1.x): toolDenialKind sits on the row itself, not on the tool_result block. Interrupted
+// and cancelled kinds and a refusal by a person (toolDenialByPerson) are not refusals.
+const isRefusalRow = (w) => typeof w.toolDenialKind === 'string' && !NOT_REFUSAL_KINDS.has(w.toolDenialKind) && w.toolDenialByPerson !== true;
 
 // Model ids of the profile by alias: the haiku model is optional and falls back to the sonnet one.
 const modelId = (profile, alias) => profile.models?.[alias]?.id ?? (alias === 'haiku' ? profile.models?.sonnet?.id : undefined);
@@ -125,8 +136,9 @@ const bashCode = (toolResult, toolUseResult) => {
 // empty_response), the last timestamp. Assistant rows with message.model '<synthetic>' (an API error row) are
 // skipped in turns, the used model, has_text, the window fill and the token sums.
 const analyzeTranscript = (file) => {
-  const out = { turns: 0, synthetic_turns: 0, model_used: null, tokens_in: 0, tokens_out: 0, tokens_cache: 0, fill_max: 0, bash_calls: 0, bash_failures: 0, bash_last_code: null, has_text: false, last_ts: null };
+  const out = { turns: 0, synthetic_turns: 0, model_used: null, tokens_in: 0, tokens_out: 0, tokens_cache: 0, fill_max: 0, bash_calls: 0, bash_failures: 0, bash_last_code: null, denied_tools: [], has_text: false, last_ts: null };
   const bash = new Map(); // tool_use_id -> whether the last tool_result was an error
+  const toolNames = new Map(); // tool_use_id -> name of the tool, every tool (for the refused tools)
   const seenIds = new Set(); // message.id values already counted
   for (const w of readJsonlRows(file)) {
     if (typeof w.timestamp === 'string') out.last_ts = w.timestamp;
@@ -159,13 +171,20 @@ const analyzeTranscript = (file) => {
       for (const b of c) {
         if (b && b.type === 'text' && typeof b.text === 'string' && b.text.trim()) out.has_text = true;
         if (b && b.type === 'tool_use' && b.name === 'Bash' && typeof b.id === 'string') { out.bash_calls++; bash.set(b.id, false); }
+        if (b && b.type === 'tool_use' && typeof b.id === 'string' && typeof b.name === 'string') toolNames.set(b.id, b.name);
       }
     } else if (w.type === 'user') {
       const c = m && Array.isArray(m.content) ? m.content : [];
+      const refusal = isRefusalRow(w);
       for (const b of c) {
         if (b && b.type === 'tool_result' && typeof b.tool_use_id === 'string' && bash.has(b.tool_use_id)) {
           bash.set(b.tool_use_id, Boolean(b.is_error)); // the last tool result wins
           out.bash_last_code = bashCode(b, w.toolUseResult);
+        }
+        // A refusal row: the is_error tool_results of the row name the refused tools; a success block of the same row does not.
+        if (refusal && b && b.type === 'tool_result' && b.is_error && typeof b.tool_use_id === 'string') {
+          const name = toolNames.get(b.tool_use_id);
+          if (name && !out.denied_tools.includes(name)) out.denied_tools.push(name);
         }
       }
     }
@@ -801,6 +820,7 @@ const taskRow = (id, opts = {}) => {
     consultations: countConsultations(advisorLog, `${team}/`),
     warnings,
     class: session?.class ?? null,
+    ...(denialNoticeOn(env) && analysis.denied_tools.length ? { denied_tools: analysis.denied_tools } : {}),
     branch: gitInfo.branch,
     base_sha: gitInfo.base_sha,
     files_changed: gitInfo.files_changed,
@@ -841,6 +861,7 @@ const resultHeader = (w) => {
     `model: ordered ${t(w.model_ordered)}, used ${t(w.model_used)}, window ${w.window_percent == null ? '?' : `${w.window_percent}%`}`,
     `tokens: in ${t(w.tokens_in)}, out ${t(w.tokens_out)}, cache ${t(w.tokens_cache)}`,
     `bash: calls ${t(w.bash_calls)}, failures ${t(w.bash_failures)}, last code ${t(w.bash_last_code)}`,
+    ...(Array.isArray(w.denied_tools) && w.denied_tools.length ? [`denied tools (may have been refused): ${w.denied_tools.join(', ')}`] : []),
     `consultations: ${t(w.consultations)}, warnings: ${Array.isArray(w.warnings) && w.warnings.length ? w.warnings.join(', ') : 'none'}`,
   ];
   if (w.branch) lines.push(`branch: ${w.branch}${w.base_sha ? ` (base ${w.base_sha})` : ''}`);

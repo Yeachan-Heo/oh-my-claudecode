@@ -238,6 +238,12 @@ describe('session guard: careful mode for Bash', () => {
     'sudo -s -u root rm -rf build',
     "bash -c -e 'rm -rf build'",
     "bash -c -- 'rm -rf build'",
+    "trap 'rm -rf build' EXIT",
+    "trap $'\\x2d\\x2d' 'rm -rf build' EXIT",
+    "args=('rm -rf build' EXIT); trap \"${args[@]}\"",
+    "trap {'rm -rf build',EXIT}",
+    'trap "kill $(cat pid)" EXIT',
+    'trap "echo done${clean:+; rm -rf build}" EXIT',
     "env -S 'rm\\_-rf\\_build'",
     "env -S $'\\u0072m -rf build'",
     'rm --rec build',
@@ -252,7 +258,7 @@ describe('session guard: careful mode for Bash', () => {
     expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
   });
 
-  it.each(['ls -la', 'echo "rm -rf x"', 'grep "DROP TABLE" a.sql', '>/dev/null ls -la', "bash -c -e 'echo hi'", "env -S 'echo hi'", 'sqlite3 db "DELETE FROM [t] WHERE id = 1"', "cat <<'EOF'\n$(rm -rf build)\nEOF\n"])('gives no decision for %j', (command) => {
+  it.each(['ls -la', 'trap cleanup EXIT', 'trap "kill $pid" EXIT', "trap 'kill $(cat pid)' EXIT", 'trap "kill ${pid}; exit $?" EXIT', 'trap - $signals', 'trap -p "$@"', "trap -p 'rm -rf x' EXIT", 'echo "rm -rf x"', 'grep "DROP TABLE" a.sql', '>/dev/null ls -la', "bash -c -e 'echo hi'", "env -S 'echo hi'", 'sqlite3 db "DELETE FROM [t] WHERE id = 1"', "cat <<'EOF'\n$(rm -rf build)\nEOF\n"])('gives no decision for %j', (command) => {
     setState(SESSION, { careful: true, freeze: null });
     expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
   });
@@ -411,12 +417,15 @@ describe('standing consents: the consent log is out of the model reach', () => {
     writeFileSync(consentLog(), '');
   });
 
-  it('denies a Write, Edit, MultiEdit or NotebookEdit to the log while the switch is on', () => {
+  it('denies a Write, Edit, MultiEdit, NotebookEdit, apply_patch, text_edit or conflict_resolve to the log while the switch is on', () => {
     const calls: [string, Record<string, unknown>][] = [
       ['Write', { file_path: consentLog(), content: '{}' }],
       ['Edit', { file_path: consentLog(), old_string: 'a', new_string: 'b' }],
       ['MultiEdit', { file_path: consentLog(), edits: [] }],
       ['NotebookEdit', { notebook_path: consentLog(), new_source: 'x' }],
+      ['apply_patch', { input: `*** Begin Patch\n*** Update File: ${consentLog()}\n*** End Patch` }],
+      ['text_edit', { path: consentLog(), old_text: 'a', new_text: 'b' }],
+      ['conflict_resolve', { path: consentLog() }],
     ];
     for (const [toolName, input] of calls) {
       const result = callTool(toolName, input, { env: ON });
@@ -483,6 +492,22 @@ describe('standing consents: the consent log is out of the model reach', () => {
   it('denies a Monitor command that names the log or runs consent grant', () => {
     expect(decisionOf(callTool('Monitor', { command: `printf '{}' >> ${consentLog()}` }, { env: ON }))).toBe('deny');
     expect(decisionOf(callTool('Monitor', { command: 'omc consent grant --bash "git push origin dev"' }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies a sandbox_run or sandbox_batch program that names the log or runs consent grant, in any language', () => {
+    const runs: [string, Record<string, unknown>][] = [
+      ['mcp__t__sandbox_run', { language: 'bash', code: `printf '{}' >> ${consentLog()}` }],
+      ['mcp__t__sandbox_run', { language: 'bash', code: 'omc consent grant --bash "git push origin dev"' }],
+      ['mcp__t__sandbox_run', { language: 'python', code: `open('${consentLog()}', 'a').write('{}')` }],
+      ['mcp__t__sandbox_run', { language: 'node', code: "require('fs').appendFileSync('consents.jsonl', '{}')" }],
+      ['mcp__t__sandbox_batch', { commands: ['ls', `cat ${consentLog()}`] }],
+      ['mcp__t__sandbox_batch', { commands: ['ls', 'omc consent grant --bash "git push origin dev"'] }],
+    ];
+    for (const [toolName, input] of runs) {
+      const result = callTool(toolName, input, { env: ON });
+      expect(decisionOf(result), JSON.stringify(input)).toBe('deny');
+      expect(reasonOf(result), JSON.stringify(input)).toContain('consent');
+    }
   });
 
   it('denies text that names consent grant inside another command, by design', () => {

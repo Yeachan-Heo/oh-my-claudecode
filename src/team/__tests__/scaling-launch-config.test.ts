@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'fs/promises';
 import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
@@ -160,12 +160,14 @@ const workerLaunchMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
+  assertSandboxAllowsWorktreeFlow: vi.fn(),
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (await importOriginal<typeof import('../model-contract.js')>()).withPrFlowEnv,
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
   buildValidatedWorkerLaunchDescriptor: (await importOriginal<typeof import('../model-contract.js')>()).buildValidatedWorkerLaunchDescriptor,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,
@@ -414,7 +416,9 @@ describe('scaleUp launch config', () => {
       teamName: 'demo-team',
       workerName: 'worker-1',
       cwd: resolve(cwd),
+      leaderCwd: resolve(cwd),
       resolvedBinaryPath: workerArgv[0],
+      stateRoot: teamStateRoot(cwd, 'demo-team'),
     });
     expect(tmuxSessionMocks.spawnOwnedWorkerInPane).toHaveBeenCalledWith(
       'demo-session:0',
@@ -483,6 +487,9 @@ describe('scaleUp launch config', () => {
         envVars: expect.objectContaining({ CODEX_HOME: '/home/tester/.codex-2' }),
       }),
     );
+    expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith('codex', expect.objectContaining({
+      cliHome: { account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' },
+    }));
     const reservation = monitorMocks.saveTeamConfigAtRevision.mock.calls
       .map(([candidate]) => candidate as TeamConfig)
       .find(candidate => candidate.workers.some(worker => worker.name === 'worker-1' && worker.operational_state === 'starting'));
@@ -493,6 +500,54 @@ describe('scaleUp launch config', () => {
       .map(call => call[2] as { name?: string; cli_home?: unknown })
       .find(worker => worker.name === 'worker-1');
     expect(activeWorker?.cli_home).toEqual({ account: 'codex-2', variable: 'CODEX_HOME', dir: '/home/tester/.codex-2' });
+  });
+
+  it('gives a scale-up read-role worker its role and its protocol files, with no worktree', async () => {
+    const { getWorkerEnv } = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.getWorkerEnv.mockImplementation(getWorkerEnv);
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/claude']);
+    config = makeConfig({ agent_type: 'claude' });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'claude',
+      [{ subject: 'demo', description: 'demo task', owner: 'worker-1', role: 'architect' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true });
+    expect(tmuxSessionMocks.spawnOwnedWorkerInPane).toHaveBeenCalledWith(
+      'demo-session:0',
+      expect.anything(),
+      expect.objectContaining({ envVars: expect.objectContaining({ OMC_TEAM_ROLE: 'architect' }) }),
+    );
+    const workerDir = join(teamStateRoot(cwd, 'demo-team'), 'workers', 'worker-1');
+    expect(JSON.parse(await readFile(join(workerDir, 'status.json'), 'utf-8'))).toEqual({ state: 'unknown', updated_at: '' });
+    expect(JSON.parse(await readFile(join(workerDir, 'shutdown-ack.json'), 'utf-8')).status).toBe('pending');
+    expect(await readFile(join(workerDir, 'AGENTS.md'), 'utf-8')).toContain(`Edit ${join(workerDir, 'status.json')}`);
+  });
+
+  it('rejects scale-up with an invalid permission switch before any worker is launched', async () => {
+    const previous = process.env.OMC_TEAM_WORKER_PERMISSIONS;
+    process.env.OMC_TEAM_WORKER_PERMISSIONS = 'yolo';
+    try {
+      const result = await scaleUp(
+        'demo-team',
+        1,
+        'claude',
+        [{ subject: 'demo', description: 'demo task' }],
+        cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+      );
+
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('OMC_TEAM_WORKER_PERMISSIONS') });
+      expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+    } finally {
+      if (previous === undefined) delete process.env.OMC_TEAM_WORKER_PERMISSIONS;
+      else process.env.OMC_TEAM_WORKER_PERMISSIONS = previous;
+    }
   });
 
   it('passes the immutable team defaults to scale-up resolution', async () => {
@@ -947,6 +1002,39 @@ describe('scaleUp launch config', () => {
     expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
   });
 
+  // A worktree worker of a host scale-up gets the leader cwd in its argv, so the sandbox grants the team state root it writes to.
+  it('passes the leader cwd to the argv of a host scale-up worktree worker', async () => {
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex']);
+    config = makeConfig({ agent_type: 'codex', worktree_mode: 'named' });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
+      path: createWorkerWorktreeDir(cwd),
+      branch: 'omc-team/demo-team/worker-1',
+      workerName: 'worker-1',
+      teamName: 'demo-team',
+      createdAt: new Date().toISOString(),
+      repoRoot: resolve(cwd),
+      mode: 'named',
+      detached: false,
+      created: true,
+      reused: false,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'codex',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_SANDBOX_MODE: 'workspace-write' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
+    expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith(
+      'codex',
+      expect.objectContaining({ leaderCwd: cwd, sandboxMode: 'workspace-write' }),
+    );
+  });
+
   // The team PR flow is the team's stored decision: a scale-up worker gets the flag in its pane env and the publish step in its overlay
   // only when the team stored the base branch, whatever the caller's environment says.
   it.each([
@@ -989,6 +1077,45 @@ describe('scaleUp launch config', () => {
     const overlay = gitWorktreeMocks.installWorktreeRootAgents.mock.calls[0]?.[4] as string | undefined;
     expect(overlay).toBeDefined();
     expect(overlay!.includes('gh pr create --fill --base main')).toBe(baseBranch !== undefined);
+  });
+
+  it.each([
+    ['with the push guard under the stored PR flow', 'main', 'core.hooksPath'],
+    ['without the push guard outside the PR flow', undefined, undefined],
+  ] as const)('starts a claude scale-up worker %s', async (_label, baseBranch, expectedKey) => {
+    const { getWorkerEnv } = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.getWorkerEnv.mockImplementation(getWorkerEnv);
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/claude']);
+    config = makeConfig({
+      agent_type: 'claude',
+      worktree_mode: 'named',
+      ...(baseBranch === undefined ? {} : { pr_flow_base_branch: baseBranch }),
+    });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({
+      path: createWorkerWorktreeDir(cwd),
+      branch: 'omc-team/demo-team/worker-1',
+      workerName: 'worker-1',
+      teamName: 'demo-team',
+      createdAt: new Date().toISOString(),
+      repoRoot: resolve(cwd),
+      mode: 'named',
+      detached: false,
+      created: true,
+      reused: false,
+    });
+
+    const result = await scaleUp(
+      'demo-team',
+      1,
+      'claude',
+      [{ subject: 'demo', description: 'demo task' }],
+      cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
+    );
+
+    expect(result).toMatchObject({ ok: true, newWorkerCount: 1 });
+    const spawned = tmuxSessionMocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as unknown as { envVars: Record<string, string | undefined> };
+    expect(spawned.envVars.GIT_CONFIG_KEY_0).toBe(expectedKey);
   });
 
   // A reviewer judges and does not publish, also when it is added by scale-up: the stored base branch does not give it the publication step.

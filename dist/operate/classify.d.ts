@@ -1,5 +1,5 @@
 import type { PaneAnalysisResult } from '../features/rate-limit-wait/types.js';
-import type { PaneState } from '../team/pane-readiness.js';
+import { type PaneState } from '../team/pane-readiness.js';
 import type { TranscriptEntry } from './transcript.js';
 export declare const PANE_CLASSES: readonly ["working", "completed", "stalled", "awaiting_input", "rate_limited", "api_error", "context_full", "pane_dead"];
 export type PaneClass = (typeof PANE_CLASSES)[number];
@@ -34,14 +34,21 @@ export interface PaneObservation {
  */
 export declare function hasLiveLimitMenu(observation: PaneObservation): boolean;
 /**
- * A question or a trust dialog that waits for a key. It needs no quiet window: the start prompt checks it before anything
- * is typed into the pane.
+ * A numbered menu with a selected option at the bottom of the screen, or a trust dialog: a window that waits for a key.
+ * The whole menu block is read, so wrapped options and a footer do not hide the selected option. A selected option with
+ * an empty input field below it is a reply or an echoed command, not a menu. A live limit menu is not one either: the
+ * limit has its own rule (hasLiveLimitMenu).
+ */
+export declare function screenShowsMenu(observation: PaneObservation): boolean;
+/**
+ * A question, a menu or a trust dialog that waits for a key. It needs no quiet window: the start prompt checks it before
+ * anything is typed into the pane.
  */
 export declare function screenAsksForInput(observation: PaneObservation): boolean;
 /**
  * One class for the observation. The order decides when several apply: a dead pane first, then a window the transcript
- * shows open, then a limit: the transcript's own limit row, or a live limit menu in a turn that has not ended. Then, once
- * the pane and its transcript are quiet, a provider error, a full context, a question at the bottom of the screen, and the
+ * shows open, then a limit: the transcript's own limit row, or a live limit menu on the screen, whether or not the turn ended. Then, once
+ * the pane and its transcript are quiet, a provider error, a full context, a question or a numbered menu at the bottom of the screen, and the
  * quiet rules. Anything not decided yet is working. Earlier output and a working pane carry the same words, so the error
  * and question patterns only count on a quiet screen and only in its last lines. A turn that has ended with assistant text
  * is not stopped by an error or a question word: the summary may name one.

@@ -2,9 +2,13 @@ export const ACP_MESSAGE_TOO_LARGE = 'ACP_MESSAGE_TOO_LARGE';
 const DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 export class AcpError extends Error {
     code;
-    constructor(code, message) {
+    rpcCode;
+    constructor(code, message, 
+    /** The agent's JSON-RPC error code, for ACP_RPC_ERROR. */
+    rpcCode) {
         super(message);
         this.code = code;
+        this.rpcCode = rpcCode;
         this.name = 'AcpError';
     }
 }
@@ -149,7 +153,7 @@ export class JsonRpcPeer {
             this.pending.delete(id);
             const error = message.error;
             if (error) {
-                entry.reject(new AcpError('ACP_RPC_ERROR', `${entry.method} failed: ${error.message ?? `code ${error.code}`}`));
+                entry.reject(new AcpError('ACP_RPC_ERROR', `${entry.method} failed: ${error.message ?? `code ${error.code}`}`, error.code));
             }
             else {
                 entry.resolve(message.result);

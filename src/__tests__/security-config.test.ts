@@ -343,4 +343,54 @@ describe('security-config', () => {
       expect(config.hardMaxIterations).toBe(200);
     });
   });
+
+  describe('isExternalLLMDisabled with a project directory', () => {
+    const projectDir = join('/work', 'repo');
+    const subDir = join(projectDir, 'packages', 'app');
+
+    beforeEach(() => {
+      delete process.env.OMC_SECURITY;
+      clearSecurityConfigCache();
+    });
+
+    /** Serve the project file of one directory only. */
+    function serveProjectFileOf(dir: string, security: unknown): void {
+      const file = join(dir, '.claude', 'omc.jsonc');
+      mockedExistsSync.mockImplementation((path) => String(path) === file);
+      mockedReadFileSync.mockImplementation((path) => (String(path) === file ? JSON.stringify({ security }) : '{}'));
+    }
+
+    it('is false with no switch anywhere, with or without a directory', () => {
+      serveProjectFileOf(projectDir, {});
+
+      expect(isExternalLLMDisabled(projectDir)).toBe(false);
+      expect(isExternalLLMDisabled()).toBe(false);
+    });
+
+    it('reads the switch of the given directory project file', () => {
+      serveProjectFileOf(projectDir, { disableExternalLLM: true });
+
+      expect(isExternalLLMDisabled(projectDir)).toBe(true);
+      expect(isExternalLLMDisabled()).toBe(false);
+    });
+
+    it('does not read the switch of a directory other than the given one', () => {
+      serveProjectFileOf(projectDir, { disableExternalLLM: true });
+
+      expect(isExternalLLMDisabled(subDir)).toBe(false);
+    });
+
+    it('applies the switch of the working directory project file with a directory given', () => {
+      mockConfigFiles({ project: { disableExternalLLM: true } });
+
+      expect(isExternalLLMDisabled(projectDir)).toBe(true);
+    });
+
+    it('applies OMC_SECURITY=strict to every directory', () => {
+      process.env.OMC_SECURITY = 'strict';
+      serveProjectFileOf(projectDir, {});
+
+      expect(isExternalLLMDisabled(subDir)).toBe(true);
+    });
+  });
 });

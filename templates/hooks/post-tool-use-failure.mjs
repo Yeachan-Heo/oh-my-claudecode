@@ -5,6 +5,7 @@
 // with tool name, input preview, error, and retry count
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { isToolGroupEnabled } from './lib/tool-groups.mjs';
 import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join, dirname, sep, resolve } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -18,6 +19,27 @@ const __dirname = dirname(__filename);
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { atomicWriteFileSync, withStateFileLockAtPathSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+// Repeated-failure series (the same counting as the plugin hook, scripts/post-tool-use-failure.mjs).
+const { failureSeriesOn, GENERIC_ERROR_CLASS, recordFailureSeries } = await import(pathToFileURL(join(__dirname, 'lib', 'failure-series-state.mjs')).href);
+
+// The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
+// empty or with the secrets group off, nothing is masked and the hook answers as it always did. With the group on and no usable
+// module, mask() throws and the caller withholds the result.
+async function loadSecretMask() {
+  try {
+    const { loadSecretLiterals, maskStoredSecretsIn } = await import(pathToFileURL(join(__dirname, 'lib', 'secret-literals.mjs')).href);
+    const { literals, notice } = loadSecretLiterals();
+    return { literals, notice, mask: (value) => maskStoredSecretsIn(value, literals) };
+  } catch (error) {
+    if (isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
+      return { literals: [], notice: '', mask: () => { throw error; } };
+    }
+    return { literals: [], notice: '', mask: (value) => value };
+  }
+}
+
+// Guidance that replaces the failure report when stored secrets cannot be masked out of the tool name.
+const SECRET_MASK_WITHHELD = 'Tool output withheld: it cannot be masked for stored secrets, so it is not passed on. Run "omc update" or reinstall OMC to fix it.';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -117,11 +139,6 @@ function resolveErrorStatePaths(omcRoot, sessionId) {
   };
 }
 
-// Constants
-const RETRY_WINDOW_MS = 60000; // 60 seconds
-// Do not persist tool input or raw errors: either can contain credentials.
-const GENERIC_ERROR_CLASS = 'Tool execution failed (details omitted for privacy).';
-
 // Validate that targetPath is contained within basePath (prevent path traversal)
 function isPathContained(targetPath, basePath) {
   const normalizedTarget = resolve(targetPath);
@@ -158,27 +175,7 @@ function readErrorState(statePath) {
   }
 }
 
-// Calculate retry count
-function calculateRetryCount(existingState, toolName, currentTime) {
-  if (!existingState || existingState.tool_name !== toolName) {
-    return 1; // First failure for this tool
-  }
-
-  const lastErrorTime = new Date(existingState.timestamp).getTime();
-  // Guard against NaN from invalid timestamps
-  if (!Number.isFinite(lastErrorTime)) {
-    return 1; // Treat as first failure if timestamp is invalid
-  }
-  const timeDiff = currentTime - lastErrorTime;
-
-  if (timeDiff > RETRY_WINDOW_MS) {
-    return 1; // Outside retry window, reset count
-  }
-
-  return (existingState.retry_count || 1) + 1;
-}
-
-// Write error state to a pre-resolved statePath (session-scoped or legacy)
+// Write error state to a pre-resolved statePath (session-scoped or legacy); used while the series is off
 function writeErrorState(stateDir, toolName, retryCount, statePath) {
   const resolvedPath = statePath || join(stateDir, 'last-tool-error.json');
 
@@ -192,6 +189,15 @@ function writeErrorState(stateDir, toolName, retryCount, statePath) {
   try {
     atomicWriteFileSync(resolvedPath, JSON.stringify(errorState, null, 2));
   } catch {}
+}
+
+// The string values of a tool input, masked (a command or a path can carry a stored secret). Other values pass as they are.
+function maskInputStrings(toolInput, mask) {
+  if (typeof toolInput === 'string') return mask(toolInput);
+  if (!toolInput || typeof toolInput !== 'object') return toolInput;
+  return Object.fromEntries(
+    Object.entries(toolInput).map(([key, value]) => [key, typeof value === 'string' ? mask(value) : value]),
+  );
 }
 
 async function main() {
@@ -214,8 +220,17 @@ async function main() {
     const data = JSON.parse(input);
 
     // Official SDK fields (snake_case)
-    const toolName = data.tool_name || '';
-    const toolInput = data.tool_input;
+    // The tool name and the input go into the state and the guidance, so the stored secret values are masked in them.
+    const secrets = await loadSecretMask();
+    let toolName;
+    let maskedInput;
+    try {
+      toolName = secrets.mask(data.tool_name || '');
+      maskedInput = maskInputStrings(data.tool_input, secrets.mask);
+    } catch {
+      console.log(JSON.stringify({ continue: true, hookSpecificOutput: { hookEventName: 'PostToolUseFailure', additionalContext: SECRET_MASK_WITHHELD } }));
+      return;
+    }
     const error = data.error || '';
     const isInterrupt = data.is_interrupt || false;
     const directory = data.cwd || data.directory || process.cwd();
@@ -247,18 +262,27 @@ async function main() {
       try { mkdirSync(stateDir, { recursive: true }); } catch {}
     }
 
+    // Repeated-failure series (on unless OMC_JEV_FAILURE_SERIES=0). This hook reads no transcript, so the package rule
+    // falls back to the time gap between two failures (see lib/failure-series-state.mjs).
+    const failureSeriesEnabled = failureSeriesOn();
+
     // Hoist retryCount so it is accessible for guidance generation after the lock
     let retryCount = 1;
+    let steeringText = null; // series steering text (nudge or final state); null = base text
 
     // Read-compute-write under lock to prevent concurrent retryCount corruption
     const stateWriteCompleted = withFileLockSync(statePath, () => {
-      // Read existing state and calculate retry count
-      const existingState = readErrorState(statePath);
-      const currentTime = Date.now();
-      retryCount = calculateRetryCount(existingState, toolName, currentTime);
-
-      // Write error state
-      writeErrorState(stateDir, toolName, retryCount, statePath);
+      if (!failureSeriesEnabled) {
+        writeErrorState(stateDir, toolName, retryCount, statePath);
+        return;
+      }
+      const series = recordFailureSeries(statePath, readErrorState(statePath), {
+        toolName,
+        toolInput: maskedInput,
+        error,
+      });
+      retryCount = series.retryCount;
+      steeringText = series.steeringText;
     });
     if (!stateWriteCompleted) {
       console.error('[omc-tool-failure] state write skipped because the exclusive lock was unavailable');
@@ -269,12 +293,9 @@ async function main() {
     // The PostToolUse hook (post-tool-verifier.mjs) provides similar guidance for
     // successful Bash calls with error patterns, but PostToolUseFailure is a separate
     // event that needs its own guidance injection.
-    let guidance;
-    if (retryCount >= 5) {
-      guidance = `Tool "${toolName}" has failed ${retryCount} times. Stop retrying the same approach — try a different command, check dependencies, or ask the user for guidance.`;
-    } else {
-      guidance = `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
-    }
+    let guidance = steeringText ?? `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
+    // A store that cannot be read: the output is not masked, and the model is told so.
+    if (secrets.notice) guidance = `${guidance} ${secrets.notice}`;
 
     console.log(JSON.stringify({
       continue: true,

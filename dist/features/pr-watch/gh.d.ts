@@ -12,6 +12,7 @@ export type GhRunner = (args: string[], options?: {
 }) => Promise<GhResult>;
 export interface PrRef {
     readonly url: string;
+    readonly host: string;
     readonly owner: string;
     readonly repo: string;
     readonly number: number;

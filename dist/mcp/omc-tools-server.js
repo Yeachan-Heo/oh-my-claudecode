@@ -13,6 +13,9 @@ import { bindCodegraphTool, codegraphTool } from "../tools/codegraph-tools.js";
 import { createMemTools } from "../tools/mem-tools.js";
 import { createSshTools } from "../tools/ssh-tools.js";
 import { createSshFileTools } from "../tools/ssh-file-tools.js";
+import { createOutputTools } from "../tools/output-tools.js";
+import { createCompressTools } from "../tools/compress-tools.js";
+import { createSandboxTools } from "../tools/sandbox/sandbox-tools.js";
 import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
@@ -34,7 +37,7 @@ export const allTools = [
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools = filterDisabledTools(allTools);
 // A session-scoped tool reads its project from the session directory, so bind that directory into the tool itself:
-// CodeGraph and the mem tools resolve their project from it, and the ssh tools read that project's ssh host registry.
+// CodeGraph, the mem, output, compress and sandbox tools resolve their project from it, and the ssh tools read that project's ssh host registry.
 function bindToSession(t, context) {
     const workingDirectory = context?.workingDirectory;
     if (workingDirectory === undefined)
@@ -44,6 +47,13 @@ function bindToSession(t, context) {
     const sshTool = [...createSshTools(workingDirectory), ...createSshFileTools(workingDirectory)].find((tool) => tool.name === t.name);
     if (sshTool)
         return { ...t, ...sshTool };
+    const projectTool = [
+        ...createOutputTools(workingDirectory),
+        ...createSandboxTools(workingDirectory),
+        ...createCompressTools(workingDirectory),
+    ].find((tool) => tool.name === t.name);
+    if (projectTool)
+        return { ...t, ...projectTool };
     const memTool = createMemTools(workingDirectory).find((def) => def.name === t.name);
     return memTool ? memTool : t;
 }
@@ -158,6 +168,8 @@ function getExcludedCategories(options) {
         excludedCategories.add(TOOL_CATEGORIES.RECALL);
     if (!includeDesktop)
         excludedCategories.add(TOOL_CATEGORIES.DESKTOP);
+    if (!includeReportMetric)
+        excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
     if (!includeWish)
         excludedCategories.add(TOOL_CATEGORIES.WISH);
     return excludedCategories;

@@ -146,9 +146,10 @@ const LINK_SKIPPED = 'symbolic link: its content is not read; skills an earlier 
 /**
  * The skill files the learner finds under the project root: `.md` files at any depth of the skill folders, read as the learner reads them.
  * A symbolic link named like a skill, or whose target is not a regular file (a folder, a broken or looping link), is not followed; it is added to
- * `skipped`, with the other entries the bundle cannot carry.
+ * `skipped`, with the other entries the bundle cannot carry. A folder that cannot be read fails the walk, unless `unreadable` is given: then its
+ * location is named there and its files are left out.
  */
-function projectSkillFiles(projectRoot, skipped) {
+function projectSkillFiles(projectRoot, skipped, unreadable) {
     const found = [];
     const leftOut = leftOutSkillRoots(projectRoot);
     for (const rel of SKILL_ROOTS) {
@@ -161,7 +162,16 @@ function projectSkillFiles(projectRoot, skipped) {
         const walk = (dir, depth) => {
             if (depth > SKILL_DEPTH || !existsSync(dir))
                 return;
-            const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+            let entries;
+            try {
+                entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+            }
+            catch (error) {
+                if (unreadable === undefined)
+                    throw error;
+                unreadable.push(join(rel, relative(root, dir)).split(sep).join('/'));
+                return;
+            }
             for (const entry of entries) {
                 const path = join(dir, entry.name);
                 if (entry.isSymbolicLink()) {
@@ -185,20 +195,33 @@ function projectSkillFiles(projectRoot, skipped) {
     }
     return found;
 }
-function skillElements(projectRoot, skipped) {
-    return projectSkillFiles(projectRoot, skipped).map(({ id, path, location }) => ({
-        kind: 'skill',
-        id,
-        updated: fileTime(path),
-        body: readFileSync(path, 'utf8'),
-        meta: { location },
-    }));
+/** The text of a file. A file that cannot be read fails the collection, unless `unreadable` is given: then it is named there and left out. */
+function readTextOf(path, name, unreadable) {
+    try {
+        return readFileSync(path, 'utf8');
+    }
+    catch (error) {
+        if (unreadable === undefined)
+            throw error;
+        unreadable.push(name);
+        return undefined;
+    }
 }
-function notepadElement(projectRoot) {
+function skillElements(projectRoot, skipped, unreadable) {
+    const elements = [];
+    for (const { id, path, location } of projectSkillFiles(projectRoot, skipped, unreadable)) {
+        const body = readTextOf(path, location, unreadable);
+        if (body !== undefined)
+            elements.push({ kind: 'skill', id, updated: fileTime(path), body, meta: { location } });
+    }
+    return elements;
+}
+function notepadElement(projectRoot, unreadable) {
     const path = getWorktreeNotepadPath(projectRoot);
     if (!existsSync(path))
         return null;
-    return { kind: 'notepad', id: 'notepad', updated: fileTime(path), body: readFileSync(path, 'utf8'), meta: {} };
+    const body = readTextOf(path, 'notepad', unreadable);
+    return body === undefined ? null : { kind: 'notepad', id: 'notepad', updated: fileTime(path), body, meta: {} };
 }
 function observationElements(omcRoot) {
     // No events database means no observations. A database that cannot be read is an error: exporting without it would look complete.
@@ -255,12 +278,12 @@ export function maskElement(element) {
 export async function collectElements(projectRoot, options = {}) {
     const memory = await loadProjectMemory(projectRoot);
     const pages = await readAllPages(projectRoot);
-    const notepad = notepadElement(projectRoot);
+    const notepad = notepadElement(projectRoot, options.unreadable);
     const elements = [
         ...(memory?.customNotes ?? []).map(noteElement),
         ...(memory?.userDirectives ?? []).map(directiveElement),
         ...pages.map(wikiElement),
-        ...skillElements(projectRoot, options.skipped ?? []),
+        ...skillElements(projectRoot, options.skipped ?? [], options.unreadable),
         ...(notepad ? [notepad] : []),
         ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
     ];

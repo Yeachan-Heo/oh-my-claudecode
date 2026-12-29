@@ -49,7 +49,16 @@ function writeTranscriptWithoutContext(filePath: string, inputTokens: number): v
   writeFileSync(filePath, `${line}\n`, 'utf-8');
 }
 
-describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
+const CONTINUE = { continue: true, suppressOutput: true };
+
+function noticeAt(percent: number): { continue: true; systemMessage: string } {
+  return {
+    continue: true,
+    systemMessage: `[OMC] Context at ${percent}%. You can run /compact now; the session continues either way.`,
+  };
+}
+
+describe('context-guard-stop context notice (issue #1373)', () => {
   let tempDir: string;
   let transcriptPath: string;
   let previousHome: string | undefined;
@@ -72,7 +81,7 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
     else process.env.USERPROFILE = previousUserProfile;
   });
 
-  it('blocks high-context stops with explicit compact-first recovery advice', () => {
+  it('shows a notice at the threshold as systemMessage, without a block', () => {
     writeTranscriptWithContext(transcriptPath, 1000, 850); // 85%
 
     const out = runContextGuardStop({
@@ -82,13 +91,50 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
       stop_reason: 'normal',
     });
 
-    expect(out.decision).toBe('block');
-    expect(String(out.reason)).toContain('Run /compact immediately');
-    expect(String(out.reason)).toContain('.omc/state');
-    expect(out.continue).toBeUndefined();
+    expect(out).toEqual(noticeAt(85));
+    expect(out.decision).toBeUndefined();
+    expect(String(out.systemMessage)).not.toContain('Run /compact immediately');
   });
 
-  it('blocks using HUD cache when transcript and hook payload omit context_window', () => {
+  it('shows the notice once per session: the second Stop shows nothing', () => {
+    writeTranscriptWithContext(transcriptPath, 1000, 850); // 85%
+    const input = {
+      session_id: `session-once-${Date.now()}`,
+      transcript_path: transcriptPath,
+      cwd: tempDir,
+      stop_reason: 'normal',
+    };
+
+    expect(runContextGuardStop(input)).toEqual(noticeAt(85));
+    expect(runContextGuardStop(input)).toEqual(CONTINUE);
+  });
+
+  it('a content rule block wins over the notice, and the notice waits for the next Stop', () => {
+    writeTranscriptWithContext(transcriptPath, 1000, 850); // 85%
+    mkdirSync(join(tempDir, '.omc', 'rules'), { recursive: true });
+    writeFileSync(
+      join(tempDir, '.omc', 'rules', 'verify.md'),
+      "---\ncondition: 'should work'\non: final-text\n---\nShow the evidence that it works.\n",
+      'utf-8',
+    );
+    const input = {
+      session_id: `session-content-${Date.now()}`,
+      transcript_path: transcriptPath,
+      cwd: tempDir,
+      stop_reason: 'normal',
+      last_assistant_message: 'This should work now.',
+    };
+    const env = { CLAUDE_PLUGIN_ROOT: process.cwd(), OMC_CONTENT_RULES: '1' };
+
+    const first = runContextGuardStopWithEnv(input, env);
+    expect(first.decision).toBe('block');
+    expect(String(first.reason)).toContain('Show the evidence that it works.');
+    expect(first.systemMessage).toBeUndefined();
+
+    expect(runContextGuardStopWithEnv(input, env)).toEqual(noticeAt(85));
+  });
+
+  it('shows the notice from the HUD cache when transcript and hook payload omit context_window', () => {
     const sessionId = `hud-stop-${Date.now()}`;
     writeTranscriptWithoutContext(transcriptPath, 10);
     const cacheDir = join(tempDir, '.omc', 'state', 'sessions', sessionId);
@@ -123,12 +169,10 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
       },
     );
 
-    expect(out.decision).toBe('block');
-    expect(String(out.reason)).toContain('Run /compact immediately');
-    expect(out.continue).toBeUndefined();
+    expect(out).toEqual(noticeAt(80));
   });
 
-  it('skips only the exact context-guard-stop token without consuming a block (#5359)', () => {
+  it('skips only the exact context-guard-stop token without consuming the notice (#5359)', () => {
     writeFileSync(join(tempDir, 'settings.json'), JSON.stringify({
       omcHud: {
         thresholds: { contextWarning: 100, contextCompactSuggestion: 100, contextCritical: 100 },
@@ -144,20 +188,19 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
     const env = { CLAUDE_CONFIG_DIR: tempDir, DISABLE_OMC: '', OMC_CONTEXT_GUARD_THRESHOLD: '100' };
     expect(runContextGuardStopWithEnv(input, {
       ...env, OMC_SKIP_HOOKS: 'workflow-drift-guard, context-guard-stop ',
-    })).toEqual({ continue: true, suppressOutput: true });
+    })).toEqual(CONTINUE);
 
     const active = runContextGuardStopWithEnv(input, {
       ...env, OMC_SKIP_HOOKS: 'context-guard-stop-other',
     });
-    expect(active.decision).toBe('block');
-    expect(active.reason).toContain('threshold: 75%');
-    expect(active.reason).toContain('Block 1/2');
+    expect(active.decision).toBeUndefined();
+    expect(String(active.systemMessage)).toContain('Context at 80%');
   });
 
   it.each(['abc', '', '0', '-5', '150', '95', '7.5'])(
-    'falls back to the default threshold when OMC_CONTEXT_GUARD_THRESHOLD is %j',
+    'falls back to the default threshold (75%) when OMC_CONTEXT_GUARD_THRESHOLD is %j',
     (threshold) => {
-      writeTranscriptWithContext(transcriptPath, 1000, 850); // 85%
+      writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
 
       const out = runContextGuardStopWithEnv(
         {
@@ -169,16 +212,25 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
         { OMC_CONTEXT_GUARD_THRESHOLD: threshold },
       );
 
-      expect(out.decision).toBe('block');
-      expect(String(out.reason)).toContain('threshold: 75%');
-      expect(out.continue).toBeUndefined();
+      expect(out).toEqual(noticeAt(80));
     },
   );
 
   it('honors a valid OMC_CONTEXT_GUARD_THRESHOLD override', () => {
     writeTranscriptWithContext(transcriptPath, 1000, 650); // 65%
 
-    const out = runContextGuardStopWithEnv(
+    const below = runContextGuardStopWithEnv(
+      {
+        session_id: `session-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        transcript_path: transcriptPath,
+        cwd: tempDir,
+        stop_reason: 'normal',
+      },
+      { OMC_CONTEXT_GUARD_THRESHOLD: '70' },
+    );
+    expect(below).toEqual(CONTINUE);
+
+    const above = runContextGuardStopWithEnv(
       {
         session_id: `session-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         transcript_path: transcriptPath,
@@ -187,9 +239,23 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
       },
       { OMC_CONTEXT_GUARD_THRESHOLD: '60' },
     );
+    expect(above).toEqual(noticeAt(65));
+  });
 
-    expect(out.decision).toBe('block');
-    expect(String(out.reason)).toContain('threshold: 60%');
+  it.each([
+    ['context_limit', 'context_limit'],
+    ['user abort', 'user_cancel'],
+  ])('shows nothing for a %s stop at 85 percent', (_label, stopReason) => {
+    writeTranscriptWithContext(transcriptPath, 1000, 850); // 85%
+
+    const out = runContextGuardStop({
+      session_id: `session-${stopReason}-${Date.now()}`,
+      transcript_path: transcriptPath,
+      cwd: tempDir,
+      stop_reason: stopReason,
+    });
+
+    expect(out).toEqual(CONTINUE);
   });
 
   it('fails open at critical context exhaustion to avoid stop-hook deadlock', () => {
@@ -204,10 +270,11 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
 
     expect(out.continue).toBe(true);
     expect(out.decision).toBeUndefined();
+    expect(out.systemMessage).toBeUndefined();
     expect(out.suppressOutput).toBe(true);
   });
 
-  it('ignores invalid session_id values when tracking block retries', () => {
+  it('shows no notice for an invalid session_id, since the notice cannot be remembered', () => {
     writeTranscriptWithContext(transcriptPath, 1000, 850); // 85%
     const invalidSessionId = '../../bad-session-id';
 
@@ -225,10 +292,8 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
       stop_reason: 'normal',
     });
 
-    expect(first.decision).toBe('block');
-    expect(second.decision).toBe('block');
-    expect(String(first.reason)).toContain('(Block 1/2)');
-    expect(String(second.reason)).toContain('(Block 1/2)');
+    expect(first).toEqual(CONTINUE);
+    expect(second).toEqual(CONTINUE);
   });
 
   it('skips git worktree probing in non-git directories without a local .git marker', () => {
@@ -262,7 +327,7 @@ describe('context-guard-stop safe recovery messaging (issue #1373)', () => {
       },
     );
 
-    expect(out).toEqual({ continue: true, suppressOutput: true });
+    expect(out).toEqual(CONTINUE);
     expect(() => readFileSync(gitLogPath, 'utf-8')).toThrow();
   });
 });

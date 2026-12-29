@@ -9,6 +9,10 @@ export declare function toolPolicyList(ctx: ToolPolicyContext): number;
 export declare function toolPolicyShow(name: string, ctx: ToolPolicyContext): number;
 /** Enables or disables a policy in one switch file (project, local or user). Disabling fails while another file still enables it. */
 export declare function toolPolicySetEnabled(name: string, scope: string, enabled: boolean, ctx: ToolPolicyContext): number;
+/** Enables or disables the guard set in the user switch file. Enabling logs the set's rules in observe (per rule) and never changes the global mode. */
+export declare function toolPolicyGuardSet(action: string, ctx: ToolPolicyContext): number;
+/** Sets the mode of the user switch file: observe logs each hit and lets the call through, enforce refuses or asks. */
+export declare function toolPolicyMode(mode: string, ctx: ToolPolicyContext): number;
 /** Records the SHA-256 of a custom policy file, so the hook runs it until its bytes change. */
 export declare function toolPolicyTrust(file: string, ctx: ToolPolicyContext): number;
 export interface PackAddOptions {

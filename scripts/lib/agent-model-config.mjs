@@ -162,6 +162,29 @@ export function resolveConfiguredAgentModel(subagentType, cwd) {
   return null;
 }
 
+const MODEL_ALIAS_GROUPS = ['haiku', 'sonnet', 'opus', 'fable'];
+const MODEL_ALIAS_TARGETS = [...MODEL_ALIAS_GROUPS, 'inherit'];
+
+/**
+ * Resolve routing.modelAliases for one model group. The first source that is set wins:
+ * OMC_MODEL_ALIAS_<GROUP>, then the project file, then the user file. Returns the lowercased
+ * target (a tier alias or `inherit`), or null when no source is set or the value is unknown.
+ */
+export function resolveConfiguredModelAlias(group, cwd) {
+  if (!MODEL_ALIAS_GROUPS.includes(group)) return null;
+  const paths = getConfigPaths(cwd);
+  const user = loadJsoncFile(paths.user);
+  const project = loadJsoncFile(paths.project);
+  const value = [
+    process.env[`OMC_MODEL_ALIAS_${group.toUpperCase()}`],
+    project?.routing?.modelAliases?.[group],
+    user?.routing?.modelAliases?.[group],
+  ].find((source) => typeof source === 'string' && source.trim());
+  if (value === undefined) return null;
+  const target = value.trim().toLowerCase();
+  return MODEL_ALIAS_TARGETS.includes(target) ? target : null;
+}
+
 // Keep BOM and trailing-comma support aligned with src/utils/jsonc.ts.
 export function stripJsoncComments(content) {
   return stripTrailingCommas(stripComments(stripLeadingUtf8Bom(content)));

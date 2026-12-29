@@ -74,8 +74,8 @@ describe('isOmcHook detection', () => {
     expect(isOmcHook('node "$HOME/.claude/hooks/persistent-mode.mjs"')).toBe(true);
   });
 
-  it('detects custom-profile OMC hook commands by hook filename', () => {
-    expect(isOmcHook('node "/tmp/custom-claude/hooks/keyword-detector.mjs"')).toBe(true);
+  it('does not take a foreign hooks directory for OMC by hook filename alone', () => {
+    expect(isOmcHook('node "/tmp/custom-claude/hooks/keyword-detector.mjs"')).toBe(false);
   });
 
   it('detects CLAUDE_CONFIG_DIR-aware hook commands', () => {

@@ -3,6 +3,7 @@
  * ranked results (title, url, snippet, date) and no generated answer. With only OPENROUTER_API_KEY: OpenRouter's chat
  * completions with the model perplexity/sonar, which returns an answer and url_citation annotations (the citations).
  */
+import { isExternalLLMDisabled } from '../../../lib/security-config.js';
 import { answerRow, resultRow } from '../row.js';
 import { maskSecrets } from '../secrets.js';
 import { WebSearchError } from '../types.js';
@@ -11,6 +12,10 @@ const SEARCH_ENDPOINT = 'https://api.perplexity.ai/search';
 const OPENROUTER_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
 const OPENROUTER_MODEL = 'perplexity/sonar';
 export async function searchPerplexity(req, ctx) {
+    // Both forms send the query to a remote service.
+    if (isExternalLLMDisabled()) {
+        throw new WebSearchError('perplexity', 'search is refused: disableExternalLLM is set in the security configuration');
+    }
     const direct = ctx.env.PERPLEXITY_API_KEY?.trim();
     if (direct)
         return searchPerplexityApi(req, ctx, direct);
@@ -28,7 +33,11 @@ function rejectErrorBody(body, env) {
 async function searchPerplexityApi(req, ctx, key) {
     const body = await requestJson('perplexity', ctx, SEARCH_ENDPOINT, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+        headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${key}`,
+            'X-Pplx-Integration': 'oh-my-claudecode',
+        },
         body: JSON.stringify({ query: req.query, max_results: req.count }),
     });
     rejectErrorBody(body, ctx.env);

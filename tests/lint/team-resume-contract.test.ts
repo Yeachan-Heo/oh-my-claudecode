@@ -160,7 +160,8 @@ describe('Team cancellation delegation', () => {
 
   it('matches the canonical 15-second wait plus 5-second reconciliation', () => {
     const shutdown = section(skill, '### Shutdown Protocol (BLOCKING)', '## CLI Workers');
-    expect(shutdown).toContain('wait up to 15 seconds per teammate');
+    expect(cancel).toContain('wait up to `team.ops.shutdownTimeoutMs` (default 15000 ms) per member, then reconcile for 5 more seconds');
+    expect(shutdown).toContain('wait up to `team.ops.shutdownTimeoutMs` (default 15000 ms) per teammate');
     expect(shutdown).toContain('reconcile for 5 more seconds');
     expect(shutdown).not.toMatch(/30\s*(?:s|seconds)\b/i);
   });

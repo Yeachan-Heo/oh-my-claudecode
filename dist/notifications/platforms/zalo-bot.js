@@ -33,9 +33,8 @@ export function zaloBotRoute(secret) {
         },
         parse(body) {
             const update = JSON.parse(body);
-            const event = update.result;
-            const message = event?.message;
-            if (!event || !message || (event.event_name !== undefined && event.event_name !== TEXT_EVENT))
+            const message = update.message;
+            if (update.event_name !== TEXT_EVENT || !message)
                 return [];
             const text = typeof message.text === "string" ? message.text.trim() : "";
             const senderId = message.from?.id === undefined ? "" : String(message.from.id);

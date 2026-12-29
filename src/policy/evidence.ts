@@ -39,6 +39,8 @@ export interface McpServerEvidence {
 }
 
 export interface PolicyEvidence {
+  /** The repository directory the evidence was read for. */
+  cwd: string;
   /** Settings sources, highest precedence first. */
   settings: SettingsSource[];
   mcpServers: McpServerEvidence[];
@@ -153,7 +155,7 @@ export function collectEvidence(options: EvidenceOptions = {}): PolicyEvidence {
   const managedMcpPath = join(managedRoot, 'managed-mcp.json');
   addServers('managed-mcp', managedMcpPath, serversOf(readJsonObject(managedMcpPath)));
 
-  return { settings, mcpServers };
+  return { cwd, settings, mcpServers };
 }
 
 /** The value at a dotted path inside a settings object, or undefined. */

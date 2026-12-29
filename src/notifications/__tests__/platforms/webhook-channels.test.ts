@@ -18,7 +18,10 @@ interface Harness {
   received: InboundMessage[];
 }
 
-async function serve(route: Parameters<typeof startWebhookChannel>[0]["route"], allowed = () => true): Promise<Harness> {
+async function serve(
+  route: Parameters<typeof startWebhookChannel>[0]["route"],
+  allowed: (message: InboundMessage) => boolean = () => true,
+): Promise<Harness> {
   const received: InboundMessage[] = [];
   const channel = await startWebhookChannel({
     route,
@@ -163,11 +166,16 @@ describe("synology chat webhook", () => {
 describe("zalo bot webhook", () => {
   const secret = "zalo-secret-0123456789abcdef";
   const route = zaloBotRoute(secret);
+  // The body as the Zalo Bot webhook documentation sends it: event_name and message on the top level.
   const body = JSON.stringify({
-    ok: true,
-    result: {
-      event_name: "message.text.received",
-      message: { message_id: "m-9", from: { id: "u-5", display_name: "Eve" }, chat: { id: "c-5" }, text: "ping" },
+    event_name: "message.text.received",
+    message: {
+      message_id: "2d758cb5e222177a4e35",
+      date: 1750316131602,
+      message_type: "CHAT_TEXT",
+      from: { id: "6ede9afa66b88fe6d6a9", display_name: "Ted", is_bot: false },
+      chat: { id: "c-5", chat_type: "PRIVATE" },
+      text: "ping",
     },
   });
 
@@ -193,7 +201,7 @@ describe("zalo bot webhook", () => {
     expect((await send()).status).toBe(200);
     expect((await send()).status).toBe(200);
     expect(harness.received).toEqual([
-      { platform: "zalo-bot", chat: "c-5", senderId: "u-5", sender: "Eve", messageId: "m-9", text: "ping" },
+      { platform: "zalo-bot", chat: "c-5", senderId: "6ede9afa66b88fe6d6a9", sender: "Ted", messageId: "2d758cb5e222177a4e35", text: "ping" },
     ]);
   });
 

@@ -4,6 +4,7 @@
 // of the pool's profile (opus, sonnet or haiku; haiku uses the sonnet entry when it has none, as the session settings do), and
 // no message of the history holds a thinking block (the provider binds those signatures to the profile that wrote them).
 // The body changes in one place only: the value of its top-level "model" member. Every other byte is kept as it arrived.
+// The outage breaker (createOutageBreaker) says when a request may go to the fallback during a provider outage; its state is kept in memory.
 // Nothing here reads a key or touches the network.
 
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
@@ -138,4 +139,51 @@ function replaceModel(body, value) {
   }
 }
 
-module.exports = { parseBody, hasThinkingBlock, mapModel, replaceModel };
+const BREAKER_OUTCOMES = new Set(['ok', 'infra', 'abandoned']);
+
+// Outage breaker of the account pool. It lives in memory only (nothing is written to disk). After `threshold` infra failures in a
+// row it opens for `openMs`; then exactly one caller gets 'probe' and the others 'fallback' until that probe is reported. The caller
+// reports every answer with record(outcome, isProbe): 'ok' (the provider answered) closes the breaker, 'infra' (the provider or its
+// transport failed) counts toward the threshold, or reopens the breaker after a failed probe. 'abandoned' is the report of a request
+// that got no verdict from the provider (an invalid key, a count_tokens refusal, a request that was interrupted): it never opens or
+// closes the breaker, and a probe that is abandoned frees the probe at once. A probe is out until its caller reports it, so the caller
+// must report every probe it was handed, once; the probe holder does that in a finally. record returns whether the breaker is open.
+function createOutageBreaker({ threshold = 3, openMs = 60000, now = Date.now } = {}) {
+  let failures = 0; // infra failures in a row while closed
+  let openedAt = null; // when the breaker opened; null while closed
+  let probing = false; // the probe is out and not reported yet
+  const isOpen = () => openedAt !== null;
+  return {
+    next() {
+      if (!isOpen()) return 'main';
+      if (probing || now() - openedAt < openMs) return 'fallback';
+      probing = true;
+      return 'probe';
+    },
+    record(outcome, isProbe) {
+      if (!BREAKER_OUTCOMES.has(outcome)) throw new TypeError('outcome must be ok, infra or abandoned');
+      if (typeof isProbe !== 'boolean') throw new TypeError('isProbe must be true or false');
+      if (isProbe) {
+        probing = false;
+        if (outcome === 'ok') {
+          failures = 0;
+          openedAt = null;
+        } else if (outcome === 'infra') {
+          failures = 0;
+          openedAt = now();
+        }
+      } else if (outcome === 'ok') {
+        if (!isOpen()) failures = 0;
+      } else if (outcome === 'infra' && !isOpen()) {
+        failures += 1;
+        if (failures >= threshold) {
+          failures = 0;
+          openedAt = now();
+        }
+      }
+      return isOpen();
+    },
+  };
+}
+
+module.exports = { parseBody, hasThinkingBlock, mapModel, replaceModel, createOutageBreaker };

@@ -67,7 +67,6 @@ export function isUserPrompt(prompt: string): boolean {
 }
 
 const QUERY_CHARS = 512;
-/** Only the start of a prompt is scanned, so the regexes below stay fast on very long input. */
 const SCAN_CHARS = 4096;
 // A quoted secret value handles backslash escapes and ends at its closing quote or at the end of the scanned text; an
 // unquoted one runs to whitespace. Both assignment and option patterns share it, so they cannot drift.
@@ -82,8 +81,11 @@ const URL_PASSWORD = /(:\/\/[^\s:/@]+:)([^\s@/]+)(?=@)/g;
 const URL_PASSWORD_CUT = /(:\/\/[^\s:/@]+:)([^\s@/]+)(?=@|$)/g;
 const BEARER = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const BASIC_AUTH = /Basic\s+[A-Za-z0-9+/]+=*/g;
-// A JWT, or the start of one cut by the end of the scanned text.
-const JWT = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+// A JWT: `eyJ`, then dot-separated segments. The second alternative takes the whole run of token characters when there is
+// no second dot, so the scan does not restart inside the run (linear, as the JWT rule of scripts/lib/jev-mask.mjs). Such a
+// run is not a JWT and is kept as it is.
+const JWT = /\beyJ(?:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]*)/g;
+// The same at the end of a scanned text that was cut: the start of a JWT counts too.
 const JWT_CUT = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|\beyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)*$/g;
 const AWS_KEY = /\bAKIA[0-9A-Z]{16}\b/g;
 const AWS_KEY_CUT = /\bAKIA[0-9A-Z]{16}\b|\bAKIA[0-9A-Z]*$/g;
@@ -141,7 +143,7 @@ function patternRanges(text: string, cut = false): SecretRange[] {
   addMatches(cut ? URL_PASSWORD_CUT : URL_PASSWORD, text, ranges, match => [match.index + match[1].length, match.index + match[0].length]);
   addMatches(BEARER, text, ranges, match => [match.index, match.index + match[0].length]);
   addMatches(BASIC_AUTH, text, ranges, match => [match.index, match.index + match[0].length]);
-  addMatches(cut ? JWT_CUT : JWT, text, ranges, match => [match.index, match.index + match[0].length]);
+  addMatches(cut ? JWT_CUT : JWT, text, ranges, match => [match.index, match.index + (cut || match[0].includes('.') ? match[0].length : 0)]);
   addMatches(cut ? AWS_KEY_CUT : AWS_KEY, text, ranges, match => [match.index, match.index + match[0].length]);
   addMatches(LONG_TOKEN, text, ranges, match => [match.index, match.index + match[0].length]);
   return ranges;

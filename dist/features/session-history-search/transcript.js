@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'pat
 import { readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
 import { resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { buildAllProjectTargets, buildCurrentProjectTargets } from './index.js';
+import { uniqueSortedTargets } from '../session-targets.js';
 export const SUBAGENT_TOOLS = new Set(['Agent', 'Task']);
 export function messageOf(error) {
     return error instanceof Error ? error.message : String(error);
@@ -47,11 +48,11 @@ function realPathOrSelf(path) {
 }
 // Transcript files of the scope, one per session. The scope is the current project (default) or all projects.
 export function listSessionTranscripts(scope) {
-    const targets = scope.project === undefined || scope.project === 'current'
+    const targets = uniqueSortedTargets(scope.project === undefined || scope.project === 'current'
         ? currentProjectTargets(scope.workingDirectory)
         : scope.project === 'all'
             ? buildAllProjectTargets()
-            : unknownScope(scope.project);
+            : unknownScope(scope.project));
     return targets
         .filter((target) => target.sourceType === 'project-transcript' && isSessionTranscript(target.filePath))
         .map((target) => ({ sessionId: basename(target.filePath, '.jsonl'), file: target.filePath }));
@@ -81,13 +82,14 @@ export function subagentFiles(ref) {
         .sort()
         .map((name) => ({ file: join(dir, name), agent: name.replace(/\.jsonl$/, '') }));
 }
-export async function loadTranscript(ref, subagents) {
-    const main = await readTranscript(ref.file);
+// `withHooks` reads the hook text that entered the context as 'hook' entries; only `usage --cost` asks for it.
+export async function loadTranscript(ref, subagents, { withHooks = false } = {}) {
+    const main = await readTranscript(ref.file, { withHooks });
     const entries = [...main.entries];
     let skipped = main.skipped;
     if (subagents) {
         for (const sub of subagentFiles(ref)) {
-            const part = await readTranscript(sub.file, { agent: sub.agent });
+            const part = await readTranscript(sub.file, { agent: sub.agent, withHooks });
             entries.push(...part.entries);
             skipped += part.skipped;
         }

@@ -121,11 +121,8 @@ export interface QueryControl {
   inputClosed: boolean;
   /** When set, interrupt() fails with this error, as an SDK process that already exited does. */
   interruptError?: Error;
-  /** Resolves when finishTool() is called, so a test can hold a tool call open. */
-  readonly toolDone: Promise<void>;
-  finishTool(): void;
-  /** Texts of the user messages the SDK has read but not answered: the ones it would fold into a running turn. */
-  takeQueued(): string[];
+  /** When true, interrupt() rejects and the turn keeps running, as the SDK does when it cannot interrupt. */
+  failInterrupt: boolean;
   /** Calls the canUseTool the agent registered, as the SDK does for a tool that needs a decision. */
   canUseTool(toolName: string, input: Message, toolUseID: string): Promise<Message>;
 }
@@ -144,41 +141,35 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
   const interrupted = new Promise<void>((resolve) => {
     release = resolve;
   });
-  // Reads the prompt stream as the SDK does: messages reach `inbox` even while a turn is running.
-  const inbox: Message[] = [];
-  let inputEnded = false;
-  let wakeReader: (() => void) | undefined;
-  const wake = (): void => {
-    const resume = wakeReader;
-    wakeReader = undefined;
-    resume?.();
-  };
+  // Like the CLI with attachments off: a message that reaches the prompt stream during a turn is read and dropped, so it
+  // gets no result. Between turns the next message waits here until the generator takes it.
+  const waiting: Message[] = [];
+  let inTurn = false;
+  let ended = false;
+  let wake: (() => void) | undefined;
   void (async () => {
     for await (const message of params.prompt) {
-      inbox.push(message);
-      wake();
+      if (inTurn) continue;
+      waiting.push(message);
+      wake?.();
+      wake = undefined;
     }
-    inputEnded = true;
-    wake();
+    ended = true;
+    wake?.();
+    wake = undefined;
   })();
-  let finishTool!: () => void;
-  const toolDone = new Promise<void>((resolve) => {
-    finishTool = resolve;
-  });
   const control: QueryControl = {
     options: params.options,
     interruptCalls: 0,
     get inputEnded() {
-      return inputEnded;
+      return ended;
     },
+    failInterrupt: false,
     modes: [],
     models: [],
     thinking: [],
     interrupted,
     inputClosed: false,
-    toolDone,
-    finishTool,
-    takeQueued: () => inbox.splice(0).map(userText),
     canUseTool: async (toolName, input, toolUseID) => {
       const canUseTool = params.options.canUseTool as (
         name: string,
@@ -191,16 +182,25 @@ export function makeQuery(params: { prompt: AsyncIterable<Message>; options: Mes
   queryControls.push(control);
   async function* run(): AsyncGenerator<Message, void> {
     for (;;) {
-      while (inbox.length === 0 && !inputEnded) await new Promise<void>((resolve) => (wakeReader = resolve));
-      const message = inbox.shift();
+      while (waiting.length === 0 && !ended) await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+      const message = waiting.shift();
       if (message === undefined) break;
-      yield* respond(userText(message), control);
+      inTurn = true;
+      for await (const out of respond(userText(message), control)) {
+        // The turn is over once its result is yielded: a message sent from then on starts the next turn.
+        if (out.type === 'result') inTurn = false;
+        yield out;
+      }
+      inTurn = false;
     }
     control.inputClosed = true;
   }
   return Object.assign(run(), {
     interrupt: async () => {
       control.interruptCalls += 1;
+      if (control.failInterrupt) throw new Error('interrupt refused');
       release();
       if (control.interruptError !== undefined) throw control.interruptError;
     },

@@ -7,6 +7,8 @@
  */
 import { type RequestOptions } from "https";
 import type { DiscordNotificationConfig, DiscordBotNotificationConfig, TelegramNotificationConfig, SlackNotificationConfig, SlackBotNotificationConfig, FeishuNotificationConfig, WebhookNotificationConfig, NotificationPayload, NotificationResult, NotificationPlatform, DispatchResult, NotificationConfig, NotificationEvent } from "./types.js";
+/** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
+export declare const DISPATCH_TIMEOUT_MS = 15000;
 /**
  * Request options for a JSON POST to a Telegram Bot API path: IPv4, the send timeout and the configured proxy.
  * Used by sendTelegram and by the channel stream transport (channel-transports.ts).
@@ -34,7 +36,9 @@ export declare function replyMessageIds(result: NotificationResult): string[];
  * Send notification via Telegram bot API. With OMC_CHANNEL_MEDIA=1 a text longer than one message goes out in
  * several messages, cut at line ends; without it the text goes out whole, as before.
  */
-export declare function sendTelegram(config: TelegramNotificationConfig, payload: NotificationPayload): Promise<NotificationResult>;
+export declare function sendTelegram(config: TelegramNotificationConfig, payload: NotificationPayload, options?: {
+    replyMarkup?: unknown;
+}): Promise<NotificationResult>;
 export interface TelegramDocumentInput {
     /** Absolute path of a regular file; the caller has checked that it lies inside the project. */
     filePath: string;
@@ -48,6 +52,16 @@ export interface TelegramDocumentInput {
  * Send a file to a Telegram chat with sendDocument. Error texts never contain the bot token.
  */
 export declare function sendTelegramDocument(config: TelegramNotificationConfig, input: TelegramDocumentInput): Promise<NotificationResult>;
+/** How a file is sent to Telegram: as a document, a photo, a video or a voice note. */
+export type TelegramUploadKind = "document" | "photo" | "video" | "voice";
+export interface TelegramFileInput extends TelegramDocumentInput {
+    kind: TelegramUploadKind;
+}
+/**
+ * Send a file to a Telegram chat as the kind it names. The caller checks that the bytes fit the kind. Error texts
+ * never contain the bot token.
+ */
+export declare function sendTelegramFile(config: TelegramNotificationConfig, input: TelegramFileInput): Promise<NotificationResult>;
 export interface TelegramVoiceInput {
     /** Absolute path of an OGG/Opus file. The caller removes it after the send. */
     oggPath: string;

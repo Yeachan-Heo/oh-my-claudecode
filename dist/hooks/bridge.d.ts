@@ -82,7 +82,7 @@ export declare function sanitizeHookOutputForSerialization(output: SerializableH
 /**
  * Hook types that can be processed
  */
-export type HookType = "keyword-detector" | "stop-continuation" | "ralph" | "persistent-mode" | "session-start" | "session-end" | "pre-tool-use" | "post-tool-use" | "autopilot" | "subagent-start" | "subagent-stop" | "pre-compact" | "setup-init" | "setup-maintenance" | "permission-request" | "code-simplifier";
+export type HookType = "keyword-detector" | "stop-continuation" | "ralph" | "persistent-mode" | "session-start" | "session-end" | "pre-tool-use" | "post-tool-use" | "autopilot" | "subagent-start" | "subagent-stop" | "pre-compact" | "permission-request" | "code-simplifier";
 export declare function extractAskUserQuestionPrompts(toolInput: unknown): {
     options: {
         label: string;

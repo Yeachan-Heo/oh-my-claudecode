@@ -97,9 +97,11 @@ export function getRuntimeDir(): string {
     // users from creating their own daemon files and start locks.
     return perUserRuntimeDir("/tmp");
   } else if (platform === "win32") {
-    // Windows: use LOCALAPPDATA (e.g., C:\Users\<user>\AppData\Local)
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    return path.join(localAppData, "omc", "runtime");
+    // Windows: use the shared temp directory. MSIX-packaged apps can see a
+    // private, redirected LOCALAPPDATA while the Python bridge process does
+    // not (issue #5715), so LOCALAPPDATA cannot be used to exchange the
+    // session directory and socket/port files between Node and Python.
+    return path.join(os.tmpdir(), "omc", "runtime");
   }
 
   // Priority 3: Final fallback to os.tmpdir() for any other platform
@@ -111,7 +113,28 @@ function perUserRuntimeDir(base: string): string {
   const user = uid !== undefined
     ? String(uid)
     : os.userInfo().username.replace(/[^A-Za-z0-9_.-]/g, "_");
-  return path.join(base, `omc-${user}`, "runtime");
+  const userRoot = path.join(base, `omc-${user}`);
+  ensurePrivateDir(userRoot);
+  const dir = path.join(userRoot, "runtime");
+  ensurePrivateDir(dir);
+  return dir;
+}
+
+/**
+ * Create a directory that only this user can use, or throw.
+ * mkdir keeps the owner and mode of a directory that already exists, so an existing one is made private
+ * when this user owns it, and refused otherwise (another local user may have planted it in /tmp).
+ */
+function ensurePrivateDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // lstat does not follow a link: a link planted at this path is refused below, and its target's mode is never changed.
+  const entry = fs.lstatSync(dir);
+  if (entry.isDirectory() && entry.uid === process.getuid?.()) {
+    fs.chmodSync(dir, 0o700);
+  }
+  if (!isSecureRuntimeDir(dir)) {
+    throw new Error(`${dir} is not a private directory owned by this user`);
+  }
 }
 
 // =============================================================================

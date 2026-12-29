@@ -119,6 +119,81 @@ describe('syncInstalledPluginPayload', () => {
     expect(JSON.parse(readFileSync(join(cacheRoot, 'package.json'), 'utf-8')).version).toBe('9.9.9-test');
   });
 
+  it('does not repair an incomplete cache install from an older marketplace version', async () => {
+    const configDir = process.env.CLAUDE_CONFIG_DIR as string;
+    const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.0.0');
+    const sourceRoot = join(tempRoot, 'marketplace-source-older');
+
+    writePayloadTree(sourceRoot, '1.0.0');
+    mkdirSync(join(cacheRoot, 'agents'), { recursive: true });
+    writeFileSync(join(cacheRoot, 'agents', 'executor.md'), '# stale executor\n');
+    mkdirSync(join(configDir, 'plugins'), { recursive: true });
+    writeFileSync(
+      join(configDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          'oh-my-claudecode@omc': [{ installPath: cacheRoot, version: '9.0.0' }],
+        },
+      }, null, 2),
+    );
+    writeFileSync(
+      join(configDir, 'plugins', 'known_marketplaces.json'),
+      JSON.stringify({
+        omc: {
+          installLocation: sourceRoot,
+          source: { source: 'directory', path: sourceRoot },
+        },
+      }, null, 2),
+    );
+
+    const installer = await freshInstaller();
+    const result = installer.syncInstalledPluginPayload();
+
+    expect(result.synced).toBe(false);
+    expect(result.sourceRoot).toBeNull();
+    expect(existsSync(join(cacheRoot, 'package.json'))).toBe(false);
+    expect(readFileSync(join(cacheRoot, 'agents', 'executor.md'), 'utf-8')).toBe('# stale executor\n');
+  });
+
+  it('does not use an older marketplace source when the cache package.json version is not comparable', async () => {
+    const configDir = process.env.CLAUDE_CONFIG_DIR as string;
+    const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.0.0');
+    const sourceRoot = join(tempRoot, 'marketplace-source-older');
+
+    writePayloadTree(sourceRoot, '1.0.0');
+    mkdirSync(cacheRoot, { recursive: true });
+    writeFileSync(join(cacheRoot, 'package.json'), JSON.stringify({ version: 'garbage' }, null, 2));
+    mkdirSync(join(cacheRoot, 'agents'), { recursive: true });
+    writeFileSync(join(cacheRoot, 'agents', 'executor.md'), '# stale executor\n');
+    mkdirSync(join(configDir, 'plugins'), { recursive: true });
+    writeFileSync(
+      join(configDir, 'plugins', 'installed_plugins.json'),
+      JSON.stringify({
+        version: 2,
+        plugins: {
+          'oh-my-claudecode@omc': [{ installPath: cacheRoot, version: '9.0.0' }],
+        },
+      }, null, 2),
+    );
+    writeFileSync(
+      join(configDir, 'plugins', 'known_marketplaces.json'),
+      JSON.stringify({
+        omc: {
+          installLocation: sourceRoot,
+          source: { source: 'directory', path: sourceRoot },
+        },
+      }, null, 2),
+    );
+
+    const installer = await freshInstaller();
+    const result = installer.syncInstalledPluginPayload();
+
+    expect(result.synced).toBe(false);
+    expect(JSON.parse(readFileSync(join(cacheRoot, 'package.json'), 'utf-8')).version).toBe('garbage');
+    expect(readFileSync(join(cacheRoot, 'agents', 'executor.md'), 'utf-8')).toBe('# stale executor\n');
+  });
+
   it('excludes marketplace sources that canonicalize to an installed cache target', async () => {
     const configDir = process.env.CLAUDE_CONFIG_DIR as string;
     const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.12.0');

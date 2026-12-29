@@ -47,6 +47,25 @@ describe('getOmcRoot inside a team container', () => {
     expect(getOmcRoot(leaderCwd)).toBe(omcRoot);
   });
 
+  it('roots a worker worktree under its own .omc when the container masks git, not under the home directory', () => {
+    const worktree = join(base, 'worktree');
+    mkdirSync(worktree, { recursive: true });
+    process.env.OMC_TEAM_IN_CONTAINER = '1';
+    process.env.OMC_TEAM_STATE_ROOT = join(base, 'omc', 'state', 'team', 'demo');
+    process.env.OMC_TEAM_LEADER_CWD = join(base, 'leader');
+    expect(getOmcRoot(worktree)).toBe(join(worktree, '.omc'));
+  });
+
+  it('lets OMC_STATE_DIR decide before the worktree .omc inside a container', () => {
+    const worktree = join(base, 'worktree');
+    mkdirSync(worktree, { recursive: true });
+    process.env.OMC_STATE_DIR = join(base, 'central');
+    process.env.OMC_TEAM_IN_CONTAINER = '1';
+    process.env.OMC_TEAM_STATE_ROOT = join(base, 'omc', 'state', 'team', 'demo');
+    process.env.OMC_TEAM_LEADER_CWD = join(base, 'leader');
+    expect(getOmcRoot(worktree).startsWith(join(base, 'central'))).toBe(true);
+  });
+
   it('keeps a worker worktree on the root the host resolves, not on the leader root', () => {
     const omcRoot = join(base, 'omc');
     const worktree = join(base, 'worktree');

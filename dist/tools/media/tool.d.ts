@@ -15,8 +15,11 @@ export declare const mediaShape: {
     action: z.ZodEnum<["generate", "status", "list"]>;
     prompt: z.ZodOptional<z.ZodString>;
     job_id: z.ZodOptional<z.ZodString>;
-    model: z.ZodOptional<z.ZodEnum<["fal", "command", "gateway"]>>;
+    model: z.ZodOptional<z.ZodEnum<["fal", "command", "gateway", "letta"]>>;
     idempotency_key: z.ZodOptional<z.ZodString>;
+    duration: z.ZodOptional<z.ZodNumber>;
+    resolution: z.ZodOptional<z.ZodString>;
+    aspect_ratio: z.ZodOptional<z.ZodString>;
 };
 /** A queued or running job not updated within its attempt budget plus the margin has no live worker: it is failed as worker_lost. */
 export declare function failLostJob(omcRoot: string, kind: MediaKind, job: MediaJob): MediaJob;
@@ -30,9 +33,10 @@ export type GenerationOutcome = {
 };
 /**
  * Starts a generation: the same request returns its reusable job, otherwise a queued job is created and a detached worker
- * runs it. The policy, the settings and the provider chain are checked before any job exists.
+ * runs it. The policy, the settings and the provider chain are checked before any job exists. `only` cuts the chain down to
+ * that provider.
  */
-export declare function startGeneration(omcRoot: string, kind: MediaKind, prompt: string | undefined, model: string | undefined, options?: MediaRequestOptions, idempotencyKey?: string): GenerationOutcome;
+export declare function startGeneration(omcRoot: string, kind: MediaKind, prompt: string | undefined, model: string | undefined, options?: MediaRequestOptions, idempotencyKey?: string, only?: 'letta'): GenerationOutcome;
 export declare const videoGenerateTool: ToolDef;
 export declare const musicGenerateTool: ToolDef;
 /**

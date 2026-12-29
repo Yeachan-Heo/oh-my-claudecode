@@ -6,7 +6,7 @@
  * gate, the team CLI parser, the doctor probe and the autopilot execution
  * adapter all read provider names through this module.
  */
-export declare const BUILTIN_AGENT_TYPES: readonly ["claude", "codex", "gemini", "grok", "cursor", "antigravity"];
+export declare const BUILTIN_AGENT_TYPES: readonly ["claude", "codex", "gemini", "grok", "cursor", "antigravity", "opencode", "blackbox", "openhands"];
 export type BuiltinAgentType = typeof BUILTIN_AGENT_TYPES[number];
 declare const customProviderNameBrand: unique symbol;
 /** Name of a registered user-defined provider. Only `isCustomProviderName` narrows a string to it. */

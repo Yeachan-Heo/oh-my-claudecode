@@ -3,6 +3,7 @@
  */
 
 import { join } from 'path';
+import { getSecurityConfig } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigPath, getGlobalOmcConfigCandidates } from '../../utils/paths.js';
 import { OmcPaths } from '../../lib/worktree-paths.js';
@@ -32,10 +33,21 @@ export const GLOBAL_SKILLS_DIR = getGlobalOmcConfigPath('skills');
 export const PROJECT_SKILLS_SUBDIR = OmcPaths.SKILLS;
 
 /**
- * Whether skills stored in the project are used for matching.
- * OMC_TRUST_PROJECT_SKILLS=0, false, off or no (any case, surrounding spaces ignored) turns them off; any other value keeps them on.
+ * Whether the security section turns project skills off: security.disableProjectSkills in the user config,
+ * the same key in the project config (it can only tighten), or OMC_SECURITY=strict.
+ * The project config is read from projectRoot, or from the working directory when none is given.
  */
-export function trustProjectSkills(): boolean {
+export function projectSkillsDisabledBySecurity(projectRoot?: string): boolean {
+  return getSecurityConfig(projectRoot).disableProjectSkills;
+}
+
+/**
+ * Whether skills stored in the project are used for matching.
+ * False when projectSkillsDisabledBySecurity(projectRoot) is true. Otherwise OMC_TRUST_PROJECT_SKILLS=0, false, off or no
+ * (any case, surrounding spaces ignored) turns them off; any other value keeps them on.
+ */
+export function trustProjectSkills(projectRoot?: string): boolean {
+  if (projectSkillsDisabledBySecurity(projectRoot)) return false;
   const value = String(process.env.OMC_TRUST_PROJECT_SKILLS ?? '').trim().toLowerCase();
   return !['0', 'false', 'off', 'no'].includes(value);
 }

@@ -160,6 +160,22 @@ describe('spawnNextAlertComment', () => {
 });
 
 describe('executeSpawnNext', () => {
+  it('spends the ended session ledger once its next link spawned, so a later end finds no chain (D05392)', () => {
+    const { spawnFn, calls } = spawnRecording();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'spawn-next-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: directory, stdio: 'ignore' });
+      const ledger = path.join(directory, '.omc', 'state', 'factory', `chain-${chain.sessionId}.json`);
+      fs.mkdirSync(path.dirname(ledger), { recursive: true });
+      fs.writeFileSync(ledger, '{}', 'utf8');
+      executeSpawnNext(chain, directory, spawnFn);
+      expect(calls.length).toBeGreaterThan(0);
+      expect(fs.existsSync(ledger)).toBe(false);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('writes the handoff file, the next-link ledger, and spawns the next session plus tracker writebacks', () => {
     const { spawnFn, calls, ctxs } = spawnRecording();
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'spawn-next-'));

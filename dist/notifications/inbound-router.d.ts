@@ -17,7 +17,11 @@ export interface InboundMessage {
     text: string;
     /** The message replies to a message of this bot account; in a conversation this counts as a mention */
     replyToBot?: boolean;
-    /** The message names this bot account (a Telegram @username mention or text mention); this counts as a mention */
+    /** Feishu/Lark: the app that received the message; a route with an appId only takes messages of that app */
+    appId?: string;
+    /** The message comes from a group conversation, not a private one; the group persona prefixes the sender name */
+    group?: boolean;
+    /** The message names this bot account (a Telegram @username mention or text mention, or a Lark mention of the bot's open_id); this counts as a mention, a mention of anyone else does not */
     mentionsBot?: boolean;
     /** When the platform says the message was sent, in epoch milliseconds */
     sentAt?: number;
@@ -62,7 +66,8 @@ export interface InboundBatch {
 }
 /**
  * Drops repeated messages and debounces the texts of one sender in one conversation. A text that starts with "/"
- * is a command: it is not debounced. Time comes from the injected clock, so tests drive it.
+ * is a command: it is not debounced, and with `slashKeepsOrder` the texts of its sender that still wait go out first.
+ * Time comes from the injected clock, so tests drive it.
  */
 export declare class InboundBatcher {
     private readonly options;
@@ -72,6 +77,8 @@ export declare class InboundBatcher {
     constructor(options: {
         debounceMs: number;
         now: () => number;
+        /** Whether a command keeps its place after the sender's earlier texts (named chat tasks on). */
+        slashKeepsOrder?: () => boolean;
     });
     /** Number of remembered message ids. */
     get dedupSize(): number;

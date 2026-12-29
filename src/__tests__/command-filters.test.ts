@@ -8,7 +8,6 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { commandFilters, filterFor, registerCommandFilter, runCommandFilter } from '../../scripts/lib/command-filters/index.mjs';
 
 const FIXTURES = new URL('./fixtures/command-output/', import.meta.url);
@@ -17,7 +16,6 @@ const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 
 const COMMANDS: Array<[string, string]> = [
   ['git status', 'git-status'],
-  ['git status --porcelain', 'git-status'],
   ['git log -20', 'git-log'],
   ['git diff HEAD~1', 'git-diff'],
   ['git show abc1234', 'git-diff'],
@@ -35,7 +33,7 @@ const COMMANDS: Array<[string, string]> = [
   ['kubectl get pods -n web', 'kubectl-get'],
   ['make test', 'make'],
   ['find src -name "*.ts"', 'find'],
-  ['ls -la src', 'ls-l'],
+  ['cd /repo && git status 2>&1', 'git-status'],
 ];
 
 describe('filterFor: the choice by command text', () => {
@@ -48,7 +46,11 @@ describe('filterFor: the choice by command text', () => {
     'git status && echo ok',
     'git status; ls',
     'echo $(git status)',
-    'git status 2>&1',
+    'git show HEAD:docs/guide.md',
+    'git show --word-diff HEAD',
+    'git status --porcelain',
+    'git status -sb',
+    'git log --format=%H -3',
     'rtk git status',
     'git push origin main',
     'cat notes.txt',
@@ -169,7 +171,7 @@ describe('git status keeps staged and unstaged changes apart', () => {
 
   it('gives every unmerged code its own label, and the long Unmerged paths block too', () => {
     const short = ['UU src/c.ts', 'AA src/d.ts', 'DD src/e.ts', 'AU src/f.ts', 'UD src/g.ts', 'UA src/h.ts', 'DU src/i.ts', '!! build/', ''].join('\n');
-    const shortOut = filterFor('git status --short').apply(short);
+    const shortOut = filterFor('git status').apply(short);
 
     expect(shortOut).toContain('unmerged (7):');
     expect(shortOut).toContain('!! (1):');
@@ -190,7 +192,7 @@ describe('git status keeps staged and unstaged changes apart', () => {
 
   it('keeps both halves of a short-format code (AM, MM) and the untracked label', () => {
     const text = [' M unstaged/a.ts', 'M  staged/b.ts', 'AM both/c.ts', 'MM both/d.ts', '?? new/e.ts', ''].join('\n');
-    const out = filterFor('git status --short').apply(text);
+    const out = filterFor('git status').apply(text);
 
     expect(out).toContain('unstaged modified (3):\nunstaged/: a.ts\nboth/: c.ts d.ts');
     expect(out).toContain('staged modified (2):\nstaged/: b.ts\nboth/: d.ts');
@@ -204,7 +206,7 @@ describe('kubectl get: only the default pod table is cut', () => {
 
   it('still cuts the default pod table to NAME, READY, STATUS and RESTARTS', () => {
     const out = filterFor('kubectl get pods -n web').apply(pods);
-    expect(out.split('\n')[0]).toBe('NAME  READY  STATUS  RESTARTS');
+    expect(out.split('\n')[0]).toBe('NAME  READY  STATUS  RESTARTS  AGE');
   });
 
   it.each([
@@ -265,8 +267,8 @@ describe('git log keeps the diff, the stat and the names that were asked for', (
     '',
   ];
 
-  it('drops the message body of the default format', () => {
-    expect(filterFor('git log -1').apply(header.join('\n'))).toBe('1111111 Ada Example: fix: keep the value');
+  it('keeps the message body of the default format, with the hash, author and date on the first line', () => {
+    expect(filterFor('git log -1').apply(header.join('\n'))).toBe('1111111 Ada Example, Thu Dec 17 18:02:11 2026 +0100\n    fix: keep the value\n\n    Body line that goes.');
   });
 
   it('keeps the patch of git log -p', () => {
@@ -283,9 +285,9 @@ describe('git log keeps the diff, the stat and the names that were asked for', (
     ].join('\n');
     const out = filterFor('git log -p -1 -- src/a.ts').apply(text);
 
-    expect(out).toContain('1111111 Ada Example: fix: keep the value');
+    expect(out).toContain('1111111 Ada Example, Thu Dec 17 18:02:11 2026 +0100');
     expect(out).toContain('+new value');
-    expect(out).not.toContain('Body line that goes.');
+    expect(out).toContain('Body line that goes.');
   });
 
   it('keeps the stat of git log --stat', () => {
@@ -296,7 +298,7 @@ describe('git log keeps the diff, the stat and the names that were asked for', (
     expect(out).toContain(' 1 file changed');
   });
 
-  it('cuts the message of a second commit that follows a patch', () => {
+  it('keeps the message of a second commit that follows a patch', () => {
     const second = [
       'commit 2222222222222222222222222222222222222222',
       'Author: Bob Example <bob@example.com>',
@@ -321,11 +323,11 @@ describe('git log keeps the diff, the stat and the names that were asked for', (
     ].join('\n');
     const out = filterFor('git log -p -2').apply(text);
 
-    expect(out).toContain('1111111 Ada Example: fix: keep the value');
+    expect(out).toContain('1111111 Ada Example, Thu Dec 17 18:02:11 2026 +0100');
     expect(out).toContain('+new value');
-    expect(out).toContain('2222222 Bob Example: chore: second change');
+    expect(out).toContain('2222222 Bob Example, Fri Dec 18 09:00:00 2026 +0100');
     expect(out).not.toContain('Author: Bob');
-    expect(out).not.toContain('Second body line.');
+    expect(out).toContain('Second body line.');
   });
 
   it('keeps the file names of git log --name-only', () => {
@@ -336,7 +338,7 @@ describe('git log keeps the diff, the stat and the names that were asked for', (
 
 describe('cargo test with 400 lines and 2 failures', () => {
   const cargoTest = () => {
-    const passing = Array.from({ length: 98 }, (_, i) => `tests::pass_${i} ... ok`);
+    const passing = Array.from({ length: 98 }, (_, i) => `test tests::pass_${i} ... ok`);
     return [
       '   Compiling core v0.1.0 (/src/core)',
       '    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.12s',
@@ -462,6 +464,168 @@ describe('cargo test keeps panic text that starts like a progress line', () => {
     expect(out).toContain('Running migration 3 failed');
     expect(out).toContain('thread \'tests::migrate\' panicked');
     expect(out).not.toContain('Compiling core');
+  });
+});
+
+describe('cargo test cuts only the ok lines of a block and the progress lines outside it', () => {
+  const block = [
+    '   Compiling core v0.1.0 (/src/core)',
+    '    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.00s',
+    '     Running unittests src/lib.rs (target/debug/deps/core-1)',
+    '',
+    'running 5 tests',
+    'test tests::a ... ok',
+    'checking license server ... ok',
+    'migrate users table ... ok',
+    '    Updating balance for account 42: -100',
+    '    Finished payment of 500 EUR',
+    'test tests::b ... ok',
+    'test tests::c ... FAILED',
+    'test tests::d ... ignored',
+    'test src/lib.rs - doc (line 3) ... ok',
+    '',
+    'test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s',
+    '',
+  ].join('\n');
+
+  it('keeps the program lines of a block, the FAILED and ignored lines and the running line', () => {
+    const out = filterFor('cargo test')?.apply(block) ?? '';
+    const lines = out.split('\n');
+
+    for (const line of [
+      'running 5 tests',
+      'checking license server ... ok',
+      'migrate users table ... ok',
+      '    Updating balance for account 42: -100',
+      '    Finished payment of 500 EUR',
+      'test tests::c ... FAILED',
+      'test tests::d ... ignored',
+    ]) {
+      expect(lines).toContain(line);
+    }
+    expect(out).not.toContain('test tests::a ... ok');
+    expect(out).not.toContain('test src/lib.rs - doc (line 3) ... ok');
+    expect(out).not.toContain('Compiling core');
+    expect(out).not.toContain('Finished `test`');
+    expect(out).not.toContain('Running unittests');
+  });
+
+  it('gives no filter to a command with --nocapture or --show-output', () => {
+    expect(filterFor('cargo test -- --nocapture')).toBeNull();
+    expect(filterFor('cargo test -- --show-output')).toBeNull();
+    expect(filterFor('cargo test -- --no-capture')).toBeNull();
+    expect(filterFor('cargo test -p core -- --nocapture --test-threads=1')).toBeNull();
+    expect(filterFor('cargo test')?.id).toBe('cargo');
+  });
+
+  it('passes the text unchanged when a block is not closed or a result line has no block', () => {
+    const broken = ['running 2 tests', 'test tests::a ... ok', '   Compiling b v1.0.0', ''].join('\n');
+    const orphan = ['test tests::a ... ok', 'test result: ok. 1 passed; 0 failed', ''].join('\n');
+
+    expect(filterFor('cargo test')?.apply(broken)).toBe(broken);
+    expect(filterFor('cargo test')?.apply(orphan)).toBe(orphan);
+  });
+
+  it('cuts a progress line only where the verb ends in column 12', () => {
+    const text = [
+      '  Compiling b v0.1.0',
+      '    Compiling c v0.1.0',
+      '   Compiling a v0.1.0',
+      '    Finished dev in 1.00s',
+      'warning: unused variable',
+      '',
+    ].join('\n');
+    const out = filterFor('cargo build')?.apply(text) ?? '';
+
+    expect(out).toContain('  Compiling b v0.1.0');
+    expect(out).toContain('    Compiling c v0.1.0');
+    expect(out).not.toContain('Compiling a');
+    expect(out).not.toContain('Finished dev');
+    expect(out).toContain('warning: unused variable');
+  });
+});
+
+describe('the error-line guard accepts a cargo progress or passed-test line whose name contains error', () => {
+  it('cuts the progress lines of a crate named thiserror and keeps the compiler error', () => {
+    const text = [
+      ...Array.from({ length: 300 }, (_, i) => `   Compiling thiserror-${i} v1.0.${i} (${'p'.repeat(60)})`),
+      'error[E0308]: mismatched types',
+      '  --> src/lib.rs:3:9',
+      '    Finished dev [unoptimized] target(s) in 3.00s',
+      '',
+    ].join('\n');
+    const out = runCommandFilter('cargo build', text);
+
+    expect(out?.id).toBe('cargo');
+    expect(out?.text).toContain('error[E0308]: mismatched types');
+    expect(out?.text).not.toContain('Compiling thiserror-');
+  });
+
+  it('cuts a passed test named read_errors inside a block, and keeps a failed test and its panic', () => {
+    const text = [
+      'running 401 tests',
+      ...Array.from({ length: 400 }, (_, i) => `test input::input_open_returns_initial_read_errors_${i} ... ok`),
+      'test tests::b ... FAILED',
+      'failures:',
+      '',
+      '---- tests::b stdout ----',
+      "thread 'tests::b' panicked at src/lib.rs:4:5:",
+      '',
+      'test result: FAILED. 400 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s',
+      '',
+    ].join('\n');
+    const out = runCommandFilter('cargo test', text);
+
+    expect(out?.id).toBe('cargo');
+    expect(out?.text).not.toContain('read_errors_0 ... ok');
+    expect(out?.text).toContain('test tests::b ... FAILED');
+    expect(out?.text).toContain("thread 'tests::b' panicked");
+  });
+
+  it('keeps the four program lines of a cut block, and gives a --no-capture or --nocapture run no cut', () => {
+    const program = ['checking license server ... ok', 'migrate users table ... ok', '    Updating balance for account 42: -100', '    Finished payment of 500 EUR'];
+    const text = ['running 400 tests', ...Array.from({ length: 400 }, (_, i) => `test tests::${'x'.repeat(40)}_${i} ... ok`), ...program, 'test result: ok. 400 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s', ''].join('\n');
+
+    expect(runCommandFilter('cargo test', text)?.text.split('\n')).toEqual(expect.arrayContaining(program));
+    expect(runCommandFilter('cargo test -- --no-capture', text)).toBeNull();
+    expect(runCommandFilter('cargo test -- --nocapture', text)).toBeNull();
+  });
+});
+
+describe('the default set, the refusals and the leading cd', () => {
+  it.each([
+    'git show HEAD:docs/guide.md',
+    'git show --word-diff HEAD',
+    'git status --porcelain',
+    'git status -sb',
+    'git log --format=%H -3',
+    'git log --pretty=oneline',
+  ])('gives no filter to %s', (command) => {
+    expect(filterFor(command)).toBeNull();
+  });
+
+  it('takes a leading cd and a trailing 2>&1 off before the choice', () => {
+    expect(filterFor('cd /repo && npx vitest run 2>&1')?.id).toBe('js-test');
+    expect(filterFor('cd /repo && git status | tail -3')).toBeNull();
+  });
+
+  it('runs only the default set when defaultOnly is set', () => {
+    const vitest = `${Array.from({ length: 400 }, (_, i) => `✓ src/m-${i}.test.ts (3 tests) ${'x'.repeat(60)}`).join('\n')}\n      Tests  1200 passed (1200)\n`;
+    expect(runCommandFilter('npx vitest run', vitest, { defaultOnly: true })).toBeNull();
+    expect(runCommandFilter('npx vitest run', vitest)?.id).toBe('js-test');
+    const go = `${Array.from({ length: 400 }, (_, i) => `--- PASS: TestCase${i} (0.00s) ${'x'.repeat(60)}`).join('\n')}\nFAIL\texample/pkg\t0.1s\n`;
+    expect(runCommandFilter('go test ./...', go, { defaultOnly: true })?.id).toBe('go-test');
+  });
+
+  it('leaves a cargo run out of the default set, and cuts it when defaultOnly is not set', () => {
+    const cargo = ['running 400 tests', ...Array.from({ length: 400 }, (_, i) => `test tests::${'x'.repeat(40)}_${i} ... ok`), 'test result: ok. 400 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s', ''].join('\n');
+    expect(runCommandFilter('cargo test', cargo, { defaultOnly: true })).toBeNull();
+    expect(runCommandFilter('cargo test', cargo)?.id).toBe('cargo');
+  });
+
+  it('keeps the program output that follows a header line', () => {
+    const text = ['=== RUN   TestA', 'shard_test.go:31: retrying', '--- PASS: TestA (0.00s)', ''].join('\n');
+    expect(filterFor('go test -v ./...').apply(text)).toBe('=== RUN   TestA\nshard_test.go:31: retrying\n');
   });
 });
 

@@ -51,20 +51,20 @@ describe('the masking literals', () => {
   });
 
   it('masks the union of a stored value and a credential pattern on the original text', async () => {
-    const { maskStoredSecretsWith } = await import('../../../scripts/lib/secret-literals.mjs');
+    const { maskStoredSecretsWith } = await import('../../../scripts/lib/secret-mask.mjs');
     const { maskHighConfidenceSecrets } = await import('../../../scripts/lib/jev-mask.mjs');
     expect(maskStoredSecretsWith('curl --password=private-alphabetic-value', ['pass'], maskHighConfidenceSecrets)).toBe('curl --[REDACTED]word=***');
   });
 
   it('labels a stored value that covers a whole credential span with its own replacement', async () => {
-    const { maskStoredSecretsWith } = await import('../../../scripts/lib/secret-literals.mjs');
+    const { maskStoredSecretsWith } = await import('../../../scripts/lib/secret-mask.mjs');
     const { maskHighConfidenceSecrets } = await import('../../../scripts/lib/jev-mask.mjs');
     const address = 'postgres://app:pa55word@db.example.test/main';
     expect(maskStoredSecretsWith(`connect ${address} ok`, [address], maskHighConfidenceSecrets)).toBe('connect [REDACTED] ok');
   });
 
   it('widens a stored part that overlaps the password to the marker and leaves no part of the password', async () => {
-    const { maskStoredSecretsWith } = await import('../../../scripts/lib/secret-literals.mjs');
+    const { maskStoredSecretsWith } = await import('../../../scripts/lib/secret-mask.mjs');
     const { maskHighConfidenceSecrets } = await import('../../../scripts/lib/jev-mask.mjs');
     const out = maskStoredSecretsWith('connect postgres://app:pa55word@db.example.test/main ok', ['app:pa55'], maskHighConfidenceSecrets);
     expect(out).toBe('connect postgres://***@db.example.test/main ok');
@@ -177,7 +177,7 @@ describe('PostToolUse with secrets stored', () => {
         CLAUDE_PLUGIN_ROOT: '',
         DISABLE_OMC: '',
         OMC_SKIP_HOOKS: '',
-        OMC_REDACT_TOOL_OUTPUT: '',
+        OMC_REDACT_TOOL_OUTPUT: '0',
         OMC_ENABLE_TOOLS: enable ? 'secrets' : '',
         ...extraEnv,
       },
@@ -194,6 +194,13 @@ describe('PostToolUse with secrets stored', () => {
     expect(replaced.stderr).toBe('warning kept');
     expect(replaced.interrupted).toBe(false);
     expect(replaced.isImage).toBe(false);
+    expect(JSON.stringify(out)).not.toContain(VALUE);
+  });
+
+  it('replaces the stored value in stdout while OMC_REDACT_TOOL_OUTPUT is empty', () => {
+    const out = postHook({ stdout: `secret=${VALUE}`, stderr: '', interrupted: false, isImage: false }, true, {}, { OMC_REDACT_TOOL_OUTPUT: '' });
+    const replaced = (out.hookSpecificOutput as { updatedToolOutput: { stdout: string } }).updatedToolOutput;
+    expect(replaced.stdout).toBe('secret=[REDACTED]');
     expect(JSON.stringify(out)).not.toContain(VALUE);
   });
 

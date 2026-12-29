@@ -3,7 +3,7 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryExportCommand, memoryImportCommand, memorySyncCommand } from '../../../cli/commands/memory-bundle.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
@@ -11,6 +11,22 @@ import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { deletePage, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot, getWorktreeNotepadPath } from '../../../lib/worktree-paths.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
+
+/** The one file whose write fails with a permission error while it is set. A mock, not file modes, so the failure also happens for root. */
+const blockedWrite = vi.hoisted(() => ({ path: '' }));
+
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      if (blockedWrite.path !== '' && resolve(String(args[0])) === blockedWrite.path) {
+        throw Object.assign(new Error(`EACCES: permission denied, open '${String(args[0])}'`), { code: 'EACCES' });
+      }
+      return actual.atomicWriteFileSync(...args);
+    },
+  };
+});
 
 /** The skill files of a project under its two skill folders, as paths from the project root. */
 function skillFiles(project: string): string[] {
@@ -574,6 +590,63 @@ describe('omc memory sync', () => {
     expect(statSync(imported).mtime.toISOString()).toBe(updated.toISOString());
     expect(readFileSync(getWorktreeNotepadPath(b), 'utf8')).toBe('notes v1\n');
     expect(statSync(getWorktreeNotepadPath(b)).mtime.toISOString()).toBe(updated.toISOString());
+  });
+
+  it('pulls a skill again after its write failed: the device keeps its version, and the next pull writes the new one', async () => {
+    const a = tempDir('omc-sync-retry-a-');
+    const b = tempDir('omc-sync-retry-b-');
+    setDeviceId(a, 'a-device');
+    setDeviceId(b, 'b-device');
+    const source = join(a, '.omc', 'skills', 'deploy', 'SKILL.md');
+    const skill = join(b, '.omc', 'skills', 'deploy', 'SKILL.md');
+    writeText(source, '# deploy v1\n');
+    utimesSync(source, new Date('2026-12-01T10:00:00.000Z'), new Date('2026-12-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(readFileSync(skill, 'utf8')).toBe('# deploy v1\n');
+
+    writeText(source, '# deploy v2\n');
+    utimesSync(source, new Date('2026-12-02T10:00:00.000Z'), new Date('2026-12-02T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    blockedWrite.path = resolve(skill);
+    try {
+      logged.length = 0;
+      errored.length = 0;
+      expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+      expect(logged.concat(errored).join('\n')).toContain('was not imported');
+    } finally {
+      blockedWrite.path = '';
+    }
+    expect(readFileSync(skill, 'utf8')).toBe('# deploy v1\n');
+
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(readFileSync(skill, 'utf8')).toBe('# deploy v2\n');
+  });
+
+  it('takes the incoming skill on the next pull when the first write of it failed over a local skill that was never synced', async () => {
+    const a = tempDir('omc-sync-retry-new-a-');
+    const b = tempDir('omc-sync-retry-new-b-');
+    setDeviceId(a, 'a-device');
+    setDeviceId(b, 'b-device');
+    const source = join(a, '.omc', 'skills', 'deploy', 'SKILL.md');
+    const skill = join(b, '.omc', 'skills', 'deploy', 'SKILL.md');
+    writeText(source, '# deploy v2\n');
+    utimesSync(source, new Date('2026-12-02T10:00:00.000Z'), new Date('2026-12-02T10:00:00.000Z'));
+    writeText(skill, '# deploy local\n');
+    utimesSync(skill, new Date('2026-11-01T10:00:00.000Z'), new Date('2026-11-01T10:00:00.000Z'));
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+
+    blockedWrite.path = resolve(skill);
+    try {
+      expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    } finally {
+      blockedWrite.path = '';
+    }
+    expect(readFileSync(skill, 'utf8')).toBe('# deploy local\n');
+
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
+    expect(readFileSync(skill, 'utf8')).toBe('# deploy v2\n');
   });
 
   it.skipIf(process.platform === 'win32')('skips a skill whose folder is a symbolic link on this device, keeps the incoming text once as a conflict copy, and imports the rest', async () => {

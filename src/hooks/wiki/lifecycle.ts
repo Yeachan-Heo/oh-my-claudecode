@@ -35,6 +35,7 @@ import {
   getWikiDir,
   isActivePage,
   isPageFilename,
+  pageFileExists,
   parseFrontmatter,
   readAllPages,
   readPage,
@@ -49,9 +50,9 @@ import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiPage } from './types.j
 export const RECEIPTS_DIR = '.receipts';
 const ARCHIVE_DIR = 'archive';
 /** Most pages one supersede operation may replace. */
+export const MAX_SUPERSEDED_PAGES = 25;
 /** The frontmatter fields that hold the lifecycle state of a page. */
 export const STATE_KEYS = ['lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const;
-export const MAX_SUPERSEDED_PAGES = 25;
 /** The shape of a request id; a receipt is stored under it. */
 export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -294,6 +295,8 @@ function correct(
   requireRevision(original, request.expectedRevision);
   if (filename === original.filename) throw new Error('the replacement needs another title than the page it replaces');
   if (existing) throw new Error(`a page already exists: ${filename}`);
+  // A page file whose frontmatter does not parse reads as null: replacing it would overwrite the user's text.
+  if (pageFileExists(root, filename)) throw new Error(`a page already exists but cannot be read: ${filename}`);
 
   const now = nowIso();
   const relations = (original.frontmatter.relations ?? []).filter(relation => content.includes(relation.evidence));

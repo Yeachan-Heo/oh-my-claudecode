@@ -26,8 +26,11 @@ export interface MobileDoctorOptions {
  * resolve, because npx then cannot start the server. go-ios is needed only for real iOS devices.
  */
 export declare function runMobileDoctor(options: MobileDoctorOptions, runner?: IntakeRunner, host?: NodeJS.Platform): number;
-/** Adds the server to the scope; an existing entry is replaced only with --force. Returns the exit code. */
-export declare function runMobileEnable(options: MobileEnableOptions): Promise<number>;
+/**
+ * Adds the server to the scope; an existing entry is replaced only with --force. Refuses, and writes nothing, when the host
+ * lacks the tool the server needs. Returns the exit code.
+ */
+export declare function runMobileEnable(options: MobileEnableOptions, host?: NodeJS.Platform): Promise<number>;
 /** Removes only the mobile entry from the scope; nothing to remove is not an error. Returns the exit code. */
 export declare function runMobileDisable(options: MobileDisableOptions): Promise<number>;
 export declare function mobileCommand(): Command;

@@ -61,6 +61,6 @@ export declare function runChannelSources(options: {
     transport: RunChannelServerOptions['transport'];
     allowedSenders: ReadonlySet<string>;
     processRef?: RunChannelServerOptions['processRef'];
-    /** Registers extra tools on the server before it connects. */
+    /** Runs once on the new server, before it connects: the place to register extra tools. */
     configure?: (server: Server) => void;
 }): Promise<string>;

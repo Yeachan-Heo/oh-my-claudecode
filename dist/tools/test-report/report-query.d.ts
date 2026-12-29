@@ -16,13 +16,13 @@ export declare const querySchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
 }, "strict", z.ZodTypeAny, {
     kind: "list";
     limit: number;
-    collection: "assertions" | "failures" | "file-errors";
     offset: number;
+    collection: "failures" | "assertions" | "file-errors";
     status?: "pending" | "disabled" | "failed" | "skipped" | "passed" | "todo" | undefined;
     text?: string | undefined;
 }, {
     kind: "list";
-    collection: "assertions" | "failures" | "file-errors";
+    collection: "failures" | "assertions" | "file-errors";
     status?: "pending" | "disabled" | "failed" | "skipped" | "passed" | "todo" | undefined;
     text?: string | undefined;
     limit?: number | undefined;

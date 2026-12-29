@@ -155,7 +155,7 @@ describe('tool pruning: one project key, the rules in the session directory', ()
 });
 
 function withTempDir(fn) {
-  const dir = mkdtempSync(join(tmpdir(), 'toolprune-test-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'toolprune-test-')));
   try {
     return fn(dir);
   } finally {
@@ -883,6 +883,13 @@ describe('applyTools and restoreTools', () => {
       writeSettings(repo, ['WebFetch', LSP_RENAME]);
       expect(restoreTools([repo])).toEqual({ ok: true, removed: [], unrecorded: [LSP_RENAME], legacy: [] });
       expect(readDeny(repo)).toEqual(['WebFetch', LSP_RENAME]);
+    });
+  });
+
+  it('restore names a rule that the settings list twice once', () => {
+    withTempDir((repo) => {
+      writeSettings(repo, ['NotebookEdit', 'NotebookEdit']);
+      expect(restoreTools([repo])).toEqual({ ok: true, removed: [], unrecorded: ['NotebookEdit'], legacy: [] });
     });
   });
 

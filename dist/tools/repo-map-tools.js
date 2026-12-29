@@ -54,7 +54,7 @@ function writeCache(path, files) {
  */
 function selectSourceFiles(root, priority, limit) {
     // One walk for every language: the limit counts each entry once, so the languages share it.
-    const listed = getFilesForLanguages(root, SYMBOL_LANGUAGES, Number.POSITIVE_INFINITY, limit);
+    const listed = getFilesForLanguages(root, SYMBOL_LANGUAGES, limit);
     const perLanguage = SYMBOL_LANGUAGES.map((lang) => (listed.get(lang) ?? []).sort());
     const available = perLanguage.reduce((total, files) => total + files.length, 0);
     const selected = new Set();

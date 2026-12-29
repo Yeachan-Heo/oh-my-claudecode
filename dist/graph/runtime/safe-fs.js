@@ -2,6 +2,7 @@ import { randomBytes } from "crypto";
 import { closeSync, constants as fsConstants, fstatSync, fsyncSync, openSync, readFileSync, writeSync, } from "fs";
 import { isAbsolute, join, normalize, win32 } from "path";
 import { directoryOperations, containedFdPath, containedFsPlatformSupported } from "./contained-fd.js";
+import { containedFsRepairCommand } from "./native-contained-fs.js";
 import { openOrCreateDirectoryAt, openExistingDirectoryAt } from "./run-dir.js";
 const NO_FOLLOW = process.platform === "win32" ? 0 : fsConstants.O_NOFOLLOW;
 const UNSAFE_CONTROL = /[\u0000-\u001f\u007f]/;
@@ -9,7 +10,7 @@ const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|clock\$|com[1-9¹²³]|lpt[1-9�
 /** Fail closed before acquiring any run-scoped locks on unsupported platforms. */
 export function assertContainedFsSupported(platform = process.platform) {
     if (!containedFsPlatformSupported(platform)) {
-        throw new Error(`contained directory-FD traversal is unavailable on ${platform}; refusing pathname fallback`);
+        throw new Error(`contained directory-FD traversal is unavailable on ${platform}; refusing pathname fallback${platform === "darwin" ? `. Repair the addon with ${containedFsRepairCommand()}` : ""}`);
     }
 }
 /**

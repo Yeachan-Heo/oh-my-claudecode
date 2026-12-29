@@ -340,7 +340,7 @@ describe.skipIf(process.platform === "win32")("speechText with OMC_VOICE_REWRITE
   let fakeBin: string;
   let savedPath: string | undefined;
 
-  // A stand-in `claude` on PATH: records argv, stdin and DISABLE_OMC, then prints `reply`.
+  // A stand-in `claude` on PATH: records argv, stdin, DISABLE_OMC and CLAUDE_CODE_DISABLE_CLAUDE_MDS, then prints `reply`.
   function installFakeClaude(body: string): void {
     writeFileSync(
       join(fakeBin, "claude"),
@@ -348,6 +348,7 @@ describe.skipIf(process.platform === "win32")("speechText with OMC_VOICE_REWRITE
         `for a in "$@"; do printf '%s\\0' "$a"; done > '${join(dir, "argv")}'\n` +
         `cat > '${join(dir, "stdin")}'\n` +
         `printf '%s' "$DISABLE_OMC" > '${join(dir, "disable")}'\n` +
+        `printf '%s' "$CLAUDE_CODE_DISABLE_CLAUDE_MDS" > '${join(dir, "disable-mds")}'\n` +
         `while [ "$#" -gt 0 ]; do\n` +
         `  if [ "$1" = "--system-prompt-file" ] && [ "$#" -ge 2 ]; then cp "$2" '${join(dir, "prompt")}'; fi\n` +
         `  shift\n` +
@@ -372,7 +373,7 @@ describe.skipIf(process.platform === "win32")("speechText with OMC_VOICE_REWRITE
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("uses the model reply and calls claude -p with the rewrite prompt and DISABLE_OMC=1", async () => {
+  it("uses the model reply and calls claude -p with the rewrite prompt, DISABLE_OMC=1 and CLAUDE_CODE_DISABLE_CLAUDE_MDS=1", async () => {
     installFakeClaude("printf 'Spoken reply.\\n'");
     const out = await speechText("Changed `src/a/b/c.ts`.", "en", { env: modelEnv() });
     expect(out).toBe("Spoken reply.");
@@ -400,6 +401,7 @@ describe.skipIf(process.platform === "win32")("speechText with OMC_VOICE_REWRITE
     expect(readFileSync(join(dir, "prompt"), "utf8")).toBe(SPEECH_REWRITE_PROMPT);
     expect(readFileSync(join(dir, "stdin"), "utf8")).toBe("Changed `src/a/b/c.ts`.");
     expect(readFileSync(join(dir, "disable"), "utf8")).toBe("1");
+    expect(readFileSync(join(dir, "disable-mds"), "utf8")).toBe("1");
   });
 
   it("falls back to the deterministic text when claude exits non-zero", async () => {

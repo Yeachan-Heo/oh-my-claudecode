@@ -4,8 +4,8 @@ import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { ChannelGate } from './channel-gate.js';
 import { acquireLease, isRefusedRename, LEASE_REFRESH_MS, processLeaseOwner, refreshLease, releaseLease, } from './channel-lease.js';
 import { PendingChannelStore, channelAckTool } from './channel-pending.js';
-import { rememberEmittedChat } from '../notifications/channel-actions.js';
 import { createChannelServer, pollChannelInbox, registerChannelTool, runChannelServer, sendChannelEvent, } from './channel-server.js';
+import { rememberEmittedChat } from '../notifications/channel-actions.js';
 import { channelSourceNames, getChannelSource, registerChannelSource, } from './channel-sources.js';
 export function planChannelSources(names, options) {
     const owner = options.owner ?? processLeaseOwner;
@@ -20,7 +20,7 @@ export function planChannelSources(names, options) {
             continue;
         }
         if (source.singleton) {
-            const path = join(options.omcRoot, 'state', 'channel', `${name}.lease`);
+            const path = join(source.stateDir?.() ?? join(options.omcRoot, 'state', 'channel'), `${name}.lease`);
             if (!acquireLease(path, owner)) {
                 heldElsewhere.push(name);
                 continue;
@@ -42,7 +42,7 @@ export function planChannelSourcesFromEnv(env, options) {
 export function sourceInstructions(plan) {
     const lines = plan.heldElsewhere.map((name) => `Source "${name}" runs in another session and is not started here.`);
     if (plan.started.some((source) => source.durable)) {
-        lines.push('After you handle a channel event that has an event_id in its meta, call channel_ack with that event_id.');
+        lines.push('After you handle a channel event that has an event_id in its meta, call channel_ack with that event_id. When the meta has parts, call channel_ack only after all parts of the event have arrived.');
     }
     return lines;
 }
@@ -65,7 +65,7 @@ export function startChannelSources(server, plan, options) {
         const controller = new AbortController();
         controllers.set(source.name, controller);
         const store = source.durable
-            ? new PendingChannelStore(join(plan.omcRoot, 'state', 'channel', source.name))
+            ? new PendingChannelStore(source.stateDir?.() ?? join(plan.omcRoot, 'state', 'channel', source.name))
             : undefined;
         if (store)
             stores.push(store);
@@ -87,37 +87,45 @@ export function startChannelSources(server, plan, options) {
                     return true;
                 }
                 // The event is stored before it is sent, so a crash after the send does not lose it. The id starts with the source
-                // name, so two sources that use the same id do not share an entry.
+                // name, so two sources that use the same id do not share an entry. A repeated id goes out again only when its earlier
+                // send failed; a failed send rejects, so the caller can answer with a failure and the sender tries again.
                 const eventId = `${source.name}:${event.eventId ?? randomUUID()}`;
-                // A repeated id is already pending, so it was sent in this session or redelivered at its start: it is not sent again.
-                if (!store.append({ eventId, content: event.content, meta, reply: event.reply }))
-                    return true;
-                await sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } });
+                await store.deliver({ eventId, content: event.content, meta, reply: event.reply }, () => sendChannelEvent(server, { source: source.name, content: event.content, meta: { ...meta, event_id: eventId } }));
                 return true;
             },
+            admits: (sender) => gate.admit(source.name, source.trusted, sender),
             registerTool: (tool) => registerChannelTool(server, tool),
         };
         running.push(Promise.resolve()
             .then(async () => {
             // Unacknowledged events from earlier runs go out before this run's events.
-            for (const row of store?.takeForRedelivery() ?? []) {
-                try {
-                    // The gate admitted this event before it was stored, so its chat can be replied to again.
-                    if (row.meta.chat_id !== undefined) {
-                        const chatId = String(row.meta.chat_id);
-                        rememberEmittedChat(source.name, chatId);
-                        if (row.reply !== undefined)
-                            source.restoreReply?.(chatId, row.reply);
+            if (store) {
+                for (const row of store.takeForRedelivery()) {
+                    try {
+                        // The redelivered event keeps its reply chat, so a reply to it is allowed as it was before the restart.
+                        if (row.meta.chat_id !== undefined) {
+                            const chatId = String(row.meta.chat_id);
+                            rememberEmittedChat(source.name, chatId);
+                            if (row.reply !== undefined) {
+                                // A reply that cannot be restored does not stop the redelivery: the event is still sent.
+                                try {
+                                    source.restoreReply?.(chatId, row.reply);
+                                }
+                                catch (error) {
+                                    console.error(`[omc-channel] restoring the reply of ${row.eventId} failed: ${error instanceof Error ? error.message : String(error)}`);
+                                }
+                            }
+                        }
+                        await store.deliver({ eventId: row.eventId, content: row.content, meta: row.meta, reply: row.reply }, () => sendChannelEvent(server, {
+                            source: source.name,
+                            content: row.content,
+                            meta: { ...row.meta, event_id: row.eventId, redelivery: String(row.redeliveries) },
+                        }));
                     }
-                    await sendChannelEvent(server, {
-                        source: source.name,
-                        content: row.content,
-                        meta: { ...row.meta, event_id: row.eventId, redelivery: String(row.redeliveries) },
-                    });
-                }
-                catch (error) {
-                    // The row stays pending, so the next start sends it again; the other rows and the source still run.
-                    console.error(`[omc-channel] redelivery of ${row.eventId} failed: ${error instanceof Error ? error.message : String(error)}`);
+                    catch (error) {
+                        // The row stays pending, so the next send of its id or the next start sends it; the other rows and the source still run.
+                        console.error(`[omc-channel] redelivery of ${row.eventId} failed: ${error instanceof Error ? error.message : String(error)}`);
+                    }
                 }
             }
             await source.factory(ctx);

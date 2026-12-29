@@ -8,7 +8,8 @@ import { judgeWrite } from '../verdict.js';
 import { addBlacklistEntry } from '../blacklist.js';
 import { markConflict } from '../items.js';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
-import { projectMemoryAddDirectiveTool, projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
+import { projectMemoryAddDirectiveTool } from '../../../tools/memory-tools.js';
+import { addProjectNote } from '../../../tools/__tests__/memory-note-fixture.js';
 import { memoryBlacklistTool, memoryConflictsTool } from '../../../tools/memory-guard-tools.js';
 import { resolveProjectMemoryRoot } from '../../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
@@ -165,10 +166,10 @@ describe('newest_wins through the write tools', () => {
   /** Writes come a few milliseconds apart, so item ids (timestamps) differ. */
   const tick = () => new Promise(done => setTimeout(done, 5));
 
-  it('project_memory_add_note removes the older note of a conflicting pair', async () => {
-    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: THURSDAY, workingDirectory: root });
+  it('a manual note removes the older note of a conflicting pair', async () => {
+    await addProjectNote(root, 'deploy', THURSDAY);
     await tick();
-    await projectMemoryAddNoteTool.handler({ category: 'deploy', content: FRIDAY, workingDirectory: root });
+    await addProjectNote(root, 'deploy', FRIDAY);
 
     expect(saved().customNotes.map((item: { content: string }) => item.content)).toEqual([FRIDAY]);
   });
@@ -182,7 +183,7 @@ describe('newest_wins through the write tools', () => {
   });
 
   it('wiki_add removes the conflicting note of project memory and keeps the new page', async () => {
-    await projectMemoryAddNoteTool.handler({ category: 'reference', content: THURSDAY, workingDirectory: root });
+    await addProjectNote(root, 'reference', THURSDAY);
     const result = await wikiAddTool.handler({ title: 'Deploy plan', content: FRIDAY, workingDirectory: root });
 
     expect(result.isError).toBeUndefined();

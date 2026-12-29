@@ -22,6 +22,8 @@ export interface UnifiedMcpRegistrySyncResult {
     unreadablePaths: string[];
     /** Registry names that Codex keeps from its own manual `[mcp_servers.<name>]` table, so they are not synced there. */
     codexSkippedNames: string[];
+    /** One sentence, present only when a server changed on both sides and the registry version was kept. */
+    claudeConflictNotice?: string;
 }
 export interface UnifiedMcpRegistryStatus {
     registryPath: string;
@@ -92,7 +94,7 @@ export interface ParsedCodexMcpRegistry {
     unsupportedNames: Set<string>;
 }
 export declare function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpRegistry;
-export declare function syncUnifiedMcpRegistryTargets(settings: Record<string, unknown>): {
+export declare function syncUnifiedMcpRegistryTargets(settings: Record<string, unknown>, explicitNames?: readonly string[]): {
     settings: Record<string, unknown>;
     result: UnifiedMcpRegistrySyncResult;
 };

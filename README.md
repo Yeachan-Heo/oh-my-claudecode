@@ -102,6 +102,7 @@ OMC exposes two different surfaces:
 | Pre-flight danger scan                         | `omc lookout scan --brief "..." [--json] [--strict]` | —                                                                | Advisory only: scans the task briefing and workspace before an unattended run and reports danger findings (findings/severity contract). Exit codes: 0 for successful non-strict scans (and strict scans without high-risk signals), 1 `--strict` with high-risk signals, 2 usage/scan error. |
 | Autopilot / Ralph / Execute / Deep Interview   | —                                             | `/autopilot ...`, `/ralph ...`, `/execute ...`, `/deep-interview ...`   | These are in-session skills. There is no `omc autopilot` / `omc ralph` / `omc execute` CLI subcommand in this repo.                  |
 | Autoresearch                                   | `omc autoresearch` (**hard-deprecated shim**) | `/deep-interview --autoresearch ...` + `/oh-my-claudecode:autoresearch` | Setup stays in deep-interview; execution now belongs to the stateful skill.                                                          |
+| Mobile app QA (Android, iOS simulators)        | `OMC_MOBILE=1 omc mobile enable`              | `/mobile-qa ...`                                                        | Tests Android and iOS apps through the mobile MCP server; emulators or simulators by default, a physical phone only with separate consent. |
 
 ### VS Code, Agent SDK, and automation scope
 
@@ -467,7 +468,7 @@ export OMC_JEV_TIMEOUT_MS="2000"               # Per-call timeout (default: 2000
 - `active`: Jev's answer overrides the heuristic; adds latency (bounded by `OMC_JEV_TIMEOUT_MS`)
 - `off`: No Jev queries sent (zero egress)
 
-Jev decides skill triggering, model routing, loop continuation, context pruning, task sizing, and completion verdicts. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without `OMC_JEV` or `OMC_JEV_PROFILE`, nothing is sent to the API, even with a key. See **[Jev Judgment Points](docs/JEV.md#jev-judgment-points)** in JEV.md for the full configuration reference and point registry.
+Jev decides model routing, loop continuation, and context pruning. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without `OMC_JEV` or `OMC_JEV_PROFILE`, nothing is sent to the API, even with a key. See **[Jev Judgment Points](docs/JEV.md#jev-judgment-points)** in JEV.md for the full configuration reference and point registry.
 
 ### Notification Tags (Telegram/Discord/Slack)
 
@@ -545,7 +546,7 @@ Forward Claude Code session events to an [OpenClaw](https://openclaw.ai/) gatewa
 | `pre-tool-use`      | Before an allowed tool call, not `AskUserQuestion` (high frequency) | `{{toolName}}`, `{{sessionId}}`                       |
 | `post-tool-use`     | After a tool call, not `AskUserQuestion` (high frequency) | `{{toolName}}`, `{{sessionId}}`                       |
 
-The plugin's script hooks (`scripts/*.mjs`) and `src/hooks/bridge.ts` send these six events when `OMC_OPENCLAW=1`. `session-end` is not sent to OpenClaw. `session-start` wakes the gate only inside a git workspace; outside one it sends nothing.
+The plugin's script hooks (`scripts/*.mjs`), the standalone hooks that `omc setup` installs from `templates/hooks`, and `src/hooks/bridge.ts` send these six events when `OMC_OPENCLAW=1`. `session-end` is not one of the six. Only the plugin's SessionEnd worker (`src/hooks/session-end/worker.ts`) sends it, when `OMC_OPENCLAW=1`; the standalone hooks from `omc setup` do not. `session-start` wakes the gate only inside a git workspace; outside one it sends nothing. `DISABLE_OMC=1` and an `OMC_SKIP_HOOKS` entry named after the event stop the wake.
 
 **Reply channel environment variables:**
 
@@ -637,10 +638,10 @@ Top personal non-fork, non-archived repos from all-time OMC contributors (100+ G
 - [@junhoyeo](https://github.com/junhoyeo) — [tokscale](https://github.com/junhoyeo/tokscale) (⭐ 6.1k)
 - [@psmux](https://github.com/psmux) — [psmux](https://github.com/psmux/psmux) (⭐ 4k)
 - [@HaD0Yun](https://github.com/HaD0Yun) — [CozyClay](https://github.com/HaD0Yun/CozyClay) (⭐ 1.8k)
-- [@MeroZemory](https://github.com/MeroZemory) — [ida-multi-mcp](https://github.com/MeroZemory/ida-multi-mcp) (⭐ 482)
+- [@MeroZemory](https://github.com/MeroZemory) — [ida-multi-mcp](https://github.com/MeroZemory/ida-multi-mcp) (⭐ 481)
 - [@GeiserX](https://github.com/GeiserX) — [awesome-spain](https://github.com/GeiserX/awesome-spain) (⭐ 379)
-- [@changeroa](https://github.com/changeroa) — [StyleGallery](https://github.com/changeroa/StyleGallery) (⭐ 314)
-- [@xqnode](https://github.com/xqnode) — [codex-zh-CN](https://github.com/xqnode/codex-zh-CN) (⭐ 308)
+- [@changeroa](https://github.com/changeroa) — [StyleGallery](https://github.com/changeroa/StyleGallery) (⭐ 315)
+- [@xqnode](https://github.com/xqnode) — [codex-zh-CN](https://github.com/xqnode/codex-zh-CN) (⭐ 310)
 - [@BowTiedSwan](https://github.com/BowTiedSwan) — [buildflow](https://github.com/BowTiedSwan/buildflow) (⭐ 297)
 - [@J-Pster](https://github.com/J-Pster) — [Psters_AI_Workflow](https://github.com/J-Pster/Psters_AI_Workflow) (⭐ 286)
 - [@alohays](https://github.com/alohays) — [awesome-visual-representation-learning-with-transformers](https://github.com/alohays/awesome-visual-representation-learning-with-transformers) (⭐ 272)

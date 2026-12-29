@@ -75,11 +75,13 @@ describe('Sentinel Health Analyzer (issue #1155)', () => {
   it('readiness passes healthy signal', () => {
     const logPath = join(tempDir, 'sentinel_stop.jsonl');
     const rows: Record<string, unknown>[] = [];
-    for (let i = 0; i < 8; i++) {
+    // The last row is a PASS: a FAIL as the latest run blocks readiness.
+    for (let i = 0; i < 7; i++) {
       rows.push({ verdict: 'PASS', reason: `ok-${i}`, runtime: { timed_out: false } });
     }
     rows.push({ verdict: 'WARN', reason: 'low-confidence', runtime: { timed_out: false } });
     rows.push({ verdict: 'FAIL', reason: 'policy-block', runtime: { timed_out: false } });
+    rows.push({ verdict: 'PASS', reason: 'ok-7', runtime: { timed_out: false } });
     writeJsonl(logPath, rows);
 
     const policy = defaultReadinessPolicy();
@@ -145,5 +147,62 @@ describe('Sentinel Health Analyzer (issue #1155)', () => {
     const stats = analyzeLog(logPath);
     expect(stats.reason_coverage_count).toBe(3);
     expect(stats.total_runs).toBe(4);
+  });
+
+  it('a FAIL as the latest run blocks readiness even when the rates pass', () => {
+    const logPath = join(tempDir, 'last-fail.jsonl');
+    const rows: Record<string, unknown>[] = [];
+    for (let i = 0; i < 7; i++) rows.push({ verdict: 'PASS', reason: `ok-${i}` });
+    rows.push({ verdict: 'WARN', reason: 'low-confidence' });
+    rows.push({ verdict: 'FAIL', reason: 'policy-block' });
+    writeJsonl(logPath, rows);
+
+    const stats = analyzeLog(logPath);
+    const [ready, blockers] = isUpstreamReady(stats, defaultReadinessPolicy());
+
+    expect(stats.last_verdict).toBe('FAIL');
+    expect(ready).toBe(false);
+    expect(blockers).toEqual(['latest run is FAIL']);
+  });
+
+  it('an older FAIL followed by a PASS does not block readiness', () => {
+    const logPath = join(tempDir, 'fail-then-pass.jsonl');
+    const rows: Record<string, unknown>[] = [];
+    for (let i = 0; i < 7; i++) rows.push({ verdict: 'PASS', reason: `ok-${i}` });
+    rows.push({ verdict: 'WARN', reason: 'low-confidence' });
+    rows.push({ verdict: 'FAIL', reason: 'policy-block' });
+    rows.push({ verdict: 'PASS', reason: 'ok-last' });
+    writeJsonl(logPath, rows);
+
+    const stats = analyzeLog(logPath);
+    const [ready, blockers] = isUpstreamReady(stats, defaultReadinessPolicy());
+
+    expect(stats.last_verdict).toBe('PASS');
+    expect(ready).toBe(true);
+    expect(blockers).toEqual([]);
+  });
+
+  it('a malformed line after the last FAIL changes neither the stats nor the readiness', () => {
+    const rows: Record<string, unknown>[] = [];
+    for (let i = 0; i < 7; i++) rows.push({ verdict: 'PASS', reason: `ok-${i}` });
+    rows.push({ verdict: 'WARN', reason: 'low-confidence' });
+    rows.push({ verdict: 'FAIL', reason: 'policy-block' });
+    const body = rows.map(r => JSON.stringify(r)).join('\n') + '\n';
+    const cleanPath = join(tempDir, 'clean.jsonl');
+    const corruptPath = join(tempDir, 'corrupt.jsonl');
+    writeFileSync(cleanPath, body, 'utf-8');
+    writeFileSync(corruptPath, `${body}{"verdict":"PASS"\n`, 'utf-8');
+
+    expect(analyzeLog(corruptPath)).toEqual(analyzeLog(cleanPath));
+    const [ready, blockers] = isUpstreamReady(analyzeLog(corruptPath), defaultReadinessPolicy());
+    expect(ready).toBe(false);
+    expect(blockers).toEqual(['latest run is FAIL']);
+  });
+
+  it('an empty log sets no latest verdict', () => {
+    const logPath = join(tempDir, 'empty.jsonl');
+    writeFileSync(logPath, '', 'utf-8');
+
+    expect(analyzeLog(logPath).last_verdict).toBeUndefined();
   });
 });

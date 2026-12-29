@@ -4,6 +4,7 @@ vi.mock('child_process', async (importOriginal) => ({
   ...(await importOriginal<typeof import('child_process')>()),
   execSync: vi.fn(),
   execFileSync: vi.fn(),
+  spawnSync: vi.fn(),
 }));
 
 vi.mock('../installer/index.js', async () => {
@@ -16,6 +17,14 @@ vi.mock('../installer/index.js', async () => {
     checkNodeVersion: vi.fn(),
   };
 });
+
+// silentAutoUpdate takes the update lock before every run. This file mocks fs, so the real lock would fail under it; the handle
+// below passes, and the tests here keep their assertions unchanged.
+vi.mock('../lib/file-lock.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/file-lock.js')>()),
+  acquireFileLock: async () => ({ fd: -1, path: 'silent-update-test.lock' }),
+  releaseFileLock: () => undefined,
+}));
 
 const mockedExistsSync = vi.hoisted(() => vi.fn<typeof import('fs').existsSync>());
 
@@ -39,7 +48,7 @@ vi.mock('fs', async () => {
   };
 });
 
-import { execSync, execFileSync } from 'child_process';
+import { execSync, execFileSync, spawnSync } from 'child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
@@ -51,10 +60,22 @@ import {
   shouldBlockStandaloneUpdateInCurrentSession,
   syncPluginCache,
   fetchLatestRelease,
+  formatUpdateNotification,
 } from '../features/auto-update.js';
 
 const mockedExecSync = vi.mocked(execSync);
 const mockedExecFileSync = vi.mocked(execFileSync);
+const mockedSpawnSync = vi.mocked(spawnSync);
+// update-reconcile runs through spawnSync; route it through the execFileSync fakes so each reconcile test keeps its scenario.
+mockedSpawnSync.mockImplementation(((command: string, args?: readonly string[], options?: object) => {
+  try {
+    (mockedExecFileSync as unknown as (...a: unknown[]) => unknown)(command, args, options);
+    return { status: 0, signal: null, output: [], pid: 0, stdout: '', stderr: '' };
+  } catch (error) {
+    const e = error as NodeJS.ErrnoException & { status?: number | null; signal?: string | null; stderr?: unknown };
+    return { status: e.status ?? null, signal: e.signal ?? null, output: [], pid: 0, stdout: '', stderr: typeof e.stderr === 'string' ? e.stderr : '', error: e };
+  }
+}) as never);
 const mockedCpSync = vi.mocked(cpSync);
 const mockedMkdirSync = vi.mocked(mkdirSync);
 const mockedReadFileSync = vi.mocked(readFileSync);
@@ -400,6 +421,16 @@ describe('auto-update reconciliation', () => {
         return false;
       }
       return true;
+    });
+
+    // The active root is incomplete (one required file missing); the copy repairs it and then the file exists.
+    const incompleteFile = join(activeRoot, 'dist', 'hooks', 'skill-bridge.cjs').replace(/\\/g, '/');
+    let activeRootRepaired = false;
+    const existsBefore = mockedExistsSync.getMockImplementation()!;
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) =>
+      String(path).replace(/\\/g, '/') === incompleteFile ? activeRootRepaired : existsBefore(path));
+    mockedCpSync.mockImplementation(() => {
+      activeRootRepaired = true;
     });
 
     const result = reconcileUpdateRuntime({ verbose: false });
@@ -883,6 +914,34 @@ describe('auto-update reconciliation', () => {
     expect(shouldBlockStandaloneUpdateInCurrentSession()).toBe(true);
   });
 
+  it('leaves a complete active plugin cache root untouched', () => {
+    const activeRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.1.5');
+
+    mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
+      if (normalized.endsWith('/.claude-plugin/plugin.json')) {
+        return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
+      }
+      if (normalized.includes('.omc-version.json')) {
+        return JSON.stringify({ version: '4.1.5', installedAt: '2026-02-09T00:00:00.000Z', installMethod: 'npm' });
+      }
+      if (normalized.endsWith('/plugins/installed_plugins.json')) {
+        return JSON.stringify({ plugins: { 'oh-my-claudecode': [{ installPath: activeRoot }] } });
+      }
+      return '';
+    });
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      return normalized.includes('/node_modules/') ? false : true;
+    });
+
+    const result = reconcileUpdateRuntime({ verbose: false });
+
+    expect(result.success).toBe(true);
+    expect(mockedCpSync.mock.calls.some(([, destination]) => String(destination).startsWith(activeRoot))).toBe(false);
+  });
+
   it('dedupes plugin roots and ignores missing targets during sync', () => {
     const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const activeRoot = join(CLAUDE_CONFIG_DIR, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.1.5');
@@ -930,6 +989,16 @@ describe('auto-update reconciliation', () => {
         return false;
       }
       return true;
+    });
+
+    // The active root is incomplete (one required file missing); the stale root is absent and must be ignored.
+    const incompleteFile = join(activeRoot, 'dist', 'hooks', 'skill-bridge.cjs').replace(/\\/g, '/');
+    let activeRootRepaired = false;
+    const existsBefore = mockedExistsSync.getMockImplementation()!;
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) =>
+      String(path).replace(/\\/g, '/') === incompleteFile ? activeRootRepaired : existsBefore(path));
+    mockedCpSync.mockImplementation(() => {
+      activeRootRepaired = true;
     });
 
     const result = reconcileUpdateRuntime({ verbose: false });
@@ -1788,7 +1857,8 @@ describe('auto-update reconciliation', () => {
     }));
     expect(mockedExecFileSync).toHaveBeenCalledWith('C:\\Users\\bellman\\AppData\\Roaming\\npm\\omc.cmd', ['update-reconcile'], expect.objectContaining({
       encoding: 'utf-8',
-      stdio: 'pipe',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: expect.any(Number),
       shell: true,
       windowsHide: true,
       env: expect.objectContaining({ OMC_UPDATE_RECONCILE: '1' }),
@@ -1921,6 +1991,32 @@ describe('auto-update reconciliation', () => {
       expect(mockedWriteFileSync).not.toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.anything());
     });
 
+    it('writes the hand-edit warning from update-reconcile stderr to the silent update log', async () => {
+      arrangeReconcileChild(0);
+      mockedSpawnSync.mockImplementationOnce((() => ({ status: 0, signal: null, output: [], pid: 0, stdout: '', stderr: 'Warning: hand edit in CLAUDE.md\n' })) as never);
+      const readFile = mockedReadFileSync.getMockImplementation()!;
+      mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) =>
+        String(path).endsWith('.omc-config.json')
+          ? JSON.stringify({ silentAutoUpdate: true })
+          : readFile(path, options)) as typeof readFileSync);
+
+      await silentAutoUpdate();
+
+      expect(mockedWriteFileSync).toHaveBeenCalledWith(expect.stringContaining('.omc-update.log'), expect.stringContaining('Warning: hand edit in CLAUDE.md'), { flag: 'a' });
+    });
+
+    it('prints the hand-edit warning from update-reconcile stderr without --verbose', async () => {
+      arrangeReconcileChild(0);
+      mockedSpawnSync.mockImplementationOnce((() => ({ status: 0, signal: null, output: [], pid: 0, stdout: '', stderr: 'Warning: hand edit in CLAUDE.md\n' })) as never);
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      const result = await performUpdate({ verbose: false });
+
+      expect(result.success).toBe(true);
+      expect(warnSpy).toHaveBeenCalledWith('Warning: hand edit in CLAUDE.md');
+      warnSpy.mockRestore();
+    });
+
     it('bounds the child at 60 s when the unattended silent auto-update runs it', async () => {
       arrangeReconcileChild(99_816);
       const readFile = mockedReadFileSync.getMockImplementation()!;
@@ -1937,6 +2033,77 @@ describe('auto-update reconciliation', () => {
         + 'Wait until no "omc update-reconcile" process is running, then run "omc update-reconcile --verbose" to finish runtime reconciliation.',
       );
       expect(mockedWriteFileSync).not.toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.stringContaining('"version": "4.1.6"'));
+    });
+
+    function arrangeSilentState(state: Record<string, unknown>, lastCheckAt?: string): void {
+      const readFile = mockedReadFileSync.getMockImplementation()!;
+      mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) => {
+        const normalized = String(path).replace(/\\/g, '/');
+        if (normalized.endsWith('.omc-config.json')) return JSON.stringify({ silentAutoUpdate: true });
+        if (normalized.endsWith('.omc-silent-update.json')) return JSON.stringify(state);
+        if (normalized.endsWith('.omc-version.json') && lastCheckAt !== undefined) {
+          return JSON.stringify({ version: '4.1.5', installedAt: '2026-02-09T00:00:00.000Z', installMethod: 'npm', lastCheckAt });
+        }
+        return readFile(path, options);
+      }) as typeof readFileSync);
+    }
+
+    function savedSilentStates(): Array<Record<string, unknown>> {
+      return mockedWriteFileSync.mock.calls
+        .filter((call) => String(call[0]).endsWith('.omc-silent-update.json'))
+        .map((call) => JSON.parse(String(call[1])) as Record<string, unknown>);
+    }
+
+    it('counts an install that an earlier run left unfinished as a failure, before the rate limit skips the run', async () => {
+      arrangeReconcileChild(0);
+      arrangeSilentState({ consecutiveFailures: 0, pendingRestart: false, installInProgress: true }, new Date().toISOString());
+
+      const result = await silentAutoUpdate();
+
+      expect(result).toBeNull();
+      expect(savedSilentStates()).toEqual([expect.objectContaining({ consecutiveFailures: 1, installInProgress: false })]);
+    });
+
+    it('marks the silent install in progress before it runs and clears the mark when the install fails', async () => {
+      arrangeReconcileChild(99_816);
+      arrangeSilentState({ consecutiveFailures: 0, pendingRestart: false });
+
+      const result = await silentAutoUpdate();
+
+      expect(result?.success).toBe(false);
+      expect(savedSilentStates()).toEqual([
+        expect.objectContaining({ consecutiveFailures: 0, installInProgress: true }),
+        expect.objectContaining({ consecutiveFailures: 1, installInProgress: false }),
+      ]);
+    });
+
+    it('tells the user to run omc update, not /update, in the update notice', () => {
+      const notice = formatUpdateNotification({
+        currentVersion: '4.1.5',
+        latestVersion: '4.1.6',
+        updateAvailable: true,
+        releaseNotes: 'No release notes available.',
+      } as Parameters<typeof formatUpdateNotification>[0]);
+
+      expect(notice).toContain('To update, run: omc update');
+      expect(notice).not.toContain('/update');
+    });
+
+    it('tells the user to run omc update in the silent auto-update log when silent update is off', async () => {
+      const readFile = mockedReadFileSync.getMockImplementation()!;
+      mockedReadFileSync.mockImplementation(((path: Parameters<typeof readFileSync>[0], options?: Parameters<typeof readFileSync>[1]) =>
+        String(path).endsWith('.omc-config.json')
+          ? JSON.stringify({})
+          : readFile(path, options)) as typeof readFileSync);
+
+      await silentAutoUpdate();
+
+      const logged = mockedWriteFileSync.mock.calls
+        .filter((call) => String(call[0]).endsWith('.omc-update.log'))
+        .map((call) => String(call[1]))
+        .join('');
+      expect(logged).toContain('Silent auto-update is disabled (run installer to enable, or use omc update)');
+      expect(logged).not.toContain('/update');
     });
   });
 

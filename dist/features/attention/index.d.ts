@@ -1,8 +1,8 @@
 import { type ClaudeInvocation } from '../../platform/claude-invocation.js';
-import { type WishRecord } from '../../../scripts/lib/wishlist.mjs';
+import { type AskRecord, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
 export type AttentionSeverity = 'high' | 'medium' | 'low';
-export type AttentionKind = 'permission' | 'question' | 'worker' | 'dialog' | 'blocked' | 'decision' | 'worker-blocked';
-export type AttentionSource = 'host' | 'ultragoal' | 'mission';
+export type AttentionKind = 'permission' | 'question' | 'worker' | 'dialog' | 'blocked' | 'decision' | 'worker-blocked' | 'interrupted';
+export type AttentionSource = 'host' | 'ultragoal' | 'mission' | 'recover';
 export type AttentionHostStatus = 'ok' | 'unavailable' | 'timeout';
 export interface AttentionItem {
     source: AttentionSource;
@@ -21,10 +21,13 @@ export interface AttentionItem {
 }
 /** An open wish (OMC_WISHLIST=1). Shown in its own section: it is not in the queue and notifies nothing. */
 export type AttentionWish = WishRecord;
+/** An open question of an agent (ask_later), listed under `asks`; it does not touch the queue. */
+export type AttentionAsk = AskRecord;
 export interface AttentionResult {
     host: AttentionHostStatus;
     items: AttentionItem[];
     wishes: AttentionWish[];
+    asks: AttentionAsk[];
 }
 /** The HUD's copy of the last result, with the time it was written and the directory it was read for. */
 export interface AttentionCache extends AttentionResult {
@@ -58,10 +61,11 @@ export interface SessionHostState {
  */
 export declare function sessionHostState(sessionId: string, env: NodeJS.ProcessEnv): Promise<SessionHostState>;
 /**
- * Collects the attention queue: one host read, one read of each OMC source, sorted by severity and then by start time.
+ * Collects the attention queue: one host read, one read of each OMC source and of the recovery records, sorted by severity
+ * and then by start time.
  * Without `all`, only the items of the location of `cwd` are kept. A host that fails is reported in `host`; the OMC
- * items are listed either way. The open wishes of the project come in `wishes` when OMC_WISHLIST=1; they do not touch
- * the queue.
+ * items are listed either way. The open wishes and the open questions of the agents (`asks`) of the project come when
+ * OMC_WISHLIST=1; they do not touch the queue.
  */
 export declare function collectAttention(options: CollectAttentionOptions): Promise<AttentionResult>;
 /** One cache per directory (keyed by its realpath), so the HUD of a directory never shows the items of another one. */

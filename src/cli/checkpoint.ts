@@ -16,6 +16,7 @@ import {
   isWorktreeDirty,
   listCheckpoints,
   pruneCheckpoints,
+  pruneWorkPoints,
   rollbackToCheckpoint,
 } from '../features/checkpoint/index.js';
 
@@ -159,8 +160,8 @@ export function checkpointCommand(): Command {
     .description('Remove automatic checkpoints beyond OMC_AUTO_CHECKPOINT_KEEP or older than OMC_AUTO_CHECKPOINT_DAYS')
     .action(() => {
       try {
-        const { keep, maxAgeMs } = autoCheckpointLimits();
-        const removed = pruneCheckpoints(process.cwd(), { prefix: 'auto ', keep, maxAgeMs, shadowFallback: shadowFallback() });
+        const removed = pruneCheckpoints(process.cwd(), { prefix: 'auto ', ...autoCheckpointLimits(), shadowFallback: shadowFallback() })
+          + pruneWorkPoints(process.cwd(), { shadowFallback: shadowFallback() });
         console.log(`Removed ${removed} automatic checkpoint(s).`);
       } catch (error) {
         fail(errorMessage(error), error instanceof CheckpointError ? error.exitCode : 1);

@@ -9,7 +9,7 @@ import { type ProcessLookup } from '../../features/session-recovery/scan.js';
 export declare const RESUME_WINDOW_MS: number;
 export declare const RESUMES_PER_WINDOW = 3;
 export declare const DEFAULT_MAX_RESUMES = 10;
-export declare const DEFAULT_RESUME_PROMPT = "Check the state of the active mode and continue; do not repeat work that is already finished.";
+export declare const DEFAULT_RESUME_PROMPT = "Check the state of the active mode and continue. Before repeating a push or a send, check whether its effect already happened (the remote branch, the sent message); do not repeat work that is already finished.";
 type Out = (line: string) => void;
 export interface ScanSettings {
     globalRoot?: string;

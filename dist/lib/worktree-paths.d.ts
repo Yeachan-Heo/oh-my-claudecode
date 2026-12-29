@@ -96,6 +96,7 @@ export declare function withWorktreePathRenderScope<T>(fn: () => T): T;
 export type GitShowToplevelProbe = (cwd: string) => string | Buffer;
 export declare function setGitShowToplevelProbeForTests(probe?: GitShowToplevelProbe): void;
 export declare function findGitMetadataDir(start: string): string | null;
+export declare function sameCanonicalPath(left: string, right: string): boolean;
 export declare function probeGitTopLevel(cwd: string): GitTopLevelProbe;
 /**
  * Resolve a literal Git top-level with positive, metadata-validated caching.
@@ -439,6 +440,11 @@ export declare function getCanonicalWorkingDirectoryRoots(target: object): {
  * @throws Error if workingDirectory is outside trusted root
  */
 export declare function validateWorkingDirectory(workingDirectory?: string): string;
+/**
+ * The project of a tool: the directory its session is bound to (its git root, or the directory itself outside git), or the host's
+ * trusted project when no directory is given. A session in another repository reads and writes that repository.
+ */
+export declare function toolProjectRoot(workingDirectory?: string): string;
 /**
  * Resolve a state-tool workingDirectory with visible repository-boundary
  * failures. Git sessions may target the same repository or a linked worktree;

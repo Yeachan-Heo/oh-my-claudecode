@@ -1,6 +1,6 @@
 ---
 name: typescript-best-practices
-description: "TypeScript grounding for type-system discipline: schema-first boundaries, authoritative derived types, constructive total types, exhaustive unions, validated brands, and object arguments with hot-path exceptions."
+description: "TypeScript type discipline: schema-first boundaries, derived types, exhaustive unions."
 aliases: []
 metadata:
   credits:

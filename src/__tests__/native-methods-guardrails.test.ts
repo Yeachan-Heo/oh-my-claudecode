@@ -191,7 +191,9 @@ describe('native method guardrails through the real loader', () => {
       'Do not create a separate pstack model configuration.',
       'changes apply to newly started teams only.',
       'In-session Agent calls use their own model/effort fields and host-supported values;',
-      '`team.roleRouting` governs `/team` only, Task delegation is not moved by this skill.',
+      '`delegationRouting` is retired and has no effect (the retired-settings notice names it).',
+      'Move Codex/Gemini CLI workers to `team.roleRouting` (`/team` only).',
+      'This skill does not change Task delegation.',
     ]) expect(text).toContain(clause);
     expect(text).not.toContain('Confirm each choice before writing.');
     expect(text).not.toContain('routing to a missing CLI fails closed at team start.');

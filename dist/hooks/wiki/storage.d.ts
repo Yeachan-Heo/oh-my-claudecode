@@ -17,6 +17,8 @@ import { type WikiPage, type WikiPageFrontmatter, type WikiLogEntry } from './ty
 export declare const SCHEMA_FILE = "SCHEMA.md";
 /** True for a file name that holds a wiki page: a `.md` file that is not reserved. */
 export declare function isPageFilename(filename: string): boolean;
+/** Whether two paths name the same file: the same device and inode. False when either cannot be read. */
+export declare function isSameFile(first: string, second: string): boolean;
 /** Get the wiki directory path. */
 export declare function getWikiDir(root: string): string;
 /** Ensure wiki directory exists and is git-ignored. */
@@ -49,6 +51,8 @@ export declare function parseFrontmatter(raw: string): {
 export declare function serializePage(page: WikiPage): string;
 /** Read a single wiki page by filename. Returns null if not found or unparseable. */
 export declare function readPage(root: string, filename: string): WikiPage | null;
+/** True when a page file exists, even if its frontmatter does not parse (readPage returns null for that). */
+export declare function pageFileExists(root: string, filename: string): boolean;
 /** List all wiki page filenames (excluding index.md and log.md). */
 export declare function listPages(root: string): string[];
 /** Read a page from its file, for a page outside the project wiki (the global library). Null when it cannot be read. */

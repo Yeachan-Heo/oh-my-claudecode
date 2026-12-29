@@ -11,9 +11,10 @@ import { lstatSync, readdirSync, readFileSync, statSync } from 'fs';
 import { rename, unlink, writeFile } from 'fs/promises';
 import { basename, join } from 'path';
 import { appendTeamEvent } from './events.js';
-import { deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
+import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
-import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices } from './runtime-v2.js';
+import { sentinelLogPath } from '../hooks/factcheck/sentinel.js';
+import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { parseRecoveryIntent, setRuntimeOwnerDispatch } from './runtime-owner-client.js';
 import { isValidTeamInstanceId, isValidTmuxServerIdentity, } from './types.js';
@@ -1065,21 +1066,7 @@ export async function main() {
         }
         catch { /* best-effort panes file write */ }
         process.stderr.write(`[runtime-cli/v2] phase=${snap.phase} pending=${snap.tasks.pending} blocked=${snap.tasks.blocked} in_progress=${snap.tasks.in_progress} completed=${snap.tasks.completed} failed=${snap.tasks.failed} dead=${snap.deadWorkers.length} totalMs=${snap.performance.total_ms}\n`);
-        const leaderGuidance = deriveTeamLeaderGuidance({
-            tasks: {
-                pending: snap.tasks.pending,
-                blocked: snap.tasks.blocked,
-                inProgress: snap.tasks.in_progress,
-                completed: snap.tasks.completed,
-                failed: snap.tasks.failed,
-            },
-            workers: {
-                total: snap.workers.length,
-                alive: snap.workers.filter((worker) => worker.alive).length,
-                idle: snap.workers.filter((worker) => worker.alive && (worker.status.state === 'idle' || worker.status.state === 'done')).length,
-                nonReporting: snap.nonReportingWorkers.length,
-            },
-        });
+        const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snap));
         process.stderr.write(`[runtime-cli/v2] leader_next_action=${leaderGuidance.nextAction} reason=${leaderGuidance.reason}\n`);
         for (const recommendation of snap.recommendations) {
             process.stderr.write(`[runtime-cli/v2] recommendation=${recommendation}\n`);
@@ -1128,10 +1115,9 @@ export async function main() {
             const hasFailures = snap.tasks.failed > 0;
             if (!hasFailures) {
                 // Sentinel gate before declaring success
-                const sentinelLogPath = join(cwd, 'sentinel_stop.jsonl');
                 const gateResult = await waitForSentinelReadiness({
                     workspace: cwd,
-                    logPath: sentinelLogPath,
+                    logPath: sentinelLogPath(cwd),
                     timeoutMs: sentinelGateTimeoutMs,
                     pollIntervalMs: sentinelGatePollIntervalMs,
                 });
@@ -1256,6 +1242,16 @@ export async function runRecoveryOwnerFromEnvironment() {
         bootstrap,
     }, { expectedEpoch });
 }
+/** Detached auto-merge owner entry point. It never starts a team; it keeps one service generation until the durable state ends it. */
+export async function runAutoMergeServiceFromEnvironment() {
+    const raw = process.env.OMC_AUTO_MERGE_SERVICE_INPUT;
+    // Read once: the merges and hooks this process starts must not inherit the mode.
+    delete process.env.OMC_AUTO_MERGE_SERVICE_INPUT;
+    if (!raw)
+        throw new Error('OMC_AUTO_MERGE_SERVICE_INPUT is required');
+    await runAutoMergeServiceLoop(JSON.parse(raw));
+    process.exit(0);
+}
 function decodeCanonicalBase64UrlJson(value) {
     if (!/^[A-Za-z0-9_-]+$/.test(value))
         throw new Error('tmux_server_identity_guard_encoding_invalid');
@@ -1323,6 +1319,8 @@ export function selectRuntimeCliMode(argv = process.argv, env = process.env) {
         return 'recovery-gate';
     if (env.OMC_RECOVERY_OWNER_INPUT)
         return 'recovery-owner';
+    if (env.OMC_AUTO_MERGE_SERVICE_INPUT)
+        return 'auto-merge-service';
     return 'main';
 }
 if (require.main === module) {
@@ -1332,7 +1330,8 @@ if (require.main === module) {
         : mode === 'worker-launch' ? runWorkerLaunchFromEnvironment
             : mode === 'recovery-gate' ? runRecoveryGateFromEnvironment
                 : mode === 'recovery-owner' ? runRecoveryOwnerFromEnvironment
-                    : main;
+                    : mode === 'auto-merge-service' ? runAutoMergeServiceFromEnvironment
+                        : main;
     entry().catch(err => {
         process.stderr.write(`[runtime-cli] Fatal error: ${err}\n`);
         process.exit(1);

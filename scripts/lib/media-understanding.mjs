@@ -7,7 +7,9 @@
  * Audio files named in the prompt are transcribed by the recognizer queue of src/voice/stt.ts (the configured
  * recognizer first, then the local ones on the PATH). Each transcript is added as untrusted data, cut to
  * OMC_MEDIA_MAX_CHARS characters, and cached under the project's .omc/state/media-cache by the file's SHA-256. Video
- * files get a 4x4 contact sheet of frames under .omc/artifacts/media (src/tools/media-frames.ts).
+ * files get a 4x4 contact sheet of frames under .omc/artifacts/media (src/tools/media-frames.ts). With OMC_MEDIA_VIDEO_SPEECH=1
+ * the audio of a video is transcribed below its sheet. The speech environment (speechEnv) keeps a remote OMC_VOICE_STT_URL
+ * from getting the audio while OMC_MEDIA_ASK_REMOTE=1 and OMC_MEDIA_REMOTE is not 1.
  *
  * Behaviour follows openclaw's docs/nodes/media-understanding.md and docs/nodes/audio.md (MIT), and the contact sheet
  * with a frame by position follows oh-my-pi's prompts/system/video-attachment.md (MIT).
@@ -18,7 +20,7 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { basename, dirname, join, relative, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { untrustedEnvelope } from './context-text-sanitize.mjs';
@@ -31,6 +33,12 @@ const MIN_AUDIO_BYTES = 1024;
 const VIDEO_MAX_BYTES = 50 * 1024 * 1024;
 const DEADLINE_LINE = '[Media] deadline reached';
 const BLOCK_SEPARATOR = '\n\n';
+// Named when remote recognition is off and no local recognizer worked: the user switch that turns it on.
+const REMOTE_OFF_LINE = '[Media] remote recognition is off: set OMC_MEDIA_REMOTE=1 to send the audio to OMC_VOICE_STT_URL';
+const AUDIO_CUT_NOTE =
+  '[audio cut: the video has more audio than one read takes (600 s or OMC_MEDIA_MAX_BYTES); the rest was not transcribed]';
+const VIDEO_SPEECH_LABEL = '[Video speech]';
+const VIDEO_SPEECH_LEFT_OUT = `${VIDEO_SPEECH_LABEL} left out: the context has no room for it`;
 // Room kept for the line that cutText adds when it cuts a transcript (that line is shorter than this).
 const CUT_NOTE_RESERVE = 100;
 
@@ -100,7 +108,7 @@ function cacheQuietly(omcRoot, sha, text) {
 }
 
 /** One audio file: its block for the prompt context, the transcript cut to fit `room` characters, or a deadline line. */
-async function describeAudio(item, { settings, deadlineAt, omcRoot, room }) {
+async function describeAudio(item, { settings, speech, deadlineAt, omcRoot, room }) {
   if (item.size < MIN_AUDIO_BYTES) return '[Audio] (empty or corrupt file)';
   // The size is checked before the file is read, so a huge file is never hashed or sent.
   if (item.size > settings.maxBytes) return `[Audio] ${item.path}: file is larger than OMC_MEDIA_MAX_BYTES`;
@@ -112,13 +120,15 @@ async function describeAudio(item, { settings, deadlineAt, omcRoot, room }) {
   let sha;
   let text;
   let truncated = false;
+  let recognizing = false;
   try {
     sha = sha256(item.path);
     text = readCache(omcRoot, sha);
     if (text === null) {
       const built = await loadBuilt();
       if (typeof built?.transcribeQueued !== 'function') throw new Error('the plugin build is missing');
-      const transcript = await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt });
+      recognizing = true;
+      const transcript = await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt, env: speech.env });
       text = transcript.text;
       truncated = transcript.truncated === true;
       // Empty text is not cached, so a later prompt tries the recognizers again. A cut transcript is not cached either: the
@@ -127,7 +137,8 @@ async function describeAudio(item, { settings, deadlineAt, omcRoot, room }) {
     }
   } catch (error) {
     if (Date.now() >= deadlineAt) return DEADLINE_LINE;
-    return `[Audio] transcription failed: ${oneLine(error)}`;
+    const hint = recognizing && speech.blocked ? `\n${REMOTE_OFF_LINE}` : '';
+    return `[Audio] transcription failed: ${oneLine(error)}${hint}`;
   }
   if (truncated) {
     const textRoom = Math.max(0, maxChars - TRUNCATED_NOTE.length - 1);
@@ -136,13 +147,18 @@ async function describeAudio(item, { settings, deadlineAt, omcRoot, room }) {
   return head + untrustedEnvelope(cutText(text, maxChars), 'file-content');
 }
 
-/** One video file: its contact sheet and duration, or the reason no sheet was made. */
-async function describeVideo(item, { media, deadlineAt, omcRoot, project }) {
+/**
+ * One video file: its contact sheet and duration, or the reason no sheet was made. With OMC_MEDIA_VIDEO_SPEECH=1 the
+ * transcript of its audio follows the sheet within `room`; a speech failure keeps the sheet.
+ */
+async function describeVideo(item, { media, settings, speech, videoSpeech, deadlineAt, omcRoot, project, room }) {
   if (item.size > VIDEO_MAX_BYTES) return `[Video] ${item.path}: file is larger than 50 MB`;
+  let sha;
   let sheetFile;
   let duration;
   try {
-    sheetFile = join(omcRoot, 'artifacts', 'media', `${sha256(item.path).slice(0, 16)}.png`);
+    sha = sha256(item.path);
+    sheetFile = join(omcRoot, 'artifacts', 'media', `${sha.slice(0, 16)}.png`);
     mkdirSync(dirname(sheetFile), { recursive: true });
     ({ duration } = await media.writeContactSheet(item.path, sheetFile, deadlineAt));
   } catch (error) {
@@ -150,12 +166,61 @@ async function describeVideo(item, { media, deadlineAt, omcRoot, project }) {
     return `[Video] ${item.path}: ${oneLine(error)}`;
   }
   const sheet = relative(project, sheetFile).split(sep).join('/');
-  return [
+  const sheetBlock = [
     `[Video] ${item.path}`,
     `duration: ${duration.toFixed(1)} s`,
     `contact sheet (16 frames, 4x4): ${sheet}, read it with the Read tool`,
     'for one frame at full size, use the media_frame tool with the path and a position',
   ].join('\n');
+  const speechRoom = room - sheetBlock.length - 1;
+  if (!videoSpeech || speechRoom <= 0) return sheetBlock;
+  const block = await videoSpeechBlock(item, { media, settings, speech, deadlineAt, omcRoot, sha, room: speechRoom });
+  // A block that does not fit the room is replaced by the short line, so the sheet above is kept whatever the speech says.
+  const kept = block.length <= speechRoom ? block : VIDEO_SPEECH_LEFT_OUT;
+  return kept.length <= speechRoom ? `${sheetBlock}\n${kept}` : sheetBlock;
+}
+
+/**
+ * The transcript of a video's audio: the cached text, or the recognized text with its notes. `line` is the one line that says
+ * why there is no text (a failure or the deadline), and `silent` marks a video with no audio stream. A transcript cut by the
+ * audio limit or the recognizer limit is not cached, as an audio transcript is not.
+ */
+async function videoTranscript(item, { media, settings, speech, deadlineAt, omcRoot, sha }) {
+  const cached = readCache(omcRoot, sha);
+  if (cached !== null) return { text: cached, notes: [] };
+  // The WAV is made beside the sheets and removed when the step ends, whatever the outcome.
+  const wav = join(omcRoot, 'artifacts', 'media', `${sha.slice(0, 16)}.wav`);
+  let recognizing = false;
+  try {
+    const audioCut = await media.extractAudio(item.path, wav, deadlineAt);
+    if (audioCut === null) return { silent: true };
+    recognizing = true;
+    const transcript = await media.transcribeQueued(wav, { maxBytes: settings.maxBytes, deadlineAt, env: speech.env });
+    const notes = [];
+    if (audioCut) notes.push(AUDIO_CUT_NOTE);
+    if (transcript.truncated === true) notes.push(TRUNCATED_NOTE);
+    if (transcript.text !== '' && notes.length === 0) cacheQuietly(omcRoot, sha, transcript.text);
+    return { text: transcript.text, notes };
+  } catch (error) {
+    if (Date.now() >= deadlineAt) return { line: DEADLINE_LINE };
+    const hint = recognizing && speech.blocked ? `\n${REMOTE_OFF_LINE}` : '';
+    return { line: `${VIDEO_SPEECH_LABEL} transcription failed: ${oneLine(error)}${hint}` };
+  } finally {
+    rmSync(wav, { force: true });
+  }
+}
+
+/** The speech block of a video, at most `room` characters: the transcript cut like an audio transcript, or one line. */
+async function videoSpeechBlock(item, { media, settings, speech, deadlineAt, omcRoot, sha, room }) {
+  const found = await videoTranscript(item, { media, settings, speech, deadlineAt, omcRoot, sha });
+  if (found.line !== undefined) return found.line;
+  if (found.silent) return `${VIDEO_SPEECH_LABEL} the video has no audio track`;
+  if (found.text === '') return `${VIDEO_SPEECH_LABEL} no speech was recognized in the audio`;
+  const notes = found.notes.map((note) => `${note}\n`).join('');
+  const overhead = VIDEO_SPEECH_LABEL.length + 1 + notes.length + untrustedEnvelope('', 'file-content').length + CUT_NOTE_RESERVE;
+  const maxChars = Math.min(settings.maxChars, room - overhead);
+  if (!(maxChars > 0)) return VIDEO_SPEECH_LEFT_OUT;
+  return `${VIDEO_SPEECH_LABEL}\n${notes}${untrustedEnvelope(cutText(found.text, maxChars), 'file-content')}`;
 }
 
 /**
@@ -169,10 +234,18 @@ export async function mediaContext(data, maxChars = Infinity) {
     const items = findMediaPaths(data.prompt, project);
     if (items.length === 0) return null;
     const media = await loadBuilt();
-    if (typeof media?.mediaSettings !== 'function' || typeof media?.writeContactSheet !== 'function') {
+    if (
+      typeof media?.mediaSettings !== 'function' ||
+      typeof media?.writeContactSheet !== 'function' ||
+      typeof media?.extractAudio !== 'function' ||
+      typeof media?.speechEnv !== 'function'
+    ) {
       return '[Media] the plugin build is missing';
     }
     const settings = media.mediaSettings(process.env);
+    // The speech environment is the process one unless OMC_MEDIA_ASK_REMOTE=1 holds back a remote recognizer without OMC_MEDIA_REMOTE=1.
+    const speech = media.speechEnv(process.env);
+    const videoSpeech = process.env.OMC_MEDIA_VIDEO_SPEECH === '1';
     // The .omc of the repository or workspace, or of the project outside git (never the home directory).
     const omcRoot = await projectOmcRoot(project);
     const deadlineAt = Date.now() + settings.deadlineMs;
@@ -199,9 +272,10 @@ export async function mediaContext(data, maxChars = Infinity) {
       const room = roomLeft() - keptForLater;
       const block =
         item.kind === 'video'
-          ? await describeVideo(item, { media, deadlineAt, omcRoot, project })
-          : await describeAudio(item, { settings, deadlineAt, omcRoot, room });
-      if (!place(block, omittedLine(item), room) || block === DEADLINE_LINE) break;
+          ? await describeVideo(item, { media, settings, speech, videoSpeech, deadlineAt, omcRoot, project, room })
+          : await describeAudio(item, { settings, speech, deadlineAt, omcRoot, room });
+      // A block that ends at the deadline (a sheet whose speech ran out of time) ends the loop as the deadline line does.
+      if (!place(block, omittedLine(item), room) || block.endsWith(DEADLINE_LINE)) break;
     }
     return blocks.join(BLOCK_SEPARATOR);
   } catch (error) {

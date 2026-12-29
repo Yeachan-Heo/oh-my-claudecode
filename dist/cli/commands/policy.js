@@ -10,17 +10,20 @@ import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getSecurityConfig } from '../../lib/security-config.js';
+import { CANONICAL_TEAM_ROLES } from '../../shared/types.js';
 import { ACCEPTED_RELATIVE_PATH, writeAcceptedState } from '../../policy/attestation.js';
 import { checkPolicy } from '../../policy/check.js';
-import { comparePolicies } from '../../policy/compare.js';
 import { collectEvidence } from '../../policy/evidence.js';
 import { applyFixChanges, describeChange, LOCAL_SETTINGS_RELATIVE_PATH, planFixes } from '../../policy/fix.js';
+import { comparePolicyFiles } from '../../policy/scopes.js';
 import { compareWithAccepted, evaluatePolicyState } from '../../policy/state.js';
 import { POLICY_RELATIVE_PATH, readPolicyFile } from '../../policy/schema.js';
+import { isFindingSeverity, severityOf } from '../../policy/types.js';
 const DEFAULT_INTERVAL_MS = 2000;
 const SIGINT_EXIT = 130;
 const SIGTERM_EXIT = 143;
-function printFindings(findings, json) {
+/** Prints findings as JSON, or as one line per finding with its fix hint. */
+export function printFindings(findings, json) {
     if (json) {
         console.log(JSON.stringify({ ok: findings.length === 0, findings }, null, 2));
         return;
@@ -37,14 +40,21 @@ function printFindings(findings, json) {
 /** Runs `omc policy check` and prints the findings. Returns the exit code. */
 export function policyCheckCommand(options) {
     try {
+        if (options.role !== undefined && !CANONICAL_TEAM_ROLES.includes(options.role)) {
+            console.error(`policy: unknown role "${options.role}"; use one of: ${CANONICAL_TEAM_ROLES.join(', ')}`);
+            return 2;
+        }
         const cwd = resolve(options.cwd ?? process.cwd());
-        const state = evaluatePolicyState(cwd, options.evidence);
+        const state = evaluatePolicyState(cwd, options.evidence, { role: options.role, omc: options.omc });
         if (state === null) {
             console.error(`policy: no ${POLICY_RELATIVE_PATH} in this directory`);
             return 2;
         }
-        printFindings(state.findings, options.json);
-        return state.findings.length === 0 ? 0 : 1;
+        const shown = options.severityMin === 'error'
+            ? state.findings.filter((finding) => severityOf(finding) === 'error')
+            : state.findings;
+        printFindings(shown, options.json);
+        return shown.length === 0 ? 0 : 1;
     }
     catch (error) {
         console.error(`policy: ${error instanceof Error ? error.message : String(error)}`);
@@ -206,7 +216,7 @@ export function policyCompareCommand(options) {
             console.error(`policy: no ${options.file ?? POLICY_RELATIVE_PATH} to compare`);
             return 2;
         }
-        const findings = file.policy === null ? file.findings : comparePolicies(base.policy, file.policy);
+        const findings = file.policy === null ? file.findings : comparePolicyFiles(base.policy, file.policy);
         printFindings(findings, false);
         return findings.length === 0 ? 0 : 1;
     }
@@ -232,8 +242,16 @@ export function buildPolicyCommand() {
         .command('check')
         .description('Report where the configuration departs from the policy (exit 0 clean, 1 findings, 2 error)')
         .option('--json', 'Output as JSON')
+        .option('--role <role>', 'Check the scopes and the worker profile of one team role')
+        .option('--severity-min <level>', 'Show findings at this level or above: error or warn (default warn)')
         .action((options) => {
-        process.exitCode = policyCheckCommand({ json: options.json });
+        const severityMin = options.severityMin;
+        if (severityMin !== undefined && !isFindingSeverity(severityMin)) {
+            console.error(`policy: --severity-min must be error or warn, not "${severityMin}"`);
+            process.exitCode = 2;
+            return;
+        }
+        process.exitCode = policyCheckCommand({ json: options.json, role: options.role, severityMin });
     });
     policy
         .command('compare')

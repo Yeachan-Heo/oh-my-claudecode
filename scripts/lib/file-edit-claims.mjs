@@ -2,10 +2,15 @@
  * Edit claims for parallel agents (OMC_FILE_LOCKS=1).
  *
  * One record per file under <stateDir>/file-claims/<sha256(realpath)[0:32]>.json names the owner of the file: an agent
- * (agent_id of the hook input) or the main thread ("main"). A claim is live while its lease is fresh. The SubagentStop and
- * SessionEnd hooks remove the claims of their owner; an agent that stops without SubagentStop keeps its claim until the lease
- * ends. A claim of an owner that is no longer live is taken over, and the takeover appends one row to file-claims/incidents.jsonl. An operator releases
- * a claim only by name, and a live owner is kept unless the release is forced.
+ * (agent_id of the hook input) in a session, or the main thread ("main"). The state dir is the one of the worktree the hook runs in,
+ * so linked worktrees do not share records: a file held in another worktree gives no warning. A claim is live while its lease is fresh and its host session
+ * still runs (the host is resolveHostPid: the process that started the hook). A claim of a dead session is not live, and
+ * it is taken over without a warning. The SubagentStop and SessionEnd hooks remove the claims of their owner; an agent that
+ * stops without SubagentStop keeps its claim until the lease ends. A takeover appends one row to file-claims/incidents.jsonl.
+ * An operator releases a claim only by name, and a live owner is kept unless the release is forced.
+ *
+ * A claim never blocks an edit. An owner that asks for a file a live owner holds is warned once (fileClaimWarning), and the
+ * edit goes on.
  *
  * The protocol (owner record, wait policy, incident channel, operator recovery that never removes a live owner
  * silently) is ported from loopx docs/reference/protocols/file-lock-acquisition-v0.md (Apache-2.0). The hook and
@@ -17,9 +22,10 @@
 
 import { createHash } from 'node:crypto';
 import process from 'node:process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
+import { resolveHostPid } from './session-owner.mjs';
 
 export const FILE_CLAIM_SCHEMA = 'omc.file_claim.v0';
 export const FILE_LOCK_INCIDENT_TYPE = 'file_lock_incident_v0';
@@ -71,12 +77,53 @@ function readClaim(recordPath) {
   }
 }
 
+/** The branch checked out at `directory`, read from the git files: no git process runs per call. Null when detached or outside a repository. */
+export function checkedOutBranch(directory) {
+  let current = resolve(directory);
+  for (;;) {
+    try {
+      const entry = join(current, '.git');
+      let gitDir = entry;
+      if (statSync(entry).isFile()) {
+        const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(entry, 'utf8'))?.[1]?.trim();
+        if (!pointer) return null;
+        gitDir = resolve(current, pointer);
+      }
+      return /^ref:\s*refs\/heads\/(.+)$/m.exec(readFileSync(join(gitDir, 'HEAD'), 'utf8'))?.[1]?.trim() ?? null;
+    } catch {
+      // No .git entry or no HEAD here: the parent directory is the next place to look.
+    }
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+/** A record without a host PID keeps the lease alone; a host that no longer runs holds nothing. */
+function hostAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
 /**
- * A claim is live while its lease is fresh. The agent's running state in the subagent tracker does not count: an agent that
- * stops without its SubagentStop keeps its claim until the lease ends.
+ * A claim is live while its lease is fresh and its host session runs. The agent's running state in the subagent tracker does
+ * not count: an agent that stops without its SubagentStop keeps its claim until the lease ends.
  */
 export function fileClaimIsLive(record, now = Date.now()) {
-  return now - record.renewed_at < record.lease_ms;
+  return now - record.renewed_at < record.lease_ms && hostAlive(record.host_pid);
+}
+
+/** The one line that names the holder of a file: its agent or the main thread, its session, its branch and the time of the claim. */
+export function fileClaimWarning(filePath, holder) {
+  const who = holder.owner.agent_id === 'main' ? 'the main thread' : `agent ${holder.owner.agent_id}`;
+  const session = holder.owner.session_id || 'unknown';
+  const branch = holder.branch ? `on branch ${holder.branch}` : 'with no branch';
+  return `[FILE LOCK] "${filePath.slice(0, 300)}" is also being edited by ${who} in session ${session} ${branch} since ${new Date(holder.claimed_at).toISOString()}. This is a warning only: the edit goes on.`;
 }
 
 function sameOwner(a, b) {
@@ -98,19 +145,26 @@ function appendIncident(stateDir, row) {
 }
 
 /**
- * Claim a file for an owner. Returns { status, record }: "claimed" (new), "renewed" (same owner), "taken_over" (the
- * previous owner was no longer live; an incident row is written), "held_by_other" (record is the live holder), or
- * "unavailable" (the record lock was not obtained within OMC_FILE_LOCK_WAIT_MS).
+ * Claim a file for an owner. Returns { status, record, warn }: "claimed" (new), "renewed" (same owner), "taken_over" (the
+ * previous owner was no longer live; an incident row is written), "held_by_other" (record is the live holder; warn is true
+ * only the first time this owner asks for the file, so each owner is warned once), or "unavailable" (the record lock was
+ * not obtained within OMC_FILE_LOCK_WAIT_MS).
  */
-export function claimFile({ stateDir, filePath, agentId, sessionId, tool, env = process.env, now = Date.now() }) {
+export function claimFile({ stateDir, filePath, agentId, sessionId, tool, branch = null, env = process.env, now = Date.now() }) {
   const path = realClaimPath(filePath);
   const recordPath = fileClaimPath(stateDir, path);
   const owner = { agent_id: agentId, session_id: sessionId ?? null };
+  const hostPid = resolveHostPid(env);
   const outcome = withClaimLock(recordPath, waitMsOf(env), () => {
     const current = readClaim(recordPath);
     if (current && !sameOwner(current.owner, owner)) {
-      if (fileClaimIsLive(current, now)) return { status: 'held_by_other', record: current };
-      const record = { schema: FILE_CLAIM_SCHEMA, path, owner, tool, claimed_at: now, renewed_at: now, lease_ms: leaseMsOf(env) };
+      if (fileClaimIsLive(current, now)) {
+        const key = `${owner.session_id}|${owner.agent_id}`;
+        const warned = current.warned ?? [];
+        if (warned.includes(key)) return { status: 'held_by_other', record: current, warn: false };
+        return { status: 'held_by_other', record: current, warn: true, warnKey: key };
+      }
+      const record = { schema: FILE_CLAIM_SCHEMA, path, owner, tool, branch, host_pid: hostPid, warned: [], claimed_at: now, renewed_at: now, lease_ms: leaseMsOf(env) };
       writeClaim(recordPath, record);
       appendIncident(stateDir, {
         path,
@@ -128,6 +182,9 @@ export function claimFile({ stateDir, filePath, agentId, sessionId, tool, env = 
       path,
       owner,
       tool,
+      branch,
+      host_pid: hostPid,
+      warned: current ? current.warned ?? [] : [],
       claimed_at: current ? current.claimed_at : now,
       renewed_at: now,
       lease_ms: leaseMsOf(env),
@@ -136,6 +193,22 @@ export function claimFile({ stateDir, filePath, agentId, sessionId, tool, env = 
     return { status: current ? 'renewed' : 'claimed', record };
   });
   return outcome ?? { status: 'unavailable', record: null };
+}
+
+/**
+ * Records that the warning named by `warnKey` was emitted for `holder`, so this owner gets no second warning for that claim.
+ * The hook calls it only after the warning is in its output: a call that the hook stops earlier is warned again.
+ */
+export function markFileClaimWarned({ stateDir, holder, warnKey, env = process.env, now = Date.now() }) {
+  const recordPath = fileClaimPath(stateDir, holder.path);
+  withClaimLock(recordPath, waitMsOf(env), () => {
+    const current = readClaim(recordPath);
+    if (!current || current.claimed_at !== holder.claimed_at || !sameOwner(current.owner, holder.owner)) return;
+    if (!fileClaimIsLive(current, now)) return;
+    const warned = current.warned ?? [];
+    if (warned.includes(warnKey)) return;
+    writeClaim(recordPath, { ...current, warned: [...warned, warnKey] });
+  });
 }
 
 /** Remove every claim of one owner (agent or main thread) in one session: SubagentStop and SessionEnd. */
@@ -158,16 +231,6 @@ export function releaseOwnerClaims({ stateDir, agentId, sessionId }) {
     }) ?? 0;
   }
   return removed;
-}
-
-/** Undo the claim of one owner on one file, for a call that is denied after it took the claim (a later target is held). */
-export function unclaimFile({ stateDir, filePath, agentId, sessionId }) {
-  const recordPath = fileClaimPath(stateDir, filePath);
-  const owner = { agent_id: agentId, session_id: sessionId ?? null };
-  withClaimLock(recordPath, DEFAULT_WAIT_MS, () => {
-    const current = readClaim(recordPath);
-    if (current && sameOwner(current.owner, owner)) unlinkSync(recordPath);
-  });
 }
 
 /**

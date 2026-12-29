@@ -1,4 +1,22 @@
 // src/team/phase-controller.ts
+function isFiniteNumber(value) {
+    return typeof value === 'number' && Number.isFinite(value);
+}
+/**
+ * Build inferPhase metadata from raw task metadata. Only fields of the expected
+ * type are copied. A missing or invalid maxRetries becomes 0, so a failed task
+ * without retry data has no retries left.
+ */
+export function toPhaseableTaskMetadata(metadata) {
+    const permanentlyFailed = metadata?.permanentlyFailed;
+    const retryCount = metadata?.retryCount;
+    const maxRetries = metadata?.maxRetries;
+    return {
+        ...(typeof permanentlyFailed === 'boolean' ? { permanentlyFailed } : {}),
+        ...(isFiniteNumber(retryCount) ? { retryCount } : {}),
+        maxRetries: isFiniteNumber(maxRetries) ? maxRetries : 0,
+    };
+}
 /**
  * Infer current team phase from task status distribution.
  *

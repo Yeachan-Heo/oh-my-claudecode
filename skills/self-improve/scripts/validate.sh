@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # validate.sh — Sealed file enforcement + plan schema validation for self-improvement loop.
 # Usage:
-#   ./validate.sh --worktree /path --settings /path/to/settings.json plan.json
+#   ./validate.sh --worktree /path [--base <sha>] --settings /path/to/settings.json plan.json
+#   (--base: baseline commit of the sealed-file diff; default: merge-base with the first improve/* branch)
 #   ./validate.sh --project-root /path/to/omc/project --topic "Improve tests" plan.json
 #   ./validate.sh plan.json
 #   ./validate.sh
@@ -16,6 +17,7 @@ SETTINGS=""
 PROJECT_ROOT=""
 TOPIC_NAME=""
 TOPIC_SLUG=""
+BASE_SHA=""
 
 # Parse arguments
 WORKTREE_PATH=""
@@ -40,6 +42,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --slug)
             TOPIC_SLUG="$2"
+            shift 2
+            ;;
+        --base)
+            BASE_SHA="$2"
             shift 2
             ;;
         *)
@@ -152,74 +158,123 @@ check_sealed_files() {
         return 0
     fi
 
-    has_sealed=$(jq -r 'if (.sealed_files | type) == "array" and (.sealed_files | length) > 0 then "yes" else "no" end' "${SETTINGS}" 2>/dev/null || echo "no")
+    require_jq
+    has_sealed=$(jq -r 'if (.sealed_files | type) == "array" and (.sealed_files | length) > 0 then "yes" else "no" end' "${SETTINGS}") || { err "cannot read sealed_files from ${SETTINGS}"; exit 1; }
 
     if [[ "${has_sealed}" != "yes" ]]; then
         ok "No sealed files configured — skipping."
         return 0
     fi
 
-    if ! git -C "${GIT_DIR}" rev-parse --git-dir &>/dev/null 2>&1; then
-        ok "Not a git repository — skipping sealed file check."
-        return 0
-    fi
+    local top
+    top=$(git -C "${GIT_DIR}" rev-parse --show-toplevel 2>/dev/null) || { err "Not a git worktree: ${GIT_DIR}"; exit 1; }
 
-    local modified_files_str=""
-    if [[ -n "${WORKTREE_PATH}" ]]; then
-        # Find the correct baseline: the improvement branch this experiment branched from.
-        # Try improve/* branches first, then fall back to main/master.
-        local base_commit
-        local improve_branch
-        improve_branch=$(git -C "${GIT_DIR}" branch -a --list 'improve/*' 2>/dev/null | head -1 | tr -d ' *' || true)
-        if [[ -z "${improve_branch}" ]]; then
-            improve_branch=$(git -C "${GIT_DIR}" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||' || echo "main")
-        fi
-        base_commit=$(git -C "${GIT_DIR}" merge-base HEAD "${improve_branch}" 2>/dev/null || echo "HEAD~1")
-        modified_files_str=$(git -C "${GIT_DIR}" diff --name-only "${base_commit}" 2>/dev/null || true)
-        local uncommitted
-        uncommitted=$(git -C "${GIT_DIR}" diff --name-only 2>/dev/null || true)
-        if [[ -n "${uncommitted}" ]]; then
-            modified_files_str="${modified_files_str}"$'\n'"${uncommitted}"
-        fi
+    # Git output and the sorted path list go to files in this directory; the trap removes it on every exit path.
+    SEAL_TMP=$(mktemp -d)
+    trap 'rm -rf "${SEAL_TMP}"' EXIT
+
+    # Baseline: an explicit --base (verified); else HEAD without --worktree. With --worktree: the merge-base with the
+    # first improve/* branch, or the root commit when there is none. A repo without commits uses the empty tree.
+    local base_commit empty_tree
+    empty_tree=$(git -C "${top}" hash-object -t tree /dev/null) || { err "git hash-object failed in ${top}"; exit 1; }
+    if [[ -n "${BASE_SHA}" ]]; then
+        base_commit="${BASE_SHA}"
+        git -C "${top}" rev-parse --verify -q "${base_commit}^{commit}" >/dev/null || { err "--base is not a commit: ${base_commit}"; exit 1; }
+    elif ! git -C "${top}" rev-parse --verify -q HEAD >/dev/null; then
+        base_commit="${empty_tree}"
+    elif [[ -z "${WORKTREE_PATH}" ]]; then
+        base_commit="HEAD"
     else
-        modified_files_str=$(git -C "${GIT_DIR}" diff --name-only HEAD 2>/dev/null || true)
-        local staged
-        staged=$(git -C "${GIT_DIR}" diff --name-only --cached 2>/dev/null || true)
-        if [[ -n "${staged}" ]]; then
-            modified_files_str="${modified_files_str}"$'\n'"${staged}"
+        # --format drops the "+" (checked out in another worktree) and "*" markers.
+        local branches improve_branch
+        branches=$(git -C "${top}" branch --list 'improve/*' --format='%(refname:short)') || { err "git branch --list failed in ${top}"; exit 1; }
+        improve_branch="${branches%%$'\n'*}"
+        if [[ -n "${improve_branch}" ]]; then
+            base_commit=$(git -C "${top}" merge-base HEAD "${improve_branch}") || { err "git merge-base HEAD ${improve_branch} failed in ${top}"; exit 1; }
+        else
+            local roots
+            roots=$(git -C "${top}" rev-list --max-parents=0 HEAD) || { err "git rev-list --max-parents=0 HEAD failed in ${top}"; exit 1; }
+            base_commit="${roots##*$'\n'}"
         fi
     fi
 
-    if [[ -n "${modified_files_str}" ]]; then
-        modified_files_str=$(echo "${modified_files_str}" | sort -u)
+    # Non-string entries cannot be matched; stop instead of silently skipping them (jq would fail inside
+    # the process substitution below, where set -e cannot see it).
+    local bad_entries
+    bad_entries=$(jq -r '.sealed_files | to_entries[] | select(.value | type != "string") | .key' "${SETTINGS}") || { err "cannot read sealed_files from ${SETTINGS}"; exit 1; }
+    if [[ -n "${bad_entries}" ]]; then
+        err "sealed_files entries must be strings; non-string at index (0-based): ${bad_entries//$'\n'/, }"
+        exit 1
     fi
 
-    if [[ -z "${modified_files_str}" ]]; then
-        ok "No modified files detected."
-        return 0
-    fi
+    jq -j '.sealed_files[] + "\u0000"' "${SETTINGS}" > "${SEAL_TMP}/sealed" || { err "cannot read sealed_files from ${SETTINGS}"; exit 1; }
+    local sealed_files=()
+    local sealed
+    while IFS= read -r -d '' sealed; do
+        sealed_files+=("${sealed}")
+    done < "${SEAL_TMP}/sealed"
 
-    violations=""
-    while IFS= read -r sealed; do
-        [[ -z "${sealed}" ]] && continue
-        while IFS= read -r modified; do
-            [[ -z "${modified}" ]] && continue
+    # NUL-separated so names with spaces or newlines survive. Four sources: committed changes, staged
+    # changes, working-tree changes and untracked files. --no-renames lists both sides of a rename.
+    # Paths are relative to the top-level, so the result does not depend on the current subdirectory.
+    # Duplicates are removed by sort -u over a newline-separated stream: the NUL record separator becomes \n
+    # and a newline inside a name becomes byte 1 (\001), so it cannot split a record. Both are mapped back after
+    # sorting. sort -z is not available on macOS, hence this pipeline instead of a bash scan.
+    # Each git command writes its own file; a failing command stops the script and names itself.
+    run_git() {
+        local out="$1" label="$2"
+        shift 2
+        if ! git -C "${top}" "$@" > "${out}"; then
+            err "${label} failed in ${top}"
+            exit 1
+        fi
+    }
+    : > "${SEAL_TMP}/committed"
+    if git -C "${top}" rev-parse --verify -q HEAD >/dev/null; then
+        run_git "${SEAL_TMP}/committed" "git diff HEAD" diff --no-renames --name-only -z "${base_commit}" HEAD
+    fi
+    run_git "${SEAL_TMP}/staged" "git diff --cached" diff --no-renames --name-only -z --cached "${base_commit}"
+    run_git "${SEAL_TMP}/worktree" "git diff" diff --no-renames --name-only -z "${base_commit}"
+    run_git "${SEAL_TMP}/untracked" "git ls-files --others" ls-files --others --exclude-standard -z
+
+    if ! cat "${SEAL_TMP}/committed" "${SEAL_TMP}/staged" "${SEAL_TMP}/worktree" "${SEAL_TMP}/untracked" | LC_ALL=C tr '\n\0' '\001\n' | LC_ALL=C sort -u | LC_ALL=C tr '\n\001' '\0\n' > "${SEAL_TMP}/paths"; then
+        err "could not merge changed-path lists in ${top}"
+        exit 1
+    fi
+    local paths=() path i
+    while IFS= read -r -d '' path; do
+        paths+=("${path}")
+    done < "${SEAL_TMP}/paths"
+
+    local changed=${#paths[@]} violations="" modified hit n
+    for ((n = 0; n < ${#paths[@]}; n++)); do
+        modified="${paths[$n]}"
+        for ((i = 0; i < ${#sealed_files[@]}; i++)); do
+            sealed="${sealed_files[$i]}"
+            hit=0
             if [[ "${sealed}" == */ ]]; then
-                [[ "${modified}" == "${sealed}"* ]] && violations="${violations} ${modified}"
-            else
-                [[ "${modified}" == "${sealed}" ]] && violations="${violations} ${modified}"
+                if [[ "${modified}" == "${sealed}"* ]]; then hit=1; fi
+            elif [[ "${modified}" == "${sealed}" ]]; then
+                hit=1
             fi
-        done <<< "${modified_files_str}"
-    done < <(jq -r '.sealed_files[]' "${SETTINGS}" 2>/dev/null)
+            if [[ ${hit} -eq 1 ]]; then
+                violations="${violations}"$'\n  '"${modified}"
+                break
+            fi
+        done
+    done
 
     if [[ -n "${violations}" ]]; then
         err "Sealed file(s) were modified:${violations}"
         exit 1
     fi
 
-    local modified_count
-    modified_count=$(echo "${modified_files_str}" | wc -l | tr -d ' ')
-    ok "Sealed file check passed (${modified_count} modified, none sealed)."
+    if [[ ${changed} -eq 0 ]]; then
+        ok "No modified files detected."
+        return 0
+    fi
+
+    ok "Sealed file check passed (${changed} modified, none sealed)."
 }
 
 check_plan_schema() {

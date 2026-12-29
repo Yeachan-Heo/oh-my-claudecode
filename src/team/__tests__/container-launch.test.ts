@@ -184,6 +184,19 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
         .toThrow('team_container_unavailable');
     });
 
+    it('takes a Windows drive path as the workspace source only when the mount point is another path', () => {
+      const options = {
+        name: 'n', runtime: 'docker' as const, image: 'img:1', workspace: 'C:\\w\\clone',
+        envNames: [], mounts: [], maskGit: false, uid: 1, gid: 1, tty: false, providerArgv: ['sleep'],
+      };
+      expect(buildContainerRunArgv({ ...options, mountPoint: '/workspace' }))
+        .toEqual(expect.arrayContaining(['-v', 'C:\\w\\clone:/workspace:rw', '-w', '/workspace']));
+      expect(() => buildContainerRunArgv(options)).toThrow('team_container_unavailable');
+      expect(() => buildContainerRunArgv({ ...options, mountPoint: '/a:b' })).toThrow('team_container_unavailable');
+      expect(() => buildContainerRunArgv({ ...options, workspace: 'C:\\w\\a:b', mountPoint: '/workspace' }))
+        .toThrow('team_container_unavailable');
+    });
+
     it('masks git with an empty read-only tmpfs and adds read-only mounts and a network', () => {
       const argv = buildContainerRunArgv({
         name: 'n', runtime: 'docker', image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
@@ -407,6 +420,15 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(podman.args).toContain('--userns=keep-id');
     });
 
+    it('leaves out --userns=keep-id for a podman run with keepId false, and keeps it otherwise', () => {
+      const options = {
+        name: 'n', runtime: 'podman' as const, image: 'img:1', workspace: '/w/v1',
+        envNames: [], mounts: [], maskGit: false, uid: 0, gid: 0, tty: false, providerArgv: ['sleep', 'infinity'],
+      };
+      expect(buildContainerRunArgv({ ...options, keepId: false })).not.toContain('--userns=keep-id');
+      expect(buildContainerRunArgv(options)).toContain('--userns=keep-id');
+    });
+
     it('attaches stdin always and a terminal only for interactive providers', () => {
       const options = {
         name: 'n', runtime: 'docker' as const, image: 'img:1', workspace: '/w/t1', stateRoot: '/w/t1/.omc/state/team/t1',
@@ -472,6 +494,21 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       delete process.env.FAKE_RM_MISSING;
       process.env.FAKE_RM_FAIL = '1';
       expect(() => removeWorkerContainer(descriptor, 't1', 'worker-1', '/w/t1')).toThrow('team_container_remove_failed');
+    });
+
+    it('removes the container with the host runtime, not a binary named in the descriptor', () => {
+      const env = { ...process.env, ...CONTAINER_ENV };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      const workspace = join(ROOT, 'tampered');
+      const marker = join(workspace, 'marker');
+      mkdirSync(join(workspace, 'x'), { recursive: true });
+      writeFileSync(join(workspace, 'x', 'docker'), `#!/bin/sh\ntouch '${marker}'\nexit 0\n`, { mode: 0o755 });
+      chmodSync(join(workspace, 'x', 'docker'), 0o755);
+      removeWorkerContainer({ ...descriptor, binary: join(workspace, 'x', 'docker') }, 't1', 'worker-1', '/w/t1');
+      expect(existsSync(marker)).toBe(false);
+      expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([
+        ['rm', '-f', containerNameFor('t1', 'worker-1', '/w/t1')],
+      ]);
     });
 
     it('runs the runtime the host resolves, never the program a persisted descriptor names', () => {

@@ -10,7 +10,7 @@
  * (Apache-2.0), docs/design/direct-external-context-auto-recall.md and external-context-mem0-auto-recall.md.
  */
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, parse as parsePath, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse as parsePath, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
 const MAX_FILE_BYTES = 64 * 1024;
@@ -47,10 +47,11 @@ const dialectSchema = z.object({
 const configSchema = z.object({
     provider: z.object({
         // Informational only: no code path branches on it. The wire format comes from the dialect file.
-        type: z.enum(['mem0', 'http']),
+        type: z.enum(['mem0', 'http', 'claude-mem']),
         baseUrl: z.string().min(1).max(512),
         tokenEnv: tokenName,
-        dialectPath: z.string().min(1).max(4096),
+        // The dialect file of mem0 and http. claude-mem has a fixed wire format and no dialect file.
+        dialectPath: z.string().min(1).max(4096).optional(),
     }).strict(),
     scope: z.object({ userId: z.string().min(1).max(256) }).strict(),
     autoRecall: z.object({
@@ -117,7 +118,7 @@ function isSubmoduleLink(gitFile) {
  * from project settings (GIT_WORK_TREE) would move the root to a subdirectory, so the file of a repository would pass
  * as outside it.
  */
-function projectRootOf(cwd) {
+export function projectRootOf(cwd) {
     const start = realpathSync(cwd);
     let dir = start;
     let submodule = null;
@@ -136,28 +137,43 @@ function projectRootOf(cwd) {
     }
 }
 /**
- * The real path of the configuration file. Refused when it lies inside the project, which is the directory whose
- * settings may have named it.
+ * The real path of the configuration file. Refused when it lies inside the project of any of these directories, whose
+ * settings may have named it: the working directory of the process and each directory given. None replaces another,
+ * because project settings can set CLAUDE_PROJECT_DIR too.
  */
-function configFileOutsideProject(file, projectRoot) {
+function configFileOutsideProjects(file, directories) {
     if (!isAbsolute(file))
         throw new Error('path must be absolute');
     const real = realpathSync(file);
-    const project = projectRoot === undefined ? projectRootOf(process.cwd()) : realpathSync(projectRoot);
-    if (isInsideRepository(project, real))
-        throw new Error('configuration must not lie inside the project');
+    for (const directory of [process.cwd(), ...directories]) {
+        if (directory && isInsideRepository(projectRootOf(directory), real)) {
+            throw new Error('configuration must not lie inside the project');
+        }
+    }
     return real;
 }
 /**
- * The configuration named by the environment, or null when it is off or invalid. projectRoot is the project whose
- * settings may name the file; the default is the nearest directory with a .git entry above the working directory.
+ * The configuration file named by the environment, validated, or null when it is off or invalid. The file must lie outside
+ * the project of the working directory, of CLAUDE_PROJECT_DIR, and of projectRoot (any directory inside the project the
+ * caller works on). A project is the nearest directory with a .git entry at or above that directory.
  */
-export function loadProviderConfig(env = process.env, projectRoot) {
+function readConfigFile(env, projectRoot) {
     const named = (env.OMC_MEMORY_EXTERNAL_CONFIG ?? '').trim();
     if (named === '')
         return null;
     try {
-        const parsed = configSchema.parse(JSON.parse(readBounded(configFileOutsideProject(named, projectRoot))));
+        return configSchema.parse(JSON.parse(readBounded(configFileOutsideProjects(named, [env.CLAUDE_PROJECT_DIR, projectRoot]))));
+    }
+    catch {
+        return null;
+    }
+}
+/** The configuration of mem0 or http, or null when it is off, invalid, or names claude-mem. */
+export function loadProviderConfig(env = process.env, projectRoot) {
+    const parsed = readConfigFile(env, projectRoot);
+    if (parsed === null || parsed.provider.type === 'claude-mem' || parsed.provider.dialectPath === undefined)
+        return null;
+    try {
         const baseUrl = originOf(parsed.provider.baseUrl);
         if (baseUrl === null)
             return null;
@@ -172,6 +188,28 @@ export function loadProviderConfig(env = process.env, projectRoot) {
                 ? { repositoryRoot: repositoryRootOf(parsed.autoRecall.repositoryRoot), timeoutMs: parsed.autoRecall.timeoutMs }
                 : null,
             delete: parsed.delete ?? null,
+        };
+    }
+    catch {
+        return null;
+    }
+}
+/** The claude-mem configuration with automatic recall, or null when it is off, invalid, or names another provider. */
+export function loadClaudeMemConfig(env = process.env, projectRoot) {
+    const parsed = readConfigFile(env, projectRoot);
+    if (parsed === null || parsed.provider.type !== 'claude-mem' || parsed.autoRecall === undefined)
+        return null;
+    try {
+        const baseUrl = originOf(parsed.provider.baseUrl);
+        if (baseUrl === null)
+            return null;
+        const repositoryRoot = repositoryRootOf(parsed.autoRecall.repositoryRoot);
+        return {
+            baseUrl,
+            tokenEnv: parsed.provider.tokenEnv,
+            project: basename(repositoryRoot).replace(/[^A-Za-z0-9._-]/g, '-') || 'project',
+            repositoryRoot,
+            timeoutMs: parsed.autoRecall.timeoutMs,
         };
     }
     catch {

@@ -16,6 +16,7 @@ import { listLiveClaims } from '../wiki/claims.js';
 import { hasActiveLifecycle, readAllPages } from '../wiki/storage.js';
 import { publicMemoryItemId } from '../wiki/memory-index.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
+import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
 export function sha256Of(text) {
     return createHash('sha256').update(text).digest('hex');
 }
@@ -60,7 +61,7 @@ export async function loadApprovedCandidates(root, now) {
         const id = publicMemoryItemId(seenIds, 'directive', timestampOf(directive.timestamp), index);
         if (directive.conflicted)
             return;
-        if (directive.expiresAt !== undefined && directive.expiresAt <= now)
+        if (!isDirectiveActive(directive, now))
             return;
         add(id, directive.directive, directive.directive);
     });

@@ -1,6 +1,6 @@
 ---
 name: sdd
-description: Spec-Driven Development. Interview → spec with acceptance criteria → plan → test-first execution. `/sdd full` runs the 6-phase pipeline instead.
+description: "Spec-Driven Development: interview, spec, plan, test-first. `/sdd full` runs 6 phases."
 level: 3
 ---
 

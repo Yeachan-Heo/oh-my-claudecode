@@ -1,6 +1,6 @@
 ---
 name: ai-slop-cleaner
-description: Clean AI-generated code slop with a regression-safe, deletion-first workflow; --comments audits comments, --agent-docs audits agent instructions, and --review is read-only
+description: "Clean AI code slop, deletion first; --comments, --agent-docs audit; --review is read-only."
 level: 3
 metadata:
   credits:

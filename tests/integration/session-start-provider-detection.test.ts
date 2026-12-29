@@ -47,6 +47,15 @@ const MODELS: [string, Record<string, string>, boolean][] = [
   ["a blank CLAUDE_MODEL before a Claude ANTHROPIC_MODEL", { CLAUDE_MODEL: "  ", ANTHROPIC_MODEL: "claude-sonnet-4-6" }, false],
   ["only blank session models", { CLAUDE_MODEL: " ", ANTHROPIC_MODEL: "\t" }, false],
   ["a Claude model ID", { ANTHROPIC_MODEL: "claude-sonnet-4-6" }, false],
+  // Claude Code's own names (tier aliases, opusplan, default, best), with or without a context suffix, are not a foreign provider.
+  ["the opusplan name", { ANTHROPIC_MODEL: "opusplan" }, false],
+  ["the default name", { ANTHROPIC_MODEL: "default" }, false],
+  ["the best name", { CLAUDE_MODEL: "best" }, false],
+  ["a tier alias", { ANTHROPIC_MODEL: "opus" }, false],
+  ["an opus[1m] session", { ANTHROPIC_MODEL: "opus[1m]" }, false],
+  ["a sonnet[1m] session", { ANTHROPIC_MODEL: "sonnet[1m]" }, false],
+  ["a non-Claude name with a [1m] suffix", { ANTHROPIC_MODEL: "deepseek-chat[1m]" }, true],
+  ["a bare name that only contains a tier alias", { ANTHROPIC_MODEL: "my-opus-proxy" }, true],
   ["no model", {}, false],
 ];
 
@@ -162,6 +171,20 @@ describe("SessionStart hooks: provider detection from the session model", () => 
 
     it("the Vertex flag with ' true ' (padded) announces the override (issue #5131)", () => {
       expect(context(entrypoint, { CLAUDE_CODE_USE_VERTEX: " true ", ANTHROPIC_MODEL: "claude-sonnet-4-6" })).toContain("[MODEL ROUTING OVERRIDE");
+    }, 20000);
+
+    const LOOPBACK = { ANTHROPIC_BASE_URL: "http://127.0.0.1:18787", ANTHROPIC_MODEL: "claude-sonnet-4-6" };
+
+    it("the loopback proxy of omc --headroom (OMC_PROXY_TRANSPARENT=1, its port) is not a foreign provider", () => {
+      expect(context(entrypoint, { ...LOOPBACK, OMC_PROXY_TRANSPARENT: "1", OMC_ALLOW_LOOPBACK_PROXY_PORT: "18787" })).not.toContain("[MODEL ROUTING OVERRIDE");
+    }, 20000);
+
+    it("the same loopback URL without the transparent marker still announces the override", () => {
+      expect(context(entrypoint, { ...LOOPBACK, OMC_ALLOW_LOOPBACK_PROXY_PORT: "18787" })).toContain("[MODEL ROUTING OVERRIDE");
+    }, 20000);
+
+    it("the transparent marker does not exempt a loopback URL on another port", () => {
+      expect(context(entrypoint, { ...LOOPBACK, OMC_PROXY_TRANSPARENT: "1", OMC_ALLOW_LOOPBACK_PROXY_PORT: "19999" })).toContain("[MODEL ROUTING OVERRIDE");
     }, 20000);
   });
 });

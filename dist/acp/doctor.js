@@ -2,7 +2,8 @@
  * Diagnostics for `omc acp doctor`: the adapter's --version, and reaping of orphaned adapters.
  */
 import { spawn } from 'node:child_process';
-import { adapterEnv, resolveAdapterInvocation } from './client.js';
+import { homedir } from 'node:os';
+import { adapterEnv, adapterStartDir, resolveAdapterInvocation } from './client.js';
 import { listSessions, removeControlSocket, saveSession, touch } from './registry.js';
 import { processStartedAt } from './process-identity.js';
 const PROBE_TIMEOUT_MS = 10_000;
@@ -25,6 +26,7 @@ export function probeAdapter(spec) {
             return;
         }
         const child = spawn(invocation.command, invocation.args, {
+            cwd: adapterStartDir(spec, undefined, homedir()),
             env,
             stdio: ['pipe', 'pipe', 'pipe'],
             windowsHide: true,

@@ -45,6 +45,7 @@ export function parseAutoresearchArgs(args: readonly string[]): ParsedAutoresear
   };
 }
 
+/** @deprecated The omc autoresearch command is deprecated. Removed in the next major; see docs/MIGRATION.md. */
 export async function autoresearchCommand(args: string[]): Promise<void> {
   console.log(renderDeprecationMessage(args));
 }

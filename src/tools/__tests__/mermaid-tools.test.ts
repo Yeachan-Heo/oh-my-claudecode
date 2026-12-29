@@ -343,7 +343,7 @@ describe('Mermaid renderer bundles', () => {
       external: [
         'fs', 'path', 'os', 'util', 'stream', 'events', 'buffer', 'crypto', 'http', 'https', 'url',
         'child_process', 'assert', 'module', 'net', 'tls', 'dns', 'readline', 'tty', 'worker_threads',
-        '@ast-grep/napi', 'better-sqlite3',
+        '@ast-grep/napi', 'better-sqlite3', '@discordjs/rest', '@discordjs/voice', '@discordjs/ws', 'opusscript',
       ],
     });
     const inputs = Object.keys(result.metafile.inputs);

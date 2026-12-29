@@ -5,7 +5,8 @@
  *
  * Declarations come from the builtin skills, from the user's skills (CLAUDE_CONFIG_DIR/skills) and from the project's
  * skills (.omc/skills, .claude/skills). A project skill is used only with OMC_TRUST_PROJECT_TOOLS=1 and project skills
- * trusted (OMC_TRUST_PROJECT_SKILLS not 0 or false).
+ * trusted (OMC_TRUST_PROJECT_SKILLS not 0 or false). disableProjectSkills skips project skills even then, and disableRemoteMcp
+ * refuses http and sse servers before they are dialed.
  */
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
@@ -19,6 +20,7 @@ import { getBuiltinSkill, parseSkillMcpServers } from '../features/builtin-skill
 import { redactTokens } from '../notifications/redact.js';
 import { AuthorizationRequired, LocalError, closeOAuthSessions, fetchSharingRefresh, oauthSessionFor, } from './skill-mcp-oauth.js';
 import { trustProjectSkills } from '../hooks/learner/constants.js';
+import { getSecurityConfig, isRemoteMcpDisabled } from '../lib/security-config.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { childEnv } from '../utils/windows-search.js';
 import { getProjectOmcDir } from '../lib/worktree-paths.js';
@@ -95,7 +97,7 @@ function projectSkillsDirs(cwd) {
  * has the name, the error says so.
  */
 export function skillMcpServers(skill, cwd = process.cwd()) {
-    const projectTrusted = process.env.OMC_TRUST_PROJECT_TOOLS === '1' && trustProjectSkills();
+    const projectTrusted = process.env.OMC_TRUST_PROJECT_TOOLS === '1' && trustProjectSkills(cwd);
     let skippedProject = false;
     for (const dir of projectSkillsDirs(cwd)) {
         const metadata = skillFileMetadata(dir, skill);
@@ -118,7 +120,9 @@ export function skillMcpServers(skill, cwd = process.cwd()) {
     if (builtinServers)
         return builtinServers;
     if (skippedProject) {
-        throw new LocalError(`project skill not trusted: ${skill} (set OMC_TRUST_PROJECT_TOOLS=1 to use the MCP servers of project skills)`);
+        throw new LocalError(getSecurityConfig(cwd).disableProjectSkills
+            ? `project skill not used: ${skill} (disableProjectSkills is set)`
+            : `project skill not trusted: ${skill} (set OMC_TRUST_PROJECT_TOOLS=1 to use the MCP servers of project skills)`);
     }
     throw new LocalError(`no skill named ${skill} declares MCP servers`);
 }
@@ -126,7 +130,12 @@ function resolveServer(skill, server) {
     const servers = skillMcpServers(skill);
     if (!Object.hasOwn(servers, server))
         throw new LocalError(`skill ${skill} has no MCP server ${server}`);
-    return servers[server];
+    const config = servers[server];
+    // A http or sse server is a connection out, so it is refused here, before any transport is created.
+    if (config.type !== 'stdio' && isRemoteMcpDisabled()) {
+        throw new LocalError(`skill ${skill} server ${server} is a remote ${config.type} server, and remote MCP servers are disabled (disableRemoteMcp); nothing was connected.`);
+    }
+    return config;
 }
 /** The environment of a stdio server: only PATH and HOME from this process, then the variables the skill lists. */
 function childEnvironment(extra) {

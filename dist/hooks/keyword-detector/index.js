@@ -57,10 +57,7 @@ const OUROBOROS_BRAND_AT_START = /^\s*\/?(?:ouroboros|ooo)\b/i;
 const KEYWORD_SKIP_PREDICATES = {
     'deep-interview': (text) => OUROBOROS_BRAND_AT_START.test(text),
 };
-/**
- * Priority order for keyword detection. The skill-trigger criteria list in the
- * judgment-point registry is checked against it (points-registry-parity test).
- */
+/** Priority order for keyword detection. */
 export const KEYWORD_PRIORITY = [
     'cancel', 'ralph', 'autopilot', 'team',
     'ralplan', 'tdd', 'code-review', 'security-review',
@@ -176,6 +173,8 @@ function stripPastedCommandPayloads(text) {
     let previousLineWasUserRequest = false;
     for (const line of lines) {
         const trimmed = line.trim();
+        // Patterns that end in `$` are tested on the line without its CR, so CRLF input matches like LF.
+        const bare = line.replace(/\r$/, '');
         if (insideMagicKeywordBlock) {
             if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
                 insideRoleBlock = opensRoleBlock(trimmed);
@@ -184,7 +183,7 @@ function stripPastedCommandPayloads(text) {
                 magicBlockSawRequestPayload = false;
                 continue;
             }
-            if (USER_REQUEST_LINE_PATTERN.test(line)) {
+            if (USER_REQUEST_LINE_PATTERN.test(bare)) {
                 magicBlockSawUserRequest = true;
                 magicBlockSawRequestPayload = false;
                 continue;
@@ -204,7 +203,7 @@ function stripPastedCommandPayloads(text) {
             }
             continue;
         }
-        if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
+        if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(bare)) {
             insideMagicKeywordBlock = true;
             magicBlockSawUserRequest = false;
             magicBlockSawRequestPayload = false;
@@ -227,16 +226,16 @@ function stripPastedCommandPayloads(text) {
             previousLineWasUserRequest = false;
             continue;
         }
-        if (USER_REQUEST_LINE_PATTERN.test(line) || SKILL_TRANSCRIPT_LINE_PATTERN.test(line)) {
-            previousLineWasUserRequest = USER_REQUEST_LINE_PATTERN.test(line);
+        if (USER_REQUEST_LINE_PATTERN.test(bare) || SKILL_TRANSCRIPT_LINE_PATTERN.test(bare)) {
+            previousLineWasUserRequest = USER_REQUEST_LINE_PATTERN.test(bare);
             continue;
         }
-        if (SHELL_TRANSCRIPT_LINE_PATTERN.test(line) && !/^\s*\$\w/.test(line)) {
+        if (SHELL_TRANSCRIPT_LINE_PATTERN.test(bare) && !/^\s*\$\w/.test(bare)) {
             continue;
         }
         if (insideDiffBlock) {
             // Diff context lines start with a space, so the untrimmed line is tested as well.
-            if (GIT_DIFF_CONTINUATION_PATTERNS.some((pattern) => pattern.test(trimmed) || pattern.test(line))) {
+            if (GIT_DIFF_CONTINUATION_PATTERNS.some((pattern) => pattern.test(trimmed) || pattern.test(bare))) {
                 continue;
             }
             insideDiffBlock = false;
@@ -266,7 +265,7 @@ export const NON_LATIN_SCRIPT_PATTERN =
  * with a bare `[\w.-]`). Building the path regex from this shared constant
  * avoids the class drifting across its repeated uses below.
  */
-const PATH_SEGMENT_CHARS = '[\\w.\\-\\u3000-\\u9FFF\\uAC00-\\uD7AF\\u0400-\\u04FF\\u0600-\\u06FF\\u0900-\\u097F\\u0E00-\\u0E7F\\u1000-\\u109F]';
+const PATH_SEGMENT_CHARS = '[\\w.\\-\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u024F\\u3000-\\u9FFF\\uAC00-\\uD7AF\\u0400-\\u04FF\\u0600-\\u06FF\\u0900-\\u097F\\u0E00-\\u0E7F\\u1000-\\u109F]';
 /**
  * File-path matcher used by sanitizeForKeywordDetection. Requires at least one
  * slash-terminated directory segment `(?:SEG+/)+` (optionally preceded by a `/`;
@@ -342,7 +341,7 @@ const ENGLISH_HELP_REQUEST_PATTERN = /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:
 const TASK_ACTION_VERB_PATTERN = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build|create|make|run|start|enable|activate|invoke|trigger|launch)\b|(?:ทำ|ทํา|สร้าง|แก้|เปิด|รัน|เรียก|เริ่ม|만들어줘|만들어|생성해|추가해|수정해|편집해|작성해|구현해|고쳐(?:줘)?|실행해|作成して|作って|修正して|直して|追加して|実装して|更新して|実行して|创建|生成|修复|修改|构建|实现|执行)/iu;
 const RESULTS_REPORTING_REQUEST_PATTERN = /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
-const QUOTED_SPAN_PATTERN = /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|‘[^’\n]{1,400}’/g;
+const QUOTED_SPAN_PATTERN = /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|„[^”\n]{1,400}”|‘[^’\n]{1,400}’/g;
 const REFERENCE_META_PATTERNS = [
     /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
     /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
@@ -777,8 +776,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
     if (leadingPrefix && /[$/!:]/.test(text.slice(0, position)))
         return true;
     const { start: lineStart, end: lineEnd } = getLineBounds(text, position);
-    // $, ! and slash directly before the alias on its line is explicit invocation syntax, also on a later line.
-    if (/^[ \t]*[$/!]$/.test(text.slice(lineStart, position)))
+    // $, ! and slash directly before the alias on its line, and force: opening the line, are explicit invocation syntax, also on a later line.
+    if (/^(?:[ \t]*[$/!]|force:[ \t]*)$/i.test(text.slice(lineStart, position)))
         return true;
     const headStart = Math.max(lineStart, position - 80);
     const tail = text.slice(headStart, position);
@@ -912,9 +911,9 @@ function findActionableAutopilotAliasMatch(text, pattern) {
         const keyword = match[0];
         if (!hasExplicitAutopilotInvocationContext(text, match.index, keyword.length, keyword))
             continue;
-        // A namespaced or $ / ! / slash-prefixed command is unambiguous, whatever surrounds it.
+        // A namespaced or $ / ! / slash / force:-prefixed command is unambiguous, whatever surrounds it.
         const linePrefix = text.slice(getLineBounds(text, match.index).start, match.index);
-        if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^[ \t]*[$/!]$/.test(linePrefix)) {
+        if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^(?:[ \t]*[$/!]|force:[ \t]*)$/i.test(linePrefix)) {
             return { keyword, position: match.index };
         }
         // A command that opens its line with a command verb is judged on its own line, so a help question on an
@@ -1075,15 +1074,15 @@ export function getAllKeywords(text) {
  * This is the recommended function to use in the bridge hook for keyword detection.
  */
 export function getAllKeywordsWithSizeCheck(text, options = {}) {
-    const { enabled = true, smallWordLimit = 50, largeWordLimit = 200, suppressHeavyModesForSmallTasks = true, jevTaskSizeResult, } = options;
+    const { enabled = true, smallWordLimit = 50, largeWordLimit = 200, suppressHeavyModesForSmallTasks = true, } = options;
     // Claude Code handles ultrathink natively. Keep it out of bridge routing
     // without changing the raw keyword detection API.
     const keywords = getAllKeywords(text).filter(keyword => keyword !== 'ultrathink');
     if (!enabled || !suppressHeavyModesForSmallTasks || keywords.length === 0) {
-        return { keywords, taskSizeResult: jevTaskSizeResult ?? null, suppressedKeywords: [] };
+        return { keywords, taskSizeResult: null, suppressedKeywords: [] };
     }
     const thresholds = { smallWordLimit, largeWordLimit };
-    const taskSizeResult = jevTaskSizeResult ?? classifyTaskSize(text, thresholds);
+    const taskSizeResult = classifyTaskSize(text, thresholds);
     // Only suppress heavy modes for small tasks
     if (taskSizeResult.size !== 'small') {
         return { keywords, taskSizeResult, suppressedKeywords: [] };

@@ -3,7 +3,7 @@
  *
  * Assertions per file:
  *   1. Contains the `## Parallel session caveats` heading.
- *   2. Contains the exact session-id-source sentence.
+ *   2. Contains the exact session-id-source sentence (self-improve has its own, see SESSION_ID_SENTENCE_OVERRIDES).
  *   3. Contains all four required bullet labels.
  */
 
@@ -27,6 +27,11 @@ const REQUIRED_HEADING = "## Parallel session caveats";
 const REQUIRED_SESSION_ID_SENTENCE =
   "OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts.";
 
+// self-improve takes its session id from the host text (Setup step 2), not from OMC_SESSION_ID.
+const SESSION_ID_SENTENCE_OVERRIDES: Record<string, string> = {
+  "self-improve": "`${CLAUDE_SESSION_ID}` in the text, else `$CLAUDE_CODE_SESSION_ID` in Bash (Setup step 2).",
+};
+
 const REQUIRED_BULLETS = [
   "**Multi-repo workspace anchor:**",
   "**Session id source:**",
@@ -48,9 +53,10 @@ describe("skill-parallel-caveats doc-lint", () => {
 
     it(`${skillName}: contains exact session-id-source sentence`, () => {
       const content = readFileSync(filePath, "utf-8");
+      const expected = SESSION_ID_SENTENCE_OVERRIDES[skillName] ?? REQUIRED_SESSION_ID_SENTENCE;
       expect(
-        content.includes(REQUIRED_SESSION_ID_SENTENCE),
-        `Missing exact session-id-source sentence in ${relativePath}:\n  "${REQUIRED_SESSION_ID_SENTENCE}"`
+        content.includes(expected),
+        `Missing exact session-id-source sentence in ${relativePath}:\n  "${expected}"`
       ).toBe(true);
     });
 

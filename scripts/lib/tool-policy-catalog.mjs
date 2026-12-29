@@ -27,6 +27,11 @@ const SQL_DESTRUCTIVE = /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b|\bDEL
 const CLOUD_CLIS = new Set(['aws', 'gcloud', 'az']);
 const CLOUD_DELETE_WORDS = new Set(['delete', 'rm', 'terminate-instances']);
 const RUNNERS = new Set([...SHELLS, ...INTERPRETERS, 'eval', 'source', '.']);
+// What runs whatever text it reads from a pipe, whatever came before it.
+const SHELL_LIKE = new Set([...SHELLS, 'eval', 'source', '.']);
+// A download program named anywhere in the command text: after a separator, a quote, a bracket or a substitution.
+// The one pipe that passes: the whole call is cat <plain path> | <interpreter>. The file is read by the interpreter, not run.
+const CAT_TO_INTERPRETER = /^[ \t]*cat[ \t]+[A-Za-z0-9._\/][A-Za-z0-9._\/-]*[ \t]*\|[ \t]*(?:python3?|perl|ruby|node)[ \t\r\n]*$/;
 const MAX_NESTED = 4;
 // A secret flag or assignment and its value. A quoted value is taken whole (a password with spaces, an unclosed quote to the end of the
 // text); an unquoted value ends at a space or a shell operator, so `cat /etc/passwd | sh` keeps its pipe.
@@ -38,6 +43,15 @@ const SECRET_TOKEN = /\b(?:sk|ghp|gho|xox[abpr])[-_][A-Za-z0-9_-]{8,}|AKIA[0-9A-
 
 // The directories directly under the working directory that a recursive rm may remove (the default of block-rm-rf).
 export const RM_EXEMPT = ['node_modules', 'dist', 'build', '.next', '__pycache__', 'coverage', '.turbo'];
+
+// The guards that one switch enables together (tool-policy setGuardSet). block-rm-rf is not in it: it also refuses ordinary build directories.
+export const GUARD_SET = Object.freeze([
+  'block-curl-pipe-sh',
+  'infra-terraform-destroy',
+  'infra-kubectl-delete',
+  'infra-cloud-delete',
+  'protect-env-files',
+]);
 
 // The text a log row keeps: the argv or the path with the values of secrets replaced.
 export function maskArgv(text) {
@@ -495,9 +509,10 @@ export const POLICIES = [
     'remote',
     BASH,
     'Refuses input piped into a shell or an interpreter, such as curl ... | sh, and a download run through $(...) or <(...) in a shell.',
-    ({ bash }) => {
+    ({ toolInput, bash }) => {
       const reason = 'input piped into a shell or an interpreter runs code nobody read; save it to a file and read it first';
       const isRunner = (command) => RUNNERS.has(commandOf(command.words).name);
+      if (CAT_TO_INTERPRETER.test(typeof toolInput?.command === 'string' ? toolInput.command : '')) return ALLOW;
       for (const pipeline of bash?.pipelines ?? []) {
         if (pipeline.slice(1).some(isRunner)) return deny(reason);
       }

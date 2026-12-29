@@ -1,6 +1,6 @@
 ---
 name: minimal-prose-discipline
-description: "Writing-time discipline for the prose an agent speaks to a human (replies, reports, pointers): a protected core never rewritten (code, commands, paths, errors, negators, numbers), filler dies, no narration, auto-clarity where terse misleads"
+description: "Use for replies and reports to humans: cut filler, keep code, errors, numbers and negations."
 level: 3
 ---
 

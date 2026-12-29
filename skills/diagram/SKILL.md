@@ -1,6 +1,6 @@
 ---
 name: diagram
-description: "Use the smallest visual when prose must carry structure—control flow, call depth, module ownership, or change shape: pseudocode, call tree, component/file tree, Mermaid diagram, or diff. Skip it when prose already answers the question."
+description: "Show control flow as tree, Mermaid diagram, or diff. Skip it when prose already answers the question"
 level: 2
 ---
 

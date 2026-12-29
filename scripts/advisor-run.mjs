@@ -13,7 +13,7 @@ import { dirname, join } from 'path';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { advisorConfig, advisorDir, appendInboxEntry, capBytes, NOTE_MAX_BYTES, readAdvisorState, releaseRunLock, SEVERITIES, updateAdvisorStateWhenFree, VERDICTS } from './lib/advisor.mjs';
+import { advisorConfig, advisorDir, appendInboxEntry, capBytes, NOTE_MAX_BYTES, readAdvisorState, releaseRunLock, releaseReservation, SEVERITIES, updateAdvisorStateWhenFree, VERDICTS } from './lib/advisor.mjs';
 import { maskSecrets } from './lib/jev-mask.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -125,10 +125,21 @@ function parseReply(stdout) {
   }
 }
 
-/** The cost the reply reports; 0 when it reports none. */
+/** The cost the reply reports, or null when it reports none. */
 function replyCostUsd(stdout) {
   const cost = parseReply(stdout)?.total_cost_usd;
-  return typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : 0;
+  return typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : null;
+}
+
+/**
+ * The state change at the end of a run. costUsd is the cost claude reported: a number, added to the total; null when claude ran
+ * and reported none, so the reservation stays; undefined when claude was never called, so the reservation is given back.
+ */
+function settleRun(current, reservedUsd, costUsd) {
+  return {
+    costUsd: current.costUsd + (typeof costUsd === 'number' ? costUsd : 0),
+    reservedUsd: costUsd === null ? current.reservedUsd : releaseReservation(current, reservedUsd),
+  };
 }
 
 /** Why a run failed: the reply's subtype and result, then stderr, masked and cut. */
@@ -212,7 +223,12 @@ async function runReview(job, dir) {
   const start = state.offset <= size ? state.offset : 0;
   const now = Date.now();
   if (start === size) {
-    updateAdvisorStateWhenFree(dir, (current) => ({ runs: current.runs + 1, lastError: null, lastErrorAt: null }));
+    updateAdvisorStateWhenFree(dir, (current) => ({
+      runs: current.runs + 1,
+      ...settleRun(current, job.reservedUsd ?? 0, undefined),
+      lastError: null,
+      lastErrorAt: null,
+    }));
     return;
   }
   const rendered = renderTranscript(readIncrement(job.transcriptPath, start, size));
@@ -235,34 +251,34 @@ async function runReview(job, dir) {
   let verdict;
   try {
     verdict = parseVerdict(reply);
+    if (verdict.verdict === 'CORRECTION') {
+      appendInboxEntry(advisorDir(job.stateDir), {
+        id: randomUUID(),
+        at: new Date(now).toISOString(),
+        sessionId: job.sessionId,
+        severity: verdict.severity,
+        note: capBytes(maskSecrets(verdict.note), NOTE_MAX_BYTES),
+      });
+    }
   } catch (error) {
-    // A refused reply was still paid for, so its cost is counted with the failure.
+    // A refused reply or a failed inbox write was still paid for, so its cost is counted with the failure.
     error.costUsd = replyCostUsd(reply);
     throw error;
-  }
-  if (verdict.verdict === 'CORRECTION') {
-    appendInboxEntry(advisorDir(job.stateDir), {
-      id: randomUUID(),
-      at: new Date(now).toISOString(),
-      sessionId: job.sessionId,
-      severity: verdict.severity,
-      note: capBytes(maskSecrets(verdict.note), NOTE_MAX_BYTES),
-    });
   }
   updateAdvisorStateWhenFree(dir, (current) => ({
     offset: size,
     runs: current.runs + 1,
-    costUsd: current.costUsd + verdict.costUsd,
+    ...settleRun(current, job.reservedUsd ?? 0, verdict.costUsd),
     lastError: null,
     lastErrorAt: null,
   }));
 }
 
-function recordFailure(dir, error) {
+function recordFailure(dir, job, error) {
   const now = Date.now();
   updateAdvisorStateWhenFree(dir, (current) => ({
     runs: current.runs + 1,
-    costUsd: current.costUsd + (error?.costUsd ?? 0),
+    ...settleRun(current, job?.reservedUsd ?? 0, error?.costUsd),
     lastError: { at: new Date(now).toISOString(), message: capBytes(maskSecrets(String(error?.message ?? error)), 300) },
     lastErrorAt: now,
   }));
@@ -271,11 +287,12 @@ function recordFailure(dir, error) {
 async function main() {
   const jobPath = process.argv[2];
   const dir = dirname(jobPath);
+  let job;
   try {
-    const job = JSON.parse(readFileSync(jobPath, 'utf8'));
+    job = JSON.parse(readFileSync(jobPath, 'utf8'));
     await runReview(job, dir);
   } catch (error) {
-    recordFailure(dir, error);
+    recordFailure(dir, job, error);
   } finally {
     if (existsSync(jobPath)) rmSync(jobPath, { force: true });
     releaseRunLock(dir);

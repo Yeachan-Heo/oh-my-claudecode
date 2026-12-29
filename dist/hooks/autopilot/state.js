@@ -11,7 +11,7 @@ import { join } from "path";
 import { writeModeState, readModeState, clearModeStateFile, emergencyMutateStateFileIf, recoverEmergencyStateFile, writeStateFileLockedIf, } from "../../lib/mode-state-io.js";
 import { resolveSessionStatePaths, getOmcRoot, } from "../../lib/worktree-paths.js";
 import { DEFAULT_CONFIG } from "./types.js";
-import { loadConfig } from "../../config/loader.js";
+import { loadPlanOutputConfig } from "./plan-config.js";
 import { resolvePlanOutputAbsolutePath } from "../../config/plan-output.js";
 import { readRalphState, writeRalphState, clearRalphState, } from "../ralph/index.js";
 import { canStartMode } from "../mode-registry/index.js";
@@ -348,7 +348,7 @@ export function getSpecPath(directory) {
  * Get the plan file path
  */
 export function getPlanPath(directory) {
-    return resolvePlanOutputAbsolutePath(directory, "autopilot-impl", loadConfig());
+    return resolvePlanOutputAbsolutePath(directory, "autopilot-impl", loadPlanOutputConfig(directory));
 }
 /**
  * Transition from Ralph (Phase 2: Execution) to QA (Phase 3)

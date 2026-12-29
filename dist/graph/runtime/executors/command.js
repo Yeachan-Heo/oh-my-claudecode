@@ -424,21 +424,16 @@ function runTargetCommand(target, runId, node, stdoutTail, stderrTail, idempoten
     }, node.timeout_ms, stdoutTail, stderrTail);
 }
 export class CommandNodeExecutor {
-    kinds = ["command"];
-    target;
     cwd;
+    target;
+    kinds = ["command"];
     /**
-     * Without a target, command nodes run on this host through the local shell in `cwd`.
-     * With a target, command nodes run through that target's client.
+     * `cwd` is the working directory of local commands: the process working directory unless given.
+     * Without a target, command nodes run on this host through the local shell.
      */
-    constructor(targetOrCwd, cwd = process.cwd()) {
-        if (typeof targetOrCwd === "string") {
-            this.cwd = targetOrCwd;
-        }
-        else {
-            this.target = targetOrCwd;
-            this.cwd = cwd;
-        }
+    constructor(cwd = process.cwd(), target) {
+        this.cwd = cwd;
+        this.target = target;
     }
     async execute(context) {
         const dispatched = context.node;

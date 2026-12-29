@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { buildProviderEnv, shouldPipePromptViaStdin } from '../../scripts/lib/provider-args.mjs';
 import { verifyGrounding } from '../../scripts/lib/council/grounding.mjs';
-import { diffSources, dispatch, maskDiff } from '../../scripts/lib/council/runner.mjs';
+import { claudeOutputOf, diffSources, dispatch, maskDiff } from '../../scripts/lib/council/runner.mjs';
 import { clearSecurityConfigCache } from '../lib/security-config.js';
 import { councilCommand, councilRunStatus, startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
 
@@ -51,7 +51,12 @@ const STUB_SOURCE = [
   "      process.stderr.write('stub empty answer for seat ' + seat + '\\n');",
   '    }',
   "    emit({ ev: 'end', code: 0 });",
-  '    process.stdout.write((process.env.COUNCIL_STUB_ANSWER && !prompt.includes("You are the council chair") ? process.env.COUNCIL_STUB_ANSWER : text) + "\\n");',
+  "    const answer = (process.env.COUNCIL_STUB_ANSWER && !prompt.includes('You are the council chair') ? process.env.COUNCIL_STUB_ANSWER : text) + '\\n';",
+  "    if (argv.includes('--output-format') && argv[argv.indexOf('--output-format') + 1] === 'json') {",
+  "      process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: process.env.COUNCIL_STUB_JSON_ERROR === '1', result: answer, total_cost_usd: 0.25 }) + '\\n');",
+  '    } else {',
+  '      process.stdout.write(answer);',
+  '    }',
   '    process.exit(0);',
   '  }, 300);',
   '});',
@@ -340,6 +345,44 @@ describe('council diff masking', () => {
     });
     expect(result.status).toBe('valid-grounded');
     expect(result.quotes.verified).toBe(1);
+  });
+});
+
+describe('claude seat output', () => {
+  const resultJson = (fields: Record<string, unknown>): string => JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'Advice.\nVERDICT: APPROVE', ...fields });
+
+  it('gives the result text as the answer and total_cost_usd as the cost', () => {
+    expect(claudeOutputOf(resultJson({ total_cost_usd: 0.25 }))).toEqual({ stdout: 'Advice.\nVERDICT: APPROVE', ok: true, costUsd: 0.25 });
+  });
+
+  it('keeps a long answer whole', () => {
+    const long = 'x'.repeat(300_000);
+    expect(claudeOutputOf(resultJson({ result: long, total_cost_usd: 0.1 })).stdout).toBe(long);
+  });
+
+  it('reads an error result as a failed call and keeps its cost', () => {
+    expect(claudeOutputOf(resultJson({ is_error: true, result: 'Rate limited', total_cost_usd: 0.25 }))).toEqual({ stdout: 'Rate limited', ok: false, costUsd: 0.25 });
+  });
+
+  it('reads a result without a text result as a failed call', () => {
+    expect(claudeOutputOf(JSON.stringify({ type: 'result', total_cost_usd: 0.1 }))).toEqual({ stdout: '', ok: false, costUsd: 0.1 });
+  });
+
+  it('leaves the cost out when total_cost_usd is missing, negative or not a number', () => {
+    expect(claudeOutputOf(resultJson({})).costUsd).toBeUndefined();
+    expect(claudeOutputOf(resultJson({ total_cost_usd: -1 })).costUsd).toBeUndefined();
+    expect(claudeOutputOf(resultJson({ total_cost_usd: '0.1' })).costUsd).toBeUndefined();
+  });
+
+  it('keeps output that is not a JSON result as the answer, with no cost', () => {
+    expect(claudeOutputOf('Advice.\nVERDICT: APPROVE\n')).toEqual({ stdout: 'Advice.\nVERDICT: APPROVE\n', ok: true, costUsd: undefined });
+    expect(claudeOutputOf('{not json')).toEqual({ stdout: '{not json', ok: true, costUsd: undefined });
+    expect(claudeOutputOf('{"a":1}')).toEqual({ stdout: '{"a":1}', ok: true, costUsd: undefined });
+  });
+
+  it('reads the last result message of a JSON array', () => {
+    const output = JSON.stringify([{ type: 'system' }, { type: 'result', result: 'Done', total_cost_usd: 0.5 }]);
+    expect(claudeOutputOf(output)).toEqual({ stdout: 'Done', ok: true, costUsd: 0.5 });
   });
 });
 
@@ -689,6 +732,58 @@ describe('omc council run, wait and status', () => {
     expect(usage.map((line) => line.phase)).toContain('chair');
   });
 
+  it('starts claude with --output-format json, and gemini and codex without it', async () => {
+    await runCouncil(councilEnv());
+    const starts = readJsonLines(stubLog).filter((event) => event.ev === 'start');
+    const claude = starts.filter((event) => event.bin === 'claude');
+    expect(claude.length).toBeGreaterThan(0);
+    for (const event of claude) expect((event.argv as string[]).slice(0, 2)).toEqual(['--output-format', 'json']);
+    for (const event of starts.filter((event) => event.bin !== 'claude')) {
+      expect(event.argv as string[]).not.toContain('--output-format');
+    }
+  });
+
+  it('writes cost_usd on every claude line and on no other line, and keeps the other fields', async () => {
+    const { runDir } = await runCouncil(councilEnv());
+    const usage = readJsonLines(join(runDir, 'usage.jsonl'));
+    const claudeLines = usage.filter((line) => line.provider === 'claude');
+    expect(claudeLines.length).toBeGreaterThan(0);
+    for (const line of claudeLines) {
+      expect(line.cost_usd).toBe(0.25);
+      expect(Object.keys(line).sort()).toEqual(['bytes_in', 'bytes_out', 'cost_usd', 'ms', 'ok', 'phase', 'provider', 'seat']);
+    }
+    for (const line of usage.filter((item) => item.provider !== 'claude')) {
+      expect(line).not.toHaveProperty('cost_usd');
+      expect(Object.keys(line).sort()).toEqual(['bytes_in', 'bytes_out', 'ms', 'ok', 'phase', 'provider', 'seat']);
+    }
+  });
+
+  it('passes the claude answer on as text, not as its JSON result', async () => {
+    await runCouncil(councilEnv());
+    const critiques = promptsOf().filter((prompt) => prompt.includes('Phase: critique'));
+    expect(critiques.length).toBeGreaterThan(0);
+    expect(critiques.some((prompt) => prompt.includes('Seat C:\nAdvice from the stub. See `src/service.ts:1` for the entry point.\nVERDICT: APPROVE'))).toBe(true);
+    expect(critiques.some((prompt) => prompt.includes('"type":"result"'))).toBe(false);
+  });
+
+  it('writes the cost of a claude call that fails, and marks that call failed', async () => {
+    const { runDir } = await runCouncil(councilEnv({ COUNCIL_STUB_JSON_ERROR: '1' }));
+    const claudeLines = readJsonLines(join(runDir, 'usage.jsonl')).filter((line) => line.provider === 'claude');
+    expect(claudeLines.length).toBeGreaterThan(0);
+    for (const line of claudeLines) {
+      expect(line.ok).toBe(false);
+      expect(line.cost_usd).toBe(0.25);
+    }
+  });
+
+  it('writes a cost on every line of a claude-only round, so its total is a number', async () => {
+    const { runDir } = await runCouncil(councilEnv({ OMC_COUNCIL_ROSTER: 'claude,claude,claude' }));
+    const usage = readJsonLines(join(runDir, 'usage.jsonl'));
+    expect(usage).toHaveLength(10);
+    expect(usage.every((line) => typeof line.cost_usd === 'number')).toBe(true);
+    expect(usage.reduce((sum, line) => sum + (line.cost_usd as number), 0)).toBeCloseTo(2.5, 10);
+  });
+
   it('records the chair synthesis in summary.json and in the run directory', async () => {
     const { runDir, summary } = await runCouncil(councilEnv());
     expect(summary?.chair.seat).toBe('A');
@@ -850,5 +945,28 @@ describe('omc council run, wait and status', () => {
     });
     expect(start.exitCode).toBe(1);
     expect(start.message).toContain('disableExternalLLM');
+  });
+});
+
+describe('council seat dispatch on Windows', () => {
+  it('starts the provider through cmd.exe with a fixed command line and sends the prompt over stdin', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-council-cmd-'));
+    const comSpec = join(dir, 'cmd');
+    writeFileSync(comSpec, '#!/bin/sh\necho "$@"\ncat\n', 'utf8');
+    chmodSync(comSpec, 0o755);
+    const runnerUrl = new URL('../../scripts/lib/council/runner.mjs', import.meta.url).href;
+    const { dispatch } = await import(runnerUrl);
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor;
+    vi.stubEnv('COMSPEC', comSpec);
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    try {
+      // A short one-line prompt: on POSIX claude would take it as an argument.
+      const result = await dispatch({ provider: 'claude', prompt: 'a & b', cwd: dir, env: process.env });
+      expect(result.stdout).toBe('/d /s /c claude --output-format json -p --permission-mode plan --no-session-persistence --tools Read,Grep,Glob\na & b');
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      vi.unstubAllEnvs();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

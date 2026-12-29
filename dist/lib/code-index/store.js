@@ -1,14 +1,14 @@
 /**
  * The SQLite store of the code index, at <omcRoot>/state/code-index/index.sqlite. Definitions and text windows are rows of
  * `chunks`, searched through the FTS5 table `chunks_fts`; references and Markdown backtick names have their own tables.
- * better-sqlite3 is loaded when the store opens, so a missing native binding fails the code tools only.
+ * The SQLite engine (better-sqlite3, or node:sqlite as the fallback) is loaded when the store opens, so a missing native
+ * binding fails the code tools only.
  */
-import { createRequire } from 'module';
 import { createHash } from 'crypto';
 import { mkdirSync, realpathSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
+import { loadSqliteEngine } from '../../../scripts/lib/sqlite-engine.mjs';
 import { getOmcRoot } from '../worktree-paths.js';
-const require = createRequire(import.meta.url);
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS files (
   path TEXT PRIMARY KEY,
@@ -83,8 +83,10 @@ function canonicalPath(path) {
 export function openCodeIndex(root) {
     const dbPath = codeIndexDbPath(root);
     mkdirSync(dirname(dbPath), { recursive: true });
-    const Database = require('better-sqlite3');
-    const db = new Database(dbPath);
+    const { Database: DatabaseConstructor, reason } = loadSqliteEngine();
+    if (!DatabaseConstructor)
+        throw new Error(reason ?? 'no SQLite engine with FTS5 is available');
+    const db = new DatabaseConstructor(dbPath);
     db.pragma('journal_mode = WAL');
     db.pragma('busy_timeout = 5000');
     db.exec(SCHEMA);

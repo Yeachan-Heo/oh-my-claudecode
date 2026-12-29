@@ -1,7 +1,8 @@
 /**
  * Home Assistant event source for the channel server: state_changed events from the WebSocket API, filtered and
  * cooled down, sent to the session. Singleton and trusted: only one session runs it, and its events carry no sender.
- * It uses the global WebSocket, so it needs Node 22 or newer; on older Node the start fails with a readable error.
+ * It uses the global WebSocket, as the Slack Socket Mode client does: Node 22 or newer, or Node 20.10+ started with
+ * --experimental-websocket. On any other Node the start fails with a readable error.
  * Enabled by listing `homeassistant` in OMC_CHANNEL_SOURCES. The cooldown drops a change inside its window and does not
  * send it later, so the session can keep the last sent state of an entity until the next change.
  */
@@ -64,10 +65,10 @@ export function formatChange(oldState, newState) {
     let phrase;
     switch (domain) {
         case 'climate':
-            phrase = `HVAC mode changed from '${from}' to '${to}' (current: ${String(attrs.current_temperature ?? 'unknown')}, target: ${String(attrs.temperature ?? 'unknown')})`;
+            phrase = `HVAC mode changed from '${from}' to '${to}' (current: ${clean(String(attrs.current_temperature ?? 'unknown'))}, target: ${clean(String(attrs.temperature ?? 'unknown'))})`;
             break;
         case 'sensor': {
-            const unit = typeof attrs.unit_of_measurement === 'string' ? attrs.unit_of_measurement : '';
+            const unit = typeof attrs.unit_of_measurement === 'string' ? clean(attrs.unit_of_measurement) : '';
             phrase = `changed from ${from}${unit} to ${to}${unit}`;
             break;
         }
@@ -87,10 +88,18 @@ export function formatChange(oldState, newState) {
     }
     return `${name}: ${phrase}`;
 }
-/** The WebSocket endpoint for an HTTP base URL: http becomes ws, https becomes wss. */
+/**
+ * The WebSocket endpoint for a base URL: http becomes ws, https becomes wss, and ws and wss stay as they are. Any other
+ * scheme is an error: the access token is sent over this connection, so it is never sent over a guessed protocol.
+ */
 export function wsUrl(httpUrl) {
     const url = new URL('/api/websocket', httpUrl);
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    if (url.protocol === 'https:' || url.protocol === 'wss:')
+        url.protocol = 'wss:';
+    else if (url.protocol === 'http:' || url.protocol === 'ws:')
+        url.protocol = 'ws:';
+    else
+        throw new Error(`HASS_URL must use http, https, ws or wss, not ${url.protocol}`);
     return url.toString();
 }
 function sleep(ms, signal) {
@@ -110,7 +119,7 @@ function sleep(ms, signal) {
  */
 export async function runHomeassistantSource(ctx, env) {
     if (typeof WebSocket === 'undefined') {
-        throw new Error('the homeassistant source needs Node 22 or newer (global WebSocket)');
+        throw new Error('the homeassistant source needs a global WebSocket: Node 22 or newer, or Node 20.10+ started with --experimental-websocket');
     }
     const token = env.HASS_TOKEN?.trim();
     if (!token)
@@ -169,12 +178,17 @@ function runConnection(url, token, ctx, filters, gate) {
             const newState = change?.new_state;
             if (!change || !newState)
                 return;
+            // A change of attributes only (brightness, temperature, battery) keeps the state. It is not a change to send, and
+            // it must not spend the cooldown window of the entity.
+            if (change.old_state?.state === newState.state)
+                return;
             const entityId = newState.entity_id;
             if (!shouldWatch(entityId, filters) || !gate.admit(entityId, Date.now()))
                 return;
+            // The state is only in content, which the channel server frames as untrusted. meta goes out unframed.
             ctx.emit({
                 content: formatChange(change.old_state, newState),
-                meta: { entity_id: entityId, domain: entityId.split('.')[0], state: newState.state },
+                meta: { entity_id: entityId, domain: entityId.split('.')[0] },
             }).catch((error) => {
                 console.error(`[omc-channel] homeassistant: an event was not sent: ${error instanceof Error ? error.message : String(error)}`);
             });

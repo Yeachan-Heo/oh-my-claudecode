@@ -78,7 +78,7 @@ function getSkillMetadataCache(projectRoot) {
     }
     // Refresh cache
     const candidates = findSkillFiles(projectRoot, {
-        scope: trustProjectSkills() ? "all" : "user",
+        scope: trustProjectSkills(projectRoot) ? "all" : "user",
     });
     const skills = [];
     for (const candidate of candidates) {

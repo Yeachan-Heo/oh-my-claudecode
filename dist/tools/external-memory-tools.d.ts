@@ -1,5 +1,6 @@
 /**
- * Tools of the external memory service (OMC_MEMORY_EXTERNAL_CONFIG). Registered only when the configuration is valid.
+ * Tools of the external memory service (OMC_MEMORY_EXTERNAL_CONFIG). Registered only when the configuration is valid, and under
+ * security.disableExternalLLM only when the service is at a literal loopback address. Every call checks that again.
  *
  * external_memory_search is the on-demand search. It exists only without autoRecall: with autoRecall the prompt hook
  * is the one search of a turn, so the model cannot cause a second one.

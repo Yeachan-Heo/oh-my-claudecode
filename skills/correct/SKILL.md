@@ -1,6 +1,6 @@
 ---
 name: correct
-description: "Eliminate recurring agent mistakes through architecture first, then types, actionable lint, observable tests, and irreducible prose. Prove each enforcement catches a real past mistake with the same command locally and in CI."
+description: "Eliminate recurring agent mistakes: architecture first, then types, lint, tests, prose."
 aliases: []
 metadata:
   credits:

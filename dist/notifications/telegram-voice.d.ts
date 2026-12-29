@@ -28,8 +28,9 @@ export declare function runFfmpeg(args: string[], env?: NodeJS.ProcessEnv): Prom
 /**
  * Downloads an incoming file to `destPath` with owner-only permissions. The Bot API path with the token is built
  * here and never appears in an error message. `maxBytes` is the largest file taken (the Bot API serves files up to 20 MB).
+ * `timeoutMs` is the socket idle timeout of each request.
  */
-export declare function downloadTelegramFile(botToken: string, fileId: string, destPath: string, maxBytes?: number): Promise<void>;
+export declare function downloadTelegramFile(botToken: string, fileId: string, destPath: string, maxBytes?: number, timeoutMs?: number): Promise<void>;
 /**
  * Renders a reply as a voice note and sends it as a reply to `replyTo`. The text is the already redacted
  * last assistant message. speechText turns it into speech, and it is read in `voice.voiceId` from .omc-config.json.

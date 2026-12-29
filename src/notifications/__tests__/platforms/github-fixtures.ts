@@ -3,9 +3,12 @@ import { tmpdir } from "os";
 import { join } from "path";
 
 /**
- * A temporary directory with fake `gh` and `claude` commands (POSIX shell) and JSON fixtures for the GitHub REST
- * paths. `gh api <path>` answers with the fixture named after the path, so `repos/acme/app/issues/12/comments`
- * reads `repos_acme_app_issues_12_comments`. Writes are logged for the assertions.
+ * A temporary directory with fake `gh` and `claude` commands and JSON fixtures for the GitHub REST paths.
+ * `gh api <path>` answers with the fixture named after the path without its query, so
+ * `repos/acme/app/issues/12/comments?since=...` reads `repos_acme_app_issues_12_comments`. A list fixture honors
+ * `since` (against updated_at, submitted_at or created_at, whichever the item has) and `per_page`/`page`, as GitHub
+ * does. A PATCH marks the thread read, and without `all=true` a read thread is left out, as on GitHub. A missing
+ * fixture is a failed call. Writes are logged for the assertions.
  */
 export interface GithubFixture {
   /** Root of the fixture; the state root for the channel lives under it */
@@ -16,6 +19,10 @@ export interface GithubFixture {
   /** Text the claude stub prints; `undefined` restores "stub answer" */
   setAnswer(text: string | undefined): void;
   setClaudeFails(fails: boolean): void;
+  /** While on, the claude stub sleeps until its run is killed */
+  setClaudeHangs(hangs: boolean): void;
+  /** Path of the fixture file that setFixture writes for apiPath */
+  fixturePath(apiPath: string): string;
   setPostFails(fails: boolean): void;
   /** One entry per claude run: its argument vector, oldest first */
   claudeCalls(): string[][];
@@ -29,7 +36,7 @@ export interface GithubFixture {
 export interface GithubThreadFixture {
   id: string;
   reason: string;
-  last_read_at: null;
+  last_read_at: string | null;
   updated_at: string;
   subject: { title: string; url: string; type: "Issue" | "PullRequest" };
   repository: { full_name: string };
@@ -42,21 +49,88 @@ export interface GithubCommentFixture {
   created_at: string;
 }
 
-/** A notification for an issue of acme/app. `reason` is the notification reason; `number` the issue number. */
-export function githubThread(id: string, reason: string, number: number): GithubThreadFixture {
+/** A notification for an issue or a pull request of acme/app. `reason` is the notification reason. */
+export function githubThread(
+  id: string,
+  reason: string,
+  number: number,
+  collection: "issues" | "pulls" = "issues",
+): GithubThreadFixture {
   return {
     id,
     reason,
     last_read_at: null,
     updated_at: "2026-12-19T00:00:00Z",
-    subject: { title: "Fixture", url: `https://api.github.com/repos/acme/app/issues/${number}`, type: "Issue" },
+    subject: {
+      title: "Fixture",
+      url: `https://api.github.com/repos/acme/app/${collection}/${number}`,
+      type: collection === "pulls" ? "PullRequest" : "Issue",
+    },
     repository: { full_name: "acme/app" },
   };
 }
 
-export function githubComment(id: number, login: string, type: string, body: string): GithubCommentFixture {
-  return { id, body, user: { login, type }, created_at: "2026-12-19T00:00:00Z" };
+export function githubComment(
+  id: number,
+  login: string,
+  type: string,
+  body: string,
+  createdAt = "2026-12-19T00:00:00Z",
+): GithubCommentFixture {
+  return { id, body, user: { login, type }, created_at: createdAt };
 }
+
+/**
+ * The fake gh. Written as plain JavaScript run by the node binary of the test; `cfg` is prepended to it.
+ * Kept free of backticks and of template placeholders, so the text can sit in a template literal unchanged.
+ */
+const GH_STUB = `const fs = require("fs");
+const args = process.argv.slice(2);
+if (args[0] !== "api") {
+  console.error("unexpected gh call");
+  process.exit(2);
+}
+const path = args[1];
+const methodAt = args.indexOf("--method");
+const method = methodAt < 0 ? "GET" : args[methodAt + 1];
+fs.appendFileSync(cfg.ghLog, args.join(" ") + "\\n");
+if (method === "PATCH") {
+fs.writeFileSync(cfg.fixtures + "/read_" + path.split("/").pop(), "");
+process.exit(0);
+}
+if (method === "POST") {
+  fs.appendFileSync(cfg.postsLog, fs.readFileSync(0, "utf8") + "\\n");
+  if (fs.existsSync(cfg.postFail)) {
+    console.error("refused");
+    process.exit(1);
+  }
+  console.log("{}");
+  process.exit(0);
+}
+const parts = path.split("?");
+const name = parts[0].split("/").join("_");
+const file = cfg.fixtures + "/" + name;
+if (!fs.existsSync(file)) {
+  console.error("no fixture " + name);
+  process.exit(1);
+}
+let value = JSON.parse(fs.readFileSync(file, "utf8"));
+if (Array.isArray(value)) {
+  const params = new URLSearchParams(parts[1] || "");
+  const since = params.get("since");
+  if (since !== null) {
+    const floor = Date.parse(since);
+    value = value.filter((item) => Date.parse(item.updated_at || item.submitted_at || item.created_at) >= floor);
+  }
+  if (name === "notifications" && params.get("all") !== "true") {
+    value = value.filter((item) => !fs.existsSync(cfg.fixtures + "/read_" + item.id));
+  }
+  const perPage = Number(params.get("per_page") || 30);
+  const page = Number(params.get("page") || 1);
+  value = value.slice((page - 1) * perPage, page * perPage);
+}
+console.log(JSON.stringify(value));
+`;
 
 export function createGithubFixture(): GithubFixture {
   const dir = mkdtempSync(join(tmpdir(), "omc-github-"));
@@ -69,50 +143,12 @@ export function createGithubFixture(): GithubFixture {
   const postsLog = join(dir, "posts.jsonl");
   const answerFile = join(dir, "answer.txt");
   const claudeFail = join(dir, "claude.fail");
+  const claudeHang = join(dir, "claude.hang");
   const postFail = join(dir, "post.fail");
 
   const gh = join(bin, "gh");
-  writeFileSync(
-    gh,
-    [
-      `#!${process.execPath}`,
-      "const fs = require('fs');",
-      "const path = require('path');",
-      "const args = process.argv.slice(2);",
-      "if (args[0] !== 'api') { process.stderr.write('unexpected gh call\\n'); process.exit(2); }",
-      `fs.appendFileSync(${JSON.stringify(ghLog)}, args.join(' ') + '\\n');`,
-      "const methodIndex = args.indexOf('--method');",
-      "const method = methodIndex >= 0 ? args[methodIndex + 1] : undefined;",
-      "if (method === 'PATCH') process.exit(0);",
-      "if (method === 'POST') {",
-      "  const body = fs.readFileSync(0, 'utf8');",
-      `  fs.appendFileSync(${JSON.stringify(postsLog)}, body + '\\n');`,
-      `  if (fs.existsSync(${JSON.stringify(postFail)})) { process.stderr.write('refused\\n'); process.exit(1); }`,
-      "  process.stdout.write('{}');",
-      "  process.exit(0);",
-      "}",
-      "let apiPath = '';",
-      "for (let i = 1; i < args.length; i++) {",
-      "  if (args[i] === '--method') { i++; continue; }",
-      "  if (args[i].startsWith('-')) continue;",
-      "  apiPath = args[i];",
-      "  break;",
-      "}",
-      "const [pathname, query = ''] = apiPath.split('?');",
-      "const name = pathname.replace(/\\//g, '_');",
-      `const fixtureFile = path.join(${JSON.stringify(fixtures)}, name);`,
-      "if (!fs.existsSync(fixtureFile)) { process.stderr.write('no fixture ' + name + '\\n'); process.exit(1); }",
-      "const params = new URLSearchParams(query);",
-      "const page = Number(params.get('page') ?? '1');",
-      "const perPage = Number(params.get('per_page') ?? '0');",
-      "let value = JSON.parse(fs.readFileSync(fixtureFile, 'utf8'));",
-      "if (Array.isArray(value) && Number.isInteger(page) && page > 0 && Number.isInteger(perPage) && perPage > 0) {",
-      "  value = value.slice((page - 1) * perPage, page * perPage);",
-      "}",
-      "process.stdout.write(JSON.stringify(value));",
-      "",
-    ].join("\n"),
-  );
+  const config = JSON.stringify({ ghLog, postsLog, postFail, fixtures });
+  writeFileSync(gh, "#!" + process.execPath + "\nconst cfg = " + config + ";\n" + GH_STUB);
   chmodSync(gh, 0o755);
 
   const claude = join(bin, "claude");
@@ -123,18 +159,22 @@ export function createGithubFixture(): GithubFixture {
       `printf '%s\\0' "$@" >> '${claudeLog}'`,
       `printf '\\036' >> '${claudeLog}'`,
       `if [ -f '${claudeFail}' ]; then echo boom >&2; exit 1; fi`,
+      `if [ -f '${claudeHang}' ]; then exec sleep 30; fi`,
       `if [ -f '${answerFile}' ]; then cat '${answerFile}'; else echo "stub answer"; fi`,
       "",
     ].join("\n"),
   );
   chmodSync(claude, 0o755);
 
+  const fixturePath = (apiPath: string): string => join(fixtures, apiPath.replace(/\//g, "_"));
+
   return {
     dir,
     bin,
     setFixture(apiPath, value) {
-      writeFileSync(join(fixtures, apiPath.replace(/\//g, "_")), JSON.stringify(value));
+      writeFileSync(fixturePath(apiPath), JSON.stringify(value));
     },
+    fixturePath,
     setAnswer(text) {
       if (text === undefined) rmSync(answerFile, { force: true });
       else writeFileSync(answerFile, text);
@@ -142,6 +182,10 @@ export function createGithubFixture(): GithubFixture {
     setClaudeFails(fails) {
       if (fails) writeFileSync(claudeFail, "");
       else rmSync(claudeFail, { force: true });
+    },
+    setClaudeHangs(hangs) {
+      if (hangs) writeFileSync(claudeHang, "");
+      else rmSync(claudeHang, { force: true });
     },
     setPostFails(fails) {
       if (fails) writeFileSync(postFail, "");

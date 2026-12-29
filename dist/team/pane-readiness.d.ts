@@ -61,3 +61,10 @@ export declare function paneHasStartupBanner(captured: string, provider?: CliAge
 export declare function startupActivitySignal(provider?: CliAgentType): StartupActivitySignal | null;
 export declare function paneHasActiveTask(captured: string, provider?: CliAgentType): boolean;
 export declare function paneLooksReady(captured: string, provider?: CliAgentType): boolean;
+/**
+ * Whether a chat reply may be typed into this pane, once the agent is known to still run there (see
+ * providerRunningInPane). The screen refuses only what the reply would answer: a trust prompt, a startup status
+ * line, or a choice dialog. A choice dialog has its focused option on the last prompt or right below it, or "Esc to
+ * cancel" below the last prompt. An ask-user-question dialog is accepted only when the reply answers it.
+ */
+export declare function paneAcceptsReply(captured: string, askUserQuestion: boolean, provider?: CliAgentType): boolean;

@@ -66,7 +66,7 @@ const DEFAULT_ORIGIN_WEIGHTS = {
     tool: 0.5,
 };
 export function memoryVectorState(root) {
-    const config = configuredEmbedding();
+    const config = configuredEmbedding(root);
     const dbPath = memoryIndexPath(root);
     if (!config)
         return { state: 'off', model: null, configuredModel: null };
@@ -587,12 +587,13 @@ function decodeVector(blob) {
 /**
  * The embedding configuration, or null when vectors are off: in an off-record session, and for a bad configuration (one warning).
  * Every embedding request goes through here, so the off-record gate covers the index build and both query paths.
+ * `root` is the project whose security configuration applies.
  */
-function configuredEmbedding() {
+function configuredEmbedding(root) {
     if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID }))
         return null;
     try {
-        return readEmbedConfig();
+        return readEmbedConfig(process.env, root);
     }
     catch (error) {
         warnOnce('embed-config', `[omc] vector search is off: ${error instanceof Error ? error.message : String(error)}`);
@@ -607,8 +608,8 @@ function configuredEmbedding() {
  * differs from the stored one (latched in the meta table by the first request that shows it). This rule follows
  * openclaw docs/concepts/memory-builtin.md (MIT).
  */
-async function fillVectors(db, signal) {
-    const config = configuredEmbedding();
+async function fillVectors(db, root, signal) {
+    const config = configuredEmbedding(root);
     if (!config || signal?.aborted)
         return;
     const storedModel = metaValue(db, 'embed_model');
@@ -799,7 +800,7 @@ async function buildIndex(root, fingerprint, force, signal) {
                 db.exec(statement);
             insertDocs(db, docs);
             db.exec('DELETE FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents); DELETE FROM rejected WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents);');
-            await fillVectors(db, signal);
+            await fillVectors(db, root, signal);
             setMeta(db, 'fingerprint', fingerprint);
             db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
         }
@@ -834,7 +835,7 @@ export async function openMemoryIndex(root, options = {}) {
         if (state && state.version === MEMORY_INDEX_SCHEMA_VERSION && state.fingerprint === fingerprint) {
             const store = openIndexDatabase(dbPath);
             try {
-                await fillVectors(store.db, options.signal);
+                await fillVectors(store.db, root, options.signal);
             }
             catch (error) {
                 store.close();
@@ -915,12 +916,13 @@ export function rankMatches(candidates, options) {
         picked.push(rest.splice(best, 1)[0]);
     }
     return picked.map((c) => {
-        const hit = hitOffset(c.doc.content, options.tokens);
+        const text = options.mask ? options.mask(c.doc.content) : c.doc.content;
+        const hit = hitOffset(text, options.tokens);
         return {
             doc: c.doc,
             score: Math.round(c.score * 1000) / 1000,
-            preview: previewOf(c.doc.content, hit),
-            citation: citationOf(c.doc, hit),
+            preview: previewOf(text, hit, c.doc.content.length),
+            citation: citationOf(c.doc, text, hit),
         };
     });
 }
@@ -929,23 +931,26 @@ function hitOffset(content, tokens) {
     const wanted = new Set(tokens);
     return tokenSpans(content).find(span => wanted.has(span.token))?.start ?? 0;
 }
-/** A window of at most PREVIEW_CHARS around the hit, with `…` where the content goes on. */
-function previewOf(content, hit) {
-    const length = content.length;
+/**
+ * A window of at most PREVIEW_CHARS around the hit, with `…` where the text goes on. `text` is the page text the hit was
+ * found in (the stored content or its masked form); `fullLength` is the stored length.
+ */
+function previewOf(text, hit, fullLength) {
+    const length = text.length;
     let start = Math.max(0, hit - PREVIEW_BEFORE);
     const end = Math.min(length, start + PREVIEW_CHARS);
     start = Math.max(0, end - PREVIEW_CHARS);
-    const body = content.slice(start, end).replace(/\s+/g, ' ').trim();
+    const body = text.slice(start, end).replace(/\s+/g, ' ').trim();
     return {
         text: `${start > 0 ? '…' : ''}${body}${end < length ? '…' : ''}`,
         truncated: start > 0 || end < length,
-        fullLength: length,
+        fullLength,
     };
 }
-/** Path, lines, snippet and sha256 of the file that hold the hit. */
-function citationOf(doc, hit) {
-    const end = Math.min(doc.content.length, hit + SNIPPET_CHARS);
-    const newlinesBefore = (index) => doc.content.slice(0, index).split('\n').length - 1;
+/** Path, lines, snippet and sha256 of the file that hold the hit; `text` is the page text the hit was found in. */
+function citationOf(doc, text, hit) {
+    const end = Math.min(text.length, hit + SNIPPET_CHARS);
+    const newlinesBefore = (index) => text.slice(0, index).split('\n').length - 1;
     // A note or directive is one entry of the memory file, so its lines are the entry's, not the newlines of its content.
     const lines = doc.lineEnd === null
         ? { start: doc.lineStart + newlinesBefore(hit), end: doc.lineStart + newlinesBefore(end) }
@@ -955,7 +960,7 @@ function citationOf(doc, hit) {
         line_start: lines.start,
         line_end: lines.end,
         offset: hit,
-        snippet: doc.content.slice(hit, end),
+        snippet: text.slice(hit, end),
         sha256: doc.sha256,
     };
 }
@@ -969,8 +974,8 @@ export async function findMemoryDoc(root, id) {
  * Embed the query for vector search. Paused when the stored model or dimension
  * differs from the configured one; a failed request gives no vector, with one warning.
  */
-async function embedQuery(db, queryText, signal) {
-    const config = configuredEmbedding();
+async function embedQuery(db, root, queryText, signal) {
+    const config = configuredEmbedding(root);
     if (!config)
         return { vector: null, paused: false, model: null };
     if (signal?.aborted)
@@ -1037,7 +1042,7 @@ function vectorsFor(db, model, query, filter) {
 }
 /**
  * Search wiki pages through the index. Returns null when the index cannot be
- * used (no better-sqlite3 binding or no FTS5); the caller then keeps the
+ * used (no SQLite engine with FTS5); the caller then keeps the
  * keyword search, and the one-line warning is printed once per process.
  * With OMC_EMBED_URL set, BM25 and cosine rankings are fused by reciprocal rank.
  */
@@ -1060,7 +1065,7 @@ export async function searchMemoryWiki(root, queryText, options) {
         const queryTokens = tokensOf(queryText);
         const match = matchExpression(queryTokens, options.mode ?? 'any');
         const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
-        const query = await embedQuery(store.db, queryText, options.signal);
+        const query = await embedQuery(store.db, root, queryText, options.signal);
         if (options.signal?.aborted)
             return null;
         const now = Date.now();
@@ -1124,6 +1129,7 @@ export async function searchMemoryWiki(root, queryText, options) {
             now,
             mmr: process.env.OMC_MEMORY_MMR !== '0',
             tokens: queryTokens,
+            mask: options.mask,
             factorOf: effects ? doc => effects.get(doc.id)?.factor ?? 1 : undefined,
         });
         return { matches, vectorPaused: query.paused, searched: searched.n };

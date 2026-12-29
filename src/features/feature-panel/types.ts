@@ -1,0 +1,325 @@
+/**
+ * Types of the feature panel (`omc features`): the registry entries, the state the panel shows, the changes it applies and
+ * the screen. The screen is written against these types and sample data only, so they describe every field it may show.
+ */
+
+import type { WhatsNewRequirement } from '../whats-new/types.js';
+
+/** The twelve groups of the panel. Each id is the name of its file in `FP/entries/`. */
+export type GroupId =
+  | 'memory'
+  | 'messages'
+  | 'browser'
+  | 'teams'
+  | 'planning'
+  | 'long-running'
+  | 'safety'
+  | 'code'
+  | 'git'
+  | 'cost'
+  | 'models'
+  | 'sessions';
+
+export interface Group {
+  id: GroupId;
+  /** English title shown as the group heading. */
+  title: string;
+  /** One line, English. */
+  description: string;
+}
+
+/** Checks that `needs` and the diagnosis name. */
+export type CheckName = 'telegram-token' | 'vision-model' | 'media-provider' | 'browser-found' | 'reply-listening';
+
+/** Names of the readers that give a second source for a switch (see `FeatureEntry.reader`). */
+export type ReaderName =
+  | 'DISCIPLINE'
+  | 'AUTO_MEMORY'
+  | 'AUTO_CHECK'
+  | 'AUTO_CHECKPOINT'
+  | 'REPLY_ENABLED'
+  | 'HOMEASSISTANT'
+  | 'HOMEASSISTANT_TOOLS';
+
+/** A value the panel may print: its name and label come from the registry. */
+export type Mode = { value: string; label: string };
+
+/** The values that turn an env switch on and off. `onAlso` and `offAlso` add values that count as on or off. */
+export type OnOff = { on: string; off: string; onAlso?: string[]; offAlso?: string[]; modes?: Mode[] };
+
+export type ListItem = {
+  env: 'OMC_ENABLE_TOOLS' | 'OMC_CHANNEL_SOURCES';
+  item: string;
+  /** Items that work without the variable, e.g. ['inbox']. A write keeps them. */
+  unsetItems?: string[];
+};
+
+/** The user file of the config that holds a key: settings.json-like config files, and the voice calls file. */
+export type ConfigFile = 'omc-config' | 'omc-jsonc' | 'global' | 'voice-calls';
+
+export type AdapterName = 'browser' | 'guard-set' | 'policy' | 'mobile' | 'gui' | 'telemetry' | 'hud' | 'wait';
+
+/** How a feature or option is switched on and off. */
+export type Switch =
+  | ({ kind: 'env'; env: string } & OnOff)
+  | ({ kind: 'list' } & ListItem)
+  | {
+      kind: 'config';
+      file: ConfigFile;
+      path: string;
+      /** The JSON value of each state: a boolean, or a text such as `fast`. */
+      on: boolean | string;
+      off: boolean | string;
+      /** A variable that wins over the file. */
+      env?: string;
+    }
+  | {
+      kind: 'command';
+      adapter: AdapterName;
+      item?: string;
+      /** A variable written before the command runs. */
+      env?: { env: string } & OnOff;
+    }
+  /** For a value the user must set by hand, e.g. `OMC_JEV`. The panel shows the state and the instruction. */
+  | { kind: 'manual'; env?: string; off?: string; howTo: string };
+
+export type WhenUnset = { state: 'on' | 'off' } | { state: 'depends'; note: string };
+
+/** Every effect kind. `entryProblems` (coverage-scan.ts) reports an effect whose kind is not listed here. */
+export const EFFECT_KINDS = [
+  'costs-money',
+  'sends-data',
+  'blocks',
+  'writes-files',
+  'git-or-github',
+  'removes-protection',
+  /** Starts another program in the background or listens on a port. */
+  'runs-program',
+  /** Claude sees a shortened or changed version of some text. */
+  'less-context',
+] as const;
+export type EffectKind = (typeof EFFECT_KINDS)[number];
+
+export interface Effect {
+  kind: EffectKind;
+  /** One sentence, English. */
+  text: string;
+  /** The change that causes the effect. */
+  when: 'on' | 'off';
+  /** Only in this mode. */
+  mode?: string;
+}
+
+/** A condition on a need: it is checked only while `env` holds `value`, or, with `not`, only while `env` holds any other value. */
+export interface NeedWhen {
+  env: string;
+  value: string;
+  not?: boolean;
+}
+
+export type Need =
+  | { kind: 'program'; anyOf: string[]; minVersion?: string }
+  /**
+   * One of the names must hold: set to its `values` entry when there is one, otherwise non-empty.
+   * `readBy: 'session'`: a hook, skill or script that Claude runs reads the variable from the shell, settings.json or the project settings files, so those count for a command-line feature too.
+   */
+  | { kind: 'env'; anyOf: string[]; values?: Record<string, string>; readBy?: 'session'; when?: NeedWhen }
+  | { kind: 'feature'; anyOf: string[] }
+  | ({ kind: 'listed' } & ListItem)
+  /**
+   * `blockRequired`: a `notifications.enabled` need is met by the environment alone when the file has no notifications block, as
+   * getNotificationConfig reads it. A scheduled job starts with no notification variables, so it needs the block and sets this.
+   */
+  | { kind: 'config'; file: ConfigFile; path: string; blockRequired?: boolean }
+  /** A command the user must run, e.g. 'omc pr-watch daemon start'. */
+  | { kind: 'command'; run: string; check?: CheckName }
+  | { kind: 'platform'; os: NodeJS.Platform[] }
+  /** Node.js `major` or newer. `global` is a global name that also meets the need on an older Node (WebSocket behind a flag on Node 20 and 21). */
+  | { kind: 'node'; major: number; global?: string }
+  | { kind: 'check'; name: CheckName }
+  /** One of the needs in `of` must hold. Its sentences are joined into one, with ' Or: ' between the members. */
+  | { kind: 'any'; of: Need[]; when?: NeedWhen };
+
+/** The needs that a need stands for: the need itself, or for `any`, the leaves of its members, each in turn. */
+export function leafNeeds(need: Need): Need[] {
+  return need.kind === 'any' ? need.of.flatMap(leafNeeds) : [need];
+}
+
+export interface FeatureEntry {
+  id: string;
+  group: GroupId;
+  /** At most 40 characters, English. */
+  title: string;
+  /** One sentence, at most 110 characters, English. */
+  summary: string;
+  switch: Switch;
+  whenUnset: WhenUnset;
+  /** Set when another source also decides the state. */
+  reader?: ReaderName;
+  /** Always present. An empty list means the effects were checked and there are none. */
+  effects: Effect[];
+  surface: 'session' | 'cli' | 'both';
+  appliesNow?: true;
+  /** Hook tokens for OMC_SKIP_HOOKS that turn this feature off. */
+  hooks?: string[];
+  /** What must be present for the feature to work. */
+  needs: Need[];
+  /** A docs path, optionally with an anchor, e.g. 'docs/HOOKS.md#...'. */
+  docs: string;
+  /** Set when `omc whats-new` asks about this switch. Matches scripts/lib/whats-new-manifest.mjs. */
+  whatsNew?: { since: string; decision: 'required' | 'optional'; requires?: WhatsNewRequirement };
+}
+
+/** A setting that belongs to a feature: a switch of its own (`option`) or a value the user types (`value`). */
+export type SettingEntry =
+  | {
+      kind: 'option';
+      /** A variable name, `<file>:<path>`, or `policy:<name>`. */
+      name: string;
+      feature: string;
+      title: string;
+      summary: string;
+      switch: Switch;
+      whenUnset: WhenUnset;
+      effects: Effect[];
+    }
+  | {
+      kind: 'value';
+      /** A variable name, `<file>:<path>`, or `policy:<name>`. */
+      name: string;
+      feature: string;
+    };
+
+/** What one group file holds. The registry joins the group files into one list. */
+export interface GroupFile {
+  features: FeatureEntry[];
+  settings: SettingEntry[];
+  /** Names that are used in the code but are not switches for the user, with the reason. */
+  internal: { name: string; reason: string }[];
+}
+
+/** The joined result of all group files. */
+export interface Registry {
+  readonly features: readonly FeatureEntry[];
+  readonly settings: readonly SettingEntry[];
+  readonly internal: readonly GroupFile['internal'][number][];
+}
+
+export type ViewState = 'on' | 'off' | 'depends' | 'custom';
+
+/** Where the value that decides the state came from. */
+export type Source = 'default' | 'settings' | 'project' | 'shell' | 'config-file' | 'other-file' | 'registration';
+
+export interface SwitchView {
+  state: ViewState;
+  source: Source;
+  /** For example 'Logs matches, does not block them'. */
+  note?: string;
+  mode?: string;
+  modes?: Mode[];
+  whenUnset: WhenUnset;
+  effects: Effect[];
+  canToggle: boolean;
+  /** False when the panel refuses a reset of this switch: a command switch has none. */
+  canReset: boolean;
+  /** The instruction when the panel cannot switch the feature itself. */
+  howTo?: string;
+  /** True when settings.json holds a value the panel does not know and the state shown comes from another layer, not custom. */
+  storedCustom?: boolean;
+  /** A fingerprint of the previous value. It is kept in memory only, never in JSON or on the screen. */
+  revision: string;
+}
+
+export interface SettingView {
+  name: string;
+  kind: 'option' | 'value';
+  isSet: boolean;
+  title?: string;
+  summary?: string;
+  /** Always present for an `option`, never for a `value`. */
+  control?: SwitchView;
+}
+
+export interface FeatureView extends SwitchView {
+  id: string;
+  title: string;
+  summary: string;
+  group: GroupId;
+  /** Ready sentences. A non-empty list with state `on` means the feature does not work yet. */
+  missing: string[];
+  /** The `feature` needs as choices: each list names the features of one need, and one of them on is enough. */
+  requires: string[][];
+  appliesAfter: 'restart' | 'next-command' | 'now';
+  settings: SettingView[];
+  /** Extra words that the search matches. */
+  searchNames: string[];
+  docs: string;
+}
+
+export interface PanelModel {
+  groups: { id: GroupId; title: string }[];
+  features: FeatureView[];
+  /** For example an unreadable file. The panel then only reads. */
+  problem?: string;
+  /** The project settings files that cannot be read, by their names in the project, for example `.claude/settings.json`, joined with ` and `. Their values are not seen. */
+  projectProblemFile?: string;
+}
+
+export interface Change {
+  target: { feature: string } | { option: string };
+  to: 'on' | 'off' | 'reset';
+  mode?: string;
+  /** The `revision` of the view that the change was made on. */
+  expected: string;
+  /** Consent to replace a value in state `custom`. */
+  force?: boolean;
+}
+
+export interface ChangeResult {
+  target: Change['target'];
+  status: 'changed' | 'unchanged' | 'refused' | 'failed' | 'skipped';
+  /** Never contains a value read from a file. */
+  message: string;
+}
+
+export interface Finding {
+  status: 'ok' | 'problem' | 'unknown';
+  message: string;
+  nextStep?: string;
+}
+
+export interface FeatureAdapter {
+  /** Reads the state without starting a program. */
+  read(item?: string): { state: ViewState; mode?: string; note?: string };
+  apply(
+    to: 'on' | 'off',
+    opts: { mode?: string; item?: string; env: NodeJS.ProcessEnv },
+  ): Promise<{ ok: boolean; message: string }>;
+}
+
+export interface ScreenDeps {
+  model: PanelModel;
+  reload(): PanelModel;
+  /** `shouldStop` is asked before each command; once it says yes, the commands that did not start are skipped. */
+  apply(changes: Change[], onResult: (result: ChangeResult) => void, shouldStop?: () => boolean): Promise<ChangeResult[]>;
+  diagnose(id: string): Promise<Finding[]>;
+}
+
+/** Reads the state of every feature. It does not start programs. */
+export type LoadPanel = () => PanelModel;
+
+/** Applies the changes in order and reports each result as it comes. */
+export type ApplyChanges = (
+  changes: Change[],
+  onResult?: (result: ChangeResult) => void,
+  shouldStop?: () => boolean,
+) => Promise<ChangeResult[]>;
+
+/** Diagnoses one feature. `loadedFromSettings` maps each variable that `omc` loaded from settings.json to its value. */
+export type DiagnoseFeature = (
+  id: string,
+  ctx: { loadedFromSettings: ReadonlyMap<string, string> },
+) => Promise<Finding[]>;
+
+/** Runs the screen and resolves to the exit code. */
+export type RunFeaturesScreen = (deps: ScreenDeps) => Promise<number>;

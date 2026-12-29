@@ -4,5 +4,6 @@ export interface SessionUsageOptions extends TranscriptScope {
     since?: string;
     subagents?: boolean;
     json?: boolean;
+    cost?: boolean;
 }
 export declare function sessionUsageCommand(options: SessionUsageOptions, logger?: LoggerLike): Promise<number>;

@@ -7,12 +7,15 @@
  * only add managed profiles. This module starts no process; findFreePort only probes a listening socket and
  * resolveNpx only looks up files.
  */
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, posix, win32 } from 'node:path';
 import { stripJsoncComments } from './agent-model-config.mjs';
-import { detectBrowser, findOnPath, isExecutableFile } from './browser-detect.mjs';
+import { findOnPath } from './browser-detect.mjs';
+
+// Moved to browser-detect.mjs, which the launcher and the feature panel import; re-exported for the other importers.
+export { findPlaywrightFirefox, profileExecutable } from './browser-detect.mjs';
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
@@ -60,6 +63,16 @@ function normalizeProfile(name, raw, source) {
       throw new Error(`browser.profiles.${name}.${key} is allowed only in the user config (${USER_CONFIG}), not in the project file`);
     }
   }
+  const browser = raw.browser ?? 'chrome';
+  if (browser !== 'chrome' && browser !== 'firefox') {
+    throw new Error(`browser.profiles.${name}.browser must be "chrome" or "firefox"`);
+  }
+  if (browser === 'firefox' && mode === 'attach') {
+    throw new Error(`browser.profiles.${name}.browser "firefox" is not allowed with mode "attach": Playwright MCP starts Firefox itself and cannot attach to a running browser`);
+  }
+  if (browser === 'firefox' && raw.executablePath !== undefined) {
+    throw new Error(`browser.profiles.${name}.executablePath is not allowed with browser "firefox": Playwright MCP runs its own Firefox build`);
+  }
   if (mode === 'attach' && typeof raw.cdpUrl !== 'string') {
     throw new Error(`browser.profiles.${name}.cdpUrl is required for mode "attach"`);
   }
@@ -76,6 +89,9 @@ function normalizeProfile(name, raw, source) {
   if (mode === 'attach' && dialogPolicy === 'auto_accept') {
     throw new Error(`browser.profiles.${name}.dialogPolicy "auto_accept" is not allowed for mode "attach": the guard answers every tab of the attached browser`);
   }
+  if (browser === 'firefox' && dialogPolicy !== 'must_respond') {
+    throw new Error(`browser.profiles.${name}.dialogPolicy "${dialogPolicy}" is not allowed with browser "firefox": the dialog guard needs a DevTools endpoint`);
+  }
   const allowedOrigins = raw.allowedOrigins ?? [];
   const originsValid = Array.isArray(allowedOrigins)
     && allowedOrigins.every((origin) => typeof origin === 'string' && origin.length > 0 && !/[;\s]/.test(origin));
@@ -85,6 +101,7 @@ function normalizeProfile(name, raw, source) {
   return {
     name,
     mode,
+    browser,
     headless,
     dialogPolicy,
     allowedOrigins: [...allowedOrigins],
@@ -99,7 +116,7 @@ function normalizeProfile(name, raw, source) {
  * normalizeProfile. The text is read with stripJsoncComments from agent-model-config.mjs (comments and trailing commas), so
  * the launcher needs no npm package to read a profile. A config that does not mention browser is not read at all.
  */
-export async function loadBrowserProfiles(text, source = 'user') {
+export function loadBrowserProfilesSync(text, source = 'user') {
   const profiles = new Map();
   if (!/\bbrowser\b/.test(text)) return profiles;
   let config;
@@ -112,6 +129,10 @@ export async function loadBrowserProfiles(text, source = 'user') {
     profiles.set(name, normalizeProfile(name, raw, source));
   }
   return profiles;
+}
+
+export async function loadBrowserProfiles(text, source = 'user') {
+  return loadBrowserProfilesSync(text, source);
 }
 
 /** The user config directory, the one src/utils/paths.ts getConfigDir returns. */
@@ -128,13 +149,17 @@ function readConfigText(path) {
  * The profiles visible in the project at `cwd`. The default profile DEFAULT_PROFILE_NAME always exists (managed,
  * headless) unless a config redefines it. A profile of the user config replaces one of the project with the same name.
  */
-export async function readBrowserProfiles(cwd, env = process.env) {
+export function readBrowserProfilesSync(cwd, env = process.env) {
   const profiles = new Map([[DEFAULT_PROFILE_NAME, normalizeProfile(DEFAULT_PROFILE_NAME, {}, 'user')]]);
-  const project = await loadBrowserProfiles(readConfigText(join(cwd, '.claude', 'omc.jsonc')), 'project');
-  const user = await loadBrowserProfiles(readConfigText(join(userConfigDir(env), USER_CONFIG)), 'user');
+  const project = loadBrowserProfilesSync(readConfigText(join(cwd, '.claude', 'omc.jsonc')), 'project');
+  const user = loadBrowserProfilesSync(readConfigText(join(userConfigDir(env), USER_CONFIG)), 'user');
   for (const [name, profile] of project) profiles.set(name, profile);
   for (const [name, profile] of user) profiles.set(name, profile);
   return profiles;
+}
+
+export async function readBrowserProfiles(cwd, env = process.env) {
+  return readBrowserProfilesSync(cwd, env);
 }
 
 export function selectProfile(profiles, name) {
@@ -166,9 +191,17 @@ export function resolveNpx({
 }
 
 export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_VERSION }) {
-  const args = ['-y', `@playwright/mcp@${pin}`, '--cdp-endpoint', wsEndpoint];
+  const firefox = profile.browser === 'firefox';
+  const args = ['-y', `@playwright/mcp@${pin}`];
+  // Firefox has no DevTools endpoint: Playwright MCP starts its own Firefox, in memory.
+  if (firefox) args.push('--browser', 'firefox', '--isolated');
+  else args.push('--cdp-endpoint', wsEndpoint);
+  if (firefox && profile.headless) args.push('--headless');
   if (profile.allowedOrigins.length > 0) args.push('--allowed-origins', profile.allowedOrigins.join(';'));
-  if (profile.storageState) args.push('--isolated', '--storage-state', profile.storageState);
+  if (profile.storageState) {
+    if (!firefox) args.push('--isolated');
+    args.push('--storage-state', profile.storageState);
+  }
   if (profile.executablePath) args.push('--executable-path', profile.executablePath);
   return args;
 }
@@ -201,9 +234,9 @@ export function browserStateDir() {
 }
 
 /**
- * Directories of a personal browser profile of Chrome (stable, Beta, Dev, Canary, unstable), Chromium, Edge and Brave. A
+ * Directories of a personal browser profile of Chrome (stable, Beta, Dev, Canary, unstable), Chromium, Edge, Brave and Opera. A
  * managed profile must not use one of them, nor lie inside one. Linux roots are ~/.config and XDG_CONFIG_HOME; CHROME_CONFIG_HOME
- * is taken whole; Windows folders sit under LOCALAPPDATA, or home/AppData/Local when that is unset.
+ * is taken whole; Windows folders sit under LOCALAPPDATA and APPDATA, or home/AppData/Local and home/AppData/Roaming when those are unset.
  */
 export function personalBrowserDirs({ home = homedir(), env = process.env } = {}) {
   const linuxNames = [
@@ -215,6 +248,9 @@ export function personalBrowserDirs({ home = homedir(), env = process.env } = {}
     'microsoft-edge',
     'microsoft-edge-beta',
     'microsoft-edge-dev',
+    'opera',
+    'opera-beta',
+    'opera-developer',
   ];
   const dirs = [];
   for (const root of [join(home, '.config'), env.XDG_CONFIG_HOME]) {
@@ -228,6 +264,8 @@ export function personalBrowserDirs({ home = homedir(), env = process.env } = {}
     join(home, '.var', 'app', 'com.google.Chrome', 'config', 'google-chrome'),
     join(home, '.var', 'app', 'com.brave.Browser', 'config', 'BraveSoftware'),
     join(home, '.var', 'app', 'com.microsoft.Edge', 'config', 'microsoft-edge'),
+    join(home, 'snap', 'opera', 'current', '.config', 'opera'),
+    join(home, '.var', 'app', 'com.opera.Opera', 'config', 'opera'),
   );
   const appSupport = join(home, 'Library', 'Application Support');
   dirs.push(
@@ -240,6 +278,10 @@ export function personalBrowserDirs({ home = homedir(), env = process.env } = {}
     join(appSupport, 'Microsoft Edge'),
     join(appSupport, 'Microsoft Edge Beta'),
     join(appSupport, 'Microsoft Edge Dev'),
+    join(appSupport, 'com.operasoftware.Opera'),
+    join(appSupport, 'com.operasoftware.OperaNext'),
+    join(appSupport, 'com.operasoftware.OperaDeveloper'),
+    join(appSupport, 'com.operasoftware.OperaGX'),
   );
   const localAppData = env.LOCALAPPDATA || win32.join(home, 'AppData', 'Local');
   dirs.push(
@@ -252,7 +294,10 @@ export function personalBrowserDirs({ home = homedir(), env = process.env } = {}
     win32.join(localAppData, 'Microsoft', 'Edge', 'User Data'),
     win32.join(localAppData, 'Microsoft', 'Edge Beta', 'User Data'),
     win32.join(localAppData, 'Microsoft', 'Edge Dev', 'User Data'),
+    win32.join(localAppData, 'Opera Software'),
   );
+  const roamingAppData = env.APPDATA || win32.join(home, 'AppData', 'Roaming');
+  dirs.push(win32.join(roamingAppData, 'Opera Software'));
   return dirs;
 }
 
@@ -374,21 +419,12 @@ export async function findFreePort({
   throw new Error(`no free port in ${start}-${start + count - 1}`);
 }
 
-/**
- * The browser a managed profile starts, as { name, path }: its executablePath when it names one, otherwise the one
- * detectBrowser finds. Throws when that file is not executable or no browser is found.
- */
-export function profileExecutable(profile, env = process.env) {
-  if (profile.executablePath === undefined) return detectBrowser({ env });
-  if (!isExecutableFile(profile.executablePath)) throw new Error(`executablePath is not an executable file: ${profile.executablePath}`);
-  return { name: 'executablePath', path: profile.executablePath };
-}
-
 /** Warnings that do not block a run. */
 export function profileWarnings({ env = process.env, profile }) {
   const warnings = [];
   if (env.XDG_SESSION_TYPE === 'x11' && profile.headless === false) {
-    warnings.push('X11 session with a windowed profile: Chrome needs DISPLAY and may take focus from other windows; use headless or a separate display.');
+    const browser = profile.browser === 'firefox' ? 'Firefox' : 'Chrome';
+    warnings.push(`X11 session with a windowed profile: ${browser} needs DISPLAY and may take focus from other windows; use headless or a separate display.`);
   }
   return warnings;
 }

@@ -5201,7 +5201,10 @@ function containerTeamOmcRoot(worktreeRoot, env) {
   if (env.OMC_TEAM_IN_CONTAINER !== "1") return null;
   const leaderCwd = env.OMC_TEAM_LEADER_CWD?.trim();
   if (!worktreeRoot || !leaderCwd || !(0, import_path2.isAbsolute)(leaderCwd)) return null;
-  if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd)) return null;
+  if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd)) {
+    if (env.OMC_STATE_DIR || findWorkspaceRoot(worktreeRoot, env)) return null;
+    return (0, import_path2.join)((0, import_path2.resolve)(worktreeRoot), OmcPaths.ROOT);
+  }
   const stateRoot = env.OMC_TEAM_STATE_ROOT?.trim();
   if (!stateRoot || !(0, import_path2.isAbsolute)(stateRoot)) return null;
   const teamRoot = (0, import_path2.resolve)(stateRoot);
@@ -5632,7 +5635,8 @@ function cacheGitTopLevel(key, root, cwd) {
 }
 function getGitTopLevel(cwd) {
   const effectiveCwd = cwd || process.cwd();
-  const key = canonicalizeExistingPath(effectiveCwd) ?? (0, import_path2.resolve)(effectiveCwd);
+  const cwdReal = canonicalizeExistingPath(effectiveCwd);
+  const key = cwdReal ?? (0, import_path2.resolve)(effectiveCwd);
   const cached = gitTopLevelCacheMap.get(key);
   if (cached) {
     if (isGitTopLevelCacheEntryValid(effectiveCwd, cached)) {
@@ -5642,6 +5646,7 @@ function getGitTopLevel(cwd) {
     }
     gitTopLevelCacheMap.delete(key);
   }
+  if (cwdReal !== null && findGitMetadataDir(cwdReal) === null) return null;
   const probe = probeGitTopLevel(effectiveCwd);
   if (probe.status !== "ok") return null;
   cacheGitTopLevel(key, probe.root, effectiveCwd);
@@ -6495,7 +6500,22 @@ function writeAllSync(fd, content, label, position = null) {
     throw new Error(`${label} size verification failed`);
   }
 }
-function verifyPrivateTempFile(fd, tempPath, label, operations) {
+function privateModeEnforced(fd) {
+  if (process.platform === "win32") return true;
+  const before = Number(fsSync.fstatSync(fd).mode) & 511;
+  if (before === 384) return true;
+  try {
+    fsSync.fchmodSync(fd, 384);
+  } catch (error) {
+    if (MODE_UNSUPPORTED_CODES.has(error.code ?? "")) return false;
+    throw error;
+  }
+  const after = Number(fsSync.fstatSync(fd).mode) & 511;
+  if (after === before) return false;
+  fsSync.fchmodSync(fd, before);
+  return true;
+}
+function verifyPrivateTempFile(fd, tempPath, label, operations, modeEnforced = true) {
   const fdStats = descriptorStats(fd, operations);
   let pathStats;
   try {
@@ -6504,7 +6524,7 @@ function verifyPrivateTempFile(fd, tempPath, label, operations) {
     throw new Error(`${label} temporary file was replaced before rename`);
   }
   const isWindows = process.platform === "win32";
-  const isPrivateRegularSingleLink = (stats) => stats.isFile() && (isWindows ? Number(stats.nlink) <= 1 : Number(stats.nlink) === 1) && (isWindows || (Number(stats.mode) & 511) === 384);
+  const isPrivateRegularSingleLink = (stats) => stats.isFile() && (isWindows ? Number(stats.nlink) <= 1 : Number(stats.nlink) === 1) && (isWindows || !modeEnforced || (Number(stats.mode) & 511) === 384);
   if (!isPrivateRegularSingleLink(fdStats) || !isPrivateRegularSingleLink(pathStats)) {
     throw new Error(
       `${label} temporary file must be a private regular single-link file`
@@ -6600,7 +6620,7 @@ function removeBackup(backupPath, operations) {
   } catch {
   }
 }
-function atomicWriteFileSync(filePath, content, hooks, operations) {
+function atomicWriteFileSync(filePath, content, hooks, operations, requirePrivateMode = false) {
   if (operations && (!filePath || path.basename(filePath) !== filePath || filePath === "." || filePath === "..")) throw new RangeError("contained atomic write requires a basename");
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
@@ -6611,9 +6631,13 @@ function atomicWriteFileSync(filePath, content, hooks, operations) {
   try {
     if (!operations) ensureDirSync(dir);
     fd = operations ? operations.open(tempPath, fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_WRONLY, 384) : fsSync.openSync(tempPath, "wx", 384);
+    const modeEnforced = privateModeEnforced(fd);
+    if (requirePrivateMode && !modeEnforced) {
+      throw new Error("atomic write target requires a filesystem that enforces 0600 mode");
+    }
     writeAllSync(fd, content, "atomic write");
     fsSync.fsyncSync(fd);
-    verifyPrivateTempFile(fd, tempPath, "atomic write", operations);
+    verifyPrivateTempFile(fd, tempPath, "atomic write", operations, modeEnforced);
     backupPath = preservePriorTarget(filePath, operations);
     hooks?.beforeRename?.({ fd, tempPath });
     renameSyncWithRetry(tempPath, filePath, (src, dst) => {
@@ -6791,13 +6815,14 @@ function atomicReplaceUserFileSync(filePath, content, expected, testHooks, optio
   }
   return { fallback: false };
 }
-var fsSync, path, crypto, MAX_DANGLING_LINK_HOPS, RENAME_REFUSAL_CODES, MOUNT_RENAME_REFUSAL_CODES, ATOMIC_BATCH_MAX_CONTENT_BYTES;
+var fsSync, path, crypto, MODE_UNSUPPORTED_CODES, MAX_DANGLING_LINK_HOPS, RENAME_REFUSAL_CODES, MOUNT_RENAME_REFUSAL_CODES, ATOMIC_BATCH_MAX_CONTENT_BYTES;
 var init_atomic_write = __esm({
   "src/lib/atomic-write.ts"() {
     "use strict";
     fsSync = __toESM(require("fs"), 1);
     path = __toESM(require("path"), 1);
     crypto = __toESM(require("crypto"), 1);
+    MODE_UNSUPPORTED_CODES = /* @__PURE__ */ new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL"]);
     MAX_DANGLING_LINK_HOPS = 40;
     RENAME_REFUSAL_CODES = /* @__PURE__ */ new Set(["EPERM", "EBUSY", "EACCES"]);
     MOUNT_RENAME_REFUSAL_CODES = /* @__PURE__ */ new Set(["EBUSY", "EXDEV"]);
@@ -7403,29 +7428,99 @@ ${AST_GREP_RECOVERY_GUIDANCE}`
   }
   return lang;
 }
-function getFilesForLanguage(dirPath, language, maxFiles = 1e3, limit) {
-  return getFilesForLanguages(dirPath, [language], maxFiles, limit).get(language) ?? [];
+function preProcessAstPattern(language, pattern) {
+  const expando = PATTERN_EXPANDO_CHAR[language];
+  if (!expando) return pattern;
+  let processed = "";
+  let dollarCount = 0;
+  for (const char of pattern) {
+    if (char === "$") {
+      dollarCount++;
+      continue;
+    }
+    const codePoint = char.codePointAt(0) ?? 0;
+    const needsExpando = codePoint >= 65 && codePoint <= 90 || char === "_" || dollarCount === 3;
+    processed += (needsExpando ? expando : "$").repeat(dollarCount);
+    dollarCount = 0;
+    processed += char;
+  }
+  const trailing = dollarCount === 3 ? expando : "$";
+  return processed + trailing.repeat(dollarCount);
 }
-function getFilesForLanguages(dirPath, languages, maxFiles = 1e3, limit) {
+function hasParseError(node) {
+  if (node.kind() === "ERROR") return true;
+  const children = node.children();
+  if (children.length === 0) return node.kind() !== "" && node.text() === "";
+  return children.some(hasParseError);
+}
+function patternProbeText(pattern) {
+  return pattern.replace(/\$\$\$[A-Z_0-9]*/g, "a").replace(/\$[A-Z_][A-Z_0-9]*/g, "x");
+}
+function patternRunsInChild(sg, lang, pattern) {
+  const langName = Object.entries(sg.Lang).find(([, value]) => value === lang)?.[0];
+  if (langName === void 0) return "rejected";
+  let napiPath;
+  try {
+    napiPath = (0, import_module.createRequire)(importMetaUrl || __filename || process.cwd() + "/").resolve("@ast-grep/napi");
+  } catch {
+    return "rejected";
+  }
+  const probe = (0, import_node_child_process2.spawnSync)(process.execPath, ["-e", PATTERN_PROBE_SCRIPT, napiPath], {
+    input: JSON.stringify({ lang: langName, pattern, text: patternProbeText(pattern) }),
+    stdio: ["pipe", "ignore", "ignore"],
+    timeout: PATTERN_PROBE_TIMEOUT_MS,
+    windowsHide: true
+  });
+  if (probe.error !== void 0) return "inconclusive";
+  if (probe.status === 0) return "accepted";
+  if (probe.status === null && probe.signal !== "SIGABRT") return "inconclusive";
+  return "rejected";
+}
+function assertValidAstPattern(sg, lang, language, pattern) {
+  const root = sg.parse(lang, preProcessAstPattern(language, pattern)).root();
+  const topLevel = root.children().filter((node) => node.text() !== "");
+  if (!hasParseError(root) && topLevel.length === 1) return;
+  const key = `${language}
+${pattern}`;
+  let verdict = patternVerdicts.get(key);
+  if (verdict === void 0) {
+    verdict = patternRunsInChild(sg, lang, pattern);
+    if (verdict !== "inconclusive") patternVerdicts.set(key, verdict);
+  }
+  if (verdict === "inconclusive") {
+    throw new Error("Pattern check did not finish: the validation process could not start or timed out. Try again.");
+  }
+  if (verdict === "rejected") {
+    throw new Error("Patterns must be valid AST nodes for the language");
+  }
+}
+function getFilesForLanguage(dirPath, language, limit) {
+  const listing = listFilesForLanguages(dirPath, [language], limit);
+  return { files: listing.files.get(language) ?? [], truncated: listing.stopped };
+}
+function getFilesForLanguages(dirPath, languages, limit) {
+  return listFilesForLanguages(dirPath, languages, limit).files;
+}
+function listFilesForLanguages(dirPath, languages, limit) {
   const files = new Map(languages.map((lang) => [lang, []]));
   const langOf = /* @__PURE__ */ new Map();
   for (const [ext, lang] of Object.entries(EXT_TO_LANG)) {
     if (files.has(lang)) langOf.set(ext, lang);
   }
-  const done = () => {
-    if (limit && (limit.seen > limit.maxEntries || Date.now() > limit.deadline)) {
+  const limitReached = () => {
+    if (limit && (limit.seen > limit.maxEntries || (limit.now?.() ?? Date.now()) > limit.deadline)) {
       limit.stopped = true;
       return true;
     }
-    return [...files.values()].every((list) => list.length >= maxFiles);
+    return false;
   };
   function walk(dir) {
-    if (done()) return;
+    if (limitReached()) return;
     try {
       const entries = (0, import_fs6.readdirSync)(dir, { withFileTypes: true });
       for (const entry of entries) {
         if (limit) limit.seen += 1;
-        if (done()) return;
+        if (limitReached()) return;
         const fullPath = (0, import_path9.join)(dir, entry.name);
         if (entry.isDirectory()) {
           if (![
@@ -7458,10 +7553,76 @@ function getFilesForLanguages(dirPath, languages, maxFiles = 1e3, limit) {
   }
   if (stat.isFile()) {
     for (const lang of languages) files.set(lang, [resolvedPath]);
-    return files;
+    return { files, stopped: false };
   }
   walk(resolvedPath);
-  return files;
+  return { files, stopped: limit?.stopped === true };
+}
+function searchedFilesLine(scope, searchedFiles, timeLimited, language, path2) {
+  if (!timeLimited) {
+    return `Searched ${searchedFiles} ${language} file(s) in ${path2}`;
+  }
+  const count = scope.truncated ? `${searchedFiles}` : `${searchedFiles} of ${scope.files.length}`;
+  return `Searched ${count} ${language} file(s) in ${path2} (time limit reached; results may be incomplete)
+Narrow "path" to search the rest.`;
+}
+function checkoutOf(dir, cache) {
+  const known = cache.get(dir);
+  if (known !== void 0) return known;
+  const parent = (0, import_path9.dirname)(dir);
+  const found = (0, import_fs6.existsSync)((0, import_path9.join)(dir, ".git")) ? dir : parent === dir ? null : checkoutOf(parent, cache);
+  cache.set(dir, found);
+  return found;
+}
+function rewriteExcludedFiles(searchRoot, files) {
+  const excluded = /* @__PURE__ */ new Map();
+  const root = (0, import_path9.resolve)(searchRoot);
+  if ((0, import_fs6.statSync)(root).isFile()) return excluded;
+  const checkouts = /* @__PURE__ */ new Map();
+  const inNestedCheckout = (dir) => dir !== root && dir.startsWith(root + import_path9.sep) && ((0, import_fs6.existsSync)((0, import_path9.join)(dir, ".git")) || inNestedCheckout((0, import_path9.dirname)(dir)));
+  const rootInGit = checkoutOf(root, checkouts) !== null;
+  const candidates = [];
+  for (const file of files) {
+    if (rootInGit && inNestedCheckout((0, import_path9.dirname)(file))) {
+      excluded.set(file, "inside a nested checkout");
+    } else {
+      candidates.push(file);
+    }
+  }
+  const byCheckout = /* @__PURE__ */ new Map();
+  for (const file of candidates) {
+    const repo = checkoutOf((0, import_path9.dirname)(file), checkouts);
+    if (repo === null) continue;
+    const group = byCheckout.get(repo);
+    if (group) group.push(file);
+    else byCheckout.set(repo, [file]);
+  }
+  for (const [repo, group] of byCheckout) {
+    const relToFile = new Map(group.map((file) => [(0, import_path9.relative)(repo, file), file]));
+    let ignored = "";
+    try {
+      ignored = (0, import_child_process3.execFileSync)("git", ["check-ignore", "-z", "--stdin"], {
+        cwd: repo,
+        input: [...relToFile.keys()].join("\0"),
+        encoding: "utf-8",
+        maxBuffer: CHECK_IGNORE_MAX_BUFFER,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true
+      });
+    } catch (error) {
+      const { status, stderr } = error;
+      if (status !== 1) {
+        throw new Error(
+          `git check-ignore failed in ${repo} (exit ${status ?? "unknown"}): ${String(stderr ?? "").trim()}`
+        );
+      }
+    }
+    for (const path2 of ignored.split("\0")) {
+      const file = relToFile.get(path2);
+      if (file !== void 0) excluded.set(file, "ignored by git");
+    }
+  }
+  return excluded;
 }
 function formatMatchLines(startLine, endLine, context, fileContent) {
   const lines = fileContent.split("\n");
@@ -7476,14 +7637,16 @@ function formatMatchLines(startLine, endLine, context, fileContent) {
   });
   return numberedLines.join("\n");
 }
-var import_fs6, import_path9, import_module, sgModule, sgLoadFailed, sgLoadError, AST_GREP_RECOVERY_GUIDANCE, SUPPORTED_LANGUAGES, EXT_TO_LANG, astGrepSearchTool, astGrepReplaceTool;
+var import_fs6, import_child_process3, import_path9, import_module, import_node_child_process2, sgModule, sgLoadFailed, sgLoadError, AST_GREP_RECOVERY_GUIDANCE, AST_GREP_TIME_BUDGET_MS, MAX_SHOWN_CHANGES, PATTERN_EXPANDO_CHAR, patternVerdicts, PATTERN_PROBE_TIMEOUT_MS, PATTERN_PROBE_SCRIPT, SUPPORTED_LANGUAGES, EXT_TO_LANG, CHECK_IGNORE_MAX_BUFFER, astGrepSearchTool, astGrepReplaceTool;
 var init_ast_tools = __esm({
   "src/tools/ast-tools.ts"() {
     "use strict";
     init_zod();
     import_fs6 = require("fs");
+    import_child_process3 = require("child_process");
     import_path9 = require("path");
     import_module = require("module");
+    import_node_child_process2 = require("node:child_process");
     init_worktree_paths();
     init_grouped_file_output();
     init_security_config();
@@ -7497,6 +7660,30 @@ var init_ast_tools = __esm({
     sgLoadError = "";
     AST_GREP_RECOVERY_GUIDANCE = `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}
 Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.`;
+    AST_GREP_TIME_BUDGET_MS = 2e4;
+    MAX_SHOWN_CHANGES = 50;
+    PATTERN_EXPANDO_CHAR = {
+      c: "_",
+      cpp: "_",
+      css: "_",
+      csharp: "\xB5",
+      go: "\xB5",
+      html: "z",
+      kotlin: "\xB5",
+      python: "\xB5",
+      ruby: "\xB5",
+      rust: "\xB5",
+      swift: "\xB5"
+    };
+    patternVerdicts = /* @__PURE__ */ new Map();
+    PATTERN_PROBE_TIMEOUT_MS = 5e3;
+    PATTERN_PROBE_SCRIPT = `const chunks = [];
+process.stdin.on("data", (chunk) => chunks.push(chunk));
+process.stdin.on("end", () => {
+  const { lang, pattern, text } = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
+  const sg = require(process.argv[1]);
+  sg.parse(sg.Lang[lang], text).root().findAll(pattern);
+});`;
     SUPPORTED_LANGUAGES = [
       "javascript",
       "typescript",
@@ -7547,6 +7734,7 @@ Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.`;
       ".yaml": "yaml",
       ".yml": "yaml"
     };
+    CHECK_IGNORE_MAX_BUFFER = 256 * 1024 * 1024;
     astGrepSearchTool = {
       name: "ast_grep_search",
       description: `Search for code patterns using AST matching. More precise than text search.
@@ -7562,6 +7750,8 @@ Examples:
 - "$X === null" - find null equality checks
 - "import $$$IMPORTS from '$MODULE'" - find imports
 
+Stops after about 20 seconds and says so in the result.
+
 Note: Patterns must be valid AST nodes for the language.`,
       schema: {
         pattern: external_exports.string().describe("AST pattern with meta-variables ($VAR, $$$VARS)"),
@@ -7570,7 +7760,7 @@ Note: Patterns must be valid AST nodes for the language.`,
         context: external_exports.number().int().min(0).max(10).optional().describe("Lines of context around matches (default: 2)"),
         maxResults: external_exports.number().int().min(1).max(100).optional().describe("Maximum results to return (default: 20)")
       },
-      handler: async (args) => {
+      handler: async (args, options = {}) => {
         const {
           pattern,
           language,
@@ -7593,39 +7783,60 @@ Error: ${sgLoadError}`
               ]
             };
           }
-          const files = getFilesForLanguage(validatedPath, language);
+          const now = options.now ?? Date.now;
+          const budget = options.timeBudgetMs ?? AST_GREP_TIME_BUDGET_MS;
+          const start = now();
+          const deadline = start + budget;
+          const limit = { deadline: start + budget / 2, maxEntries: Number.POSITIVE_INFINITY, seen: 0, now };
+          const scope = getFilesForLanguage(validatedPath, language, limit);
+          const { files } = scope;
           if (files.length === 0) {
+            const text2 = scope.truncated ? `No ${language} files found in ${path2}
+
+${searchedFilesLine(scope, 0, true, language, path2)}` : `No ${language} files found in ${path2}`;
             return {
               content: [
                 {
                   type: "text",
-                  text: `No ${language} files found in ${path2}`
+                  text: text2
                 }
               ]
             };
           }
           const lang = toLangEnum(sg, language);
+          assertValidAstPattern(sg, lang, language, pattern);
           const hits = [];
+          let searchedFiles = 0;
+          let timeLimited = false;
           for (const filePath of files) {
             if (hits.length >= maxResults) break;
+            if (now() > deadline) {
+              timeLimited = true;
+              break;
+            }
+            searchedFiles += 1;
+            let content;
+            let root;
             try {
-              const content = (0, import_fs6.readFileSync)(filePath, "utf-8");
-              const root = sg.parse(lang, content).root();
-              const matches = root.findAll(pattern);
-              for (const match of matches) {
-                if (hits.length >= maxResults) break;
-                const range = match.range();
-                const startLine = range.start.line + 1;
-                const endLine = range.end.line + 1;
-                hits.push({
-                  file: filePath,
-                  startLine,
-                  body: formatMatchLines(startLine, endLine, context, content)
-                });
-              }
+              content = (0, import_fs6.readFileSync)(filePath, "utf-8");
+              root = sg.parse(lang, content).root();
             } catch {
+              continue;
+            }
+            const matches = root.findAll(pattern);
+            for (const match of matches) {
+              if (hits.length >= maxResults) break;
+              const range = match.range();
+              const startLine = range.start.line + 1;
+              const endLine = range.end.line + 1;
+              hits.push({
+                file: filePath,
+                startLine,
+                body: formatMatchLines(startLine, endLine, context, content)
+              });
             }
           }
+          const timeLimitReached = scope.truncated || timeLimited;
           if (hits.length === 0) {
             return {
               content: [
@@ -7633,7 +7844,7 @@ Error: ${sgLoadError}`
                   type: "text",
                   text: `No matches found for pattern: ${pattern}
 
-Searched ${files.length} ${language} file(s) in ${path2}
+${searchedFilesLine(scope, searchedFiles, timeLimitReached, language, path2)}
 
 Tip: Ensure the pattern is a valid AST node. For example:
 - Use "function $NAME" not just "$NAME"
@@ -7642,17 +7853,25 @@ Tip: Ensure the pattern is a valid AST node. For example:
               ]
             };
           }
-          const header = `Found ${hits.length} match(es) in ${files.length} file(s)
+          const header = `Found ${hits.length} match(es) in ${searchedFiles} file(s)
 Pattern: ${pattern}
 
 `;
           const body = isGroupedOutputEnabled() ? formatGroupedFiles(hits, { root: groupedOutputRoot() }) : hits.map((hit) => `${hit.file}:${hit.startLine}
 ${hit.body}`).join("\n\n---\n\n");
+          const notices = [
+            ...timeLimitReached ? [searchedFilesLine(scope, searchedFiles, true, language, path2)] : [],
+            ...hits.length >= maxResults ? [
+              `Showing the first ${hits.length} match(es) (result limit reached; more matches may exist \u2014 raise maxResults or narrow "path")`
+            ] : []
+          ].join("\n\n");
           return {
             content: [
               {
                 type: "text",
-                text: header + body
+                text: header + body + (notices ? `
+
+${notices}` : "")
               }
             ]
           };
@@ -7686,6 +7905,8 @@ Examples:
 - Pattern: "var $NAME = $VALUE" \u2192 Replacement: "const $NAME = $VALUE"
 - Pattern: "$OBJ.forEach(($ITEM) => { $$$BODY })" \u2192 Replacement: "for (const $ITEM of $OBJ) { $$$BODY }"
 
+Stops after about 20 seconds. A stopped apply (dryRun=false) that found at least one match reports PARTIALLY APPLIED and how many files it left unchanged.
+
 IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to apply.`,
       schema: {
         pattern: external_exports.string().describe("Pattern to match"),
@@ -7694,7 +7915,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         path: external_exports.string().optional().describe("Directory or file to search (default: current directory)"),
         dryRun: external_exports.boolean().optional().describe("Preview only, don't apply changes (default: true)")
       },
-      handler: async (args) => {
+      handler: async (args, options = {}) => {
         const { pattern, replacement, language, path: path2 = ".", dryRun = true } = args;
         try {
           const validatedPath = validateToolPath(path2);
@@ -7711,18 +7932,28 @@ Error: ${sgLoadError}`
               ]
             };
           }
-          const files = getFilesForLanguage(validatedPath, language);
+          const now = options.now ?? Date.now;
+          const budget = options.timeBudgetMs ?? AST_GREP_TIME_BUDGET_MS;
+          const start = now();
+          const deadline = start + budget;
+          const limit = { deadline: start + budget / 2, maxEntries: Number.POSITIVE_INFINITY, seen: 0, now };
+          const scope = getFilesForLanguage(validatedPath, language, limit);
+          const { files } = scope;
           if (files.length === 0) {
+            const text2 = scope.truncated ? `No ${language} files found in ${path2}
+
+${searchedFilesLine(scope, 0, true, language, path2)}` : `No ${language} files found in ${path2}`;
             return {
               content: [
                 {
                   type: "text",
-                  text: `No ${language} files found in ${path2}`
+                  text: text2
                 }
               ]
             };
           }
           const lang = toLangEnum(sg, language);
+          assertValidAstPattern(sg, lang, language, pattern);
           const multiCaptureNames = new Set(
             Array.from(
               pattern.matchAll(/(?<![\w$])\$\$\$([A-Z_][A-Z0-9_]*)(?![\w$])/g),
@@ -7731,23 +7962,45 @@ Error: ${sgLoadError}`
           );
           const changes = [];
           let totalReplacements = 0;
+          let searchedFiles = 0;
+          let timeLimited = false;
           const failed = [];
+          const unchanged = [];
           const fallbackFiles = [];
-          for (const filePath of files) {
+          const excluded = rewriteExcludedFiles(validatedPath, files);
+          const searched = files.filter((file) => !excluded.has(file));
+          for (const filePath of searched) {
+            if (now() > deadline) {
+              timeLimited = true;
+              break;
+            }
+            searchedFiles += 1;
             try {
               const fd = (0, import_fs6.openSync)(filePath, "r");
-              let content;
+              let bytes;
               let snapshot;
               try {
                 const stats = (0, import_fs6.fstatSync)(fd, { bigint: true });
                 snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
-                content = (0, import_fs6.readFileSync)(fd, "utf-8");
+                bytes = (0, import_fs6.readFileSync)(fd);
               } finally {
                 (0, import_fs6.closeSync)(fd);
+              }
+              let utf8 = true;
+              let content;
+              try {
+                content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+              } catch {
+                utf8 = false;
+                content = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
               }
               const root = sg.parse(lang, content).root();
               const matches = root.findAll(pattern);
               if (matches.length === 0) continue;
+              if (!utf8) {
+                unchanged.push({ file: filePath, message: "not valid UTF-8" });
+                continue;
+              }
               const edits = [];
               for (const match of matches) {
                 const range = match.range();
@@ -7813,32 +8066,36 @@ Error: ${sgLoadError}`
                   continue;
                 }
               }
-              changes.push(...fileChanges);
+              changes.push(...fileChanges.slice(0, MAX_SHOWN_CHANGES - changes.length));
               totalReplacements += fileChanges.length;
             } catch {
             }
           }
-          if (changes.length === 0 && failed.length === 0) {
+          const skippedNotes = [...excluded].map(([file, reason]) => `Skipped ${file}: ${reason}`);
+          const timeLimitReached = scope.truncated || timeLimited;
+          if (changes.length === 0 && failed.length === 0 && unchanged.length === 0) {
             return {
               content: [
                 {
                   type: "text",
                   text: `No matches found for pattern: ${pattern}
 
-Searched ${files.length} ${language} file(s) in ${path2}`
+${searchedFilesLine(scope, searchedFiles, timeLimitReached, language, path2)}` + (skippedNotes.length > 0 ? `
+${skippedNotes.join("\n")}` : "")
                 }
               ]
             };
           }
-          const mode = dryRun ? "DRY RUN (no changes applied)" : "CHANGES APPLIED";
+          const appliedMode = timeLimitReached ? "PARTIALLY APPLIED" : "CHANGES APPLIED";
+          const mode = dryRun ? "DRY RUN (no changes applied)" : appliedMode;
           const header = `${mode}
 
-Found ${totalReplacements} replacement(s) in ${files.length} file(s)
+Found ${totalReplacements} replacement(s) in ${searchedFiles} file(s)
 Pattern: ${pattern}
 Replacement: ${replacement}
 
 `;
-          const shownChanges = changes.slice(0, 50);
+          const shownChanges = changes;
           const changeList = isGroupedOutputEnabled() ? formatGroupedFiles(
             shownChanges.map((c) => ({
               file: c.file,
@@ -7850,12 +8107,28 @@ Replacement: ${replacement}
           ) : shownChanges.map((c) => `${c.file}:${c.line}
   - ${c.before}
   + ${c.after}`).join("\n\n");
-          const footer = changes.length > 50 ? `
+          const footer = totalReplacements > changes.length ? `
 
-... and ${changes.length - 50} more changes` : "";
+... and ${totalReplacements - changes.length} more changes` : "";
+          const unreached = [];
+          if (!dryRun && timeLimitReached) {
+            const notReached = searched.length - searchedFiles;
+            if (notReached > 0) {
+              unreached.push(
+                scope.truncated ? `Left unchanged ${notReached} listed file(s) the time limit did not reach.` : `Left unchanged ${notReached} of ${searched.length} file(s) in ${path2}: the time limit did not reach them.`
+              );
+            }
+            if (scope.truncated) {
+              unreached.push("The listing was cut short, so the files it did not list were left unchanged too; their number is unknown.");
+            }
+          }
           const notices = [
+            ...timeLimitReached ? [searchedFilesLine(scope, searchedFiles, true, language, path2)] : [],
+            ...unreached,
             ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
-            ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`)
+            ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
+            ...unchanged.map((f) => `Left unchanged ${f.file}: ${f.message}`),
+            ...skippedNotes
           ].join("\n");
           return {
             content: [
@@ -8086,7 +8359,7 @@ function writeCache(path2, files) {
   (0, import_fs8.renameSync)(tmp, path2);
 }
 function selectSourceFiles(root, priority, limit) {
-  const listed = getFilesForLanguages(root, SYMBOL_LANGUAGES, Number.POSITIVE_INFINITY, limit);
+  const listed = getFilesForLanguages(root, SYMBOL_LANGUAGES, limit);
   const perLanguage = SYMBOL_LANGUAGES.map((lang) => (listed.get(lang) ?? []).sort());
   const available = perLanguage.reduce((total, files) => total + files.length, 0);
   const selected = /* @__PURE__ */ new Set();

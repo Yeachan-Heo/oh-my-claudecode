@@ -31,6 +31,7 @@ export declare class MessageDeduper {
 export declare function adapterMessageKey(platform: string, messageId: string): string;
 /** Sender ids allowed for a platform: the list in OMC_<ID>_ALLOWED_USERS and the pairing file. */
 export declare function allowFilePath(platform: string): string;
+export declare function readAllowFile(path: string): string[];
 /** Default deny: a sender is allowed only when named in the environment list or in the pairing file. */
 export declare function senderAllowed(platform: string, senderId: string, env?: NodeJS.ProcessEnv, pairingFile?: string): boolean;
 /**

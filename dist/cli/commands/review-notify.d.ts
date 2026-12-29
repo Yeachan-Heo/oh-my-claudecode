@@ -110,6 +110,11 @@ export declare function drainReviewNotifications(env: ReviewNotifyEnv): Promise<
  * tracked by git either: before_send runs from it, so a repository must not supply it.
  */
 export declare function loadReviewNotifyConfig(path: string): ReviewNotifyConfig;
+/**
+ * The Feishu app that sends the reviewer notification: the steward when OMC_FEISHU_STEWARD_APP_ID is set, otherwise
+ * the assistant from OMC_FEISHU_APP_ID.
+ */
+export declare function feishuSenderFromEnv(env: NodeJS.ProcessEnv): ReviewNotifyEnv["feishu"];
 export declare function reviewNotifySendCommand(options: {
     requestResult: string;
     reviewerSummary?: string;

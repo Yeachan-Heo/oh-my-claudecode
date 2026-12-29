@@ -63,7 +63,7 @@ function runHook(
 }
 
 // The writer: a successful Write of the handoff file, the way Claude Code reports it.
-function writeHandoff(fx: Fixture, content: string, extraEnv: Record<string, string> = { OMC_HANDOFF: "1" }) {
+function writeHandoff(fx: Fixture, content: string, extraEnv: Record<string, string> = {}) {
   writeFileSync(fx.handoff, content, "utf-8");
   runHook(
     POST_TOOL_VERIFIER,
@@ -80,7 +80,7 @@ function writeHandoff(fx: Fixture, content: string, extraEnv: Record<string, str
   );
 }
 
-function clearStart(fx: Fixture, extraEnv: Record<string, string> = { OMC_HANDOFF: "1" }, source = "clear") {
+function clearStart(fx: Fixture, extraEnv: Record<string, string> = {}, source = "clear") {
   return runHook(
     SESSION_START,
     { hook_event_name: "SessionStart", source, session_id: "dst-2", cwd: fx.project },
@@ -103,7 +103,7 @@ function additionalContextOf(json: Record<string, any>): string {
   return json.hookSpecificOutput?.additionalContext ?? "";
 }
 
-describe("on-request handoff (OMC_HANDOFF=1)", () => {
+describe("on-request handoff (on by default; OMC_HANDOFF=0 turns it off)", () => {
   let fx: Fixture;
 
   beforeEach(() => {
@@ -125,7 +125,7 @@ describe("on-request handoff (OMC_HANDOFF=1)", () => {
     rmSync(fx.root, { recursive: true, force: true });
   });
 
-  it("writes the marker with the file hash and the host pid only when the switch is on", () => {
+  it("writes the marker with the file hash and the host pid by default, and nothing with OMC_HANDOFF=0", () => {
     const content = "# Handoff\n\nGoal: finish the parser.\n";
     writeHandoff(fx, content);
     expect(existsSync(fx.marker)).toBe(true);
@@ -137,7 +137,7 @@ describe("on-request handoff (OMC_HANDOFF=1)", () => {
     expect(marker.claimed_by).toBeNull();
 
     rmSync(fx.marker, { force: true });
-    writeHandoff(fx, content, {});
+    writeHandoff(fx, content, { OMC_HANDOFF: "0" });
     expect(existsSync(fx.marker)).toBe(false);
   });
 
@@ -162,6 +162,36 @@ describe("on-request handoff (OMC_HANDOFF=1)", () => {
     writeHandoff(fx, "# Handoff\n\nGoal: once only.\n");
     expect(additionalContextOf(clearStart(fx))).toContain("<handoff-context");
     expect(additionalContextOf(clearStart(fx))).not.toContain("<handoff-context");
+  });
+
+  it("does not inject on clear when OMC_HANDOFF=0, even with a recorded marker", () => {
+    writeHandoff(fx, "# Handoff\n\nGoal: switched off.\n");
+    setMarkerAge(fx, 5 * MINUTE_MS);
+    const json = clearStart(fx, { OMC_HANDOFF: "0" });
+    expect(additionalContextOf(json)).not.toContain("<handoff-context");
+    expect(readMarker(fx).claimed_by).toBeNull();
+  });
+
+  it("neither records nor injects a HANDOFF.md in a subdirectory", () => {
+    const nested = join(fx.project, "docs", "HANDOFF.md");
+    mkdirSync(join(fx.project, "docs"), { recursive: true });
+    const content = "# Project docs\n\nNot a handoff.\n";
+    writeFileSync(nested, content, "utf-8");
+    runHook(
+      POST_TOOL_VERIFIER,
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "src-1",
+        cwd: fx.project,
+        tool_name: "Write",
+        tool_input: { file_path: nested, content },
+        tool_response: { type: "create", filePath: nested },
+      },
+      fx,
+    );
+    expect(existsSync(fx.marker)).toBe(false);
+    expect(additionalContextOf(clearStart(fx))).not.toContain("<handoff-context");
+    expect(readFileSync(nested, "utf-8")).toBe(content);
   });
 
   it("leaves the file and the marker unchanged on startup", () => {

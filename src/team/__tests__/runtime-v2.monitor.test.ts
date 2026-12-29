@@ -506,4 +506,87 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     await expect(readFile(join(teamRoot, 'events.jsonl'), 'utf8'))
       .rejects.toMatchObject({ code: 'ENOENT' });
   });
+
+  describe('phase inference with OMC_TEAM_PHASE_STRICT_FAILURES', () => {
+    const SWITCH = 'OMC_TEAM_PHASE_STRICT_FAILURES';
+    let savedSwitch: string | undefined;
+
+    beforeEach(() => {
+      savedSwitch = process.env[SWITCH];
+      delete process.env[SWITCH];
+    });
+
+    afterEach(() => {
+      if (savedSwitch === undefined) delete process.env[SWITCH];
+      else process.env[SWITCH] = savedSwitch;
+    });
+
+    const taskFile = (id: string, status: string, metadata?: Record<string, unknown>) => ({
+      id,
+      subject: 'Phase fixture',
+      description: 'Task used to infer the team phase',
+      status,
+      created_at: new Date().toISOString(),
+      ...(metadata ? { metadata } : {}),
+    });
+
+    const monitorPhaseWithTasks = async (prefix: string, tasks: Array<Record<string, unknown>>) => {
+      cwd = await mkdtemp(join(tmpdir(), prefix));
+      isolateFixtureRoot(cwd);
+      await writeConfigAndTask('pending');
+      const tasksDir = join(teamStateRoot(cwd, 'demo-team'), 'tasks');
+      for (const task of tasks) {
+        await writeFile(join(tasksDir, `${String(task.id)}.json`), JSON.stringify(task, null, 2), 'utf-8');
+      }
+      const { monitorTeamV2 } = await import('../runtime-v2.js');
+      return monitorTeamV2('demo-team', cwd);
+    };
+
+    it('reports fixing for a failed task without the switch', async () => {
+      const snapshot = await monitorPhaseWithTasks('omc-runtime-v2-phase-default-', [
+        taskFile('1', 'completed'),
+        taskFile('2', 'failed'),
+      ]);
+
+      expect(snapshot?.phase).toBe('fixing');
+    });
+
+    it('reports failed for a failed task with the switch set and every task terminal', async () => {
+      process.env[SWITCH] = '1';
+      const snapshot = await monitorPhaseWithTasks('omc-runtime-v2-phase-strict-', [
+        taskFile('1', 'completed'),
+        taskFile('2', 'failed'),
+      ]);
+
+      expect(snapshot?.phase).toBe('failed');
+    });
+
+    it('keeps fixing with the switch set while a blocked task is present', async () => {
+      process.env[SWITCH] = '1';
+      const snapshot = await monitorPhaseWithTasks('omc-runtime-v2-phase-blocked-', [
+        taskFile('1', 'completed'),
+        taskFile('2', 'failed'),
+        taskFile('3', 'blocked'),
+      ]);
+
+      expect(snapshot?.phase).toBe('fixing');
+    });
+
+    it('ignores permanentlyFailed metadata without the switch', async () => {
+      const snapshot = await monitorPhaseWithTasks('omc-runtime-v2-phase-permanent-default-', [
+        taskFile('1', 'completed', { permanentlyFailed: true }),
+      ]);
+
+      expect(snapshot?.phase).toBe('completed');
+    });
+
+    it('counts permanentlyFailed metadata as failed with the switch set', async () => {
+      process.env[SWITCH] = '1';
+      const snapshot = await monitorPhaseWithTasks('omc-runtime-v2-phase-permanent-strict-', [
+        taskFile('1', 'completed', { permanentlyFailed: true }),
+      ]);
+
+      expect(snapshot?.phase).toBe('failed');
+    });
+  });
 });

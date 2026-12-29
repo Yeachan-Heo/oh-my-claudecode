@@ -35,13 +35,13 @@ export declare class TelnyxProvider implements CallProvider {
 }
 export interface TelnyxWebhookDeps {
     manager: CallManager;
-    provider: CallProvider;
     publicKey: string;
     language: string;
     now?: () => number;
 }
 /**
- * The Call Control webhook. `call.answered` speaks the opening line; `call.hangup` marks the call completed. Other events
- * are accepted and ignored. A wrong or stale signature is refused with 403, before the body is read.
+ * The Call Control webhook. `call.answered` starts the opening turn and answers Telnyx at once; the finished line is spoken
+ * over the call control API when the turn ends. An answer for a call that already ended hangs up its leg. `call.hangup` marks
+ * the call completed. Other events are accepted and ignored. A wrong or stale signature is refused with 403, before the body is read.
  */
 export declare function handleTelnyxWebhook(deps: TelnyxWebhookDeps, request: IngressRequest, rawBody: string): Promise<IngressResult>;

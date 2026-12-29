@@ -14,6 +14,7 @@ export function registerChannelSource(name, factory, options = {}) {
         singleton: options.singleton ?? false,
         durable: options.durable ?? false,
         trusted: options.trusted ?? false,
+        stateDir: options.stateDir,
         restoreReply: options.restoreReply,
     });
 }

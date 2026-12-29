@@ -38,6 +38,9 @@ export declare function registerSourceReply(source: string, reply: SourceReply):
 export declare function rememberEmittedChat(source: string, chatId: string): void;
 /** Runs one action. Errors are thrown with a message that carries no token. */
 export declare function runChannelAction(input: ChannelActionRequest, deps: ChannelActionDeps): Promise<string>;
+/** Home Assistant has no chat: a reply is a persistent notification titled OMC. */
+/** The Home Assistant channel is on with the tool group switch, or with the source named in the channel source list. */
+export declare function homeassistantSwitchOn(env: NodeJS.ProcessEnv): boolean;
 /**
  * A project file for an upload. It must lie inside the project, must not be a key or secret file, and must be a
  * regular file; with `limitBytes` it must not be larger. A refusal names the reason and reads nothing.

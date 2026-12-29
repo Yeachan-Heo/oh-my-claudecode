@@ -22,13 +22,9 @@ const LOG_DIR = '/nonexistent-jev-profile-logs';
 const EVIDENCED = ['learner-extraction'];
 const ALL_SHADOW = [
   'loop-continuation',
-  'skill-trigger',
   'model-routing',
   'context-pruning',
-  'ralph-verdict',
-  'task-size',
   'learner-extraction',
-  'slop-warning',
   'simplifier-trigger',
   'content-rule-judge',
 ];
@@ -107,7 +103,7 @@ describe('OMC_JEV_PROFILE with the key and with OMC_JEV', () => {
   });
 
   it('an OMC_JEV entry makes one profile point active', () => {
-    expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'task-size:active' })['task-size']).toBe('active');
+    expect(statesOf({ OMC_JEV_PROFILE: 'all-shadow', OMC_JEV: 'context-pruning:active' })['context-pruning']).toBe('active');
   });
 
   it('all:active makes every profile point active, but no named-only point', () => {
@@ -117,9 +113,9 @@ describe('OMC_JEV_PROFILE with the key and with OMC_JEV', () => {
   });
 
   it('an OMC_JEV name outside the profile adds that point and leaves the profile as it is', () => {
-    const states = statesOf({ OMC_JEV_PROFILE: 'evidenced', OMC_JEV: 'task-size' });
+    const states = statesOf({ OMC_JEV_PROFILE: 'evidenced', OMC_JEV: 'delegation' });
     expect(states['learner-extraction']).toBe('shadow');
-    expect(states['task-size']).toBe('shadow');
+    expect(states.delegation).toBe('shadow');
     // intent is retired (#5039): the profile does not list it and an OMC_JEV entry does not add it.
     expect(states.intent).toBe('off');
   });

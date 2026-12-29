@@ -451,7 +451,9 @@ export function formatFreshnessNote(status, fetchedAt, now = Date.now()) {
  * from memory when `refresh` is set. A failed fetch rejects, and nothing is stored.
  */
 export async function getGithubView(request) {
-    const auth = await resolveAuth(request.repo, request.workingDirectory ?? process.cwd());
+    const auth = request.resolveAuth
+        ? await request.resolveAuth()
+        : await resolveAuth(request.repo, request.workingDirectory ?? process.cwd());
     if (auth === undefined) {
         return { text: await request.fetchView(), status: 'disabled', fetchedAt: Date.now() };
     }

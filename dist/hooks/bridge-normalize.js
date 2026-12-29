@@ -48,8 +48,6 @@ const HookInputSchema = z.object({
 /** Hooks where unknown fields are dropped (strict allowlist only) */
 const SENSITIVE_HOOKS = new Set([
     'permission-request',
-    'setup-init',
-    'setup-maintenance',
     'session-end',
 ]);
 /** All known camelCase field names the system uses (post-normalization) */

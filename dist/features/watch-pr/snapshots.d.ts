@@ -67,13 +67,13 @@ declare const failureSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
     detail: z.ZodString;
     code: z.ZodEffects<z.ZodNumber, number, number>;
 }, "strict", z.ZodTypeAny, {
-    detail: string;
     code: number;
+    detail: string;
     kind: "command-exit";
     retryable: true;
 }, {
-    detail: string;
     code: number;
+    detail: string;
     kind: "command-exit";
     retryable: true;
 }>, z.ZodObject<{
@@ -128,7 +128,6 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
         }>;
         observedAt: z.ZodEffects<z.ZodString, string, string>;
     }, "strict", z.ZodTypeAny, {
-        observedAt: string;
         identity: {
             number: number;
             owner: string;
@@ -137,8 +136,8 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
             headRefName: string;
             baseRefName: string;
         };
+        observedAt: string;
     }, {
-        observedAt: string;
         identity: {
             number: number;
             owner: string;
@@ -147,6 +146,7 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
             headRefName: string;
             baseRefName: string;
         };
+        observedAt: string;
     }>>;
 }, "strict", z.ZodTypeAny, {
     source: "gh-pr-checks" | "graphql-rollup";
@@ -159,7 +159,6 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
         name: string;
     }[]];
     firstSeen?: {
-        observedAt: string;
         identity: {
             number: number;
             owner: string;
@@ -168,6 +167,7 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
             headRefName: string;
             baseRefName: string;
         };
+        observedAt: string;
     } | undefined;
 }, {
     source: "gh-pr-checks" | "graphql-rollup";
@@ -180,7 +180,6 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
         state?: unknown;
     }[]];
     firstSeen?: {
-        observedAt: string;
         identity: {
             number: number;
             owner: string;
@@ -189,6 +188,7 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
             headRefName: string;
             baseRefName: string;
         };
+        observedAt: string;
     } | undefined;
 }>, z.ZodObject<{
     kind: z.ZodLiteral<"configured-none">;
@@ -218,7 +218,6 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
         }>;
         observedAt: z.ZodEffects<z.ZodString, string, string>;
     }, "strict", z.ZodTypeAny, {
-        observedAt: string;
         identity: {
             number: number;
             owner: string;
@@ -227,8 +226,8 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
             headRefName: string;
             baseRefName: string;
         };
+        observedAt: string;
     }, {
-        observedAt: string;
         identity: {
             number: number;
             owner: string;
@@ -237,12 +236,12 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
             headRefName: string;
             baseRefName: string;
         };
+        observedAt: string;
     }>>;
 }, "strict", z.ZodTypeAny, {
     kind: "configured-none";
     evidence: string;
     firstSeen?: {
-        observedAt: string;
         identity: {
             number: number;
             owner: string;
@@ -251,12 +250,12 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
             headRefName: string;
             baseRefName: string;
         };
+        observedAt: string;
     } | undefined;
 }, {
     kind: "configured-none";
     evidence: string;
     firstSeen?: {
-        observedAt: string;
         identity: {
             number: number;
             owner: string;
@@ -265,6 +264,7 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
             headRefName: string;
             baseRefName: string;
         };
+        observedAt: string;
     } | undefined;
 }>, z.ZodObject<{
     kind: z.ZodLiteral<"unavailable">;
@@ -310,13 +310,13 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
         detail: z.ZodString;
         code: z.ZodEffects<z.ZodNumber, number, number>;
     }, "strict", z.ZodTypeAny, {
-        detail: string;
         code: number;
+        detail: string;
         kind: "command-exit";
         retryable: true;
     }, {
-        detail: string;
         code: number;
+        detail: string;
         kind: "command-exit";
         retryable: true;
     }>, z.ZodObject<{
@@ -347,8 +347,8 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
         kind: "missing-key";
         retryable: true;
     } | {
-        detail: string;
         code: number;
+        detail: string;
         kind: "command-exit";
         retryable: true;
     } | {
@@ -371,8 +371,8 @@ declare const checksSchema: z.ZodDiscriminatedUnion<"kind", [z.ZodObject<{
         kind: "missing-key";
         retryable: true;
     } | {
-        detail: string;
         code: number;
+        detail: string;
         kind: "command-exit";
         retryable: true;
     } | {
@@ -407,7 +407,7 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
         baseRefName: string;
     }>;
     mergeable: z.ZodEffects<z.ZodEnum<["mergeable", "conflicting", "unknown"]>, "unknown" | "conflicting" | "mergeable", unknown>;
-    mergeStateStatus: z.ZodEffects<z.ZodEnum<["clean", "unstable", "blocked", "unknown", "behind", "dirty", "draft", "has_hooks", "conflicting"]>, "blocked" | "unknown" | "dirty" | "clean" | "draft" | "behind" | "conflicting" | "unstable" | "has_hooks", unknown>;
+    mergeStateStatus: z.ZodEffects<z.ZodEnum<["clean", "unstable", "blocked", "unknown", "behind", "dirty", "draft", "has_hooks", "conflicting"]>, "blocked" | "unknown" | "dirty" | "clean" | "behind" | "draft" | "conflicting" | "unstable" | "has_hooks", unknown>;
     reviewDecision: z.ZodEffects<z.ZodEffects<z.ZodEnum<["approved", "changes_requested", "review_required", "none"]>, "approved" | "none" | "changes_requested" | "review_required", unknown>, "approved" | "none" | "changes_requested" | "review_required", unknown>;
     reviewRequired: z.ZodBoolean;
     isDraft: z.ZodBoolean;
@@ -449,7 +449,6 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             }>;
             observedAt: z.ZodEffects<z.ZodString, string, string>;
         }, "strict", z.ZodTypeAny, {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -458,8 +457,8 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         }, {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -468,6 +467,7 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         }>>;
     }, "strict", z.ZodTypeAny, {
         source: "gh-pr-checks" | "graphql-rollup";
@@ -480,7 +480,6 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             name: string;
         }[]];
         firstSeen?: {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -489,6 +488,7 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         } | undefined;
     }, {
         source: "gh-pr-checks" | "graphql-rollup";
@@ -501,7 +501,6 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             state?: unknown;
         }[]];
         firstSeen?: {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -510,6 +509,7 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         } | undefined;
     }>, z.ZodObject<{
         kind: z.ZodLiteral<"configured-none">;
@@ -539,7 +539,6 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             }>;
             observedAt: z.ZodEffects<z.ZodString, string, string>;
         }, "strict", z.ZodTypeAny, {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -548,8 +547,8 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         }, {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -558,12 +557,12 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         }>>;
     }, "strict", z.ZodTypeAny, {
         kind: "configured-none";
         evidence: string;
         firstSeen?: {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -572,12 +571,12 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         } | undefined;
     }, {
         kind: "configured-none";
         evidence: string;
         firstSeen?: {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -586,6 +585,7 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         } | undefined;
     }>, z.ZodObject<{
         kind: z.ZodLiteral<"unavailable">;
@@ -631,13 +631,13 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             detail: z.ZodString;
             code: z.ZodEffects<z.ZodNumber, number, number>;
         }, "strict", z.ZodTypeAny, {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         }, {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         }>, z.ZodObject<{
@@ -668,8 +668,8 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             kind: "missing-key";
             retryable: true;
         } | {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         } | {
@@ -692,8 +692,8 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             kind: "missing-key";
             retryable: true;
         } | {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         } | {
@@ -775,13 +775,13 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             detail: z.ZodString;
             code: z.ZodEffects<z.ZodNumber, number, number>;
         }, "strict", z.ZodTypeAny, {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         }, {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         }>, z.ZodObject<{
@@ -812,8 +812,8 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             kind: "missing-key";
             retryable: true;
         } | {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         } | {
@@ -836,8 +836,8 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             kind: "missing-key";
             retryable: true;
         } | {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         } | {
@@ -848,6 +848,14 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
     }>]>;
 }, "strict", z.ZodTypeAny, {
     state: "open";
+    identity: {
+        number: number;
+        owner: string;
+        repo: string;
+        headSha: string;
+        headRefName: string;
+        baseRefName: string;
+    };
     checks: {
         source: "gh-pr-checks" | "graphql-rollup";
         kind: "available";
@@ -859,7 +867,6 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             name: string;
         }[]];
         firstSeen?: {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -868,12 +875,12 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         } | undefined;
     } | {
         kind: "configured-none";
         evidence: string;
         firstSeen?: {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -882,6 +889,7 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         } | undefined;
     } | {
         kind: "unavailable";
@@ -898,8 +906,8 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             kind: "missing-key";
             retryable: true;
         } | {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         } | {
@@ -907,14 +915,6 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             kind: "invalid-context";
             retryable: false;
         };
-    };
-    identity: {
-        number: number;
-        owner: string;
-        repo: string;
-        headSha: string;
-        headRefName: string;
-        baseRefName: string;
     };
     threads: {
         kind: "available";
@@ -938,8 +938,8 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             kind: "missing-key";
             retryable: true;
         } | {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         } | {
@@ -951,10 +951,18 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
     reviewDecision: "approved" | "none" | "changes_requested" | "review_required";
     isDraft: boolean;
     mergeable: "unknown" | "conflicting" | "mergeable";
-    mergeStateStatus: "blocked" | "unknown" | "dirty" | "clean" | "draft" | "behind" | "conflicting" | "unstable" | "has_hooks";
+    mergeStateStatus: "blocked" | "unknown" | "dirty" | "clean" | "behind" | "draft" | "conflicting" | "unstable" | "has_hooks";
     reviewRequired: boolean;
 }, {
     state: "open";
+    identity: {
+        number: number;
+        owner: string;
+        repo: string;
+        headSha: string;
+        headRefName: string;
+        baseRefName: string;
+    };
     checks: {
         source: "gh-pr-checks" | "graphql-rollup";
         kind: "available";
@@ -966,7 +974,6 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             state?: unknown;
         }[]];
         firstSeen?: {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -975,12 +982,12 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         } | undefined;
     } | {
         kind: "configured-none";
         evidence: string;
         firstSeen?: {
-            observedAt: string;
             identity: {
                 number: number;
                 owner: string;
@@ -989,6 +996,7 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
                 headRefName: string;
                 baseRefName: string;
             };
+            observedAt: string;
         } | undefined;
     } | {
         kind: "unavailable";
@@ -1005,8 +1013,8 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             kind: "missing-key";
             retryable: true;
         } | {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         } | {
@@ -1014,14 +1022,6 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             kind: "invalid-context";
             retryable: false;
         };
-    };
-    identity: {
-        number: number;
-        owner: string;
-        repo: string;
-        headSha: string;
-        headRefName: string;
-        baseRefName: string;
     };
     threads: {
         kind: "available";
@@ -1045,8 +1045,8 @@ declare const snapshotSchema: z.ZodDiscriminatedUnion<"state", [z.ZodObject<{
             kind: "missing-key";
             retryable: true;
         } | {
-            detail: string;
             code: number;
+            detail: string;
             kind: "command-exit";
             retryable: true;
         } | {

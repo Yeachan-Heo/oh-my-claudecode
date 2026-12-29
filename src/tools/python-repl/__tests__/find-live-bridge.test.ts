@@ -156,4 +156,74 @@ describe('findLiveBridge and interrupt against a bridge that does not answer', (
     expect(child.signalCode).toBe('SIGINT');
     expect(fs.existsSync(getBridgeMetaPath(sessionId))).toBe(false);
   }, 20_000);
+
+  // Answers every request with the given interrupt status, as a live bridge does.
+  async function listenAnswering(socketPath: string, status: string): Promise<void> {
+    const server = net.createServer((socket) => {
+      socket.on('error', () => {});
+      sockets.push(socket);
+      socket.on('data', (chunk) => {
+        for (const line of chunk.toString('utf-8').split('\n')) {
+          if (!line.trim()) continue;
+          const request = JSON.parse(line) as { id: number | string };
+          socket.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { status } }) + '\n');
+        }
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, () => resolve());
+    });
+  }
+
+  itUnixSocket('interrupt escalates to signals when the bridge reports still_running', async () => {
+    const sessionId = 'live-still-running';
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    children.push(child);
+    writeMeta(sessionId, { pid: child.pid! });
+    await listenAnswering(getBridgeSocketPath(sessionId), 'still_running');
+
+    const output = await pythonReplHandler({ action: 'interrupt', researchSessionID: sessionId });
+
+    expect(output).toContain('Status: force_killed');
+    expect(output).toContain('Terminated By: SIGINT');
+    if (child.exitCode === null && child.signalCode === null) await once(child, 'exit');
+    expect(child.signalCode).toBe('SIGINT');
+    expect(fs.existsSync(getBridgeMetaPath(sessionId))).toBe(false);
+  }, 20_000);
+
+  itUnixSocket('interrupted execute reports graceful termination and the interrupt footer, without killing the bridge', async () => {
+    const sessionId = 'live-interrupted';
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    children.push(child);
+    writeMeta(sessionId, { pid: child.pid! });
+    await listenAnswering(getBridgeSocketPath(sessionId), 'interrupted');
+
+    const output = await pythonReplHandler({ action: 'interrupt', researchSessionID: sessionId });
+
+    expect(output).toContain('Status: interrupted');
+    expect(output).toContain('Terminated By: graceful');
+    expect(output).toContain('=== Execution Interrupted ===');
+    expect(child.exitCode).toBeNull();
+    expect(child.signalCode).toBeNull();
+    expect(fs.existsSync(getBridgeMetaPath(sessionId))).toBe(true);
+  }, 20_000);
+
+  itUnixSocket('interrupt with nothing running reports idle, keeps the bridge and prints no interrupt footer', async () => {
+    const sessionId = 'live-idle';
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    children.push(child);
+    writeMeta(sessionId, { pid: child.pid! });
+    await listenAnswering(getBridgeSocketPath(sessionId), 'idle');
+
+    const output = await pythonReplHandler({ action: 'interrupt', researchSessionID: sessionId });
+
+    expect(output).toContain('Status: idle');
+    expect(output).not.toContain('Terminated By');
+    expect(output).not.toContain('=== Execution Interrupted ===');
+    expect(child.exitCode).toBeNull();
+    expect(child.signalCode).toBeNull();
+    expect(fs.existsSync(getBridgeMetaPath(sessionId))).toBe(true);
+  }, 20_000);
 });

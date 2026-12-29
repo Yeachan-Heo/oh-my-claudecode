@@ -1,7 +1,7 @@
 ---
 name: merge-gate
 description: Decide whether an open pull request may be merged on the exact head that was reviewed and verified, record that decision as a review, and merge only when the owner runs it with OMC_PR_MERGE=1 and --execute. Holds the merge on any failed rule; never merges on its own.
-argument-hint: "<nr PR> [--execute] [--admin --owner-requested] [--maintainer-authorized]"
+argument-hint: "<nr PR> [--execute] [--admin --owner-requested] [--maintainer-authorized] [--checks]"
 level: 3
 disable-model-invocation: true
 ---
@@ -18,7 +18,7 @@ and `--execute` is given.
 1. Check out the pull request head locally. `git rev-parse HEAD` must equal
    the `headRefOid` of the pull request, or the gate reports `head_mismatch`.
 2. Run the decision without `--execute`:
-   `node ${CLAUDE_SKILL_DIR}/scripts/merge-gate.mjs <nr>`.
+   `node ${CLAUDE_SKILL_DIR}/scripts/merge-gate.mjs <nr> [--checks]`.
    It prints `decision` and `reasons` as JSON. Exit 0 means `merge_ok`.
 3. Fix each reason, then run step 2 again:
 
@@ -37,6 +37,15 @@ and `--execute` is given.
 | `files_truncated` | the pull request has 3000 changed files or more, so the list may be cut | split the pull request |
 | `reviews_truncated` | the pull request has 3000 reviews or more, so the list may be cut | a maintainer decides |
 | `delivery_check_<verdict>` | `omc delivery check --stage merge` did not accept | fix what the check reports; the check runs only when `OMC_DELIVERY_CHECK_COMMAND` is set, and without it the gate skips it with no reason in the output |
+| `ci_failed`, `ci_pending`, `ci_unknown`, `ci_none` | only with `requireChecks: true`: a check failed, is pending, has no verdict, or the head has no checks | fix the check, or wait for it to finish; a check that never runs needs its workflow fixed |
+
+## Status checks
+
+`--checks` adds the checks of the head to the output as `checks`: `state`
+(`failed`, `pending`, `unknown`, `passed` or `none`) and the names of the failed,
+pending and unknown checks. It does not change the decision. `requireChecks: true`
+in `.omc/merge-gate.json` also holds the merge unless the state is `passed`. Without
+either, the gate reads no checks and the output has no `checks` key.
 
 ## Recording the decision
 
@@ -87,7 +96,8 @@ changes it is held the same way.
 `--owner-requested` in the same command. The gate skips only its own
 `not_mergeable` reason. The flag itself is passed to `gh pr merge`, which
 bypasses branch protection (required checks and required reviews as well as
-conflicts); the gate reads neither checks nor required reviews. It never bypasses
+conflicts); the gate reads no required reviews. It reads checks only with `--checks` or
+`requireChecks`, and `--admin` never removes a `ci_` reason. It never bypasses
 the review on the head, the verification row, or the review threads. Without
 `--owner-requested` the script refuses before it reads anything.
 

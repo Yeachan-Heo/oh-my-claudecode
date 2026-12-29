@@ -10,6 +10,15 @@ import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler } from "./registry.js";
 export interface WebhookRoute {
     readonly path: string;
+    /** Serves GET /health on the channel's address with 200 and the text ok. */
+    readonly health?: boolean;
+    /** False answers a POST with 503 before the body is read: the platform is not set up to receive. */
+    ready?(): boolean;
+    /** Answers a GET on the route path, for platforms that check the webhook address when it is set up. */
+    challenge?(query: URLSearchParams): {
+        status: number;
+        body: string;
+    };
     /** Authenticity check on the raw request. Runs before the body is parsed. */
     verify(headers: IncomingHttpHeaders, body: string): boolean | Promise<boolean>;
     /** Inbound messages carried by a verified body. Throws on a malformed body. */

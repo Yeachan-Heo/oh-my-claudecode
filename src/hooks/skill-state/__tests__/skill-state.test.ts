@@ -1272,13 +1272,13 @@ describe('skill-state', () => {
   });
 });
 
-// The eleven retired-name stubs ship as pointer SKILL.md files. They keep no state, so the Stop hook must not block on them.
-const RETIRED_STUB_NAMES = [
+// Retired names ship no skill and keep no state, so the Stop hook must not block on them.
+const RETIRED_NAMES = [
   'ccg', 'deep-dive', 'learner', 'mcp-setup', 'merge-readiness', 'omc-reference', 'omc-teams',
   'sciomc', 'ultraqa', 'ultrawork', 'writer-memory',
 ];
 
-describe('retired-name stubs and the Stop hook', () => {
+describe('retired names and the Stop hook', () => {
   let stubDir: string;
 
   beforeEach(() => {
@@ -1289,12 +1289,12 @@ describe('retired-name stubs and the Stop hook', () => {
     rmSync(stubDir, { recursive: true, force: true });
   });
 
-  it.each(RETIRED_STUB_NAMES)('%s gets no skill protection', (name) => {
+  it.each(RETIRED_NAMES)('%s gets no skill protection', (name) => {
     expect(getSkillProtection(name)).toBe('none');
     expect(getSkillProtection(`oh-my-claudecode:${name}`)).toBe('none');
   });
 
-  it.each(RETIRED_STUB_NAMES)('a leftover %s record does not make the Stop hook block', (name) => {
+  it.each(RETIRED_NAMES)('a leftover %s record does not make the Stop hook block', (name) => {
     // Written directly: writeSkillActiveState() is a no-op for 'none' protection, so a record of this kind can only be a leftover.
     const now = new Date().toISOString();
     writeSkillActiveStateCopies(

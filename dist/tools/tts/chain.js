@@ -3,13 +3,16 @@
  * openai, xai). A cloud candidate that is not configured, is refused by disableExternalLLM, or fails is recorded and
  * the next one is tried. There is no local candidate.
  */
+import { extname } from 'node:path';
+import { lettaSettings } from '../../../scripts/lib/letta-client.mjs';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { OPENAI_SPEECH_BASE_URL, openAiSpeechConfig } from './config.js';
 import { maskSecrets } from './http.js';
-import { writeAudio } from './output.js';
+import { writeAudio, writeSidecar } from './output.js';
+import { LETTA_SPEECH_MODEL, LETTA_WAV_MAX_CHARS, synthesizeLetta } from './providers/letta.js';
 import { OPENAI_SPEECH_MAX_CHARS, synthesizeOpenAi } from './providers/openai.js';
 import { synthesizeXai, xaiApiKey } from './providers/xai.js';
-export const TTS_PROVIDERS = ['openai', 'xai'];
+export const TTS_PROVIDERS = ['openai', 'xai', 'letta'];
 export const DEFAULT_TTS_CHAIN = ['openai', 'xai'];
 /** The chain from OMC_TTS_CHAIN, or the default when it is unset. A name that is not a provider is an error. */
 export function ttsChain(raw = process.env.OMC_TTS_CHAIN) {
@@ -43,6 +46,33 @@ class Skip extends Error {
 function cloudCall(provider, job, binding) {
     try {
         const voice = job.voice ?? binding.voice;
+        if (job.withTimestamps && provider !== 'letta')
+            throw new Skip('it does not take with_timestamps');
+        if (provider === 'letta') {
+            if (job.sampleRate !== undefined || job.bitRate !== undefined) {
+                throw new Skip('it does not take sample_rate or bit_rate');
+            }
+            if (voice === undefined)
+                throw new Skip('it needs voice_id');
+            if (job.codec === 'wav' && job.text.length > LETTA_WAV_MAX_CHARS) {
+                throw new Skip(`it takes at most ${LETTA_WAV_MAX_CHARS} characters as wav`);
+            }
+            const settings = lettaSettings();
+            const model = binding.model ?? LETTA_SPEECH_MODEL;
+            const request = {
+                text: job.text,
+                codec: job.codec,
+                voice,
+                model,
+                language: job.language,
+                withTimestamps: job.withTimestamps === true,
+            };
+            return {
+                detail: `model=${model}`,
+                secret: settings.apiKey,
+                send: () => synthesizeLetta(settings, request),
+            };
+        }
         if (provider === 'openai') {
             if (job.sampleRate !== undefined || job.bitRate !== undefined) {
                 throw new Skip('it does not take sample_rate or bit_rate');
@@ -54,7 +84,7 @@ function cloudCall(provider, job, binding) {
             return {
                 detail: `model=${config.model}`,
                 secret: config.apiKey,
-                send: () => synthesizeOpenAi(config, { text: job.text, codec: job.codec, voice }),
+                send: async () => ({ audio: await synthesizeOpenAi(config, { text: job.text, codec: job.codec, voice }) }),
             };
         }
         const apiKey = xaiApiKey();
@@ -66,7 +96,11 @@ function cloudCall(provider, job, binding) {
             sampleRate: job.sampleRate,
             bitRate: job.bitRate,
         };
-        return { detail: `voice=${voice ?? 'eve'}`, secret: apiKey, send: () => synthesizeXai(apiKey, request) };
+        return {
+            detail: `voice=${voice ?? 'eve'}`,
+            secret: apiKey,
+            send: async () => ({ audio: await synthesizeXai(apiKey, request) }),
+        };
     }
     catch (error) {
         if (error instanceof Skip)
@@ -76,6 +110,11 @@ function cloudCall(provider, job, binding) {
 }
 function messageOf(error) {
     return error instanceof Error ? error.message : String(error);
+}
+/** The word-timing file beside an audio file: a.mp3 becomes a.json. */
+export function timingSiblingOf(file) {
+    const ext = extname(file);
+    return ext === '' ? `${file}.json` : `${file.slice(0, -ext.length)}.json`;
 }
 /** Runs the chain for one request. Resolves with the file that was written, or throws with every attempt. */
 export async function runSpeechChain(job, chain) {
@@ -97,18 +136,31 @@ export async function runSpeechChain(job, chain) {
             }
             throw error;
         }
-        let bytes;
+        let reply;
         try {
-            bytes = await call.send();
+            reply = await call.send();
         }
         catch (error) {
             attempts.push(`${provider}: failed: ${maskSecrets(messageOf(error), call.secret)}`);
             continue;
         }
         // A local write error is not a provider failure: it stops the chain, so the same text is not synthesized again.
-        const size = writeAudio(job.file, bytes);
+        const size = writeAudio(job.file, reply.audio);
         attempts.push(`${provider}: saved (${call.detail})`);
-        return { file: job.file, bytes: size, provider, codec: job.codec, attempts };
+        const outcome = { file: job.file, bytes: size, provider, codec: job.codec, attempts };
+        if (reply.timing) {
+            // The audio is paid for and on disk, so a timing file that cannot be written is reported beside it
+            // and the chain stops here.
+            const timingFile = timingSiblingOf(job.file);
+            try {
+                writeSidecar(timingFile, `${JSON.stringify(reply.timing, null, 2)}\n`);
+                outcome.timingFile = timingFile;
+            }
+            catch (error) {
+                outcome.timingError = messageOf(error);
+            }
+        }
+        return outcome;
     }
     throw new Error(`No speech provider produced the audio: ${attempts.join('; ')}`);
 }

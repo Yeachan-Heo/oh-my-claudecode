@@ -100,8 +100,8 @@ export declare const reportItemSchema: z.ZodObject<{
         column: number;
     } | null;
     title: string;
-    itemId: string;
     duration: number | null;
+    itemId: string;
     fileIndex: number;
     fullName: string;
     assertionIndex?: number | undefined;
@@ -115,8 +115,8 @@ export declare const reportItemSchema: z.ZodObject<{
         column: number;
     } | null;
     title: string;
-    itemId: string;
     duration: number | null;
+    itemId: string;
     fileIndex: number;
     fullName: string;
     assertionIndex?: number | undefined;
@@ -219,6 +219,7 @@ export declare const normalizedReportSchema: z.ZodObject<{
         fileErrors: z.ZodNumber;
         failures: z.ZodNumber;
     }, "strict", z.ZodTypeAny, {
+        failures: number;
         fileEntries: number;
         passedFiles: number;
         failedFiles: number;
@@ -232,8 +233,8 @@ export declare const normalizedReportSchema: z.ZodObject<{
             todo: number;
         };
         fileErrors: number;
-        failures: number;
     }, {
+        failures: number;
         fileEntries: number;
         passedFiles: number;
         failedFiles: number;
@@ -247,7 +248,6 @@ export declare const normalizedReportSchema: z.ZodObject<{
             todo: number;
         };
         fileErrors: number;
-        failures: number;
     }>;
     consistencyWarnings: z.ZodArray<z.ZodString, "many">;
     files: z.ZodArray<z.ZodObject<{
@@ -287,8 +287,8 @@ export declare const normalizedReportSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -302,8 +302,8 @@ export declare const normalizedReportSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -321,8 +321,8 @@ export declare const normalizedReportSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -343,8 +343,8 @@ export declare const normalizedReportSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -367,8 +367,8 @@ export declare const normalizedReportSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -402,6 +402,7 @@ export declare const normalizedReportSchema: z.ZodObject<{
         startTime: number;
     };
     computed: {
+        failures: number;
         fileEntries: number;
         passedFiles: number;
         failedFiles: number;
@@ -415,7 +416,6 @@ export declare const normalizedReportSchema: z.ZodObject<{
             todo: number;
         };
         fileErrors: number;
-        failures: number;
     };
     consistencyWarnings: string[];
 }, {
@@ -432,8 +432,8 @@ export declare const normalizedReportSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -467,6 +467,7 @@ export declare const normalizedReportSchema: z.ZodObject<{
         startTime: number;
     };
     computed: {
+        failures: number;
         fileEntries: number;
         passedFiles: number;
         failedFiles: number;
@@ -480,7 +481,6 @@ export declare const normalizedReportSchema: z.ZodObject<{
             todo: number;
         };
         fileErrors: number;
-        failures: number;
     };
     consistencyWarnings: string[];
 }>;
@@ -582,6 +582,7 @@ export declare const reportSnapshotSchema: z.ZodObject<{
         fileErrors: z.ZodNumber;
         failures: z.ZodNumber;
     }, "strict", z.ZodTypeAny, {
+        failures: number;
         fileEntries: number;
         passedFiles: number;
         failedFiles: number;
@@ -595,8 +596,8 @@ export declare const reportSnapshotSchema: z.ZodObject<{
             todo: number;
         };
         fileErrors: number;
-        failures: number;
     }, {
+        failures: number;
         fileEntries: number;
         passedFiles: number;
         failedFiles: number;
@@ -610,7 +611,6 @@ export declare const reportSnapshotSchema: z.ZodObject<{
             todo: number;
         };
         fileErrors: number;
-        failures: number;
     }>;
     consistencyWarnings: z.ZodArray<z.ZodString, "many">;
     files: z.ZodArray<z.ZodObject<{
@@ -650,8 +650,8 @@ export declare const reportSnapshotSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -665,8 +665,8 @@ export declare const reportSnapshotSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -684,8 +684,8 @@ export declare const reportSnapshotSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -706,8 +706,8 @@ export declare const reportSnapshotSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -753,8 +753,8 @@ export declare const reportSnapshotSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -789,6 +789,7 @@ export declare const reportSnapshotSchema: z.ZodObject<{
         startTime: number;
     };
     computed: {
+        failures: number;
         fileEntries: number;
         passedFiles: number;
         failedFiles: number;
@@ -802,7 +803,6 @@ export declare const reportSnapshotSchema: z.ZodObject<{
             todo: number;
         };
         fileErrors: number;
-        failures: number;
     };
     consistencyWarnings: string[];
     reportId: string;
@@ -827,8 +827,8 @@ export declare const reportSnapshotSchema: z.ZodObject<{
                 column: number;
             } | null;
             title: string;
-            itemId: string;
             duration: number | null;
+            itemId: string;
             fileIndex: number;
             fullName: string;
             assertionIndex?: number | undefined;
@@ -863,6 +863,7 @@ export declare const reportSnapshotSchema: z.ZodObject<{
         startTime: number;
     };
     computed: {
+        failures: number;
         fileEntries: number;
         passedFiles: number;
         failedFiles: number;
@@ -876,7 +877,6 @@ export declare const reportSnapshotSchema: z.ZodObject<{
             todo: number;
         };
         fileErrors: number;
-        failures: number;
     };
     consistencyWarnings: string[];
     reportId: string;

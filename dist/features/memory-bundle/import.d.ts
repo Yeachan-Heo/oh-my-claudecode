@@ -1,4 +1,5 @@
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
+import { type BundleElement } from './bundle.js';
 import { type LintResult } from './lint.js';
 export interface ImportOptions {
     projectRoot: string;
@@ -21,10 +22,21 @@ export interface ImportReport {
     wouldWrite: number;
     /** Elements removed by --prune, or null when no prune ran. */
     removed: number | null;
+    /** Skill and notepad elements whose file could not be written: the file is left as it was. */
+    failed: BundleElement[];
     /** Parts of the bundle that were not imported, and why. */
     warnings: string[];
     lint: LintResult;
 }
+/**
+ * Why the blacklist refuses the bundle, or undefined when it does not. The sync asks before it writes any conflict copy.
+ */
+export declare function blacklistRefusalOf(projectRoot: string, files: Map<string, string>): string | undefined;
+/**
+ * The key of an element in the comparisons and in the sync state: `kind:id`, except a skill, which is keyed by its location. The bundle
+ * gives a second skill file with the same folder name a suffixed id, so the id would not pair the same file on two devices.
+ */
+export declare function syncKeyOf(element: Pick<BundleElement, 'kind' | 'id' | 'meta'>): string;
 /** An empty project memory, as a new project gets it. Its scan time is old, so the project is scanned on first use. */
 export declare function emptyProjectMemory(projectRoot: string): ProjectMemory;
 /**

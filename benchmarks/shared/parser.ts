@@ -6,10 +6,8 @@
  * severity-section parser that works with common markdown output formats.
  */
 
+import { parseAgentOutput as parseCriticOutput } from '../harsh-critic/scoring/parser.ts';
 import type { ParsedAgentOutput, ParsedFinding, Severity } from './types.ts';
-
-// Re-export the harsh-critic parser for backward compatibility
-export { parseAgentOutput as parseCriticOutput } from '../harsh-critic/scoring/parser.ts';
 
 // ============================================================
 // Evidence detection
@@ -232,7 +230,7 @@ export function parseGenericOutput(rawOutput: string): ParsedAgentOutput {
 /**
  * Parse agent output using the appropriate parser based on agent type.
  *
- * - 'harsh-critic' and 'critic' use the specialized critic parser (via parseCriticOutput re-export)
+ * - 'harsh-critic' and 'critic' use the specialized critic parser (the harsh-critic parser)
  * - All other agents use the generic parser
  */
 export function parseAgentOutput(

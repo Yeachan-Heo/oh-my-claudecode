@@ -14,7 +14,7 @@ import { findGitRoot, findProjectRoot, findRuleFiles } from './finder.js';
 import { createContentHash, isDuplicateByContentHash, isDuplicateByRealPath, shouldApplyRule, } from './matcher.js';
 import { parseRuleFrontmatter } from './parser.js';
 import { packContext } from '../context-limit-notice.js';
-import { clearInjectedRules, loadInjectedRules, saveInjectedRules, } from './storage.js';
+import { clearInjectedRules, injectedRulesStoreKey, loadInjectedRules, saveInjectedRules, } from './storage.js';
 import { isNativeDedupeEnabled, loadInstructionsLoadedRealPaths } from './instructions-loaded.js';
 import { CONTENT_RULE_PROJECT_SUBDIRS, TRACKED_TOOLS } from './constants.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
@@ -28,6 +28,7 @@ export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
 export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
+export { clearInjectedRules } from './storage.js';
 // Media understanding (scripts/lib/media-understanding.mjs) gets its functions from this loader, see its loadBuilt(). The
 // imports run only when that step asks: the hooks that load this module on every session do not pay for voice or frames.
 export async function loadMediaUnderstanding() {
@@ -36,6 +37,8 @@ export async function loadMediaUnderstanding() {
         transcribeQueued: stt.transcribeQueued,
         mediaSettings: frames.mediaSettings,
         writeContactSheet: frames.writeContactSheet,
+        extractAudio: frames.extractAudio,
+        speechEnv: frames.speechEnv,
     };
 }
 /**
@@ -98,12 +101,14 @@ export function createRulesInjectorHook(workingDirectory) {
      * Process a file path and return the rules to inject within maxChars, and the paths of the rules that did not fit.
      * A rule that does not fit is not marked as injected, so a later tool call can still inject it.
      */
-    function processFilePathForRules(filePath, sessionId, maxChars, measure, scheduleCommit) {
+    function processFilePathForRules(filePath, sessionId, agentId, maxChars, measure, scheduleCommit) {
         const resolved = resolveFilePath(filePath);
         if (!resolved || isInNodeModules(resolved))
             return '';
         const projectRoot = findProjectRoot(resolved);
-        const cache = getSessionCache(sessionId);
+        // The injected-rule record is per session, and per subagent within it. The InstructionsLoaded journal is per session only.
+        const storeKey = injectedRulesStoreKey(sessionId, agentId);
+        const cache = getSessionCache(storeKey);
         // Files that Claude Code loaded natively are not injected again. Kept apart from cache.realPaths, which is
         // persisted: a compaction clears the journal, and the files must then be injectable again.
         const nativeRealPaths = isNativeDedupeEnabled() ? loadInstructionsLoadedRealPaths(sessionId) : new Set();
@@ -159,7 +164,7 @@ export function createRulesInjectorHook(workingDirectory) {
                     cache.realPaths.add(entry.path);
                     cache.contentHashes.add(entry.contentHash);
                 }
-                saveInjectedRules(sessionId, cache);
+                saveInjectedRules(storeKey, cache);
             });
         }
         return text;
@@ -171,11 +176,11 @@ export function createRulesInjectorHook(workingDirectory) {
         /**
          * Process a tool execution and inject rules if relevant.
          */
-        processToolExecution: (toolName, filePath, sessionId, maxChars = Infinity, measure = text => text.length, scheduleCommit = commit => commit()) => {
+        processToolExecution: (toolName, filePath, sessionId, maxChars = Infinity, measure = text => text.length, scheduleCommit = commit => commit(), agentId = '') => {
             if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
                 return '';
             }
-            return processFilePathForRules(filePath, sessionId, maxChars, measure, scheduleCommit);
+            return processFilePathForRules(filePath, sessionId, agentId, maxChars, measure, scheduleCommit);
         },
         /**
          * Get rules for a specific file without marking as injected.

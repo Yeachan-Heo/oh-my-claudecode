@@ -18,6 +18,7 @@ import { generateImageTool } from '../../tools/image/tool.js';
 import { TTS_PROVIDERS, ttsChain } from '../../tools/tts/chain.js';
 import { openAiSpeechConfig } from '../../tools/tts/config.js';
 import { xaiApiKey } from '../../tools/tts/providers/xai.js';
+import { lettaSettings } from '../../../scripts/lib/letta-client.mjs';
 import { ttsTool } from '../../tools/tts/tool.js';
 import { failLostJob, startGeneration } from '../../tools/media/tool.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
@@ -468,6 +469,8 @@ function speechReady(name) {
     try {
         if (name === 'openai')
             openAiSpeechConfig();
+        else if (name === 'letta')
+            lettaSettings();
         else
             xaiApiKey();
         return true;
@@ -545,7 +548,7 @@ async function convertSpeech(flags) {
         throw new InferError('external_llm_disabled', 'speech conversion is refused: disableExternalLLM is set in the security configuration.');
     }
     if (speechCandidates().length === 0) {
-        throw new InferError('unavailable', 'no speech provider is ready: set OMC_TTS_API_KEY or XAI_API_KEY');
+        throw new InferError('unavailable', 'no speech provider is ready: set OMC_TTS_API_KEY or XAI_API_KEY, or LETTA_BASE_URL and LETTA_API_KEY for letta');
     }
     const result = await ttsTool.handler({ text, output_path: resolve(flags.output), voice_id: flags.voiceId, persona: flags.persona });
     const message = result.content.map((part) => part.text).join('\n');

@@ -5,22 +5,22 @@ export declare function resolveMdOcPath(ast: MdAst, path: OcPath): {
     readonly kind: "frontmatter";
     readonly node: import("./ast.js").FrontmatterEntry;
     readonly block?: undefined;
-    readonly value?: undefined;
+    value?: undefined;
 } | {
     readonly kind: "root";
     readonly node: MdAst;
     readonly block?: undefined;
-    readonly value?: undefined;
+    value?: undefined;
 } | {
     readonly kind: "block";
     readonly node: AstBlock;
     readonly block?: undefined;
-    readonly value?: undefined;
+    value?: undefined;
 } | {
     readonly kind: "item";
     readonly node: AstItem;
     readonly block: AstBlock;
-    readonly value?: undefined;
+    value?: undefined;
 } | {
     readonly kind: "item-field";
     readonly node: AstItem;

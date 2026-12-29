@@ -1,6 +1,7 @@
 /**
  * Review plan for `omc review plan`: splits a change into review units of about 300 changed lines, leaves out the files
- * that cannot hold reviewable content, and computes the wrapper signal that gates the 1e angle.
+ * that cannot hold reviewable content, computes the wrapper signal that gates the 1e angle, and, when asked, says whether
+ * the change is too large for one reader and how many extra passes its units would take.
  *
  * The unit split follows the triage template of zeroshot (MIT, native_v2_templates/code_review/triage.md): a unit keeps an
  * implementation with its test, and the rest is grouped by directory. The wrapper vocabulary and the substring match
@@ -11,6 +12,10 @@ import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { join, posix } from 'node:path';
 export const UNIT_LINE_TARGET = 300;
 export const DEFAULT_MAX_UNITS = 6;
+/** Provisional: a change with this many included files is too large for one reader. */
+const SUGGEST_UNITS_FILE_LIMIT = 30;
+/** Provisional: a change with this many changed lines in its included files is too large for one reader. */
+const SUGGEST_UNITS_LINE_LIMIT = 1500;
 const WRAPPER_SIGNAL_RE = /(wrapper|proxy|decorator|adapter|delegate|facade|cached|caching)/i;
 const LOCKFILES = new Set([
     'bun.lock',
@@ -98,8 +103,11 @@ function mergeSmallestAdjacent(units) {
     units[best].files.push(...next.files);
     units[best].changedLines += next.changedLines;
 }
-/** Pure planner: decides exclusions, units and the wrapper signal from the facts of each changed file. */
-export function planReview(head, files, maxUnits = DEFAULT_MAX_UNITS) {
+/**
+ * Pure planner: decides exclusions, units and the wrapper signal from the facts of each changed file. With `suggestUnits`,
+ * it also says whether the included files are too many or too many lines for one reader, and adds the extra passes.
+ */
+export function planReview(head, files, maxUnits = DEFAULT_MAX_UNITS, suggestUnits = false) {
     if (!Number.isInteger(maxUnits) || maxUnits < 1)
         throw new RangeError('maxUnits must be a positive whole number');
     const excluded = [];
@@ -122,7 +130,12 @@ export function planReview(head, files, maxUnits = DEFAULT_MAX_UNITS) {
     const placed = new Set(named.flatMap((unit) => unit.files));
     const uncovered = included.map((file) => file.path).filter((path) => !placed.has(path));
     const wrapperSignal = included.some((file) => WRAPPER_SIGNAL_RE.test(file.path) || file.addedLines.some((line) => WRAPPER_SIGNAL_RE.test(line)));
-    return { head, units: named, excluded, uncovered, wrapperSignal };
+    const plan = { head, units: named, excluded, uncovered, wrapperSignal };
+    if (!suggestUnits)
+        return plan;
+    const changedLines = included.reduce((sum, file) => sum + file.added + file.removed, 0);
+    const suggested = included.length >= SUGGEST_UNITS_FILE_LIMIT || changedLines >= SUGGEST_UNITS_LINE_LIMIT;
+    return { ...plan, suggestUnits: suggested, extraPasses: suggested ? named.length * 2 : 0 };
 }
 /** A base that starts with a dash would be read by git as an option, so it is refused before any git call. */
 export function validateBase(base) {
@@ -250,5 +263,5 @@ export function readReviewPlan(options) {
         generated: !row.binary && hasGeneratedMarker(join(root, row.path)),
         addedLines: row.binary ? [] : addedLinesOf(root, start, row.path),
     }));
-    return planReview(head, [...tracked, ...readUntracked(root)], options.maxUnits);
+    return planReview(head, [...tracked, ...readUntracked(root)], options.maxUnits, options.suggestUnits);
 }

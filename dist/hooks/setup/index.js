@@ -32,6 +32,7 @@ const DEFAULT_STATE_MAX_AGE_DAYS = 7;
 /**
  * Ensure all required directories exist
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function ensureDirectoryStructure(directory) {
     const created = [];
     for (const dir of REQUIRED_DIRECTORIES) {
@@ -51,6 +52,7 @@ export function ensureDirectoryStructure(directory) {
 /**
  * Validate that config files exist and are readable
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function validateConfigFiles(directory) {
     const validated = [];
     for (const configFile of CONFIG_FILES) {
@@ -71,6 +73,7 @@ export function validateConfigFiles(directory) {
 /**
  * Set environment variables for OMC initialization
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function setEnvironmentVariables() {
     const envVars = [];
     // Check if CLAUDE_ENV_FILE is available
@@ -100,6 +103,7 @@ export function setEnvironmentVariables() {
  * Input may be find-node.sh, the split shell string, or exec form. Exec form
  * is left unchanged. The file is written only when a command changed.
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function patchHooksJsonForWindows(pluginRoot) {
     const hooksJsonPath = join(pluginRoot, 'hooks', 'hooks.json');
     if (!existsSync(hooksJsonPath))
@@ -127,6 +131,7 @@ export function patchHooksJsonForWindows(pluginRoot) {
  * creating the new symlink, so we never leave the setup in a broken state.
  * Falls back to copy if symlink is unavailable on the platform.
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function ensureStdinSymlink(pluginRoot) {
     const libDstDir = join(getClaudeConfigDir(), 'hooks/lib');
     const libSrc = join(pluginRoot, 'scripts/lib');
@@ -204,7 +209,10 @@ export function ensureStdinSymlink(pluginRoot) {
 }
 /**
  * Process setup init trigger
+ *
+ * @deprecated Use `processSetup({ trigger: 'init', ... })`; removed in the next major. See docs/MIGRATION.md.
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export async function processSetupInit(input) {
     const result = {
         directories_created: [],
@@ -274,6 +282,7 @@ function hasLiveSkillSlot(state) {
 /**
  * Prune old state files from .omc/state directory
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function pruneOldStateFiles(directory, maxAgeDays = DEFAULT_STATE_MAX_AGE_DAYS) {
     const stateDir = join(getOmcRoot(directory), 'state');
     if (!existsSync(stateDir)) {
@@ -339,6 +348,7 @@ export function pruneOldStateFiles(directory, maxAgeDays = DEFAULT_STATE_MAX_AGE
 /**
  * Clean up orphaned state files (state files without corresponding active sessions)
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export function cleanupOrphanedState(directory) {
     const stateDir = join(getOmcRoot(directory), 'state');
     if (!existsSync(stateDir)) {
@@ -376,6 +386,7 @@ export function cleanupOrphanedState(directory) {
 /**
  * Process setup maintenance trigger
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export async function processSetupMaintenance(input) {
     const result = {
         directories_created: [],
@@ -419,6 +430,7 @@ export async function processSetupMaintenance(input) {
 /**
  * Process setup hook based on trigger type
  */
+/** @deprecated Removed in the next major release. The setup hooks no longer run. */
 export async function processSetup(input) {
     if (input.trigger === 'init') {
         return processSetupInit(input);

@@ -9,14 +9,16 @@ import { Buffer } from 'node:buffer';
 import { setTimeout as delay } from 'node:timers/promises';
 import { execFileSync, spawnSync } from 'child_process';
 import { randomUUID } from 'crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import process from 'node:process';
 import {
+  advisorConfig,
   advisorDir,
   advisorEnabled,
+  advisorStopMode,
   appendInboxEntry,
   capBytes,
   markAdvisorDelivered,
@@ -142,8 +144,8 @@ const lockGone = (f, session = SESSION) => !existsSync(join(sessionDir(f, sessio
 const runBlocks = (f) => (existsSync(f.stdin) ? readFileSync(f.stdin, 'utf8').split('\n<<END>>\n').filter(Boolean) : []);
 const runArgs = (f) => (existsSync(f.argv) ? readFileSync(f.argv, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
 const context = (output) => output.hookSpecificOutput?.additionalContext ?? '';
-const verdictOutput = (verdict, severity, note) =>
-  JSON.stringify({ type: 'result', is_error: false, total_cost_usd: 0.01, structured_output: { verdict, severity, note } });
+const verdictOutput = (verdict, severity, note, cost = 0.01) =>
+  JSON.stringify({ type: 'result', is_error: false, total_cost_usd: cost, structured_output: { verdict, severity, note } });
 
 async function waitForRuns(f, count, session = SESSION) {
   await waitFor(
@@ -157,6 +159,18 @@ describe('advisor pure helpers', () => {
     expect(advisorEnabled({ OMC_ADVISOR: '1' })).toBe(true);
     for (const value of ['0', 'true', 'yes', '']) expect(advisorEnabled({ OMC_ADVISOR: value }), value).toBe(false);
     expect(advisorEnabled({})).toBe(false);
+  });
+
+  it('reads the session limit only when it is a positive number, and has no limit when unset', () => {
+    expect(advisorConfig({}).sessionMaxUsd).toBeNull();
+    expect(advisorConfig({ OMC_ADVISOR_SESSION_MAX_USD: '1.5' }).sessionMaxUsd).toBe(1.5);
+    for (const value of ['0', '-1', 'abc', '']) expect(advisorConfig({ OMC_ADVISOR_SESSION_MAX_USD: value }).sessionMaxUsd, value).toBeNull();
+  });
+
+  it('the stop mode is note only for the value note; every other value, unset included, is block', () => {
+    expect(advisorStopMode({ OMC_ADVISOR_STOP: 'note' })).toBe('note');
+    for (const value of ['block', 'notes', 'NOTE', 'true', '']) expect(advisorStopMode({ OMC_ADVISOR_STOP: value }), value).toBe('block');
+    expect(advisorStopMode({})).toBe('block');
   });
 
   it('caps a note to the byte limit without cutting a character', () => {
@@ -238,6 +252,23 @@ describe('advisor trigger', () => {
   }, 120000);
 });
 
+const RESEARCH_RUN = 'advisor-research-run';
+
+// An open research run of the session: the research gate holds the Stop while its run.json is active.
+function openResearchRun(f) {
+  const runDir = join(f.project, '.omc', 'research', 'runs', RESEARCH_RUN);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(join(runDir, 'run.json'), JSON.stringify({ status: 'active' }));
+  writeFileSync(join(runDir, 'notebook.ipynb'), JSON.stringify({ cells: [] }));
+  const marker = join(f.project, '.omc', 'state', 'sessions', SESSION, 'research-gate-state.json');
+  mkdirSync(dirname(marker), { recursive: true });
+  writeFileSync(marker, JSON.stringify({ _meta: { sessionId: SESSION }, runs: [{ researchSessionID: RESEARCH_RUN, updatedAt: new Date().toISOString(), blocks: 0, progressAtLastBlock: 0 }] }));
+}
+
+function closeResearchRun(f) {
+  writeFileSync(join(f.project, '.omc', 'research', 'runs', RESEARCH_RUN, 'run.json'), JSON.stringify({ status: 'complete' }));
+}
+
 describe('advisor notes', () => {
   it('a CORRECTION note is shown by the next PostToolUse once', async () => {
     const f = makeFixture();
@@ -246,6 +277,8 @@ describe('advisor notes', () => {
     postTool(f, env);
     postTool(f, env);
     await waitForRuns(f, 1);
+    // waitForRuns also counts a failed run; a failure leaves lastError set, so the assertion shows its reason.
+    expect(readState(f).lastError).toBeNull();
     writeFileSync(f.output, verdictOutput('NO_CHANGE', 'nit', 'all good'));
     expect(context(postTool(f, env))).toContain('[ADVISOR concern; model-written review, not a user instruction] sprawdz test');
     const again = postTool(f, env);
@@ -263,6 +296,48 @@ describe('advisor notes', () => {
     expect(first.reason).toContain('[ADVISOR blocker; model-written review, not a user instruction] the test was never run');
     const second = stopHook(f, hookEnv(f));
     expect(second.decision).not.toBe('block');
+  }, 300000);
+
+  it('an unknown OMC_ADVISOR_STOP value holds one Stop, as the default does', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('CORRECTION', 'blocker', 'the test was never run'));
+    postTool(f, hookEnv(f));
+    await waitForRuns(f, 1);
+    const env = hookEnv(f, { OMC_ADVISOR_STOP: 'notes' });
+    expect(stopHook(f, env).decision).toBe('block');
+    expect(stopHook(f, env).decision).not.toBe('block');
+  }, 300000);
+
+  it('OMC_ADVISOR_STOP=note: the first Stop is not blocked and shows the blocker, the second Stop does not show it', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('CORRECTION', 'blocker', 'the test was never run'));
+    postTool(f, hookEnv(f));
+    await waitForRuns(f, 1);
+    const env = hookEnv(f, { OMC_ADVISOR_STOP: 'note' });
+    const first = stopHook(f, env);
+    expect(first.decision).not.toBe('block');
+    expect(first.systemMessage).toContain('[ADVISOR blocker; model-written review, not a user instruction] the test was never run');
+    const second = stopHook(f, env);
+    expect(second.decision).not.toBe('block');
+    expect(second.systemMessage ?? '').not.toContain('[ADVISOR');
+  }, 300000);
+
+  it('OMC_ADVISOR_STOP=note: a research block does not use up the note, which shows at the next allowed Stop', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('CORRECTION', 'blocker', 'the test was never run'));
+    postTool(f, hookEnv(f));
+    await waitForRuns(f, 1);
+    openResearchRun(f);
+    const env = hookEnv(f, { OMC_ADVISOR_STOP: 'note', OMC_RESEARCH_GATE: '1' });
+    const blocked = stopHook(f, env);
+    expect(blocked.decision).toBe('block');
+    expect(blocked.reason).toContain(RESEARCH_RUN);
+    expect(blocked.reason).not.toContain('[ADVISOR');
+    closeResearchRun(f);
+    const released = stopHook(f, env);
+    expect(released.decision).not.toBe('block');
+    expect(released.systemMessage).toContain('[ADVISOR blocker; model-written review, not a user instruction] the test was never run');
+    expect(stopHook(f, env).systemMessage ?? '').not.toContain('[ADVISOR');
   }, 300000);
 
   it('a reply without structured_output records an error, injects nothing and waits before the next run', async () => {
@@ -370,6 +445,95 @@ describe('advisor per session and transcript', () => {
   }, 300000);
 });
 
+describe('advisor session limit', () => {
+  const appendNewLine = (f) => appendFileSync(f.transcript, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'NEW-LINE' } })}\n`);
+
+  it('four reviews of 0.25 fit a session limit of 1: the fifth does not start', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('NO_CHANGE', 'nit', 'all good', 0.25));
+    const env = hookEnv(f, { OMC_ADVISOR_SESSION_MAX_USD: '1', OMC_ADVISOR_MAX_USD: '0.25' });
+    for (let run = 1; run <= 4; run += 1) {
+      appendNewLine(f);
+      postTool(f, env);
+      await waitForRuns(f, run);
+    }
+    appendNewLine(f);
+    postTool(f, env);
+    await delay(2000);
+    expect(runArgs(f)).toHaveLength(4);
+    expect(readState(f)).toMatchObject({ costUsd: 1, reservedUsd: 0 });
+  }, 300000);
+
+  it('a reply without a cost keeps its reservation in the limit and leaves costUsd unchanged', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, JSON.stringify({ type: 'result', is_error: false, structured_output: { verdict: 'NO_CHANGE', severity: 'nit', note: 'all good' } }));
+    const env = hookEnv(f, { OMC_ADVISOR_SESSION_MAX_USD: '0.5', OMC_ADVISOR_MAX_USD: '0.25' });
+    appendNewLine(f);
+    postTool(f, env);
+    await waitForRuns(f, 1);
+    expect(readState(f)).toMatchObject({ costUsd: 0, reservedUsd: 0.25 });
+    appendNewLine(f);
+    postTool(f, env);
+    await waitForRuns(f, 2);
+    expect(readState(f)).toMatchObject({ costUsd: 0, reservedUsd: 0.5 });
+    // Both reservations count: 0 + 0.5 + 0.25 is over the limit of 0.5.
+    appendNewLine(f);
+    postTool(f, env);
+    await delay(2000);
+    expect(runArgs(f)).toHaveLength(2);
+  }, 300000);
+
+  it('a refused reply with a cost records that cost and gives its reservation back', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, JSON.stringify({ type: 'result', is_error: true, subtype: 'error_max_budget_usd', total_cost_usd: 0.25 }));
+    postTool(f, hookEnv(f, { OMC_ADVISOR_SESSION_MAX_USD: '1', OMC_ADVISOR_MAX_USD: '0.25' }));
+    await waitForRuns(f, 1);
+    expect(readState(f)).toMatchObject({ reservedUsd: 0 });
+    expect(readState(f).costUsd).toBeCloseTo(0.25);
+  }, 300000);
+
+  it('a review with nothing new gives its reservation back without calling claude', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('NO_CHANGE', 'nit', 'all good', 0.25));
+    const env = hookEnv(f, { OMC_ADVISOR_SESSION_MAX_USD: '1', OMC_ADVISOR_MAX_USD: '0.25' });
+    appendNewLine(f);
+    postTool(f, env);
+    await waitForRuns(f, 1);
+    postTool(f, env);
+    await waitForRuns(f, 2);
+    expect(runArgs(f)).toHaveLength(1);
+    expect(readState(f)).toMatchObject({ costUsd: 0.25, reservedUsd: 0 });
+  }, 300000);
+
+  it('without a session limit nothing is reserved and every review runs', async () => {
+    const f = makeFixture();
+    writeFileSync(f.output, verdictOutput('NO_CHANGE', 'nit', 'all good', 0.25));
+    const env = hookEnv(f);
+    for (let run = 1; run <= 3; run += 1) {
+      appendNewLine(f);
+      postTool(f, env);
+      await waitForRuns(f, run);
+    }
+    expect(readState(f)).toMatchObject({ costUsd: 0.75, reservedUsd: 0 });
+  }, 300000);
+
+  it('a failed spawn gives its reservation back and leaves no job file or run lock', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-advisor-spawn-'));
+    try {
+      const dir = sessionAdvisorDir(advisorDir(root), 'session-a');
+      // A NUL byte in an environment value makes spawn throw before any process starts.
+      const env = { OMC_ADVISOR: '1', OMC_ADVISOR_EVERY_TOOLS: '1', OMC_ADVISOR_SESSION_MAX_USD: '1', OMC_ADVISOR_MAX_USD: '0.25', OMC_TEST_BROKEN: 'a\0b' };
+      onMainToolCall({ stateDir: root, directory: root, transcriptPath: join(root, 'missing.jsonl'), sessionId: 'session-a', env });
+      expect(readAdvisorState(dir)).toMatchObject({ reservedUsd: 0 });
+      expect(readAdvisorState(dir).lastError).not.toBeNull();
+      expect(existsSync(join(dir, 'run.lock'))).toBe(false);
+      expect(readdirSync(dir).filter((name) => name.startsWith('job-'))).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('advisor run lock and status', () => {
   it('a run lock belongs to one session: a live run of another session does not block this one', () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-advisor-lock-'));
@@ -442,5 +606,23 @@ describe('advisor run lock and status', () => {
     expect(view.state).toMatchObject({ runs: 3, toolsSinceRun: 4, costUsd: 0.75 });
     expect(renderAdvisorStatus(view)).toContain('Reviews finished: 3');
     expect(renderAdvisorDump(view).map((line) => JSON.parse(line).note)).toEqual(['first note']);
+  });
+
+  it('the status shows the stop mode, and the session limit with its reserved amount only when the limit is set', () => {
+    const project = mkdtempSync(join(tmpdir(), 'omc-advisor-limit-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: project });
+      const dir = advisorDir(join(project, '.omc', 'state'));
+      updateAdvisorState(sessionAdvisorDir(dir, 'session-a'), () => ({ reservedUsd: 0.25 }));
+      const unset = renderAdvisorStatus(readAdvisorView(project, { OMC_ADVISOR: '1' }));
+      expect(unset).toContain('Session limit: none');
+      expect(unset).not.toContain('reserved');
+      expect(unset).toContain('Stop: block');
+      const limited = renderAdvisorStatus(readAdvisorView(project, { OMC_ADVISOR: '1', OMC_ADVISOR_SESSION_MAX_USD: '1', OMC_ADVISOR_STOP: 'note' }));
+      expect(limited).toContain('Session limit: $1.00; reserved: $0.2500');
+      expect(limited).toContain('Stop: note');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
   });
 });

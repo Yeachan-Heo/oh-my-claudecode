@@ -36,6 +36,7 @@ export interface TransitionOptions {
     /** HEAD of the bound clone: a head the session pushed itself is not reported as a change. */
     readonly localHead?: string;
 }
+/** `memory` holds only the fields of PrWatchMemory: the caller copies them onto the record and nothing else. */
 export interface TransitionResult {
     readonly events: PrWatchEvent[];
     readonly memory: PrWatchMemory;

@@ -5,7 +5,8 @@ import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { wikiAddIndexTool, wikiAddTool, wikiIngestTool, wikiLifecycleTool } from '../wiki-tools.js';
 import { memoryBlacklistTool } from '../memory-guard-tools.js';
-import { projectMemoryAddNoteTool, projectMemoryWriteTool } from '../memory-tools.js';
+import { projectMemoryWriteTool } from '../memory-tools.js';
+import { addProjectNote } from './memory-note-fixture.js';
 import { notepadWritePriorityTool } from '../notepad-tools.js';
 import { blacklistRootOf } from '../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
@@ -74,7 +75,7 @@ describe('memory_blacklist', () => {
     await add('api_key=');
     writeMemory();
 
-    const result = await projectMemoryAddNoteTool.handler({ category: 'deploy', content: SECRET_TEXT, workingDirectory: root });
+    const result = await addProjectNote(root, 'deploy', SECRET_TEXT);
 
     expect(result.content[0].text).toContain('BLACKLISTED:');
     expect(savedMemory().customNotes ?? []).toEqual([]);

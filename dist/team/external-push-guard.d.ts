@@ -4,7 +4,7 @@ export declare function installExternalPushGuard(options: {
     ownBranch?: string;
     inherited: Record<string, string | undefined>;
 }): Record<string, string>;
-/** The guard of a team worker: none for a Claude worker, which has its own PreToolUse guard. */
+/** The guard of a team worker: none for a Claude worker outside the PR flow, which has only its PreToolUse guard. */
 export declare function externalWorkerPushGuardEnv(args: {
     agentType: string;
     cwd: string;

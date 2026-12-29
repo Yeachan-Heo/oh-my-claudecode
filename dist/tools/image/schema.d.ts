@@ -72,16 +72,17 @@ export declare const imageInput: z.ZodObject<{
     }>>;
 }, "strip", z.ZodTypeAny, {
     subject: string;
-    text?: string | undefined;
     count?: number | undefined;
+    text?: string | undefined;
     changes?: string[] | undefined;
     action?: string | undefined;
-    quality?: "auto" | "low" | "medium" | "high" | undefined;
-    style?: string | undefined;
+    quality?: "auto" | "low" | "high" | "medium" | undefined;
     gif?: {
         frame_count: number;
         frame_duration_ms: number;
     } | undefined;
+    background?: "auto" | "opaque" | "transparent" | undefined;
+    style?: string | undefined;
     frame_count?: number | undefined;
     frame_duration_ms?: number | undefined;
     scene?: string | undefined;
@@ -91,21 +92,21 @@ export declare const imageInput: z.ZodObject<{
     aspect_ratio?: "1:1" | "3:4" | "4:3" | "9:16" | "16:9" | undefined;
     image_size?: "1024x1024" | "1536x1024" | "1024x1536" | undefined;
     output_format?: "png" | "jpeg" | "gif" | "webp" | undefined;
-    background?: "auto" | "transparent" | "opaque" | undefined;
-    complexity?: "low" | "medium" | "high" | undefined;
+    complexity?: "low" | "high" | "medium" | undefined;
     output_compression?: number | undefined;
 }, {
     subject: string;
-    text?: string | undefined;
     count?: number | undefined;
+    text?: string | undefined;
     changes?: string[] | undefined;
     action?: string | undefined;
-    quality?: "auto" | "low" | "medium" | "high" | undefined;
-    style?: string | undefined;
+    quality?: "auto" | "low" | "high" | "medium" | undefined;
     gif?: {
         frame_count?: number | undefined;
         frame_duration_ms?: number | undefined;
     } | undefined;
+    background?: "auto" | "opaque" | "transparent" | undefined;
+    style?: string | undefined;
     frame_count?: number | undefined;
     frame_duration_ms?: number | undefined;
     scene?: string | undefined;
@@ -115,8 +116,7 @@ export declare const imageInput: z.ZodObject<{
     aspect_ratio?: "1:1" | "3:4" | "4:3" | "9:16" | "16:9" | undefined;
     image_size?: "1024x1024" | "1536x1024" | "1024x1536" | undefined;
     output_format?: "png" | "jpeg" | "gif" | "webp" | undefined;
-    background?: "auto" | "transparent" | "opaque" | undefined;
-    complexity?: "low" | "medium" | "high" | undefined;
+    complexity?: "low" | "high" | "medium" | undefined;
     output_compression?: number | undefined;
 }>;
 export type ImageArgs = z.infer<typeof imageInput>;

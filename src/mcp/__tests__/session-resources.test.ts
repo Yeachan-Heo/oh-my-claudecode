@@ -17,12 +17,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
-import {
-  isConfinedTranscript,
-  registerSessionResources,
-  serverCapabilities,
-  sessionResourcesEnabled,
-} from '../session-resources.js';
+import { isConfinedTranscript, registerSessionResources, sessionResourcesEnabled } from '../session-resources.js';
+import { standaloneCapabilities } from '../standalone-handlers.js';
 
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 // The standalone server runs from the sources through the tsx loader, as ssh-list-changed.test.ts does.
@@ -57,7 +53,7 @@ function writeTranscript(dir: string, id: string, entries: unknown[]): string {
 async function connect(enabled: boolean): Promise<Client> {
   const server = new Server(
     { name: 'session-resources-test', version: '0.0.0' },
-    { capabilities: serverCapabilities(enabled) },
+    { capabilities: standaloneCapabilities({ toolListChanged: false, resources: enabled }) },
   );
   if (enabled) registerSessionResources(server, project);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();

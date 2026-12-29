@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { isDaemonRunning } from '../features/rate-limit-wait/daemon.js';
 import { analyzePaneContent, capturePaneContent, isPaneAlive, paneLiveness, paneProviderIdentity, providerRunningInPane, sendResumeSequence, sendToPaneOutcome, } from '../features/rate-limit-wait/tmux-detector.js';
 import { classifyPane, observePane } from '../team/pane-readiness.js';
-import { classify, hasLiveLimitMenu, screenAsksForInput } from './classify.js';
+import { classify, hasLiveLimitMenu, screenAsksForInput, screenShowsMenu } from './classify.js';
 import { currentBootId, isOperateStopRequested, operateLoopLive, operateStateDir, readOperateState, saveOperateState, } from './state.js';
 import { defaultTmuxSocket, panePid, respawnPane, verifySessionLink } from './session-link.js';
 import { buildRestartReceipt, writeRestartReceipt } from './receipt.js';
@@ -100,20 +100,25 @@ function sendProblem(state, omcRoot, options = {}) {
     }
     return null;
 }
-/** One observation of the pane. Updates the change timers kept in the state. */
-function observe(state, now) {
+/**
+ * One observation of the pane. The iteration's observation (track true) updates the change timers kept in the state. A control
+ * read before a send (track false) changes no timer, so the quiet window keeps counting from the iteration's own observation.
+ */
+function observe(state, now, track = true) {
     const alive = isPaneAlive(state.paneId, socketOf(state));
     const content = alive ? capturePaneContent(state.paneId, 40, socketOf(state)) : '';
     const contentHash = createHash('sha256').update(content).digest('hex');
-    if (state.watch.contentHash !== contentHash) {
-        state.watch.contentHash = contentHash;
-        state.watch.contentSince = now;
-    }
     const snapshot = readTranscriptSnapshot(state.transcriptPath);
     const transcriptKey = snapshot ? `${snapshot.size}:${snapshot.mtimeMs}` : null;
-    if (state.watch.transcriptKey !== transcriptKey) {
-        state.watch.transcriptKey = transcriptKey;
-        state.watch.transcriptSince = now;
+    if (track) {
+        if (state.watch.contentHash !== contentHash) {
+            state.watch.contentHash = contentHash;
+            state.watch.contentSince = now;
+        }
+        if (state.watch.transcriptKey !== transcriptKey) {
+            state.watch.transcriptKey = transcriptKey;
+            state.watch.transcriptSince = now;
+        }
     }
     return {
         paneAlive: alive,
@@ -125,6 +130,7 @@ function observe(state, now) {
         lastEntry: snapshot?.lastEntry ?? 'none',
     };
 }
+const WAITING_FOR_ANSWER = 'the pane waits for an answer; answer it in the pane, then run omc operate resume';
 /**
  * The lock that keeps one loop on a pane. It is named by the tmux server and the pane, so a second run on the same pane
  * (another run id, or the same run started twice) finds it taken.
@@ -240,7 +246,7 @@ async function driveOperate(initial, options) {
         const observation = observe(state, clock.now());
         const waiting = classify(observation);
         if (waiting === 'awaiting_input' || screenAsksForInput(observation)) {
-            return finish('awaiting_input', 'the pane waits for an answer; answer it in the pane, then run omc operate resume');
+            return finish('awaiting_input', WAITING_FOR_ANSWER);
         }
         if (waiting === 'rate_limited') {
             return finish('blocked', 'the pane shows a limit; the start prompt was not typed in. Run omc operate resume after the limit resets');
@@ -277,7 +283,8 @@ async function driveOperate(initial, options) {
         }
         if (cls === 'rate_limited') {
             // Only a live menu takes the key 1. Without one the limit is waited out, and no key goes into the pane.
-            if (hasLiveLimitMenu(observation)) {
+            // The key 1 goes only into a live limit menu that is still on the screen now.
+            if (hasLiveLimitMenu(observe(state, clock.now()))) {
                 const problem = sendProblem(state, options.omcRoot);
                 if (problem !== null)
                     return finish('blocked', problem);
@@ -298,7 +305,7 @@ async function driveOperate(initial, options) {
             continue;
         }
         if (cls === 'awaiting_input') {
-            return finish('awaiting_input', 'the pane waits for an answer; answer it in the pane, then run omc operate resume');
+            return finish('awaiting_input', WAITING_FOR_ANSWER);
         }
         if (cls === 'pane_dead') {
             // isPaneAlive reports a tmux error as a dead pane. Only an explicit answer confirms a death: tmux says the pane's process
@@ -338,12 +345,24 @@ async function driveOperate(initial, options) {
             state.paneIdentity = null;
             // A run whose goal never reached the pane gives its goal to the restarted session, not a repair for a goal it never got.
             const startsGoal = !state.promptSent;
-            state.promptSent = true;
             state.repairs.total += 1;
             state.repairs.byClass.pane_dead = used + 1;
             saveOperateState(options.omcRoot, state);
             // Give the resumed session time to draw its prompt before the continuation is typed in.
             await clock.sleep(pollMs);
+            // Reads the pane again right before the continuation is typed in. A menu on that screen waits for an answer whatever its
+            // question says, and a respawned claude draws a new screen, so the earlier observation may be gone. The read is a control
+            // read: it must not start the quiet window of the restarted pane, or the next iteration would repair a pane that just got its continuation.
+            const observed = observe(state, clock.now(), false);
+            if (screenShowsMenu(observed))
+                return finish('awaiting_input', WAITING_FOR_ANSWER);
+            // A live limit menu gets the limit's own handling, never the continuation typed into it. A goal that never reached the
+            // restarted pane stops here as blocked instead: the limit's handling would not type it, and the resume sends it.
+            if (hasLiveLimitMenu(observed)) {
+                if (startsGoal)
+                    return finish('blocked', 'the goal did not reach the restarted pane and a limit menu is up; resume sends the goal');
+                continue;
+            }
             // The continuation is a send like any other. The pid saved before the respawn is stale by construction, and tmux may
             // not report a dead pane by pid, so the marker and the claude check decide here, as for the restart itself.
             const continuationProblem = sendProblem(state, options.omcRoot, { checkPid: false });
@@ -351,6 +370,12 @@ async function driveOperate(initial, options) {
                 return finish('blocked', continuationProblem);
             const sent = sendToPaneOutcome(state.paneId, startsGoal ? startPrompt(state.goal) : REPAIR_PROMPTS.pane_dead, true, socketOf(state));
             state.lastSend = sent;
+            // A goal that never reached the restarted pane stays unsent, so the blocked run gives it to the resume.
+            if (startsGoal && sent === 'not_attempted')
+                return finish('blocked', 'the goal did not reach the restarted pane; resume sends it');
+            // The goal is marked sent only once it reached the pane. A send that may be partly typed counts as sent, so it is not typed again.
+            if (startsGoal && sent !== 'not_attempted')
+                state.promptSent = true;
             if (sent === 'unconfirmed')
                 return finish('blocked', 'the continuation prompt may be partly typed into the pane; check the pane');
             saveOperateState(options.omcRoot, state);
@@ -379,6 +404,12 @@ async function driveOperate(initial, options) {
         if (used >= state.maxRepairsPerClass || state.repairs.total >= state.maxRepairs) {
             return finish('budget_exhausted', `repairs for ${cls}: ${used} of ${state.maxRepairsPerClass}; in total: ${state.repairs.total} of ${state.maxRepairs}`);
         }
+        const observed = observe(state, clock.now());
+        if (screenShowsMenu(observed))
+            return finish('awaiting_input', WAITING_FOR_ANSWER);
+        // A live limit menu gets the limit's own handling, never the repair typed into it.
+        if (hasLiveLimitMenu(observed))
+            continue;
         const problem = sendProblem(state, options.omcRoot);
         if (problem !== null)
             return finish('blocked', problem);

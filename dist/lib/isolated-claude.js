@@ -3,7 +3,8 @@
  * session. Used where a background step turns outside text into a document (meeting notes), so the model that reads
  * that text cannot call tools or MCP servers. Each run starts in a directory made for that run (mode 0700, removed
  * when the process exits) and loads only user settings: no project or local settings, so no hooks from a directory
- * the caller does not own. This is not a sandbox: user settings and CLAUDE.md files in parent directories still load.
+ * the caller does not own. This is not a sandbox: user settings still load, but no CLAUDE.md files do
+ * (CLAUDE_CODE_DISABLE_CLAUDE_MDS=1).
  * The text it reads goes in the untrusted-content envelope (frameUntrusted).
  */
 import { spawn } from 'child_process';
@@ -15,8 +16,11 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 /** After SIGTERM, a run that is still alive is killed with SIGKILL this long later. */
 const KILL_GRACE_MS = 5_000;
 const MAX_TURNS = 3;
-/** The argv of an isolated run. `--tools ""` alone leaves MCP tools in place, so MCP is disabled as well. */
-export function isolatedClaudeArgs(systemPrompt, model) {
+/**
+ * The argv of an isolated run. `--tools ""` alone leaves MCP tools in place, so MCP is disabled as well. `maxTurns` null
+ * leaves out `--max-turns`, for a process that serves many turns in one session.
+ */
+export function isolatedClaudeArgs(systemPrompt, model, maxTurns = MAX_TURNS) {
     return [
         '-p',
         '--model',
@@ -28,8 +32,7 @@ export function isolatedClaudeArgs(systemPrompt, model) {
         '--strict-mcp-config',
         '--setting-sources',
         'user',
-        '--max-turns',
-        String(MAX_TURNS),
+        ...(maxTurns === null ? [] : ['--max-turns', String(maxTurns)]),
         '--permission-prompts',
         'none',
         '--no-session-persistence',
@@ -50,9 +53,10 @@ export function runIsolatedClaude(options) {
         const removeDir = () => rmSync(dir, { recursive: true, force: true });
         let child;
         try {
+            // The text comes from outside, so the owner's CLAUDE.md files stay out: the answer must not repeat them.
             child = spawn('claude', args, {
                 cwd: dir,
-                env: { ...process.env, DISABLE_OMC: '1' },
+                env: { ...process.env, DISABLE_OMC: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1' },
                 stdio: ['pipe', 'pipe', 'pipe'],
             });
         }

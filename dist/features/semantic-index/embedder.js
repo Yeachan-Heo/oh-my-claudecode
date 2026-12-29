@@ -4,6 +4,8 @@
  * of EMBED_BATCH_SIZE. A network error, a timeout, 429 and 5xx answers are retried up to three times with a growing wait.
  */
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { isExternalLLMDisabled } from '../../lib/security-config.js';
 // A static import, so the bundles of scripts/build-*.mjs carry the module. A path resolved at run time would point
 // outside the package from bridge/.
 import { mask } from '../../../scripts/provider/lib/redact.cjs';
@@ -205,6 +207,9 @@ export function maskText(text) {
 export async function embedTexts(config, inputs, options = {}) {
     if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
         throw new Error('this session is off-record: nothing is sent to the embedding provider');
+    }
+    if (isExternalLLMDisabled() && !isLoopbackJevEndpoint(config.baseUrl)) {
+        throw new Error('the embedding endpoint is not a loopback address: blocked by security policy (disableExternalLLM)');
     }
     const vectors = [];
     for (let start = 0; start < inputs.length; start += EMBED_BATCH_SIZE) {

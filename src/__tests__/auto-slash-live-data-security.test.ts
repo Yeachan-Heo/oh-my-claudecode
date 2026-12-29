@@ -13,7 +13,8 @@ vi.mock('child_process', async (importOriginal) => {
   };
 });
 
-vi.mock('../lib/worktree-paths.js', () => ({
+vi.mock('../lib/worktree-paths.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/worktree-paths.js')>()),
   getWorktreeRoot: () => null,
   getOmcRoot: () => `${process.cwd()}/.omc`,
   resolveSessionStateAnchor: (directory: string) => directory,

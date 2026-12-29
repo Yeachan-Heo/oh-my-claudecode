@@ -20,6 +20,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import {
   buildPlaywrightArgs,
   findFreePort,
+  findPlaywrightFirefox,
   loadBrowserProfiles,
   parseCdpUrl,
   PLAYWRIGHT_MCP_VERSION,
@@ -44,6 +45,8 @@ const NODE_SHEBANG = `#!${process.execPath}\n`;
 const WS_MODULE = join(REPO, 'node_modules', 'ws');
 // The launcher refuses Node.js below 22 (no npm package, global WebSocket). Tests on older runners check the refusal instead.
 const NODE_22_OR_NEWER = Number.parseInt(process.versions.node, 10) >= 22;
+// On Node 20 vitest workers get the global WebSocket through --experimental-websocket; a child process needs the same flag.
+const WEBSOCKET_EXEC_ARGS = !NODE_22_OR_NEWER && typeof globalThis.WebSocket === 'function' ? ['--experimental-websocket'] : [];
 
 interface Sandbox {
   root: string;
@@ -64,6 +67,7 @@ function makeSandbox(options: { chrome: boolean }): Sandbox {
   const state = join(root, 'state');
   mkdirSync(bin, { recursive: true });
   mkdirSync(home, { recursive: true });
+  mkdirSync(join(root, 'claude'), { recursive: true });
 
   if (options.chrome) {
     // Fake Chrome: records its argv and start count, serves /json/version on the requested port.
@@ -178,30 +182,40 @@ if (mode) {
 }
 `);
 
-  // Fake claude: records every call and keeps the registry of MCP names. Like the real CLI, `mcp add` refuses a name
-  // that is already registered, and `mcp remove` refuses a name that is not.
+  // Fake claude: records every call and keeps the user-scope servers in .claude.json of CLAUDE_CONFIG_DIR, as the real CLI
+  // does. Like the real CLI, `mcp add` refuses a name that is already registered, and `mcp remove` refuses a name that is not.
+  // FAKE_CLAUDE_FAIL_ADD: "first" refuses the first add, "all" refuses every add; a refused add stores nothing.
   writeExecutable(join(bin, 'claude'), `
 const fs = require('fs');
 const path = require('path');
 const args = process.argv.slice(2);
 const root = process.env.FAKE_ROOT;
-fs.appendFileSync(path.join(root, 'claude-calls.log'), JSON.stringify(args) + '\\n');
-const registry = path.join(root, 'claude-registry.json');
-const names = fs.existsSync(registry) ? JSON.parse(fs.readFileSync(registry, 'utf8')) : [];
+const calls = path.join(root, 'claude-calls.log');
+fs.appendFileSync(calls, JSON.stringify(args) + '\\n');
+const file = path.join(process.env.CLAUDE_CONFIG_DIR, '.claude.json');
+const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+const servers = config.mcpServers ?? {};
 if (args[0] === 'mcp' && args[1] === 'add') {
-  if (names.includes('omc-browser')) {
+  const adds = fs.readFileSync(calls, 'utf8').split('\\n').filter((line) => line.includes('"mcp","add"')).length;
+  const failing = process.env.FAKE_CLAUDE_FAIL_ADD;
+  if (failing === 'all' || (failing === 'first' && adds === 1)) {
+    console.error('fake claude: add refused');
+    process.exit(1);
+  }
+  if (servers['omc-browser']) {
     console.error('MCP server omc-browser already exists in user config');
     process.exit(1);
   }
-  names.push('omc-browser');
+  const dash = args.indexOf('--');
+  servers['omc-browser'] = { type: 'stdio', command: args[dash + 1], args: args.slice(dash + 2), env: {} };
 } else if (args[0] === 'mcp' && args[1] === 'remove') {
-  if (!names.includes('omc-browser')) {
+  if (!servers['omc-browser']) {
     console.error('No MCP server found with name: omc-browser');
     process.exit(1);
   }
-  names.splice(names.indexOf('omc-browser'), 1);
+  delete servers['omc-browser'];
 }
-fs.writeFileSync(registry, JSON.stringify(names));
+fs.writeFileSync(file, JSON.stringify({ ...config, mcpServers: servers }));
 `);
 
   return { root, home, bin, state };
@@ -214,6 +228,8 @@ function sandboxEnv(sb: Sandbox, extra: Record<string, string> = {}): Record<str
     FAKE_ROOT: sb.root,
     OMC_STATE_DIR: sb.state,
     CHROME_PATH: join(sb.bin, 'chrome'),
+    // claude's own config (.claude.json) lives here: the fake claude and the launcher read the user-scope entry from it.
+    CLAUDE_CONFIG_DIR: join(sb.root, 'claude'),
     // The user config lives under the sandbox home on every platform (XDG on POSIX, APPDATA on Windows).
     XDG_CONFIG_HOME: join(sb.home, '.config'),
     APPDATA: join(sb.home, '.config'),
@@ -284,6 +300,17 @@ async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> 
 function readLines(path: string): string[] {
   if (!existsSync(path)) return [];
   return readFileSync(path, 'utf8').split('\n').filter((line) => line.length > 0);
+}
+
+// The user-scope entry of omc-browser in the sandbox's claude config, as the fake claude and the launcher see it.
+function seedEntry(sb: Sandbox, entry: Record<string, unknown>): void {
+  writeFileSync(join(sb.root, 'claude', '.claude.json'), JSON.stringify({ mcpServers: { 'omc-browser': entry } }));
+}
+
+function userEntry(sb: Sandbox): Record<string, unknown> | undefined {
+  const file = join(sb.root, 'claude', '.claude.json');
+  if (!existsSync(file)) return undefined;
+  return JSON.parse(readFileSync(file, 'utf8')).mcpServers?.['omc-browser'];
 }
 
 // Linux: a zombie still answers kill -0, so its state is read from /proc.
@@ -357,6 +384,65 @@ describe('buildPlaywrightArgs and port selection', () => {
     });
     expect(args).not.toContain('--allowed-origins');
     expect(args[1]).toBe(`@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}`);
+  });
+
+  it('builds the Firefox argv: Playwright starts its own browser, with no DevTools endpoint', () => {
+    const firefox = { browser: 'firefox', headless: true, allowedOrigins: ['https://a.com'] };
+    expect(buildPlaywrightArgs({ profile: firefox, pin: '0.0.0' })).toEqual([
+      '-y',
+      '@playwright/mcp@0.0.0',
+      '--browser',
+      'firefox',
+      '--isolated',
+      '--headless',
+      '--allowed-origins',
+      'https://a.com',
+    ]);
+    expect(buildPlaywrightArgs({ profile: { ...firefox, headless: false }, pin: '0.0.0' })).not.toContain('--headless');
+  });
+
+  it('gives a Firefox profile its storageState without a second --isolated', () => {
+    const args = buildPlaywrightArgs({
+      profile: { browser: 'firefox', headless: true, allowedOrigins: [], storageState: '/tmp/s.json' },
+      pin: '0.0.0',
+    });
+    expect(args).toEqual(['-y', '@playwright/mcp@0.0.0', '--browser', 'firefox', '--isolated', '--headless', '--storage-state', '/tmp/s.json']);
+  });
+
+  it('keeps the Chrome argv when the profile names chrome, with the storageState order unchanged', () => {
+    const ws = 'ws://127.0.0.1:18801/devtools/browser/abc';
+    const base = { mode: 'managed', headless: true, allowedOrigins: [], storageState: '/tmp/s.json' };
+    expect(buildPlaywrightArgs({ profile: { ...base, browser: 'chrome' }, wsEndpoint: ws, pin: '0.0.0' }))
+      .toEqual(buildPlaywrightArgs({ profile: base, wsEndpoint: ws, pin: '0.0.0' }));
+    expect(buildPlaywrightArgs({ profile: base, wsEndpoint: ws, pin: '0.0.0' })).toEqual([
+      '-y',
+      '@playwright/mcp@0.0.0',
+      '--cdp-endpoint',
+      ws,
+      '--isolated',
+      '--storage-state',
+      '/tmp/s.json',
+    ]);
+  });
+
+  it('finds the firefox-<number> folder in PLAYWRIGHT_BROWSERS_PATH, or else in the default cache, and only there', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-firefox-find-'));
+    try {
+      const browsers = join(root, 'browsers');
+      mkdirSync(join(browsers, 'firefox-1509'), { recursive: true });
+      mkdirSync(join(browsers, 'chromium-1100'));
+      expect(findPlaywrightFirefox({ env: { PLAYWRIGHT_BROWSERS_PATH: browsers }, platform: 'linux' })).toBe(join(browsers, 'firefox-1509'));
+
+      const empty = join(root, 'empty');
+      mkdirSync(empty);
+      const cache = join(root, 'cache');
+      mkdirSync(join(cache, 'ms-playwright', 'firefox-1509'), { recursive: true });
+      expect(findPlaywrightFirefox({ env: { PLAYWRIGHT_BROWSERS_PATH: empty, XDG_CACHE_HOME: cache }, platform: 'linux', home: root })).toBeNull();
+      expect(findPlaywrightFirefox({ env: { XDG_CACHE_HOME: cache }, platform: 'linux', home: root })).toBe(join(cache, 'ms-playwright', 'firefox-1509'));
+      expect(findPlaywrightFirefox({ env: {}, platform: 'linux', home: root })).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('picks the next port when the first one is busy', async () => {
@@ -444,6 +530,129 @@ describe('endpoint shapes and redaction', () => {
   });
 });
 
+describe('firefox profile', () => {
+  it('reads browser firefox from the user config and from the project file, and defaults to chrome', async () => {
+    const text = JSON.stringify({ browser: { profiles: { ff: { browser: 'firefox', headless: false, dialogPolicy: 'must_respond' }, x: {} } } });
+    expect((await loadBrowserProfiles(text, 'user')).get('ff')).toMatchObject({ browser: 'firefox', headless: false });
+    expect((await loadBrowserProfiles(text, 'project')).get('ff')).toMatchObject({ browser: 'firefox' });
+    expect((await loadBrowserProfiles(text)).get('x')?.browser).toBe('chrome');
+  });
+
+  it('rejects a browser value that is neither chrome nor firefox', async () => {
+    await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { browser: 'safari' } } } })))
+      .rejects.toThrow(/browser must be "chrome" or "firefox"/);
+  });
+
+  it.each([
+    [{ mode: 'attach', cdpUrl: 'http://127.0.0.1:9222' }, /"firefox" is not allowed with mode "attach"/],
+    [{ executablePath: '/tmp/bin/firefox' }, /executablePath is not allowed with browser "firefox"/],
+    [{ dialogPolicy: 'auto_dismiss' }, /dialogPolicy "auto_dismiss" is not allowed with browser "firefox"/],
+  ])('refuses %j for a firefox profile, with its message', async (fields, message) => {
+    await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { browser: 'firefox', ...fields } } } })))
+      .rejects.toThrow(message);
+  });
+});
+
+// Spawns the launcher itself, which refuses below Node.js 22: these suites run where the feature runs.
+describe.runIf(NODE_22_OR_NEWER)('firefox profile run and doctor', () => {
+  const FIREFOX_CONFIG = { browser: { profiles: { ff: { browser: 'firefox', headless: true, allowedOrigins: ['https://a.com'] } } } };
+  const FIREFOX_ARGS = ['-y', `@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}`, '--browser', 'firefox', '--isolated', '--headless', '--allowed-origins', 'https://a.com'];
+
+  it('run starts Playwright Firefox with its arguments, starts no Chrome and writes no state', () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ff' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(JSON.parse(readFileSync(join(sb.root, 'npx-ff.json'), 'utf8'))).toEqual(FIREFOX_ARGS);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+    expect(existsSync(join(sb.home, '.omc'))).toBe(false);
+  }, 60_000);
+
+  it('run uses a firefox profile that the project file declares', () => {
+    const sb = makeSandbox({ chrome: true });
+    mkdirSync(join(sb.root, '.claude'), { recursive: true });
+    writeFileSync(join(sb.root, '.claude', 'omc.jsonc'), JSON.stringify({ browser: { profiles: { ff: { browser: 'firefox', headless: false } } } }));
+    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffp' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(JSON.parse(readFileSync(join(sb.root, 'npx-ffp.json'), 'utf8'))).toEqual(['-y', `@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}`, '--browser', 'firefox', '--isolated']);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+  }, 60_000);
+
+  it('run exits with the npx status for a firefox profile and starts no Chrome', () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    writeExecutable(join(sb.bin, 'npx'), 'process.exit(3);\n');
+    const result = launcher(sb, ['run', '--profile', 'ff']);
+    expect(result.status).toBe(3);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+  }, 60_000);
+
+  it.skipIf(process.platform === 'win32')('on SIGTERM, a firefox session stops its npx and starts no Chrome', async () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    const session = spawn('/bin/sh', ['-c', 'exec "$0" "$@"', process.execPath, SCRIPT, 'run', '--profile', 'ff'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb, { FAKE_NPX_ID: 'ffterm', FAKE_NPX_RELEASE: join(sb.root, 'npx-release') }),
+      stdio: 'ignore',
+    });
+    try {
+      await waitFor(() => existsSync(join(sb.root, 'npx-ffterm.json')));
+      const npxPid = Number(readFileSync(join(sb.root, 'npx-pid-ffterm.txt'), 'utf8'));
+      expect(isAlive(npxPid)).toBe(true);
+      session.kill('SIGTERM');
+      await waitFor(() => session.exitCode !== null || session.signalCode !== null);
+      expect(isAlive(npxPid)).toBe(false);
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+    } finally {
+      if (session.exitCode === null && session.signalCode === null) session.kill('SIGKILL');
+    }
+  }, 60_000);
+
+  it('doctor reports the Playwright Firefox folder for a firefox profile and checks no Chrome', () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    const browsers = join(sb.root, 'ms-playwright');
+    mkdirSync(join(browsers, 'firefox-1509'), { recursive: true });
+    const result = launcher(sb, ['doctor', '--profile', 'ff'], { PLAYWRIGHT_BROWSERS_PATH: browsers });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain(`ok firefox: ${join(browsers, 'firefox-1509')}`);
+    expect(result.stdout).not.toMatch(/^(ok|warn|fail) (chrome|cdp|profile):/m);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+  });
+
+  it('doctor warns with the install command when no Playwright Firefox build is found, and needs no Chrome for it', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    const browsers = join(sb.root, 'empty-browsers');
+    mkdirSync(browsers);
+    const result = launcher(sb, ['doctor', '--profile', 'ff'], { PLAYWRIGHT_BROWSERS_PATH: browsers });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('warn firefox:');
+    expect(result.stdout).toContain(`npx @playwright/mcp@${PLAYWRIGHT_MCP_VERSION} install-browser firefox`);
+  });
+
+  it('doctor warns about X11 for a windowed firefox profile in Firefox terms', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox', headless: false } } } });
+    const browsers = join(sb.root, 'ms-playwright');
+    mkdirSync(join(browsers, 'firefox-1509'), { recursive: true });
+    const result = launcher(sb, ['doctor', '--profile', 'ff'], { PLAYWRIGHT_BROWSERS_PATH: browsers, XDG_SESSION_TYPE: 'x11' });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('Firefox needs DISPLAY');
+    expect(result.stdout).not.toContain('Chrome needs DISPLAY');
+  });
+
+  it('doctor --deep lists the tools of a firefox profile without starting Chrome', async () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, FIREFOX_CONFIG);
+    const result = launcher(sb, ['doctor', '--deep', '--profile', 'ff'], { FAKE_MCP_MODE: 'success' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain('ok tools/list: 2 tools,');
+    expect(JSON.parse(readFileSync(join(sb.root, 'mcp-argv.json'), 'utf8'))).toEqual(FIREFOX_ARGS);
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toEqual([]);
+  }, 60_000);
+});
+
 // Spawns the launcher itself, which refuses below Node.js 22: these suites run where the feature runs.
 describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => {
   it('run starts Chrome with its own data dir and passes the /json/version endpoint to npx', () => {
@@ -468,11 +677,12 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
   it('enable registers the launcher as user-scope MCP server omc-browser; disable removes it', () => {
     const sb = makeSandbox({ chrome: true });
     expect(launcher(sb, ['enable']).status).toBe(0);
+    expect(userEntry(sb)).toMatchObject({ command: 'node', args: [SCRIPT, 'run'] });
     expect(launcher(sb, ['disable']).status).toBe(0);
+    expect(userEntry(sb)).toBeUndefined();
     const calls = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
     expect(calls).toEqual([
-      // enable first drops any entry an earlier enable left; here there is none, so the removal finds nothing.
-      ['mcp', 'remove', '--scope', 'user', 'omc-browser'],
+      // enable reads the entry first; there is none, so it adds without a removal.
       ['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node', SCRIPT, 'run'],
       ['mcp', 'remove', '--scope', 'user', 'omc-browser'],
     ]);
@@ -1436,7 +1646,7 @@ describe('browser launcher repo and install rules', () => {
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
   }, 60_000);
 
-  it.runIf(typeof globalThis.WebSocket === 'function')('the dialog guard attaches through the global WebSocket of Node.js 22 from a copy with no node_modules', async () => {
+  it.runIf(NODE_22_OR_NEWER)('the dialog guard attaches through the global WebSocket of Node.js 22 from a copy with no node_modules', async () => {
     const server = createHttpServer();
     const wss = new WebSocketServer({ server, path: '/devtools/browser/global' });
     wss.on('connection', (socket) => {
@@ -1451,7 +1661,7 @@ describe('browser launcher repo and install rules', () => {
     cpSync(join(REPO, 'scripts', 'lib'), join(root, 'lib'), { recursive: true });
     const url = pathToFileURL(join(root, 'lib', 'browser-dialog-guard.mjs')).href;
     const code = `const m = await import(${JSON.stringify(url)});\nconst guard = await m.startDialogGuard({ wsUrl: ${JSON.stringify(wsUrl)} });\nconsole.log('attached');\nawait guard.close();`;
-    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { cwd: root, env: { PATH: process.env.PATH ?? '' }, stdio: 'pipe' });
+    const child = spawn(process.execPath, [...WEBSOCKET_EXEC_ARGS, '--input-type=module', '-e', code], { cwd: root, env: { PATH: process.env.PATH ?? '' }, stdio: 'pipe' });
     let output = '';
     child.stdout.on('data', (chunk) => (output += chunk));
     child.stderr.on('data', (chunk) => (output += chunk));
@@ -1465,7 +1675,7 @@ describe('browser launcher repo and install rules', () => {
     }
   }, 60_000);
 
-  it.runIf(typeof globalThis.WebSocket === 'function')('the dialog guard releases an unresponsive native WebSocket at its close deadline', async () => {
+  it.runIf(NODE_22_OR_NEWER)('the dialog guard releases an unresponsive native WebSocket at its close deadline', async () => {
     const server = createHttpServer();
     const wss = new WebSocketServer({ server, path: '/devtools/browser/unresponsive' });
     const peers: WebSocket[] = [];
@@ -1483,7 +1693,7 @@ describe('browser launcher repo and install rules', () => {
     const wsUrl = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/devtools/browser/unresponsive`;
     const url = pathToFileURL(join(REPO, 'scripts', 'lib', 'browser-dialog-guard.mjs')).href;
     const code = `const m = await import(${JSON.stringify(url)});\nconst guard = await m.startDialogGuard({ wsUrl: ${JSON.stringify(wsUrl)}, closeTimeoutMs: 50 });\nconsole.log('attached');\nawait guard.close();\nconsole.log('closed');`;
-    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { cwd: REPO, env: { PATH: process.env.PATH ?? '' }, stdio: 'pipe' });
+    const child = spawn(process.execPath, [...WEBSOCKET_EXEC_ARGS, '--input-type=module', '-e', code], { cwd: REPO, env: { PATH: process.env.PATH ?? '' }, stdio: 'pipe' });
     let output = '';
     child.stdout.on('data', (chunk) => (output += chunk));
     child.stderr.on('data', (chunk) => (output += chunk));
@@ -2094,10 +2304,120 @@ describe('browser launcher on Node.js below 22', () => {
 
   it('disable still runs, so a server registered before the upgrade can be removed', async () => {
     const sb = makeSandbox({ chrome: true });
-    writeFileSync(join(sb.root, 'claude-registry.json'), JSON.stringify(['omc-browser']));
+    seedEntry(sb, { type: 'stdio', command: 'node', args: ['/old-plugin/scripts/browser-mcp.mjs', 'run'], env: {} });
     const code = await launcherMain(['disable'], { env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0' });
     expect(code).toBe(0);
     expect(readLines(join(sb.root, 'claude-calls.log'))).toEqual([JSON.stringify(['mcp', 'remove', '--scope', 'user', 'omc-browser'])]);
+    expect(userEntry(sb)).toBeUndefined();
+  });
+});
+
+// enable reads the entry claude keeps and replaces it. These run in process with Node.js 22 declared, so they hold on any runner.
+describe('enable replaces the registered entry safely', () => {
+  const OLD_SCRIPT = '/old-plugin/scripts/browser-mcp.mjs';
+  const REMOVE = ['mcp', 'remove', '--scope', 'user', 'omc-browser'];
+  const addOf = (script: string, run: string[]) => ['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node', script, ...run];
+
+  function enableIn(sb: Sandbox, args: string[], extra: Record<string, string> = {}): Promise<number> {
+    return launcherMain(args, { env: sandboxEnv(sb, extra), cwd: sb.root, nodeVersion: '22.0.0', platform: 'linux', out: () => {} });
+  }
+
+  function callsOf(sb: Sandbox): string[][] {
+    return readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
+  }
+
+  // Runs `body` with console.error captured: the launcher reports a failed enable there.
+  async function captureErrors<T>(body: () => Promise<T>): Promise<{ result: T; errors: string }> {
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(' '));
+    });
+    try {
+      return { result: await body(), errors: lines.join('\n') };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it('a repeated enable keeps the profile the user named', async () => {
+    const sb = makeSandbox({ chrome: true });
+    expect(await enableIn(sb, ['enable', '--profile', 'work'])).toBe(0);
+    expect(await enableIn(sb, ['enable'])).toBe(0);
+    expect(userEntry(sb)).toMatchObject({ args: [SCRIPT, 'run', '--profile', 'work'] });
+    expect(callsOf(sb)).toEqual([
+      addOf(SCRIPT, ['run', '--profile', 'work']),
+      REMOVE,
+      addOf(SCRIPT, ['run', '--profile', 'work']),
+    ]);
+  });
+
+  it('a failing add brings the previous entry back with its command and args', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const previous = { type: 'stdio', command: 'node', args: [OLD_SCRIPT, 'run', '--profile', 'work'], env: {} };
+    seedEntry(sb, previous);
+    const { result, errors } = await captureErrors(() => enableIn(sb, ['enable'], { FAKE_CLAUDE_FAIL_ADD: 'first' }));
+    expect(result).toBe(1);
+    expect(errors).toContain('registered again');
+    expect(userEntry(sb)).toEqual(previous);
+    expect(callsOf(sb)).toEqual([
+      REMOVE,
+      addOf(SCRIPT, ['run', '--profile', 'work']),
+      addOf(OLD_SCRIPT, ['run', '--profile', 'work']),
+    ]);
+  });
+
+  it('when the add and the restore both fail, the message gives the command that restores the entry', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const previousScript = '/old plugin/scripts/browser-mcp.mjs';
+    seedEntry(sb, { type: 'stdio', command: 'node', args: [previousScript, 'run'], env: {} });
+    const { result, errors } = await captureErrors(() => enableIn(sb, ['enable'], { FAKE_CLAUDE_FAIL_ADD: 'all' }));
+    expect(result).toBe(1);
+    expect(errors).toContain(`claude mcp add --scope user omc-browser -- node '${previousScript}' run`);
+    expect(userEntry(sb)).toBeUndefined();
+  });
+
+  it('a failing add with no earlier entry reports the failure and adds nothing', async () => {
+    const sb = makeSandbox({ chrome: true });
+    expect(await enableIn(sb, ['enable'], { FAKE_CLAUDE_FAIL_ADD: 'all' })).toBe(1);
+    expect(userEntry(sb)).toBeUndefined();
+    expect(callsOf(sb)).toEqual([addOf(SCRIPT, ['run'])]);
+  });
+
+  it('an entry with environment variables is refused, and nothing is removed or printed', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const earlier = { type: 'stdio', command: 'node', args: [SCRIPT, 'run'], env: { OMC_TEST_TOKEN: 'value-not-printed' } };
+    seedEntry(sb, earlier);
+    const error = await enableIn(sb, ['enable']).catch((caught: Error) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/environment variables/);
+    expect((error as Error).message).not.toContain('value-not-printed');
+    expect(callsOf(sb)).toEqual([]);
+    expect(userEntry(sb)).toEqual(earlier);
+  });
+
+  it('with no claude on PATH enable refuses and changes nothing, with or without an earlier entry', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const noClaude = join(sb.root, 'no-claude');
+    mkdirSync(noClaude);
+    const earlier = { type: 'stdio', command: 'node', args: [SCRIPT, 'run'], env: {} };
+    seedEntry(sb, earlier);
+    await expect(enableIn(sb, ['enable'], { PATH: noClaude })).rejects.toThrow(/cannot run claude/);
+    expect(userEntry(sb)).toEqual(earlier);
+    rmSync(join(sb.root, 'claude', '.claude.json'));
+    await expect(enableIn(sb, ['enable'], { PATH: noClaude })).rejects.toThrow(/cannot run claude/);
+    expect(userEntry(sb)).toBeUndefined();
+  });
+
+  it('below Node.js 22 enable refuses before it reads or changes the entry', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const earlier = { type: 'stdio', command: 'node', args: [SCRIPT, 'run'], env: {} };
+    seedEntry(sb, earlier);
+    const { result } = await captureErrors(() => launcherMain(['enable'], {
+      env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0', out: () => {},
+    }));
+    expect(result).toBe(1);
+    expect(userEntry(sb)).toEqual(earlier);
+    expect(callsOf(sb)).toEqual([]);
   });
 });
 
@@ -2133,22 +2453,25 @@ describe('claude CLI invocation', () => {
 
   it('enable refuses an argument cmd.exe cannot pass before it removes the registered entry', async () => {
     const sb = makeSandbox({ chrome: true });
-    writeFileSync(join(sb.root, 'claude-registry.json'), JSON.stringify(['omc-browser']));
+    const earlier = { type: 'stdio', command: 'node', args: [SCRIPT, 'run'], env: {} };
+    seedEntry(sb, earlier);
     await expect(launcherMain(['enable', '--profile', 'a%b'], {
       env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '22.0.0', platform: 'win32', out: () => {},
     })).rejects.toThrow(/cmd\.exe/);
     expect(readLines(join(sb.root, 'claude-calls.log'))).toEqual([]);
-    expect(JSON.parse(readFileSync(join(sb.root, 'claude-registry.json'), 'utf8'))).toEqual(['omc-browser']);
+    expect(userEntry(sb)).toEqual(earlier);
   });
 
   it('enable runs remove and add through the shell on Windows and registers the server', async () => {
     const sb = makeSandbox({ chrome: true });
+    seedEntry(sb, { type: 'stdio', command: 'node', args: [SCRIPT, 'run'], env: {} });
     const status = await launcherMain(['enable'], {
       env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '22.0.0', platform: 'win32', out: () => {},
     });
     expect(status).toBe(0);
     const calls: string[][] = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
     expect(calls.map((call) => call.slice(0, 2))).toEqual([['mcp', 'remove'], ['mcp', 'add']]);
+    expect(userEntry(sb)).toMatchObject({ command: 'node', args: [SCRIPT, 'run'] });
   });
 });
 
@@ -2158,6 +2481,13 @@ describe('browser skill', () => {
     expect(skill).not.toMatch(/node scripts\/browser-mcp\.mjs/);
     expect(skill).not.toMatch(/`scripts\/browser-mcp\.mjs/);
     expect(skill).toContain('"${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs"');
+  });
+
+  it('names the Playwright Firefox install command, says an installed Firefox does not work, and lists Opera among the browsers', () => {
+    const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
+    expect(skill).toContain('install-browser firefox');
+    expect(skill).toContain('does not work');
+    expect(skill).toContain('Opera');
   });
 
   it('needs no npm package on Node.js 22 and does not ask a plugin user to install ws', () => {
@@ -2208,4 +2538,217 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
     // The last session's exit stops the Chrome it shared.
     await waitFor(() => !isAlive(chromePid));
   }, 180_000);
+});
+
+describe('omc.jsonc parsing', () => {
+  it('reads omc.jsonc with comments, trailing commas and comment-like text inside strings', async () => {
+    const profiles = await loadBrowserProfiles(`// header
+{
+  /* block comment */
+  "browser": {
+    "profiles": {
+      "work": {
+        "headless": false, // comment, with a comma
+        "allowedOrigins": ["https://example.com//a,]"],
+      },
+    },
+  },
+}`);
+    expect(profiles.get('work')).toMatchObject({
+      headless: false,
+      allowedOrigins: ['https://example.com//a,]'],
+    });
+  });
+
+  it('keeps // inside a string that holds an escaped quote', async () => {
+    const text = JSON.stringify({ browser: { profiles: { work: { allowedOrigins: ['https://a.com/"//x'] } } } });
+    expect((await loadBrowserProfiles(text)).get('work')?.allowedOrigins).toEqual(['https://a.com/"//x']);
+  });
+
+  it('strips a leading byte order mark', async () => {
+    const text = `\uFEFF${JSON.stringify({ browser: { profiles: { work: { headless: false } } } })}`;
+    expect((await loadBrowserProfiles(text)).get('work')?.headless).toBe(false);
+  });
+
+  it('reads CRLF line endings', async () => {
+    const text = '// header\r\n{\r\n  "browser": {\r\n    "profiles": {\r\n      "work": { "headless": false } // note\r\n    }\r\n  }\r\n}\r\n';
+    expect((await loadBrowserProfiles(text)).get('work')?.headless).toBe(false);
+  });
+
+  it('rejects an unterminated block comment and broken JSON with the JSONC message', async () => {
+    await expect(loadBrowserProfiles('{ "browser": {} /* never closed')).rejects.toThrow('browser config is not valid JSONC');
+    await expect(loadBrowserProfiles('{"browser": ')).rejects.toThrow('browser config is not valid JSONC');
+  });
+});
+
+// Preloaded into the launcher and its children: /proc reads fail and the platform reads as macOS, so start times come from ps.
+const NO_PROC_PRELOAD = `
+const fs = require('fs');
+const Module = require('module');
+Object.defineProperty(process, 'platform', { value: 'darwin' });
+const readFileSyncReal = fs.readFileSync;
+fs.readFileSync = function readFileSync(file, ...rest) {
+  if (String(file).startsWith('/proc/')) throw Object.assign(new Error('ENOENT: no such file or directory, open ' + file), { code: 'ENOENT' });
+  return readFileSyncReal.call(this, file, ...rest);
+};
+Module.syncBuiltinESMExports();
+`;
+
+const PS = spawnSync('/bin/sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout?.trim() || undefined;
+
+describe.runIf(NODE_22_OR_NEWER && process.platform !== 'win32')('browser launcher start identity', () => {
+  const profile = { name: 'omc', mode: 'managed', headless: true, dialogPolicy: 'must_respond', allowedOrigins: [] };
+
+  function recordManagedState(sb: Sandbox, chromePid: number, chromeStart: string): void {
+    mkdirSync(browserStateDir(sb), { recursive: true });
+    writeFileSync(join(browserStateDir(sb), 'omc.json'), JSON.stringify({
+      chromePid,
+      chromeStart,
+      port: 1,
+      webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/old',
+      startedAt: new Date().toISOString(),
+    }));
+  }
+
+  it.runIf(PS !== undefined)('without /proc the start identity comes from ps: two sessions share one Chrome and the last one stops it', async () => {
+    const sb = makeSandbox({ chrome: true });
+    symlinkSync(PS as string, join(sb.bin, 'ps'));
+    const preload = join(sb.root, 'no-proc.cjs');
+    writeFileSync(preload, NO_PROC_PRELOAD);
+    const extra = { NODE_OPTIONS: `--require "${preload}"` };
+    const first = startSession(sb, { ...extra, FAKE_NPX_ID: 'p1', FAKE_NPX_RELEASE: join(sb.root, 'release-1') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-p1.json')));
+    const second = startSession(sb, { ...extra, FAKE_NPX_ID: 'p2', FAKE_NPX_RELEASE: join(sb.root, 'release-2') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-p2.json')));
+
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+    const chromePid = stateFile(sb).chromePid;
+
+    writeFileSync(join(sb.root, 'release-1'), '');
+    expect(await first.done).toBe(0);
+    expect(isAlive(chromePid)).toBe(true);
+
+    writeFileSync(join(sb.root, 'release-2'), '');
+    expect(await second.done).toBe(0);
+    await waitFor(() => !isAlive(chromePid));
+  }, 90_000);
+
+  it('releasing the last lease does not signal a recorded pid with another start identity', async () => {
+    const sb = makeSandbox({ chrome: true });
+    vi.stubEnv('HOME', sb.home);
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+    const pid = bystander.pid ?? 0;
+    try {
+      recordManagedState(sb, pid, 'not-the-recorded-start');
+      const kill = vi.spyOn(process, 'kill');
+      try {
+        await releaseBrowser({ profile, ownerPid: process.pid });
+        expect(kill).not.toHaveBeenCalledWith(pid, 'SIGTERM');
+      } finally {
+        kill.mockRestore();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      bystander.kill();
+    }
+  }, 60_000);
+
+  it('a release whose identity probe fails keeps the Chrome and its state; the next run reuses that Chrome', async () => {
+    const sb = makeSandbox({ chrome: true });
+    // The profile directory and the state live under the home directory the sandbox names.
+    vi.stubEnv('HOME', sb.home);
+    vi.stubEnv('NODE_ENV', 'test');
+    let chromePid = 0;
+    try {
+      ({ chromePid } = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) }));
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+
+      // The start-identity probe of the recorded pid returns null at release (the test hook of state-lock.mjs).
+      vi.stubEnv('OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID', String(chromePid));
+      const kill = vi.spyOn(process, 'kill');
+      try {
+        expect(await releaseBrowser({ profile, ownerPid: process.pid })).toEqual({
+          stopped: false,
+          unstoppedPid: chromePid,
+          unstoppedFile: join(browserStateDir(sb), 'omc.json'),
+        });
+        expect(kill).not.toHaveBeenCalledWith(chromePid, 'SIGTERM');
+      } finally {
+        kill.mockRestore();
+      }
+      expect(isAlive(chromePid)).toBe(true);
+      expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(true);
+
+      // The probe works again: the next run recognises the recorded Chrome and does not start a second one.
+      vi.stubEnv('OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID', '');
+      const again = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) });
+      expect(again.chromePid).toBe(chromePid);
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+
+      expect((await releaseBrowser({ profile, ownerPid: process.pid })).stopped).toBe(true);
+      await waitFor(() => !isAlive(chromePid));
+      expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      if (chromePid) {
+        try {
+          process.kill(chromePid, 'SIGTERM');
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+  }, 90_000);
+
+  it('a recorded Chrome whose start identity cannot be read and whose endpoint does not answer fails the run: it is neither signalled nor replaced', () => {
+    const sb = makeSandbox({ chrome: true });
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+    const pid = bystander.pid ?? 0;
+    try {
+      // Port 1 answers nothing, so the recorded endpoint is unreachable. The identity probe of this pid returns null (the test hook of state-lock.mjs).
+      recordManagedState(sb, pid, 'recorded-start');
+      const result = launcher(sb, ['run'], {
+        FAKE_NPX_ID: 'un',
+        NODE_ENV: 'test',
+        OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID: String(pid),
+      });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`Chrome ${pid} of browser profile omc has no readable start identity and does not answer on port 1`);
+      expect(result.stderr).toContain('is kept');
+      expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(0);
+      expect(isAlive(pid)).toBe(true);
+      expect(stateFile(sb).chromePid).toBe(pid);
+    } finally {
+      bystander.kill();
+    }
+  }, 60_000);
+
+  it('a Chrome started without a readable start identity is stopped and the run fails, so no state is recorded', async () => {
+    const sb = makeSandbox({ chrome: true });
+    // Without /proc and without ps on the PATH, the start identity of the new Chrome cannot be read.
+    const preload = join(sb.root, 'no-proc.cjs');
+    writeFileSync(preload, NO_PROC_PRELOAD);
+    const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'st', NODE_OPTIONS: `--require "${preload}"` });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('cannot read the start identity of the new Chrome');
+    expect(result.stderr).toContain('it was stopped and not recorded');
+    expect(readLines(join(sb.root, 'chrome-starts.log'))).toHaveLength(1);
+    expect(existsSync(join(browserStateDir(sb), 'omc.json'))).toBe(false);
+    // The stopped Chrome no longer answers on the DevTools port it was started with.
+    const argv = JSON.parse(readFileSync(join(sb.root, 'chrome-argv.json'), 'utf8')) as string[];
+    const port = Number(argv.find((arg) => arg.startsWith('--remote-debugging-port='))?.split('=')[1]);
+    const answers = async (): Promise<boolean> => {
+      try {
+        await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(500) });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const deadline = Date.now() + 20_000;
+    while (await answers()) {
+      if (Date.now() > deadline) throw new Error(`Chrome on port ${port} still answers after the run failed`);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    }
+  }, 90_000);
 });

@@ -1,6 +1,6 @@
 ---
 name: create-formal-verification-skill
-description: "Verify one high-risk code promise with a suitable tool. Detect an actual-code break. Leave a project-local check with source coverage, assumptions, bounds, replay, and a synchronization commit."
+description: "Create a project-local formal check for one high-risk code promise that catches actual code breaks."
 aliases: []
 metadata:
   credits:
@@ -79,7 +79,7 @@ If the check misses the break, repair the verification or its mapping, not the s
 
 ## 6. Record and hand off
 
-Use the locked ledger writer. Import `appendLedgerEntry` and `defaultLedgerPath` from the installed package's `dist/features/verification-ledger/index.js`. Resolve the package root through native discovery. `babysit` demonstrates the exact invocation. Call `appendLedgerEntry(defaultLedgerPath(), entry)` with the checked revision, command, and retained evidence. Never append raw TSV rows or hard-code a state directory. The writer owns locking, header creation, and cell sanitization.
+Use the locked ledger writer. Import `appendLedgerEntry` and `defaultLedgerPath` from the installed package's `dist/features/verification-ledger/index.js`. Resolve the package root through native discovery. The entry needs `ts`, `kind`, `verdict` and `evidence`; `kind` names the workflow that ran the check, for example `fix-ci`. Call `appendLedgerEntry(defaultLedgerPath(), entry)` with the checked revision, command, and retained evidence. Never append raw TSV rows or hard-code a state directory. The writer owns locking, header creation, and cell sanitization.
 
 Record `formally-verified` only for a green formal rerun within the declared scope after the detection check. Record `verifier-failed` with a real counterexample and `verifier-blocked` for an unmet prerequisite. Generated-input testing can earn `unit-test-verified` when its actual-code tests ran, not a formal verdict. No positive row conceals an unresolved finding.
 

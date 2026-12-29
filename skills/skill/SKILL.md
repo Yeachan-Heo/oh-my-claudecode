@@ -403,15 +403,16 @@ if [ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/omc-learned" ]; then
     echo ""
     echo "Skills found:"
     find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/omc-learned" -name "*.md" -type f -exec sh -c '
-      FILE="$1"
-      NAME=$(grep -m1 "^name:" "$FILE" 2>/dev/null | sed "s/name: //")
-      DESC=$(grep -m1 "^description:" "$FILE" 2>/dev/null | sed "s/description: //")
-      MODIFIED=$(stat -c "%y" "$FILE" 2>/dev/null || stat -f "%Sm" "$FILE" 2>/dev/null)
-      echo "  - $NAME"
-      [ -n "$DESC" ] && echo "    Description: $DESC"
-      echo "    Modified: $MODIFIED"
-      echo ""
-    ' sh {} \;
+      for FILE do
+        NAME=$(grep -m1 "^name:" "$FILE" 2>/dev/null | sed "s/name: //")
+        DESC=$(grep -m1 "^description:" "$FILE" 2>/dev/null | sed "s/description: //")
+        MODIFIED=$(stat -c "%y" "$FILE" 2>/dev/null || stat -f "%Sm" "$FILE" 2>/dev/null)
+        echo "  - $NAME"
+        [ -n "$DESC" ] && echo "    Description: $DESC"
+        echo "    Modified: $MODIFIED"
+        echo ""
+      done
+    ' _ {} \;
   fi
 else
   echo "Directory not found"
@@ -427,15 +428,16 @@ if [ -d ".omc/skills" ]; then
     echo ""
     echo "Skills found:"
     find ".omc/skills" -name "*.md" -type f -exec sh -c '
-      FILE="$1"
-      NAME=$(grep -m1 "^name:" "$FILE" 2>/dev/null | sed "s/name: //")
-      DESC=$(grep -m1 "^description:" "$FILE" 2>/dev/null | sed "s/description: //")
-      MODIFIED=$(stat -c "%y" "$FILE" 2>/dev/null || stat -f "%Sm" "$FILE" 2>/dev/null)
-      echo "  - $NAME"
-      [ -n "$DESC" ] && echo "    Description: $DESC"
-      echo "    Modified: $MODIFIED"
-      echo ""
-    ' sh {} \;
+      for FILE do
+        NAME=$(grep -m1 "^name:" "$FILE" 2>/dev/null | sed "s/name: //")
+        DESC=$(grep -m1 "^description:" "$FILE" 2>/dev/null | sed "s/description: //")
+        MODIFIED=$(stat -c "%y" "$FILE" 2>/dev/null || stat -f "%Sm" "$FILE" 2>/dev/null)
+        echo "  - $NAME"
+        [ -n "$DESC" ] && echo "    Description: $DESC"
+        echo "    Modified: $MODIFIED"
+        echo ""
+      done
+    ' _ {} \;
   fi
 else
   echo "Directory not found"
@@ -475,6 +477,13 @@ Report findings and ask if user wants to extract any as skills (invoke `/skillif
 Ask user to provide either:
 - **URL**: Download skill from a URL (e.g., GitHub gist)
 - **Paste content**: Paste skill markdown content directly
+
+**Scanned import (only when `printenv OMC_SKILL_SCAN` prints `1`):**
+
+1. For a URL, download it with `curl -fsSL -o <temp file> <url>`. Do not use WebFetch and do not read the file first.
+2. Run `omc skills scan <temp file>` and show the result: findings, what can run without a prompt, and what was not read. Say that no findings do not prove the package is safe.
+3. Ask the user whether to import. Exit 2 (scan incomplete) also needs an explicit user decision; never treat it as clean.
+4. Only after the user agrees, read the file, validate it and save it as described below.
 
 Then ask for scope:
 - **User-level** (~/.claude/skills/omc-learned/) - Available across all projects

@@ -16,7 +16,16 @@ export interface ShadowRow {
     /** Bytes of the context the on mode would have injected. */
     bytes: number;
 }
+/** A selector run of the async mode that gave no usable answer; no item is injected for it. */
+export interface RecallFailedRow {
+    ts: string;
+    session_id: string;
+    event: 'recall_failed';
+    reason: string;
+}
 export declare function shadowPath(root: string): string;
+export declare function recallFailedLogPath(root: string): string;
 export declare function appendShadow(root: string, row: ShadowRow): void;
+export declare function appendRecallFailed(root: string, row: RecallFailedRow): void;
 /** The last `count` shadow rows, oldest first. Lines that do not parse are skipped. */
 export declare function readShadowTail(root: string, count: number): ShadowRow[];

@@ -7,12 +7,20 @@
  */
 import { Command } from 'commander';
 import { type EvidenceOptions } from '../../policy/evidence.js';
+import type { OmcStateSource } from '../../policy/omc-state.js';
+import { type FindingSeverity, type PolicyFinding } from '../../policy/types.js';
 export interface PolicyCheckOptions {
     /** Directory the policy file and the repository files are resolved against; the current directory by default. */
     cwd?: string;
     json?: boolean;
     /** Locations of the configuration files; the defaults are the real ones (tests point them into a temporary root). */
     evidence?: EvidenceOptions;
+    /** The team role to check: its scopes, its worker profile and its provider. */
+    role?: string;
+    /** The lowest level shown: `error` hides the warnings, and the default `warn` shows every finding. */
+    severityMin?: FindingSeverity;
+    /** The OMC state that the team and ingress rules read; the repository's configuration by default. */
+    omc?: OmcStateSource;
 }
 export interface PolicyStateOptions {
     cwd?: string;
@@ -36,6 +44,8 @@ export interface PolicyCompareOptions {
     /** Policy file to compare; `.omc/policy.jsonc` by default. */
     file?: string;
 }
+/** Prints findings as JSON, or as one line per finding with its fix hint. */
+export declare function printFindings(findings: PolicyFinding[], json: boolean | undefined): void;
 /** Runs `omc policy check` and prints the findings. Returns the exit code. */
 export declare function policyCheckCommand(options: PolicyCheckOptions): number;
 /**

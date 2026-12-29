@@ -81,7 +81,8 @@ export async function formatterContextFor({ toolName, filePath, cwd }) {
   // Without the switch no config file is read and no process starts.
   if (process.env.OMC_FORMATTER !== '1') return null;
   // The auto check hook formats the edit itself, before its lint (auto-check.mjs); two formatters on one file would race.
-  if (process.env.OMC_AUTO_CHECK === '1') return null;
+  const { autoCheckRunsFor } = await import('./lib/auto-check-config.mjs');
+  if (autoCheckRunsFor(cwd, filePath)) return null;
   const config = await loadFormatterSetting(cwd);
   if (config === false) return null;
 

@@ -5,7 +5,7 @@
  * or merge into an existing one (append strategy — never replaces content).
  */
 import { WIKI_SCHEMA_VERSION, } from './types.js';
-import { withWikiLock, readPage, isActivePage, writePageUnsafe, updateIndexUnsafe, appendLogUnsafe, resolvePageFilename, extractWikiLinkNames, } from './storage.js';
+import { withWikiLock, readPage, pageFileExists, isActivePage, writePageUnsafe, updateIndexUnsafe, appendLogUnsafe, resolvePageFilename, extractWikiLinkNames, } from './storage.js';
 import { addRelations, checkRelations, readGraphSchema } from './relations.js';
 import { mergeStoredSources, recordFileSources, unhashedFilePaths } from './wiki-evidence.js';
 /**
@@ -28,6 +28,10 @@ export function ingestKnowledge(root, input) {
         const existing = readPage(root, slug);
         if (existing && !isActivePage(existing)) {
             throw new Error(`${slug} is ${existing.frontmatter.lifecycle}, not active; ingest refused`);
+        }
+        // A page file whose frontmatter does not parse reads as null: creating a page over it would replace the user's text.
+        if (!existing && pageFileExists(root, slug)) {
+            throw new Error(`${slug} exists but its frontmatter is not valid; fix it by hand`);
         }
         const recorded = recordFileSources(root, input.sources ?? []);
         // Merge into an existing page, or create a new one. Only a merge takes sources off a page (removeSources).

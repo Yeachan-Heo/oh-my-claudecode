@@ -174,7 +174,7 @@ export async function claimTask(taskId, workerName, expectedVersion, deps) {
             claim: {
                 owner: workerName,
                 token: claimToken,
-                leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
+                leased_until: new Date(Date.now() + (deps.leaseMs ?? taskLeaseMs())).toISOString(),
                 ...(deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}),
             },
             version: v.version + 1,
@@ -200,15 +200,13 @@ function extractDelegationComplianceEvidence(task, terminalData) {
             return { status: 'spawned', source: 'terminal_result', detail, recorded_at: new Date().toISOString() };
         }
     }
-    if (plan.skip_allowed_reason_required === true) {
-        const skipMatch = result.match(/^\s*Subagent skip reason:\s*(.+)$/im);
-        if (skipMatch?.[1]?.trim()) {
-            return { status: 'skipped', source: 'terminal_result', detail: skipMatch[1].trim(), recorded_at: new Date().toISOString() };
-        }
+    const skipMatch = result.match(/^\s*Subagent skip reason:\s*(.+)$/im);
+    if (skipMatch?.[1]?.trim()) {
+        return { status: 'skipped', source: 'terminal_result', detail: skipMatch[1].trim(), recorded_at: new Date().toISOString() };
     }
     return null;
 }
-function requiresDelegationComplianceEvidence(task) {
+export function requiresDelegationComplianceEvidence(task) {
     const plan = task.delegation;
     return !!plan && (plan.mode === 'auto' || plan.mode === 'required' || plan.required_parallel_probe === true);
 }
@@ -406,7 +404,7 @@ export async function renewTaskClaim(taskId, claimToken, workerName, deps) {
             ...v,
             claim: {
                 ...v.claim,
-                leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
+                leased_until: new Date(Date.now() + (deps.leaseMs ?? taskLeaseMs())).toISOString(),
             },
         };
         await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));

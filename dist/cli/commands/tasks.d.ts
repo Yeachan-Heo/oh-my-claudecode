@@ -1,5 +1,7 @@
 import { type AdoFlags } from '../../features/ado-sync/command.js';
 export interface TasksOptions {
+    /** export: overwrite a TODO.md that is not in OMC list format. */
+    force?: boolean;
     session?: string;
     agent?: string;
     json?: boolean;

@@ -5,7 +5,7 @@
  * (judgment point, heuristic twin, shadow mode, degraded mode).
  */
 /** The five judgment points, in delivery order. */
-export type JudgmentPointName = 'intent' | 'loop-continuation' | 'skill-trigger' | 'model-routing' | 'context-pruning' | 'task-size' | 'ralph-verdict' | 'learner-extraction' | 'slop-warning' | 'simplifier-trigger' | 'content-rule-judge';
+export type JudgmentPointName = 'intent' | 'loop-continuation' | 'model-routing' | 'context-pruning' | 'learner-extraction' | 'simplifier-trigger' | 'content-rule-judge';
 /**
  * TypeSafe question shapes. The API rejects any other casing with HTTP 400,
  * so these literals are the wire values.

@@ -11,24 +11,75 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { parse, printParseErrorCode } from 'jsonc-parser';
 import { TIGHTENING_FLAGS } from '../lib/security-config.js';
+import { weakerScopeFindings } from './scopes.js';
+import { CANONICAL_TEAM_ROLES, REPLY_PLATFORMS, TEAM_PROVIDERS, WORKER_PERMISSION_PROFILES } from './vocabulary.js';
 export const POLICY_RELATIVE_PATH = join('.omc', 'policy.jsonc');
 export const POLICY_INVALID_CHECK = 'policy/policy-jsonc-invalid';
 const BOOLEAN = { kind: 'boolean' };
 const STRINGS = { kind: 'strings' };
-const SPEC = {
-    permissions: { kind: 'object', fields: { allowModes: STRINGS, requireDeny: STRINGS, denyAllow: STRINGS } },
-    sandbox: { kind: 'object', fields: { requireEnabled: BOOLEAN, requireStrictAllowlist: BOOLEAN } },
-    mcp: {
-        kind: 'object',
-        fields: {
-            servers: { kind: 'object', fields: { allow: STRINGS, deny: STRINGS } },
-            denyRemote: BOOLEAN,
+const PERMISSIONS = { kind: 'object', fields: { allowModes: STRINGS, requireDeny: STRINGS, denyAllow: STRINGS } };
+const SANDBOX = { kind: 'object', fields: { requireEnabled: BOOLEAN, requireStrictAllowlist: BOOLEAN } };
+const MCP = {
+    kind: 'object',
+    fields: {
+        servers: { kind: 'object', fields: { allow: STRINGS, deny: STRINGS } },
+        denyRemote: BOOLEAN,
+    },
+};
+const HOOKS = { kind: 'object', fields: { requireCommands: STRINGS, denyCommands: STRINGS } };
+const ENV = { kind: 'object', fields: { denyVars: STRINGS, denyPlaintextSecrets: BOOLEAN } };
+const PLUGINS = { kind: 'object', fields: { allow: STRINGS, deny: STRINGS } };
+const OMC = { kind: 'object', fields: { requireSecurity: { kind: 'enumList', values: TIGHTENING_FLAGS } } };
+const TEAM = {
+    kind: 'object',
+    fields: {
+        roleRouting: {
+            kind: 'object',
+            fields: {
+                allowProviders: { kind: 'enumList', values: TEAM_PROVIDERS },
+                denyProviders: { kind: 'enumList', values: TEAM_PROVIDERS },
+            },
+        },
+        workers: {
+            kind: 'object',
+            fields: { allowPermissionProfiles: { kind: 'enumList', values: WORKER_PERMISSION_PROFILES } },
         },
     },
-    hooks: { kind: 'object', fields: { requireCommands: STRINGS, denyCommands: STRINGS } },
-    env: { kind: 'object', fields: { denyVars: STRINGS, denyPlaintextSecrets: BOOLEAN } },
-    plugins: { kind: 'object', fields: { allow: STRINGS, deny: STRINGS } },
-    omc: { kind: 'object', fields: { requireSecurity: { kind: 'enumList', values: TIGHTENING_FLAGS } } },
+};
+const INGRESS = {
+    kind: 'object',
+    fields: {
+        reply: {
+            kind: 'object',
+            fields: {
+                requireAuthorizedUsers: BOOLEAN,
+                allowPlatforms: { kind: 'enumList', values: REPLY_PLATFORMS },
+            },
+        },
+    },
+};
+const SCOPE = {
+    kind: 'object',
+    fields: {
+        roles: { kind: 'enumList', values: CANONICAL_TEAM_ROLES },
+        channels: { kind: 'enumList', values: REPLY_PLATFORMS },
+        permissions: PERMISSIONS,
+        sandbox: SANDBOX,
+        team: TEAM,
+        ingress: INGRESS,
+    },
+};
+const SPEC = {
+    permissions: PERMISSIONS,
+    sandbox: SANDBOX,
+    mcp: MCP,
+    hooks: HOOKS,
+    env: ENV,
+    plugins: PLUGINS,
+    omc: OMC,
+    team: TEAM,
+    ingress: INGRESS,
+    scopes: { kind: 'map', value: SCOPE },
 };
 const FIX_HINT = 'Fix or remove the key in .omc/policy.jsonc; no section of the policy is applied until the file is valid.';
 function invalid(path, message) {
@@ -59,6 +110,15 @@ function checkValue(value, spec, path, findings) {
                     findings.push(invalid(path, `${path} has an unknown value "${item}"`));
             }
         }
+        return;
+    }
+    if (spec.kind === 'map') {
+        if (!isObject(value)) {
+            findings.push(invalid(path, `${path} must be an object`));
+            return;
+        }
+        for (const [name, entry] of Object.entries(value))
+            checkValue(entry, spec.value, `${path}.${name}`, findings);
         return;
     }
     if (!isObject(value)) {
@@ -101,7 +161,39 @@ export function parsePolicy(text) {
     checkObject(value, SPEC, '', findings);
     if (findings.length > 0)
         return { policy: null, findings };
-    return { policy: value, findings };
+    const policy = value;
+    const scopeProblems = scopeFindings(policy);
+    if (scopeProblems.length > 0)
+        return { policy: null, findings: scopeProblems };
+    return { policy, findings };
+}
+/**
+ * The problems of the scopes of a valid document: a scope names exactly one of roles and channels, a role scope has no
+ * ingress, a channel scope has no permissions, sandbox or team, and a repeated field is not weaker than the global one.
+ */
+function scopeFindings(policy) {
+    const findings = [];
+    for (const [name, scope] of Object.entries(policy.scopes ?? {})) {
+        const path = `scopes.${name}`;
+        if ((scope.roles === undefined) === (scope.channels === undefined)) {
+            findings.push(invalid(path, `${path} names either roles or channels, and exactly one of them`));
+            continue;
+        }
+        if (scope.roles !== undefined && scope.ingress !== undefined) {
+            findings.push(invalid(`${path}.ingress`, `${path} names roles, so it cannot set ingress`));
+        }
+        if (scope.channels !== undefined) {
+            for (const section of ['permissions', 'sandbox', 'team']) {
+                if (scope[section] !== undefined) {
+                    findings.push(invalid(`${path}.${section}`, `${path} names channels, so it cannot set ${section}`));
+                }
+            }
+        }
+        for (const weaker of weakerScopeFindings(policy, scope)) {
+            findings.push(invalid(`${path}.${weaker.ocPath.replace(/^policy\.jsonc:/, '')}`, weaker.message));
+        }
+    }
+    return findings;
 }
 /** Reads and parses the policy file at `path`. `exists` is false when there is no file; a read error propagates. */
 export function readPolicyFile(path) {

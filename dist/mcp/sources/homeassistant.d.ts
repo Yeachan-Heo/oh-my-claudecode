@@ -1,7 +1,8 @@
 /**
  * Home Assistant event source for the channel server: state_changed events from the WebSocket API, filtered and
  * cooled down, sent to the session. Singleton and trusted: only one session runs it, and its events carry no sender.
- * It uses the global WebSocket, so it needs Node 22 or newer; on older Node the start fails with a readable error.
+ * It uses the global WebSocket, as the Slack Socket Mode client does: Node 22 or newer, or Node 20.10+ started with
+ * --experimental-websocket. On any other Node the start fails with a readable error.
  * Enabled by listing `homeassistant` in OMC_CHANNEL_SOURCES. The cooldown drops a change inside its window and does not
  * send it later, so the session can keep the last sent state of an entity until the next change.
  */
@@ -37,7 +38,10 @@ export declare class CooldownGate {
 }
 /** One readable line per change, in the wording of the Home Assistant gateway. */
 export declare function formatChange(oldState: HaState | null, newState: HaState): string;
-/** The WebSocket endpoint for an HTTP base URL: http becomes ws, https becomes wss. */
+/**
+ * The WebSocket endpoint for a base URL: http becomes ws, https becomes wss, and ws and wss stay as they are. Any other
+ * scheme is an error: the access token is sent over this connection, so it is never sent over a guessed protocol.
+ */
 export declare function wsUrl(httpUrl: string): string;
 /**
  * Runs the source until the context aborts: connects, authenticates, subscribes to state_changed, and reconnects

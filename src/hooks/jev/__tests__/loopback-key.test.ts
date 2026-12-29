@@ -2,7 +2,7 @@
  * The literal loopback exception to the Jev key rule. A 127.0.0.1 or [::1] endpoint needs no key and never receives
  * one. localhost is a remote address: it needs the key and receives it. The default endpoint with no key sends nothing.
  */
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ import { breakerSettings } from '../../../../scripts/lib/jev-breaker.mjs';
 import { isLoopbackJevEndpoint } from '../../../../scripts/lib/jev-endpoint.mjs';
 import { JEV_MODEL, queryJev } from '../client.js';
 import { isJevEnabled, JEV_DEFAULT_ENDPOINT, parseJevConfig, pointState } from '../config.js';
+import { jevEnvironmentFromSettings } from '../live-state.js';
 import { resetJevResolverState, resolveJudgment } from '../resolver.js';
 import type { JevQuestions } from '../types.js';
 
@@ -106,13 +107,13 @@ describe('isLoopbackJevEndpoint', () => {
 });
 
 describe('the key rule in the configuration', () => {
-  const env = (values: Record<string, string>) => ({ OMC_JEV: 'skill-trigger:active', OMC_JEV_LOG_DIR: 'jev-log-unused', ...values });
+  const env = (values: Record<string, string>) => ({ OMC_JEV: 'context-pruning:active', OMC_JEV_LOG_DIR: 'jev-log-unused', ...values });
 
   it('a literal loopback endpoint enables Jev and its points without a key', () => {
     const config = parseJevConfig(env({ OMC_JEV_ENDPOINT: LOOPBACK }));
     expect(config.apiKey).toBeNull();
     expect(isJevEnabled(config)).toBe(true);
-    expect(pointState('skill-trigger', config)).toBe('active');
+    expect(pointState('context-pruning', config)).toBe('active');
   });
 
   it('localhost and the default endpoint keep the key rule: off without a key', () => {
@@ -123,6 +124,61 @@ describe('the key rule in the configuration', () => {
 
   it('OMC_JEV=off switches a loopback endpoint off too', () => {
     expect(isJevEnabled(parseJevConfig(env({ OMC_JEV: 'off', OMC_JEV_ENDPOINT: LOOPBACK })))).toBe(false);
+  });
+});
+
+describe('the external LLM switch in the configuration', () => {
+  /** The user config directory and the project directory of this test; neither holds a switch yet. */
+  async function layout(): Promise<{ xdg: string; project: string }> {
+    const xdg = join(dir, 'xdg');
+    const project = join(dir, 'project');
+    await mkdir(join(xdg, 'claude-omc'), { recursive: true });
+    await mkdir(join(project, '.claude'), { recursive: true });
+    return { xdg, project };
+  }
+
+  /** A default (remote) endpoint with a key, so that the switch alone decides whether the key is kept. */
+  const keyed = (values: Record<string, string>) => ({ OMC_JEV_LOG_DIR: 'jev-log-unused', TYPESAFE_API_KEY: 'test-key', ...values });
+
+  it('keeps the key when nothing disables external LLM use, and when the project file says false', async () => {
+    const { xdg, project } = await layout();
+    expect(parseJevConfig(keyed({ XDG_CONFIG_HOME: xdg, CLAUDE_PROJECT_DIR: project })).apiKey).toBe('test-key');
+    await writeFile(join(project, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":false}}');
+    expect(parseJevConfig(keyed({ XDG_CONFIG_HOME: xdg, CLAUDE_PROJECT_DIR: project })).apiKey).toBe('test-key');
+  });
+
+  it('OMC_SECURITY=strict set only in the settings env block drops the key', async () => {
+    const { xdg, project } = await layout();
+    const processEnv = keyed({ XDG_CONFIG_HOME: xdg, CLAUDE_PROJECT_DIR: project });
+    expect(parseJevConfig(jevEnvironmentFromSettings(processEnv, { env: {} })).apiKey).toBe('test-key');
+    const env = jevEnvironmentFromSettings(processEnv, { env: { OMC_SECURITY: 'strict' } });
+    expect(env.OMC_SECURITY).toBe('strict');
+    const config = parseJevConfig(env);
+    expect(config.apiKey).toBeNull();
+    expect(config.endpointProfileReason).toBe('external_llm_disabled');
+    expect(isJevEnabled(config)).toBe(false);
+  });
+
+  it('disableExternalLLM in the user config drops the key', async () => {
+    const { xdg, project } = await layout();
+    await writeFile(join(xdg, 'claude-omc', 'config.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    expect(parseJevConfig(keyed({ XDG_CONFIG_HOME: xdg, CLAUDE_PROJECT_DIR: project })).apiKey).toBeNull();
+  });
+
+  it('disableExternalLLM only in the project file drops the key', async () => {
+    const { xdg, project } = await layout();
+    await writeFile(join(project, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    const config = parseJevConfig(keyed({ XDG_CONFIG_HOME: xdg, CLAUDE_PROJECT_DIR: project }));
+    expect(config.apiKey).toBeNull();
+    expect(config.endpointProfileReason).toBe('external_llm_disabled');
+  });
+
+  it('the switch does not touch a literal loopback endpoint, which needs no key', async () => {
+    const { xdg, project } = await layout();
+    await writeFile(join(project, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    const config = parseJevConfig(keyed({ XDG_CONFIG_HOME: xdg, CLAUDE_PROJECT_DIR: project, OMC_JEV_ENDPOINT: LOOPBACK }));
+    expect(config.endpointProfileReason).toBeNull();
+    expect(isJevEnabled(config)).toBe(true);
   });
 });
 

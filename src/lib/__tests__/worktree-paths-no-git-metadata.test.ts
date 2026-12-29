@@ -5,12 +5,13 @@ vi.mock("child_process", () => ({
 }));
 
 import { execFileSync } from "child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
   clearWorktreeCache,
   findGitMetadataDir,
+  getGitTopLevel,
   getWorktreeRoot,
   probeGitTopLevel,
 } from "../worktree-paths.js";
@@ -27,7 +28,7 @@ const tempBase = realpathSync(tmpdir());
 const tempIsOutsideAnyRepository = findGitMetadataDir(tempBase) === null;
 
 describe.skipIf(!tempIsOutsideAnyRepository)(
-  "the superproject probe is skipped when no .git entry can answer it",
+  "git probes are skipped when no .git entry can answer them",
   () => {
     let root: string;
     let savedGitDir: string | undefined;
@@ -52,18 +53,30 @@ describe.skipIf(!tempIsOutsideAnyRepository)(
       rmSync(root, { recursive: true, force: true });
     });
 
-    it("skips only the superproject probe for a directory outside any repository", () => {
-      mockedExecFileSync.mockImplementation(() => {
-        throw Object.assign(new Error("not a repository"), {
-          status: 128,
-          stderr: "fatal: not a git repository (or any of the parent directories): .git",
-        });
-      });
-
+    it("starts no git process for a directory outside any repository", () => {
       expect(getWorktreeRoot(root)).toBeNull();
-      const calls = gitArgsOfCalls();
-      expect(calls).toHaveLength(1);
-      expect(calls[0]).toContain("--show-toplevel");
+      expect(getGitTopLevel(root)).toBeNull();
+      expect(mockedExecFileSync).not.toHaveBeenCalled();
+    });
+
+    it("finds a repository created after a lookup outside any repository", () => {
+      expect(getWorktreeRoot(root)).toBeNull();
+
+      mkdirSync(join(root, ".git"));
+      mockedExecFileSync.mockImplementation(() => `${root}\n`);
+
+      expect(getWorktreeRoot(root)).toBe(root);
+    });
+
+    it("finds the repository behind a symlink that lies outside it", () => {
+      const repo = join(root, "repo");
+      const link = join(root, "link");
+      mkdirSync(join(repo, ".git"), { recursive: true });
+      mkdirSync(join(repo, "sub"));
+      symlinkSync(join(repo, "sub"), link, "junction");
+      mockedExecFileSync.mockImplementation(() => `${repo}\n`);
+
+      expect(getGitTopLevel(link)).toBe(repo);
     });
 
     it("still fails closed outside any repository when git cannot run", () => {

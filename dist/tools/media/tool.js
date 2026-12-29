@@ -12,6 +12,8 @@ import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { getOmcRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { TERMINAL_STATES, createJob, findReusableJob, listJobs, readJob, STALE_JOB_MARGIN_MS, updateJob, } from '../../../scripts/lib/media-jobs.mjs';
 import { providerChain, readMediaConfig, timeoutFor } from '../../../scripts/lib/media-providers.mjs';
+import { checkVideoParams } from '../../../scripts/lib/media-letta.mjs';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 /**
  * The worker script: <package root>/scripts/media-worker.mjs. This module is in src/tools/media (three levels below the root) or,
  * in the bundled bridge script, in bridge/ (one level below the root). Same candidates as ghidraWorkerScriptPath.
@@ -33,7 +35,7 @@ export const mediaShape = {
     prompt: z.string().min(1).max(4000).optional().describe('What to generate (generate)'),
     job_id: z.string().optional().describe('The job_id that generate returned (status)'),
     model: z
-        .enum(['fal', 'command', 'gateway'])
+        .enum(['fal', 'command', 'gateway', 'letta'])
         .optional()
         .describe('Provider to try first (generate); without it the configured order is used'),
     idempotency_key: z
@@ -42,6 +44,22 @@ export const mediaShape = {
         .max(200)
         .optional()
         .describe('A stable key for one request (generate): a repeat with the same key returns the same job_id'),
+    duration: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe('Video length in seconds (video_generate, letta provider): must be one of the model supported durations'),
+    resolution: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('Video resolution (video_generate, letta provider): must be one of the model supported resolutions'),
+    aspect_ratio: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('Video aspect ratio (video_generate, letta provider): must be one of the model supported aspect ratios'),
 };
 const mediaInput = z.object(mediaShape);
 /** The job as the model sees it. The request prompt is not repeated. */
@@ -94,34 +112,36 @@ export function failLostJob(omcRoot, kind, job) {
         return job;
     return updateJob(omcRoot, job.id, { status: 'failed', error: 'worker_lost', finishedAt: Date.now() }) ?? job;
 }
+const externalRefusal = (kind) => `${kind}_generate is refused: disableExternalLLM is set in the security configuration.`;
 /**
  * Starts a generation: the same request returns its reusable job, otherwise a queued job is created and a detached worker
- * runs it. The policy, the settings and the provider chain are checked before any job exists.
+ * runs it. The policy, the settings and the provider chain are checked before any job exists. `only` cuts the chain down to
+ * that provider.
  */
-export function startGeneration(omcRoot, kind, prompt, model, options = {}, idempotencyKey) {
+export function startGeneration(omcRoot, kind, prompt, model, options = {}, idempotencyKey, only) {
     if (isExternalLLMDisabled()) {
-        return {
-            error: {
-                code: 'external_llm_disabled',
-                message: `${kind}_generate is refused: disableExternalLLM is set in the security configuration.`,
-            },
-        };
+        return { error: { code: 'external_llm_disabled', message: externalRefusal(kind) } };
     }
     if (!prompt)
         return { error: { code: 'config_error', message: 'generate needs a prompt.' } };
     let config;
+    let candidates;
     try {
         config = readMediaConfig();
+        candidates = providerChain(kind, config, process.env, model);
     }
     catch (error) {
         return { error: { code: 'config_error', message: error instanceof Error ? error.message : String(error) } };
     }
-    const candidates = providerChain(kind, config, process.env, model);
+    if (only !== undefined)
+        candidates = candidates.filter((name) => name === only);
     if (candidates.length === 0) {
+        // Letta serves video only.
+        const letta = kind === 'video' ? ', or OMC_VIDEO_PROVIDER=letta with LETTA_BASE_URL and LETTA_API_KEY' : '';
         return {
             error: {
                 code: 'no_provider',
-                message: `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, media.models.${kind}.gateway with media.gatewayBaseUrl, or media.models.${kind}.command.`,
+                message: `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, media.models.${kind}.gateway with media.gatewayBaseUrl, or media.models.${kind}.command${letta}.`,
             },
         };
     }
@@ -144,12 +164,18 @@ export function startGeneration(omcRoot, kind, prompt, model, options = {}, idem
     return { job };
 }
 async function handleCall(kind, args) {
+    // The same off-record marker as the PreToolUse refusal (docs/JEV.md). The session id is the one this server read at its start.
+    if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+        return fail(`${kind}_generate is refused: this session is off-record.`);
+    }
     const input = mediaInput.safeParse(args);
     if (!input.success) {
         const details = input.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`).join('; ');
         return fail(`Invalid arguments: ${details}`);
     }
     const { action, prompt, job_id: jobId, model, idempotency_key: idempotencyKey } = input.data;
+    const { duration, resolution, aspect_ratio: aspectRatio } = input.data;
+    const hasVideoParams = duration !== undefined || resolution !== undefined || aspectRatio !== undefined;
     const omcRoot = getOmcRoot(validateWorkingDirectory());
     if (action === 'list') {
         return ok({ jobs: listJobs(omcRoot, kind).slice(0, LIST_LIMIT).map(view) });
@@ -165,7 +191,29 @@ async function handleCall(kind, args) {
         const current = TERMINAL_STATES.includes(job.status) && !job.delivered ? updateJob(omcRoot, job.id, { delivered: true }) : job;
         return ok(view(current ?? job));
     }
-    const started = startGeneration(omcRoot, kind, prompt, model, {}, idempotencyKey);
+    // The video parameters of the tool are sent for letta only: with them the chain is letta alone, and a chain without letta
+    // is refused. The values are checked against the model's list before a job exists, so a wrong value costs nothing.
+    const options = { duration, resolution, aspectRatio };
+    if (hasVideoParams) {
+        // Before the model list is read: that request already reaches the external provider.
+        if (isExternalLLMDisabled())
+            return fail(externalRefusal(kind));
+        if (!prompt)
+            return fail('generate needs a prompt.');
+        if (kind === 'music')
+            return fail('duration, resolution and aspect_ratio apply to video_generate only.');
+        try {
+            const config = readMediaConfig();
+            if (!providerChain(kind, config, process.env, model).includes('letta')) {
+                return fail('duration, resolution and aspect_ratio need the letta provider: set OMC_VIDEO_PROVIDER=letta with LETTA_BASE_URL and LETTA_API_KEY.');
+            }
+            await checkVideoParams(config, process.env, options);
+        }
+        catch (error) {
+            return fail(error instanceof Error ? error.message : String(error));
+        }
+    }
+    const started = startGeneration(omcRoot, kind, prompt, model, options, idempotencyKey, hasVideoParams ? 'letta' : undefined);
     if ('error' in started)
         return fail(started.error.message);
     return ok({ job_id: started.job.id, status: started.job.status });
@@ -186,15 +234,14 @@ export const musicGenerateTool = mediaTool('music', 'Generate music from a promp
  * A config file that does not parse keeps the tools, so their calls report the error.
  */
 export function mediaToolsFor(env) {
-    let config;
     try {
-        config = readMediaConfig();
+        const config = readMediaConfig();
+        return [
+            ...(providerChain('video', config, env, undefined).length > 0 ? [videoGenerateTool] : []),
+            ...(providerChain('music', config, env, undefined).length > 0 ? [musicGenerateTool] : []),
+        ];
     }
     catch {
         return [videoGenerateTool, musicGenerateTool];
     }
-    return [
-        ...(providerChain('video', config, env, undefined).length > 0 ? [videoGenerateTool] : []),
-        ...(providerChain('music', config, env, undefined).length > 0 ? [musicGenerateTool] : []),
-    ];
 }

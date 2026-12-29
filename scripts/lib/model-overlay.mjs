@@ -19,6 +19,7 @@ const SUBAGENT_RECORD_TTL_MS = 60_000;
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const SAFE_SESSION_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 
+/** @deprecated The OMC_MODEL_OVERLAY switch is deprecated. Removed in the next major; see docs/MIGRATION.md. */
 export function isModelOverlayEnabled() {
   return process.env.OMC_MODEL_OVERLAY === '1';
 }

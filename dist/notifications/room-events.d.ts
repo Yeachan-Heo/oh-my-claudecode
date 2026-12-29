@@ -41,8 +41,9 @@ export declare function parseRooms(raw: unknown, routes: readonly ReplyRoute[], 
 /** The routes with visibleReplies "message_tool" for the chats that are rooms, "auto" for the others. */
 export declare function markRoomRoutes(routes: readonly ReplyRoute[], rooms: readonly string[]): ReplyRoute[];
 /**
- * Append one message to a room and keep the newest `historyLimit`. The file is rewritten through a temporary file,
- * so a reader never sees a half-written line, and it is created with mode 0600.
+ * Append one message to a room and keep the newest `historyLimit`. The read and the rewrite run under the room's file
+ * lock, so two processes cannot take the same cursor. The file is rewritten through a temporary file, so a reader never
+ * sees a half-written line, and it is created with mode 0600. The temporary file is removed when the write fails.
  */
 export declare function appendRoomEvent(dir: string, room: string, historyLimit: number, input: RoomEventInput): RoomEvent;
 /**

@@ -9,17 +9,21 @@
  * `omc ralph verify` passes for the iteration's session, with every PRD gate command exiting 0.
  *
  * Exit codes: 0 a SHIP the gate verified, 1 iteration limit or a failed
- * session, 2 the worker wrote RALPH-BLOCKED.md.
+ * session, 2 the worker wrote RALPH-BLOCKED.md. A SIGINT, SIGTERM or SIGHUP
+ * during a session kills that session's process tree and exits with 128 plus
+ * the signal number.
  */
 import { randomUUID } from 'crypto';
-import { spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 import { createInterface } from 'readline/promises';
 import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'fs';
+import { constants as osConstants } from 'os';
 import { dirname, join } from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, getSessionStateDir } from '../../lib/worktree-paths.js';
 import { FEEDBACK_BASELINE_FILENAME } from '../../hooks/ralph/feedback-baseline.js';
 import { PRD_FILENAME } from '../../hooks/ralph/prd.js';
+import { killProcessTree } from '../../platform/process-utils.js';
 import { quoteForCmd } from '../tmux-utils.js';
 export const RALPH_LOOP_DEFAULT_MAX_ITERATIONS = 10;
 /** Hard ceiling on iterations, whatever --max-iterations asks for. */
@@ -38,8 +42,13 @@ const REVIEWER_DISALLOWED_TOOLS = 'Write,Edit,NotebookEdit,mcp__*';
 const REVIEWER_ALLOWED_TOOLS = 'Bash(git diff:*),Bash(git status:*),Bash(git log:*)';
 /** The verdict line, with the markdown a reviewer may wrap it in (backticks, bold) tolerated. */
 const VERDICT_LINE = /^\s*[`*]*VERDICT:\s*(SHIP|REVISE)[`*]*\.?\s*$/;
-/** Optional wall-clock bound for one session, in seconds. Unset means no bound, as before. */
+/** Wall-clock bound for one session, in seconds. Unset means the default; 0 means no bound. */
 const SESSION_TIMEOUT_ENV = 'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS';
+const SESSION_DEFAULT_TIMEOUT_SECONDS = 7200;
+/** The largest bound setTimeout accepts, in whole seconds; a longer one would fire at once. */
+const SESSION_MAX_TIMEOUT_SECONDS = 2147483;
+/** Signals that end a running session tree and then the loop, with exit code 128 plus the signal number. */
+const FORWARDED_SIGNALS = ['SIGHUP', 'SIGINT', 'SIGTERM'];
 export function ralphLoopCommand(cmd, deps) {
     return cmd
         .command('loop')
@@ -68,7 +77,7 @@ async function runRalphLoop(task, options, deps, directory) {
     const reviewerModel = nonEmpty(options.reviewerModel);
     const sessionTimeoutMs = parseSessionTimeoutMs(process.env[SESSION_TIMEOUT_ENV]);
     if (sessionTimeoutMs === null) {
-        console.error(`omc ralph loop: ${SESSION_TIMEOUT_ENV} must be a whole number of seconds, at least 1`);
+        console.error(`omc ralph loop: ${SESSION_TIMEOUT_ENV} must be a whole number of seconds: 0 for no limit, at most ${SESSION_MAX_TIMEOUT_SECONDS}`);
         return 1;
     }
     let gateSetup;
@@ -117,7 +126,7 @@ async function runRalphLoop(task, options, deps, directory) {
         // A new session starts with an empty session directory; the PRD and the verify baseline come from the previous one.
         if (previousSession !== null)
             carryLoopState(directory, previousSession, sessionId);
-        const worker = runSession(options.claude, [...deps.workerArgv(workerPrompt(task, feedback, blockedPath), sessionId), ...modelArgs(workerModel)], directory, 
+        const worker = await runClaudeSession(options.claude, [...deps.workerArgv(workerPrompt(task, feedback, blockedPath), sessionId), ...modelArgs(workerModel)], directory, 
         // The worker's own `omc ralph verify` runs no PRD-declared commands: the
         // session can edit the PRD with its file tools, so the loop runs the gate
         // itself after a SHIP.
@@ -132,7 +141,7 @@ async function runRalphLoop(task, options, deps, directory) {
             return 1;
         }
         const reviewerId = randomUUID();
-        const review = runSession(options.claude, [...reviewerArgv(reviewPrompt(task, gateSetup.prd), reviewerId), ...modelArgs(reviewerModel)], directory, { ...process.env, OMC_SESSION_ID: reviewerId }, sessionTimeoutMs);
+        const review = await runClaudeSession(options.claude, [...reviewerArgv(reviewPrompt(task, gateSetup.prd), reviewerId), ...modelArgs(reviewerModel)], directory, { ...process.env, OMC_SESSION_ID: reviewerId }, sessionTimeoutMs);
         if (review.failure !== undefined) {
             console.error(`omc ralph loop: the reviewer session failed in iteration ${iteration}: ${review.failure}`);
             return 1;
@@ -295,14 +304,20 @@ function reviewerArgv(prompt, sessionId) {
         '--setting-sources', 'project,local',
     ];
 }
-/** Unset or empty means no bound; otherwise a whole number of seconds from 1 up. Null for anything else. */
-function parseSessionTimeoutMs(raw) {
+/**
+ * Unset or empty means the default bound; `0` means no bound; any other value must be a whole number of seconds up to the
+ * largest setTimeout accepts. Null for anything else.
+ */
+export function parseSessionTimeoutMs(raw) {
     const trimmed = raw?.trim() ?? '';
     if (trimmed === '')
-        return undefined;
-    if (!/^\d+$/.test(trimmed) || Number(trimmed) < 1)
+        return SESSION_DEFAULT_TIMEOUT_SECONDS * 1000;
+    if (!/^\d+$/.test(trimmed))
         return null;
-    return Number(trimmed) * 1000;
+    const seconds = Number(trimmed);
+    if (seconds > SESSION_MAX_TIMEOUT_SECONDS)
+        return null;
+    return seconds === 0 ? undefined : seconds * 1000;
 }
 /**
  * The argv and stdin for `claude` on Windows. The npm-installed claude is a .cmd shim, which CreateProcess cannot start, so it runs
@@ -314,34 +329,89 @@ export function claudeCmdInvocation(args) {
     const rest = prompt === undefined ? args : [...args.slice(0, pIdx + 1), ...args.slice(pIdx + 2)];
     return { file: 'cmd.exe', args: ['/d', '/s', '/c', `"claude ${rest.map(quoteForCmd).join(' ')}"`], input: prompt };
 }
-function spawnClaudeOnWindows(args, options) {
-    const invocation = claudeCmdInvocation(args);
-    return spawnSync(invocation.file, invocation.args, {
-        ...options,
-        stdio: ['pipe', 'pipe', 'inherit'],
-        input: invocation.input,
-        windowsVerbatimArguments: true,
+/**
+ * Runs one headless claude session and resolves with its stdout and the failure that ended it, if any.
+ * On POSIX the session leads its own process group, so a timeout, the stdout cap or a signal to the loop kills the whole tree.
+ * A signal to the loop also ends the loop with exit code 128 plus the signal number; the handlers are removed when the session ends.
+ */
+export function runClaudeSession(bin, args, directory, env, timeoutMs) {
+    const onWindows = process.platform === 'win32' && bin === 'claude';
+    const invocation = onWindows ? claudeCmdInvocation(args) : { file: bin, args, input: undefined };
+    return new Promise((resolve) => {
+        const child = spawn(invocation.file, invocation.args, {
+            cwd: directory,
+            env,
+            detached: process.platform !== 'win32',
+            stdio: [onWindows ? 'pipe' : 'ignore', 'pipe', 'inherit'],
+            windowsVerbatimArguments: onWindows,
+        });
+        const chunks = [];
+        let bytes = 0;
+        let failure;
+        let settled = false;
+        let timer;
+        const hasExited = () => child.exitCode !== null || child.signalCode !== null;
+        // The pid is signalled only while the child has not exited: after that the kernel may hand the pid to another process.
+        const killTree = () => {
+            if (child.pid !== undefined && !hasExited())
+                void killProcessTree(child.pid, 'SIGKILL');
+        };
+        const signalHandlers = FORWARDED_SIGNALS.map((signal) => ({
+            signal,
+            listener: () => {
+                removeSignalHandlers();
+                killTree();
+                process.exit(128 + osConstants.signals[signal]);
+            },
+        }));
+        const removeSignalHandlers = () => {
+            for (const { signal, listener } of signalHandlers)
+                process.removeListener(signal, listener);
+        };
+        const settle = () => {
+            if (settled)
+                return;
+            settled = true;
+            clearTimeout(timer);
+            removeSignalHandlers();
+            const run = { stdout: Buffer.concat(chunks).toString('utf8') };
+            if (failure !== undefined)
+                run.failure = failure;
+            resolve(run);
+        };
+        for (const { signal, listener } of signalHandlers)
+            process.on(signal, listener);
+        if (timeoutMs !== undefined) {
+            const bound = timeoutMs;
+            timer = setTimeout(() => {
+                if (hasExited())
+                    return;
+                failure ??= `${bin} timed out after ${Math.round(bound / 1000)}s (${SESSION_TIMEOUT_ENV})`;
+                killTree();
+            }, bound);
+        }
+        child.stdout?.on('data', (chunk) => {
+            bytes += chunk.length;
+            if (bytes > SESSION_MAX_BUFFER_BYTES) {
+                failure ??= `${bin} wrote more than ${SESSION_MAX_BUFFER_BYTES / (1024 * 1024)} MiB to stdout`;
+                killTree();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        if (child.stdin) {
+            // A child that exits before it reads the prompt closes stdin with EPIPE; its exit status reports the failure.
+            child.stdin.on('error', () => undefined);
+            child.stdin.end(invocation.input);
+        }
+        child.on('error', (error) => {
+            failure ??= `could not start ${bin}: ${error.message}`;
+            settle();
+        });
+        child.on('close', (code, signal) => {
+            if (failure === undefined && code !== 0)
+                failure = `${bin} exited with ${code ?? `signal ${signal}`}`;
+            settle();
+        });
     });
-}
-function runSession(bin, args, directory, env, timeoutMs) {
-    const options = {
-        cwd: directory,
-        env,
-        encoding: 'utf8',
-        maxBuffer: SESSION_MAX_BUFFER_BYTES,
-        timeout: timeoutMs,
-        killSignal: 'SIGKILL',
-    };
-    const result = process.platform === 'win32' && bin === 'claude'
-        ? spawnClaudeOnWindows(args, options)
-        : spawnSync(bin, args, { ...options, stdio: ['ignore', 'pipe', 'inherit'] });
-    const stdout = result.stdout ?? '';
-    if (result.error && result.error.code === 'ETIMEDOUT') {
-        return { stdout, failure: `${bin} timed out after ${Math.round((timeoutMs ?? 0) / 1000)}s (${SESSION_TIMEOUT_ENV})` };
-    }
-    if (result.error)
-        return { stdout, failure: `could not start ${bin}: ${result.error.message}` };
-    if (result.status !== 0)
-        return { stdout, failure: `${bin} exited with ${result.status ?? `signal ${result.signal}`}` };
-    return { stdout };
 }

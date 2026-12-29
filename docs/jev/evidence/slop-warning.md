@@ -1,6 +1,8 @@
 # Evidence: slop-warning
 
-Registry status: `experimental` (opt-in action available, no promotion). The point asks whether a tool input contains fallback or workaround language worth an advisory warning; a fixed word-pattern heuristic decides today and the Jev answer is recorded only.
+The `slop-warning` point has been removed; this report stays as the record of its measurement.
+
+Registry status at removal: `experimental` (opt-in action available, no promotion). The point asked whether a tool input contains fallback or workaround language worth an advisory warning; a fixed word-pattern heuristic decides.
 
 Primary sources: [issue #4928](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/4928) (labelled measurements of three points) and [pull request #5037](https://github.com/Yeachan-Heo/oh-my-claudecode/pull/5037) (the apply variant measured on a live session, closed as a negative result). The negative result is also listed in the [negative results table](../negative-results/README.md).
 
@@ -41,7 +43,7 @@ Primary sources: [issue #4928](https://github.com/Yeachan-Heo/oh-my-claudecode/i
 
 ## Decision
 
-- The opt-in action (`OMC_JEV_SLOP_WARNING_APPLY` with its own threshold variable, proposed default 0.8) was merged upstream, and the labelled evidence argues against promotion: only 0.22% of rows were advisory-worthy. #5037 then ran the apply variant for about 25 hours on a live session (52 of 21,750 answered rows changed the decision, 0.24%) and the point was switched off locally on 2026-11-12. The point stays `experimental`: opt-in without promotion.
+- The opt-in action (`OMC_JEV_SLOP_WARNING_APPLY` with its own threshold variable, proposed default 0.8) was merged upstream, and the labelled evidence argues against promotion: only 0.22% of rows were advisory-worthy. #5037 then ran the apply variant for about 25 hours on a live session (52 of 21,750 answered rows changed the decision, 0.24%) and the point was switched off locally on 2026-11-12. The point stayed `experimental` after that measurement: opt-in without promotion.
 
 ## Reconstruction note
 

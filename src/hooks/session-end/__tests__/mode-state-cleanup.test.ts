@@ -66,6 +66,51 @@ describe('processSessionEnd mode state cleanup (issue #1427)', () => {
     vi.unstubAllEnvs();
   });
 
+  it('sweeps old files of gone sessions at session end and keeps unknown sessions', async () => {
+    const stateDir = path.join(tmpDir, '.omc', 'state');
+    const sessionsDir = path.join(tmpDir, '.omc', 'sessions');
+    const twoDaysAgo = (Date.now() - 2 * 24 * 60 * 60 * 1000) / 1000;
+    const write = (file: string, body: unknown): string => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(body));
+      fs.utimesSync(file, twoDaysAgo, twoDaysAgo);
+      return file;
+    };
+
+    // Ended normally: no marker, and the ended record exists.
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionsDir, 'pid-1427-ended.json'), '{}');
+    const endedFile = write(path.join(stateDir, 'autopilot-session-pid-1427-ended.json'), { active: false });
+
+    // Dead: its marker names a transcript that is older than a day.
+    const oldTranscript = path.join(tmpDir, 'old-transcript.jsonl');
+    fs.writeFileSync(oldTranscript, '{}\n');
+    fs.utimesSync(oldTranscript, twoDaysAgo, twoDaysAgo);
+    write(path.join(stateDir, 'sessions', 'pid-1427-dead', 'session-started.json'), {
+      session_id: 'pid-1427-dead',
+      transcript_path: oldTranscript,
+    });
+    const deadFile = write(path.join(stateDir, 'autopilot-session-pid-1427-dead.json'), { active: false });
+    const checkpoint = write(path.join(stateDir, 'checkpoints', 'checkpoint-dead.json'), { session_id: 'pid-1427-dead' });
+
+    // Unknown: no marker and no ended record.
+    const unknownFile = write(path.join(stateDir, 'autopilot-session-pid-1427-unknown.json'), { active: false });
+
+    await processSessionEnd({
+      session_id: 'pid-1427-current',
+      transcript_path: transcriptPath,
+      cwd: tmpDir,
+      permission_mode: 'default',
+      hook_event_name: 'SessionEnd',
+      reason: 'other',
+    });
+
+    expect(fs.existsSync(endedFile)).toBe(false);
+    expect(fs.existsSync(deadFile)).toBe(false);
+    expect(fs.existsSync(checkpoint)).toBe(false);
+    expect(fs.existsSync(unknownFile)).toBe(true);
+  });
+
   it('removes active session-scoped mode state for the ending session', async () => {
     const sessionId = 'pid-1427-current';
     const sessionDir = path.join(tmpDir, '.omc', 'state', 'sessions', sessionId);

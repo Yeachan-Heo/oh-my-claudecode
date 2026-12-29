@@ -1,6 +1,6 @@
 ---
 name: show-me-your-work
-description: "Append-only decision trail for long or autonomous work: one TSV row per non-obvious decision — what was chosen, what was rejected and why, the deciding evidence. For work a human will audit later."
+description: "Append-only decision trail for long or autonomous work: one TSV row per non-obvious decision."
 aliases: []
 metadata:
   credits:

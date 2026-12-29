@@ -16,7 +16,7 @@ describe('getFilesForLanguages', () => {
     const dir = folderWithFour();
     try {
       const limit: WalkLimit = { deadline: Date.now() + 60_000, maxEntries: 4, seen: 0 };
-      const listed = getFilesForLanguages(dir, ['typescript', 'python'], Number.POSITIVE_INFINITY, limit);
+      const listed = getFilesForLanguages(dir, ['typescript', 'python'], limit);
 
       expect({ ts: listed.get('typescript')?.length, py: listed.get('python')?.length, stopped: limit.stopped }).toEqual({ ts: 2, py: 2, stopped: undefined });
     } finally {
@@ -28,7 +28,7 @@ describe('getFilesForLanguages', () => {
     const dir = folderWithFour();
     try {
       const limit: WalkLimit = { deadline: Date.now() + 60_000, maxEntries: 2, seen: 0 };
-      const listed = getFilesForLanguages(dir, ['typescript', 'python'], Number.POSITIVE_INFINITY, limit);
+      const listed = getFilesForLanguages(dir, ['typescript', 'python'], limit);
 
       expect({ total: [...listed.values()].flat().length, stopped: limit.stopped }).toEqual({ total: 2, stopped: true });
     } finally {

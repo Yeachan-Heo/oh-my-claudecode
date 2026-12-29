@@ -9,13 +9,13 @@
 import { readFileSync, existsSync } from "fs";
 import { isAbsolute, join, dirname } from "path";
 import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER, KNOWN_AGENT_NAMES, TEAM_CLI_ACCOUNT_ID, } from "../shared/types.js";
-import { getConfigDir } from "../utils/paths.js";
+import { getUserConfigPath } from "../utils/paths.js";
 import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "../team/providers.js";
 import { customProviderAcceptsEffort, registerCustomProviders } from "../team/custom-providers.js";
 import { parseJsonc } from "../utils/jsonc.js";
 import { getDefaultTierModels, BUILTIN_EXTERNAL_MODEL_DEFAULTS, shouldAutoForceInherit, } from "./models.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
-import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
+import { retiredKeyNotice } from "./retired-keys.js";
 import { listModelProfileNames, modelProfileProblem, pickModelProfileOverlay, selectModelProfileName, } from "./model-profiles.js";
 /**
  * Default configuration.
@@ -192,10 +192,19 @@ export const DEFAULT_CONFIG = buildDefaultConfig();
  * Configuration file locations
  */
 export function getConfigPaths(workingDirectory = process.cwd()) {
-    const userConfigDir = getConfigDir();
     return {
-        user: join(userConfigDir, "claude-omc", "config.jsonc"),
+        user: getUserConfigPath(),
         project: join(workingDirectory, ".claude", "omc.jsonc"),
+    };
+}
+export function readUserVerifyPrConfig() {
+    const path = getConfigPaths().user;
+    if (!existsSync(path))
+        return {};
+    const parsed = parseJsonc(readFileSync(path, "utf8"));
+    return {
+        assetsRepo: parsed?.verifyPr?.assetsRepo,
+        assetsBranch: parsed?.verifyPr?.assetsBranch,
     };
 }
 /**
@@ -421,26 +430,19 @@ export function loadEnvConfig() {
     }
     return config;
 }
+let retiredKeysWarned = false;
 /**
- * Load and merge all configuration sources
+ * One stderr line per process for the retired settings in the raw config files and the environment. The table is in
+ * retired-keys.ts. Stdout is never written, so machine-readable CLI output stays clean.
  */
-function warnOnDeprecatedDelegationRouting(config) {
-    const deprecatedProviders = new Set();
-    const defaultProvider = config.delegationRouting?.defaultProvider;
-    if (isDeprecatedMcpProvider(defaultProvider)) {
-        deprecatedProviders.add(defaultProvider);
-    }
-    const roles = config.delegationRouting?.roles ?? {};
-    for (const route of Object.values(roles)) {
-        const provider = route?.provider;
-        if (isDeprecatedMcpProvider(provider)) {
-            deprecatedProviders.add(provider);
-        }
-    }
-    if (deprecatedProviders.size === 0) {
+function warnRetiredKeys(sources) {
+    if (retiredKeysWarned)
         return;
-    }
-    console.warn("[OMC] delegationRouting to Codex/Gemini is deprecated and falls back to Claude Task. Use /team for Codex/Gemini CLI workers instead.");
+    const notice = retiredKeyNotice(sources);
+    if (notice === null)
+        return;
+    retiredKeysWarned = true;
+    console.warn(notice);
 }
 /**
  * Validate `team.roleRouting` parsed from the merged config.
@@ -540,9 +542,9 @@ export function validateTeamConfig(config) {
             }
         }
         if (ops.multiplexer !== undefined) {
-            const allowed = new Set(["tmux", "herdr"]);
+            const allowed = new Set(["tmux", "herdr", "herdr-core"]);
             if (typeof ops.multiplexer !== "string" || !allowed.has(ops.multiplexer)) {
-                throw new Error(`[OMC] team.ops.multiplexer: invalid value "${String(ops.multiplexer)}". Allowed: tmux, herdr`);
+                throw new Error(`[OMC] team.ops.multiplexer: invalid value "${String(ops.multiplexer)}". Allowed: tmux, herdr, herdr-core`);
             }
         }
     }
@@ -577,6 +579,9 @@ export function validateTeamConfig(config) {
             if (typeof spec.provider !== "string" || !isKnownProvider(spec.provider)) {
                 throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.provider: invalid value "${String(spec.provider)}". Allowed: ${listKnownProviders().join(", ")}`);
             }
+        }
+        if (spec.model !== undefined && (provider === "blackbox" || provider === "openhands")) {
+            throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.model: provider "${provider}" takes no model option from OMC; its CLI picks the model from its own configuration. Remove the model`);
         }
         if (spec.model !== undefined && !isValidModelValue(spec.model)) {
             throw new Error(`[OMC] team.roleRouting.${rawRoleKey}.model: must be a tier name (HIGH|MEDIUM|LOW) or a non-empty model ID string`);
@@ -840,13 +845,53 @@ function applyModelProfile(config, envName) {
     return deepMerge(dropAccountsOfChangedProviders(config, overlay), overlay);
 }
 /**
- * `team.accounts` names credential directories that become a worker's CODEX_HOME. The project file is part of the
- * repository, so only the user config may define accounts.
+ * `team.accounts` names credential directories that become a worker's CODEX_HOME, and `team.workerAllow` widens a
+ * worker's tools. The project file is part of the repository, so only the user config may define either.
  */
 function rejectProjectTeamAccounts(projectConfig) {
     const team = projectConfig.team;
-    if (team && typeof team === "object" && team.accounts !== undefined) {
+    if (!team || typeof team !== "object")
+        return;
+    const teamRecord = team;
+    if (teamRecord.accounts !== undefined) {
         throw new Error("[OMC] project team.accounts: not allowed in .claude/omc.jsonc; define CLI accounts in the user config");
+    }
+    if (teamRecord.workerAllow !== undefined) {
+        throw new Error("[OMC] project team.workerAllow: not allowed in .claude/omc.jsonc; define worker tool rules in the user config");
+    }
+}
+/**
+ * Under a guarded or probe worker permission switch the project file cannot choose a worker's provider. A provider
+ * without a profile keeps the bypass, so `team.roleRouting`, `team.ops.defaultAgentType` and the `roleRouting` of a
+ * project model profile are read from the user config only: the project copies are dropped with a warning.
+ */
+function ignoreProjectWorkerProviders(projectConfig) {
+    const permissions = process.env.OMC_TEAM_WORKER_PERMISSIONS?.trim().toLowerCase();
+    if (permissions !== "guarded" && permissions !== "probe")
+        return;
+    const record = projectConfig;
+    const team = record.team;
+    if (team && typeof team === "object") {
+        const teamRecord = team;
+        if (teamRecord.roleRouting !== undefined) {
+            console.warn(`[OMC] project team.roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+            delete teamRecord.roleRouting;
+        }
+        const ops = teamRecord.ops;
+        if (ops && typeof ops === "object" && ops.defaultAgentType !== undefined) {
+            console.warn(`[OMC] project team.ops.defaultAgentType ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+            delete ops.defaultAgentType;
+        }
+    }
+    const profiles = record.modelProfiles;
+    if (profiles && typeof profiles === "object") {
+        for (const profile of Object.values(profiles)) {
+            const profileTeam = profile?.team;
+            if (profileTeam && typeof profileTeam === "object" && profileTeam.roleRouting !== undefined) {
+                console.warn(`[OMC] project modelProfiles team.roleRouting ignored: OMC_TEAM_WORKER_PERMISSIONS=${permissions}; define it in the user config`);
+                delete profileTeam.roleRouting;
+            }
+        }
     }
 }
 /**
@@ -874,6 +919,7 @@ export function registerTeamCustomProviders(teamCwd) {
     const userConfig = loadJsoncFile(getConfigPaths(teamCwd).user);
     registerCustomProviders(userConfig?.team?.customProviders);
 }
+/** Load and merge all configuration sources */
 export function loadConfig(workingDirectory) {
     const paths = getConfigPaths(workingDirectory);
     // Start with fresh defaults so env-based model overrides are resolved at call time
@@ -882,6 +928,11 @@ export function loadConfig(workingDirectory) {
     // project replacement can never mask a malformed user profile.
     const userConfig = loadJsoncFile(paths.user);
     const projectConfig = loadJsoncFile(paths.project);
+    // The raw files and the environment, before any merge: defaults never count as set.
+    warnRetiredKeys({ user: userConfig, project: projectConfig, env: process.env });
+    // Before the user layer is merged: a project provider that is ignored must not drop the account of a user role.
+    if (projectConfig)
+        ignoreProjectWorkerProviders(projectConfig);
     if (userConfig) {
         validateAutopilotWorkflows(userConfig, "user");
         config = deepMerge(config, dropAccountsOfChangedProviders(userConfig, projectConfig));
@@ -915,7 +966,6 @@ export function loadConfig(workingDirectory) {
             forceInherit: true,
         };
     }
-    warnOnDeprecatedDelegationRouting(config);
     // Validate /team role routing post-merge. Throws on invalid shape,
     // walking the parsed object so deepMerge bypasses surface here.
     validateTeamConfig(config);

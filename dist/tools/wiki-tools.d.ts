@@ -26,19 +26,19 @@ declare const wikiIngestGraphSchema: {
         since: z.ZodOptional<z.ZodString>;
         confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
     }, "strip", z.ZodTypeAny, {
-        evidence: string;
         to: string;
+        evidence: string;
         rel: string;
         source?: string | undefined;
         since?: string | undefined;
-        confidence?: "low" | "medium" | "high" | undefined;
+        confidence?: "low" | "high" | "medium" | undefined;
     }, {
-        evidence: string;
         to: string;
+        evidence: string;
         rel: string;
         source?: string | undefined;
         since?: string | undefined;
-        confidence?: "low" | "medium" | "high" | undefined;
+        confidence?: "low" | "high" | "medium" | undefined;
     }>, "many">>;
     title: z.ZodString;
     content: z.ZodString;
@@ -77,19 +77,19 @@ declare const wikiIngestGraphIndexSchema: {
         since: z.ZodOptional<z.ZodString>;
         confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
     }, "strip", z.ZodTypeAny, {
-        evidence: string;
         to: string;
+        evidence: string;
         rel: string;
         source?: string | undefined;
         since?: string | undefined;
-        confidence?: "low" | "medium" | "high" | undefined;
+        confidence?: "low" | "high" | "medium" | undefined;
     }, {
-        evidence: string;
         to: string;
+        evidence: string;
         rel: string;
         source?: string | undefined;
         since?: string | undefined;
-        confidence?: "low" | "medium" | "high" | undefined;
+        confidence?: "low" | "high" | "medium" | undefined;
     }>, "many">>;
     title: z.ZodString;
     content: z.ZodString;
@@ -305,19 +305,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
         since: z.ZodOptional<z.ZodString>;
         confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
     }, "strip", z.ZodTypeAny, {
-        evidence: string;
         to: string;
+        evidence: string;
         rel: string;
         source?: string | undefined;
         since?: string | undefined;
-        confidence?: "low" | "medium" | "high" | undefined;
+        confidence?: "low" | "high" | "medium" | undefined;
     }, {
-        evidence: string;
         to: string;
+        evidence: string;
         rel: string;
         source?: string | undefined;
         since?: string | undefined;
-        confidence?: "low" | "medium" | "high" | undefined;
+        confidence?: "low" | "high" | "medium" | undefined;
     }>, "many">>;
     title: z.ZodString;
     content: z.ZodString;
@@ -347,19 +347,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
         since: z.ZodOptional<z.ZodString>;
         confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
     }, "strip", z.ZodTypeAny, {
-        evidence: string;
         to: string;
+        evidence: string;
         rel: string;
         source?: string | undefined;
         since?: string | undefined;
-        confidence?: "low" | "medium" | "high" | undefined;
+        confidence?: "low" | "high" | "medium" | undefined;
     }, {
-        evidence: string;
         to: string;
+        evidence: string;
         rel: string;
         source?: string | undefined;
         since?: string | undefined;
-        confidence?: "low" | "medium" | "high" | undefined;
+        confidence?: "low" | "high" | "medium" | undefined;
     }>, "many">>;
     title: z.ZodString;
     content: z.ZodString;
@@ -444,19 +444,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -492,19 +492,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -589,16 +589,16 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
         category: string;
         aliases?: string[] | undefined;
         workingDirectory?: string | undefined;
+        sources?: string[] | undefined;
         relations?: {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }[] | undefined;
-        sources?: string[] | undefined;
-        confidence?: "low" | "medium" | "high" | undefined;
+        confidence?: "low" | "high" | "medium" | undefined;
         removeSources?: string[] | undefined;
     }) => Promise<{
         content: Array<{
@@ -632,19 +632,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -680,19 +680,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -809,19 +809,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -857,19 +857,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -982,19 +982,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1030,19 +1030,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1156,19 +1156,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1204,19 +1204,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1329,19 +1329,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1377,19 +1377,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1474,16 +1474,16 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
         category: string;
         aliases?: string[] | undefined;
         workingDirectory?: string | undefined;
+        sources?: string[] | undefined;
         relations?: {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }[] | undefined;
-        sources?: string[] | undefined;
-        confidence?: "low" | "medium" | "high" | undefined;
+        confidence?: "low" | "high" | "medium" | undefined;
         removeSources?: string[] | undefined;
     }) => Promise<{
         content: Array<{
@@ -1517,19 +1517,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1565,19 +1565,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1694,19 +1694,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1742,19 +1742,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1867,19 +1867,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -1915,19 +1915,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -2041,19 +2041,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;
@@ -2089,19 +2089,19 @@ export declare function wikiToolsFor(graphMode: boolean, memoryIndex?: boolean, 
             since: z.ZodOptional<z.ZodString>;
             confidence: z.ZodOptional<z.ZodEnum<["high", "medium", "low"]>>;
         }, "strip", z.ZodTypeAny, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }, {
-            evidence: string;
             to: string;
+            evidence: string;
             rel: string;
             source?: string | undefined;
             since?: string | undefined;
-            confidence?: "low" | "medium" | "high" | undefined;
+            confidence?: "low" | "high" | "medium" | undefined;
         }>, "many">>;
         title: z.ZodString;
         content: z.ZodString;

@@ -310,6 +310,8 @@ export declare class LspClientManager {
     private inFlightCount;
     private idleDeadlines;
     private idleTimer;
+    private readonly exitOnSignal;
+    private cleanupHandlersRegistered;
     /**
      * @param options.exitOnSignal Off by default. When on, a signal that no other listener is left to handle
      *   is re-sent to the process so its default action ends it. Only the process owner should enable it.
@@ -317,6 +319,11 @@ export declare class LspClientManager {
     constructor(options?: {
         exitOnSignal?: boolean;
     });
+    /**
+     * Registers the cleanup handlers once, when the first LSP server starts. Importing this module or
+     * constructing a manager leaves the process signals alone, so a CLI that never starts a server keeps its own handling.
+     */
+    private ensureCleanupHandlers;
     /**
      * Register process exit/signal handlers to kill all spawned LSP server processes.
      * Prevents orphaned language server processes (e.g. kotlin-language-server)

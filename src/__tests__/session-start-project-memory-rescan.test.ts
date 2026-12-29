@@ -34,6 +34,58 @@ async function withProject(run: (projectDir: string, runHook: (pluginRoot?: stri
 }
 
 describe("session-start with stale project memory", () => {
+  it("shows the wiki index when the first write step hangs", () =>
+    withProject((projectDir, runHook) => {
+      const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
+      mkdirSync(moduleDir, { recursive: true });
+      // The rescan blocks its child synchronously: the child is disconnected at the budget, and wiki gets a child of its own.
+      writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000); };");
+      mkdirSync(join(projectDir, ".omc", "wiki"), { recursive: true });
+      writeFileSync(join(projectDir, ".omc", "wiki", "setup-notes.md"), "---\ntitle: Setup notes\ncategory: setup\n---\n\nBuild with pnpm.\n");
+      writeFileSync(join(projectDir, ".omc", "wiki", "index.md"), "# Wiki Index\n\n## setup\n\n- [Setup notes](setup-notes.md) - Build with pnpm.\n");
+      expect(runHook(projectDir)).toContain("[LLM Wiki: 1 pages at .omc/wiki/]");
+    }));
+
+  it("shows the wiki index when the rescan answers and then exits", () =>
+    withProject((projectDir, runHook) => {
+      const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
+      mkdirSync(moduleDir, { recursive: true });
+      // The rescan answers, then its child exits at once: wiki finds the child gone and gets its index from a child of its own.
+      writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = async () => { setImmediate(() => process.exit(0)); };");
+      mkdirSync(join(projectDir, ".omc", "wiki"), { recursive: true });
+      writeFileSync(join(projectDir, ".omc", "wiki", "setup-notes.md"), "---\ntitle: Setup notes\ncategory: setup\n---\n\nBuild with pnpm.\n");
+      writeFileSync(join(projectDir, ".omc", "wiki", "index.md"), "# Wiki Index\n\n## setup\n\n- [Setup notes](setup-notes.md) - Build with pnpm.\n");
+      expect(runHook(projectDir)).toContain("[LLM Wiki: 1 pages at .omc/wiki/]");
+    }));
+
+  it.each(["rescan", "wiki"])("shows the wiki index when sending the %s step throws", (step) =>
+    withProject((projectDir, runHook) => {
+      const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
+      mkdirSync(moduleDir, { recursive: true });
+      writeFileSync(join(moduleDir, "index.js"), "exports.registerProjectMemoryContext = async () => {};");
+      // The send of the step named by OMC_THROW_STEP throws: no result for it, so wiki gets a child of its own and the hook still ends.
+      writeFileSync(join(projectDir, "send-throws.cjs"), `
+        const childProcess = require("node:child_process");
+        const fork = childProcess.fork;
+        childProcess.fork = function (...args) {
+          const child = fork.apply(this, args);
+          const send = child.send;
+          let rescanSent = false;
+          child.send = function (message, ...rest) {
+            if (message?.step === "rescan") rescanSent = true;
+            if (message?.step === (process.env.OMC_THROW_STEP ?? "rescan") && (message.step === "rescan" || rescanSent)) throw new Error("send refused");
+            return send.call(this, message, ...rest);
+          };
+          return child;
+        };
+        require("node:module").syncBuiltinESMExports();
+      `);
+      mkdirSync(join(projectDir, ".omc", "wiki"), { recursive: true });
+      writeFileSync(join(projectDir, ".omc", "wiki", "setup-notes.md"), "---\ntitle: Setup notes\ncategory: setup\n---\n\nBuild with pnpm.\n");
+      writeFileSync(join(projectDir, ".omc", "wiki", "index.md"), "# Wiki Index\n\n## setup\n\n- [Setup notes](setup-notes.md) - Build with pnpm.\n");
+      expect(runHook(projectDir)).toContain("[LLM Wiki: 1 pages at .omc/wiki/]");
+    }, { NODE_OPTIONS: "--require=./send-throws.cjs", OMC_THROW_STEP: step }));
+
   it("lets a timed-out rescan release its lock in finally", () =>
     withProject(async (projectDir, runHook) => {
       const moduleDir = join(projectDir, "dist", "hooks", "project-memory");

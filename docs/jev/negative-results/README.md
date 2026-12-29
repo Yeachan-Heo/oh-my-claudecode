@@ -1,6 +1,6 @@
 # Negative results
 
-Every entry below was tried on a real setup, measured, and dropped. Each pull request was opened and closed on purpose so the measurement stays searchable; none of them is merged. The judgment points and their current statuses are in the [judgment points registry](../../JEV.md#judgment-points-registry); the labelled measurements behind `slop-warning`, `intent` and `learner-extraction` have their own [evidence reports](../evidence/slop-warning.md).
+Every entry below was tried on a real setup, measured, and dropped. Each pull request was opened and closed on purpose so the measurement stays searchable; none of them is merged. The judgment points and their current statuses are in the [judgment points registry](../../JEV.md#judgment-points-registry); the labelled measurements behind `intent`, `learner-extraction` and the removed `skill-trigger`, `task-size` and `slop-warning` points have their own [evidence reports](../evidence/slop-warning.md).
 
 Model version: the shadow log carried the serving model only under row telemetry, so a row says `not recorded` where the branch does not name a model, and `not applicable` where the rule sent nothing to Jev. Nothing is guessed from dates.
 
@@ -20,6 +20,8 @@ Model version: the shadow log carried the serving model only under row telemetry
 ## How this table relates to the registry statuses
 
 - `intent` is `retired`: #5039 found no correct answer to act on (0 of 143 labelled yes) and the measured traffic argues against acting on the answer. `OMC_JEV=intent` and `OMC_JEV_INTENT_APPLY` now have no effect and print one warning; they are removed two minor releases after that warning.
-- `slop-warning` stays `experimental`: #4928 found too few advisory-worthy cases (0.22% weighted yes) and #5037 measured the apply variant at 0.24% changed decisions with a synchronous wait, so the point stays opt-in without promotion.
+- `slop-warning` has been removed: #4928 found too few advisory-worthy cases (0.22% weighted yes) and #5037 measured the apply variant at 0.24% changed decisions with a synchronous wait; the measurement stays in its [evidence report](../evidence/slop-warning.md).
+- `task-size` has been removed: no measured advantage over the built-in heuristic; the measurement stays in its [evidence report](../evidence/task-size.md).
+- `skill-trigger` has been removed: Jev was right on 97.9% and the keyword rule on 97.7%; the measurement stays in its [evidence report](../evidence/skill-trigger.md).
 - `learner-extraction` is `opt-in-evidenced`: it is the only point with a positive labelled signal (#4928); the requirements before a default-on promotion are listed in its [evidence report](../evidence/learner-extraction.md).
 - The remaining rows are experiments around single points or around the compaction module; none of them changes a point's status.

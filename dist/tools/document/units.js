@@ -22,7 +22,7 @@ export function newDocument() {
     return { units: [], sheets: [], bytes: 0 };
 }
 export function tooManyUnits() {
-    return new Error(`Document has more than ${MAX_DOCUMENT_UNITS} units. Extract a part of it with a dedicated tool.`);
+    return new Error(`Document has more than ${MAX_DOCUMENT_UNITS} units; extract a part of it with a dedicated tool.`);
 }
 function pushUnit(doc, unit) {
     if (doc.units.length >= MAX_DOCUMENT_UNITS)
@@ -37,7 +37,7 @@ export function withoutControls(text) {
 function takeBytes(doc, bytes) {
     doc.bytes += bytes;
     if (doc.bytes > MAX_DOCUMENT_TEXT_BYTES) {
-        throw new Error(`Document too large: its text exceeds ${MAX_DOCUMENT_TEXT_BYTES} bytes. Extract a part of it with a dedicated tool.`);
+        throw new Error(`Document too large: its text exceeds ${MAX_DOCUMENT_TEXT_BYTES} bytes; extract a part of it with a dedicated tool.`);
     }
 }
 /** Adds a text unit, or several when the text is longer than a page. Empty text is not a unit. */

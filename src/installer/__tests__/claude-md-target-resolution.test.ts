@@ -80,6 +80,33 @@ describe('install() CLAUDE.md target resolution', () => {
     expect(backups).toHaveLength(1);
   });
 
+  it('warns without verbose output when the OMC block was edited by hand, and keeps the backup', async () => {
+    const configClaudePath = join(testClaudeDir, 'CLAUDE.md');
+
+    const { install } = await loadInstaller();
+    expect(install({ force: true, skipClaudeCheck: true, skipHud: true }).success).toBe(true);
+    const installed = readFileSync(configClaudePath, 'utf-8');
+    writeFileSync(configClaudePath, installed.replace('<!-- OMC:END -->', 'Hand edit inside the block.\n<!-- OMC:END -->'));
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let result: ReturnType<typeof install>;
+    let warnings: string[] = [];
+    try {
+      result = install({ force: true, skipClaudeCheck: true, skipHud: true });
+      warnings = warn.mock.calls.map(call => String(call[0]));
+    } finally {
+      warn.mockRestore();
+    }
+
+    const handEdit = warnings.find(text => text.includes('the OMC block was edited by hand'));
+    expect(result.success).toBe(true);
+    expect(handEdit).toBeDefined();
+    expect(handEdit).toContain('- Hand edit inside the block.');
+    expect(handEdit).toContain('CLAUDE.md.backup.');
+    expect(readFileSync(configClaudePath, 'utf-8')).not.toContain('Hand edit inside the block.');
+    expect(readdirSync(testClaudeDir).filter(name => name.startsWith('CLAUDE.md.backup.'))).toHaveLength(1);
+  });
+
   it('preserves project-scoped behavior by skipping global CLAUDE.md writes', async () => {
     process.env.CLAUDE_PLUGIN_ROOT = join(tempRoot, 'project', '.claude', 'plugins', 'oh-my-claudecode');
     writeFileSync(join(testHomeDir, 'CLAUDE.md'), '# Home CLAUDE\nkeep me\n');

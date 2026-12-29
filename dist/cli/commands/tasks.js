@@ -6,7 +6,7 @@
  * settings.json is found too.
  */
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, pruneJournal, readJournal, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
 import { startTaskEventsServer } from '../../lib/task-events-server.js';
@@ -269,6 +269,9 @@ async function exportMainList(value, cwd, env, options) {
         return { code: 1, stdout: `Not exported: ${todo.refused}` };
     const path = resolve(cwd, value || TODO_FILE);
     try {
+        if (!options.force && existsSync(path) && 'refused' in parseTodo(readFileSync(path, 'utf8'))) {
+            return { code: 1, stdout: `Not exported: ${path} is not in OMC list format; pass --force to overwrite it` };
+        }
         writeFileSync(path, todo.text);
     }
     catch {

@@ -105,7 +105,8 @@ import {
 } from "./worker-launch-ack.js";
 import type { WorkerBinaryAttestation } from "./binary-attestation.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
-import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
+import { isCorePane, isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
+import { coreCommand, createCoreWorkspace } from "./herdr-core.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
 import { readProviderExitError } from "./provider-exit-errors.js";
 
@@ -946,15 +947,18 @@ export type TeamPaneProvider = "tmux" | "cmux" | "herdr";
  * then team.ops.multiplexer from the plugin config, then tmux.
  */
 export function resolveTeamMultiplexer(
-  explicit?: "tmux" | "herdr",
+  explicit?: "tmux" | "herdr" | "herdr-core",
   env: NodeJS.ProcessEnv = process.env,
-): "tmux" | "herdr" {
+): "tmux" | "herdr" | "herdr-core" {
+  if (explicit === "herdr-core") return explicit;
   if (explicit === "herdr" || explicit === "tmux") return explicit;
   const raw = (env.OMC_TEAM_MULTIPLEXER ?? "").trim().toLowerCase();
+  if (raw === "herdr-core") return raw;
   if (raw === "herdr") return "herdr";
   if (raw === "tmux") return "tmux";
   try {
     const pluginConfig = loadConfig();
+    if (pluginConfig.team?.ops?.multiplexer === "herdr-core") return "herdr-core";
     if (pluginConfig.team?.ops?.multiplexer === "herdr") return "herdr";
   } catch {
     // Config problems surface through the config loading path itself.
@@ -1668,7 +1672,7 @@ export class TeamSessionCreationError extends Error {
 export interface CreateTeamSessionOptions {
   newWindow?: boolean;
   /** Team multiplexer backend; defaults to config/env resolution inside. */
-  multiplexer?: "tmux" | "herdr";
+  multiplexer?: "tmux" | "herdr" | "herdr-core";
 }
 
 export interface WorkerPaneConfig {
@@ -2948,10 +2952,11 @@ export async function createTeamSession(
   cwd: string,
   options: CreateTeamSessionOptions = {},
 ): Promise<TeamSession> {
-  const multiplexerContext = detectTeamMultiplexerContext();
+  const backend = resolveTeamMultiplexer(options.multiplexer);
+  const herdrBackend = backend === "herdr" || backend === "herdr-core";
+  const multiplexerContext = herdrBackend ? "none" : detectTeamMultiplexerContext();
   const inTmux = multiplexerContext === "tmux";
   const inCmux = multiplexerContext === "cmux";
-  const herdrBackend = resolveTeamMultiplexer(options.multiplexer) === "herdr";
   const useDedicatedWindow = Boolean(
     options.newWindow && inTmux && !herdrBackend,
   );
@@ -3004,7 +3009,11 @@ export async function createTeamSession(
       : {}),
   });
 
-  if (herdrBackend) {
+  if (backend === "herdr-core") {
+    sessionAndWindow = `herdr:${await createCoreWorkspace()}`;
+    leaderPaneId = "";
+    sessionMode = "split-pane";
+  } else if (herdrBackend) {
     // Herdr teams elect their backend from config (they are not ambient like
     // cmux): create the workspace up front; workers become tabs inside it and
     // the leader keeps its own pane wherever `omc` was invoked.
@@ -4270,6 +4279,31 @@ export async function sendTeamPaneKey(
   key: string,
   tmuxServerIdentity?: TmuxServerIdentity,
 ): Promise<void> {
+  if (isCorePane(paneId)) {
+    const coreKey = new Map<string, string>([
+      ["Enter", "enter"],
+      ["Return", "enter"],
+      ["C-m", "enter"],
+      ["enter", "enter"],
+      ["Escape", "esc"],
+      ["Esc", "esc"],
+      ["esc", "esc"],
+      ["C-c", "ctrl+c"],
+      ["Down", "down"],
+      ["down", "down"],
+      ["Up", "up"],
+      ["up", "up"],
+      ["Left", "left"],
+      ["left", "left"],
+      ["Right", "right"],
+      ["right", "right"],
+      ["Tab", "tab"],
+      ["tab", "tab"],
+    ]).get(key);
+    if (!coreKey) throw new Error("core_unsupported_send_key");
+    await coreCommand(paneId, "keys", [coreKey], {});
+    return;
+  }
   if (isHerdrPaneId(paneId)) {
     // Herdr accepts only its logical keys; tmux key names are translated and
     // any other name is refused rather than forwarded as an unknown key.
@@ -4764,6 +4798,7 @@ export type StartupPaneReadyResult =
         | "codex_workspace_untrusted"
         | "codex_resume_picker_active"
         | "claude_bypass_permissions_consent_required"
+        | "claude_directory_consent_required"
         | "claude_onboarding_required"
         | "pane_busy"
         | "provider_exited"
@@ -4896,6 +4931,10 @@ export async function waitForStartupPaneReady(
       // focuses "No, exit", so any key could also end the session. Send none.
       if (selector === "claude_bypass_permissions")
         return { ok: false, reason: "claude_bypass_permissions_consent_required" };
+      // "Yes, I trust this folder" enables the folder's settings and hooks.
+      // Accepting it is the user's decision, so send no key.
+      if (selector === "claude_directory")
+        return { ok: false, reason: "claude_directory_consent_required" };
       // Onboarding (theme, security notes) is the user's to finish. Send none.
       if (selector === "claude_onboarding")
         return { ok: false, reason: "claude_onboarding_required" };
@@ -4905,9 +4944,7 @@ export async function waitForStartupPaneReady(
         await sleep(pollIntervalMs);
         continue;
       }
-      const claudeDialog =
-        selector === "claude_directory" ||
-        selector === "claude_fullscreen_renderer";
+      const claudeDialog = selector === "claude_fullscreen_renderer";
       const providerSupportsSelector =
         selector === "codex_hooks"
           ? context.provider === "codex"
@@ -4919,9 +4956,8 @@ export async function waitForStartupPaneReady(
       if (handledSelectors.has(selector))
         return { ok: false, reason: "selector_persistent" };
       if (claudeDialog) {
-        // Both dialogs are answered with their second choice: "Yes, I trust
-        // this folder" and the renderer offer's "Not now". Each focuses its
-        // first choice. Claude Code 2.1.328 was measured to drop a Down sent
+        // The renderer offer is answered with its second choice, "Not now".
+        // It focuses its first choice. Claude Code 2.1.328 was measured to drop a Down sent
         // right after the trust dialog drew, so Down is resent while the first
         // choice stays focused, and Enter is sent only when the last capture
         // showed the second choice focused. An answered dialog above a live
@@ -5013,6 +5049,7 @@ async function startupPaneSubmitBlockReason(
   if (selector === "codex_resume_picker") return "codex_resume_picker_active";
   if (selector === "cursor_workspace_trust")
     return "cursor_workspace_untrusted";
+  if (selector === "claude_directory") return "claude_directory_consent_required";
   if (selector) return "selector_persistent";
   return undefined;
 }
@@ -5484,23 +5521,20 @@ export async function injectToLeaderPane(
     );
   }
 
-  // If the leader is running a blocking tool (e.g. omc_run_team_wait shows
-  // "esc to interrupt"), send C-c first so the message is not queued in the
-  // stdin buffer behind the blocked process.
+  // A leader running a task (e.g. omc_run_team_wait shows "esc to interrupt")
+  // is not interrupted to receive a message: no Ctrl+C is sent. sendToWorker
+  // types the message into a busy cmux or herdr pane. A busy tmux pane is skipped.
   try {
     if (await paneInCopyMode(leaderPaneId)) {
       return false;
     }
     const captured = await capturePaneAsync(leaderPaneId);
-    if (paneHasActiveTask(captured)) {
-      if (isCmuxSurfaceTarget(leaderPaneId)) {
-        await cmuxSendSurfaceKey(leaderPaneId, "C-c");
-      } else if (isHerdrPaneId(leaderPaneId)) {
-        await herdrSendKey(leaderPaneId, "ctrl+c");
-      } else {
-        return false;
-      }
-      await new Promise<void>((r) => setTimeout(r, 250));
+    if (
+      paneHasActiveTask(captured) &&
+      !isCmuxSurfaceTarget(leaderPaneId) &&
+      !isHerdrPaneId(leaderPaneId)
+    ) {
+      return false;
     }
   } catch {
     /* best-effort */

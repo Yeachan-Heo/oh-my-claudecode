@@ -1,16 +1,15 @@
 /**
  * The SQLite store of the semantic index, at <omcRoot>/state/semantic-index/index.db. A vector is a Float32 BLOB normalised
- * at write time, so a score is a dot product. better-sqlite3 is loaded when a store opens, not at import, so a missing
- * native binding fails only the semantic index and not the server that imports this module.
+ * at write time, so a score is a dot product. The SQLite engine (better-sqlite3, or node:sqlite as the fallback) is loaded when a
+ * store opens, not at import, so a missing native binding fails only the semantic index and not the server that imports this module.
  */
-import { createRequire } from 'module';
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { formatSwallowedError } from '../../lib/swallowed-error.js';
+import { loadSqliteEngine } from '../../../scripts/lib/sqlite-engine.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { displayText } from './embedder.js';
-const require = createRequire(import.meta.url);
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -90,8 +89,11 @@ export function readAutoBuildError(dbPath) {
 /** Opens the store, creating the file and the schema when they do not exist. The caller closes it. */
 export function openStore(dbPath) {
     mkdirSync(dirname(dbPath), { recursive: true });
-    const Database = require('better-sqlite3');
-    const db = new Database(dbPath);
+    // The semantic index does not use FTS5, so a better-sqlite3 build without it still opens.
+    const { Database: DatabaseConstructor, reason } = loadSqliteEngine({ requireFts5: false });
+    if (!DatabaseConstructor)
+        throw new Error(reason ?? 'no SQLite engine is available');
+    const db = new DatabaseConstructor(dbPath);
     // The busy timeout comes first: the switch to WAL takes a lock that a concurrent open may hold.
     db.pragma('busy_timeout = 5000');
     db.pragma('journal_mode = WAL');

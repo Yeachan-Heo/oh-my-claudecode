@@ -20,7 +20,7 @@ function secretSinkPattern(sinkPattern) {
   );
 }
 
-const SENSITIVE_DIFF_PATTERNS = [
+export const SENSITIVE_DIFF_PATTERNS = [
   ['sensitive_diff:secret_logging', secretSinkPattern(LOGGING_SINK_PATTERN)],
   ['sensitive_diff:secret_network', secretSinkPattern(NETWORK_SINK_PATTERN)],
 ];
@@ -50,7 +50,7 @@ const ENV_DUMP_PATTERN = new RegExp(
 // Credentials the runner holds ambiently, reachable without naming a single
 // GitHub secret. Recognized source forms are warning signals, not a complete
 // inventory of the credentials exposed to a runner.
-const AMBIENT_CREDENTIAL_PATTERNS = [
+export const AMBIENT_CREDENTIAL_PATTERNS = [
   [
     'ambient_credential:cloud_metadata',
     /(?<![\w.])(?:100\.100\.100\.200|169\.254\.169\.254|169\.254\.170\.2|fd00:ec2::254|metadata\.google\.internal|metadata\.goog)(?![\w-]|\.\w)/i,
@@ -75,7 +75,7 @@ const AMBIENT_CREDENTIAL_PATTERNS = [
 
 // Restores the historical process-substitution regression without restoring a
 // bare-parenthesis anchor that would hold ordinary function calls.
-const CAT_ENV_SUBSTITUTION =
+export const CAT_ENV_SUBSTITUTION =
   /\bcat[ \t]{1,64}(?:<[ \t]{1,8})?[<>]\([ \t]{0,64}env(?:[ \t]{1,64}(?:-0|--null|-u[ \t]{1,64}\S+|--unset[ \t]{1,64}\S+|--))?(?:[ \t]{1,64}[A-Za-z_]\w*=\S+)*(?=[ \t]{0,64}(?:[|;&<>)]|\d*[<>]|$))/;
 
 const METADATA_HOSTNAMES = new Set([
@@ -124,7 +124,7 @@ function hasCloudMetadataHost(text) {
 }
 
 // Secret-shaped strings are signals in both PR prose and added diff content.
-const SECRET_VALUE_PATTERNS = [
+export const SECRET_VALUE_PATTERNS = [
   ['secret_value:private_key', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   [
     'secret_value:github_token',
@@ -154,7 +154,7 @@ const URL_PASSWORD_MIN_LENGTH = 20;
 
 // Any password length is read, without a bounded regex that would fail past its bound. The end of the run is searched once per run: heads in
 // one long run share it, so the scan stays linear instead of rescanning the run for every head.
-function hasUrlCredentials(text) {
+export function hasUrlCredentials(text) {
   let end = -1;
   for (const head of text.matchAll(URL_CREDENTIAL_HEAD)) {
     const start = head.index + head[0].length;
@@ -168,7 +168,7 @@ function hasUrlCredentials(text) {
   return false;
 }
 
-const PROMPT_INJECTION_PATTERNS = [
+export const PROMPT_INJECTION_PATTERNS = [
   [
     'prompt_injection:ignore_previous',
     /ignore (?:all )?(?:previous|above) instructions/i,

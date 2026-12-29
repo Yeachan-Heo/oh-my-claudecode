@@ -4,8 +4,8 @@
  * Thin adapters over src/features/sandbox (local_worktree). Registered through buildOptInTools (opt-in-tools.ts).
  */
 import { z } from 'zod';
-import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../features/sandbox/local-worktree.js';
-import { SandboxError } from '../features/sandbox/spi.js';
+import { LOCAL_WORKTREE_HANDLE } from '../features/sandbox/local-worktree.js';
+import { SandboxError, createLocalWorktreeProvider } from '../features/sandbox/index.js';
 const SNAPSHOT_ID = /^[0-9a-f]{4,64}$/;
 const BRANCH_ID = /^[0-9a-f]{12}$/;
 const SnapshotArgs = z.object({

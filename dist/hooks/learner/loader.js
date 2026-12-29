@@ -8,7 +8,7 @@ import { createHash } from 'crypto';
 import { relative, normalize } from 'path';
 import { findSkillFiles } from './finder.js';
 import { parseSkillFile } from './parser.js';
-import { DEBUG_ENABLED, trustProjectSkills } from './constants.js';
+import { DEBUG_ENABLED, projectSkillsDisabledBySecurity, trustProjectSkills } from './constants.js';
 /**
  * Create SHA-256 hash of content.
  */
@@ -20,7 +20,14 @@ function createContentHash(content) {
  * Project skills override user skills with same ID.
  */
 export function loadAllSkills(projectRoot, options) {
-    const candidates = findSkillFiles(projectRoot, options);
+    let scope = options?.scope ?? 'all';
+    if (projectSkillsDisabledBySecurity(projectRoot ?? undefined)) {
+        // Project skills are off: their directories are not scanned, and a project-only request gets nothing.
+        if (scope === 'project')
+            return [];
+        scope = 'user';
+    }
+    const candidates = findSkillFiles(projectRoot, { scope });
     const seenIds = new Map();
     for (const candidate of candidates) {
         try {
@@ -69,7 +76,7 @@ export function loadSkillById(skillId, projectRoot) {
  * Find skills matching keywords in user message.
  */
 export function findMatchingSkills(message, projectRoot, limit = 5) {
-    const skills = loadAllSkills(projectRoot, { scope: trustProjectSkills() ? 'all' : 'user' });
+    const skills = loadAllSkills(projectRoot, { scope: trustProjectSkills(projectRoot ?? undefined) ? 'all' : 'user' });
     const messageLower = message.toLowerCase();
     const scored = skills.map(skill => {
         let score = 0;

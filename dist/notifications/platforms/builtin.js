@@ -12,6 +12,7 @@ import { nostrAdapter } from "./nostr.js";
 import { qqBotAdapter } from "./qqbot.js";
 import { ntfyAdapter } from "./ntfy.js";
 import { raftAdapter } from "./raft.js";
+import { sendConfiguredRelay, startConfiguredRelay } from "./relay.js";
 import { signalAdapter } from "./signal.js";
 import { simplexAdapter } from "./simplex.js";
 import { smsAdapter } from "./sms.js";
@@ -21,10 +22,18 @@ import { teamsAdapter } from "./teams.js";
 import { wecomAdapter } from "./wecom.js";
 import { weixinAdapter } from "./weixin.js";
 import { whatsAppAdapter } from "./whatsapp.js";
+import { whatsAppCloudAdapter } from "./whatsapp-cloud.js";
 import { zaloPersonalAdapter } from "./zalo-personal.js";
 import { zaloBotAdapter } from "./zalo-bot.js";
 import { tlonAdapter } from "./tlon.js";
+/** The relay connector adapter: switch OMC_RELAY=1, settings in adapters.relay (see relay.ts). */
+const relayAdapter = {
+    id: "relay",
+    send: sendConfiguredRelay,
+    startInbound: startConfiguredRelay,
+};
 export const BUILTIN_PLATFORM_ADAPTERS = [
+    relayAdapter,
     ntfyAdapter,
     ircAdapter,
     mattermostAdapter,
@@ -48,6 +57,7 @@ export const BUILTIN_PLATFORM_ADAPTERS = [
     nostrAdapter,
     qqBotAdapter,
     whatsAppAdapter,
+    whatsAppCloudAdapter,
     zaloPersonalAdapter,
     tlonAdapter,
 ];

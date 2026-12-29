@@ -61,7 +61,7 @@ declare const debugInput: z.ZodObject<{
     arguments: z.ZodOptional<z.ZodString>;
     timeout: z.ZodOptional<z.ZodNumber>;
 }, "strip", z.ZodTypeAny, {
-    action: "sessions" | "output" | "pause" | "attach" | "continue" | "modules" | "scopes" | "launch" | "step_over" | "step_in" | "step_out" | "terminate" | "set_breakpoint" | "remove_breakpoint" | "set_instruction_breakpoint" | "remove_instruction_breakpoint" | "data_breakpoint_info" | "set_data_breakpoint" | "remove_data_breakpoint" | "threads" | "stack_trace" | "variables" | "evaluate" | "disassemble" | "read_memory" | "write_memory" | "loaded_sources" | "custom_request";
+    action: "sessions" | "terminate" | "output" | "pause" | "continue" | "attach" | "modules" | "scopes" | "launch" | "step_over" | "step_in" | "step_out" | "set_breakpoint" | "remove_breakpoint" | "set_instruction_breakpoint" | "remove_instruction_breakpoint" | "data_breakpoint_info" | "set_data_breakpoint" | "remove_data_breakpoint" | "threads" | "stack_trace" | "variables" | "evaluate" | "disassemble" | "read_memory" | "write_memory" | "loaded_sources" | "custom_request";
     function?: string | undefined;
     pid?: number | undefined;
     command?: string | undefined;
@@ -71,13 +71,13 @@ declare const debugInput: z.ZodObject<{
     timeout?: number | undefined;
     cwd?: string | undefined;
     data?: string | undefined;
-    port?: number | undefined;
     count?: number | undefined;
     line?: number | undefined;
+    port?: number | undefined;
     arguments?: string | undefined;
     program?: string | undefined;
-    adapter?: string | undefined;
     condition?: string | undefined;
+    adapter?: string | undefined;
     expression?: string | undefined;
     frame_id?: number | undefined;
     scope_id?: number | undefined;
@@ -88,7 +88,7 @@ declare const debugInput: z.ZodObject<{
     start_module?: number | undefined;
     module_count?: number | undefined;
 }, {
-    action: "sessions" | "output" | "pause" | "attach" | "continue" | "modules" | "scopes" | "launch" | "step_over" | "step_in" | "step_out" | "terminate" | "set_breakpoint" | "remove_breakpoint" | "set_instruction_breakpoint" | "remove_instruction_breakpoint" | "data_breakpoint_info" | "set_data_breakpoint" | "remove_data_breakpoint" | "threads" | "stack_trace" | "variables" | "evaluate" | "disassemble" | "read_memory" | "write_memory" | "loaded_sources" | "custom_request";
+    action: "sessions" | "terminate" | "output" | "pause" | "continue" | "attach" | "modules" | "scopes" | "launch" | "step_over" | "step_in" | "step_out" | "set_breakpoint" | "remove_breakpoint" | "set_instruction_breakpoint" | "remove_instruction_breakpoint" | "data_breakpoint_info" | "set_data_breakpoint" | "remove_data_breakpoint" | "threads" | "stack_trace" | "variables" | "evaluate" | "disassemble" | "read_memory" | "write_memory" | "loaded_sources" | "custom_request";
     function?: string | undefined;
     pid?: number | undefined;
     command?: string | undefined;
@@ -98,13 +98,13 @@ declare const debugInput: z.ZodObject<{
     timeout?: number | undefined;
     cwd?: string | undefined;
     data?: string | undefined;
-    port?: number | undefined;
     count?: number | undefined;
     line?: number | undefined;
+    port?: number | undefined;
     arguments?: string | undefined;
     program?: string | undefined;
-    adapter?: string | undefined;
     condition?: string | undefined;
+    adapter?: string | undefined;
     expression?: string | undefined;
     frame_id?: number | undefined;
     scope_id?: number | undefined;

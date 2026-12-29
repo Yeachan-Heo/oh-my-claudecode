@@ -112,7 +112,7 @@ function inIpv6Range(groups, base, prefix) {
     return true;
 }
 /** True for an address outside the public internet, or for a value that is not an IP address at all. */
-function isNonPublicAddress(address) {
+export function isNonPublicAddress(address) {
     const family = isIP(address);
     if (family === 4) {
         const value = ipv4ToNumber(address);
@@ -206,7 +206,7 @@ export function validateUrlForSSRF(urlString) {
  * True when the URL is exactly http://127.0.0.1:<port> or http://localhost:<port> with the
  * given port, no credentials and no cloud metadata path. Nothing else qualifies.
  */
-function isAllowedLoopbackProxyUrl(urlString, port) {
+export function isAllowedLoopbackProxyUrl(urlString, port) {
     if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
         return false;
     }

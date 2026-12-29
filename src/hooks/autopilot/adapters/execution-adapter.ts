@@ -14,6 +14,7 @@ import type {
 } from "../pipeline-types.js";
 import { resolveAutopilotPlanPath } from "../../../config/plan-output.js";
 import { registerTeamCustomProviders } from "../../../config/loader.js";
+import { loadPlanOutputConfig } from "../plan-config.js";
 import { isBuiltinAgentType, isKnownProvider } from "../../../team/providers.js";
 
 export const EXECUTION_COMPLETION_SIGNAL = "PIPELINE_EXECUTION_COMPLETE";
@@ -97,7 +98,8 @@ export const executionAdapter: PipelineStageAdapter = {
   },
 
   getPrompt(context: PipelineContext): string {
-    const planPath = context.planPath || resolveAutopilotPlanPath();
+    const planPath =
+      context.planPath || resolveAutopilotPlanPath(loadPlanOutputConfig(context.directory));
     const isTeam = context.config.execution === "team";
     const configuredAgentTypes = uniqueRequestedAgentTypes(
       context.config.team?.agentTypes,

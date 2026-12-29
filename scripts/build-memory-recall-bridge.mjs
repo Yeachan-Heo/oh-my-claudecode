@@ -8,10 +8,12 @@
  */
 
 import * as esbuild from 'esbuild';
-import { mkdir } from 'fs/promises';
+import { mkdir, rename } from 'fs/promises';
 import { dirname } from 'path';
 
 const outfile = 'dist/hooks/memory-recall-bridge.cjs';
+// Written under its own name first and renamed into place, so a hook that loads the bundle during a rebuild never reads half of it.
+const partial = `${outfile}.${process.pid}.tmp`;
 
 await mkdir(dirname(outfile), { recursive: true });
 
@@ -22,8 +24,9 @@ await esbuild.build({
   platform: 'node',
   target: 'node18',
   format: 'cjs',
-  outfile,
+  outfile: partial,
   banner: { js: "const __importMetaUrl = require('url').pathToFileURL(__filename).href;" },
   define: { 'import.meta.url': '__importMetaUrl' },
 });
+await rename(partial, outfile);
 console.error(`Built ${outfile}`);

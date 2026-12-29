@@ -6,7 +6,7 @@
  */
 import { Command, InvalidArgumentError } from 'commander';
 import chalk from 'chalk';
-import { autoCheckpointLimits, CheckpointError, checkpointIdForTurn, createCheckpoint, diffCheckpoint, isWorktreeDirty, listCheckpoints, pruneCheckpoints, rollbackToCheckpoint, } from '../features/checkpoint/index.js';
+import { autoCheckpointLimits, CheckpointError, checkpointIdForTurn, createCheckpoint, diffCheckpoint, isWorktreeDirty, listCheckpoints, pruneCheckpoints, pruneWorkPoints, rollbackToCheckpoint, } from '../features/checkpoint/index.js';
 function errorMessage(error) {
     if (error instanceof CheckpointError)
         return error.message;
@@ -138,8 +138,8 @@ export function checkpointCommand() {
         .description('Remove automatic checkpoints beyond OMC_AUTO_CHECKPOINT_KEEP or older than OMC_AUTO_CHECKPOINT_DAYS')
         .action(() => {
         try {
-            const { keep, maxAgeMs } = autoCheckpointLimits();
-            const removed = pruneCheckpoints(process.cwd(), { prefix: 'auto ', keep, maxAgeMs, shadowFallback: shadowFallback() });
+            const removed = pruneCheckpoints(process.cwd(), { prefix: 'auto ', ...autoCheckpointLimits(), shadowFallback: shadowFallback() })
+                + pruneWorkPoints(process.cwd(), { shadowFallback: shadowFallback() });
             console.log(`Removed ${removed} automatic checkpoint(s).`);
         }
         catch (error) {

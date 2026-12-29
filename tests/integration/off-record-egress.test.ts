@@ -1,6 +1,7 @@
 /**
  * OMC_OFF_RECORD=1: a session switched with `omc: off-record` sends nothing out. Covers the notify notification,
- * the Jev channel (recordJevShadow, keyword-detector) and the `omc: on-record` switch back.
+ * the Jev channel (recordJevShadow, model-routing in
+ * pre-tool-enforcer) and the `omc: off-record` / `omc: on-record` switch of keyword-detector.
  * Session end, the OpenClaw wake and the HUD summary have their own unit tests. Without the variable the sends are
  * unchanged. Stub HTTP endpoint, no network.
  */
@@ -15,7 +16,7 @@ import { offRecordMarkedSync, offRecordMarkerPath, setOffRecord } from "../../sc
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const SESSION = "s1";
-const TASK_SIZE_PROMPT = "omc: off-record\nuse ralph to fix this in src/app.ts";
+const OFF_RECORD_PROMPT = "omc: off-record\nuse ralph to fix this in src/app.ts";
 const NOTIFY_URL = "https://example.test/webhook";
 // Notifications sent by notify in this process (its webhook goes through the global fetch, replaced in beforeEach).
 const notified: string[] = [];
@@ -127,7 +128,7 @@ describe("off-record egress", () => {
       OMC_JEV_TIMEOUT_MS: "5000",
       TYPESAFE_API_KEY: "test-key-123",
       OMC_JEV_ENDPOINT: `${stub.url}/v1/systemone`,
-      OMC_JEV: "task-size:active",
+      OMC_JEV: "model-routing:active",
       OMC_OFF_RECORD: "1",
       OMC_WEBHOOK: "1",
     };
@@ -145,6 +146,19 @@ describe("off-record egress", () => {
     vi.resetModules();
     const { notify } = await import(pathToFileURL(join(PROJECT_ROOT, "src", "notifications", "index.ts")).href);
     return notify("session-idle", { sessionId, projectPath: cwd, message: "idle" });
+  }
+
+  /** An Agent call of the session: with model-routing active, pre-tool-enforcer asks Jev before it lets the call go. */
+  async function agentCall(sessionId: string) {
+    const input = {
+      tool_name: "Task",
+      toolInput: { model: "haiku", description: "test task", prompt: "build something" },
+      cwd,
+      directory: cwd,
+      session_id: sessionId,
+    };
+    const result = await runScript("pre-tool-enforcer.mjs", input, env, cwd);
+    expect(result.exitCode, result.stderr).toBe(0);
   }
 
   it("notify sends nothing for an off-record session and sends once after on-record", async () => {
@@ -178,9 +192,9 @@ describe("off-record egress", () => {
       const { JEV_POINTS } = await import(${JSON.stringify(pathToFileURL(join(PROJECT_ROOT, "scripts", "lib", "jev-points.mjs")).href)});
       shadow.setJevSessionId(${JSON.stringify(SESSION)});
       const result = shadow.recordJevShadow({
-        point: "task-size",
-        state: { prompt: "use ralph to fix this in src/app.ts", source: "user-prompt-submit" },
-        questions: JEV_POINTS["task-size"].variants.script.questionSets[0],
+        point: "model-routing",
+        state: { tool_name: "Task", subagent_type: "", task: "build something" },
+        questions: JEV_POINTS["model-routing"].variants.script.questionSets[0],
         heuristic: undefined,
         waitForAnswer: true,
       });
@@ -193,12 +207,13 @@ describe("off-record egress", () => {
     expect(existsSync(join(cwd, "jev-logs", "shadow.jsonl"))).toBe(false);
   });
 
-  it("keyword-detector: the off-record prompt sends no Jev request in the same call, and the marker is written", async () => {
-    const off = await runScript("keyword-detector.mjs", { prompt: TASK_SIZE_PROMPT, cwd, session_id: SESSION }, env, cwd);
+  it("an off-record session sends no model-routing request after the prompt that switched it off", async () => {
+    const off = await runScript("keyword-detector.mjs", { prompt: OFF_RECORD_PROMPT, cwd, session_id: SESSION }, env, cwd);
     expect(off.exitCode, off.stderr).toBe(0);
-    expect(stub.requests).toHaveLength(0);
     expect(existsSync(offRecordMarkerPath(SESSION, env) as string)).toBe(true);
     expect(offRecordMarkedSync(SESSION, env)).toBe(true);
+    await agentCall(SESSION);
+    expect(stub.requests).toHaveLength(0);
   });
 
   it("keyword-detector: 'omc: off-record' with OMC_OFF_RECORD unset says that nothing was recorded, and writes no marker", async () => {
@@ -217,19 +232,21 @@ describe("off-record egress", () => {
     expect(offRecordMarkedSync(SESSION, env)).toBe(true);
   });
 
-  it("keyword-detector control: the same prompt without the switch line sends the Jev request", async () => {
-    const plain = await runScript("keyword-detector.mjs", { prompt: "use ralph to fix this in src/app.ts", cwd, session_id: "s2" }, env, cwd);
-    expect(plain.exitCode, plain.stderr).toBe(0);
-    expect(stub.requests.length).toBeGreaterThan(0);
+  it("control: a session that is not switched off sends the model-routing request", async () => {
+    await agentCall("s2");
+    expect(stub.requests).toEqual(["/v1/systemone"]);
   });
 
-  it("omc: on-record removes the marker, and the next notify sends one request", async () => {
-    await runScript("keyword-detector.mjs", { prompt: TASK_SIZE_PROMPT, cwd, session_id: SESSION }, env, cwd);
+  it("omc: on-record removes the marker, and the next model-routing call and notify send again", async () => {
+    await runScript("keyword-detector.mjs", { prompt: OFF_RECORD_PROMPT, cwd, session_id: SESSION }, env, cwd);
+    await agentCall(SESSION);
     expect(stub.requests).toHaveLength(0);
     const on = await runScript("keyword-detector.mjs", { prompt: "omc: on-record\nuse ralph to fix this in src/app.ts", cwd, session_id: SESSION }, env, cwd);
     expect(on.exitCode, on.stderr).toBe(0);
     expect(existsSync(offRecordMarkerPath(SESSION, env) as string)).toBe(false);
     expect(offRecordMarkedSync(SESSION, env)).toBe(false);
+    await agentCall(SESSION);
+    expect(stub.requests).toEqual(["/v1/systemone"]);
     expect(await notifySession(SESSION)).not.toBeNull();
     expect(notified).toEqual([NOTIFY_URL]);
   });

@@ -22,7 +22,7 @@ import { serializeQuestions } from '../../hooks/jev/client.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { holdsPartOfKey } from '../../../scripts/lib/jev-key-check.mjs';
 import { jevEnvironment } from '../../hooks/jev/live-state.js';
-import { displayEndpoint, EMPTY_KEY_TEXT, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments } from './jev-status.js';
+import { apiKeyIsSet, displayEndpoint, EMPTY_KEY_TEXT, endpointNotUsed, ignoredPointNames, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments } from './jev-status.js';
 const PROBE_QUESTIONS = {
     probe: {
         type: 'noul',
@@ -58,7 +58,7 @@ function endpointProblem(endpoint, shown) {
 function keyCheck(config, env) {
     const loopback = isLoopbackJevEndpoint(config.endpoint);
     if (config.endpointProfileReason) {
-        return { id: 'key', status: 'warn', message: `endpoint profile not used: ${endpointProfileText(config.endpointProfileReason)}; no Jev request can be sent` };
+        return { id: 'key', status: 'warn', message: `${endpointNotUsed(config)}: ${endpointProfileText(config.endpointProfileReason)}; no Jev request can be sent` };
     }
     if (config.apiKey === null) {
         if (loopback)
@@ -78,14 +78,15 @@ function keyCheck(config, env) {
     }
     return { id: 'key', status: 'ok', message: 'TYPESAFE_API_KEY is set (value not shown)' };
 }
-function pointsCheck(config, enabled, active) {
+function pointsCheck(config, enabled, active, ignored) {
     if (config.masterOff) {
         return { id: 'points', status: 'warn', message: 'OMC_JEV=off: every point is off' };
     }
+    const ignoredNote = ignored.length > 0 ? `; ignored, unknown points: ${ignored.join(', ')}` : '';
     if (enabled === 0) {
-        return { id: 'points', status: 'warn', message: 'no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing)' };
+        return { id: 'points', status: 'warn', message: `no point is enabled: set OMC_JEV or OMC_JEV_PROFILE (a key alone sends nothing)${ignoredNote}` };
     }
-    return { id: 'points', status: 'ok', message: `${enabled} enabled (${active} active, ${enabled - active} shadow)` };
+    return { id: 'points', status: 'ok', message: `${enabled} enabled (${active} active, ${enabled - active} shadow)${ignoredNote}` };
 }
 /** The error code of a failed request, or a fixed word: never the message, which may name the address. */
 function networkErrorCode(error) {
@@ -281,15 +282,16 @@ async function checksOf(config, env, fetchFn, registry) {
     const problem = endpointProblem(config.endpoint, shownEndpoint);
     const checks = [
         keyCheck(config, env),
-        pointsCheck(config, enabled.length, active.length),
+        pointsCheck(config, enabled.length, active.length, ignoredPointNames(env, config.masterOff)),
         problem === undefined
             ? { id: 'endpoint', status: 'ok', message: shownEndpoint }
             : { id: 'endpoint', status: 'warn', message: problem },
     ];
     const apiKey = config.apiKey;
     const loopback = isLoopbackJevEndpoint(config.endpoint);
+    // The switch withholds a key that is set: the probe is not sent for that reason, not for a missing key.
     const skip = apiKey === null && !loopback
-        ? 'no key'
+        ? config.endpointProfileReason === 'external_llm_disabled' && apiKeyIsSet(env) ? 'external LLM use is disabled' : 'no key'
         : config.masterOff
             ? 'OMC_JEV=off'
             : enabled.length === 0

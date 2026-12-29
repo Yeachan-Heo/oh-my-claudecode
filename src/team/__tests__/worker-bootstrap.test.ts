@@ -393,7 +393,8 @@ describe('worker-bootstrap', () => {
       expect(overlay).toContain('Delegation compliance evidence');
       expect(overlay).toContain('\\"result\\":');
       expect(overlay).toContain('worker protocol forbids nested subagents');
-      expect(overlay).toContain('Subagent spawn evidence:');
+      expect(overlay).not.toContain('Subagent spawn evidence:');
+      expect(overlay).not.toContain('explicitly grants an exception');
       expect(overlay).toContain('Subagent skip reason:');
       expect(overlay).toContain('missing_delegation_compliance_evidence');
       expect(overlay).not.toContain('Read your task file at');

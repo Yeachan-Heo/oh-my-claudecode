@@ -135,7 +135,7 @@ function resolveClaudeModel(
  * so tier input (or absent input) maps to the provider's builtin default. Only
  * an explicit non-tier model ID is passed through.
  */
-function resolveExternalModel(
+export function resolveExternalModel(
   provider: Exclude<TeamRoleProvider, 'claude'>,
   raw: string | undefined,
   cfg: PluginConfig,
@@ -163,6 +163,10 @@ function resolveExternalModel(
   if (provider === 'antigravity') {
     return model(defaults?.antigravityModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.antigravityModel;
   }
+  // No builtin default for these: each CLI picks its model from its own configuration.
+  if (provider === 'opencode') return model(defaults?.opencodeModel) ?? '';
+  // blackbox and openhands take no model option from omc; loader refuses a configured one.
+  if (provider === 'blackbox' || provider === 'openhands') return '';
   return model(defaults?.geminiModel) ?? BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel;
 }
 

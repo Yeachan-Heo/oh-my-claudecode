@@ -139,6 +139,15 @@ function agentTypeGuidance(agentType, reviewerRole = false) {
                 '- Keep commit-sized changes scoped to assigned files only; no broad refactors.',
                 `- CRITICAL: You MUST run \`${claimTaskCommand}\` before starting work and \`${transitionTaskStatusCommand}\` when done. Do not exit without transitioning the task status.`,
             ].join('\n');
+        case 'opencode':
+        case 'blackbox':
+        case 'openhands':
+            return [
+                `### Agent-Type Guidance (${agentType})`,
+                '- Execute task work in small, verifiable increments and report each milestone to leader-fixed.',
+                '- Keep commit-sized changes scoped to assigned files only; no broad refactors.',
+                `- CRITICAL: You MUST run \`${claimTaskCommand}\` before starting work and \`${transitionTaskStatusCommand}\` when done. Do not exit without transitioning the task status.`,
+            ].join('\n');
         case 'claude':
         default:
             return [
@@ -183,6 +192,31 @@ export function generateWorkerOverlay(params) {
     const checkpointTaskCommand = formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\",\\"claim_token\\":\\"<claim_token>\\",\\"task_version\\":<current_task_version>,\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`);
     const teamApiCommand = formatOmcCliInvocation('team api');
     const teamCommand = formatOmcCliInvocation('team');
+    // A read role may not run mkdir or touch, and it changes its protocol files with Edit, which takes a bare absolute path.
+    const readOnlyRole = params.readOnlyRole === true;
+    const firstAction = readOnlyRole
+        ? [
+            'The leader created your ready sentinel and your protocol files (status.json, heartbeat.json, shutdown-ack.json) before your launch. Do NOT create them yourself with shell commands: a read role may not run those. Change the protocol files only with the Edit tool, reading each file first, at these absolute paths:',
+            `- ready sentinel: ${sentinelPath} (it exists already; nothing to write)`,
+            `- status: ${statusPath}`,
+            `- heartbeat: ${heartbeatPath}`,
+            `- shutdown ack: ${shutdownAckPath}`,
+        ].join('\n')
+        : [
+            'Before doing anything else, write your ready sentinel file:',
+            '```bash',
+            `mkdir -p "$(dirname ${quotedSentinelPath})" && touch ${quotedSentinelPath}`,
+            '```',
+        ].join('\n');
+    const readOnlyEdit = (path, what) => `Edit ${path} (read it first, then ${what})`;
+    const statusUpdate = readOnlyRole ? readOnlyEdit(statusPath, 'replace its content') : `Write to ${statusPath}`;
+    const heartbeatUpdate = readOnlyRole ? readOnlyEdit(heartbeatPath, 'replace its content') : `Update ${heartbeatPath}`;
+    const shutdownUpdate = readOnlyRole
+        ? `${readOnlyEdit(shutdownAckPath, 'replace its content')} with your decision`
+        : `Write your decision to: ${shutdownAckPath}`;
+    const blockedLine = readOnlyRole
+        ? '- If blocked, Edit your status file (read it first) to {"state": "blocked", "reason": "..."}'
+        : '- If blocked, write {"state": "blocked", "reason": "..."} to your status file';
     const taskList = sanitizedTasks.length > 0
         ? sanitizedTasks.map(t => `- **Task ${t.id}**: ${t.subject}\n  Description: ${t.description}\n  Status: pending`).join('\n')
         : '- No tasks assigned yet. Check your inbox for assignments.';
@@ -244,10 +278,7 @@ export function generateWorkerOverlay(params) {
 You are a **team worker**, not the team leader. Operate strictly within worker protocol.
 
 ## FIRST ACTION REQUIRED
-Before doing anything else, write your ready sentinel file:
-\`\`\`bash
-mkdir -p "$(dirname ${quotedSentinelPath})" && touch ${quotedSentinelPath}
-\`\`\`
+${firstAction}
 
 ## MANDATORY WORKFLOW — Follow These Steps In Order
 ${mandatoryWorkflow}
@@ -279,8 +310,7 @@ ${cursorReviewer
 - Release claim (rollback): \`${releaseClaimCommand}\`
 - Delegation compliance evidence (required for broad delegated tasks):
   - The completion command MUST include a \`result\` string with summary and verification evidence.
-  - Because worker protocol forbids nested sub-agents, use: \`Subagent skip reason: <why in-session execution was safer/sufficient>\`
-  - Only if the leader explicitly grants an exception to spawn nested help, use: \`Subagent spawn evidence: <count, child task names/thread ids, and integrated findings>\`
+  - Because worker protocol forbids nested sub-agents, include: \`Subagent skip reason: <why in-session execution was safer/sufficient>\`
   - Completion is rejected with \`missing_delegation_compliance_evidence\` when required evidence is absent.
 
 ## Canonical Team State Root
@@ -290,13 +320,13 @@ ${cursorReviewer
 
 ## Communication Protocol
 - **Inbox**: Read ${inboxPath} for new instructions
-- **Status**: Write to ${statusPath}:
+- **Status**: ${statusUpdate}:
   \`\`\`json
   {"state": "idle", "launch_attempt_id": "<exact OMC_WORKER_LAUNCH_ATTEMPT_ID>", "updated_at": "<ISO timestamp>"}
   \`\`\`
   States: "idle" | "working" | "blocked" | "done" | "failed"
   Every startup status MUST include the exact current \`launch_attempt_id\`; evidence without it belongs to another attempt and is ignored.
-- **Heartbeat**: Update ${heartbeatPath} every few minutes:
+- **Heartbeat**: ${heartbeatUpdate} every few minutes:
   \`\`\`json
   {"pid":<pid>,"last_turn_at":"<ISO timestamp>","turn_count":<n>,"alive":true}
   \`\`\`
@@ -313,7 +343,7 @@ Send messages via CLI API:
 When you see a shutdown request in your inbox:
 For forced shutdown, follow the inbox instructions instead of the normal decision flow below: a rejection does not veto termination; do not resume task work.
 For normal shutdown requests only:
-1. Write your decision to: ${shutdownAckPath}
+1. ${shutdownUpdate}
 2. Format:
    - Accept: {"status":"accept","reason":"ok","updated_at":"<iso>"}
    - Reject: {"status":"reject","reason":"still working","updated_at":"<iso>"}
@@ -327,7 +357,7 @@ For normal shutdown requests only:
 - Do NOT create tmux panes/sessions (\`tmux split-window\`, \`tmux new-session\`, etc.).
 - Do NOT run team spawning/orchestration commands (for example: \`${teamCommand} ...\`, \`omx team ...\`, \`$team\`, \`$autopilot\`, \`$ralph\`).
 - Worker-allowed control surface is only: \`${teamApiCommand} ... --json\` (and equivalent \`omx team api ... --json\` where configured).
-- If blocked, write {"state": "blocked", "reason": "..."} to your status file
+${blockedLine}
 
 ${agentTypeGuidance(agentType, reviewerRole)}
 
@@ -387,9 +417,36 @@ export async function ensureWorkerStateDir(teamName, workerName, cwd) {
  */
 export async function writeWorkerOverlay(params) {
     const { teamName, workerName, cwd } = params;
-    const overlay = generateWorkerOverlay(params);
-    const overlayPath = join(teamStateRoot(cwd, sanitizeName(teamName)), 'workers', sanitizeName(workerName), 'AGENTS.md');
+    const root = teamStateRoot(cwd, sanitizeName(teamName));
+    const overlayPath = join(root, 'workers', sanitizeName(workerName), 'AGENTS.md');
+    if (params.readOnlyRole)
+        await ensureReadOnlyWorkerFiles(teamName, workerName, cwd);
+    // A read role names the team state root by its absolute path: Edit does not expand $OMC_TEAM_STATE_ROOT.
+    const overlay = generateWorkerOverlay(params.readOnlyRole ? { ...params, instructionStateRoot: root } : params);
     await mkdir(dirname(overlayPath), { recursive: true });
     await writeFile(overlayPath, overlay, 'utf-8');
     return overlayPath;
+}
+/**
+ * Creates the protocol files of a read-role worker before its launch: the ready sentinel, and the files it changes with Edit
+ * (status, heartbeat, shutdown ack). An existing file keeps its content. Each placeholder reads as no state: the heartbeat {}
+ * has no last_turn_at, so teamReadWorkerHeartbeat and the nudge hook take it as a missing file; the status is the unknown state;
+ * an ack that is neither accept nor reject reads as no ack (readShutdownAck).
+ */
+export async function ensureReadOnlyWorkerFiles(teamName, workerName, cwd) {
+    const workerDir = join(teamStateRoot(cwd, sanitizeName(teamName)), 'workers', sanitizeName(workerName));
+    await mkdir(workerDir, { recursive: true });
+    await createIfAbsent(join(workerDir, '.ready'), '');
+    await createIfAbsent(join(workerDir, 'status.json'), '{"state":"unknown","updated_at":""}\n');
+    await createIfAbsent(join(workerDir, 'heartbeat.json'), '{}\n');
+    await createIfAbsent(join(workerDir, 'shutdown-ack.json'), '{"status":"pending","updated_at":""}\n');
+}
+async function createIfAbsent(path, content) {
+    try {
+        await writeFile(path, content, { encoding: 'utf-8', flag: 'wx' });
+    }
+    catch (error) {
+        if (error.code !== 'EEXIST')
+            throw error;
+    }
 }

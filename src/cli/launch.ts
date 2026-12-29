@@ -68,6 +68,8 @@ import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
 import { loadConfig } from '../config/loader.js';
 import { listModelProfileNames } from '../config/model-profiles.js';
+import { resolveHeadroomLaunch } from './commands/headroom.js';
+import { takeLoadedSwitches, withLoadedSwitches } from './settings-env.js';
 
 // Flag mapping
 const MADMAX_FLAG = '--madmax';
@@ -80,6 +82,7 @@ const DISCORD_FLAG = '--discord';
 const SLACK_FLAG = '--slack';
 const WEBHOOK_FLAG = '--webhook';
 const MODEL_PROFILE_FLAG = '--model-profile';
+const HEADROOM_FLAG = '--headroom';
 const OMC_RUNTIME_DIRNAME = '.omc-launch';
 
 function hasOmcMarkers(path: string): boolean {
@@ -591,7 +594,7 @@ function reconcileRuntimeCredentials(
     Object.assign(mergedBaseCredentials, runtimeCandidate.fields);
   }
 
-  atomicWriteJsonSync(baseInspection.writePath ?? baseCredentialsPath, mergedBaseCredentials);
+  atomicWriteJsonSync(baseInspection.writePath ?? baseCredentialsPath, mergedBaseCredentials, undefined, undefined, true);
 }
 
 function lstatOrNull(path: string): Stats | null {
@@ -1083,6 +1086,16 @@ export function extractNotifyFlag(args: string[]): {
 }
 
 /**
+ * Extract the OMC-specific --headroom flag from launch args (presence-based, like --madmax).
+ * It routes the session through the local Headroom proxy (resolveHeadroomLaunch); the flag
+ * must be stripped before passing args to Claude CLI.
+ */
+export function extractHeadroomFlag(args: string[]): { headroomEnabled: boolean; remainingArgs: string[] } {
+  const remainingArgs = args.filter((arg) => arg !== HEADROOM_FLAG);
+  return { headroomEnabled: remainingArgs.length !== args.length, remainingArgs };
+}
+
+/**
  * Extract the OMC-specific --openclaw flag from launch args.
  * Purely presence-based (like --madmax/--yolo):
  *   --openclaw        -> enable OpenClaw (OMC_OPENCLAW=1)
@@ -1176,6 +1189,7 @@ export function extractDiscordFlag(args: string[]): { discordEnabled: boolean | 
  * Selects the omc profile directory for this launch and is stripped before Claude CLI.
  * Throws when the flag has no value. Stops at the `--` terminator: it and every argument after it
  * pass through unchanged, so task text after `--` is never read as an OMC option.
+ * @deprecated The --profile flag is deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function extractProfileFlag(args: string[]): { profileName: string | undefined; remainingArgs: string[] } {
   let profileName: string | undefined = undefined;
@@ -2134,6 +2148,9 @@ export function parsePluginDirArg(args: string[]): string | null {
 }
 
 export async function launchCommand(args: string[]): Promise<void> {
+  // Switches from the user's settings.json are used by this launch only; the session gets them from Claude Code.
+  const loaded = takeLoadedSwitches();
+
   // Capture --plugin-dir <path> so the HUD wrapper (and any other env-aware
   // child of Claude Code) can resolve the active plugin root via OMC_PLUGIN_ROOT.
   // Non-consuming: the flag still flows through to Claude Code untouched.
@@ -2198,6 +2215,9 @@ export async function launchCommand(args: string[]): Promise<void> {
     console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
     process.exit(1);
   }
+  // Extract OMC-specific --headroom flag: the session goes through the local Headroom proxy.
+  // Nothing is written to settings.json; the variables reach tmux panes via TMUX_ENV_FORWARD.
+  const { headroomEnabled, remainingArgs: argsAfterHeadroom } = extractHeadroomFlag(profileFlag.remainingArgs);
 
   const cwd = process.cwd();
 
@@ -2221,6 +2241,17 @@ export async function launchCommand(args: string[]): Promise<void> {
     console.error(`[omc] Error: ${err instanceof Error ? err.message : err}`);
     process.exit(1);
   }
+  // Without a profile folder (no --profile and no sticky profile from `omc profile use`) the switches of the default settings.json apply to the gate. A launch with a profile folder reads no switches from it: the gate takes its switches only from the process environment, but its route check still reads the default settings.json.
+  if (headroomEnabled) {
+    const headroom = await resolveHeadroomLaunch(profileDir === undefined ? withLoadedSwitches(loaded, process.env) : process.env);
+    if (!headroom.ok) {
+      console.error(`[omc] ${headroom.message}`);
+      process.exit(1);
+    }
+    Object.assign(process.env, headroom.env);
+    console.error(`[omc] ${headroom.notice}`);
+  }
+
   const launchConfigDir = prepareOmcLaunchConfigDir(profileDir);
   if (isDefaultClaudeConfigDirPath(launchConfigDir)) {
     delete process.env.CLAUDE_CONFIG_DIR;
@@ -2229,7 +2260,7 @@ export async function launchCommand(args: string[]): Promise<void> {
   }
 
   // --model-profile selects the profile for this launch; its main model fills --model
-  const { modelProfile, missingName, remainingArgs: argsAfterProfile } = extractModelProfileFlag(profileFlag.remainingArgs);
+  const { modelProfile, missingName, remainingArgs: argsAfterProfile } = extractModelProfileFlag(argsAfterHeadroom);
   if (missingName) {
     console.error('[omc] Error: --model-profile requires a profile name.');
     process.exit(1);

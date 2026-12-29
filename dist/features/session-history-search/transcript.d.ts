@@ -42,7 +42,9 @@ export interface LoadedTranscript {
     entries: TranscriptEntry[];
     skipped: number;
 }
-export declare function loadTranscript(ref: SessionTranscriptRef, subagents: boolean): Promise<LoadedTranscript>;
+export declare function loadTranscript(ref: SessionTranscriptRef, subagents: boolean, { withHooks }?: {
+    withHooks?: boolean;
+}): Promise<LoadedTranscript>;
 export declare function isMainRecord(record: TranscriptRecord): boolean;
 export declare function groupRecords(entries: TranscriptEntry[]): TranscriptRecord[];
 export declare function dropRepeatedRows(records: TranscriptRecord[]): TranscriptRecord[];

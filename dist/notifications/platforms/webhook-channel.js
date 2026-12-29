@@ -53,16 +53,25 @@ function readBody(request) {
         request.on("error", reject);
     });
 }
-function respond(response, status) {
+function respond(response, status, body = "") {
     response.writeHead(status, { "Content-Type": "text/plain" });
-    response.end();
+    response.end(body);
 }
 async function handle(request, response, options, seen) {
     const { route, allowed, onMessage, log } = options;
-    if (new URL(request.url ?? "/", "http://localhost").pathname !== route.path)
+    const url = new URL(request.url ?? "/", "http://localhost");
+    if (request.method === "GET" && route.health === true && url.pathname === "/health")
+        return respond(response, 200, "ok");
+    if (url.pathname !== route.path)
         return respond(response, 404);
+    if (request.method === "GET" && route.challenge) {
+        const answer = route.challenge(url.searchParams);
+        return respond(response, answer.status, answer.body);
+    }
     if (request.method !== "POST")
         return respond(response, 405);
+    if (route.ready && !route.ready())
+        return respond(response, 503);
     const body = await readBody(request);
     if (body === undefined)
         return respond(response, 413);
@@ -90,7 +99,7 @@ async function handle(request, response, options, seen) {
             onMessage(message);
         }
         catch (error) {
-            log(`ERROR: ${route.path} message could not be stored: ${String(error)}`);
+            log(`ERROR: ${route.path} message could not be handled: ${String(error)}`);
             return respond(response, 500);
         }
         seen.markSeen(key, now);

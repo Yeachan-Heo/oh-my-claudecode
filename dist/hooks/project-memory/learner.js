@@ -80,8 +80,10 @@ export async function learnFromToolOutput(toolName, toolInput, toolOutput, proje
                 return;
             }
             try {
-                // Extract environment hints from output
-                const hints = extractEnvironmentHints(privateTags ? stripPrivate(toolOutput) : toolOutput);
+                // A result that holds a private block is not learned from, with or without OMC_PRIVATE_TAGS: the block marks text
+                // that must stay out of the memory, so the whole result is skipped rather than cut.
+                const text = toolOutputText(toolOutput);
+                const hints = hasPrivate(text) ? [] : extractEnvironmentHints(text);
                 if (hints.length > 0) {
                     memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
                     for (const hint of hints) {
@@ -92,10 +94,7 @@ export async function learnFromToolOutput(toolName, toolInput, toolOutput, proje
                             updated = true;
                         }
                     }
-                    // Limit custom notes to 20 entries
-                    if (memory.customNotes.length > 20) {
-                        memory.customNotes = memory.customNotes.slice(-20);
-                    }
+                    memory.customNotes = keepRecentCustomNotes(memory.customNotes);
                 }
                 // Save if updated
                 if (updated) {
@@ -110,13 +109,40 @@ export async function learnFromToolOutput(toolName, toolInput, toolOutput, proje
     });
 }
 /**
+ * The text of a tool result: a string as it is, a Bash result object ({ stdout, stderr }) as its two text fields joined by a
+ * line break. Any other shape has no text.
+ */
+function toolOutputText(output) {
+    if (typeof output === 'string')
+        return output;
+    if (output === null || typeof output !== 'object')
+        return '';
+    const { stdout, stderr } = output;
+    return [stdout, stderr].filter((part) => typeof part === 'string').join('\n');
+}
+const CUSTOM_NOTE_LIMIT = 20;
+/**
+ * Keeps the newest custom notes up to the limit. Learned notes go first, so a manual
+ * note is dropped only when no learned note is left to drop.
+ */
+function keepRecentCustomNotes(notes) {
+    let excess = notes.length - CUSTOM_NOTE_LIMIT;
+    if (excess <= 0)
+        return notes;
+    const kept = notes.filter((note) => {
+        if (excess > 0 && note.source === 'learned') {
+            excess -= 1;
+            return false;
+        }
+        return true;
+    });
+    return kept.slice(-CUSTOM_NOTE_LIMIT);
+}
+/**
  * Extract environment hints from tool output
  * Returns custom notes to add to project memory
  */
 function extractEnvironmentHints(output) {
-    if (typeof output !== 'string') {
-        return [];
-    }
     const hints = [];
     const timestamp = Date.now();
     // Detect Node.js version
@@ -196,10 +222,7 @@ export async function addCustomNote(projectRoot, category, content) {
                     category,
                     content,
                 });
-                // Limit to 20 entries
-                if (memory.customNotes.length > 20) {
-                    memory.customNotes = memory.customNotes.slice(-20);
-                }
+                memory.customNotes = keepRecentCustomNotes(memory.customNotes);
                 await saveProjectMemory(projectRoot, memory);
             }
             catch (error) {

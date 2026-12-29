@@ -29,6 +29,16 @@ const section = (text: string, tag: string): string => {
   return text.slice(start, end + close.length);
 };
 
+describe("cancel: autoresearch cron job is removed separately", () => {
+  const cancel = read("skills/cancel/SKILL.md");
+
+  it("says cancel leaves the mission's cron job in place", () => {
+    expect(cancel).toContain("A cron job that reruns the mission");
+    expect(cancel).toContain("is not removed by cancel: remove that job separately");
+    expect(cancel).toContain("Its cron job, if one was set up, is not touched: remove it separately.");
+  });
+});
+
 describe("autoresearch: flagged iterations and best result", () => {
   const skill = read("skills/autoresearch/SKILL.md");
 

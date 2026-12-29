@@ -28,8 +28,6 @@ function tsQuestionSet(point: string, set = 0): JevQuestions {
   return questions as unknown as JevQuestions;
 }
 
-const SKILL_TRIGGER_TS_QUESTIONS: JevQuestions = tsQuestionSet('skill-trigger');
-
 /** Point "intent" (ticket 02): Noul over Intent-intake requests. */
 const INTENT_QUESTIONS: JevQuestions = tsQuestionSet('intent');
 
@@ -58,12 +56,6 @@ const MODEL_ROUTING_QUESTIONS: JevQuestions = tsQuestionSet('model-routing');
  */
 const STALENESS_QUESTIONS: JevQuestions = tsQuestionSet('context-pruning');
 
-/** Point "ralph-verdict" (ticket 08): Noul over the completion claim. */
-const VERDICT_QUESTIONS: JevQuestions = tsQuestionSet('ralph-verdict');
-
-/** Point "task-size" (ticket 09): Choice over small/medium/large. */
-const TASK_SIZE_QUESTIONS: JevQuestions = tsQuestionSet('task-size');
-
 /**
  * Advisory points (ticket 12) — off/shadow only. Answers are context-only
  * and never gate behavior.
@@ -71,9 +63,6 @@ const TASK_SIZE_QUESTIONS: JevQuestions = tsQuestionSet('task-size');
 
 /** Point "learner-extraction" (ticket 12): Noul over one assistant message. */
 const LEARNER_EXTRACTION_QUESTIONS: JevQuestions = tsQuestionSet('learner-extraction');
-
-/** Point "slop-warning" (ticket 12): Noul over one tool input. */
-const SLOP_WARNING_QUESTIONS: JevQuestions = tsQuestionSet('slop-warning');
 
 /** Point "simplifier-trigger" (ticket 12): Noul over one change. */
 const SIMPLIFIER_TRIGGER_QUESTIONS: JevQuestions = tsQuestionSet('simplifier-trigger');
@@ -112,17 +101,13 @@ export const JUDGMENT_POINTS: Readonly<Record<JudgmentPointName, JudgmentPointDe
     questions: [NOUL_QUESTIONS, SCORE_QUESTIONS],
     blocking: true,
   }),
-  'skill-trigger': defineJudgmentPoint({ name: 'skill-trigger', questions: SKILL_TRIGGER_TS_QUESTIONS, blocking: false }),
   'model-routing': defineJudgmentPoint({ name: 'model-routing', questions: MODEL_ROUTING_QUESTIONS, blocking: false }),
   'context-pruning': defineJudgmentPoint({ name: 'context-pruning', questions: STALENESS_QUESTIONS, blocking: false }),
-  'ralph-verdict': defineJudgmentPoint({ name: 'ralph-verdict', questions: VERDICT_QUESTIONS, blocking: true }),
-  'task-size': defineJudgmentPoint({ name: 'task-size', questions: TASK_SIZE_QUESTIONS, blocking: false }),
   'learner-extraction': defineJudgmentPoint({
     name: 'learner-extraction',
     questions: LEARNER_EXTRACTION_QUESTIONS,
     blocking: false,
   }),
-  'slop-warning': defineJudgmentPoint({ name: 'slop-warning', questions: SLOP_WARNING_QUESTIONS, blocking: false }),
   'simplifier-trigger': defineJudgmentPoint({
     name: 'simplifier-trigger',
     questions: SIMPLIFIER_TRIGGER_QUESTIONS,

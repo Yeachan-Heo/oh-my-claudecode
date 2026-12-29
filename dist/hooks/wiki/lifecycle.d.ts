@@ -16,9 +16,9 @@ import { type WikiCategory } from './types.js';
 /** Directory of request receipts under the wiki directory; claim writes share it. */
 export declare const RECEIPTS_DIR = ".receipts";
 /** Most pages one supersede operation may replace. */
+export declare const MAX_SUPERSEDED_PAGES = 25;
 /** The frontmatter fields that hold the lifecycle state of a page. */
 export declare const STATE_KEYS: readonly ["lifecycle", "superseded_by", "supersedes", "valid_from", "valid_until", "lifecycle_at", "lifecycle_reason"];
-export declare const MAX_SUPERSEDED_PAGES = 25;
 /** The shape of a request id; a receipt is stored under it. */
 export declare const REQUEST_ID_PATTERN: RegExp;
 export type WikiLifecycleInput = {

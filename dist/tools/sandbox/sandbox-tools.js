@@ -10,8 +10,10 @@ import { ftsStoreUnavailableReason, replaceSource, search } from '../../../scrip
 import { loadSecretLiterals, maskStoredSecretsIn } from '../../../scripts/lib/secret-literals.mjs';
 import { UNMASKABLE_REFUSAL, withOutputIndex } from '../output-tools.js';
 import { capToolText } from '../tool-output.js';
+import { toolProjectRoot } from '../../lib/worktree-paths.js';
+import { resolveStoredSource, storedSourceEnabled, withSourceFile } from '../stored-source.js';
 import { RUN_TIMEOUT_MS, runProgram } from './runner.js';
-import { storeAddTool } from './store-add.js';
+import { createStoreAddTool } from './store-add.js';
 /** The longest reply of sandbox_run, in bytes (the same bound as output_fetch). A run whose output and exit status fit in it comes back whole. */
 const REPLY_MAX_BYTES = 3000;
 /** The longest reply of sandbox_batch, in bytes. */
@@ -35,6 +37,10 @@ const sandboxRunSchema = {
     language: z.enum(['python', 'node', 'bash']).describe('python, node or bash'),
     code: z.string().min(1).max(CODE_MAX).describe('The program; 30 s limit'),
     intent: z.string().min(1).max(200).optional().describe('Text whose best chunks a large output shows'),
+    // Advertised only with OMC_STORED_SOURCE=1 when the server starts: the program reads the named result from the file OMC_SOURCE.
+    ...(storedSourceEnabled()
+        ? { source: z.string().min(1).max(300).optional().describe('Saved result the program reads from the file OMC_SOURCE: sha:<sha> (a sandbox run or tool output), doc:<label> (store_add) or agent:<id> (a subagent report)') }
+        : {}),
 };
 const sandboxBatchSchema = {
     commands: z.array(z.string().min(1).max(2000)).min(1).max(BATCH_COMMANDS_MAX).describe('Bash commands, run in order'),
@@ -150,11 +156,24 @@ function headAndTail(text) {
 }
 // A run is keyed by the sha256 of its text: the same output kept twice is one source, dated by its last run, so a search finds one copy of it.
 const runSourceKey = (text) => `run:${createHash('sha256').update(text).digest('hex')}`;
+// Runs the program with the text of a stored source in the file OMC_SOURCE names. A source that cannot be read stops the run before it starts.
+async function runWithStoredSource(language, code, source, workingDirectory) {
+    const stored = resolveStoredSource(source, toolProjectRoot(workingDirectory));
+    if ('error' in stored)
+        throw new Error(stored.error);
+    return withSourceFile(stored.text, (path) => runProgram(language, code, workingDirectory, { OMC_SOURCE: path }));
+}
 /** Runs one program and answers with its output: whole when it is short, else its best chunks and the sha of the stored output. */
-async function runAndAnswer(language, code, intent) {
+async function runAndAnswer(language, code, intent, workingDirectory, source) {
+    // Checked before the program runs, as runBatch does: a store that cannot be read leaves the output unmaskable, so the program does not run.
+    const secrets = loadSecretLiterals();
+    if (secrets.notice !== '')
+        return reply(`sandbox_run: ${UNMASKABLE_REFUSAL}`, true);
     let result;
     try {
-        result = await runProgram(language, code);
+        result = source === undefined
+            ? await runProgram(language, code, workingDirectory)
+            : await runWithStoredSource(language, code, source, workingDirectory);
     }
     catch (error) {
         return reply(`sandbox_run: ${errorText(error)}`, true);
@@ -162,16 +181,11 @@ async function runAndAnswer(language, code, intent) {
     if (result.timedOut)
         return reply(`sandbox_run: timed out after ${RUN_TIMEOUT_MS / 1000} s`, true);
     const status = result.exitCode === 0 ? '' : `[exit ${result.exitCode ?? 'signal'}]`;
-    const text = fullText(result);
-    const whole = status === '' ? text : `${text}\n${status}`;
+    // The stored secret literals are masked in the output before it is answered, kept or hashed, short or large.
+    const kept = maskStoredSecretsIn(fullText(result), secrets.literals);
+    const whole = status === '' ? kept : `${kept}\n${status}`;
     if (bytes(whole) <= REPLY_MAX_BYTES && !result.cut)
         return reply(whole);
-    // The stored secret literals are masked in the output before it is kept, answered or hashed. A store that cannot be read leaves
-    // the output neither kept nor answered: it cannot be masked.
-    const secrets = loadSecretLiterals();
-    if (secrets.notice !== '')
-        return reply(`sandbox_run: ${UNMASKABLE_REFUSAL}`, true);
-    const kept = maskStoredSecretsIn(text, secrets.literals);
     // The run has already happened: with the index off, its output is answered as head and tail, without a sha, not lost.
     if (ftsStoreUnavailableReason() !== null) {
         return reply(`[sandbox_run ${language} bytes=${bytes(kept)}${result.cut ? ' cut at 4 MB' : ''}${status === '' ? '' : ` ${status}`} no sha: the output index is off]\n${headAndTail(kept)}`);
@@ -184,9 +198,9 @@ async function runAndAnswer(language, code, intent) {
         const budget = REPLY_MAX_BYTES - bytes(header) - 1;
         const chunks = intent === undefined ? null : bestChunks(store, intent, stored.sha, budget);
         return reply(`${header}\n${chunks ?? headAndTail(kept)}`);
-    });
+    }, workingDirectory);
 }
-const sandboxRunTool = {
+const sandboxRunTool = (workingDirectory) => ({
     name: 'sandbox_run',
     description: 'Run python, node or bash code in the project (30 s limit). Output over 3 000 bytes is kept in the output index: the reply shows its best chunks for intent (else head and tail) and its sha (read more with output_fetch).',
     schema: sandboxRunSchema,
@@ -196,11 +210,17 @@ const sandboxRunTool = {
         if (!parsed.success) {
             return reply(`sandbox_run: ${parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ')}`, true);
         }
-        return runAndAnswer(parsed.data.language, parsed.data.code, parsed.data.intent);
+        // A source argument reaches the schema only with OMC_STORED_SOURCE=1 at start; without it the argument is refused, not dropped.
+        const rawSource = typeof args === 'object' && args !== null ? args.source : undefined;
+        if (rawSource !== undefined && parsed.data.source === undefined) {
+            return reply('sandbox_run: source needs OMC_STORED_SOURCE=1 in the environment the server starts with.', true);
+        }
+        const source = typeof parsed.data.source === 'string' ? parsed.data.source : undefined;
+        return runAndAnswer(parsed.data.language, parsed.data.code, parsed.data.intent, workingDirectory, source);
     },
-};
+});
 // The outputs of a batch run in order, then the hits of each query among them. The index is written once all commands ended.
-async function runBatch(commands, queries) {
+async function runBatch(commands, queries, workingDirectory) {
     const unavailable = ftsStoreUnavailableReason();
     if (unavailable !== null)
         return reply(`sandbox_batch: ${unavailable}`, true);
@@ -211,7 +231,7 @@ async function runBatch(commands, queries) {
     const runs = [];
     for (const command of commands) {
         try {
-            runs.push(await runProgram('bash', command));
+            runs.push(await runProgram('bash', command, workingDirectory));
         }
         catch (error) {
             return reply(`sandbox_batch: ${errorText(error)}`, true);
@@ -241,9 +261,9 @@ async function runBatch(commands, queries) {
                 lines.push(`sha=${hit.sha} ${excerpt(hit.text, termsOf(query), QUERY_HIT_BYTES)}`);
         }
         return reply(lines.join('\n'), false, BATCH_REPLY_MAX_BYTES);
-    });
+    }, workingDirectory);
 }
-const sandboxBatchTool = {
+const sandboxBatchTool = (workingDirectory) => ({
     name: 'sandbox_batch',
     description: 'Run up to 10 bash commands in the project, in order (30 s each). Each output goes to the output index; the reply gives each exit code and sha with its head, then the hits of up to 5 queries among these outputs.',
     schema: sandboxBatchSchema,
@@ -253,8 +273,12 @@ const sandboxBatchTool = {
         if (!parsed.success) {
             return reply(`sandbox_batch: ${parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ')}`, true);
         }
-        return runBatch(parsed.data.commands, parsed.data.queries ?? []);
+        return runBatch(parsed.data.commands, parsed.data.queries ?? [], workingDirectory);
     },
-};
+});
+/** The sandbox-run tools bound to a project: the session's working directory, or the host's project when none is given. */
+export function createSandboxTools(workingDirectory) {
+    return [sandboxRunTool(workingDirectory), sandboxBatchTool(workingDirectory), createStoreAddTool(workingDirectory)];
+}
 /** The sandbox-run tools, registered only with OMC_ENABLE_TOOLS=sandbox-run. */
-export const sandboxTools = [sandboxRunTool, sandboxBatchTool, storeAddTool];
+export const sandboxTools = createSandboxTools();

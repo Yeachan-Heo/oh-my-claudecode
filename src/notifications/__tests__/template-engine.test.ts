@@ -7,6 +7,7 @@
  * - {{#if}}...{{/if}} conditionals
  * - Computed variables (duration, time, modesDisplay, etc.)
  * - Template validation
+ * - JSON body template rendering
  */
 
 import { describe, it, expect } from "vitest";
@@ -14,6 +15,7 @@ import {
   interpolateTemplate,
   validateTemplate,
   computeTemplateVariables,
+  renderBodyTemplate,
 } from "../template-engine.js";
 import type { NotificationPayload } from "../types.js";
 
@@ -365,4 +367,57 @@ describe("unknown inherited template variable names", () => {
       expect(interpolateTemplate(`{{#if ${name}}}unexpected{{/if}}{{projectName}}`, payload)).toBe('known-project');
     },
   );
+});
+
+describe("renderBodyTemplate", () => {
+  const projectName = 'a "b"\nc\\d';
+  const payload = makePayload({ projectName, agentsSpawned: 3 });
+
+  it("fills string values and keeps keys, numbers, booleans and array layout", () => {
+    const template = {
+      text: "{{projectName}}: {{agentsSpawned}}",
+      chat_id: 42,
+      on: true,
+      list: [{ t: "{{projectName}}" }],
+    };
+    const before = JSON.stringify(template);
+    const result = renderBodyTemplate(template, payload);
+    expect(result).toEqual({
+      text: `${projectName}: 3`,
+      chat_id: 42,
+      on: true,
+      list: [{ t: projectName }],
+    });
+    expect(JSON.parse(JSON.stringify(result))).toEqual(result);
+    expect(JSON.stringify(template)).toBe(before);
+  });
+
+  it("replaces an unknown variable with empty text", () => {
+    expect(renderBodyTemplate({ a: "{{nieznana}}" }, payload)).toEqual({ a: "" });
+  });
+
+  it("hides a conditional whose variable is missing", () => {
+    expect(renderBodyTemplate({ a: "{{#if reason}}R: {{reason}}{{/if}}" }, payload)).toEqual({ a: "" });
+  });
+
+  it("does not fill a variable value a second time", () => {
+    const result = renderBodyTemplate(
+      { a: "{{projectName}}" },
+      makePayload({ projectName: "{{sessionId}}", sessionId: "s1" }),
+    );
+    expect(result).toEqual({ a: "{{sessionId}}" });
+  });
+
+  it("leaves keys unchanged even when they look like variables", () => {
+    expect(renderBodyTemplate({ "{{event}}": "x" }, payload)).toEqual({ "{{event}}": "x" });
+  });
+
+  it("passes each variable value through mapValue", () => {
+    const result = renderBodyTemplate(
+      { a: "stały {{projectName}}" },
+      makePayload({ projectName: "p" }),
+      (text) => text.toUpperCase(),
+    );
+    expect(result).toEqual({ a: "stały P" });
+  });
 });

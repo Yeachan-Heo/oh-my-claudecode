@@ -4,8 +4,9 @@
  * state root. Every message has a cursor (1, 2, ...), so a reader gets only the messages after the cursor it holds.
  * The functions take the directory, so the daemon and the tools share one layout and tests use a temporary one.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
+import { lockPathFor, withFileLockSync } from "../lib/file-lock.js";
 import { getGlobalOmcStateRoot } from "../utils/paths.js";
 const ROOM_PLATFORMS = ["telegram", "discord-bot", "slack-bot"];
 const CHAT_ID = /^[A-Za-z0-9_-]+$/;
@@ -94,20 +95,29 @@ function readRoomFile(file) {
     });
 }
 /**
- * Append one message to a room and keep the newest `historyLimit`. The file is rewritten through a temporary file,
- * so a reader never sees a half-written line, and it is created with mode 0600.
+ * Append one message to a room and keep the newest `historyLimit`. The read and the rewrite run under the room's file
+ * lock, so two processes cannot take the same cursor. The file is rewritten through a temporary file, so a reader never
+ * sees a half-written line, and it is created with mode 0600. The temporary file is removed when the write fails.
  */
 export function appendRoomEvent(dir, room, historyLimit, input) {
     const file = roomPath(dir, room);
-    const events = readRoomFile(file);
-    const cursor = (events[events.length - 1]?.cursor ?? 0) + 1;
-    const event = { cursor, ...input, at: new Date().toISOString() };
-    const kept = [...events, event].slice(-historyLimit);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const temporary = `${file}.${process.pid}.tmp`;
-    writeFileSync(temporary, kept.map((item) => `${JSON.stringify(item)}\n`).join(""), { mode: 0o600 });
-    renameSync(temporary, file);
-    return event;
+    return withFileLockSync(lockPathFor(file), () => {
+        const events = readRoomFile(file);
+        const cursor = (events[events.length - 1]?.cursor ?? 0) + 1;
+        const event = { cursor, ...input, at: new Date().toISOString() };
+        const kept = [...events, event].slice(-historyLimit);
+        const temporary = `${file}.${process.pid}.tmp`;
+        try {
+            writeFileSync(temporary, kept.map((item) => `${JSON.stringify(item)}\n`).join(""), { mode: 0o600 });
+            renameSync(temporary, file);
+        }
+        catch (error) {
+            rmSync(temporary, { force: true });
+            throw error;
+        }
+        return event;
+    }, { timeoutMs: 5_000, staleLockMs: 1_000 });
 }
 /**
  * The events of a room after `sinceCursor`, oldest first, and the cursor of the newest kept event (`sinceCursor` when

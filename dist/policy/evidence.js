@@ -112,7 +112,7 @@ export function collectEvidence(options = {}) {
     addServers('claude-json.user', claudeJsonPath, serversOf(claudeJson));
     const managedMcpPath = join(managedRoot, 'managed-mcp.json');
     addServers('managed-mcp', managedMcpPath, serversOf(readJsonObject(managedMcpPath)));
-    return { settings, mcpServers };
+    return { cwd, settings, mcpServers };
 }
 /** The value at a dotted path inside a settings object, or undefined. */
 export function valueAt(data, path) {

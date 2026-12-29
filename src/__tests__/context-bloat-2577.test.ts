@@ -13,9 +13,11 @@
  *           worktree root terminates the upward walk before the parent.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { spawnSync } from 'child_process';
 import { join } from 'path';
+import { fileURLToPath } from 'url';
 import { tmpdir } from 'os';
 import {
   createRulesInjectorHook,
@@ -27,6 +29,10 @@ import {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+const SESSION_START = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+// The session-start.mjs compact path imports dist, which CI builds before the tests; without dist the test is skipped.
+const sessionStartBuilt = existsSync(fileURLToPath(new URL('../../dist/hooks/rules-injector/index.js', import.meta.url)));
 
 function tmpDir() {
   const p = join(
@@ -64,6 +70,64 @@ function addFile(projectDir: string, relPath: string): string {
   writeFileSync(full, '// test');
   return full;
 }
+
+// ---------------------------------------------------------------------------
+// Compaction – the injected-rule list is cleared and the rule comes back
+// ---------------------------------------------------------------------------
+
+describe('Compaction – a rule injected before SessionStart(compact) is injected again after the list is cleared', () => {
+  let dir: string;
+  let sessionId: string;
+
+  beforeEach(() => {
+    dir = tmpDir();
+    makeProjectRoot(dir);
+    sessionId = `s-compact-${Date.now()}`;
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    clearInjectedRules(sessionId);
+  });
+
+  it.skipIf(!sessionStartBuilt)('a rule already injected is skipped until SessionStart(compact) clears the list, then injected again', () => {
+    addRule(dir, 'style.md', ruleContent('# Style Guide\nUse single quotes.'));
+    const file = addFile(dir, 'src/foo.ts');
+    const home = join(dir, 'home');
+    const stateDir = join(dir, 'omc-state');
+    mkdirSync(home, { recursive: true });
+    vi.stubEnv('OMC_STATE_DIR', stateDir);
+    vi.stubEnv('HOME', home);
+    try {
+      expect(createRulesInjectorHook(dir).processToolExecution('read', file, sessionId)).toContain('Style Guide');
+      expect(createRulesInjectorHook(dir).processToolExecution('read', file, sessionId)).toBe('');
+
+      const started = spawnSync(process.execPath, [SESSION_START], {
+        cwd: dir,
+        input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'compact', session_id: sessionId, cwd: dir }),
+        encoding: 'utf8',
+        timeout: 30_000,
+        env: {
+          PATH: process.env.PATH,
+          HOME: home,
+          USERPROFILE: home,
+          CLAUDE_CONFIG_DIR: join(home, '.claude'),
+          XDG_CONFIG_HOME: join(home, '.config'),
+          OMC_STATE_DIR: stateDir,
+          OMC_DISABLE_MULTIREPO: '1',
+          OMC_NOTIFY: '0',
+          OMC_HOOK_BACKGROUND_CHILD: '1',
+        },
+      });
+      expect(started.error).toBeUndefined();
+      expect(started.status, started.stderr).toBe(0);
+
+      expect(createRulesInjectorHook(dir).processToolExecution('read', file, sessionId)).toContain('Style Guide');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Bug 2 – rules-injector injection correctness

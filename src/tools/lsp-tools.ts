@@ -423,7 +423,7 @@ export const lspReplaceSymbolTool: ToolDefinition<{
   new_body: z.ZodString;
 }> = {
   name: 'lsp_replace_symbol',
-  description: 'Replace the full range of one named symbol (declaration included) with new_body and write the file. Requires OMC_LSP_APPLY=1. Fails unless exactly one symbol in the file has that name. Returns diagnostics for the file after the write.',
+  description: '[DEPRECATED: use Read, then Edit] Replace the full range of one named symbol (declaration included) with new_body and write the file. Requires OMC_LSP_APPLY=1. Fails unless exactly one symbol in the file has that name. Returns diagnostics for the file after the write.',
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   schema: {
     file: z.string().describe('Path to the source file'),

@@ -10,8 +10,8 @@ export declare function mailPrompt(envelope: string): string;
 /** The file that holds the reply of the run for one dedupe key. The hash keeps keys apart that differ only in replaced characters. */
 export declare function replyPath(outDir: string, key: string): string;
 /**
- * Runs claude once with the prompt on stdin and writes its reply to the reply file of the key. Resolves with the file path.
- * A failed run rejects and writes nothing.
+ * Runs claude once with the prompt on stdin and writes its reply to the file that replyPath names. Resolves with the file
+ * path. A failed run rejects and writes nothing.
  */
 export declare function runIsolated(input: {
     key: string;

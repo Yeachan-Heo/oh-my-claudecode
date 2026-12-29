@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -737,6 +738,10 @@ describe('git-guardrails hook', () => {
     // eval, sh -c and bash -c: the literal text is read by the same parser, options of the shell included.
     ["eval 'git push --force'", 'git push'],
     ['eval "git reset --hard"', 'git reset --hard'],
+    // trap: its first operand is a shell text that runs when the shell exits or a signal arrives.
+    ["trap 'git reset --hard' EXIT", 'git reset --hard'],
+    ["trap -- 'cd /tmp; git push' INT TERM", 'git push'],
+    ["trap 'export HOME=/tmp/h' DEBUG; git x", 'git alias to inspect'],
     ['sh -c "git push -f"', 'git push'],
     ["bash -c 'git reset --hard'", 'git reset --hard'],
     ['bash -o pipefail -c "git push -f"', 'git push'],
@@ -1323,6 +1328,11 @@ describe('git-guardrails hook', () => {
     "bash -c 'echo \"$1\"'",
     "fish -c 'echo ok'",
     "eval 'echo ok'",
+    // trap with one operand resets that signal, and -p prints: neither runs a text.
+    "trap 'git push'",
+    "trap -p 'git push' EXIT",
+    'trap - EXIT',
+    'trap "kill $pid" EXIT; git status',
     'command -v git',
     'function f { echo ok; }; f',
     'git status',
@@ -2367,6 +2377,48 @@ describe('git-guardrails hook', () => {
       expect(other.code).toBe(0);
     });
 
+    it('names the blocking state file and the directory its cancel runs from (#5589)', async () => {
+      const dir = await dirWithActiveMode('ralph', true, 'session-a', true);
+      const { readPath } = await resolveSessionStatePathsForHook(dir, 'ralph', 'session-a');
+      const result = await runHook('git push origin main', {}, dir, 'session-a');
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(`The blocking state is ${readPath}.`);
+      expect(result.stderr).toContain(`cancels that run from ${dir}`);
+    });
+
+    it('ends the guard for a fresh cancel signal that names this exact state', async () => {
+      const dir = await dirWithActiveMode('ralph', true, 'session-a', true);
+      const { readPath } = await resolveSessionStatePathsForHook(dir, 'ralph', 'session-a');
+      const state = JSON.parse(readFileSync(readPath, 'utf8'));
+      const now = Date.now();
+      writeFileSync(join(dirname(readPath), 'cancel-signal-state.json'), JSON.stringify({
+        active: true,
+        requested_at: new Date(now).toISOString(),
+        expires_at: new Date(now + 30_000).toISOString(),
+        mode: 'ralph',
+        source: 'state_clear',
+        target_state_sha256: createHash('sha256').update(JSON.stringify(state)).digest('hex'),
+      }));
+      const result = await runHook('git push origin main', {}, dir, 'session-a');
+      expect(result.code).toBe(0);
+    });
+
+    it('keeps the guard for a cancel signal that names another state', async () => {
+      const dir = await dirWithActiveMode('ralph', true, 'session-a', true);
+      const { readPath } = await resolveSessionStatePathsForHook(dir, 'ralph', 'session-a');
+      const now = Date.now();
+      writeFileSync(join(dirname(readPath), 'cancel-signal-state.json'), JSON.stringify({
+        active: true,
+        requested_at: new Date(now).toISOString(),
+        expires_at: new Date(now + 30_000).toISOString(),
+        mode: 'ralph',
+        source: 'state_clear',
+        target_state_sha256: '0'.repeat(64),
+      }));
+      const result = await runHook('git push origin main', {}, dir, 'session-a');
+      expect(result.code).toBe(2);
+    });
+
     it('does not use a legacy active state owned by another session', async () => {
       const dir = await dirWithActiveMode('ralph', true, 'session-a');
       const result = await runHook(
@@ -2404,6 +2456,152 @@ describe('git-guardrails hook', () => {
         'guardrail-test',
       );
       expect(result.code).toBe(0);
+    });
+
+    it('does not let a closeout record bypass an active ralph state before verification', async () => {
+      const dir = await dirWithActiveMode('ralph', true);
+      const { readPath } = await resolveSessionStatePathsForHook(
+        dir,
+        'ralph',
+        'guardrail-test',
+      );
+      writeFileSync(
+        join(dirname(readPath), 'ralph-closeout.json'),
+        JSON.stringify({
+          version: 1,
+          sessionId: 'guardrail-test',
+          deslop: 'completed',
+          criteriaRevision: 'revision-1',
+          recordedAt: new Date().toISOString(),
+        }),
+      );
+      const result = await runHook(
+        'git push origin main',
+        {},
+        dir,
+        'guardrail-test',
+      );
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('unattended ralph run is active');
+    });
+
+    it('still blocks when the closeout record is older than the active ralph state', async () => {
+      const dir = await dirWithActiveMode('ralph', true);
+      const { readPath } = await resolveSessionStatePathsForHook(
+        dir,
+        'ralph',
+        'guardrail-test',
+      );
+      const closeoutPath = join(dirname(readPath), 'ralph-closeout.json');
+      writeFileSync(
+        closeoutPath,
+        JSON.stringify({
+          version: 1,
+          sessionId: 'guardrail-test',
+          deslop: 'completed',
+          criteriaRevision: 'revision-1',
+          recordedAt: new Date().toISOString(),
+        }),
+      );
+      const older = new Date(Date.now() - 60_000);
+      utimesSync(closeoutPath, older, older);
+      const result = await runHook(
+        'git push origin main',
+        {},
+        dir,
+        'guardrail-test',
+      );
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('unattended ralph run is active');
+    });
+
+    it('does not let a ralph state targeted by a fresh cancel signal block git push', async () => {
+      const dir = await dirWithActiveMode('ralph', true, 'guardrail-test', true);
+      const { readPath } = await resolveSessionStatePathsForHook(
+        dir,
+        'ralph',
+        'guardrail-test',
+      );
+      const state = JSON.parse(readFileSync(readPath, 'utf8'));
+      const now = Date.now();
+      writeFileSync(
+        join(dirname(readPath), 'cancel-signal-state.json'),
+        JSON.stringify({
+          active: true,
+          requested_at: new Date(now).toISOString(),
+          expires_at: new Date(now + 30_000).toISOString(),
+          mode: 'ralph',
+          source: 'state_clear',
+          target_state_sha256: createHash('sha256')
+            .update(JSON.stringify(state))
+            .digest('hex'),
+        }),
+      );
+      const result = await runHook(
+        'git push origin main',
+        {},
+        dir,
+        'guardrail-test',
+      );
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe('');
+    });
+
+    it('ignores an untargeted cancel signal', async () => {
+      const dir = await dirWithActiveMode('autopilot', true, 'guardrail-test', true);
+      const { readPath } = await resolveSessionStatePathsForHook(
+        dir,
+        'autopilot',
+        'guardrail-test',
+      );
+      const now = Date.now();
+      writeFileSync(
+        join(dirname(readPath), 'cancel-signal-state.json'),
+        JSON.stringify({
+          active: true,
+          requested_at: new Date(now).toISOString(),
+          expires_at: new Date(now + 30_000).toISOString(),
+          mode: 'autopilot',
+          source: 'state_clear',
+        }),
+      );
+      const result = await runHook(
+        'git reset --hard',
+        {},
+        dir,
+        'guardrail-test',
+      );
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('unattended autopilot run is active');
+    });
+
+    it('ignores a cancel signal that targets a different state snapshot', async () => {
+      const dir = await dirWithActiveMode('ralph', true, 'guardrail-test', true);
+      const { readPath } = await resolveSessionStatePathsForHook(
+        dir,
+        'ralph',
+        'guardrail-test',
+      );
+      const now = Date.now();
+      writeFileSync(
+        join(dirname(readPath), 'cancel-signal-state.json'),
+        JSON.stringify({
+          active: true,
+          requested_at: new Date(now).toISOString(),
+          expires_at: new Date(now + 30_000).toISOString(),
+          mode: 'ralph',
+          source: 'state_clear',
+          target_state_sha256: '0'.repeat(64),
+        }),
+      );
+      const result = await runHook(
+        'git push origin main',
+        {},
+        dir,
+        'guardrail-test',
+      );
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('unattended ralph run is active');
     });
 
     it('does not block the hook bypasses during an unattended run (opt-in only)', async () => {
@@ -3136,6 +3334,52 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
 
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('target-unknown');
+  });
+
+  // Neither a push nor a branch deletion makes a copy of the work tree, so neither may stand in for the command that discards it.
+  it.each([
+    'git push; git reset --hard>/dev/null',
+    'git push; >/dev/null git reset --hard',
+    'git reset --hard>/dev/null; git push',
+    'git push>/dev/null; git reset --hard>/dev/null',
+    'git push; git checkout .>/dev/null',
+    'git branch -D old; git reset --hard>/dev/null',
+    'git stash drop; git push>/dev/null; git reset --hard>/dev/null',
+    "bash -c 'git push; git reset --hard>/dev/null'",
+    'git push; git worktree remove --force>/dev/null ../gone; git reset --hard>/dev/null',
+    'find . -maxdepth 0 -exec git push \\; -exec git reset --hard \\;',
+  ])('keeps the dirty work tree before %s', async (command) => {
+    const repo = dirtyRepo();
+    git(repo, ['branch', 'old']);
+    const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: '1' }, repo);
+
+    expect(result.code).toBe(0);
+    const patches = snapshots(repo)
+      .map((name) => join(repo, '.git', 'omc-preserve', name, 'diff.patch'))
+      .filter((path) => existsSync(path))
+      .map((path) => readFileSync(path, 'utf8'));
+    expect(patches.join('\n')).toContain('+two');
+  });
+
+  it.each([
+    'git push; >/dev/null git worktree remove --force ../wt',
+    'git push; >/dev/null git branch -D old',
+    'git push; git stash clear>/dev/null',
+  ])('refuses %s when its target cannot be copied and OMC_PRESERVE_DIRTY=require', async (command) => {
+    const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, dirtyRepo());
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('target-unknown');
+  });
+
+  it('takes no copy of the work tree for a push or a branch deletion alone', async () => {
+    for (const command of ['git push', 'git push>/dev/null', 'git push; echo done', 'git push; git branch -D old']) {
+      const repo = dirtyRepo();
+      git(repo, ['branch', 'old']);
+      const result = await runHook(command, { OMC_GIT_GUARDRAILS: '0', OMC_PRESERVE_DIRTY: 'require' }, repo);
+      expect(result.code, command).toBe(0);
+      expect(snapshots(repo).filter((name) => existsSync(join(repo, '.git', 'omc-preserve', name, 'diff.patch'))), command).toEqual([]);
+    }
   });
 
   it('allows a force checkout of the whole tree on a clean tree', async () => {

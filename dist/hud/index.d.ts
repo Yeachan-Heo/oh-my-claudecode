@@ -6,10 +6,13 @@
  * Receives stdin JSON from Claude Code and outputs formatted statusline.
  */
 import type { SessionSummaryState } from "./types.js";
-/** @internal Reset spawn guard — used by tests only. */
-export declare function _resetSummarySpawnTimestamp(): void;
-/** @internal Get the tracked summary process PID — used by tests only. */
-export declare function _getSummaryProcessPid(): number | null;
+/**
+ * Claims the session-summary spawn under the file lock, so two HUD processes cannot both spawn it.
+ * Refused while the last spawn of this session is inside the window, or while its child is still alive and the stamp
+ * is younger than SESSION_SUMMARY_PID_MAX_MS. Each session has its own stamp, so two sessions in one repo do not block each other.
+ * @internal Exported for tests.
+ */
+export declare function claimSessionSummarySpawn(stateDir: string, sessionId: string): boolean;
 /**
  * Whether the HUD spawns the session summary now. Debounced: the cache must be absent or older than 60 seconds, so the
  * HUD does not spawn a child on every poll (every ~1s); the child script still checks turn-count freshness itself.

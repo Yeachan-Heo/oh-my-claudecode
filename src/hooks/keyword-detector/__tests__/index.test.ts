@@ -88,6 +88,27 @@ Summarize the failure mode only.`);
       expect(result).not.toContain('ralph fix parser');
     });
 
+    it('should strip the same pasted transcript when its lines end in CRLF', () => {
+      const transcript = `Investigate why this pasted transcript branched sessions:
+
+[MAGIC KEYWORD: RALPH]
+Skill: oh-my-claudecode:ralph
+User request:
+ralph fix parser
+ralph fix the cache too
+
+Summarize the failure mode only.`;
+
+      for (const text of [transcript, transcript.replace(/\n/g, '\r\n')]) {
+        const result = sanitizeForKeywordDetection(text);
+        expect(result).toContain('Investigate why this pasted transcript branched sessions:');
+        expect(result).toContain('Summarize the failure mode only.');
+        expect(result).not.toContain('[MAGIC KEYWORD: RALPH]');
+        expect(result).not.toContain('Skill: oh-my-claudecode:ralph');
+        expect(result).not.toContain('ralph fix');
+      }
+    });
+
     it('should strip pasted git diff hunks that mention execution keywords', () => {
       const result = sanitizeForKeywordDetection(`Please explain this diff:
 diff --git a/a b/b
@@ -257,6 +278,11 @@ Final draft.`);
 
     it('should strip multi-segment file paths', () => {
       const result = sanitizeForKeywordDetection('open src/mcp/codex-core.ts');
+      expect(result).not.toContain('codex');
+    });
+
+    it('should strip multi-segment file paths with Latin diacritics', () => {
+      const result = sanitizeForKeywordDetection('open zażółć/codex-core.ts');
       expect(result).not.toContain('codex');
     });
 
@@ -749,6 +775,23 @@ User request:
 ralph fix parser`);
 
         expect(result).toEqual([]);
+      });
+
+      it('should NOT detect a pasted skill transcript with CRLF line endings', () => {
+        const result = detectKeywordsWithType(`Investigate why this pasted transcript branched sessions:
+
+[MAGIC KEYWORD: RALPH]
+Skill: oh-my-claudecode:ralph
+User request:
+ralph fix parser
+ralph fix the cache too`.replace(/\n/g, '\r\n'));
+
+        expect(result).toEqual([]);
+      });
+
+      it('should still detect a typed command with CRLF line endings', () => {
+        const result = detectKeywordsWithType('$ralph fix parser state handling\r\n');
+        expect(result.find((r) => r.type === 'ralph')).toBeDefined();
       });
 
       it('should NOT detect pasted git diff hunks as fresh activations', () => {
@@ -1246,6 +1289,14 @@ This article argues that fake popularity signals damage trust in open source.`;
         );
         const ralphMatch = result.find((r) => r.type === 'ralph');
         expect(ralphMatch).toBeUndefined();
+      });
+
+      it('should NOT detect autopilot inside a low-high quoted sentence („…”)', () => {
+        const result = detectKeywordsWithType(
+          'The old ticket said „please use autopilot” and closed without action.',
+        );
+        const autopilotMatch = result.find((r) => r.type === 'autopilot');
+        expect(autopilotMatch).toBeUndefined();
       });
 
       it('should NOT detect autopilot when the execution directive is INSIDE the quoted text itself', () => {

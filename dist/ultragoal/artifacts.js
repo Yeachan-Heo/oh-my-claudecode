@@ -1248,11 +1248,15 @@ const planFileAt = { brief: ultragoalBriefPath, goals: ultragoalGoalsPath, ledge
 export function planPathFromCwd(cwd, planId, file) {
     return repoRelative(cwd, planFileAt[file](cwd, planId));
 }
-/** `cwd` is the directory the instruction is shown from; the CLI runs in it. */
-export function buildClaudeGoalInstruction(goal, plan, cwd = process.cwd()) {
-    if (claudeGoalMode(plan) === 'aggregate')
-        return buildAggregateClaudeGoalInstruction(goal, plan, cwd);
-    return buildPerStoryClaudeGoalInstruction(goal, plan, cwd);
+/**
+ * The /goal handoff for the goal. `cwd` is the directory the instruction is shown from; the CLI runs in it. `replanHints` is the
+ * advisory [REPLAN HINTS] block (OMC_REPLAN_HINTS=1), appended after the handoff; it never changes which goal is started.
+ */
+export function buildClaudeGoalInstruction(goal, plan, cwd = process.cwd(), replanHints = '') {
+    const handoff = claudeGoalMode(plan) === 'aggregate'
+        ? buildAggregateClaudeGoalInstruction(goal, plan, cwd)
+        : buildPerStoryClaudeGoalInstruction(goal, plan, cwd);
+    return replanHints ? `${handoff}\n\n${replanHints}` : handoff;
 }
 function buildPerStoryClaudeGoalInstruction(goal, plan, cwd) {
     const createPayload = {

@@ -13,9 +13,8 @@
  *   complete (includes untracked files), and safe (nothing outside
  *   refs/omc/ changes at snapshot time). Outside a repository, automatic
  *   checkpoints fall back to a shadow git directory under the OMC state root.
- * - Rollback removes files created after the snapshot (git clean -fd,
- *   which keeps ignored paths like node_modules) and requires --force
- *   when the working tree is dirty, because it discards uncommitted work.
+ * - Rollback removes only the files the pre-rollback point holds and the checkpoint lacks, so ignored files and untracked secrets stay.
+ *   It requires --force when the working tree is dirty, because it discards uncommitted work.
  *   Every rollback first records a `pre-rollback` point, so it can be undone.
  * - The `.omc/` state directory is never part of an automatic checkpoint and never removed
  *   by a rollback: OMC writes its own state there while the run is active. A sandbox snapshot keeps it (`includeOmcState`).
@@ -65,15 +64,26 @@ export declare class UnbornNestedRepositoryError extends CheckpointError {
  * Returns the 12-char checkpoint id (abbreviated commit sha). Nested repositories are skipped unless `options.nested` is `record`.
  */
 export declare function createCheckpoint(cwd: string, label: string, options?: CheckpointOptions): string;
+interface AutomaticPointOptions {
+    shadowFallback?: boolean;
+    timeoutMs?: number;
+}
+/**
+ * Record the work tree before a program runs, unless one of the newer work points already holds the same tree. Sessions in several
+ * worktrees share the refs, so the newest point is often another worktree's. A point that is old, or in the older half of those kept,
+ * is not reused: pruning could remove it soon after the program destroyed the work.
+ */
+export declare function recordWorkPoint(cwd: string, label: string, options?: AutomaticPointOptions): void;
+/** Remove the work points beyond the newest 200 or older than OMC_AUTO_CHECKPOINT_DAYS. Returns the count. */
+export declare function pruneWorkPoints(cwd: string, options?: {
+    shadowFallback?: boolean;
+}): number;
 /**
  * Record the first write of a turn of a session. A tree equal to the newest checkpoint of the same session writes no new
  * point: the turn's alias names that point, which holds the state the turn started from. Otherwise the point is written
  * under the label. The alias is set by the first call of the turn only. Returns the checkpoint id the turn points to.
  */
-export declare function recordTurnPoint(cwd: string, session: string, turn: number, label: string, options?: {
-    shadowFallback?: boolean;
-    timeoutMs?: number;
-}): string;
+export declare function recordTurnPoint(cwd: string, session: string, turn: number, label: string, options?: AutomaticPointOptions): string;
 export interface CheckpointEntry {
     readonly id: string;
     readonly label: string;
@@ -99,12 +109,20 @@ export declare function checkpointIdForTurn(cwd: string, turn: number, options?:
 export declare function isWorktreeDirty(cwd: string, options?: {
     shadowFallback?: boolean;
 }): boolean;
+/**
+ * The local clean and process filters of the repository (`filter.<name>.clean` or `.process`). A snapshot runs them through
+ * `git add`, so the automatic checkpoints of a repository that configures one are not taken.
+ */
+export declare function snapshotFilters(cwd: string, options?: AutomaticPointOptions): string[];
 export interface CheckpointChange {
     /** git status letter: A (added in the worktree), M (modified), D (deleted). */
     readonly status: string;
     readonly path: string;
 }
-/** Paths that differ between a checkpoint and the current worktree, untracked non-ignored files included. */
+/**
+ * Paths that differ between a checkpoint and the current worktree, untracked non-ignored files included. Untracked secrets are left
+ * out, as in an automatic point, so a diff never writes their content into the object store.
+ */
 export declare function diffCheckpoint(cwd: string, checkpointId: string, options?: {
     shadowFallback?: boolean;
 }): CheckpointChange[];
@@ -117,7 +135,7 @@ export interface RollbackOptions {
  * Restore the worktree and index from a checkpoint.
  *
  * A `pre-rollback <id>` checkpoint of the current state is written first, so the rollback itself can be undone.
- * A full rollback removes files created after the snapshot (git clean -fd keeps ignored paths such as node_modules)
+ * A full rollback removes the files the pre-rollback point holds and the checkpoint lacks, and nothing else (ignored files, nested repositories and untracked secrets stay)
  * and refuses when the worktree is dirty unless force is set. A full rollback also refuses, before anything is written, when a
  * checkpoint path lies in or over a nested repository, which the pre-rollback point does not hold. A path rollback restores
  * only the listed paths.
@@ -142,3 +160,4 @@ export declare function autoCheckpointLimits(env?: NodeJS.ProcessEnv): {
     keep: number;
     maxAgeMs: number;
 };
+export {};

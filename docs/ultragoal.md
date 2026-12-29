@@ -63,6 +63,13 @@ omc ultragoal status        [--claude-goal-json <json-or-path>] [--json]
 Aliases: `create` → `create-goals`, `complete|next|start-next` →
 `complete-goals`.
 
+`OMC_ULTRAGOAL_INSPECT=1` enables `omc ultragoal inspect`, a read-only check
+of `goals.json` against `ledger.jsonl`.
+
+With `OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE=1`, adding a goal or a review
+blocker story to a plan already complete through aggregate reconciliation is
+refused; unset, the goal is appended.
+
 ## Claude `/goal` snapshots
 
 `--claude-goal-json` accepts either inline JSON or a path to a JSON file

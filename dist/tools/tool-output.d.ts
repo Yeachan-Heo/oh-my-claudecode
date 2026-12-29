@@ -18,6 +18,7 @@ export declare function capToolText(text: string, maxBytes: number, dropped?: nu
  */
 export declare function resolveToolFile(path: string, options: {
     insideProject: boolean;
+    workingDirectory?: string;
 }): string;
 /**
  * Frame text that comes from outside (a file, a network reply, another CLI) as untrusted data. A closing marker inside

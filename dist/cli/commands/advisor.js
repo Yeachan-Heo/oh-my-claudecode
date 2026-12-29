@@ -1,21 +1,23 @@
 /**
  * `omc advisor status|dump` - the session advisor of this project (OMC_ADVISOR=1, scripts/lib/advisor.mjs).
  *
- * status prints the switch, the review counters, their cost, the last error and the last notes; `--json` prints the state and
- * the notes as JSON. dump prints every note of the inbox, one JSON object per line. Both only read <omc root>/state/advisor and
+ * status prints the switch, the stop mode, the session cost limit, the review counters, their cost, the last error and the last
+ * notes; `--json` prints the state and the notes as JSON. dump prints every note of the inbox, one JSON object per line. Both only read <omc root>/state/advisor and
  * start no review.
  */
 import { Command } from 'commander';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { advisorDir, advisorEnabled, readAdvisorInbox, readAdvisorTotals } from '../../../scripts/lib/advisor.mjs';
+import { advisorConfig, advisorDir, advisorEnabled, advisorStopMode, readAdvisorInbox, readAdvisorTotals } from '../../../scripts/lib/advisor.mjs';
 const RECENT_NOTES = 5;
 export function readAdvisorView(cwd, env = process.env) {
     const dir = advisorDir(join(getOmcRoot(cwd), 'state'));
     const present = existsSync(dir);
     return {
         enabled: advisorEnabled(env),
+        stopMode: advisorStopMode(env),
+        sessionMaxUsd: advisorConfig(env).sessionMaxUsd,
         state: present ? readAdvisorTotals(dir) : null,
         notes: present ? readAdvisorInbox(dir) : [],
     };
@@ -30,6 +32,15 @@ function oneLine(text) {
 }
 export function renderAdvisorStatus(view) {
     const lines = [`Advisor: ${view.enabled ? 'enabled' : 'disabled (OMC_ADVISOR is not 1)'}`];
+    lines.push(view.stopMode === 'note'
+        ? 'Stop: note (a blocker note is shown in the Stop message and holds nothing)'
+        : 'Stop: block (a blocker note holds one Stop)');
+    if (typeof view.sessionMaxUsd === 'number') {
+        lines.push(`Session limit: $${view.sessionMaxUsd.toFixed(2)}; reserved: $${(view.state?.reservedUsd ?? 0).toFixed(4)}`);
+    }
+    else {
+        lines.push('Session limit: none');
+    }
     if (view.state === null) {
         lines.push('Reviews: none yet (no counted tool call in this project)');
     }

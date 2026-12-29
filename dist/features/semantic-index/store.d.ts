@@ -1,7 +1,7 @@
 /**
  * The SQLite store of the semantic index, at <omcRoot>/state/semantic-index/index.db. A vector is a Float32 BLOB normalised
- * at write time, so a score is a dot product. better-sqlite3 is loaded when a store opens, not at import, so a missing
- * native binding fails only the semantic index and not the server that imports this module.
+ * at write time, so a score is a dot product. The SQLite engine (better-sqlite3, or node:sqlite as the fallback) is loaded when a
+ * store opens, not at import, so a missing native binding fails only the semantic index and not the server that imports this module.
  */
 import type { Database } from 'better-sqlite3';
 export interface StoredMeta {

@@ -3,6 +3,7 @@ export interface AdvisorConfig {
   everyTools: number;
   model: string;
   maxUsd: number;
+  sessionMaxUsd: number | null;
   claudeBin: string;
 }
 
@@ -12,6 +13,7 @@ export interface AdvisorStateRecord {
   offset: number;
   runs: number;
   costUsd: number;
+  reservedUsd: number;
   lastError: { at: string; message: string } | null;
   lastErrorAt: number | null;
 }
@@ -25,6 +27,7 @@ export const SEVERITIES: readonly string[];
 export const VERDICTS: readonly string[];
 
 export function advisorEnabled(env?: NodeJS.ProcessEnv): boolean;
+export function advisorStopMode(env?: NodeJS.ProcessEnv): 'block' | 'note';
 export function advisorConfig(env?: NodeJS.ProcessEnv): AdvisorConfig;
 export function advisorDir(stateDir: string): string;
 export function readAdvisorState(dir: string): AdvisorStateRecord;
@@ -52,9 +55,11 @@ export function readAdvisorInbox(dir: string): AdvisorInboxEntry[];
 export function sessionAdvisorDir(dir: string, sessionId: string): string;
 export function readAdvisorTotals(dir: string): Omit<AdvisorStateRecord, 'lastRunAt' | 'offset'> | null;
 export function peekAdvisorNotes(stateDir: string, sessionId: string): { text: string; keys: string[] } | null;
+export function peekAdvisorStop(stateDir: string, sessionId: string): { text: string; keys: string[] } | null;
 export function markAdvisorDelivered(stateDir: string, keys: string[]): void;
 export function isRunDue(state: AdvisorStateRecord, now: number, config: AdvisorConfig): boolean;
 export function runInProgress(dir: string, now?: number): boolean;
+export function releaseReservation(current: AdvisorStateRecord, amount: number): number;
 export function releaseRunLock(dir: string): void;
 export function startAdvisorRun(options: {
   dir: string;

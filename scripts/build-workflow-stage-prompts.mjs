@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   getAdapterById,
 } from '../dist/hooks/autopilot/adapters/index.js';
+import { resolveAutopilotPlanPath } from '../dist/config/plan-output.js';
 import { DEFAULT_PIPELINE_CONFIG } from '../dist/hooks/autopilot/pipeline-types.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -45,6 +46,8 @@ const prompts = Object.fromEntries(stages.map((stage) => [
   serializeTaskContexts(getAdapterById(stage).getPrompt({
     idea: taskToken,
     directory: '.',
+    // The default path, so the build does not read the plan settings of whoever runs it.
+    planPath: resolveAutopilotPlanPath(),
     config: DEFAULT_PIPELINE_CONFIG,
   })),
 ]));

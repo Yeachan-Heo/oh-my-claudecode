@@ -322,12 +322,16 @@ function releaseNextSteps(version: string): string {
   return `
   git switch -c release/v${version}
   npm run build
-  # The build rewrites CLAUDE.md from docs/CLAUDE.md with the
-  # new version marker. The golden fixture carries the same marker, and the inventory
-  # baseline must be regenerated while HEAD is still the base-branch commit so that
-  # provenance.head stays an ancestor after the release squash merge.
+  # Release PRs into main carry the committed plugin runtime closure (dist/ and bridge/).
+  # The build rewrites CLAUDE.md from docs/CLAUDE.md with the new version marker. The
+  # golden fixture carries the same marker, and the inventory baseline must be
+  # regenerated while HEAD is still the base-branch commit so that provenance.head
+  # stays an ancestor after the release squash merge.
   cp CLAUDE.md tests/fixtures/prompt-projection/claude-managed-block.golden
   node scripts/generate-inventory-graph.mjs --write
+  # plugin:shipping:stage stages only the verified runtime closure (dist/ and bridge/).
+  # CI's Release Build Freshness check and the release tag job verify this committed
+  # output equals a fresh build before publishing.
   npm run plugin:shipping:verify
   npm run plugin:shipping:stage
   git add -- package.json package-lock.json .claude-plugin/plugin.json .claude-plugin/marketplace.json CLAUDE.md docs/CLAUDE.md CHANGELOG.md README.md docs/REFERENCE.md docs/MIGRATION.md docs/ARCHITECTURE.md .github/release-body.md tests/fixtures/prompt-projection/claude-managed-block.golden inventory/inventory-graph.json

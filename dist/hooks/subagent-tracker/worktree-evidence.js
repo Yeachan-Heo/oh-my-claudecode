@@ -98,7 +98,7 @@ function runGitBounded(cwd, args, opts, remainingMs) {
     const git = opts.gitCommand || "git";
     const timeoutMs = Math.max(1, Math.min(opts.timeoutMs ?? GIT_TIMEOUT_MS, remainingMs));
     try {
-        return execFileSync(git, args, {
+        return execFileSync(git, ['-c', 'core.fsmonitor=false', ...args], {
             cwd,
             encoding: "utf-8",
             stdio: ["pipe", "pipe", "pipe"],
@@ -129,7 +129,7 @@ function runGitStatus(cwd, args, opts, remainingMs) {
     // calls can never exceed the collector budget (issue #3663 B5/B8).
     let raw;
     try {
-        raw = execFileSync(git, args, {
+        raw = execFileSync(git, ['-c', 'core.fsmonitor=false', '--no-optional-locks', ...args], {
             cwd,
             encoding: "utf-8",
             stdio: ["pipe", "pipe", "pipe"],

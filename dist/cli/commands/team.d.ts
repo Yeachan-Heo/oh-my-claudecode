@@ -52,8 +52,16 @@ export interface ParsedTeamArgs {
     dryRun: boolean;
 }
 export declare function assertTeamSpawnAllowed(cwd: string, env?: NodeJS.ProcessEnv): Promise<void>;
+/**
+ * The worker ceiling for `omc team`: `team.ops.maxAgents` when it is an integer from 1 to MAX_WORKER_COUNT. Any other value
+ * keeps MAX_WORKER_COUNT and returns a warning for stderr, so a bad setting never blocks a start.
+ */
+export declare function resolveTeamWorkerLimit(maxAgents: unknown): {
+    limit: number;
+    warning?: string;
+};
 /** @internal Exported for testing */
-export declare function parseTeamArgs(tokens: string[], defaultAgentType?: string): ParsedTeamArgs;
+export declare function parseTeamArgs(tokens: string[], defaultAgentType?: string, maxWorkers?: number): ParsedTeamArgs;
 export interface TeamLaunchTask {
     subject: string;
     description: string;

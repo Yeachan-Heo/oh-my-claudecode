@@ -119,6 +119,5 @@ export declare function runSessionEndOpenClaw(directory: string, sessionId: stri
 export declare function runForegroundSessionEndCleanup(directory: string, sessionId: string, persistResult?: boolean): Promise<Record<string, unknown>>;
 export declare function prepareSessionEndWorkerInput(directory: string, input: SessionEndInput): Promise<Record<string, unknown>>;
 export declare function processSessionEnd(input: SessionEndInput): Promise<HookOutput>;
-/** Wiki producer has no foreground lock or write; it only seals a durable capture/no-op intent. */
-export { publishWikiSessionEndBootstrap as processWikiSessionEnd } from './wiki-foreground-bootstrap.js';
 export declare function handleSessionEnd(input: SessionEndInput): Promise<HookOutput>;
+export {};

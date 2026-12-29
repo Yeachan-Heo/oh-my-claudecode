@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
-import { compressedMarker } from '../../scripts/lib/tool-output-compress.mjs';
+import { compressedMarker } from '../../scripts/lib/tool-output-cut.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
@@ -82,6 +82,15 @@ const replyText = (reply: Reply) => reply.content.map((part) => part.text).join(
 // About 60 KB of log lines with two FAIL lines in the middle.
 const log60k = () => {
   const lines = Array.from({ length: 1200 }, (_, i) => `step ${i} ${'x'.repeat(40)} ok`);
+  lines[600] = 'FAIL src/queue.test.ts: expected 3 got 4';
+  lines[900] = 'FAIL src/pool.test.ts: timeout after 5000 ms';
+  return lines.join('\n');
+};
+
+// The hook cuts a Bash result only by the filter of its command: a vitest run of 1200 passing lines with two failures.
+const VITEST = { command: 'npx vitest run' };
+const vitest60k = () => {
+  const lines = Array.from({ length: 1200 }, (_, i) => `✓ src/step-${i}.test.ts (1 test) ${'x'.repeat(20)}`);
   lines[600] = 'FAIL src/queue.test.ts: expected 3 got 4';
   lines[900] = 'FAIL src/pool.test.ts: timeout after 5000 ms';
   return lines.join('\n');
@@ -378,7 +387,7 @@ describe('compressed tool results point at their original', () => {
   it('the hook, run as a process with both switches, indexes the original, and output_fetch reads it back by the marker sha', async () => {
     // The hook computes its state root from the payload cwd, as in production; the tool reads the same root from the project cwd.
     const cwd = validateWorkingDirectory();
-    const input = { hook_event_name: 'PostToolUse', cwd, tool_name: 'Bash', session_id: 'sess-index', agent_id: 'a9', tool_response: { stdout: log60k(), stderr: '', interrupted: false, isImage: false } };
+    const input = { hook_event_name: 'PostToolUse', cwd, tool_name: 'Bash', tool_input: VITEST, session_id: 'sess-index', agent_id: 'a9', tool_response: { stdout: vitest60k(), stderr: '', interrupted: false, isImage: false } };
     const hook = JSON.parse(execFileSync('node', [HOOK_PATH], {
       cwd,
       input: JSON.stringify(input),
@@ -395,8 +404,8 @@ describe('compressed tool results point at their original', () => {
   });
 
   it('shadow mode counts the size of the on-mode text with the hint and writes nothing to the index', () => {
-    const response = { stdout: log60k(), stderr: '', interrupted: false, isImage: false };
-    const data = { tool_name: 'Bash', session_id: 'sess-shadow', tool_response: response };
+    const response = { stdout: vitest60k(), stderr: '', interrupted: false, isImage: false };
+    const data = { tool_name: 'Bash', tool_input: VITEST, session_id: 'sess-shadow', tool_response: response };
     const stateRoot = mkdtempSync(join(stateDir, 'shadow-'));
     const shadow = withEnv({ OMC_COMPRESS_OUTPUT: 'shadow', OMC_OUTPUT_INDEX: '1' }, () => composeToolOutput(data, '', { stateRoot }));
     expect(shadow.updatedToolOutput).toBeUndefined();
@@ -408,9 +417,9 @@ describe('compressed tool results point at their original', () => {
   });
 
   it('the hook adds no hint without the index switch', () => {
-    const response = { stdout: log60k(), stderr: '', interrupted: false, isImage: false };
+    const response = { stdout: vitest60k(), stderr: '', interrupted: false, isImage: false };
     const out = withEnv({ OMC_COMPRESS_OUTPUT: '1' }, () =>
-      composeToolOutput({ tool_name: 'Bash', session_id: 'sess-noindex', tool_response: response }, '', { stateRoot: omcRoot() }),
+      composeToolOutput({ tool_name: 'Bash', tool_input: VITEST, session_id: 'sess-noindex', tool_response: response }, '', { stateRoot: omcRoot() }),
     );
     expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
     expect(out.updatedToolOutput.stdout).not.toContain('output_fetch');

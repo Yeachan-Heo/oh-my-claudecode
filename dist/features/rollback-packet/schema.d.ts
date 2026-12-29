@@ -75,13 +75,13 @@ export declare const rollbackPacketSchema: z.ZodObject<{
         default_safe_action: z.ZodString;
     }, "strip", z.ZodTypeAny, {
         reason: string;
-        required: boolean;
         owner: string;
+        required: boolean;
         default_safe_action: string;
     }, {
         reason: string;
-        required: boolean;
         owner: string;
+        required: boolean;
         default_safe_action: string;
     }>;
     plan: z.ZodArray<z.ZodObject<{
@@ -183,8 +183,14 @@ export declare const rollbackPacketSchema: z.ZodObject<{
         destructive: boolean;
         automatable_by_agent: boolean;
     }[];
-    created_at: string;
     schema_version: "rollback_packet_v0";
+    created_at: string;
+    decision: {
+        reason: string;
+        owner: string;
+        required: boolean;
+        default_safe_action: string;
+    };
     validation: {
         commands: string[];
         public_boundary_scan_required: boolean;
@@ -199,12 +205,6 @@ export declare const rollbackPacketSchema: z.ZodObject<{
         external_resource_refs: string[];
         user_visible_surfaces: string[];
         local_state_refs: string[];
-    };
-    decision: {
-        reason: string;
-        required: boolean;
-        owner: string;
-        default_safe_action: string;
     };
     trigger: {
         kind: "validation_regression" | "public_boundary_leak" | "operator_request" | "external_setup_partial_failure" | "wrong_owner_or_lane" | "bad_state_projection" | "release_or_publish_mistake";
@@ -240,8 +240,14 @@ export declare const rollbackPacketSchema: z.ZodObject<{
         destructive: boolean;
         automatable_by_agent: boolean;
     }[];
-    created_at: string;
     schema_version: "rollback_packet_v0";
+    created_at: string;
+    decision: {
+        reason: string;
+        owner: string;
+        required: boolean;
+        default_safe_action: string;
+    };
     validation: {
         commands: string[];
         public_boundary_scan_required: boolean;
@@ -256,12 +262,6 @@ export declare const rollbackPacketSchema: z.ZodObject<{
         external_resource_refs: string[];
         user_visible_surfaces: string[];
         local_state_refs: string[];
-    };
-    decision: {
-        reason: string;
-        required: boolean;
-        owner: string;
-        default_safe_action: string;
     };
     trigger: {
         kind: "validation_regression" | "public_boundary_leak" | "operator_request" | "external_setup_partial_failure" | "wrong_owner_or_lane" | "bad_state_projection" | "release_or_publish_mistake";

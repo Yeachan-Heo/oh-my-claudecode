@@ -15,9 +15,12 @@
 
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, mkdirSync } from 'fs';
+import { createRequire } from 'module';
 import { join, resolve, sep } from 'path';
+import type * as Yaml from 'yaml';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { enqueuePublish } from '../../features/memory-publish/queue.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescapeYamlString, unquoteYamlScalar } from '../../utils/frontmatter.js';
 import {
@@ -65,7 +68,8 @@ function isSchemaFile(wikiDir: string, filename: string): boolean {
   return isSameFile(join(wikiDir, SCHEMA_FILE), join(wikiDir, filename));
 }
 
-function isSameFile(first: string, second: string): boolean {
+/** Whether two paths name the same file: the same device and inode. False when either cannot be read. */
+export function isSameFile(first: string, second: string): boolean {
   try {
     const a = statSync(first);
     const b = statSync(second);
@@ -138,6 +142,11 @@ export function withWikiLock<T>(root: string, fn: () => T, options?: WikiLockOpt
 // Frontmatter Parsing
 // ============================================================================
 
+/** A YAML boolean as people write it by hand: true, True, yes or on. */
+function isYamlTrue(value: string | undefined): boolean {
+  return value !== undefined && /^(true|yes|on)$/i.test(value);
+}
+
 /**
  * Parse YAML frontmatter from markdown content.
  * Expects content starting with `---\n...\n---\n`.
@@ -154,11 +163,13 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
 
   try {
     const fm = parseSimpleYaml(knownFrontmatterLines(yamlBlock));
+    const blockLists = readBlockLists(yamlBlock);
+    const listValue = (key: string, value: string | undefined): string[] => blockLists.get(key) ?? parseYamlArray(value);
     const relations = parseRelations(fm.relations);
-    const aliases = parseYamlArray(fm.aliases);
-    const mergedFrom = parseYamlArray(fm.merged_from);
-    const supersedes = parseYamlArray(fm.supersedes);
-    const conflictWith = parseYamlArray(fm.conflict_with);
+    const aliases = listValue('aliases', fm.aliases);
+    const mergedFrom = listValue('merged_from', fm.merged_from);
+    const supersedes = listValue('supersedes', fm.supersedes);
+    const conflictWith = listValue('conflict_with', fm.conflict_with);
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -169,18 +180,18 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     for (const key of ['superseded_by', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const) {
       if (!fm[key]) claimed.delete(key);
     }
-    // A list written as one "- item" line per entry is not read here; its lines stay raw so the next write keeps them.
+    // A supersedes or merged_from key that yields no items keeps its raw lines, so the next write keeps them.
     if (supersedes.length === 0) claimed.delete('supersedes');
     if (mergedFrom.length === 0) claimed.delete('merged_from');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
-      tags: parseYamlArray(fm.tags),
+      tags: listValue('tags', fm.tags),
       created: String(fm.created || new Date().toISOString()),
       // A page without an updated line was last changed when it was created; no later time is made up for it.
       updated: String(fm.updated || fm.created || new Date().toISOString()),
-      sources: parseYamlArray(fm.sources),
-      links: parseYamlArray(fm.links),
+      sources: listValue('sources', fm.sources),
+      links: listValue('links', fm.links),
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
       confidence: (fm.confidence || 'medium') as WikiPageFrontmatter['confidence'],
       schemaVersion: Number(fm.schemaVersion) || WIKI_SCHEMA_VERSION,
@@ -195,9 +206,9 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(fm.valid_until ? { valid_until: fm.valid_until } : {}),
       ...(fm.lifecycle_at ? { lifecycle_at: fm.lifecycle_at } : {}),
       ...(fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {}),
-      ...(fm.conflicted === 'true' ? { conflicted: true } : {}),
+      ...(isYamlTrue(fm.conflicted) ? { conflicted: true } : {}),
       ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
-      ...(fm.recall === 'true' ? { recall: true } : {}),
+      ...(isYamlTrue(fm.recall) ? { recall: true } : {}),
       ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
@@ -279,6 +290,58 @@ function unknownFrontmatterLines(yamlBlock: string, claimed: Set<string>): strin
     }
   }
   return lines;
+}
+
+/** Keys whose list may be written as "- item" lines under the key, not only as one flow line. */
+const BLOCK_LIST_KEYS = new Set([
+  'tags', 'sources', 'links', 'aliases', 'supersedes', 'merged_from', 'conflict_with',
+]);
+
+/** A list item line: indentation, a dash, a space, then text. */
+const BLOCK_LIST_ITEM_LINE = /^[ \t]*-[ \t]+\S/;
+
+/**
+ * Lists written under their key. A key with an empty value is read with the lines below it, up to the next key in the
+ * first column (indented or not). When a key occurs twice, the last occurrence decides, as in parseSimpleYaml.
+ */
+function readBlockLists(yamlBlock: string): Map<string, string[]> {
+  const lines = yamlBlock.split('\n');
+  const lists = new Map<string, string[]>();
+  for (let start = 0; start < lines.length; start++) {
+    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(lines[start])?.[1];
+    if (key === undefined || !BLOCK_LIST_KEYS.has(key)) continue;
+    const value = lines[start].slice(lines[start].indexOf(':') + 1).trim();
+    // A comment after the key (`tags: # note`) is not a value: the key is read as empty, and the list below it counts.
+    const items = value === '' || value.startsWith('#') ? readBlockListItems(lines, start, key) : null;
+    if (items) lists.set(key, items);
+    else lists.delete(key);
+  }
+  return lists;
+}
+
+/**
+ * Items of the list under `key`, read from the key line and the lines below it. Returns null unless every non-blank line
+ * below the key is a plain list item (no ` #` comment), the YAML parses, and the value is a non-empty list of strings.
+ * The failsafe schema keeps every scalar as written, so `007`, `1.10` and `true` stay as text.
+ * The yaml package is loaded here, not at import time: a plugin copy without node_modules must still load this module,
+ * and then the key is read as before.
+ */
+function readBlockListItems(lines: string[], start: number, key: string): string[] | null {
+  let end = start + 1;
+  while (end < lines.length && !/^[A-Za-z_][\w-]*\s*:/.test(lines[end])) end++;
+  const itemLines = lines.slice(start + 1, end);
+  if (itemLines.some(line => line.trim() !== '' && (!BLOCK_LIST_ITEM_LINE.test(line) || line.includes(' #')))) return null;
+  let doc: unknown;
+  try {
+    const yaml = createRequire(import.meta.url)('yaml') as typeof Yaml;
+    doc = yaml.parse([lines[start], ...itemLines].join('\n'), { schema: 'failsafe' });
+  } catch {
+    return null;
+  }
+  const value = typeof doc === 'object' && doc !== null ? (doc as Record<string, unknown>)[key] : undefined;
+  if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) return null;
+  const texts = (value as string[]).filter(Boolean);
+  return texts.length > 0 ? texts : null;
 }
 
 /** Simple YAML parser for frontmatter (key: value pairs, no nesting). */
@@ -410,6 +473,14 @@ export function readPage(root: string, filename: string): WikiPage | null {
   }
 }
 
+/** True when a page file exists, even if its frontmatter does not parse (readPage returns null for that). */
+export function pageFileExists(root: string, filename: string): boolean {
+  const wikiDir = getWikiDir(root);
+  if (isSchemaFile(wikiDir, filename)) return false;
+  const filePath = safeWikiPath(wikiDir, filename);
+  return filePath !== null && existsSync(filePath);
+}
+
 /** List all wiki page filenames (excluding index.md and log.md). */
 export function listPages(root: string): string[] {
   const wikiDir = getWikiDir(root);
@@ -477,6 +548,16 @@ export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMet
   if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
   if (historyEnabled()) recordRevisionUnsafe(wikiDir, page, filePath, meta);
   atomicWriteFileSync(filePath, serializePage(page));
+  enqueuePublish(root, [{
+    project: root,
+    key: page.filename,
+    kind: 'wiki',
+    title: page.frontmatter.title,
+    body: page.content,
+    tags: page.frontmatter.tags,
+    sources: page.frontmatter.sources,
+    created: page.frontmatter.created,
+  }]);
 }
 
 /** Keep the bytes of the version being replaced and set the revision of the new one. */

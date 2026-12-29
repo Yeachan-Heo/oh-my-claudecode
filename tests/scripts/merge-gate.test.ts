@@ -526,6 +526,83 @@ describe('merge gate main', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // The status checks of the head as gh reports them: a CheckRun has a name, a StatusContext a context.
+  const checkRun = (name: string, status: string, conclusion: string | null) => ({ __typename: 'CheckRun', name, status, conclusion });
+  const greenRollup = [checkRun('build', 'COMPLETED', 'SUCCESS')];
+  const withRollup = (rollup: unknown[]) => ({ 'gh pr view': ok(pullRequest({ statusCheckRollup: rollup })) });
+  // The decision printed by the last call of main; a merge prints a line after it, so tests that merge do not use it.
+  const printed = () => JSON.parse(String(vi.mocked(console.log).mock.calls.at(-1)?.[0]));
+  const viewCall = (calls: Array<{ file: string; args: string[] }>) =>
+    calls.find((call) => call.file === 'gh' && call.args[0] === 'pr' && call.args[1] === 'view')?.args;
+
+  it('reads no status checks and prints the same keys without --checks or requireChecks', async () => {
+    const { run, calls } = recorded(world({ table: { ...mergeTable, ...withRollup(greenRollup) } }));
+    expect(await main(['12'], { run, env: {}, config: {}, ledger: [VERIFIED] })).toBe(0);
+    expect(viewCall(calls)).toEqual(['pr', 'view', '12', '--json', 'headRefOid,baseRefOid,baseRefName,headRefName,state,mergeable,reviewDecision,author']);
+    expect(Object.keys(printed())).toEqual(['decision', 'reasons', 'head_sha', 'method', 'base']);
+  });
+
+  it('--checks shows a red check and leaves the decision unchanged', async () => {
+    const { run, calls } = recorded(world({ table: { ...mergeTable, ...withRollup([checkRun('build', 'COMPLETED', 'FAILURE')]) } }));
+    expect(await main(['12', '--checks'], { run, env: {}, config: {}, ledger: [VERIFIED] })).toBe(0);
+    expect(viewCall(calls)?.at(-1)).toContain('statusCheckRollup');
+    expect(printed()).toMatchObject({
+      decision: 'merge_ok',
+      reasons: [],
+      checks: { state: 'failed', failed: ['build'], pending: [], unknown: [] },
+    });
+  });
+
+  it('requireChecks holds the merge on a red, pending, unknown or missing check, with its reason', async () => {
+    const cases: Array<[string, unknown[], string]> = [
+      ['red', [checkRun('build', 'COMPLETED', 'FAILURE')], 'ci_failed'],
+      ['pending', [checkRun('build', 'IN_PROGRESS', null)], 'ci_pending'],
+      ['unknown', [checkRun('build', 'COMPLETED', 'WEIRD')], 'ci_unknown'],
+      ['none', [], 'ci_none'],
+    ];
+    for (const [name, rollup, reason] of cases) {
+      const { run, calls } = recorded(world({ table: { ...mergeTable, ...withRollup(rollup) } }));
+      expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, config: { requireChecks: true }, ledger: [VERIFIED] }), name).toBe(1);
+      expect(printed().reasons, name).toContain(reason);
+      expect(mergeCalls(calls), name).toHaveLength(0);
+    }
+  });
+
+  it('requireChecks lets a green head merge, pinned to the head', async () => {
+    const { run, calls } = recorded(world({ table: { ...mergeTable, ...withRollup(greenRollup) } }));
+    expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, config: { requireChecks: true }, ledger: [VERIFIED] })).toBe(0);
+    expect(mergeCalls(calls)[0].args.slice(0, 5)).toEqual(['pr', 'merge', '12', '--match-head-commit', SHA]);
+  });
+
+  it('--admin does not remove a ci reason', async () => {
+    const conflicting = pullRequest({ mergeable: 'CONFLICTING', statusCheckRollup: [checkRun('build', 'COMPLETED', 'FAILURE')] });
+    const { run } = recorded(world({ table: { ...mergeTable, 'gh pr view': ok(conflicting) } }));
+    expect(await main(['12', '--admin', '--owner-requested'], { run, env: {}, config: { requireChecks: true }, ledger: [VERIFIED] })).toBe(1);
+    expect(printed().reasons).toContain('ci_failed');
+    expect(printed().reasons).not.toContain('not_mergeable');
+  });
+
+  it('a second push still gives no_review_on_head, and the merge stays pinned to the head', async () => {
+    const stale = recorded(world({ reviews: [{ ...REVIEWER_APPROVAL, commit_id: OTHER }], table: { ...mergeTable, ...withRollup(greenRollup) } }));
+    expect(await main(['12', '--execute'], { run: stale.run, env: { OMC_PR_MERGE: '1' }, config: { requireChecks: true }, ledger: [VERIFIED] })).toBe(1);
+    expect(printed().reasons).toContain('no_review_on_head');
+    expect(mergeCalls(stale.calls)).toHaveLength(0);
+  });
+
+  it('refuses a requireChecks that is not a boolean with exit 2 and no merge', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'merge-gate-config-'));
+    mkdirSync(join(dir, '.omc'));
+    writeFileSync(join(dir, '.omc', 'merge-gate.json'), JSON.stringify({ requireChecks: 'yes' }));
+    try {
+      const { run, calls } = recorded(world({ table: { ...mergeTable, 'git rev-parse --show-toplevel': ok(`${dir}\n`) } }));
+      expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, ledger: [VERIFIED] })).toBe(2);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining('requireChecks'));
+      expect(mergeCalls(calls)).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // A world whose list endpoint is served page by page (100 per page), as the REST lists are.

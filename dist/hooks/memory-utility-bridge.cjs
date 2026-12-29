@@ -6,9 +6,12 @@ var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
-var __export = (target, all) => {
+var __commonJS = (cb, mod) => function __require() {
+  return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+};
+var __export = (target2, all) => {
   for (var name in all)
-    __defProp(target, name, { get: all[name], enumerable: true });
+    __defProp(target2, name, { get: all[name], enumerable: true });
 };
 var __copyProps = (to, from, except, desc) => {
   if (from && typeof from === "object" || typeof from === "function") {
@@ -18,15 +21,68 @@ var __copyProps = (to, from, except, desc) => {
   }
   return to;
 };
-var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+var __toESM = (mod, isNodeMode, target2) => (target2 = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
   // If the importer is in node compatibility mode or this is not an ESM
   // file that has been converted to a CommonJS file using a Babel-
   // compatible transform (i.e. "__esModule" has not been set), then set
   // "default" to the CommonJS "module.exports" for node compatibility.
-  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target2, "default", { value: mod, enumerable: true }) : target2,
   mod
 ));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+// scripts/lib/secret-command.cjs
+var require_secret_command = __commonJS({
+  "scripts/lib/secret-command.cjs"(exports2, module2) {
+    "use strict";
+    var { spawnSync: spawnSync3 } = require("node:child_process");
+    var MAX_OUTPUT_BYTES = 1024 * 1024;
+    function runSecretCommand2(argv, timeoutMs, env) {
+      const run = spawnSync3(argv[0], argv.slice(1), {
+        stdio: ["ignore", "pipe", "ignore"],
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: MAX_OUTPUT_BYTES,
+        windowsHide: true,
+        env
+      });
+      return {
+        ok: !run.error && run.status === 0,
+        stdout: run.stdout ?? "",
+        status: run.status,
+        signal: run.signal,
+        timedOut: run.error?.code === "ETIMEDOUT"
+      };
+    }
+    function parseValue(rest) {
+      const quote = rest[0];
+      if ((quote === '"' || quote === "'") && rest.length >= 2 && rest.endsWith(quote)) {
+        return rest.slice(1, -1);
+      }
+      if (quote === '"' || quote === "'") {
+        const close = rest.indexOf(quote, 1);
+        if (close > 0 && /^\s+#/.test(rest.slice(close + 1))) {
+          return rest.slice(1, close);
+        }
+      }
+      return rest.replace(/\s+#.*$/, "").trim();
+    }
+    function readEnvLines(text) {
+      const values = {};
+      for (const raw of String(text ?? "").split(/\r?\n/)) {
+        const line = raw.trim();
+        if (line === "" || line.startsWith("#")) continue;
+        const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line);
+        if (!match) continue;
+        const value = parseValue(match[2]);
+        if (value.trim() === "") continue;
+        values[match[1]] = value;
+      }
+      return values;
+    }
+    module2.exports = { MAX_OUTPUT_BYTES, readEnvLines, runSecretCommand: runSecretCommand2 };
+  }
+});
 
 // src/hooks/memory-utility/bridge.ts
 var bridge_exports = {};
@@ -387,7 +443,10 @@ function containerTeamOmcRoot(worktreeRoot, env) {
   if (env.OMC_TEAM_IN_CONTAINER !== "1") return null;
   const leaderCwd = env.OMC_TEAM_LEADER_CWD?.trim();
   if (!worktreeRoot || !leaderCwd || !(0, import_path2.isAbsolute)(leaderCwd)) return null;
-  if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd)) return null;
+  if (comparablePath(worktreeRoot) !== comparablePath(leaderCwd)) {
+    if (env.OMC_STATE_DIR || findWorkspaceRoot(worktreeRoot, env)) return null;
+    return (0, import_path2.join)((0, import_path2.resolve)(worktreeRoot), OmcPaths.ROOT);
+  }
   const stateRoot = env.OMC_TEAM_STATE_ROOT?.trim();
   if (!stateRoot || !(0, import_path2.isAbsolute)(stateRoot)) return null;
   const teamRoot = (0, import_path2.resolve)(stateRoot);
@@ -821,7 +880,8 @@ function cacheGitTopLevel(key, root, cwd) {
 }
 function getGitTopLevel(cwd) {
   const effectiveCwd = cwd || process.cwd();
-  const key = canonicalizeExistingPath(effectiveCwd) ?? (0, import_path2.resolve)(effectiveCwd);
+  const cwdReal = canonicalizeExistingPath(effectiveCwd);
+  const key = cwdReal ?? (0, import_path2.resolve)(effectiveCwd);
   const cached = gitTopLevelCacheMap.get(key);
   if (cached) {
     if (isGitTopLevelCacheEntryValid(effectiveCwd, cached)) {
@@ -831,6 +891,7 @@ function getGitTopLevel(cwd) {
     }
     gitTopLevelCacheMap.delete(key);
   }
+  if (cwdReal !== null && findGitMetadataDir(cwdReal) === null) return null;
   const probe = probeGitTopLevel(effectiveCwd);
   if (probe.status !== "ok") return null;
   cacheGitTopLevel(key, probe.root, effectiveCwd);
@@ -1116,8 +1177,8 @@ function callerVisibleTrustedRootLabel(trustedRoot) {
   const label = (0, import_path2.basename)(trustedRoot);
   return label.length > 0 ? label : "current repository";
 }
-function attachCanonicalWorkingDirectoryRoots(target, providedRoot, trustedRoot) {
-  canonicalWorkingDirectoryRoots.set(target, { providedRoot, trustedRoot });
+function attachCanonicalWorkingDirectoryRoots(target2, providedRoot, trustedRoot) {
+  canonicalWorkingDirectoryRoots.set(target2, { providedRoot, trustedRoot });
 }
 function canonicalRootAliases(root) {
   if (root.length === 0) {
@@ -1359,7 +1420,7 @@ function resolveMemoryUtilityRoot(cwd) {
 
 // src/hooks/memory-utility/record.ts
 var import_fs10 = require("fs");
-var import_path11 = require("path");
+var import_path12 = require("path");
 
 // src/lib/atomic-write.ts
 var fsSync = __toESM(require("fs"), 1);
@@ -1428,7 +1489,23 @@ function writeAllSync(fd, content, label, position = null) {
     throw new Error(`${label} size verification failed`);
   }
 }
-function verifyPrivateTempFile(fd, tempPath, label, operations) {
+var MODE_UNSUPPORTED_CODES = /* @__PURE__ */ new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL"]);
+function privateModeEnforced(fd) {
+  if (process.platform === "win32") return true;
+  const before = Number(fsSync.fstatSync(fd).mode) & 511;
+  if (before === 384) return true;
+  try {
+    fsSync.fchmodSync(fd, 384);
+  } catch (error) {
+    if (MODE_UNSUPPORTED_CODES.has(error.code ?? "")) return false;
+    throw error;
+  }
+  const after = Number(fsSync.fstatSync(fd).mode) & 511;
+  if (after === before) return false;
+  fsSync.fchmodSync(fd, before);
+  return true;
+}
+function verifyPrivateTempFile(fd, tempPath, label, operations, modeEnforced = true) {
   const fdStats = descriptorStats(fd, operations);
   let pathStats;
   try {
@@ -1437,7 +1514,7 @@ function verifyPrivateTempFile(fd, tempPath, label, operations) {
     throw new Error(`${label} temporary file was replaced before rename`);
   }
   const isWindows = process.platform === "win32";
-  const isPrivateRegularSingleLink = (stats) => stats.isFile() && (isWindows ? Number(stats.nlink) <= 1 : Number(stats.nlink) === 1) && (isWindows || (Number(stats.mode) & 511) === 384);
+  const isPrivateRegularSingleLink = (stats) => stats.isFile() && (isWindows ? Number(stats.nlink) <= 1 : Number(stats.nlink) === 1) && (isWindows || !modeEnforced || (Number(stats.mode) & 511) === 384);
   if (!isPrivateRegularSingleLink(fdStats) || !isPrivateRegularSingleLink(pathStats)) {
     throw new Error(
       `${label} temporary file must be a private regular single-link file`
@@ -1533,7 +1610,7 @@ function removeBackup(backupPath, operations) {
   } catch {
   }
 }
-function atomicWriteFileSync(filePath, content, hooks, operations) {
+function atomicWriteFileSync(filePath, content, hooks, operations, requirePrivateMode = false) {
   if (operations && (!filePath || path.basename(filePath) !== filePath || filePath === "." || filePath === "..")) throw new RangeError("contained atomic write requires a basename");
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
@@ -1544,9 +1621,13 @@ function atomicWriteFileSync(filePath, content, hooks, operations) {
   try {
     if (!operations) ensureDirSync(dir);
     fd = operations ? operations.open(tempPath, fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | fsSync.constants.O_WRONLY, 384) : fsSync.openSync(tempPath, "wx", 384);
+    const modeEnforced = privateModeEnforced(fd);
+    if (requirePrivateMode && !modeEnforced) {
+      throw new Error("atomic write target requires a filesystem that enforces 0600 mode");
+    }
     writeAllSync(fd, content, "atomic write");
     fsSync.fsyncSync(fd);
-    verifyPrivateTempFile(fd, tempPath, "atomic write", operations);
+    verifyPrivateTempFile(fd, tempPath, "atomic write", operations, modeEnforced);
     backupPath = preservePriorTarget(filePath, operations);
     hooks?.beforeRename?.({ fd, tempPath });
     renameSyncWithRetry(tempPath, filePath, (src, dst) => {
@@ -1600,9 +1681,9 @@ function atomicWriteFileSync(filePath, content, hooks, operations) {
     }
   }
 }
-function atomicWriteJsonSync(filePath, data, hooks, operations) {
+function atomicWriteJsonSync(filePath, data, hooks, operations, requirePrivateMode = false) {
   const jsonContent = JSON.stringify(data, null, 2);
-  atomicWriteFileSync(filePath, jsonContent, hooks, operations);
+  atomicWriteFileSync(filePath, jsonContent, hooks, operations, requirePrivateMode);
 }
 var ATOMIC_BATCH_MAX_CONTENT_BYTES = 1024 * 1024;
 
@@ -1681,7 +1762,7 @@ var PLATFORM = process.platform;
 var DEFAULT_STALE_LOCK_MS = 3e4;
 var DEFAULT_RETRY_DELAY_MS = 50;
 var NOT_STALE = { stale: false };
-var STALE = { stale: true, reusedPidPayload: null };
+var STALE = { stale: true, judgedPayload: null };
 function isLiveProcess(pid) {
   if (!isProcessAlive(pid)) return false;
   if (process.platform === "linux") {
@@ -1855,12 +1936,21 @@ function isLockStale(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles) 
       const live = isLiveProcess(ownerPid);
       if (live && !isReusedPid(ownerPid, ownerStart, ownerNs)) return NOT_STALE;
       if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return NOT_STALE;
-      return live ? { stale: true, reusedPidPayload: raw } : STALE;
+      return { stale: true, judgedPayload: raw };
     }
     if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return NOT_STALE;
-    return ageMs >= incompleteGraceMs ? STALE : NOT_STALE;
+    return ageMs >= incompleteGraceMs ? { stale: true, judgedPayload: raw } : NOT_STALE;
   } catch {
     return NOT_STALE;
+  }
+}
+function unlinkStaleLock(lockPath) {
+  try {
+    (0, import_fs5.unlinkSync)(lockPath);
+  } catch (err) {
+    const code = err && typeof err === "object" && "code" in err ? err.code : void 0;
+    const readOnly = code === "EROFS" || (code === "EACCES" || code === "EPERM") && process.platform !== "win32";
+    if (readOnly) throw err;
   }
 }
 function unlinkIfUnchanged(lockPath, judgedPayload) {
@@ -1871,10 +1961,7 @@ function unlinkIfUnchanged(lockPath, judgedPayload) {
     return err !== null && typeof err === "object" && "code" in err && err.code === "ENOENT";
   }
   if (current !== judgedPayload) return false;
-  try {
-    (0, import_fs5.unlinkSync)(lockPath);
-  } catch {
-  }
+  unlinkStaleLock(lockPath);
   return true;
 }
 function tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles) {
@@ -1926,13 +2013,10 @@ function tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFile
     if (err && typeof err === "object" && "code" in err && err.code === "EEXIST") {
       const verdict = isLockStale(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
       if (!verdict.stale) return null;
-      if (verdict.reusedPidPayload !== null) {
-        if (!unlinkIfUnchanged(lockPath, verdict.reusedPidPayload)) return null;
+      if (verdict.judgedPayload !== null) {
+        if (!unlinkIfUnchanged(lockPath, verdict.judgedPayload)) return null;
       } else {
-        try {
-          (0, import_fs5.unlinkSync)(lockPath);
-        } catch {
-        }
+        unlinkStaleLock(lockPath);
       }
       try {
         return createLock();
@@ -1990,7 +2074,7 @@ function withFileLockSync(lockPath, fn, opts) {
   }
 }
 function sleep(ms) {
-  return new Promise((resolve6) => setTimeout(resolve6, ms));
+  return new Promise((resolve7) => setTimeout(resolve7, ms));
 }
 async function acquireFileLock(lockPath, opts) {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
@@ -2254,9 +2338,26 @@ var pairValue = (d) => {
 var PAIR_FORMS = QUOTE_DEPTHS.map((d) => new RegExp(String.raw`${d}(${stringBody(d)}*)${d}${WS}*:${WS}*(${pairValue(d)})`, "g"));
 var SECRET_PAIR_NAME = new RegExp(String.raw`${ENGLISH_KEYWORDS}|${localNames(false)}|^securestring$`, "i");
 
+// scripts/lib/onepassword.mjs
+var import_secret_command = __toESM(require_secret_command(), 1);
+
 // scripts/lib/secret-store.mjs
 var NONCE_TTL_MS = 10 * 6e4;
 var MAX_VALUE_BYTES = 64 * 1024;
+
+// scripts/lib/secret-audit.mjs
+var import_node_module = require("node:module");
+var require2 = (0, import_node_module.createRequire)(__importMetaUrl);
+var Database = null;
+var loadError = "unknown error";
+try {
+  const loaded = require2("better-sqlite3");
+  const candidate = typeof loaded === "function" ? loaded : loaded?.default;
+  if (typeof candidate !== "function") throw new Error("better-sqlite3 did not export a Database constructor");
+  Database = candidate;
+} catch (error) {
+  loadError = error instanceof Error ? error.message : String(error);
+}
 
 // src/hooks/memory-recall/gate.ts
 var PAST_QUESTION = new RegExp("(?<!\\p{L})(ostatnio|wcze\u015Bniej|pami\u0119tasz|jak ustalili\u015Bmy|dlaczego wybrali\u015Bmy|last time|we decided|remember)(?!\\p{L})", "iu");
@@ -2295,13 +2396,389 @@ function readState(root, sessionId) {
 
 // src/hooks/project-memory/storage.ts
 var import_promises = __toESM(require("fs/promises"), 1);
-var import_path8 = __toESM(require("path"), 1);
+var import_path9 = __toESM(require("path"), 1);
 
 // src/hooks/project-memory/constants.ts
 var CACHE_EXPIRY_MS = 24 * 60 * 60 * 1e3;
 
 // src/hooks/project-memory/storage.ts
 var import_fs7 = require("fs");
+
+// src/features/memory-publish/drainer.ts
+var import_node_url = require("node:url");
+var here = (0, import_node_url.fileURLToPath)(__importMetaUrl);
+
+// scripts/lib/off-record-gate.mjs
+var import_node_fs2 = require("node:fs");
+var import_node_path = require("node:path");
+
+// scripts/lib/state-lock.mjs
+var import_module = require("module");
+var require3 = (0, import_module.createRequire)(__importMetaUrl);
+var SQLITE_NATIVE_BINDING = "better_sqlite3.node";
+var SQLITE_NATIVE_BINDING_REMEDIATION = "Run `npm rebuild better-sqlite3` in the OMC plugin directory, then restart Claude Code.";
+var Database2 = null;
+var sqliteBindingLoadError = null;
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+function nativeBindingDiagnostic(detail) {
+  const normalizedDetail = detail?.split(/\r?\n/, 1)[0].replace(/\s+/g, " ").trim().slice(0, 240);
+  const suffix = normalizedDetail ? ` Loader error: ${normalizedDetail}` : "";
+  return `better-sqlite3 native binding (${SQLITE_NATIVE_BINDING}) is unavailable. State mutation is using the file-lock fallback. ${SQLITE_NATIVE_BINDING_REMEDIATION}${suffix}`;
+}
+try {
+  const loaded = require3("better-sqlite3");
+  const candidate = typeof loaded === "function" ? loaded : loaded?.default;
+  if (typeof candidate !== "function") throw new Error("better-sqlite3 did not export a Database constructor");
+  Database2 = candidate;
+} catch (error) {
+  sqliteBindingLoadError = nativeBindingDiagnostic(errorMessage(error));
+}
+
+// scripts/lib/off-record-gate.mjs
+function offRecordSwitchOn(env = process.env) {
+  return String(env.OMC_OFF_RECORD ?? "").trim() === "1";
+}
+function markerName(sessionId) {
+  return String(sessionId ?? "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
+}
+function jevLogDirOf(env) {
+  const home = env.OS === "Windows_NT" ? env.USERPROFILE || env.HOME : env.HOME;
+  return env.OMC_JEV_LOG_DIR || (home ? (0, import_node_path.join)(home, ".omc", "state", "jev") : void 0);
+}
+function offRecordMarkerPath(sessionId, env = process.env) {
+  if (!sessionId) return void 0;
+  const logDir = jevLogDirOf(env);
+  return logDir ? (0, import_node_path.join)(logDir, "off-record", markerName(sessionId)) : void 0;
+}
+function markerStandsSync(path4) {
+  try {
+    (0, import_node_fs2.lstatSync)(path4);
+    return true;
+  } catch (error) {
+    if (error?.code !== "ENOENT") return true;
+  }
+  for (let dir = (0, import_node_path.dirname)(path4); ; dir = (0, import_node_path.dirname)(dir)) {
+    try {
+      return !(0, import_node_fs2.statSync)(dir).isDirectory();
+    } catch (error) {
+      if (error?.code !== "ENOENT") return true;
+    }
+    if ((0, import_node_path.dirname)(dir) === dir) return false;
+  }
+}
+function offRecordMarkedSync(sessionId, env = process.env) {
+  if (!offRecordSwitchOn(env)) return false;
+  const path4 = offRecordMarkerPath(sessionId, env);
+  return path4 !== void 0 && markerStandsSync(path4);
+}
+
+// scripts/lib/public-boundary.mjs
+var import_path8 = require("path");
+var import_url2 = require("url");
+
+// scripts/lib/public-safe-text.mjs
+var CATEGORY_CREDENTIAL = "credential";
+var CATEGORY_CREDENTIAL_WORD = "credential_word";
+var CATEGORY_CREDENTIAL_LABEL = "credential_label";
+var CATEGORY_LOCAL_PATH = "local_path";
+var CATEGORY_REMOTE_LOCATION = "remote_location";
+var LOCAL_ROOTS = "Users|home|Volumes|private|tmp|var|etc|opt|srv|mnt|root|data|workspace|workspaces";
+var TOKEN_RUN = String.raw`[^\s\x60'"<>]`;
+var LABEL = "(?:Bearer|token|password|secret)";
+var HTTP_STATUS_EXCLUSION = String.raw`(?!(?:Bearer|token)\s+[1-5][0-9]{2}(?![A-Za-z0-9._~+/=-]))`;
+var CONNECTOR = String.raw`(?:\s*[,;-]|\s+(?:set\s+to|is|are|was|were|set|to|of|with)\b|\s)\s*`;
+var SHAPE_VALUE_TOKEN = String.raw`(?=[A-Za-z0-9._~+/=-]*[0-9+/=])[A-Za-z0-9._~+/-][A-Za-z0-9._~+/=-]*`;
+var OPAQUE_VALUE_RUN = "[A-Za-z]{16,}";
+var QUOTED_SECRET_VALUE2 = String.raw`["'][^"'\s]+["']`;
+var BACKTICK_SECRET_VALUE = String.raw`\x60(?![^\x60\s]*\$\{)[^\x60\s]+\x60`;
+var ASSIGNED_QUOTED_VALUE = String.raw`(?:${QUOTED_SECRET_VALUE2}|${BACKTICK_SECRET_VALUE})`;
+var VALUE_RUN = String.raw`[^\s\x60'"<>(){}\[\];,]`;
+var UNQUOTED_RUN = String.raw`(?<run>[^\s\x60'"<>(){}\[\];,=]${VALUE_RUN}*)`;
+var ASSIGNMENT = String.raw`(?::=|[=:])`;
+var VALUE_END = String.raw`(?!${VALUE_RUN})(?!\()`;
+var IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+var MEMBER_CHAIN = /^[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\?\.|!\.|::|\.)(?:[A-Za-z_$][A-Za-z0-9_$]*|[0-9]+))+$/;
+var MEMBER_SEPARATOR = /\?\.|!\.|::|\./;
+var NAME_DIGIT_MEMBER = /^[A-Za-z_$]*[0-9][A-Za-z_$]*$/;
+var MEMBER_MAX_LENGTH = 40;
+var LEADING_OPERATOR = /^(?:!!|[&*!$])/;
+var CLOSING_STAR = /\*\.?$/;
+function isCodeValue(run, next) {
+  if (next === "(") return true;
+  if (/^(?:[0-9]{1,5}(?:[|%*]+[0-9]{1,5})*[|%*]*|\$[0-9]+|%[a-zA-Z])$/.test(run)) return true;
+  let rest = run;
+  const prefix = [];
+  for (let found = LEADING_OPERATOR.exec(rest); found !== null; found = LEADING_OPERATOR.exec(rest)) {
+    prefix.push(found[0]);
+    rest = rest.slice(found[0].length);
+  }
+  if (prefix[prefix.length - 1] === "*" && rest.startsWith(".")) rest = rest.slice(1);
+  for (; ; ) {
+    if (rest.endsWith("*.")) rest = rest.slice(0, -2);
+    else if (/[!?*]$/.test(rest) || next === ">" && rest.endsWith("-")) rest = rest.slice(0, -1);
+    else break;
+  }
+  if (rest === "") return true;
+  const reference = prefix.some((operator) => operator === "&" || operator === "*" && !CLOSING_STAR.test(run));
+  if (MEMBER_CHAIN.test(rest)) return isCodeChain(rest, reference);
+  if (IDENT.test(rest)) {
+    if (!/[0-9]/.test(rest)) return true;
+    return reference || prefix.includes("!!");
+  }
+  return !/[0-9!@#%^&*+/=]/.test(rest);
+}
+function isCodeChain(rest, reference) {
+  const members = rest.split(MEMBER_SEPARATOR);
+  if (members.some((member) => member.length > MEMBER_MAX_LENGTH)) return false;
+  if (/^[0-9]+$/.test(members[members.length - 1])) return reference;
+  return members.every((member) => !/[0-9]/.test(member) || NAME_DIGIT_MEMBER.test(member));
+}
+function isUnquotedValue(match) {
+  return !isCodeValue(match.groups.run, match.input.charAt(match.index + match[0].length));
+}
+function isBacktickValue(tick) {
+  if (tick.length < 7 || !/[0-9]/.test(tick) || /^[A-Z0-9]*_[A-Z0-9_]*$/.test(tick)) return false;
+  return !(MEMBER_CHAIN.test(tick) && isCodeChain(tick, false));
+}
+var URL_USERINFO = String.raw`(?<![a-z0-9+.-])(?:(?:(?<=\w)[a-z][a-z0-9]*|[0-9][a-z0-9]*)?[+.-]+(?:[0-9][a-z0-9]*[+.-]+)*)?\b[a-z][a-z0-9+.-]*://[^/\s:@\x60'"<>]+:[^/\s@\x60'"<>]+@[^\s\x60'"<>]*`;
+var PROVIDER_TOKEN = String.raw`\bgh[pousr]_[a-z0-9]{16,}\b|\bgithub_pat_[a-z0-9_]{20,}|\b(?:akia|asia)[a-z0-9]{16}\b|\bxox[baprs]-[a-z0-9-]{10,}|\baiza[a-z0-9_-]{20,}|\b(?:sk|rk)_(?:live|test)_[a-z0-9]{12,}|\bsk-(?:proj|svcacct|admin)-[a-z0-9_-]{20,}|\bsk-ant-[a-z0-9_-]{20,}|\bnpm_[a-z0-9]{20,}|\bpypi-[a-z0-9_-]{20,}|\beyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\b|\bglpat-[a-z0-9_-]{20,}|\bhf_[a-z0-9]{30,}|\bsg\.(?=[a-z0-9_-]*[0-9])[a-z0-9_-]{20,}\.[a-z0-9_-]{30,}`;
+var SECRET_LIKE = new RegExp(
+  String.raw`(?:\bbearer\s+[a-z0-9._~+/=-]{16,}|${URL_USERINFO}|` + String.raw`(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}|` + String.raw`\b(?:ak|sk)["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}|` + String.raw`(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|` + `(?:${PROVIDER_TOKEN})|` + String.raw`(?:password|secret)["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}|` + String.raw`-{3,}\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\s\S]*?(?:-{3,}\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|` + // A quoted header name is code (`'x-api-key': resolvedProviderKey`): no quote may stand between the name and the colon.
+  String.raw`(?<![A-Za-z0-9])x-[a-z0-9-]*(?:key|token|secret)\s*:\s*[a-z]{16,}${VALUE_END}|` + // A camel-case label (`botToken`, `maxToken`) carries a value only when quoted: unquoted it is code (`maxToken: 200000`).
+  String.raw`(?:(?<![A-Za-z0-9])token["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}|[A-Za-z0-9]token["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}))`,
+  "gi"
+);
+var SECRET_LIKE_UNQUOTED = new RegExp(
+  String.raw`(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key|\b(?:ak|sk)|(?:password|secret)|(?<![A-Za-z0-9])token)["']?\s*${ASSIGNMENT}\s*${UNQUOTED_RUN}`,
+  "gi"
+);
+var LOCAL_PATH_SURFACE = new RegExp(
+  String.raw`(?:(?<![:/A-Za-z0-9])(?:/(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?|[A-Za-z]:[\\/](?:${TOKEN_RUN}+)?|\\\\[A-Za-z0-9_.-]{2,}\\(?!\\)(?:[A-Za-z0-9_.-]{2}|[A-Za-z]\$)${TOKEN_RUN}*)|(?<=:)/(?:home|Users|root)/(?:${TOKEN_RUN}+)?)`,
+  "gi"
+);
+var MULTI_SLASH_LOCAL_PATH = new RegExp(
+  String.raw`(?<![:/A-Za-z0-9])(?:/{2,})(?:${LOCAL_ROOTS})/(?:${TOKEN_RUN}+)?`,
+  "gi"
+);
+var EXPLICIT_LOCAL_PATH = new RegExp(String.raw`(?<![A-Za-z0-9_])(?:file|path):[\\/]+(?:${LOCAL_ROOTS})[\\/]`, "gi");
+var REMOTE_LOCATION = /\b(?:https?|file|s3|gs|tos|hdfs):\/\//gi;
+var CATEGORIZED_LOCAL_PATH = /(?<![A-Za-z0-9_.-])\/Users\//g;
+var HTTP_URL = new RegExp(String.raw`\bhttps?://${TOKEN_RUN}+`, "gi");
+var CATEGORIZED_RULES = [
+  { pattern: CATEGORIZED_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: "absolute home-directory path", subject: "masked" },
+  { pattern: new RegExp(String.raw`\b${HTTP_STATUS_EXCLUSION}${LABEL}${CONNECTOR}(?:${SHAPE_VALUE_TOKEN}|${OPAQUE_VALUE_RUN})`, "gi"), category: CATEGORY_CREDENTIAL_LABEL, reason: "credential label carrying a shaped value" },
+  { pattern: new RegExp(String.raw`\b${LABEL}${CONNECTOR}${QUOTED_SECRET_VALUE2}`, "gi"), category: CATEGORY_CREDENTIAL_LABEL, reason: "credential label carrying a quoted value" },
+  // A copula before a backtick value names the value when the value is a credential (`isBacktickValue`). Without the
+  // copula a backtick is prose (a Markdown cell), which the rule above does not read.
+  { pattern: new RegExp(String.raw`\b${LABEL}\s+(?:is\s+set\s+to|is|set\s+to)\s*(?=\x60[^\x60\s]*[0-9])\x60(?![^\x60\s]*\$\{)(?<tick>[^\x60\s]+)\x60`, "gi"), category: CATEGORY_CREDENTIAL_LABEL, reason: "credential label carrying a quoted value", accept: (match) => isBacktickValue(match.groups.tick) },
+  { pattern: /\bAuthorization["']?\s*[:=]/gi, category: CATEGORY_CREDENTIAL, reason: "authorization header/assignment shape" },
+  { pattern: /[Bb]asic\s+(?=[A-Za-z0-9+/=]*[a-z])(?=[A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/=]{16,}/g, category: CATEGORY_CREDENTIAL, reason: "basic-auth credential value" },
+  { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*${ASSIGNMENT}\s*${ASSIGNED_QUOTED_VALUE}`, "gi"), category: CATEGORY_CREDENTIAL, reason: "credential-word assignment shape" },
+  { pattern: new RegExp(String.raw`\b${LABEL}["']?\s*${ASSIGNMENT}\s*${UNQUOTED_RUN}`, "gi"), category: CATEGORY_CREDENTIAL, reason: "credential-word assignment shape", accept: isUnquotedValue },
+  { pattern: /\bBearer\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: "bearer auth scheme word" },
+  { pattern: /\bpassword\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: "password word" },
+  { pattern: /\bsecret\b/gi, category: CATEGORY_CREDENTIAL_WORD, reason: "secret word" }
+];
+var SHAPE_RULES = [
+  { pattern: SECRET_LIKE, category: CATEGORY_CREDENTIAL, reason: "credential-like value shape" },
+  { pattern: SECRET_LIKE_UNQUOTED, category: CATEGORY_CREDENTIAL, reason: "credential-like value shape", accept: isUnquotedValue },
+  // An env line (`NAME=value`, optionally after `export`) whose value is a letter run of 16 characters or more.
+  // The uppercase name at the start of a line is what makes it env syntax; `const NAME=...` is code. The name must carry a
+  // credential word (KEY, TOKEN, SECRET, PASS, PWD, CREDENTIAL): `NODE_ENV=productionenvironment` is configuration.
+  { pattern: new RegExp(String.raw`^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASS|PWD|CREDENTIAL)[A-Z0-9_]*=[A-Za-z]{16,}${VALUE_END}`, "gm"), category: CATEGORY_CREDENTIAL, reason: "credential-like value shape" },
+  { pattern: LOCAL_PATH_SURFACE, category: CATEGORY_LOCAL_PATH, reason: "local filesystem path", subject: "masked" },
+  { pattern: MULTI_SLASH_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: "local filesystem path", subject: "masked" },
+  { pattern: EXPLICIT_LOCAL_PATH, category: CATEGORY_LOCAL_PATH, reason: "file or path: local location", subject: "masked" },
+  { pattern: REMOTE_LOCATION, category: CATEGORY_REMOTE_LOCATION, reason: "raw remote location URL" }
+];
+
+// scripts/lib/tdd-guard.mjs
+var import_node_fs4 = require("node:fs");
+
+// scripts/lib/bash-write-targets.mjs
+var import_node_fs3 = require("node:fs");
+var import_node_path2 = require("node:path");
+
+// scripts/lib/shell-parse.mjs
+var indexOperand = /(?:-?\d+|\$[\p{L}\p{Nd}_:]+)/u.source;
+var indexExpression = String.raw`\[[ \t]*${indexOperand}(?:[ \t]*[+*/%-][ \t]*${indexOperand})*[ \t]*\]`;
+var targetRoot = /[ \t]*(?:\[[\p{L}\p{Nd}_.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\p{L}\p{Nd}_:]+|\{[^{}\\`]+\})/u.source;
+var memberName = /(?:\.[ \t]*\$(?:[\p{L}\p{Nd}_:]+|\{[^{}\\`]+\})|\.[\p{L}\p{Nd}_]+)/u.source;
+var target = String.raw`${targetRoot}(?:${memberName}|${indexExpression})*[ \t]*`;
+var powerShellAssignment = String.raw`(^|[;(\n{}])(?:${target}(?:,${target})*(?:[+*/%-]|\?\?)?=)+`;
+var endsAssignment = new RegExp(`${powerShellAssignment}[ \\t]*$`, "u");
+
+// scripts/lib/shell-wrappers.mjs
+var DEV_WRAPPERS = {
+  sudo: { val: ["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--chroot", "--role", "--type", "--other-user", "--command-timeout"], assign: true },
+  doas: { val: ["-u", "-C"] },
+  env: { val: ["-u", "-C", "-S", "-a", "--unset", "--chdir", "--argv0"], assign: true },
+  command: { val: [] },
+  builtin: { val: [] },
+  busybox: { val: [] },
+  exec: { val: ["-a"] },
+  nice: { val: ["-n", "--adjustment"] },
+  ionice: { val: ["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"] },
+  nohup: { val: [] },
+  timeout: { val: ["-s", "--signal", "-k", "--kill-after"], skip: 1 },
+  stdbuf: { val: ["-i", "-o", "-e", "--input", "--output", "--error"] },
+  setsid: { val: [] },
+  time: { val: ["-f", "-o", "--format", "--output"] },
+  coproc: { val: [] },
+  xargs: { val: ["-n", "-I", "-L", "-P", "-d", "-E", "-s", "-a", "--max-args", "--max-procs", "--delimiter", "--max-chars", "--arg-file", "--process-slot-var"], opt: "lei" }
+  // opt: -l, -e and -i (and their long forms) take an attached value only, so the rest of a cluster after them is that value
+};
+var SCAN = { scan: true, val: [] };
+var GIT_WRAPPERS = {
+  ...DEV_WRAPPERS,
+  xargs: { ...DEV_WRAPPERS.xargs, input: true, replace: true },
+  gxargs: { ...DEV_WRAPPERS.xargs, input: true, replace: true },
+  gtimeout: DEV_WRAPPERS.timeout,
+  gnice: DEV_WRAPPERS.nice,
+  env: { ...DEV_WRAPPERS.env, text: ["-S", "--split-string"] },
+  sudo: { ...DEV_WRAPPERS.sudo, shell: ["-s", "-i", "--login", "--shell"] },
+  chrt: { val: ["-T", "--sched-runtime", "-P", "--sched-period", "-D", "--sched-deadline"], skip: 1 },
+  taskset: { val: [], skip: 1 },
+  flock: { val: ["-E", "--conflict-exit-code", "-w", "--timeout"], skip: 1, text: ["-c", "--command"] },
+  script: { val: ["-E", "--echo", "-I", "--log-in", "-O", "--log-out", "-B", "--log-io", "-T", "--log-timing", "-m", "--logging-format", "-o", "--output-limit"], opt: "t", skip: 1, text: ["-c", "--command"], shellInput: true },
+  watch: { val: ["-n", "--interval"], joined: true },
+  parallel: { val: [], parallel: true },
+  sem: { val: [], parallel: true },
+  find: SCAN,
+  su: SCAN,
+  strace: SCAN,
+  ltrace: SCAN,
+  unshare: SCAN,
+  chroot: SCAN,
+  nsenter: SCAN,
+  runuser: SCAN,
+  pkexec: SCAN,
+  "systemd-run": SCAN,
+  firejail: SCAN,
+  bwrap: SCAN,
+  setpriv: SCAN,
+  prlimit: SCAN,
+  numactl: SCAN,
+  fakeroot: SCAN,
+  unbuffer: SCAN,
+  caffeinate: SCAN,
+  arch: SCAN,
+  sg: SCAN
+};
+
+// scripts/lib/shell-options.mjs
+var POSIX_SHELL_OPTIONS = {
+  script: "c",
+  init: null,
+  textRest: false,
+  value: "oO",
+  valueRest: "",
+  readings: [true],
+  optionsAfterScript: false,
+  scriptLong: ["--command"],
+  initLong: [],
+  valueLong: ["--rcfile", "--init-file"]
+};
+var BOTH_FORMS_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, readings: [true, false] };
+var CSH_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, value: "", valueRest: "D", readings: [false], valueLong: [] };
+
+// scripts/lib/bash-write-targets.mjs
+var WRITE_WRAPPERS = {
+  ...DEV_WRAPPERS,
+  flock: { val: ["-E", "--conflict-exit-code", "-w", "--timeout", "--wait"], skip: 1, text: ["-c", "--command"] },
+  // flock [OPTION] FILE COMMAND, or FILE -c TEXT
+  runuser: { val: ["-u", "--user", "-g", "--group", "-G", "--supp-group", "-s", "--shell", "-w", "--whitelist-environment"], skip: 1, text: ["-c", "--command", "--session-command"], anywhere: true, user: ["-u", "--user"] }
+  // the user is the first operand, unless -u names it; the last -c TEXT before -- is the command, wherever it stands
+};
+var DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+function isAbsolutePath(p) {
+  return p.startsWith("/") || DRIVE_PATH.test(p);
+}
+function absoluteDir(p) {
+  return DRIVE_PATH.test(p) ? winDir(import_node_path2.win32.normalize(p)) : import_node_path2.posix.normalize(p).replace(/\/+$/, "") || "/";
+}
+function joinDir(from, rel) {
+  return DRIVE_PATH.test(from) ? winDir(import_node_path2.win32.join(from, rel)) : import_node_path2.posix.normalize(`${from}/${rel}`).replace(/\/+$/, "") || "/";
+}
+function winDir(p) {
+  return p.length > 3 ? p.replace(/[\\/]+$/, "") : p;
+}
+var anyPathJudge = {
+  lexicalMembers: true,
+  begin() {
+  },
+  locate(raw, _follow, resolve7, cwd) {
+    if (raw === "" || raw.includes("\0") || raw.startsWith("~")) return null;
+    if (isAbsolutePath(raw)) return absoluteDir(raw);
+    if (!resolve7 || typeof cwd !== "string") return null;
+    return joinDir(cwd, raw);
+  },
+  keep: (kind) => kind !== "metadata",
+  // a mode, owner, ACL or time change of a file is no write of its content
+  unknown: () => null,
+  protectedDir: () => false,
+  sinkDevice: () => false,
+  nested: (what) => ({ what, unread: true }),
+  // the claim judge tells a link from a directory for ln -n; lstat, so the link itself is read
+  isSymlink: (path4) => {
+    try {
+      return (0, import_node_fs3.lstatSync)(path4).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  }
+};
+
+// scripts/lib/tdd-guard.mjs
+var SOURCE_EXTENSIONS = /* @__PURE__ */ new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h", ".hpp", ".swift", ".scala"]);
+var hardeningJudge = { ...anyPathJudge, keep: () => true };
+var claimJudge = {
+  ...hardeningJudge,
+  namesEntries: true,
+  isDirectory: (path4) => {
+    try {
+      return (0, import_node_fs4.statSync)(path4).isDirectory();
+    } catch {
+      return false;
+    }
+  },
+  exists: (path4) => {
+    try {
+      (0, import_node_fs4.statSync)(path4);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+};
+var DEFAULT_TDD_RULES = Object.freeze({
+  testPaths: ["**/*.test.*", "**/*.spec.*", "**/*_test.go", "**/test_*.py", "**/*_test.py", "**/test/**", "**/tests/**", "**/__tests__/**", "**/spec/**", "**/e2e/**", "**/__mocks__/**", "**/fixtures/**"],
+  sourceExt: [...SOURCE_EXTENSIONS],
+  ignore: ["**/.omc/**", "**/*.config.*", "**/*.d.ts"]
+});
+var RULE_FIELDS = new Set(Object.keys(DEFAULT_TDD_RULES));
+var DEFAULT_TDD_INSTRUCTIONS = [
+  "1. A source change must follow a red run of the failing test for this change: DENY when the test state says no red test run came after the last test edit."
+].join("\n") + "\n";
+
+// scripts/lib/public-boundary.mjs
+var PUBLIC_BOUNDARY_READ_BYTES = 256 * 1024;
+var PUSH_GIT_MAX_BUFFER = 64 * 1024 * 1024;
+var PUBLIC_SAFE_TEXT_PATH = (0, import_path8.join)((0, import_path8.dirname)((0, import_url2.fileURLToPath)(__importMetaUrl)), "public-safe-text.mjs");
+var BUILTIN_VALUE_OPTIONS = /* @__PURE__ */ new Map([
+  ["read", new Set("adinNptu")],
+  ["mapfile", new Set("cCdnOsu")],
+  ["readarray", new Set("cCdnOsu")]
+]);
+
+// scripts/lib/utf8-bom.mjs
+function stripLeadingUtf8Bom(content) {
+  return content.startsWith("\uFEFF") ? content.slice(1) : content;
+}
+
+// src/hooks/project-memory/storage.ts
 function getMemoryPath(projectRoot) {
   return getWorktreeProjectMemoryPath(projectRoot);
 }
@@ -2316,7 +2793,7 @@ function normalizeProjectMemory(memory) {
 function readableMemoryPath(projectRoot) {
   const own = getMemoryPath(projectRoot);
   if ((0, import_fs7.existsSync)(own) || getGitTopLevel(projectRoot) || findWorkspaceRoot(projectRoot)) return own;
-  const legacy = import_path8.default.join(getOmcRoot(projectRoot), "project-memory.json");
+  const legacy = import_path9.default.join(getOmcRoot(projectRoot), "project-memory.json");
   return (0, import_fs7.existsSync)(legacy) ? legacy : own;
 }
 async function loadProjectMemory(projectRoot) {
@@ -2343,7 +2820,7 @@ function parseProjectMemory(content) {
   }
 }
 function canonicalPath(p) {
-  const resolved = import_path8.default.resolve(p);
+  const resolved = import_path9.default.resolve(p);
   try {
     return (0, import_fs7.realpathSync)(resolved);
   } catch {
@@ -2354,12 +2831,8 @@ function canonicalPath(p) {
 // src/hooks/wiki/storage.ts
 var import_crypto4 = require("crypto");
 var import_fs9 = require("fs");
-var import_path10 = require("path");
-
-// scripts/lib/utf8-bom.mjs
-function stripLeadingUtf8Bom(content) {
-  return content.startsWith("\uFEFF") ? content.slice(1) : content;
-}
+var import_module2 = require("module");
+var import_path11 = require("path");
 
 // src/utils/frontmatter.ts
 function unquoteYamlScalar(value) {
@@ -2409,7 +2882,7 @@ var WIKI_SCHEMA_VERSION = 1;
 
 // src/hooks/wiki/history.ts
 var import_fs8 = require("fs");
-var import_path9 = require("path");
+var import_path10 = require("path");
 var HISTORY_DIR = ".history";
 var INDEX_FILE = "index.jsonl";
 function unsafePageFilename(filename) {
@@ -2420,10 +2893,10 @@ function historySlug(filename) {
   return filename === ".md" ? ".md" : filename.slice(0, -".md".length);
 }
 function historyDirFor(wikiDir, filename) {
-  return (0, import_path9.join)(wikiDir, HISTORY_DIR, historySlug(filename));
+  return (0, import_path10.join)(wikiDir, HISTORY_DIR, historySlug(filename));
 }
 function readHistoryRows(wikiDir, filename) {
-  const indexPath = (0, import_path9.join)(historyDirFor(wikiDir, filename), INDEX_FILE);
+  const indexPath = (0, import_path10.join)(historyDirFor(wikiDir, filename), INDEX_FILE);
   if (!(0, import_fs8.existsSync)(indexPath)) return [];
   return (0, import_fs8.readFileSync)(indexPath, "utf-8").split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line));
 }
@@ -2438,7 +2911,7 @@ var RESERVED_FILES = /* @__PURE__ */ new Set([INDEX_FILE2, LOG_FILE, ENVIRONMENT
 function isSchemaFile(wikiDir, filename) {
   if (filename === SCHEMA_FILE) return true;
   if (filename.toLowerCase() !== SCHEMA_FILE.toLowerCase()) return false;
-  return isSameFile((0, import_path10.join)(wikiDir, SCHEMA_FILE), (0, import_path10.join)(wikiDir, filename));
+  return isSameFile((0, import_path11.join)(wikiDir, SCHEMA_FILE), (0, import_path11.join)(wikiDir, filename));
 }
 function isSameFile(first, second) {
   try {
@@ -2450,7 +2923,10 @@ function isSameFile(first, second) {
   }
 }
 function getWikiDir(root) {
-  return (0, import_path10.join)(getOmcRoot(root), WIKI_DIR);
+  return (0, import_path11.join)(getOmcRoot(root), WIKI_DIR);
+}
+function isYamlTrue(value) {
+  return value !== void 0 && /^(true|yes|on)$/i.test(value);
 }
 function parseFrontmatter(raw) {
   const normalized = stripLeadingUtf8Bom(raw).replace(/\r\n/g, "\n");
@@ -2460,11 +2936,13 @@ function parseFrontmatter(raw) {
   const content = match[2];
   try {
     const fm = parseSimpleYaml(knownFrontmatterLines(yamlBlock));
+    const blockLists = readBlockLists(yamlBlock);
+    const listValue = (key, value) => blockLists.get(key) ?? parseYamlArray(value);
     const relations = parseRelations(fm.relations);
-    const aliases = parseYamlArray(fm.aliases);
-    const mergedFrom = parseYamlArray(fm.merged_from);
-    const supersedes = parseYamlArray(fm.supersedes);
-    const conflictWith = parseYamlArray(fm.conflict_with);
+    const aliases = listValue("aliases", fm.aliases);
+    const mergedFrom = listValue("merged_from", fm.merged_from);
+    const supersedes = listValue("supersedes", fm.supersedes);
+    const conflictWith = listValue("conflict_with", fm.conflict_with);
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find((value) => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -2479,12 +2957,12 @@ function parseFrontmatter(raw) {
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter = {
       title: String(fm.title || ""),
-      tags: parseYamlArray(fm.tags),
+      tags: listValue("tags", fm.tags),
       created: String(fm.created || (/* @__PURE__ */ new Date()).toISOString()),
       // A page without an updated line was last changed when it was created; no later time is made up for it.
       updated: String(fm.updated || fm.created || (/* @__PURE__ */ new Date()).toISOString()),
-      sources: parseYamlArray(fm.sources),
-      links: parseYamlArray(fm.links),
+      sources: listValue("sources", fm.sources),
+      links: listValue("links", fm.links),
       category: fm.category || "reference",
       confidence: fm.confidence || "medium",
       schemaVersion: Number(fm.schemaVersion) || WIKI_SCHEMA_VERSION,
@@ -2499,9 +2977,9 @@ function parseFrontmatter(raw) {
       ...fm.valid_until ? { valid_until: fm.valid_until } : {},
       ...fm.lifecycle_at ? { lifecycle_at: fm.lifecycle_at } : {},
       ...fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {},
-      ...fm.conflicted === "true" ? { conflicted: true } : {},
+      ...isYamlTrue(fm.conflicted) ? { conflicted: true } : {},
       ...conflictWith.length > 0 ? { conflict_with: conflictWith } : {},
-      ...fm.recall === "true" ? { recall: true } : {},
+      ...isYamlTrue(fm.recall) ? { recall: true } : {},
       ...fm.recall_summary ? { recall_summary: fm.recall_summary } : {},
       ...extra.length > 0 ? { extra } : {}
     };
@@ -2585,6 +3063,46 @@ function unknownFrontmatterLines(yamlBlock, claimed) {
   }
   return lines;
 }
+var BLOCK_LIST_KEYS = /* @__PURE__ */ new Set([
+  "tags",
+  "sources",
+  "links",
+  "aliases",
+  "supersedes",
+  "merged_from",
+  "conflict_with"
+]);
+var BLOCK_LIST_ITEM_LINE = /^[ \t]*-[ \t]+\S/;
+function readBlockLists(yamlBlock) {
+  const lines = yamlBlock.split("\n");
+  const lists = /* @__PURE__ */ new Map();
+  for (let start = 0; start < lines.length; start++) {
+    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(lines[start])?.[1];
+    if (key === void 0 || !BLOCK_LIST_KEYS.has(key)) continue;
+    const value = lines[start].slice(lines[start].indexOf(":") + 1).trim();
+    const items = value === "" || value.startsWith("#") ? readBlockListItems(lines, start, key) : null;
+    if (items) lists.set(key, items);
+    else lists.delete(key);
+  }
+  return lists;
+}
+function readBlockListItems(lines, start, key) {
+  let end = start + 1;
+  while (end < lines.length && !/^[A-Za-z_][\w-]*\s*:/.test(lines[end])) end++;
+  const itemLines = lines.slice(start + 1, end);
+  if (itemLines.some((line) => line.trim() !== "" && (!BLOCK_LIST_ITEM_LINE.test(line) || line.includes(" #")))) return null;
+  let doc;
+  try {
+    const yaml = (0, import_module2.createRequire)(__importMetaUrl)("yaml");
+    doc = yaml.parse([lines[start], ...itemLines].join("\n"), { schema: "failsafe" });
+  } catch {
+    return null;
+  }
+  const value = typeof doc === "object" && doc !== null ? doc[key] : void 0;
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) return null;
+  const texts = value.filter(Boolean);
+  return texts.length > 0 ? texts : null;
+}
 function parseSimpleYaml(yaml) {
   const result = {};
   for (const line of yaml.split("\n")) {
@@ -2617,9 +3135,9 @@ function safeWikiPath(wikiDir, filename) {
   if (filename.includes("/") || filename.includes("\\") || filename.includes("..")) {
     return null;
   }
-  const filePath = (0, import_path10.join)(wikiDir, filename);
-  const resolved = (0, import_path10.resolve)(filePath);
-  if (!resolved.startsWith((0, import_path10.resolve)(wikiDir) + import_path10.sep)) {
+  const filePath = (0, import_path11.join)(wikiDir, filename);
+  const resolved = (0, import_path11.resolve)(filePath);
+  if (!resolved.startsWith((0, import_path11.resolve)(wikiDir) + import_path11.sep)) {
     return null;
   }
   return filePath;
@@ -2733,7 +3251,7 @@ function readUtilityState(root, sessionId) {
 }
 function writeUtilityState(root, sessionId, state) {
   const path4 = statePaths2(root, sessionId).effectiveWrite;
-  (0, import_fs10.mkdirSync)((0, import_path11.dirname)(path4), { recursive: true });
+  (0, import_fs10.mkdirSync)((0, import_path12.dirname)(path4), { recursive: true });
   atomicWriteFileSync(path4, JSON.stringify(state));
 }
 function unique(values) {
@@ -2813,7 +3331,7 @@ function rebuildCopy(root) {
 async function recordPostTool(root, recallRoot, event) {
   const command = event.toolName === "Bash" ? commandOf(event.toolInput) : null;
   const paths = statePaths2(root, event.sessionId);
-  (0, import_fs10.mkdirSync)((0, import_path11.dirname)(paths.effectiveWrite), { recursive: true });
+  (0, import_fs10.mkdirSync)((0, import_path12.dirname)(paths.effectiveWrite), { recursive: true });
   return withFileLock(`${paths.effectiveWrite}.lock`, async () => {
     const watched = command ? await watchedCommands(recallRoot) : [];
     const state = readUtilityState(root, event.sessionId);
@@ -2871,72 +3389,6 @@ function recordOwnerCorrection(root, recallRoot, input) {
     });
   }
   if (named.length > 0) rebuildCopy(root);
-}
-
-// scripts/lib/off-record-gate.mjs
-var import_node_fs2 = require("node:fs");
-var import_node_path = require("node:path");
-
-// scripts/lib/state-lock.mjs
-var import_module = require("module");
-var require2 = (0, import_module.createRequire)(__importMetaUrl);
-var SQLITE_NATIVE_BINDING = "better_sqlite3.node";
-var SQLITE_NATIVE_BINDING_REMEDIATION = "Run `npm rebuild better-sqlite3` in the OMC plugin directory, then restart Claude Code.";
-var Database = null;
-var sqliteBindingLoadError = null;
-function errorMessage(error) {
-  return error instanceof Error ? error.message : String(error);
-}
-function nativeBindingDiagnostic(detail) {
-  const normalizedDetail = detail?.split(/\r?\n/, 1)[0].replace(/\s+/g, " ").trim().slice(0, 240);
-  const suffix = normalizedDetail ? ` Loader error: ${normalizedDetail}` : "";
-  return `better-sqlite3 native binding (${SQLITE_NATIVE_BINDING}) is unavailable. State mutation is using the file-lock fallback. ${SQLITE_NATIVE_BINDING_REMEDIATION}${suffix}`;
-}
-try {
-  const loaded = require2("better-sqlite3");
-  const candidate = typeof loaded === "function" ? loaded : loaded?.default;
-  if (typeof candidate !== "function") throw new Error("better-sqlite3 did not export a Database constructor");
-  Database = candidate;
-} catch (error) {
-  sqliteBindingLoadError = nativeBindingDiagnostic(errorMessage(error));
-}
-
-// scripts/lib/off-record-gate.mjs
-function offRecordSwitchOn(env = process.env) {
-  return String(env.OMC_OFF_RECORD ?? "").trim() === "1";
-}
-function markerName(sessionId) {
-  return String(sessionId ?? "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
-}
-function jevLogDirOf(env) {
-  const home = env.OS === "Windows_NT" ? env.USERPROFILE || env.HOME : env.HOME;
-  return env.OMC_JEV_LOG_DIR || (home ? (0, import_node_path.join)(home, ".omc", "state", "jev") : void 0);
-}
-function offRecordMarkerPath(sessionId, env = process.env) {
-  if (!sessionId) return void 0;
-  const logDir = jevLogDirOf(env);
-  return logDir ? (0, import_node_path.join)(logDir, "off-record", markerName(sessionId)) : void 0;
-}
-function markerStandsSync(path4) {
-  try {
-    (0, import_node_fs2.lstatSync)(path4);
-    return true;
-  } catch (error) {
-    if (error?.code !== "ENOENT") return true;
-  }
-  for (let dir = (0, import_node_path.dirname)(path4); ; dir = (0, import_node_path.dirname)(dir)) {
-    try {
-      return !(0, import_node_fs2.statSync)(dir).isDirectory();
-    } catch (error) {
-      if (error?.code !== "ENOENT") return true;
-    }
-    if ((0, import_node_path.dirname)(dir) === dir) return false;
-  }
-}
-function offRecordMarkedSync(sessionId, env = process.env) {
-  if (!offRecordSwitchOn(env)) return false;
-  const path4 = offRecordMarkerPath(sessionId, env);
-  return path4 !== void 0 && markerStandsSync(path4);
 }
 
 // src/hooks/memory-utility/bridge.ts

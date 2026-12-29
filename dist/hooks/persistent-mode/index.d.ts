@@ -11,6 +11,8 @@
 import { StopContext } from '../todo-continuation/index.js';
 import type { IdleNotificationRepoState } from './idle-repo-state.js';
 export interface ToolErrorState {
+    /** 2 for a repeated-failure series state (post-tool-use-failure hook); absent for the plain error. */
+    version?: number;
     tool_name: string;
     tool_input_preview?: string;
     error: string;
@@ -50,7 +52,8 @@ export declare function shouldWriteStateBack(statePath: string | null | undefine
 export declare function hasPendingOwnedAsyncWork(directory: string, sessionId?: string): boolean;
 /**
  * Read the last tool error recorded for this session.
- * Returns null if file doesn't exist or error is stale (>60 seconds old).
+ * Returns null if file doesn't exist or error is stale. A failure series (version 2) at the nudge
+ * threshold stays readable for the series window; any other error for 60 seconds.
  */
 export declare function readLastToolError(directory: string, sessionId?: string): ToolErrorState | null;
 /**

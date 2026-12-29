@@ -18,14 +18,16 @@ function omcSecurity(cwd) {
  * The findings and the attestation of the policy file in `cwd`, or null when there is no policy file. An invalid file
  * gives only its own findings; the attestation covers the file as written either way.
  */
-export function evaluatePolicyState(cwd, evidence) {
+export function evaluatePolicyState(cwd, evidence, scope = {}) {
     const path = join(cwd, POLICY_RELATIVE_PATH);
     if (!existsSync(path))
         return null;
     const policyText = readFileSync(path, 'utf8');
     const parsed = parsePolicy(policyText);
     const collected = collectEvidence({ cwd, ...evidence });
-    const findings = parsed.policy === null ? parsed.findings : checkPolicy(parsed.policy, collected, { security: omcSecurity(cwd) });
+    const findings = parsed.policy === null
+        ? parsed.findings
+        : checkPolicy(parsed.policy, collected, { security: omcSecurity(cwd), role: scope.role, omc: scope.omc });
     return { findings, attestation: attestPolicy({ policyText, evidence: collected, findings }) };
 }
 /** Compares the current state of `cwd` with the accepted state. A malformed accepted state throws. */

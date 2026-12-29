@@ -16,6 +16,14 @@ export type {
   WhatsNewRequirement,
 } from './types.js';
 export { ledgerPath, readLedger, writeLedger } from './ledger.js';
-export { SwitchConflictError, writeSwitchToUserSettings } from './record.js';
+export {
+  readUserSettingsEnv,
+  revisionOf,
+  SwitchConflictError,
+  TOOL_GROUP_VARIABLES,
+  writeSwitchToUserSettings,
+  writeUserSettingsChanges,
+} from './record.js';
+export type { EnvChange, EnvChangeResult, EnvChangeStatus } from './record.js';
 export { buildWhatsNewReport, defaultRequirementMet } from './report.js';
 export { whatsNewNotice } from './notice.js';

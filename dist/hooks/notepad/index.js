@@ -218,6 +218,45 @@ export function setPriorityContext(directory, content, config = DEFAULT_CONFIG) 
         return { success: false };
     }
 }
+// True when the body already holds the note as whole lines; line endings do not matter.
+function bodyHoldsNote(body, note) {
+    return `\n${body.replace(/\r\n/g, "\n")}\n`.includes(`\n${note.replace(/\r\n/g, "\n")}\n`);
+}
+/**
+ * Add an agent note to the end of Priority Context without replacing the user's text. The section stays within
+ * priorityMaxChars; a note that does not fit goes to MANUAL, so nothing is dropped.
+ */
+export function addPriorityNote(directory, content, config = DEFAULT_CONFIG) {
+    if (!existsSync(getNotepadPath(directory))) {
+        if (!initNotepad(directory)) {
+            return false;
+        }
+    }
+    const notepadPath = getNotepadPath(directory);
+    const note = keepInsideNote(content.trim());
+    try {
+        const appended = withFileLockSync(lockPathFor(notepadPath), () => {
+            const section = findSection(readFileSync(notepadPath, "utf-8"), PRIORITY_HEADER);
+            if (!section) {
+                return false;
+            }
+            // A repeated tag from the same agent output: the note is already in Priority Context.
+            if (bodyHoldsNote(section.body, note)) {
+                return true;
+            }
+            const next = section.body ? `${section.body}${section.eol}${note}` : note;
+            if (next.length > config.priorityMaxChars) {
+                return false;
+            }
+            atomicWriteFileSync(notepadPath, section.replace(next));
+            return true;
+        }, { timeoutMs: 5000 });
+        return appended || addManualEntry(directory, content);
+    }
+    catch {
+        return false;
+    }
+}
 /**
  * Add entry to Working Memory with timestamp
  */

@@ -10,6 +10,7 @@ export interface CommandInfo {
     template: string;
     filePath: string;
 }
+/** @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md. */
 export interface ExpandedCommand {
     name: string;
     prompt: string;
@@ -17,18 +18,22 @@ export interface ExpandedCommand {
 }
 /**
  * Get the commands directory path
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function getCommandsDir(): string;
 /**
  * Get a specific command by name
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function getCommand(name: string): CommandInfo | null;
 /**
  * Get all available commands
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function getAllCommands(): CommandInfo[];
 /**
  * List available command names
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function listCommands(): string[];
 /**
@@ -45,6 +50,7 @@ export declare function listCommands(): string[];
  * const prompt = expandCommand('ralph', 'Build a REST API');
  * // Returns the full ralph template with "Build a REST API" substituted
  * ```
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function expandCommand(name: string, args?: string): ExpandedCommand | null;
 /**
@@ -64,14 +70,17 @@ export declare function expandCommand(name: string, args?: string): ExpandedComm
  *   console.log(msg);
  * }
  * ```
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function expandCommandPrompt(name: string, args?: string): string | null;
 /**
  * Check if a command exists
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function commandExists(name: string): boolean;
 /**
  * Batch expand multiple commands
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export declare function expandCommands(commands: Array<{
     name: string;

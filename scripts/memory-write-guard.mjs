@@ -69,14 +69,14 @@ function blacklistMatch(entries, text) {
 }
 
 async function loadCore() {
-  const distRoot = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
+  // Literal dist paths, checked by scripts/plugin-shipping-surface.mjs.
+  const here = dirname(fileURLToPath(import.meta.url));
   // Imported by file URL: a bare path such as C:\... or one containing '#' is not a valid import specifier.
-  const load = (...parts) => import(pathToFileURL(join(distRoot, ...parts)).href);
-  const config = await load('lib', 'memory-guard', 'config.js');
-  const verdict = await load('lib', 'memory-guard', 'verdict.js');
-  const blacklist = await load('lib', 'memory-guard', 'blacklist.js');
-  const wiki = await load('hooks', 'wiki', 'storage.js');
-  const paths = await load('lib', 'worktree-paths.js');
+  const config = await import(pathToFileURL(join(here, '..', 'dist', 'lib', 'memory-guard', 'config.js')).href);
+  const verdict = await import(pathToFileURL(join(here, '..', 'dist', 'lib', 'memory-guard', 'verdict.js')).href);
+  const blacklist = await import(pathToFileURL(join(here, '..', 'dist', 'lib', 'memory-guard', 'blacklist.js')).href);
+  const wiki = await import(pathToFileURL(join(here, '..', 'dist', 'hooks', 'wiki', 'storage.js')).href);
+  const paths = await import(pathToFileURL(join(here, '..', 'dist', 'lib', 'worktree-paths.js')).href);
   return { config, verdict, blacklist, wiki, paths };
 }
 

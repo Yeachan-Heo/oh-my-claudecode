@@ -27,6 +27,7 @@ import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
 import { wikiToolsFor } from '../tools/wiki-tools.js';
 import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
 import { memoryGuardTools } from '../tools/memory-guard-tools.js';
+import { mediaMemoryTools } from '../tools/media-memory-tools.js';
 import { memoryUtilityTools } from '../tools/memory-utility-tools.js';
 import { externalMemoryToolsFor } from '../tools/external-memory-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
@@ -37,15 +38,17 @@ import { repoMapTool } from '../tools/repo-map-tools.js';
 import { semanticSearchTool } from '../tools/semantic-tools.js';
 import { semanticIndexEnabled } from '../features/semantic-index/config.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
-import { wishCaptureTool } from '../tools/wish-tools.js';
+import { askLaterTool, wishCaptureTool } from '../tools/wish-tools.js';
 import { outputTools } from '../tools/output-tools.js';
 import { recallTools } from '../tools/recall-tools.js';
+import { stuckReportTool } from '../tools/stuck-tools.js';
+import { sessionResumeTool } from '../tools/session-history-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
-import { buildCustomTools, buildOptInTools, outputToolsEnabled } from '../tools/opt-in-tools.js';
+import { buildCustomTools, buildDefaultOnTools, buildOptInTools, outputToolsEnabled } from '../tools/opt-in-tools.js';
 import { extManagerTools, getExtTools } from './ext-manager.js';
 import { isExtManagerEnabled } from '../installer/mcp-registry.js';
 import { musicGenerateTool, videoGenerateTool } from '../tools/media/tool.js';
@@ -74,6 +77,10 @@ export function buildAllTools(env = process.env) {
             : []),
         // Opt-in: the external memory tools exist only when OMC_MEMORY_EXTERNAL_CONFIG names a valid configuration.
         ...tagCategory(externalMemoryToolsFor(env), TOOL_CATEGORIES.MEMORY),
+        // Opt-in: the media memory recall tool exists only when OMC_MEDIA_MEMORY=1 is set when the server starts.
+        ...(env.OMC_MEDIA_MEMORY === '1'
+            ? tagCategory(mediaMemoryTools, TOOL_CATEGORIES.MEDIA)
+            : []),
         ...tagCategory(traceTools, TOOL_CATEGORIES.TRACE),
         // Opt-out: agents.sharedMemory.enabled=false in the OMC config leaves the shared_memory_* tools out when the server starts.
         ...(isSharedMemoryEnabled()
@@ -112,9 +119,12 @@ export function buildAllTools(env = process.env) {
         ...(semanticIndexEnabled(env)
             ? [{ ...semanticSearchTool, category: TOOL_CATEGORIES.SEMANTIC }]
             : []),
-        // Opt-in: the wish tool is registered only when OMC_WISHLIST=1 is set when the server starts.
+        // Opt-in: the wish and ask tools are registered only when OMC_WISHLIST=1 is set when the server starts.
         ...(env.OMC_WISHLIST === '1'
-            ? [{ ...wishCaptureTool, category: TOOL_CATEGORIES.WISH }]
+            ? [
+                { ...wishCaptureTool, category: TOOL_CATEGORIES.WISH },
+                { ...askLaterTool, category: TOOL_CATEGORIES.WISH },
+            ]
             : []),
         // Opt-in: the extension manager and the tools it has enabled are registered only when OMC_EXT_MANAGER=1 is set when the server starts.
         ...(isExtManagerEnabled(env)
@@ -130,8 +140,17 @@ export function buildAllTools(env = process.env) {
         ...(env.OMC_RECALL_SEARCH === '1'
             ? tagCategory(recallTools, TOOL_CATEGORIES.RECALL)
             : []),
+        // Opt-in: the report_stuck tool is registered only when OMC_REPORT_STUCK=1 is set when the server starts.
+        ...(env.OMC_REPORT_STUCK === '1'
+            ? [{ ...stuckReportTool, category: TOOL_CATEGORIES.STUCK_REPORT }]
+            : []),
+        // Opt-in: session_resume is registered only when OMC_COMPACT_STATE=1 is set when the server starts (the session journal).
+        ...(env.OMC_COMPACT_STATE === '1'
+            ? tagCategory([sessionResumeTool], TOOL_CATEGORIES.OUTPUT)
+            : []),
         // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
         ...buildOptInTools(env),
+        ...buildDefaultOnTools(env),
         ...buildCustomTools(env),
     ];
 }

@@ -21,7 +21,7 @@ import { getProcessStartIdentitySync, isProcessAlive } from "../platform/index.j
 const DEFAULT_STALE_LOCK_MS = 30_000;
 const DEFAULT_RETRY_DELAY_MS = 50;
 const NOT_STALE = { stale: false };
-const STALE = { stale: true, reusedPidPayload: null };
+const STALE = { stale: true, judgedPayload: null };
 /** True when the PID names a live process: it exists and, on Linux, is not a zombie. */
 function isLiveProcess(pid) {
     if (!isProcessAlive(pid))
@@ -264,11 +264,11 @@ function isLockStale(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles) 
                 return NOT_STALE;
             if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs))
                 return NOT_STALE;
-            return live ? { stale: true, reusedPidPayload: raw } : STALE;
+            return { stale: true, judgedPayload: raw };
         }
         if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs))
             return NOT_STALE;
-        return ageMs >= incompleteGraceMs ? STALE : NOT_STALE;
+        return ageMs >= incompleteGraceMs ? { stale: true, judgedPayload: raw } : NOT_STALE;
     }
     catch {
         // Lock file disappeared -- not stale, just gone
@@ -276,7 +276,23 @@ function isLockStale(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles) 
     }
 }
 /**
- * Remove a lock file only while its content is still the payload that was judged reused. A different payload means a live lock
+ * Remove a stale lock file. EACCES, EPERM and EROFS reach the caller: a stale lock that cannot be removed must not look held.
+ * On win32 EACCES and EPERM mean another process has the file open, so they are swallowed there. Any other error (ENOENT: another
+ * process already reaped it) is swallowed.
+ */
+function unlinkStaleLock(lockPath) {
+    try {
+        unlinkSync(lockPath);
+    }
+    catch (err) {
+        const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+        const readOnly = code === "EROFS" || ((code === "EACCES" || code === "EPERM") && process.platform !== "win32");
+        if (readOnly)
+            throw err;
+    }
+}
+/**
+ * Remove a lock file judged stale only while its content is still the judged payload. A different payload means a live lock
  * took the path after the judgement, so it is kept and the caller treats the lock as held. A file already gone counts as removed.
  * The read and the unlink are separate calls: another process can replace the file between them. Closing that window would need
  * an atomic rename, which this lock does not use.
@@ -291,12 +307,7 @@ function unlinkIfUnchanged(lockPath, judgedPayload) {
     }
     if (current !== judgedPayload)
         return false;
-    try {
-        unlinkSync(lockPath);
-    }
-    catch {
-        // Another process reaped it — fall through to retry
-    }
+    unlinkStaleLock(lockPath);
     return true;
 }
 /**
@@ -373,18 +384,13 @@ function tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFile
             const verdict = isLockStale(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
             if (!verdict.stale)
                 return null;
-            if (verdict.reusedPidPayload !== null) {
-                // Owner judged by a reused PID: remove only the judged payload, otherwise a fresh live lock is kept.
-                if (!unlinkIfUnchanged(lockPath, verdict.reusedPidPayload))
+            if (verdict.judgedPayload !== null) {
+                // Remove only the judged payload: a fresh live lock may have taken the path since the judgement.
+                if (!unlinkIfUnchanged(lockPath, verdict.judgedPayload))
                     return null;
             }
             else {
-                try {
-                    unlinkSync(lockPath);
-                }
-                catch {
-                    // Another process reaped it — fall through to retry
-                }
+                unlinkStaleLock(lockPath);
             }
             // Immediately retry a single time after reaping stale lock
             try {

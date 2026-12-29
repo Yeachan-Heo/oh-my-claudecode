@@ -18,11 +18,11 @@ const { isKeyless, loadProfile, ProfileError, stateDirOf } = require('./lib/prof
 const { readKey } = require('./lib/settings.cjs');
 const clawrouter = require('./lib/clawrouter.cjs');
 const kiro = require('./lib/kiro-wire.cjs');
-
-const { mask } = require('./lib/redact.cjs');
 const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 
 hardenWindowsExeSearch();
+
+const { mask } = require('./lib/redact.cjs');
 
 const PROBE_TIMEOUT_MS = 3000;
 const CATALOG_TIMEOUT_MS = 10000;

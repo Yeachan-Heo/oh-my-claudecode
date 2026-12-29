@@ -173,7 +173,12 @@ export function getHardMaxIterations() {
 export function isRemoteMcpDisabled() {
     return getSecurityConfig().disableRemoteMcp;
 }
-/** Convenience: are external LLM providers disabled? */
-export function isExternalLLMDisabled() {
-    return getSecurityConfig().disableExternalLLM;
+/**
+ * Whether security.disableExternalLLM is set: by the process configuration (cached, as before), or with `projectDir`
+ * by the project file of that directory.
+ */
+export function isExternalLLMDisabled(projectDir) {
+    if (getSecurityConfig().disableExternalLLM)
+        return true;
+    return projectDir !== undefined && getSecurityConfig(projectDir).disableExternalLLM;
 }

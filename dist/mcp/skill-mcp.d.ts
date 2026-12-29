@@ -5,7 +5,8 @@
  *
  * Declarations come from the builtin skills, from the user's skills (CLAUDE_CONFIG_DIR/skills) and from the project's
  * skills (.omc/skills, .claude/skills). A project skill is used only with OMC_TRUST_PROJECT_TOOLS=1 and project skills
- * trusted (OMC_TRUST_PROJECT_SKILLS not 0 or false).
+ * trusted (OMC_TRUST_PROJECT_SKILLS not 0 or false). disableProjectSkills skips project skills even then, and disableRemoteMcp
+ * refuses http and sse servers before they are dialed.
  */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';

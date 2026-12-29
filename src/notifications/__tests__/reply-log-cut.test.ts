@@ -134,6 +134,7 @@ let saved: string | undefined;
 beforeEach(() => {
   saved = process.env[SWITCH];
   vi.clearAllMocks();
+  mocks.isHerdrWorkerAlive.mockResolvedValue(true);
   rmSync(LOG_FILE, { force: true });
   mocks.captureHerdrWorkerPane.mockResolvedValue("Claude Code session output");
   mocks.herdrSendPrompt.mockResolvedValue(undefined);

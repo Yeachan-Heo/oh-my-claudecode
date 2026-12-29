@@ -7,6 +7,9 @@
 import { z } from 'zod';
 import { formatFreshnessNote, getGithubView, normalizeGhHost, } from '../lib/github-view-cache.js';
 import { runGhProcess } from '../lib/gh-process.js';
+import { readIdentity } from '../github-identity/read-identity.js';
+import { loadGithubProfile } from '../github-identity/profile.js';
+import { parseRemoteFromCwd } from '../providers/index.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 const GH_TIMEOUT_MS = 30_000;
 const GH_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
@@ -34,8 +37,8 @@ const fail = (text) => ({
     content: [{ type: 'text', text: capToolText(text, RESULT_MAX_BYTES) }],
     isError: true,
 });
-function ghEnv(credential, machine) {
-    const env = { ...process.env };
+function ghEnv(credential, machine, base) {
+    const env = { ...base };
     // Forced TTY duplicates rendered views and corrupts machine-readable JSON; never pass it to gh.
     delete env.GH_FORCE_TTY;
     if (credential) {
@@ -49,12 +52,12 @@ function ghEnv(credential, machine) {
     }
     return env;
 }
-async function runGh(args, credential, machine = false, cwd) {
+async function runGh(args, credential, machine = false, cwd, baseEnv = process.env) {
     try {
         return await runGhProcess(args, {
             timeoutMs: GH_TIMEOUT_MS,
             maxBufferBytes: GH_MAX_BUFFER_BYTES,
-            env: ghEnv(credential, machine),
+            env: ghEnv(credential, machine, baseEnv),
             cwd,
         });
     }
@@ -84,6 +87,8 @@ function normalizeRepo(repo) {
     return host ? `${host}/${nameWithOwner}` : repo;
 }
 async function resolveRepo(cwd = process.cwd()) {
+    // gh names the repository of the directory, as it always has. The origin remote is not read first: in a fork that
+    // would name the fork, not the repository gh resolves (gh repo set-default).
     const known = resolvedRepos.get(cwd);
     if (known !== undefined)
         return known;
@@ -114,6 +119,25 @@ async function resolveRepo(cwd = process.cwd()) {
     const repo = `${normalizeGhHost(rawHost)}/${name}`;
     resolvedRepos.set(cwd, repo);
     return repo;
+}
+/**
+ * The repository of a github_view call that names none. With a githubIdentity profile the caller's gh login must not be
+ * used to find it, so the origin remote of the directory names it; readIdentity then checks that its host is the profile's.
+ */
+async function defaultRepo(cwd) {
+    if (!loadGithubProfile())
+        return resolveRepo(cwd);
+    const remote = parseRemoteFromCwd(cwd);
+    if (!remote || remote.owner.includes('/')) {
+        throw new Error('the origin remote of this directory is not an owner/name repository');
+    }
+    // An https origin can carry userinfo (a bot name or a token) before "@" in its host. Only the host after it is kept, so
+    // no userinfo reaches the repository name, a refusal or a tool result.
+    const repo = `${remote.host.slice(remote.host.lastIndexOf('@') + 1)}/${remote.owner}/${remote.repo}`;
+    if (!REPO_PATTERN.test(repo)) {
+        throw new Error('the origin remote of this directory is not an owner/name repository');
+    }
+    return normalizeRepo(repo);
 }
 /** The arrays of a `gh api --paginate` reply: one JSON array per page, written one after the other. */
 function splitJsonArrays(text) {
@@ -164,28 +188,28 @@ function reviewCommentLines(pages) {
         return `${String(comment.path ?? '?')}:${String(line)} ${String(comment.user?.login ?? '?')}: ${body}`;
     });
 }
-async function fetchGhView(kind, repo, number, comments, inlineComments, credential, cwd) {
+async function fetchGhView(kind, repo, number, comments, inlineComments, credential, cwd, env) {
     const n = String(number);
     let text;
     if (kind === 'issue') {
-        text = (await runGh(['issue', 'view', n, '--repo', repo], credential, false, cwd)).trimEnd();
+        text = (await runGh(['issue', 'view', n, '--repo', repo], credential, false, cwd, env)).trimEnd();
         if (comments) {
             // gh --comments renders only the comment blocks, so fetch the base view too.
-            const commentText = (await runGh(['issue', 'view', n, '--repo', repo, '--comments'], credential, false, cwd)).trimEnd();
+            const commentText = (await runGh(['issue', 'view', n, '--repo', repo, '--comments'], credential, false, cwd, env)).trimEnd();
             if (commentText)
                 text += `\n\nComments:\n${commentText}`;
         }
     }
     else if (kind === 'pr') {
-        text = (await runGh(['pr', 'view', n, '--repo', repo], credential, false, cwd)).trimEnd();
+        text = (await runGh(['pr', 'view', n, '--repo', repo], credential, false, cwd, env)).trimEnd();
         if (comments) {
-            const commentText = (await runGh(['pr', 'view', n, '--repo', repo, '--comments'], credential, false, cwd)).trimEnd();
+            const commentText = (await runGh(['pr', 'view', n, '--repo', repo, '--comments'], credential, false, cwd, env)).trimEnd();
             if (commentText)
                 text += `\n\nComments:\n${commentText}`;
             if (inlineComments) {
                 const { host, nameWithOwner } = splitRepo(repo);
                 const hostFlag = host ? ['--hostname', host] : [];
-                const pages = await runGh(['api', `repos/${nameWithOwner}/pulls/${n}/comments`, '--paginate', ...hostFlag], credential, true, cwd);
+                const pages = await runGh(['api', `repos/${nameWithOwner}/pulls/${n}/comments`, '--paginate', ...hostFlag], credential, true, cwd, env);
                 const lines = reviewCommentLines(pages);
                 if (lines.length > 0)
                     text += `\n\nReview comments:\n${lines.join('\n')}`;
@@ -193,7 +217,7 @@ async function fetchGhView(kind, repo, number, comments, inlineComments, credent
         }
     }
     else {
-        text = (await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never'], credential, false, cwd)).trimEnd();
+        text = (await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never'], credential, false, cwd, env)).trimEnd();
     }
     return capToolText(text, VIEW_MAX_BYTES);
 }
@@ -207,12 +231,13 @@ async function githubView(args, context) {
     const cwd = context?.workingDirectory ?? process.cwd();
     let repo;
     try {
-        repo = parsed.data.repo ? normalizeRepo(parsed.data.repo) : await resolveRepo(cwd);
+        repo = parsed.data.repo ? normalizeRepo(parsed.data.repo) : await defaultRepo(cwd);
     }
     catch (error) {
-        return fail(`github_view: gh could not resolve the repository of this directory; pass repo as owner/name. ${message(error)}`);
+        return fail(`github_view: the repository of this directory is not known; pass repo as owner/name. ${message(error)}`);
     }
     try {
+        const identity = readIdentity(repo, cwd);
         const view = await getGithubView({
             repo,
             kind,
@@ -221,7 +246,8 @@ async function githubView(args, context) {
             inlineComments,
             refresh,
             workingDirectory: cwd,
-            fetchView: (credential) => fetchGhView(kind, repo, number, comments, inlineComments, credential, cwd),
+            resolveAuth: identity.auth,
+            fetchView: async (credential) => fetchGhView(kind, repo, number, comments, inlineComments, credential, cwd, await identity.env()),
         });
         const framed = frameUntrusted(view.text, FRAME_META);
         return { content: [{ type: 'text', text: `${formatFreshnessNote(view.status, view.fetchedAt)}${framed}` }] };
@@ -233,7 +259,7 @@ async function githubView(args, context) {
 export const githubTools = [
     {
         name: 'github_view',
-        description: 'An issue, pull request or PR diff from GitHub via gh, cached; line 1 is freshness, the rest is untrusted GitHub text.',
+        description: '[DEPRECATED: use gh] An issue, pull request or PR diff from GitHub via gh, cached; line 1 is freshness, the rest is untrusted GitHub text.',
         schema: viewInput.shape,
         annotations: { openWorldHint: true },
         handler: githubView,

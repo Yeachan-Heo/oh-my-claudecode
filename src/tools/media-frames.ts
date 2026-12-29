@@ -1,7 +1,7 @@
 /**
- * Video frames through ffmpeg, without zod: the contact sheet that the media understanding hook adds to the prompt
- * context, and the frame helpers of the media_frame tool (media-tools.ts). The hook loads this module from dist, so it
- * must import only Node built-ins. ffmpeg runs with an argv (no shell) from the PATH. A missing binary is reported as
+ * Video frames and audio through ffmpeg, without zod: the contact sheet and the audio that the media understanding hook
+ * and the media_read tool use, and the frame helpers of the media_frame tool (media-tools.ts). The hook loads this module
+ * from dist, so it must import only Node built-ins. ffmpeg runs with an argv (no shell) from the PATH. A missing binary is reported as
  * "ffmpeg not found"; a run past its deadline is killed.
  */
 
@@ -18,6 +18,12 @@ const DEFAULT_MAX_CHARS = 6000;
 const DEFAULT_DEADLINE_MS = 110_000;
 // The host ends the hook near 120 s (scripts/run.cjs) and then drops its output, so the step stays below 110 s.
 const MAX_DEADLINE_MS = 110_000;
+// The audio for speech: mono 16 kHz 16-bit WAV, 32000 bytes a second, after a 44-byte header.
+const AUDIO_BYTES_PER_SECOND = 32_000;
+const WAV_HEADER_BYTES = 44;
+// A video is read for speech up to this many seconds; a longer one is cut.
+const AUDIO_MAX_SECONDS = 600;
+const AUDIO_STREAM = /Stream #\d+:\d+[^\n]*: Audio:/;
 export interface MediaSettings {
   /** Largest audio file that is transcribed, in bytes. */
   maxBytes: number;
@@ -88,15 +94,41 @@ function remainingMs(deadlineAt: number): number {
   return left;
 }
 
+/** A part of a video, in seconds from its start: `from` up to `to`, or to the end of the video when `to` is omitted. */
+export interface MediaRange {
+  from: number;
+  to?: number;
+}
+
+/** The start and length in seconds of `range` within a video of `duration` seconds. An empty range, or one that starts or ends past the video, is an error. */
+function windowOf(range: MediaRange, duration: number): { start: number; length: number } {
+  const to = range.to ?? duration;
+  if (range.from >= duration) throw new Error(`range starts at ${range.from} s, past the end of the video (${duration} s)`);
+  if (to > duration) throw new Error(`range ends at ${to} s, past the end of the video (${duration} s)`);
+  if (to <= range.from) throw new Error(`range ends at ${to} s, before it starts at ${range.from} s`);
+  return { start: range.from, length: to - range.from };
+}
+
+/**
+ * A time in seconds: decimal seconds (`12.5`, `12`) or h, m and s parts (`1h5m42s`). Anything else returns null.
+ */
+export function parseSeconds(text: string): number | null {
+  const trimmed = text.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  const position = parsePosition(trimmed);
+  return position?.kind === 'seconds' ? position.seconds : null;
+}
+
 /**
  * Writes a 4x4 contact sheet of 16 frames of `file` to `outFile` (PNG), evenly spaced over the video, and returns its
- * duration in seconds. A video whose duration ffmpeg does not report gets no sheet, since its frames cannot be spaced.
- * Both ffmpeg runs share `deadlineAt`.
+ * duration in seconds. With `range` the 16 frames are spaced over that part of the video instead. A video whose duration
+ * ffmpeg does not report gets no sheet, since its frames cannot be spaced. Both ffmpeg runs share `deadlineAt`.
  */
 export async function writeContactSheet(
   file: string,
   outFile: string,
   deadlineAt: number,
+  range?: MediaRange,
 ): Promise<{ duration: number }> {
   // Without an output file ffmpeg exits with an error after it has printed the banner, which is all this run is for.
   const probe = await runFfmpeg(['-hide_banner', '-i', file], remainingMs(deadlineAt));
@@ -104,8 +136,11 @@ export async function writeContactSheet(
   if (duration === null || duration <= 0) {
     throw new Error('ffmpeg reported no duration, so the frames cannot be spaced evenly');
   }
-  // The fps filter emits one frame per slot of duration / 16 seconds, from the first frame on: 16 slots, evenly spaced.
-  const rate = (SHEET_FRAMES / duration).toFixed(6);
+  const { start, length } = range ? windowOf(range, duration) : { start: 0, length: duration };
+  // The fps filter emits one frame per slot of length / 16 seconds, from the first frame on: 16 slots, evenly spaced.
+  const rate = (SHEET_FRAMES / length).toFixed(6);
+  // A part of the video is read from its start: the input seek and length keep the other frames out.
+  const part = range ? ['-ss', String(start), '-t', String(length)] : [];
   // A sheet left by an earlier run at the same path must not pass for this run's output.
   rmSync(outFile, { force: true });
   const sheet = await runFfmpeg(
@@ -114,6 +149,7 @@ export async function writeContactSheet(
       '-loglevel',
       'error',
       '-y',
+      ...part,
       '-i',
       file,
       '-vf',
@@ -130,6 +166,96 @@ export async function writeContactSheet(
     throw new Error('ffmpeg wrote no contact sheet (the video may be too short)');
   }
   return { duration };
+}
+
+/**
+ * Writes the audio of `file`, or of `range` in it, to `outFile` as mono 16 kHz WAV: at most 600 seconds and no more than
+ * OMC_MEDIA_MAX_BYTES. Returns true when the audio was cut to fit, false when all of it was written, and null when the
+ * ffmpeg banner has no audio stream. A length ffmpeg does not report counts as cut. Both ffmpeg runs share `deadlineAt`.
+ */
+export async function extractAudio(
+  file: string,
+  outFile: string,
+  deadlineAt: number,
+  range?: MediaRange,
+): Promise<boolean | null> {
+  const probe = await runFfmpeg(['-hide_banner', '-i', file], remainingMs(deadlineAt));
+  if (!AUDIO_STREAM.test(probe.stderr)) return null;
+  const maxSeconds = Math.min(
+    AUDIO_MAX_SECONDS,
+    Math.floor((mediaSettings().maxBytes - WAV_HEADER_BYTES) / AUDIO_BYTES_PER_SECOND),
+  );
+  if (maxSeconds < 1) throw new Error('OMC_MEDIA_MAX_BYTES is too small for one second of audio');
+  const duration = durationFromBanner(probe.stderr);
+  let start = 0;
+  let wanted = Number.POSITIVE_INFINITY; // seconds of audio before the cut; unknown without a duration
+  if (range) {
+    if (duration === null) throw new Error('ffmpeg reported no duration, so the range cannot be checked');
+    const part = windowOf(range, duration);
+    start = part.start;
+    wanted = part.length;
+  } else if (duration !== null) {
+    wanted = duration;
+  }
+  const seconds = Math.min(wanted, maxSeconds);
+  const seek = range ? ['-ss', String(start)] : [];
+  // A WAV left by an earlier run at the same path must not pass for this run's output.
+  rmSync(outFile, { force: true });
+  const extract = await runFfmpeg(
+    [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-y',
+      ...seek,
+      '-i',
+      file,
+      '-t',
+      String(seconds),
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-c:a',
+      'pcm_s16le',
+      outFile,
+    ],
+    remainingMs(deadlineAt),
+  );
+  if (extract.code !== 0) throw new Error(`ffmpeg could not extract the audio (exit code ${extract.code})`);
+  if (!existsSync(outFile) || statSync(outFile).size === 0) throw new Error('ffmpeg wrote no audio');
+  return wanted > maxSeconds;
+}
+
+/** The speech environment and whether a remote recognizer was blocked. */
+export interface SpeechEnv {
+  env: NodeJS.ProcessEnv;
+  blocked: boolean;
+}
+
+/** True for a URL whose host is localhost, 127.0.0.1 or ::1: the hosts a recognizer may reach without OMC_MEDIA_REMOTE. */
+function isLoopbackUrl(text: string): boolean {
+  try {
+    const host = new URL(text).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The environment of the speech step. With OMC_MEDIA_ASK_REMOTE=1, a remote OMC_VOICE_STT_URL (not on loopback, and no
+ * OMC_VOICE_STT_CMD) gets the audio only when OMC_MEDIA_REMOTE=1. Without that switch the URL is removed from a copy of the
+ * environment and `blocked` is true, so no request is sent; otherwise the environment is returned unchanged.
+ */
+export function speechEnv(env: NodeJS.ProcessEnv): SpeechEnv {
+  const url = env.OMC_VOICE_STT_URL?.trim() ?? '';
+  const remoteAsked = env.OMC_MEDIA_ASK_REMOTE === '1' && env.OMC_MEDIA_REMOTE !== '1';
+  if (!remoteAsked || !url || env.OMC_VOICE_STT_CMD?.trim() || isLoopbackUrl(url)) return { env, blocked: false };
+  const kept = { ...env };
+  delete kept.OMC_VOICE_STT_URL;
+  return { env: kept, blocked: true };
 }
 
 export type FramePosition = { kind: 'frame'; frame: number } | { kind: 'seconds'; seconds: number };

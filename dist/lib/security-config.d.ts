@@ -52,5 +52,8 @@ export declare function isAutoUpdateDisabled(): boolean;
 export declare function getHardMaxIterations(): number;
 /** Convenience: are remote MCP servers disabled? */
 export declare function isRemoteMcpDisabled(): boolean;
-/** Convenience: are external LLM providers disabled? */
-export declare function isExternalLLMDisabled(): boolean;
+/**
+ * Whether security.disableExternalLLM is set: by the process configuration (cached, as before), or with `projectDir`
+ * by the project file of that directory.
+ */
+export declare function isExternalLLMDisabled(projectDir?: string): boolean;

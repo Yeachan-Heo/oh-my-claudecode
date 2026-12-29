@@ -82,16 +82,6 @@ function questionMessage(request, record, runsRoot) {
         `Answer: \`${answerCommand(record, runsRoot)}\``,
     ].join('\n');
 }
-/** Runs one `graph target` operation once the OMC_GRAPH_TARGETS switch is on. */
-function targetAction(operation) {
-    try {
-        assertGraphTargetsEnabled(process.env);
-        operation();
-    }
-    catch (error) {
-        fail(errorMessage(error), 1);
-    }
-}
 /** Issues of a rejected draft: the descriptor's own list, zod paths, or the raw message. */
 function descriptorIssues(error) {
     if (error instanceof GraphDescriptorValidationError)
@@ -153,6 +143,16 @@ function validateDescriptor(descriptorPath) {
     console.log(`descriptor_hash ${sealed.descriptor_hash}`);
     for (const warning of validationWarnings(sealed, descriptorPath)) {
         console.log(`warning: ${warning}`);
+    }
+}
+/** Runs one `graph target` operation once the OMC_GRAPH_TARGETS switch is on. */
+function targetAction(operation) {
+    try {
+        assertGraphTargetsEnabled(process.env);
+        operation();
+    }
+    catch (error) {
+        fail(errorMessage(error), 1);
     }
 }
 async function loadSealedDescriptor(descriptorPath, runsRoot) {
@@ -345,7 +345,7 @@ async function runAction(descriptorPath, runsRoot, approvalOptions = { approvalM
     const options = {
         runsRoot,
         executors: [
-            new CommandNodeExecutor(resolvedTarget),
+            new CommandNodeExecutor(process.cwd(), resolvedTarget),
             new AgentNodeExecutor(undefined, resolvedTarget?.workdir, spend),
         ],
         prompter,

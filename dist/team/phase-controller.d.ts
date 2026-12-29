@@ -8,6 +8,12 @@ export interface PhaseableTask {
     };
 }
 /**
+ * Build inferPhase metadata from raw task metadata. Only fields of the expected
+ * type are copied. A missing or invalid maxRetries becomes 0, so a failed task
+ * without retry data has no retries left.
+ */
+export declare function toPhaseableTaskMetadata(metadata: Record<string, unknown> | undefined): NonNullable<PhaseableTask['metadata']>;
+/**
  * Infer current team phase from task status distribution.
  *
  * Rules (evaluated in order):

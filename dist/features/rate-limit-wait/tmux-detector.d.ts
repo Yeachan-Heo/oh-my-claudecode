@@ -42,6 +42,13 @@ export declare function listTmuxPanes(): TmuxPane[];
  * Intentionally synchronous so it can be used in fire-and-forget hook paths.
  */
 export declare function isPaneAlive(paneId: string, socket?: string): boolean;
+/**
+ * Capture the content of a specific tmux pane
+ *
+ * @param paneId - The tmux pane ID (e.g., "%0")
+ * @param lines - Number of lines to capture (default: 15)
+ */
+export declare function capturePaneContentStrict(paneId: string, lines: number, socket?: string, server?: string): string | null;
 export declare function capturePaneContent(paneId: string, lines?: number, socket?: string): string;
 /**
  * Analyze pane content to determine if it shows a rate-limited Claude Code session

@@ -13,6 +13,9 @@ export const BUILTIN_AGENT_TYPES = [
     'grok',
     'cursor',
     'antigravity',
+    'opencode',
+    'blackbox',
+    'openhands',
 ];
 const customProviderNames = new Set();
 /** Replace the set of registered custom provider names. Called with the validated `team.customProviders` keys. */

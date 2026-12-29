@@ -2,12 +2,14 @@ import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
 import { type BuiltinAgentType, type CustomProviderName } from './providers.js';
 import { type ContainerRuntime } from './container-launch.js';
+import type { CliHome } from '../shared/types.js';
+import { type WorkerPermission } from './worker-permissions.js';
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 export interface CliAgentContract {
     agentType: CliAgentType;
     binary: string;
     installInstructions: string;
-    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[]): string[];
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags?: string[], permission?: WorkerPermission, sandbox?: WorkerSandboxMode): string[];
     parseOutput(rawOutput: string): string;
     /** Whether this agent supports a prompt/headless mode that bypasses TUI input */
     supportsPromptMode?: boolean;
@@ -26,6 +28,14 @@ export interface WorkerLaunchConfig {
      */
     leaderCwd?: string;
     extraFlags?: string[];
+    /** The worker's assignment role (an agent name) for its permission profile. */
+    role?: string;
+    /** Team state root; a guarded worker may write its state there. */
+    stateRoot?: string;
+    /** CLI account of the worker; its CLI home holds the Codex policy a probe reads and the MCP servers a read role switches off. */
+    cliHome?: CliHome;
+    /** The OMC_SANDBOX_MODE value the user set for this launch: read-only or workspace-write. */
+    sandboxMode?: string;
     /**
      * Optional pre-validated absolute CLI binary path.
      * Used by runtime preflight validation to ensure spawns are pinned.
@@ -67,20 +77,35 @@ export declare const _testInternals: {
     getTrustedPrefixes: typeof getTrustedPrefixes;
     isTrustedPrefix: typeof isTrustedPrefix;
 };
-/**
- * Detect parent launch env for Claude Code API-key auth.
- *
- * Claude Code's `--dangerously-skip-permissions` only bypasses permission
- * prompts. When an API key is present, `--bare` is needed to avoid the
- * interactive OAuth/session login path for team worker panes.
- */
-export declare function shouldUseClaudeBareMode(env?: NodeJS.ProcessEnv): boolean;
 export declare function getContract(agentType: CliAgentType): CliAgentContract;
 /** Return the provider's executable name without applying runtime policy gates. */
 export declare function getCliBinaryName(agentType: CliAgentType): string;
 export declare function isCliAvailable(agentType: CliAgentType): boolean;
 export declare function validateCliAvailable(agentType: CliAgentType): void;
 export declare function resolveValidatedBinaryPath(agentType: CliAgentType): string;
+/**
+ * The sandbox a worker runs under when OMC_SANDBOX_MODE asks for one. Only workspace-write is launchable:
+ * read-only is refused because a team worker must write its verdict and task state.
+ */
+export type WorkerSandboxMode = 'workspace-write';
+/**
+ * Resolves the sandbox a worker runs under from OMC_SANDBOX_MODE alone. The role does not change it: a reviewer
+ * keeps the launch arguments it always had. Without OMC_SANDBOX_MODE, no restriction is requested.
+ */
+export declare function resolveWorkerSandboxMode(config: Pick<WorkerLaunchConfig, 'sandboxMode'>): WorkerSandboxMode | undefined;
+/**
+ * Refuses a Codex worker that would run in a worktree under a sandbox while a flow needs the worker's own git writes:
+ * the PR flow (the worker pushes and opens its pull request) and the stacked base (the worker commits when it finishes).
+ * The sandbox denies those writes, so the work would stay uncommitted. Auto-merge alone is fine: the leader commits the
+ * worker's leftovers.
+ */
+export declare function assertSandboxAllowsWorktreeFlow(input: {
+    agentType: CliAgentType;
+    sandboxMode: string | undefined;
+    hasWorktree: boolean;
+    prFlow: boolean;
+    stackBase: boolean;
+}): void;
 export declare function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[];
 export declare function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[];
 /**
@@ -105,7 +130,8 @@ export declare function removeWorkerContainer(descriptor: WorkerLaunchDescriptor
 export declare function buildValidatedWorkerLaunchDescriptor(agentType: CliAgentType, config: WorkerLaunchConfig, appendedArgs?: readonly string[], env?: NodeJS.ProcessEnv): WorkerLaunchDescriptor;
 export declare function buildWorkerCommand(agentType: CliAgentType, config: WorkerLaunchConfig): string;
 export declare function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv;
-export declare function getWorkerEnv(teamName: string, workerName: string, agentType: CliAgentType, env?: NodeJS.ProcessEnv, role?: string): Record<string, string>;
+export declare function readGuardDecision(agentType: CliAgentType, role: string | undefined, env: NodeJS.ProcessEnv): boolean;
+export declare function getWorkerEnv(teamName: string, workerName: string, agentType: CliAgentType, env?: NodeJS.ProcessEnv, role?: string, readGuard?: boolean): Record<string, string>;
 export declare function parseCliOutput(agentType: CliAgentType, rawOutput: string): string;
 /**
  * Check if an agent type supports prompt/headless mode (bypasses TUI).

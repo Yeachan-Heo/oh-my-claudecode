@@ -164,7 +164,7 @@ describe('the question shapes the senders really send', () => {
 
   it('answers every question set the registry sends, as it goes out on the wire', async () => {
     const sets = sentSets();
-    expect(sets.length).toBeGreaterThanOrEqual(15);
+    expect(sets.length).toBeGreaterThanOrEqual(14);
     const classify = async (_input: unknown, labels: string[]) => whole(labels.map(() => 1 / labels.length));
     const state = { task: 'fix typo', results: { r1: 'output' }, blocks: { b1: 'text' }, items: { i1: 'x' }, fragment: { text: 'pasted' } };
     for (const { path, set } of sets) {
@@ -176,16 +176,17 @@ describe('the question shapes the senders really send', () => {
   });
 
   it('classifies a choice against its descriptions, which carry its rubric, and keys the answer by the name', async () => {
-    const set = JEV_POINTS['task-size'].variants.ts.questionSets[0] as { 'task-size': { criteria: Record<string, string> } };
+    const questions = JEV_POINTS['model-routing'].variants.ts.questionSets[0] as { 'model-tier': { criteria: Record<string, string> } };
+    const set = { 'model-tier': questions['model-tier'] };
     const seen: string[][] = [];
     const classify = async (_input: unknown, labels: string[]) => {
       seen.push(labels);
       return whole(labels.map(() => 1 / labels.length));
     };
     const result = await answerJevRequest({ state: { task: 'x' }, questions: set }, { classify, models: ['gliclass-edge-v3.0'], maxChars: DEFAULT_MAX_CHARS });
-    expect(seen).toEqual([Object.values(set['task-size'].criteria)]);
-    expect(seen[0][0]).toMatch(/^Single-file or few-line change/);
-    expect(Object.keys((result.answers['task-size'] as { probabilities: object }).probabilities)).toEqual(['small', 'medium', 'large']);
+    expect(seen).toEqual([Object.values(set['model-tier'].criteria)]);
+    expect(seen[0][0]).toMatch(/^Haiku: /);
+    expect(Object.keys((result.answers['model-tier'] as { probabilities: object }).probabilities)).toEqual(['haiku', 'sonnet', 'opus']);
   });
 });
 

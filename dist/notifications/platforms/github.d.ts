@@ -6,6 +6,7 @@
  * and 2026-11-24-github-channel-failure-receipt-scope.md. No code is copied. GitHub is reached through the `gh`
  * command, so the login and its tokens stay in gh.
  */
+import { type DeliveryResult } from "../delivery-claims.js";
 /** A reply segment, in UTF-8 bytes. 48 KiB is at most 49 152 characters, under GitHub's 65 536-character comment cap. */
 export declare const REPLY_SEGMENT_BYTES: number;
 /** Posted once for an explicit request that failed on every attempt. */
@@ -25,8 +26,10 @@ export interface GithubChannelOptions {
     ghCommand: string;
     /** Tools a run may use without asking. Widened only by configuration; default Read, Grep, Glob. */
     allowedTools?: readonly string[];
+    /** Aborting stops the channel: the run in progress is killed, and its request stays undecided for the next poll. */
+    signal?: AbortSignal;
 }
-/** What one request came to. Requests that were already answered in an earlier poll produce no decision. */
+/** What one request came to. Requests that were already decided in an earlier poll produce no decision. */
 export type ChannelDecision = {
     routeKey: string;
     key: string;
@@ -37,16 +40,38 @@ export type ChannelDecision = {
     key: string;
     outcome: "failed";
     attempts: number;
-    errorComment: boolean;
+    error: string;
+    errorComment: DeliveryResult;
 } | {
     routeKey: string;
     key: string;
     outcome: "skipped";
-    reason: "machine_author" | "sender_not_allowed";
+    reason: "machine_author" | "not_addressed" | "sender_not_allowed" | "no_request_event" | "no_sender" | "own_account";
 } | {
     routeKey: string;
     key: string;
     outcome: "send_unknown";
+    error?: string;
+}
+/** A reply or error comment for this request is already on record: an earlier poll posted it and stopped before saving the key. */
+ | {
+    routeKey: string;
+    key: string;
+    outcome: "already_answered";
+}
+/** The thread failed on every attempt in this poll; it stays unread, and a later poll tries it again while it is in the window. */
+ | {
+    routeKey: string;
+    key: string;
+    outcome: "thread_failed";
+    attempts: number;
+    error: string;
+}
+/** A stored answer was dropped without being posted: its thread held the window past ANSWER_HOLD_MS, or the poll did not decide its request. */
+ | {
+    key: string;
+    outcome: "answer_dropped";
+    reason: "hold_expired" | "not_listed";
 };
 /**
  * Splits text into segments of at most `maxBytes` UTF-8 bytes, never inside a character. Empty text has no segments.
@@ -55,8 +80,9 @@ export declare function splitReply(text: string, maxBytes?: number): string[];
 /** True when `text` names `login` as `@login`, case-insensitively, not as part of a longer name. */
 export declare function mentionsLogin(text: string, login: string): boolean;
 /**
- * One poll: lists the unread notifications since the cursor, decides each request once, and marks each thread read
- * after its requests are decided. The first poll starts at the connect time, so an old backlog is not answered.
+ * One poll, under a file lock on the account: lists the notifications since the window, read ones too, decides each request
+ * once, and marks each thread read after its requests are decided. The first poll starts at the connect time, so an
+ * old backlog is not answered.
  */
 export declare function pollGithubOnce(options: GithubChannelOptions): Promise<ChannelDecision[]>;
 /** Polls until `signal` aborts. A failed poll is logged and tried again at the next interval. */

@@ -62,6 +62,19 @@ export declare function getBranchName(teamName: string, workerName: string): str
 /** OMC_TEAM_STACK_BASE=1 enables stacked task bases (base_task_id). Default off. */
 export declare function isStackBaseEnabled(env?: NodeJS.ProcessEnv): boolean;
 /**
+ * The repository that owns the worktree at wtPath when its `.git` file names a registration other than gitRoot's.
+ * Returns the owning common dir, or undefined when the path is not registered elsewhere or the registration its pointer names is gone. Fails closed: an unreadable
+ * pointer or an undeterminable gitRoot counts as foreign, so the caller preserves the directory.
+ */
+export declare function foreignWorktreeRegistration(gitRoot: string, wtPath: string): string | undefined;
+/**
+ * Refusal reason for running host git inside the worker worktree at wtPath, or undefined when git may run there.
+ * The worker controls its `.git`, so git runs there only when `.git` is a regular file whose `gitdir:` pointer names a
+ * registration of repoRoot that names this file back. A missing `.git`, a directory, a symlink (including a dangling one) or a pointer to another
+ * repository or to a vanished registration, to the main `.git` or to a registration that does not name this file back is refused and returns the offending path.
+ */
+export declare function untrustedWorktreeGit(repoRoot: string, wtPath: string): string | undefined;
+/**
  * Install the generated worker overlay into the root of a native worker worktree.
  * Existing root AGENTS.md content is backed up under leader-owned state so cleanup
  * can safely restore it. Reinstalling preserves the first original backup instead
@@ -71,11 +84,16 @@ export declare function installWorktreeRootAgents(teamName: string, workerName: 
 /**
  * Restore or remove a managed worktree-root AGENTS.md when it is still unchanged.
  * If a worker edited AGENTS.md, leave it and report agents_dirty so cleanup can
- * preserve the worktree instead of overwriting user changes.
+ * preserve the worktree instead of overwriting user changes. A link is kept only
+ * while it still points at the original target; any other link is agents_dirty.
  */
 export declare function restoreWorktreeRootAgents(teamName: string, workerName: string, repoRoot: string, worktreePath?: string): WorktreeRootAgentsRestoreResult;
+/** Commit a worker worktree was started from, from the team metadata. Undefined when none is recorded. */
+export declare function workerWorktreeBaseCommit(repoRoot: string, teamName: string, workerName: string): string | undefined;
 /** The current HEAD commit of a worker worktree, used to record a per-task baseline when the task is claimed. */
 export declare function workerWorktreeHead(wtPath: string): string | undefined;
+/** The file OMC writes its auto-commit hook into, relative to the worktree root. Worker edits to .claude/settings.json are the worker's own work. */
+export declare const CLAUDE_HOOK_SETTINGS_PATH = ".claude/settings.local.json";
 /** Changes a worker worktree holds outside its overlay. `error` is git's failure when the status could not be read. */
 export interface WorkerWorktreeChangeCheck {
     changed: boolean;
@@ -88,23 +106,13 @@ export interface WorkerWorktreeChangeCheck {
  */
 export declare function workerWorktreeChangesOutside(wtPath: string, isOverlay: (statusPath: string, status: string) => boolean): WorkerWorktreeChangeCheck;
 /**
- * The untracked files under the pathspecs: the files `add -A` would stage there. The caller reads them before the first commit attempt,
- * so a retry after a failed unstage still knows them, although the staged files no longer list as untracked. With git's failure
- * message when the listing fails.
- */
-export declare function untrackedFilesUnder(wtPath: string, pathspecs: readonly string[]): {
-    files: string[];
-} | {
-    error: string;
-};
-/**
- * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the work to leave out is
- * unstaged: the `leaveOut` paths whole, and the `untracked` files the caller listed before the first attempt, so tracked changes there still count
- * as work. The .omc/state bookkeeping is always left out. Exclude pathspecs are not given to `add`: git refuses one that names an
+ * Commits the pending work of a worker worktree. `git add -A` stages what the repo does not ignore; then the files OMC writes are
+ * unstaged, tracked or not: the `leaveOut` paths. The .omc/state bookkeeping is always left out.
+ * Other `.claude/` files are the worker's work and are committed. Exclude pathspecs are not given to `add`: git refuses one that names an
  * ignored path, and that refusal fails the whole add. Returns git's failure message when a step fails, undefined when the work is
  * committed or nothing was pending.
  */
-export declare function autoCommitWorkerWorktree(wtPath: string, leaveOut: readonly string[], untracked: readonly string[], message: string): string | undefined;
+export declare function autoCommitWorkerWorktree(wtPath: string, leaveOut: readonly string[], message: string): string | undefined;
 /**
  * Whether the worktree root AGENTS.md still holds the overlay the leader installed, unchanged by the worker. False without a readable
  * install record, so an edit that cannot be verified counts as work.

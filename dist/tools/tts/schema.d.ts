@@ -12,6 +12,7 @@ export declare const ttsShape: {
     sample_rate: z.ZodOptional<z.ZodNumber>;
     bit_rate: z.ZodOptional<z.ZodNumber>;
     persona: z.ZodOptional<z.ZodString>;
+    with_timestamps: z.ZodOptional<z.ZodBoolean>;
 };
 export declare const ttsInput: z.ZodObject<{
     text: z.ZodString;
@@ -21,6 +22,7 @@ export declare const ttsInput: z.ZodObject<{
     sample_rate: z.ZodOptional<z.ZodNumber>;
     bit_rate: z.ZodOptional<z.ZodNumber>;
     persona: z.ZodOptional<z.ZodString>;
+    with_timestamps: z.ZodOptional<z.ZodBoolean>;
 }, "strip", z.ZodTypeAny, {
     text: string;
     output_path: string;
@@ -29,6 +31,7 @@ export declare const ttsInput: z.ZodObject<{
     voice_id?: string | undefined;
     bit_rate?: number | undefined;
     sample_rate?: number | undefined;
+    with_timestamps?: boolean | undefined;
 }, {
     text: string;
     output_path: string;
@@ -37,4 +40,5 @@ export declare const ttsInput: z.ZodObject<{
     voice_id?: string | undefined;
     bit_rate?: number | undefined;
     sample_rate?: number | undefined;
+    with_timestamps?: boolean | undefined;
 }>;

@@ -120,7 +120,7 @@ function getSkillMetadataCache(projectRoot: string): CachedSkillData[] {
 
   // Refresh cache
   const candidates = findSkillFiles(projectRoot, {
-    scope: trustProjectSkills() ? "all" : "user",
+    scope: trustProjectSkills(projectRoot) ? "all" : "user",
   });
   const skills: CachedSkillData[] = [];
 

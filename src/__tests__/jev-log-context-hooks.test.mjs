@@ -1,5 +1,5 @@
 /**
- * OMC_JEV_LOG_CONTEXT wiring in the five hook scripts that consult Jev: each
+ * OMC_JEV_LOG_CONTEXT wiring in the four hook scripts that consult Jev: each
  * passes the ids of its hook input to the shadow-log line, and none of them
  * changes the line without the variable.
  */
@@ -132,12 +132,6 @@ function initGitWithChange(context) {
 
 const CASES = [
   {
-    hook: 'keyword-detector.mjs',
-    point: 'skill-trigger',
-    input: (cwd) => ({ cwd, session_id: 'session-kd', prompt: '/oh-my-claudecode:ralph fix the regression.' }),
-    ids: { session_id: 'session-kd' },
-  },
-  {
     hook: 'pre-tool-enforcer.mjs',
     point: 'model-routing',
     input: (cwd) => ({
@@ -205,9 +199,9 @@ describe('hook scripts with OMC_JEV_LOG_CONTEXT=1', () => {
     expect(outputs[1]).toBe(outputs[0]);
   }, 90_000);
 
-  it('keyword-detector writes no ids without the variable', async () => {
+  it('persistent-mode writes no ids without the variable', async () => {
     const context = makeContext();
-    const { hook, point, input } = CASES[0];
+    const { hook, point, input } = CASES.find((entry) => entry.point === 'learner-extraction');
     await runHook(context, hook, input(context.cwd), point);
     const [line] = await waitForPointLines(context, point);
     expect(Object.keys(line)).toEqual(['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'durationMs', 'model']);

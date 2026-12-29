@@ -28,7 +28,7 @@ export async function readDocumentUnits(path: string, kind: DocumentKind): Promi
   const { size } = await stat(path);
   if (size > MAX_DOCUMENT_FILE_BYTES) {
     throw new Error(
-      `Document too large: ${size} bytes (limit ${MAX_DOCUMENT_FILE_BYTES}). Extract a part of it with a dedicated tool.`,
+      `Document too large: ${size} bytes (limit ${MAX_DOCUMENT_FILE_BYTES}); extract a part of it with a dedicated tool.`,
     );
   }
   if (kind === 'rtf') return readRtf(await readFile(path));

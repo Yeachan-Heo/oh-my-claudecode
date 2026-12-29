@@ -4,7 +4,7 @@
 import { execFile } from 'node:child_process';
 const GH_TIMEOUT_MS = 60_000;
 const VIEW_FIELDS = 'state,isDraft,mergeable,mergeStateStatus,reviewDecision,headRefOid';
-const PR_URL = /^https:\/\/[^/\s]+\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#]\S*)?$/;
+const PR_URL = /^https:\/\/([A-Za-z0-9.-]+)\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#]\S*)?$/;
 /** Runs `gh` with the current environment. A failure to start gh (not on PATH) rejects; an exit code resolves. */
 export const runGh = (args, options = {}) => new Promise((resolve, reject) => {
     execFile('gh', args, { cwd: options.cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: GH_TIMEOUT_MS, windowsHide: true }, (error, stdout, stderr) => {
@@ -40,7 +40,7 @@ export function parsePrUrl(url) {
     const match = PR_URL.exec(trimmed);
     if (!match)
         return undefined;
-    return { url: trimmed, owner: match[1], repo: match[2], number: Number(match[3]) };
+    return { url: trimmed, host: match[1].toLowerCase(), owner: match[2], repo: match[3], number: Number(match[4]) };
 }
 /** A PR URL, or a bare number resolved with `gh pr view <n>` in `cwd`. */
 export async function resolvePrRef(ref, runner, cwd) {

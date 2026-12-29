@@ -8,7 +8,7 @@ import { fileURLToPath, URL } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
-const { hasThinkingBlock, mapModel, parseBody, replaceModel } = require(join(LIB, 'fallback-route.cjs'));
+const { createOutageBreaker, hasThinkingBlock, mapModel, parseBody, replaceModel } = require(join(LIB, 'fallback-route.cjs'));
 
 const profileOf = (opus, sonnet, haiku) => ({
   models: { opus: { id: opus }, sonnet: { id: sonnet }, ...(haiku === undefined ? {} : { haiku: { id: haiku } }), default: 'sonnet' },
@@ -81,5 +81,117 @@ describe('fallback route: model mapping', () => {
     const to = profileOf('p-id', 'q-id', 'r-id');
     expect(mapModel(from, to, 'x-id')).toBeNull();
     expect(mapModel(from, to, 'y-id')).toBe('r-id');
+  });
+});
+
+describe('fallback route: outage breaker', () => {
+  // A breaker with a clock the test moves by hand: threshold 3, open for 60 s.
+  const breakerAt = (start = 0) => {
+    const clock = { t: start };
+    const breaker = createOutageBreaker({ threshold: 3, openMs: 60000, now: () => clock.t });
+    return { breaker, clock };
+  };
+  // Trips the breaker with three infra failures in a row.
+  const trip = (breaker) => {
+    breaker.record('infra', false);
+    breaker.record('infra', false);
+    return breaker.record('infra', false);
+  };
+
+  it('two infra failures then ok stay closed, and the ok starts the count again', () => {
+    const { breaker } = breakerAt();
+    expect(breaker.record('infra', false)).toBe(false);
+    expect(breaker.record('infra', false)).toBe(false);
+    expect(breaker.record('ok', false)).toBe(false);
+    expect(breaker.next()).toBe('main');
+    expect(breaker.record('infra', false)).toBe(false);
+    expect(breaker.record('infra', false)).toBe(false);
+    expect(breaker.next()).toBe('main');
+  });
+
+  it('a third infra failure opens the breaker; main requests go to the fallback until 60 s have passed', () => {
+    const { breaker, clock } = breakerAt();
+    expect(trip(breaker)).toBe(true);
+    expect(breaker.next()).toBe('fallback');
+    clock.t = 59999;
+    expect(breaker.next()).toBe('fallback');
+    clock.t = 60000;
+    expect(breaker.next()).toBe('probe');
+  });
+
+  it('after 60 s parallel calls give exactly one probe; the others get the fallback', () => {
+    const { breaker, clock } = breakerAt();
+    trip(breaker);
+    clock.t = 60000;
+    const answers = Array.from({ length: 5 }, () => breaker.next());
+    expect(answers).toEqual(['probe', 'fallback', 'fallback', 'fallback', 'fallback']);
+  });
+
+  it('a probe that answers ok closes the breaker', () => {
+    const { breaker, clock } = breakerAt();
+    trip(breaker);
+    clock.t = 60000;
+    expect(breaker.next()).toBe('probe');
+    expect(breaker.record('ok', true)).toBe(false);
+    expect(breaker.next()).toBe('main');
+  });
+
+  it('a probe that fails reopens the breaker for another 60 s', () => {
+    const { breaker, clock } = breakerAt();
+    trip(breaker);
+    clock.t = 60000;
+    expect(breaker.next()).toBe('probe');
+    expect(breaker.record('infra', true)).toBe(true);
+    clock.t = 60000 + 59999;
+    expect(breaker.next()).toBe('fallback');
+    clock.t = 120000;
+    expect(breaker.next()).toBe('probe');
+  });
+
+  it('an abandoned probe frees the probe at once, and the next caller gets it', () => {
+    const { breaker, clock } = breakerAt();
+    trip(breaker);
+    clock.t = 60000;
+    expect(breaker.next()).toBe('probe');
+    expect(breaker.record('abandoned', true)).toBe(true);
+    expect(breaker.next()).toBe('probe');
+  });
+
+  it('a probe that is still out is not handed out again, however long after its start: only its report frees it', () => {
+    const { breaker, clock } = breakerAt();
+    trip(breaker);
+    clock.t = 60000;
+    expect(breaker.next()).toBe('probe');
+    clock.t = 60000 + 60000 * 10;
+    expect(breaker.next()).toBe('fallback');
+    expect(breaker.record('abandoned', true)).toBe(true);
+    expect(breaker.next()).toBe('probe');
+  });
+
+  it('a second probe waits while the first one is out, and an ok between failures starts the count again at once', () => {
+    const { breaker, clock } = breakerAt();
+    trip(breaker);
+    clock.t = 60000;
+    expect(breaker.next()).toBe('probe');
+    expect(breaker.next()).toBe('fallback');
+    expect(breaker.record('infra', true)).toBe(true);
+    clock.t = 120000;
+    expect(breaker.next()).toBe('probe');
+    expect(breaker.record('ok', true)).toBe(false);
+    expect(breaker.record('infra', false)).toBe(false);
+    expect(breaker.record('infra', false)).toBe(false);
+    expect(breaker.next()).toBe('main');
+  });
+
+  it('abandoned answers that say nothing about the provider never open the breaker', () => {
+    const { breaker } = breakerAt();
+    for (let i = 0; i < 10; i += 1) expect(breaker.record('abandoned', false)).toBe(false);
+    expect(breaker.next()).toBe('main');
+  });
+
+  it('an unknown outcome or a non-boolean probe flag is refused', () => {
+    const { breaker } = breakerAt();
+    expect(() => breaker.record('refused', false)).toThrow(TypeError);
+    expect(() => breaker.record('ok', 'yes')).toThrow(TypeError);
   });
 });

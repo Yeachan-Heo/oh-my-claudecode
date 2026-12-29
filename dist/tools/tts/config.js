@@ -2,6 +2,7 @@
  * Settings of the OpenAI-compatible speech endpoint, read from the environment when a call runs. A missing or wrong
  * setting throws an error that names the variable; the chain reads it as "this candidate is not configured".
  */
+import { assertAddressNotFromProject } from '../../../scripts/lib/project-env.mjs';
 import { validateServiceUrl } from '../../utils/ssrf-guard.js';
 export const OPENAI_SPEECH_BASE_URL = 'https://api.openai.com/v1';
 /** The endpoint settings. `modelOverride` is the model of a persona; without it OMC_TTS_MODEL is used. */
@@ -17,6 +18,7 @@ export function openAiSpeechConfig(modelOverride) {
         const check = validateServiceUrl(override, { allowLoopbackHttp: true });
         if (!check.allowed)
             throw new Error(`OMC_TTS_BASE_URL ${check.reason}`);
+        assertAddressNotFromProject('OMC_TTS_BASE_URL', 'OMC_TTS_API_KEY', process.env, [OPENAI_SPEECH_BASE_URL]);
     }
     return {
         apiKey,

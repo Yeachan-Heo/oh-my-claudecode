@@ -28,13 +28,14 @@ export { reescalateStale } from "./escalation.js";
  * enabling the switch works in plugin installs without node_modules.
  */
 export declare function whatsNewNotice(): Promise<string>;
-import type { NotificationEvent, NotificationPlatform, NotificationPayload, NotificationResult, DispatchResult } from "./types.js";
+import type { NotificationEvent, NotificationPlatform, NotificationPayload, DispatchResult } from "./types.js";
 import { type PresenceReading } from "../lib/presence.js";
+import { replyMessageIds } from "./dispatcher.js";
 /**
  * Registers every message id of each dispatch result for reply correlation. A split message has one id per part, so a
  * reply to any part, not only the last, reaches the session that sent it.
  */
-export declare function registerDispatchReplies(payload: NotificationPayload, results: ReadonlyArray<NotificationResult>): Promise<void>;
+export declare function registerDispatchReplies(payload: NotificationPayload, results: ReadonlyArray<Parameters<typeof replyMessageIds>[0]>): Promise<void>;
 /**
  * High-level notification function.
  *

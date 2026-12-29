@@ -5,6 +5,7 @@ import { writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { TeamPaths, absPath } from '../state-paths.js';
+import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 // The team PR flow at the entry point: startTeamV2 stores the flow and its base branch in the team config, and forces named worktrees.
 // Tmux and the provider launch are mocked as in runtime-v2.gemini-preflight.test.ts; git and the team state are real.
@@ -193,7 +194,7 @@ describe('runtime-v2 PR flow wiring', () => {
 
   afterEach(async () => {
     vi.unstubAllEnvs();
-    if (cwd) await rm(cwd, { recursive: true, force: true });
+    if (cwd) removeWithPushGuards(cwd);
     if (home) await rm(home, { recursive: true, force: true });
   });
 
@@ -295,6 +296,7 @@ describe('runtime-v2 PR flow wiring', () => {
     const overlay = await readFile(join(cwd, '.omc', 'state', 'team', teamName, 'workers', 'worker-1', 'AGENTS.md'), 'utf8');
     const instruction = mocks.queueInboxInstruction.mock.calls[0]?.[0]?.inbox as string | undefined;
     expect(paneConfig?.envVars.OMC_TEAM_PR_FLOW).toBe(expectedOn ? '1' : undefined);
+    expect(Object.values(paneConfig?.envVars ?? {}).includes('core.hooksPath')).toBe(expectedOn);
     expect(overlay.includes(PR_LINE)).toBe(expectedOn);
     expect(instruction).toBeDefined();
     expect(instruction!.includes(PR_LINE)).toBe(expectedOn);
@@ -492,6 +494,7 @@ describe('runtime-v2 PR flow wiring', () => {
     );
 
     expect(pending.gate.env?.OMC_TEAM_PR_FLOW).toBe(expected);
+    expect(Object.values(pending.gate.env ?? {}).includes('core.hooksPath')).toBe(expected === '1');
   });
 
   // A container worker of a team started from a subdirectory is recovered from the repository root: the container name comes from the team's leader_cwd.
@@ -531,5 +534,7 @@ describe('runtime-v2 PR flow wiring', () => {
 
     expect(pending.gate.workerName).toBe('worker-1');
     expect(pending.gate.providerArgv).toEqual(['/opt/omc/docker', 'run', '--name', containerNameFor(teamName, 'worker-1', pkg)]);
+    // The recovered worker's leader directory and state root follow leader_cwd, not the repository root it was recovered from.
+    expect(pending.gate.env?.OMC_TEAM_LEADER_CWD).toBe(pkg);
   });
 });

@@ -36,7 +36,9 @@ export interface ToolDef {
     schema: z.ZodRawShape | z.ZodObject<z.ZodRawShape>;
     /** A raw JSON Schema for a tool proxied from another server. ListTools sends it instead of schema. */
     inputSchema?: Record<string, unknown>;
-    handler: (args: unknown) => Promise<{
+    handler: (args: unknown, options?: {
+        signal?: AbortSignal;
+    }) => Promise<{
         content: Array<{
             type: 'text';
             text: string;

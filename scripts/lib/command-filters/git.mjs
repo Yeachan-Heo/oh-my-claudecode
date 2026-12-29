@@ -1,6 +1,8 @@
 /**
  * Git and GitHub CLI output. The list of commands follows the rtk table (Apache-2.0, docs/guide/resources/
  * what-rtk-covers.md); the code is written here. `git stash list` is not filtered: its entries lose about 15% only.
+ * A command that reads a file (`git show REV:path`), asks for a machine or fixed format (`--porcelain`, `-s`, `--format`,
+ * `--pretty`) or a word diff (`--word-diff`, `--color-words`) gets no filter: its output is read as it is.
  */
 
 import { formatDirectoryGroups, groupByDirectory } from './grouped.mjs';
@@ -14,6 +16,8 @@ const LONG_ENTRY = /^\t([a-z][a-z ]+?):\s+(.+)$/;
 const SHORT_ENTRY = /^([ MADRCTU?!]{2}) (.+)$/;
 const SHORT_LABEL = { M: 'modified', A: 'new file', D: 'deleted', R: 'renamed', C: 'copied', T: 'typechange', U: 'unmerged', '?': 'untracked' };
 const COMMIT = /^commit ([0-9a-f]{40})(?: |$)/;
+const GIT_STATUS_REFUSE = /\s--(?:porcelain|short)(?:=\S*)?(?=\s|$)|\s-[a-zA-Z]*[sz][a-zA-Z]*(?=\s|$)/;
+const GIT_LOG_REFUSE = /\s--(?:format|pretty|word-diff|color-words|color)(?:=\S*)?(?=\s|$)|\s(?!-)\S*:\S/;
 
 // Long and short `git status`. Each state is one line with its directories; the hint lines go, the branch lines and the
 // rebase lines stay. A rename and a directory entry are kept whole, since their paths do not group.
@@ -70,8 +74,9 @@ function gitStatus(text) {
   return [...out, ...footer].join('\n');
 }
 
-// Hash, author and subject of each commit. The body and the merge lines go. Once a line that is not part of the
-// message follows a commit (diff, stat, file names), the rest of that commit passes unchanged. Any other output passes unchanged.
+// Hash, author, date and message of each commit. The commit line becomes `hash author, date`; the message lines, the blank lines
+// inside it and the merge lines stay. Once a line that is not part of the message follows a commit (diff, stat, file names),
+// the rest of that commit passes unchanged. Any other output passes unchanged.
 function gitLog(text) {
   if (!text.split('\n').some((line) => COMMIT.test(line))) return text;
   const out = [];
@@ -80,7 +85,7 @@ function gitLog(text) {
   for (const line of text.split('\n')) {
     const match = COMMIT.exec(line);
     if (match) {
-      commit = { hash: match[1].slice(0, 7), author: '', subject: null, dated: false };
+      commit = { hash: match[1].slice(0, 7), author: '', date: '', body: [] };
       out.push(commit);
       kept = false;
       continue;
@@ -90,21 +95,31 @@ function gitLog(text) {
     } else if (line.startsWith('Author: ')) {
       commit.author = line.slice(8).replace(/\s*<[^>]*>$/, '');
     } else if (line.startsWith('Date:')) {
-      commit.dated = true;
-    } else if (commit.dated && commit.subject === null && line.startsWith('    ') && line.trim() !== '') {
-      commit.subject = line.trim();
-    } else if (line.trim() !== '' && !line.startsWith('    ') && !line.startsWith('Merge: ')) {
+      commit.date = line.slice(5).trim();
+    } else if (line.startsWith('    ') || line.trim() === '' || line.startsWith('Merge: ')) {
+      commit.body.push(line);
+    } else {
       kept = true;
       out.push(line);
     }
   }
   return out
-    .map((item) => (typeof item === 'string' ? item : `${item.hash} ${item.author}${item.subject === null ? '' : `: ${item.subject}`}`))
+    .map((item) => {
+      if (typeof item === 'string') return item;
+      const body = [...item.body];
+      while (body.length > 0 && body[0].trim() === '') body.shift();
+      while (body.length > 0 && body[body.length - 1].trim() === '') body.pop();
+      const head = `${item.hash} ${item.author}${item.date === '' ? '' : `, ${item.date}`}`;
+      return [head, ...body].join('\n');
+    })
     .join('\n');
 }
 
-// Context lines stay only next to a change in a hunk; the index lines of the file headers go. Other lines stay.
+// Context lines stay only next to a change in a hunk; the index lines of the file headers go. Other lines stay. Only a commit
+// with its patch, or a patch, is cut: any other output (a `--stat` table, a file read) passes unchanged.
 function gitDiff(text) {
+  const first = text.split('\n').find((line) => line.trim() !== '') ?? '';
+  if (!COMMIT.test(first) && !first.startsWith('diff ')) return text;
   const lines = text.split('\n');
   const inHunk = [];
   let hunk = false;
@@ -157,18 +172,21 @@ export const GIT_FILTERS = [
   {
     id: 'git-status',
     match: /^git status(\s|$)/,
+    refuse: GIT_STATUS_REFUSE,
     apply: (text) => gitStatus(text) ?? text,
     fixtures: [{ file: 'git-status.txt', command: 'git status' }],
   },
   {
     id: 'git-log',
     match: /^git log(\s|$)/,
+    refuse: GIT_LOG_REFUSE,
     apply: gitLog,
     fixtures: [{ file: 'git-log.txt', command: 'git log -5' }],
   },
   {
     id: 'git-diff',
     match: /^git (diff|show)(\s|$)/,
+    refuse: GIT_LOG_REFUSE,
     apply: gitDiff,
     fixtures: [{ file: 'git-diff.txt', command: 'git diff HEAD~1' }],
   },

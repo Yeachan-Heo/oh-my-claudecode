@@ -39,3 +39,13 @@ describe('magic keyword custom triggers', () => {
     expect(result).not.toContain('ponder deeply edge cases');
   });
 });
+
+describe('magic keyword triggers that end in a symbol', () => {
+  it('matches c++ before a space and at the end of the text, but not c++20', () => {
+    const config = { search: ['c++'] };
+
+    expect(detectMagicKeywords('build it with c++ now', config)).toEqual(['c++']);
+    expect(detectMagicKeywords('build it with c++', config)).toEqual(['c++']);
+    expect(detectMagicKeywords('build it with c++20 now', config)).toEqual([]);
+  });
+});

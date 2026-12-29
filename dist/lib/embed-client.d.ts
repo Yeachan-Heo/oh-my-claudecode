@@ -21,10 +21,11 @@ export interface EmbedConfig {
     readonly apiKey: string | undefined;
 }
 /**
- * The embedding configuration, or null when OMC_EMBED_URL is not set.
+ * The embedding configuration, or null when OMC_EMBED_URL is not set, or when security.disableExternalLLM is set (by the
+ * process or by the project file of projectDir) and the endpoint is not a loopback address (memory then searches by words).
  * Throws when the URL, the model or the key variable is unusable.
  */
-export declare function readEmbedConfig(env?: NodeJS.ProcessEnv): EmbedConfig | null;
+export declare function readEmbedConfig(env?: NodeJS.ProcessEnv, projectDir?: string): EmbedConfig | null;
 /**
  * One vector per input text, in input order. Throws on a transport error, a non-2xx status or a malformed answer.
  * A failure pauses the endpoint for RETRY_AFTER_MS: calls in that window throw at once without a request.

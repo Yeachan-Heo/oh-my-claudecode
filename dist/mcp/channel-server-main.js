@@ -1,12 +1,9 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
-import { messageChannelTool } from './channel-message-tool.js';
-import { defaultChannelHttp } from '../notifications/channel-transports.js';
-import { getNotificationConfig } from '../notifications/config.js';
+import { registerMessageChannelTool } from './channel-message-tool.js';
 import { parseAllowedSenders } from './channel-gate.js';
 import { planChannelSourcesFromEnv, registerInboxSource, runChannelSources } from './channel-runtime.js';
-import { registerChannelTool } from './channel-server.js';
 import './sources/homeassistant.js';
 // Registers the msgraph source; it starts only when OMC_CHANNEL_SOURCES names it.
 import './sources/msgraph.js';
@@ -27,11 +24,7 @@ async function main() {
         plan,
         transport: new StdioServerTransport(),
         allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
-        configure: (server) => {
-            if (process.env.OMC_CHANNEL_MESSAGE_TOOL === '1') {
-                registerChannelTool(server, messageChannelTool({ config: () => getNotificationConfig(), http: defaultChannelHttp }));
-            }
-        },
+        configure: (server) => registerMessageChannelTool(server, process.env),
     });
     process.exit(0);
 }

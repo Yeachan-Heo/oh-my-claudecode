@@ -1,6 +1,6 @@
 /**
- * PR fleet: the registry of PRs that babysit keeps moving, and the escalation
- * of a PR to a human when babysit stops on it.
+ * PR fleet: the registry of PRs that the PR fix loop keeps moving, and the escalation
+ * of a PR to a human when the fix loop stops on it.
  *
  * Idea credit: qwen-code (Apache-2.0), takeover fleet visibility: a
  * `needs-human` label set on a stop, a second table of takeovers, and an
@@ -53,7 +53,7 @@ export interface FleetEntry {
     takeover: boolean;
     /** When the takeover began or was last re-armed; comments older than this do not count. */
     armedAt: string;
-    /** When the PR was escalated to a human; null while babysit still works on it. */
+    /** When the PR was escalated to a human; null while the fix loop still works on it. */
     needsHumanAt: string | null;
     /** False while a persisted escalation's label and comment calls have not completed; the next record retries them. */
     escalationApplied?: boolean;
@@ -97,9 +97,9 @@ export interface RoundInput {
     verdict: FleetVerdict;
 }
 /**
- * Records one babysit round. The first record takes the PR over (`omc:takeover`).
+ * Records one fix-loop round. The first record takes the PR over (`omc:takeover`).
  * Escalation happens once per PR: after `maxRounds` records, or after three
- * failed rounds in a row, babysit's stop gets `omc:needs-human` and one comment.
+ * failed rounds in a row, the fix loop's stop gets `omc:needs-human` and one comment.
  * The round is persisted before escalation, and the escalation before its GitHub
  * calls, so a failed call leaves a stop that the next record still reports.
  */

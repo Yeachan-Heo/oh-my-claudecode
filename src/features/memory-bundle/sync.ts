@@ -30,7 +30,7 @@ import {
   writeBundleDir,
 } from './bundle.js';
 import { buildMemoryBundle, collectElements, hasSkillLink, maskElement, skillPathOf } from './collect.js';
-import { copyName, importMemoryBundle, unreadableReason } from './import.js';
+import { blacklistRefusalOf, copyName, importMemoryBundle, syncKeyOf, unreadableReason } from './import.js';
 import { lintBundle } from './lint.js';
 
 export interface SyncOptions {
@@ -112,14 +112,6 @@ function readState(projectRoot: string): SyncState {
   } catch {
     return { devices: {} };
   }
-}
-
-/**
- * The key of an element in the comparisons and in the sync state: `kind:id`, except a skill, which is keyed by its location. The bundle
- * gives a second skill file with the same folder name a suffixed id, so the id would not pair the same file on two devices.
- */
-function syncKeyOf(element: Pick<BundleElement, 'kind' | 'id' | 'meta'>): string {
-  return element.kind === 'skill' ? `skill:${String(element.meta.location)}` : `${element.kind}:${element.id}`;
 }
 
 /** The conflict-kind elements of a bundle, each with its path in the bundle and its sync key. */
@@ -251,6 +243,12 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
         report.rejected.push({ device: entry, reason: `unreadable: ${unreadable}` });
         continue;
       }
+      // The blacklist is checked on the whole bundle, dropped elements included, before any conflict copy is written.
+      const blacklisted = blacklistRefusalOf(options.projectRoot, incoming);
+      if (blacklisted !== undefined) {
+        report.rejected.push({ device: entry, reason: blacklisted });
+        continue;
+      }
       try {
         const plan = await planConflicts(options.projectRoot, incoming, entry, now, state);
         const kept = new Map(incoming);
@@ -268,9 +266,16 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
           continue;
         }
         // The bundle is in: this device has seen its folder as it is now. An element the import skipped is seen too, so it is not
-        // retried, and its conflict copies are not made again.
+        // retried, and its conflict copies are not made again. A skill or the notepad whose file could not be written is the exception: it
+        // keeps the version this folder held at the last pull, or no version when there was none, so the next pull takes it again.
+        const previous = state.devices[entry] ?? {};
         const versions: SyncBase = {};
         for (const { key, element } of conflictElementsOf(incoming)) versions[key] = versionOf(element);
+        for (const element of result.failed) {
+          const key = syncKeyOf(element);
+          if (previous[key] === undefined) delete versions[key];
+          else versions[key] = previous[key];
+        }
         state.devices[entry] = versions;
         report.warnings.push(...result.warnings.map((warning) => `${entry}: ${warning}`));
         report.pulled.push({ device: entry, written: result.written, unchanged: result.unchanged, conflicts: plan.copies.length });

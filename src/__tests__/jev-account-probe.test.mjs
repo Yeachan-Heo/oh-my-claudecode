@@ -209,7 +209,7 @@ describe('account probe', () => {
     const f = fixture();
     opening(f, NOW - 60 * MIN);
     const rows = [success(NOW - 50 * MIN)];
-    for (let i = 0; i < 30_000; i += 1) rows.push({ ts: iso(NOW - 40 * MIN + i), point: 'slop-warning', mode: 'active', jev: { type: 'noul', noul: 0.1 }, pad: 'x'.repeat(180) });
+    for (let i = 0; i < 30_000; i += 1) rows.push({ ts: iso(NOW - 40 * MIN + i), point: 'simplifier-trigger', mode: 'active', jev: { type: 'noul', noul: 0.1 }, pad: 'x'.repeat(180) });
     appendRows(join(f.logs, 'shadow.jsonl'), rows);
     expect(run(f).code).toBe(0);
   });

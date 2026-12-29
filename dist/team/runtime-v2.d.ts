@@ -58,6 +58,92 @@ export declare function recoverDeadWorkerV2(teamName: string, cwd: string, { wor
 export declare function readRecoverDeadWorkerV2Result(requestId: string, cwd?: string): Promise<RecoverDeadWorkerV2Result | null>;
 /** Compatibility/internal reader that may return an in-progress durable outcome. */
 export declare function readRecoverDeadWorkerV2Outcome(cwd: string, requestId: string): RecoveryDurableOutcome | null;
+export interface AutoMergeServiceInput {
+    teamName: string;
+    cwd: string;
+    instanceId: string;
+    workspaceRoot: string;
+    serviceGeneration: number;
+    serviceAttemptId: string;
+}
+type UnmergedWork = Array<{
+    workerName: string;
+    reason: string;
+}>;
+type ServiceDescriptor = NonNullable<TeamConfig["service_descriptor"]>;
+/**
+ * Durable status of the merge service, kept in the team root. `pid` is the service process.
+ * The shutdown writes `drain_requested`; the service writes `drained` once its flush is done.
+ */
+export interface AutoMergeServiceStatus {
+    pid: number;
+    /** Start identity of `pid`, so a reused pid is not taken for the service. */
+    processStartedAt?: string;
+    serviceGeneration: number;
+    serviceAttemptId: string;
+    state: "starting" | "ready" | "unsynced" | "drain_requested" | "drained" | "ended";
+    unmerged: UnmergedWork;
+    /** Why the service is not ready, or why it ended without merging. */
+    reason?: string;
+    updatedAt?: string;
+}
+export type AutoMergeServiceFlush = {
+    state: "drained";
+    unmerged: UnmergedWork;
+} | {
+    state: "not_running";
+} | {
+    state: "timeout";
+};
+/** Retry gap after `failures` failed polls: doubles from the poll interval and stops at 30 s. */
+export declare function autoMergeServiceRetryDelayMs(pollIntervalMs: number, failures: number): number;
+/**
+ * What the durable state asks of this service. A shutdown in progress does not end it, because the
+ * shutdown can still roll back; only its drain request does. A stopped team, or another generation, is decided here too.
+ */
+export declare function decideAutoMergeService(config: TeamConfig, input: AutoMergeServiceInput, drainRequested: boolean): "active" | "closing" | "superseded";
+/**
+ * Shutdown side: waits for the live service of this generation to flush. A receipt of another
+ * generation never counts, and a dead service ends the wait at once.
+ */
+export declare function awaitAutoMergeServiceFlush(teamName: string, cwd: string, descriptor: ServiceDescriptor, options?: {
+    timeoutMs?: number;
+    pollMs?: number;
+}): Promise<AutoMergeServiceFlush>;
+/** One status line for `omc team status`; undefined when the team never had a merge service. */
+export declare function describeAutoMergeService(teamName: string, cwd: string): string | undefined;
+/**
+ * Shutdown side of the merge service, run before worktree cleanup. A service in another process flushes on
+ * request and the shutdown waits for its receipt. Without a live service, or past the wait, the unmerged worker
+ * branches are named; the worktree cleanup refuses to remove a branch that holds commits only on its ref.
+ */
+export declare function flushAutoMergeServiceAtShutdown(teamName: string, cwd: string, config: TeamConfig | null | undefined): Promise<Array<{
+    workerName: string;
+    branch: string;
+    reason: string;
+}>>;
+export type AutoMergeHandOff = {
+    ready: true;
+} | {
+    ready: false;
+    reason: string;
+};
+/**
+ * Hands the merge service of a freshly started team to a detached owner, so
+ * `omc team --auto-merge` returns while merging goes on. The launcher drains and
+ * releases its own service first, so only one process merges at a time.
+ */
+export declare function handOffAutoMergeService(teamName: string, cwd: string, instanceId: string): Promise<AutoMergeHandOff>;
+/**
+ * Detached auto-merge owner. It keeps the merge service of one durable generation. It drains and ends when the
+ * team is closed (stopped, removed, or a drain requested by the shutdown); it ends without merging when another
+ * generation owns the team. A failed state read is transient: it retries and does not end the service.
+ */
+export declare function runAutoMergeServiceLoop(input: AutoMergeServiceInput, options?: {
+    pollIntervalMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+}): Promise<void>;
 export declare function reconcileCommittedTeamServices(config: TeamConfig, cwd: string): Promise<"synced" | "repair_required">;
 export { isRuntimeV2Enabled } from "./runtime-flags.js";
 export interface TeamStartupFailure {
@@ -347,6 +433,8 @@ interface StartupAssignment {
     model?: string;
     reasoningEffort?: string;
     role?: CanonicalTeamRole;
+    /** The role only when the task names it (task.role); it alone selects the read permission profile. */
+    permissionRole?: CanonicalTeamRole;
     cliHome?: CliHome;
 }
 export interface TeamStartupPlan {
@@ -436,12 +524,8 @@ export declare function monitorTeamV2(teamName: string, cwd: string, expectedIns
  */
 export declare function cleanupStaleReservations(teamName: string, cwd: string): Promise<void>;
 /**
- * Graceful team shutdown:
- * 1. Shutdown gate check (unless force)
- * 2. Send shutdown request to all workers via inbox
- * 3. Wait for ack or timeout
- * 4. Force kill remaining tmux panes
- * 5. Clean up state
+ * Shuts a team down. Every shutdown path ends here: the CLI, the session end, the API and the MCP server. A cleaned team
+ * releases its spend reservation (scripts/lib/spend-launch.mjs), which counts until the team is cleaned.
  */
 export declare function shutdownTeamV2(teamName: string, cwd: string, options?: ShutdownOptionsV2): Promise<ShutdownTeamV2Result>;
 export declare function findActiveTeamsV2(cwd: string): Promise<string[]>;

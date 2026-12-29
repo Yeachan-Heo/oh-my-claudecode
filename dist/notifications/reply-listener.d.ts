@@ -15,9 +15,12 @@
  *
  * Follows the daemon pattern from src/features/rate-limit-wait/daemon.ts
  */
+import { type PaneSendOutcome } from "../features/rate-limit-wait/tmux-detector.js";
 import { type SessionMapping } from "./session-registry.js";
 import { type InboundMessage, type RouteMatch } from "./inbound-router.js";
-import { type InboundDisposition } from "./platforms/registry.js";
+import { type AdapterMessageOutcome } from "./platforms/inbound.js";
+import { type InboundDisposition, type InboundHandler } from "./platforms/registry.js";
+import { type FollowThroughPolicy } from "../features/commitments/store.js";
 import { type StartupFailure, type StartupPlatform } from "./startup-failures.js";
 import { type DiscordAttachment, type SlackFile } from "./inbound-media.js";
 import type { ReplyConfig } from "./types.js";
@@ -25,6 +28,7 @@ import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
 import { type ReactionPlatform } from "./phase-reactions.js";
 import { type FeishuDomain } from "./feishu.js";
 import { SlackConnectionStateTracker, type SlackValidationResult } from "./slack-socket.js";
+import { type SessionCommand } from "./chat-session-commands.js";
 /**
  * Takes the provider credentials out of the daemon's environment and returns them. No child of the daemon inherits them
  * from its environment; they are never logged or saved.
@@ -47,6 +51,8 @@ export interface ReplyListenerState {
     feishuLastCreateTimeMs?: number | null;
     /** Feishu message IDs handled at feishuLastCreateTimeMs (messages in the same millisecond) */
     feishuLastMessageIds?: string[];
+    /** Feishu message IDs the realtime consumer or a history read handled, newest last and bounded: a restart does not handle them again */
+    feishuHandledMessageIds?: string[];
     messagesInjected: number;
     errors: number;
     lastError?: string;
@@ -82,6 +88,8 @@ export interface ReplyListenerDaemonConfig extends ReplyConfig {
     slackSigningSecret?: string;
     /** Authorized Slack user IDs for reply injection (empty = all channel users allowed) */
     authorizedSlackUserIds: string[];
+    /** Authorized Telegram user IDs for reply injection (fail-closed when empty) */
+    authorizedTelegramUserIds?: string[];
     /** Feishu / Lark app credentials and group chat (OMC_FEISHU=1 only) */
     feishuAppId?: string;
     feishuAppSecret?: string;
@@ -102,11 +110,16 @@ export interface DaemonResponse {
  * Only includes allowlisted variables to prevent credential leakage.
  * @internal Exported for testing only.
  */
-export declare function createMinimalDaemonEnv(xEnabled?: boolean): NodeJS.ProcessEnv;
+export declare function createMinimalDaemonEnv(xEnabled?: boolean, relayOnly?: boolean): NodeJS.ProcessEnv;
 /** The last Telegram voice message delivered to a session, or null. */
 export declare function getVoiceOrigin(): VoiceOrigin | null;
-/** Appends a line to the reply listener log (the same redaction and rotation as the daemon). */
+/** Writes one line to the reply-listener log. The voice-reply path uses it because its Stop-hook child discards stderr. */
 export declare function logReplyListener(message: string): void;
+/**
+ * Sources of followThrough the listener does not read. The listener reads one chat per platform, the reply chat, and
+ * only while that platform's reply listener is configured; a source outside that chat is never captured.
+ */
+export declare function unreadFollowThroughSources(policy: FollowThroughPolicy, config: ReplyListenerDaemonConfig): string[];
 /**
  * Build daemon config from notification config.
  * Derives bot tokens, channel IDs, and reply settings from getNotificationConfig().
@@ -175,11 +188,33 @@ type PanedMatch = RouteMatch & {
  * to match by pane.
  */
 export declare function routeDisposition(match: PanedMatch): InboundDisposition;
+/** Runs the due jobs of every active adapter that can cold-send. The adapters run side by side: one does not hold another. */
+export declare function runScheduledTurns(log: (message: string) => void): Promise<void>;
+/**
+ * Starts the scheduled chat turns while the group persona is on: one tick every `intervalMs`. A tick does not wait for the
+ * tick before it: a chat whose jobs are still in flight is skipped by runDueChannelJobs, so a slow chat delays neither the
+ * other chats and adapters nor the next tick. Starts nothing and returns false while the persona is off. The timer stops
+ * when `signal` aborts.
+ */
+export declare function startScheduledChatTurns(log: (message: string) => void, signal: AbortSignal, intervalMs?: number, env?: NodeJS.ProcessEnv): boolean;
 /**
  * Start the inbound loop of every active chat adapter that takes input. Each message is bound to its adapter and passed
- * to `handle` (handleAdapterMessage in the daemon). The loops run until `signal` aborts.
+ * to `handle` (handleAdapterMessage in the daemon); a durable adapter's message goes to `store` instead, which writes it
+ * to the ingress queue. The loops run until `signal` aborts.
  */
-export declare function startAdapterInbound(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter, signal: AbortSignal, log: (message: string) => void, handle?: (message: InboundMessage, config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter) => Promise<InboundDisposition>): void;
+export declare function startAdapterInbound(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter, signal: AbortSignal, log: (message: string) => void, handle?: (message: InboundMessage, config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter) => Promise<InboundDisposition>, store?: InboundHandler): void;
+/**
+ * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
+ * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
+ */
+export declare function handleAdapterMessage(message: InboundMessage, config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<AdapterActionResult>;
+/** What the action of a decided adapter message ended with: the outcome that settles the message, and its disposition. */
+interface AdapterActionResult {
+    outcome: AdapterMessageOutcome;
+    disposition: InboundDisposition;
+    /** The message waits in the chat batcher: its queue row settles when the batcher injects or releases it. */
+    held: boolean;
+}
 /** @internal Exported for testing only. Forgets the cached bot identities and the outage records. */
 export declare function resetBotIdentitiesForTests(): void;
 /**
@@ -189,6 +224,10 @@ export declare function resetBotIdentitiesForTests(): void;
 export declare function deliverRoutedMessages(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: {
     canProceed(): boolean;
 }): Promise<void>;
+/** Runs a /session, /sessions, /approve or /deny command and sends its reply to the chat it came from. */
+export declare function runChatCommand(config: ReplyListenerDaemonConfig, message: InboundMessage, command: SessionCommand, routePaneId: string | null): Promise<void>;
+/** Sends a command reply as a reply to the command message, on the platform the command came from (non-critical). */
+export declare function sendChatCommandReply(config: ReplyListenerDaemonConfig, message: InboundMessage, text: string): Promise<void>;
 /**
  * Inject reply text into a tmux pane after verification and sanitization.
  *
@@ -243,6 +282,10 @@ export declare function replyConfirmationText(text: string): string;
  * Herdr panes go through the agent surface; tmux panes through send-keys.
  */
 export declare function sendInterruptToPane(paneId: string): Promise<boolean>;
+/** The chat text for a reply the pane did not take. After an `unconfirmed` send, part of it may have been typed. */
+export declare function replyRefusalText(outcome: PaneSendOutcome): string;
+/** Sends one reply and reports its outcome; `unconfirmed` means some keys were typed into the pane. */
+export declare function injectReplyResult(paneId: string, text: string, platform: string, config: ReplyListenerDaemonConfig, mapping?: SessionMapping): Promise<PaneSendOutcome>;
 /**
  * Deliver one reply to the pane of its session; true when it reached the pane.
  * @internal Exported for testing only.
@@ -303,6 +346,23 @@ export declare function slackMessageText(config: ReplyListenerDaemonConfig, botT
  * @internal Exported for testing only.
  */
 export declare function pollFeishu(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void>;
+/**
+ * Start `lark-cli event consume im.message.receive_v1` for the assistant app instead of polling it. It needs
+ * OMC_FEISHU_PROVIDER=1, OMC_FEISHU_CONSUME=1 and the Feishu chat; OMC_LARK_CLI names the binary (default lark-cli).
+ * Each event goes to the same handler as a polled message, so the route and the inbox treat both alike.
+ *
+ * @internal Exported for testing only.
+ */
+export declare function startLarkRealtime(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): Promise<void>;
+/** Stops the realtime consumers of the assistant app; the daemon calls it on shutdown. */
+export declare function stopLarkRealtime(): void;
+/**
+ * The Lark routes the daemon can serve: a route reads one chat through the app the daemon runs (OMC_FEISHU_APP_ID and
+ * OMC_FEISHU_CHAT_ID). Any other Lark route is dropped with a message instead of waiting silently.
+ *
+ * @internal Exported for testing only.
+ */
+export declare function servedLarkRoutes(config: ReplyListenerDaemonConfig): ReplyListenerDaemonConfig["routes"];
 /**
  * The state a daemon starts from: the saved state, or a fresh one, with this process as the pid. Failures saved by
  * an earlier run describe credentials that may since have been fixed, so they are cleared here.

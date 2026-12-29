@@ -1,6 +1,6 @@
 ---
 name: maintain-formal-verification-skill
-description: "Re-sync formal checks after code changes. Run the old check first, inspect changes since the synchronization commit, update bindings and justified promise changes, replay failures, and report bugs or blocked checks."
+description: "Re-sync formal checks after promise changes: replay, update bindings, report bugs, blocked checks."
 aliases: []
 metadata:
   credits:
@@ -87,7 +87,7 @@ Update covered files and functions, bindings, assumptions, bounds, tool version,
 
 For a blocked check, retain the prior synchronization commit and state which bindings or execution steps remain unchecked. Never mark an unrerun check current. Follow the maintained skill once as the next agent would before handing off.
 
-Use `appendLedgerEntry` and `defaultLedgerPath` from the installed package's `dist/features/verification-ledger/index.js`. `babysit` demonstrates the exact invocation. Call `appendLedgerEntry(defaultLedgerPath(), entry)` with the checked revision and retained evidence. Never append raw rows or hard-code a state directory. The writer owns locking, header creation, and cell sanitization.
+Use `appendLedgerEntry` and `defaultLedgerPath` from the installed package's `dist/features/verification-ledger/index.js`. `kind` names the workflow that ran the check, for example `fix-ci`. Call `appendLedgerEntry(defaultLedgerPath(), entry)` with the checked revision and retained evidence. Never append raw rows or hard-code a state directory. The writer owns locking, header creation, and cell sanitization.
 
 Record `formally-verified` only after a green formal rerun and demonstrated detection. A real counterexample earns `verifier-failed`. A missing prerequisite earns `verifier-blocked`. Actual-code generated-input tests can earn `unit-test-verified`, not formal proof. Never write a positive verdict over an unresolved failing property.
 

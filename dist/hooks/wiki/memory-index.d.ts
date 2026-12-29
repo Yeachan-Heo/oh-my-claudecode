@@ -75,6 +75,11 @@ export interface MemoryWikiOptions {
     /** Cancels index builds, vector filling and query embedding when the caller gives up. */
     signal?: AbortSignal;
     limit: number;
+    /**
+     * Masks the page text before the preview window and the citation are cut out of it, so a secret that the cut would
+     * split is masked whole. Without it the stored text is used as it is.
+     */
+    mask?: (text: string) => string;
 }
 export interface MemoryWikiSearch {
     matches: MemoryWikiMatch[];
@@ -165,6 +170,7 @@ export declare function rankMatches(candidates: RankCandidate[], options: {
     now: number;
     mmr: boolean;
     tokens: readonly string[];
+    mask?: (text: string) => string;
     /** Multiplier of a document's score (memory utility, OMC_MEMORY_UTILITY=1); 1 when omitted. */
     factorOf?: (doc: MemoryDoc) => number;
 }): MemoryWikiMatch[];
@@ -172,7 +178,7 @@ export declare function rankMatches(candidates: RankCandidate[], options: {
 export declare function findMemoryDoc(root: string, id: string): Promise<MemoryDoc | null>;
 /**
  * Search wiki pages through the index. Returns null when the index cannot be
- * used (no better-sqlite3 binding or no FTS5); the caller then keeps the
+ * used (no SQLite engine with FTS5); the caller then keeps the
  * keyword search, and the one-line warning is printed once per process.
  * With OMC_EMBED_URL set, BM25 and cosine rankings are fused by reciprocal rank.
  */

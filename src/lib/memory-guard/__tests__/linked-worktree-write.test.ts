@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
-import { projectMemoryAddNoteTool } from '../../../tools/memory-tools.js';
+import { addProjectNote } from '../../../tools/__tests__/memory-note-fixture.js';
 import { notepadWritePriorityTool } from '../../../tools/notepad-tools.js';
 import { readPage } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../worktree-paths.js';
@@ -64,7 +64,7 @@ describe('memory guard writes from a linked worktree', () => {
     JSON.parse(readFileSync(getWorktreeProjectMemoryPath(main), 'utf-8')).customNotes ?? [];
 
   // The category matches the wiki page's default category ('reference'): verdict.ts selectCandidates compares only candidates that share a tag or the category.
-  const addNote = () => projectMemoryAddNoteTool.handler({ category: 'reference', content: FRIDAY, workingDirectory: linked });
+  const addNote = () => addProjectNote(linked, 'reference', FRIDAY);
   const addWikiPage = () => wikiAddTool.handler({
     title: 'Deploy schedule',
     content: THURSDAY,

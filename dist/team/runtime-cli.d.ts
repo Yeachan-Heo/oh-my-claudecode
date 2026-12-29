@@ -117,7 +117,9 @@ export declare function main(): Promise<void>;
 export declare function runWorkerLaunchFromEnvironment(): Promise<void>;
 /** Detached durable recovery-owner entry point. It remains the persistent v2 owner until its fence or team lifecycle is lost. */
 export declare function runRecoveryOwnerFromEnvironment(): Promise<void>;
-export type RuntimeCliMode = 'worker-launch' | 'recovery-gate' | 'recovery-owner' | 'tmux-server-identity-guard' | 'main';
+/** Detached auto-merge owner entry point. It never starts a team; it keeps one service generation until the durable state ends it. */
+export declare function runAutoMergeServiceFromEnvironment(): Promise<void>;
+export type RuntimeCliMode = 'worker-launch' | 'recovery-gate' | 'recovery-owner' | 'auto-merge-service' | 'tmux-server-identity-guard' | 'main';
 export interface TmuxServerIdentityGuardInput {
     expected: TmuxServerIdentity;
     actualServerPid: string;

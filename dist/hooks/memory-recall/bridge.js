@@ -5,7 +5,11 @@
  * since synchronous reads of the wiki cannot be interrupted. The hook must never block the prompt.
  */
 import { preCompactText, postCompactClear, runRecall } from './recall.js';
-import { recallMode } from './gate.js';
+import { isNoRecallTurn, isUserPrompt, recallMode } from './gate.js';
+import { cancelRecallWorker, deliverRecallAnswer, isRecallWorker, recallAsyncOn, recallHandlePath, recallWaitMs, runRecallWorker, startRecallWorker, waitForRecallWorker, } from './async.js';
+import { recallFailedLogPath } from './log.js';
+import { externalSessionStartText } from './external.js';
+import { captureRemoteEvent, remoteSpoolPath } from '../../lib/memory-provider/remote-ingest.js';
 import { resolveAnchoredProjectMemoryRoot, resolveMemoryUtilityRoot } from '../project-memory/root.js';
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -37,6 +41,81 @@ export async function recallForPrompt(target) {
         clearTimeout(timer);
         controller.abort();
     }
+}
+/** The fast answer of the prompt hook: approved items only, the same result without a worker. Null when nothing is injected. */
+export async function recallDeterministic(target) {
+    const deadline = Date.now() + PROMPT_BUDGET_MS;
+    const root = resolveAnchoredProjectMemoryRoot(target.cwd);
+    const result = await within(runRecall({
+        root,
+        utilityRoot: resolveMemoryUtilityRoot(root),
+        sessionId: target.sessionId,
+        prompt: target.prompt,
+        deterministic: true,
+        deadline,
+    }), PROMPT_BUDGET_MS, null);
+    return result?.context ?? null;
+}
+/** Whether the prompt hook runs in async delivery: OMC_MEMORY_RECALL_DELIVERY=async with the recall switch on. */
+export { recallAsyncOn, recallWaitMs };
+/** Whether the recall serves this prompt at all: the user's own words, and not the no-recall line. The same gates as runRecall. */
+export function recallEligible(prompt, env = process.env) {
+    return isUserPrompt(prompt) && !isNoRecallTurn(prompt, env);
+}
+/** True inside the background worker, where the hook answers nothing (no recursion). */
+export function recallWorkerGuard(env = process.env) {
+    return isRecallWorker(env);
+}
+/** Starts the worker of a prompt and returns its run id. */
+export function recallAsyncStart(input) {
+    return startRecallWorker({
+        root: resolveAnchoredProjectMemoryRoot(input.cwd), sessionId: input.sessionId, prompt: input.prompt,
+        workerScript: input.workerScript, env: input.env,
+    });
+}
+/** Waits for the worker of a prompt for waitMs; `ready` once it has settled. Delivery is recallAsyncDeliver. */
+export function recallAsyncWait(input) {
+    return waitForRecallWorker({
+        root: resolveAnchoredProjectMemoryRoot(input.cwd), sessionId: input.sessionId, runId: input.runId, waitMs: input.waitMs,
+    });
+}
+/** Drops the worker and the items of the last prompt: for a prompt the recall does not serve. */
+export function recallAsyncCancel(target) {
+    try {
+        cancelRecallWorker(resolveAnchoredProjectMemoryRoot(target.cwd), target.sessionId);
+    }
+    catch {
+        // Fail-open: a handle that cannot be removed is settled or superseded by the next prompt.
+    }
+}
+/** The worker body: settles the handle of one prompt with its items. */
+export async function recallAsyncRun(input) {
+    try {
+        await runRecallWorker({
+            root: resolveAnchoredProjectMemoryRoot(input.cwd),
+            sessionId: input.sessionId,
+            prompt: input.prompt,
+            runId: input.runId,
+            runModel: input.runModel,
+        });
+    }
+    catch {
+        // A worker that fails leaves its handle unsettled; the hook already answered.
+    }
+}
+/** The items of the session's worker that are due, unframed, delivered once. Called by the hook and at PostToolUse. */
+export function recallAsyncDeliver(target) {
+    try {
+        return deliverRecallAnswer(resolveAnchoredProjectMemoryRoot(target.cwd), target.sessionId);
+    }
+    catch {
+        return null;
+    }
+}
+export { captureRemoteEvent, recallFailedLogPath, recallHandlePath, remoteSpoolPath };
+/** The external memory context of a session start (claude-mem), framed as untrusted data; null when none, or when the budget ends first. */
+export function sessionStartExternal(input) {
+    return within(externalSessionStartText(input.cwd, input.env ?? process.env), input.budgetMs, null);
 }
 /** The list of items injected in this session, for the summary before a compaction. Only with OMC_MEMORY_RECALL=on. */
 export function recallPreCompact(target) {

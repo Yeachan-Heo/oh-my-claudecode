@@ -9,14 +9,17 @@ import { createHash } from 'crypto';
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync, constants as fsConstants } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
-import { ensureOmcDir, resolveStateWorkingDirectory, isSensitiveStateLocation, probeGitTopLevel, resolveSessionStatePaths, ensureSessionStateDir, listSessionIds, validateSessionId, getOmcRoot, findGitMetadataDir, withWorktreePathRenderScope, OmcPaths, } from '../lib/worktree-paths.js';
+import { ensureOmcDir, resolveStateWorkingDirectory, isSensitiveStateLocation, probeGitTopLevel, resolveSessionStatePaths, ensureSessionStateDir, listSessionIds, validateSessionId, getOmcRoot, findGitMetadataDir, withWorktreePathRenderScope, ForeignWorkingDirectoryError, getCanonicalWorkingDirectoryRoots, OmcPaths, } from '../lib/worktree-paths.js';
 import { resolveSessionId } from '../lib/session-id.js';
 import { validatePayload } from '../lib/payload-limits.js';
 import { canClearStateForSession, findCompletedSessionStateFiles, findCompletedSessionStateCandidates, findSessionOwnedStateCandidates, findSessionOwnedStateCandidatesForSessions, getStateSessionOwner, writeStateFileLocked, writeStateFileLockedIf, writeStateFileLockedCreateIf, withStateFileMutationLock, clearStateFileLockedIf, emergencyMutateStateFileIf, recoverEmergencyStateFile, getStateMutationLockDiagnostic, getStateMutationLockFailureMessage, observeStateFileActivation, } from '../lib/mode-state-io.js';
 import { isModeActive, getActiveModes, getAllModeStatuses, clearModeState, getStateFilePath, MODE_CONFIGS, getActiveSessionsForMode } from '../hooks/mode-registry/index.js';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { clearPromptPrerequisiteState } from '../hooks/prompt-prerequisites/index.js';
 import { namedWorkflowRuntimeSupported, validateNamedWorkflowStateStructure } from '../hooks/autopilot/named-workflow-resume-validator.js';
 import { withProcessIdentityFileLock, withProcessIdentityFileLockSync } from '../team/process-identity-lock.js';
+import { guardTeamPhase } from '../hooks/team-pipeline/phase-guard.js';
+import { readTaskFiles } from '../hooks/todo-continuation/index.js';
 const MAX_MIGRATION_FILE_BYTES = 1_048_576;
 const REFUSE_SYMLINK_ANCESTORS_ENV = 'OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS';
 /**
@@ -130,6 +133,14 @@ function isJsonRecord(value) {
 function omitUndefinedFields(record) {
     return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined));
 }
+/**
+ * With agent teams on, Claude Code keeps the task list under the first 8 characters of the session id;
+ * the full id is the fallback. The records keep every field the task file has at runtime.
+ */
+function readSessionTasks(sessionId) {
+    const tasks = readTaskFiles(`session-${sessionId.slice(0, 8)}`);
+    return tasks.length > 0 ? tasks : readTaskFiles(sessionId);
+}
 function teamStateLockPath(statePath) {
     return `${statePath}.team-state.lock`;
 }
@@ -139,7 +150,7 @@ function teamStateLockPath(statePath) {
  * mutation lock so a clear cannot remove the file between the read and
  * publication, even on platforms without flock.
  */
-async function writeTeamState(statePath, sessionId, patch) {
+async function writeTeamState(statePath, sessionId, patch, phaseGuard) {
     return withProcessIdentityFileLock(teamStateLockPath(statePath), () => {
         if (!recoverEmergencyStateFile(statePath)) {
             const existing = existsSync(statePath) ? readJsonRecordStrict(statePath) : undefined;
@@ -151,17 +162,8 @@ async function writeTeamState(statePath, sessionId, patch) {
             return { result: 'failed' };
         }
         const transaction = withStateFileMutationLock(statePath, () => {
-            if (!existsSync(statePath)) {
-                try {
-                    atomicWriteJsonSync(statePath, patch);
-                    observeStateFileActivation(statePath, null, patch);
-                    return { result: 'written', state: patch };
-                }
-                catch (error) {
-                    return { result: 'failed', error };
-                }
-            }
-            const current = readJsonRecordStrict(statePath);
+            const exists = existsSync(statePath);
+            const current = exists ? readJsonRecordStrict(statePath) : {};
             if (current === null)
                 return { result: 'corrupt' };
             if (sessionId) {
@@ -169,18 +171,37 @@ async function writeTeamState(statePath, sessionId, patch) {
                 if (ownerSessionId && ownerSessionId !== sessionId)
                     return { result: 'foreign' };
             }
+            let next = patch;
+            let notice;
+            if (phaseGuard) {
+                const verdict = guardTeamPhase(current, patch, phaseGuard.tasks);
+                if (verdict.action === 'refuse')
+                    return { result: 'refused', reason: verdict.reason };
+                next = verdict.patch;
+                notice = verdict.notice;
+            }
+            if (!exists) {
+                try {
+                    atomicWriteJsonSync(statePath, next);
+                    observeStateFileActivation(statePath, null, next);
+                    return { result: 'written', state: next, notice };
+                }
+                catch (error) {
+                    return { result: 'failed', error };
+                }
+            }
             const merged = {
                 ...current,
-                ...patch,
+                ...next,
                 _meta: {
                     ...(isJsonRecord(current._meta) ? current._meta : {}),
-                    ...(isJsonRecord(patch._meta) ? patch._meta : {}),
+                    ...(isJsonRecord(next._meta) ? next._meta : {}),
                 },
             };
             try {
                 atomicWriteJsonSync(statePath, merged);
                 observeStateFileActivation(statePath, current, merged);
-                return { result: 'written', state: merged };
+                return { result: 'written', state: merged, notice };
             }
             catch (error) {
                 return { result: 'failed', error };
@@ -573,6 +594,107 @@ function clearSessionOwnedStateCandidates(mode, root, sessionId, discovered = fi
     return clearStateCandidates(mode, discovered, (candidate, current) => isStateCandidateForProject(mode, candidate.path, current, root) &&
         canClearStateForSession(current, sessionId), (candidate) => emergencyRecoveryOptionsForProject(mode, candidate.path, root), teamCleanup);
 }
+// Compares project roots by their git root, else by their real location: a project_path inside a repository names that
+// repository, and a symlinked project_path names the directory it points at.
+function canonicalProjectRoot(path) {
+    const real = realpathOrSelf(resolve(path));
+    const probe = probeGitTopLevel(real);
+    return probe.status === 'ok' ? realpathOrSelf(probe.root) : real;
+}
+function realpathOrSelf(path) {
+    try {
+        return realpathSync(path);
+    }
+    catch {
+        return path;
+    }
+}
+// A ralph state of this session can live under another project root: the converged copy under ~/.omc names that root in
+// project_path. isStateCandidateForProject hides such a copy from this root, so the roots are read from the same-session
+// copies before that filter applies.
+function collectRalphSessionProjectRoots(sessionCopies, root) {
+    const current = canonicalProjectRoot(root);
+    const roots = new Set();
+    for (const copy of sessionCopies) {
+        const projectPath = copy.state.project_path;
+        if (typeof projectPath !== 'string' || projectPath.trim().length === 0)
+            continue;
+        const projectRoot = canonicalProjectRoot(projectPath);
+        if (projectRoot === current)
+            continue;
+        if (probeGitTopLevel(projectRoot).status !== 'ok')
+            continue;
+        roots.add(projectRoot);
+    }
+    return [...roots];
+}
+// Clears this session's ralph copies under each foreign project root. A copy is removed only while it is still the snapshot
+// that was read and still owned by this session, so another session's state is never touched.
+function clearRalphSessionStateInProjectRoots(projectRoots, sessionId) {
+    let cleared = 0;
+    let hadFailure = false;
+    for (const projectRoot of projectRoots) {
+        const copies = discoverStatePaths(getConvergedStateCandidates('ralph', projectRoot, sessionId), 'ralph')
+            .filter((copy) => getStateSessionOwner(copy.state) === sessionId &&
+            typeof copy.state.project_path === 'string' && canonicalProjectRoot(copy.state.project_path) === projectRoot);
+        if (copies.length === 0)
+            continue;
+        const signalSource = copies.find((copy) => copy.path === getSessionStatePath('ralph', projectRoot, sessionId)) ?? copies[0];
+        try {
+            writeSessionCancelSignal(projectRoot, sessionId, 'ralph', signalSource);
+        }
+        catch { /* clearing still proceeds */ }
+        for (const copy of copies) {
+            const outcome = clearStateFileLockedIf(copy.path, (current) => JSON.stringify(current) === copy.snapshot && getStateSessionOwner(current) === sessionId);
+            if (outcome === 'cleared')
+                cleared += 1;
+            else if (existsSync(copy.path))
+                hadFailure = true;
+        }
+    }
+    return { cleared, hadFailure };
+}
+// The proof that a foreign ralph clear is meant: this session's own ralph state in the start directory, for that directory's project.
+// A session id named by the caller is not proof on its own.
+function trustedRalphStateOwnsSession(sessionId, trustedRoot) {
+    const trustedProjectRoot = canonicalProjectRoot(trustedRoot);
+    return discoverStatePaths(getConvergedStateCandidates('ralph', trustedRoot, sessionId), 'ralph')
+        .some((copy) => getStateSessionOwner(copy.state) === sessionId &&
+        typeof copy.state.project_path === 'string' && canonicalProjectRoot(copy.state.project_path) === trustedProjectRoot);
+}
+// Resolves the root of a state_clear. A ralph clear named at another repository continues in the start directory only when
+// trustedRalphStateOwnsSession holds; then this session's copies under that repository are cleared first. Any other case rethrows
+// the original refusal.
+function resolveStateClearRoot(mode, workingDirectory, sessionId) {
+    try {
+        return resolveStateWorkingDirectory(workingDirectory);
+    }
+    catch (error) {
+        if (!(error instanceof ForeignWorkingDirectoryError) || mode !== 'ralph' || !sessionId)
+            throw error;
+        try {
+            validateSessionId(sessionId);
+        }
+        catch {
+            throw error;
+        }
+        let trustedRoot;
+        try {
+            trustedRoot = resolveStateWorkingDirectory();
+        }
+        catch {
+            throw error;
+        }
+        if (!trustedRalphStateOwnsSession(sessionId, trustedRoot))
+            throw error;
+        const foreignRoot = getCanonicalWorkingDirectoryRoots(error).providedRoot;
+        const cleanup = clearRalphSessionStateInProjectRoots([foreignRoot], sessionId);
+        if (cleanup.hadFailure || cleanup.cleared === 0) {
+            throw new Error(`ralph state of session ${sessionId} under '${workingDirectory}' could not be cleared; state under the start directory was left unchanged`);
+        }
+        return trustedRoot;
+    }
+}
 function clearCompletedSessionStateCandidates(mode, root, requesterSessionId, discovered = findCompletedSessionStateCandidates(mode, root, requesterSessionId), teamCleanup) {
     return clearStateCandidates(mode, discovered, (candidate, current) => current.active === true &&
         candidate.ownerSessionId === candidate.completedSessionId &&
@@ -796,7 +918,6 @@ export const stateReadTool = {
         session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
     },
     // The aggregate branch resolves a state path per session twice (existence check, then the read).
-    // getGitTopLevel caches only hits, so a non-git cwd re-runs `git rev-parse` per resolution.
     // The scope memoizes git probes and project ids for this call only.
     handler: (args) => withWorktreePathRenderScope(async () => {
         const { mode, workingDirectory, session_id } = args;
@@ -973,9 +1094,25 @@ function specApprovalFields(path, root) {
     }
     return { approved_spec_path: path, approved_spec_sha256: createHash('sha256').update(content).digest('hex') };
 }
+// Whether an active ralph write starts a new run, which then starts from zero. Any other ralph write is an update of the active run.
+// Only an explicit `active: true` starts one, with a start marker: a prompt or task_description other than the run's (a field the write does
+// not name counts as other at iteration 1 without session_id; an anonymous start does not take an old run's owner), or iteration 1 after a later
+// iteration. With session_id a start also needs iteration 1, so the owner refining the task at a later iteration keeps the run and its fields.
+function startsNewRalphRun(current, next, hasSessionId) {
+    if (next.active !== true)
+        return false;
+    const differs = (key) => next[key] !== undefined
+        ? next[key] !== current[key]
+        : !hasSessionId && next.iteration === 1 && current[key] !== undefined;
+    const otherRun = differs('prompt') || differs('task_description');
+    const restarted = next.iteration === 1 && typeof current.iteration === 'number' && current.iteration > 1;
+    if (hasSessionId)
+        return next.iteration === 1 && (otherRun || restarted);
+    return otherRun || restarted;
+}
 export const stateWriteTool = {
     name: 'state_write',
-    description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. Note: swarm uses SQLite and cannot be written via this tool.',
+    description: 'Write/update state for a specific mode. Creates the state file and directories if they do not exist. Common fields (active, iteration, phase, etc.) can be set directly as parameters. Additional custom fields can be passed via the optional `state` parameter. A write merges into the active run of the same session: fields it does not name are kept. A ralph write continues an active ralph run as an update, whatever the owner, but an active ralph write that starts a new run (another prompt or task_description than that of the active run, or iteration 1 after a later iteration; with session_id only at iteration 1) starts from zero. A finished run, or a state with an owner when the write has no session_id (other than ralph), is replaced, so a new run starts from zero. A write with session_id to state owned by another session is rejected with an error in every mode. An active write records started_at and, with session_id, the owning session; autopilot always merges and records no started_at, and team uses its own write path. A field set to null is cleared to null; to remove the whole state use state_clear. Note: swarm uses SQLite and cannot be written via this tool.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     schema: {
         mode: z.enum(STATE_WRITE_MODES).describe('The mode to write state for'),
@@ -1049,6 +1186,9 @@ export const stateWriteTool = {
                 builtState.completed_at = completed_at;
             if (error !== undefined)
                 builtState.error = error;
+            // Ralph's Stop hook reads the owner and start time from the file itself, so ralph state stores both (D066-N1).
+            if (sessionId && mode === 'ralph')
+                builtState.session_id = sessionId;
             // Merge custom state fields (explicit params take precedence)
             if (state) {
                 for (const [key, value] of Object.entries(state)) {
@@ -1057,6 +1197,9 @@ export const stateWriteTool = {
                     }
                 }
             }
+            // A ralph state records its project, so state_clear from another directory can find it (see clearRalphSessionStateInProjectRoots).
+            if (mode === 'ralph' && typeof builtState.project_path !== 'string')
+                builtState.project_path = resolve(root);
             if (isRetiredWorkflowMode(mode) && builtState.active === true) {
                 throw new Error('ultrawork is retired and cannot be activated via state_write; use state_clear to remove legacy state');
             }
@@ -1084,19 +1227,27 @@ export const stateWriteTool = {
             };
             let writtenState = stateWithMeta;
             let namedPauseCommitted = false;
+            let teamPhaseNotice;
             if (mode === 'team') {
-                const teamMutation = await writeTeamState(statePath, sessionId, omitUndefinedFields(stateWithMeta));
+                // The phase guard is opt-in; the task list is read only for a move into team-verify, the one rule that needs it.
+                const phaseGuard = process.env.OMC_TEAM_PHASE_GUARD === '1'
+                    ? { tasks: builtState.current_phase === 'team-verify' && sessionId ? readSessionTasks(sessionId) : [] }
+                    : undefined;
+                const teamMutation = await writeTeamState(statePath, sessionId, omitUndefinedFields(stateWithMeta), phaseGuard);
                 if (teamMutation.result !== 'written') {
-                    const message = teamMutation.result === 'corrupt'
-                        ? 'team state is corrupt; existing bytes preserved'
-                        : teamMutation.result === 'foreign'
-                            ? `state is owned by another session and cannot be modified by session '${sessionId ?? 'legacy'}'`
-                            : teamMutation.error
-                                ? `state publication failed: ${teamMutation.error instanceof Error ? teamMutation.error.message : String(teamMutation.error)}`
-                                : 'state mutation lock unavailable';
+                    const message = teamMutation.result === 'refused'
+                        ? teamMutation.reason ?? 'team phase guard refused the write'
+                        : teamMutation.result === 'corrupt'
+                            ? 'team state is corrupt; existing bytes preserved'
+                            : teamMutation.result === 'foreign'
+                                ? `state is owned by another session and cannot be modified by session '${sessionId ?? 'legacy'}'`
+                                : teamMutation.error
+                                    ? `state publication failed: ${teamMutation.error instanceof Error ? teamMutation.error.message : String(teamMutation.error)}`
+                                    : 'state mutation lock unavailable';
                     throw new Error(message);
                 }
                 writtenState = teamMutation.state ?? stateWithMeta;
+                teamPhaseNotice = teamMutation.notice;
             }
             else if (mode === 'autopilot' && builtState.active === false) {
                 let currentState = null;
@@ -1158,7 +1309,23 @@ export const stateWriteTool = {
                 }
             }
             else {
-                const result = writeStateFileLockedCreateIf(statePath, (current) => !sessionId || !current || canClearStateForSession(current, sessionId), () => stateWithMeta);
+                const result = writeStateFileLockedCreateIf(statePath, (current) => !sessionId || !current || canClearStateForSession(current, sessionId), (current) => {
+                    // Merge only into the active run of the same session; a finished or foreign run is replaced, so a new run starts from zero.
+                    // A ralph write without session_id continues an active ralph run as an update, so the fields it does not name are kept (D066-N1,
+                    // from #6171). A ralph write that starts a new run starts from zero and takes no field of the old run.
+                    const sameActiveRun = current?.active === true && (mode === 'ralph'
+                        ? !startsNewRalphRun(current, stateWithMeta, Boolean(sessionId))
+                        : getStateSessionOwner(current) === sessionId);
+                    writtenState = { ...(sameActiveRun ? current : {}), ...omitUndefinedFields(stateWithMeta) };
+                    if (writtenState.active === true) {
+                        // An active run always records when it started and which session owns it.
+                        if (writtenState.started_at === undefined)
+                            writtenState.started_at = new Date().toISOString();
+                        if (sessionId && writtenState.session_id === undefined)
+                            writtenState.session_id = sessionId;
+                    }
+                    return writtenState;
+                });
                 if (result !== 'written') {
                     throw new Error(result === 'failed'
                         ? getStateMutationLockFailureMessage()
@@ -1169,12 +1336,13 @@ export const stateWriteTool = {
             const warningMessage = sessionId ? '' : '\n\nWARNING: No session_id provided. State written to legacy shared path which may leak across parallel sessions. Pass session_id for session-scoped isolation.';
             const nativeBindingWarning = getStateMutationLockDiagnostic();
             const nativeBindingWarningMessage = nativeBindingWarning ? `\n\nWARNING: ${nativeBindingWarning}` : '';
+            const teamPhaseNoticeMessage = teamPhaseNotice ? `\n\nNOTICE: ${teamPhaseNotice}` : '';
             return {
                 content: [{
                         type: 'text',
                         text: namedPauseCommitted
                             ? `Paused named autopilot workflow${sessionInfo}. Resume state is preserved.${nativeBindingWarningMessage}`
-                            : `Successfully wrote state for ${mode}${sessionInfo}\nPath: ${statePath}\n\n\`\`\`json\n${JSON.stringify(writtenState, null, 2)}\n\`\`\`${warningMessage}${nativeBindingWarningMessage}`
+                            : `Successfully wrote state for ${mode}${sessionInfo}\nPath: ${statePath}\n\n\`\`\`json\n${JSON.stringify(writtenState, null, 2)}\n\`\`\`${warningMessage}${teamPhaseNoticeMessage}${nativeBindingWarningMessage}`
                     }]
             };
         }
@@ -1280,6 +1448,36 @@ function recoverAutopilotEmergencyTransactions(root, sessionId) {
             throw new Error(`workflow_emergency_recovery_failed: ${path}`);
     }
 }
+// Prompt prerequisites are per session. state_clear ends them for the session it names. Without a session it ends them for every session of
+// the root, but only for the run modes below, the ones whose runs the prerequisites belong to; another mode leaves every session alone.
+// The list is the one the keyword hook writes run state for (stateModes in scripts/keyword-detector.mjs); the default executionKeywords
+// are a part of it. A session with no state file is not touched: nothing is created, locked or removed there, and a symlink is never removed.
+const PROMPT_RUN_MODES = ['ralph', 'autopilot', 'ultragoal', 'ralplan'];
+function clearPromptPrerequisitesForStateClear(root, mode, sessionId) {
+    const sessionIds = sessionId
+        ? [sessionId]
+        : PROMPT_RUN_MODES.includes(mode)
+            ? [...new Set([...getConvergedOmcRoots(root), getOmcRoot(root)].flatMap((omcRoot) => listSessionIdsUnderOmcRoot(omcRoot)))]
+            : [];
+    for (const sid of sessionIds) {
+        try {
+            if (!isRegularStateFile(resolveSessionStatePaths('prompt-prerequisites', sid, root).sessionScoped))
+                continue;
+            clearPromptPrerequisiteState(root, sid);
+        }
+        catch {
+            // An id that is not a valid session has no prompt prerequisites to clear.
+        }
+    }
+}
+function isRegularStateFile(path) {
+    try {
+        return lstatSync(path).isFile();
+    }
+    catch {
+        return false;
+    }
+}
 export const stateClearTool = {
     name: 'state_clear',
     description: 'Clear/delete orchestration state for a specific mode. Removes the state file and any associated marker files, but does not remove native Team runtimes or cleanup evidence.',
@@ -1290,12 +1488,11 @@ export const stateClearTool = {
         session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
     },
     // Both clear branches resolve a state path per session (the broad branch per session x session).
-    // getGitTopLevel caches only hits, so a non-git cwd re-runs `git rev-parse` per resolution.
     // The scope memoizes git probes and project ids for this call only.
     handler: (args) => withWorktreePathRenderScope(async () => {
         const { mode, workingDirectory, session_id } = args;
         try {
-            const root = resolveStateWorkingDirectory(workingDirectory);
+            const root = resolveStateClearRoot(mode, workingDirectory, session_id);
             const sessionId = session_id;
             // The spec approval is a plain record, not a running mode. Clearing it writes no cancel signal: a signal is valid for 30
             // seconds and makes the stop hook stop enforcing, which would leave a mode started right after the clear unprotected.
@@ -1310,6 +1507,8 @@ export const stateClearTool = {
                     // Missing roots follow the normal no-state path.
                 }
             }
+            // Runs after the ultrawork symlink guard above, so a symlinked state root is not written through by that path.
+            clearPromptPrerequisitesForStateClear(root, mode, sessionId);
             if (mode === 'autopilot')
                 recoverAutopilotEmergencyTransactions(root, sessionId);
             const teamCleanup = {
@@ -1349,6 +1548,17 @@ export const stateClearTool = {
                     ].map((candidate) => [candidate.path, candidate])).values()];
                 const directStatePath = getSessionStatePath(mode, root, sessionId);
                 const directCandidate = requestedSessionCandidates.find((candidate) => candidate.path === directStatePath) ?? requestedSessionCandidates[0];
+                // Foreign project roots are cleared before any state under this root: if that fails, the local state stays as it was.
+                const foreignRalphProjectRoots = mode === 'ralph'
+                    ? collectRalphSessionProjectRoots(discoverStatePaths(getConvergedStateCandidates(mode, root, sessionId), mode)
+                        .filter((candidate) => getStateSessionOwner(candidate.state) === sessionId), root)
+                    : [];
+                const crossProjectCleanup = foreignRalphProjectRoots.length > 0
+                    ? clearRalphSessionStateInProjectRoots(foreignRalphProjectRoots, sessionId)
+                    : { cleared: 0, hadFailure: false };
+                if (crossProjectCleanup.hadFailure) {
+                    throw new Error(`ralph state under another project root could not be cleared for session ${sessionId}; state under ${root} was left unchanged`);
+                }
                 const namedPrimaries = mode === 'autopilot' ? operationCandidates.filter((candidate) => hasNamedWorkflowMarker(candidate.state)) : [];
                 const namedPrimaryPaths = new Set(namedPrimaries.map((candidate) => candidate.path));
                 let directCleared = 0;
@@ -1462,7 +1672,7 @@ export const stateClearTool = {
                 if (mode === 'team')
                     blockForeignTeamPrimary(root, sessionId, teamCleanup);
                 const ghostNote = formatStateClearCleanupNote(legacyCleanup.cleared, completedSessionCleanup.cleared, sessionCleanup.cleared, workingDirectoryLocalCleanup.cleared, convergedCleanup.cleared, runtimeCleanup.cleared, ownerSessionId);
-                const clearedStateOrArtifacts = directCleared + completedSessionCleanup.cleared +
+                const clearedStateOrArtifacts = directCleared + crossProjectCleanup.cleared + completedSessionCleanup.cleared +
                     sessionCleanup.cleared +
                     legacyCleanup.cleared +
                     convergedCleanup.cleared +
@@ -1572,14 +1782,30 @@ export const stateClearTool = {
                     }
                     catch { /* best-effort */ }
                 }
-                const signaledOwners = new Set();
+                // Session signals are written where the stop hook reads them: `<omc root>/state/sessions/<owner>/`.
+                // A state file in `<omc root>/state/sessions/<dir>/` is signaled under its owner's directory in the same root;
+                // any other location keeps its own directory. A session found under another root gets no directory in the start root.
+                const signaledSessionDirs = new Set();
                 for (const candidate of broadSessionSignalCandidates) {
-                    const owner = candidate.ownerSessionId;
-                    if (!owner || signaledOwners.has(owner))
+                    if (!candidate.ownerSessionId)
                         continue;
-                    signaledOwners.add(owner);
                     try {
-                        writeSessionCancelSignal(root, owner, mode, candidate);
+                        const stateDir = dirname(candidate.path);
+                        const sessionsDir = dirname(stateDir);
+                        let signalDir = stateDir;
+                        if (basename(sessionsDir) === 'sessions' && basename(dirname(sessionsDir)) === 'state') {
+                            validateSessionId(candidate.ownerSessionId);
+                            signalDir = join(sessionsDir, candidate.ownerSessionId);
+                        }
+                        if (signaledSessionDirs.has(signalDir))
+                            continue;
+                        signaledSessionDirs.add(signalDir);
+                        const sessionSignalPayload = {
+                            ...cancelSignalPayload,
+                            ...(candidate.workflowRunId ? { target_workflow_run_id: candidate.workflowRunId } : {}),
+                            target_state_sha256: createHash('sha256').update(candidate.snapshot).digest('hex'),
+                        };
+                        writeStateFileLocked(join(signalDir, 'cancel-signal-state.json'), sessionSignalPayload);
                     }
                     catch { /* best-effort */ }
                 }
@@ -1728,9 +1954,8 @@ export const stateListActiveTool = {
         session_id: z.string().optional().describe('Explicit session ID to scope the listing. Overrides OMC_SESSION_ID when provided.'),
         all: z.boolean().optional().describe('When true, list active modes across all sessions (legacy + every session-scoped dir). Overrides the default current-session scope.'),
     },
-    // Aggregate reads resolve a state path per session x mode. getGitTopLevel caches only hits, so a
-    // non-git cwd re-runs `git rev-parse` per resolution. The scope memoizes git probes and project ids
-    // for this call only.
+    // Aggregate reads resolve a state path per session x mode.
+    // The scope memoizes git probes and project ids for this call only.
     handler: (args) => withWorktreePathRenderScope(async () => {
         const { workingDirectory, session_id, all } = args;
         try {

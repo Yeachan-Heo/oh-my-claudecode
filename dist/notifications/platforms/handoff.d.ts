@@ -13,7 +13,10 @@ export interface PresenceSensor {
     screenLock(): ScreenLockReading;
     presenceCommandOk(command: string): boolean;
 }
-/** Wraps a sensor so that a probe runs again only after PROBE_REUSE_MS; the screen probe and each command have their own answer. */
+/**
+ * Wraps a sensor so that a probe runs again only after PROBE_REUSE_MS; the screen probe and each command have their own
+ * answer. Used for one dispatch only: a held notification is not sent again, so a later one must read the lock anew.
+ */
 export declare function cachedPresenceSensor(sensor: PresenceSensor, now?: () => number): PresenceSensor;
 export declare const defaultPresenceSensor: PresenceSensor;
 /** Handoff settings of a platform, or undefined when handoff is not configured (forward only). */

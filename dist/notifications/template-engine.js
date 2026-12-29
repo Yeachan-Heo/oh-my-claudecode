@@ -212,3 +212,13 @@ export function validateTemplate(template) {
     }
     return { valid: unknownVars.length === 0, unknownVars };
 }
+/**
+ * Fill the strings of a JSON body template. Keys and non-string values stay as they are.
+ * The template is copied before filling, so the caller's object is never changed.
+ */
+export function renderBodyTemplate(template, payload, mapValue = (text) => text) {
+    const vars = computeTemplateVariables(payload);
+    for (const name of Object.keys(vars))
+        vars[name] = mapValue(vars[name]);
+    return JSON.parse(JSON.stringify(template), (_key, value) => typeof value === "string" ? replaceVariables(processConditionals(value, vars), vars) : value);
+}

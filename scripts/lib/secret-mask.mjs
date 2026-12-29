@@ -195,3 +195,12 @@ export function secretLiteralParts(text, literals, options = {}) {
   }
   return parts;
 }
+
+// Text masked with the stored secret literals and a credential masker together: both find their matches on the original text
+// and the union is masked. `masker` is maskSecrets or maskHighConfidenceSecrets, which take the extra parts option.
+export function maskStoredSecretsWith(text, literals, masker) {
+  const source = String(text);
+  if (literals.length === 0) return masker(source);
+  const parts = secretLiteralParts(source, literals);
+  return parts.length === 0 ? masker(source) : masker(source, { extraParts: parts });
+}

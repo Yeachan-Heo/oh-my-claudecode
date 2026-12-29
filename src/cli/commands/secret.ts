@@ -5,12 +5,27 @@ import { Command } from 'commander';
 import { isToolGroupEnabled } from '../../../scripts/lib/tool-groups.mjs';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { readHiddenValue } from '../../secrets/prompt.js';
+import { opRead } from '../../secrets/onepassword.js';
+import { recordAudit } from '../../../scripts/lib/secret-audit.mjs';
+
+/** The longest a command waits for `op read` when the hook's nonce is redeemed. */
+const OP_READ_DEADLINE_MS = 15_000;
 import { quoteForCmd } from '../tmux-utils.js';
 
 /** The secrets commands run only while the secrets group is enabled: OMC_ENABLE_TOOLS names it and OMC_DISABLE_TOOLS does not. */
 export function assertSecretsEnabled(env: NodeJS.ProcessEnv = process.env): void {
   if (!isToolGroupEnabled('secrets', env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) {
     throw new Error('omc secret needs OMC_ENABLE_TOOLS=secrets (the secrets group is off by default)');
+  }
+}
+
+/**
+ * `op` and `approve` change the policy of an item, so a process without a terminal (a plain, non-interactive Bash call) is refused.
+ * This blocks plain calls only: a process under a pseudo-terminal passes it, so the model's instructions, not this check, keep it off.
+ */
+function assertTerminal(): void {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new Error('this command runs on a terminal: the person runs it, the model never does');
   }
 }
 
@@ -168,13 +183,57 @@ export function secretCommand(): Command {
     }));
 
   command
+    .command('op <name>')
+    .description('Store a 1Password item: the value stays in 1Password and is read with op read when a command runs')
+    .requiredOption('--ref <ref>', 'the item reference, op://vault/item/field')
+    .requiredOption('--policy <policy>', 'auto (substituted), approve (substituted under a grant) or deny (never substituted)')
+    .option('--grant-ttl-hours <hours>', 'how long one approval lasts', '1')
+    .option('--host <host>', 'a host the value may be sent to, repeatable', collect, [] as string[])
+    .action(reporting((name: string, options: { ref: string; policy: string; grantTtlHours: string; host: string[] }) => {
+      assertSecretsEnabled();
+      assertTerminal();
+      const meta = store.setOpItem(store.secretsDir(), {
+        name,
+        ref: options.ref,
+        policy: options.policy,
+        grantTtlHours: Number(options.grantTtlHours),
+        allowedHosts: options.host,
+      });
+      console.log(`stored ${meta.name} (op, ${meta.policy}), updated ${meta.updatedAt}`);
+    }));
+
+  command
+    .command('approve <name>')
+    .description('Grant an approve item for its grant length: the person runs this, the model is told never to (a plain non-terminal call is refused)')
+    .action(reporting((name: string) => {
+      assertSecretsEnabled();
+      assertTerminal();
+      const meta = store.grantOp(store.secretsDir(), name);
+      console.log(`granted ${meta.name} until ${meta.grantUntil}`);
+    }));
+
+  command
     .command('get <name>')
     .description('Print a secret for one nonce: the hook runs this inside a command, the model never does')
     .option('--nonce <nonce>', 'the one-use nonce that the hook issued for this secret')
     .action(reporting((name: string, options: { nonce?: string }) => {
       assertSecretsEnabled();
       if (!options.nonce) throw new Error('a nonce is required');
-      process.stdout.write(store.redeemNonce(store.secretsDir(), name, options.nonce));
+      const dir = store.secretsDir();
+      const target = store.redeemNonceTarget(dir, name, options.nonce);
+      if (target.source === 'env') {
+        process.stdout.write(target.value);
+        return;
+      }
+      const read = opRead(target.ref, { deadlineMs: OP_READ_DEADLINE_MS });
+      // The read is audited before the value is printed: when the row cannot be written, no value leaves.
+      recordAudit(dir, {
+        name,
+        decision: read.ok ? 'read' : 'read-failed',
+        reason: read.ok ? 'read at execution' : read.status,
+      });
+      if (!read.ok) throw new Error(`1Password read failed for ${name}: ${read.status}`);
+      process.stdout.write(read.value);
     }));
 
   command

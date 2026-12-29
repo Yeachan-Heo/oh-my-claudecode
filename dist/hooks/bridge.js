@@ -13,7 +13,7 @@
  * ```
  */
 import { pathToFileURL } from "url";
-import { existsSync, readFileSync, readdirSync, rmdirSync, } from "fs";
+import { existsSync, readFileSync, readdirSync, rmdirSync, statSync, } from "fs";
 import { dirname, join } from "path";
 import { isSameEntryRealpath } from "../utils/entry-realpath.js";
 import { resolveToWorktreeRoot, getOmcRoot, getSessionStateDir as resolveSessionStateDir, listSessionIds, resolveSessionStatePaths, validateSessionId, } from "../lib/worktree-paths.js";
@@ -25,8 +25,7 @@ import { dispatchNotificationInBackground } from "./background-notifications.js"
 import { readCanonicalTeamStateCandidate } from "./team-canonical-state.js";
 // Hot-path imports: needed on every/most hook invocations (keyword-detector, pre/post-tool-use)
 import { removeCodeBlocks, getAllKeywordsWithSizeCheck, applyRalplanGate, sanitizeForRalplanGate, sanitizeForKeywordDetection, NON_LATIN_SCRIPT_PATTERN, parseExplicitWorkflowSlashInvocation, isRetiredWorkflowSlashInvocation, } from "./keyword-detector/index.js";
-import { recordIntentShadow, recordSkillTriggerShadow, } from "./keyword-detector/jev-shadow.js";
-import { recordTaskSizeShadow } from "./task-size-detector/jev-shadow.js";
+import { recordIntentShadow, } from "./keyword-detector/jev-shadow.js";
 import { processOrchestratorPreTool, processOrchestratorPostTool, } from "./omc-orchestrator/index.js";
 import { normalizeHookInput } from "./bridge-normalize.js";
 import { addBackgroundTask, completeBackgroundTask, completeMostRecentMatchingBackgroundTask, getRunningTaskCount, remapBackgroundTaskId, remapMostRecentMatchingBackgroundTaskId, } from "../hud/background-tasks.js";
@@ -35,6 +34,7 @@ import { compactOmcStartupGuidance, loadConfig } from "../config/loader.js";
 import { activatePromptPrerequisiteState, buildPromptPrerequisiteDenyReason, buildPromptPrerequisiteReminder, clearPromptPrerequisiteState, getPromptPrerequisiteConfig, isPromptPrerequisiteBlockingTool, parsePromptPrerequisiteSections, readPromptPrerequisiteState, recordPromptPrerequisiteProgress, shouldEnforcePromptPrerequisites, } from "./prompt-prerequisites/index.js";
 import { resolveAutopilotPlanPath, resolveOpenQuestionsPlanPath, } from "../config/plan-output.js";
 import { formatAutopilotRuntimeInsight } from "./autopilot/runtime-insight.js";
+import { loadPlanOutputConfig } from "./autopilot/plan-config.js";
 import { writeSkillActiveState, isCanonicalWorkflowSkill, upsertWorkflowSkillSlot, markWorkflowSkillCompleted, pruneExpiredWorkflowSkillTombstones, readSkillActiveStateNormalized, writeSkillActiveStateCopies, } from "./skill-state/index.js";
 import { resolveWorkflowInputWithWarning } from "../workflow/alias-resolver.js";
 import { SEARCH_MESSAGE, ANALYZE_MESSAGE, TDD_MESSAGE, CODE_REVIEW_MESSAGE, SECURITY_REVIEW_MESSAGE, RALPH_MESSAGE, PROMPT_TRANSLATION_MESSAGE, } from "../installer/hooks.js";
@@ -112,6 +112,7 @@ function sessionStartOmissionNotice(budget) {
     return `[Additional SessionStart context omitted to preserve the ${budget}-character aggregate budget.]`;
 }
 const SESSION_STARTED_MARKER_FILE = "session-started.json";
+const LAST_START_FILE = "last-start.json";
 const LINUX_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
 function compactBudgetedText(text, maxChars) {
     const notice = "\n...[truncated to preserve SessionStart context budget]";
@@ -204,13 +205,16 @@ function readJsonObject(filePath) {
         return null;
     }
 }
-function writeSessionStartedMarker(directory, sessionId) {
+function writeSessionStartedMarker(directory, sessionId, transcriptPath) {
     if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId))
         return;
     try {
+        const startedAt = new Date().toISOString();
+        // Start time of the last SessionStart: the session-end manifest reads it to tell a resumed session from a repeated end.
+        writeStateFileLockedCreateIf(join(sessionStateDir(directory, sessionId), LAST_START_FILE), (current) => current === null || canClearStateForSession(current, sessionId), () => ({ session_id: sessionId, started_at: startedAt }));
         const marker = {
             session_id: sessionId,
-            started_at: new Date().toISOString(),
+            started_at: startedAt,
             cwd: directory,
             pid: process.pid,
             // Do not persist process.ppid here: installed hooks run through
@@ -218,6 +222,7 @@ function writeSessionStartedMarker(directory, sessionId) {
             // hook returns. Treating that runner PID as owner liveness caused
             // later SessionStart hooks to falsely clean live session state.
             boot_id: readLinuxBootId(),
+            transcript_path: typeof transcriptPath === "string" && transcriptPath ? transcriptPath : undefined,
         };
         const markerPath = sessionStartedMarkerPath(directory, sessionId);
         writeStateFileLockedCreateIf(markerPath, (current) => current === null || canClearStateForSession(current, sessionId), () => marker);
@@ -316,6 +321,28 @@ function hasDurableAbandonmentEvidence(marker) {
     // guessing from hook-runner process ancestry or transcript metadata.
     return false;
 }
+/** Epoch ms of a time field of a JSON record, or of the file mtime when the field is missing or unreadable. */
+function timeOf(filePath, field) {
+    const value = readJsonObject(filePath)?.[field];
+    const parsed = typeof value === "string" ? Date.parse(value) : NaN;
+    if (!Number.isNaN(parsed))
+        return parsed;
+    try {
+        return statSync(filePath).mtimeMs;
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * True when the session-started marker was written after the session-end record, or when that cannot be told.
+ * A marker written after the end belongs to a session resumed under the same id.
+ */
+function markerStartedAfterSessionEnd(directory, sessionId) {
+    const started = timeOf(sessionStartedMarkerPath(directory, sessionId), "started_at");
+    const ended = timeOf(join(getOmcRoot(directory), "sessions", `${sessionId}.json`), "ended_at");
+    return started === undefined || ended === undefined || started > ended;
+}
 async function reconcileAbandonedSessionStarts(directory, currentSessionId) {
     for (const sessionId of listSessionIds(directory)) {
         if (sessionId === currentSessionId)
@@ -329,7 +356,8 @@ async function reconcileAbandonedSessionStarts(directory, currentSessionId) {
             continue;
         // If SessionEnd already wrote its summary, only remove the leftover marker.
         if (hasSessionEndSummary(directory, sessionId)) {
-            removeSessionStartedMarker(directory, sessionId);
+            if (!markerStartedAfterSessionEnd(directory, sessionId))
+                removeSessionStartedMarker(directory, sessionId);
             continue;
         }
         if (!hasDurableAbandonmentEvidence(marker))
@@ -1102,8 +1130,6 @@ export function requiredKeysForHook(hookType) {
         case "subagent-start":
         case "subagent-stop":
         case "pre-compact":
-        case "setup-init":
-        case "setup-maintenance":
             return ["sessionId", "directory"];
         case "permission-request":
             return ["sessionId", "directory", "toolName"];
@@ -1185,7 +1211,7 @@ function getPromptText(input) {
     return "";
 }
 function isExplicitAskSlashInvocation(promptText) {
-    return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot)\b/i.test(promptText);
+    return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse|copilot|opencode|blackbox|openhands)\b/i.test(promptText);
 }
 function activateRalplanStartupState(directory, sessionId) {
     const now = new Date().toISOString();
@@ -1432,16 +1458,12 @@ async function processKeywordDetector(input) {
     const config = loadConfig();
     const taskSizeConfig = config.taskSizeDetection ?? {};
     const promptPrerequisiteConfig = getPromptPrerequisiteConfig(config);
-    // Record task-size judgment (Jev active/shadow/off); use Jev result if active
-    const taskSizeJudgment = await recordTaskSizeShadow(cleanedText).catch(() => undefined);
-    const jevTaskSizeResult = taskSizeJudgment?.mode === 'active' ? taskSizeJudgment.answer : undefined;
     // Get all keywords with optional task-size filtering (issue #790)
     const sizeCheckResult = getAllKeywordsWithSizeCheck(cleanedText, {
         enabled: taskSizeConfig.enabled !== false,
         smallWordLimit: taskSizeConfig.smallWordLimit ?? 50,
         largeWordLimit: taskSizeConfig.largeWordLimit ?? 200,
         suppressHeavyModesForSmallTasks: taskSizeConfig.suppressHeavyModesForSmallTasks !== false,
-        jevTaskSizeResult,
     });
     // Apply ralplan-first gate BEFORE task-size suppression (issue #997).
     // Reconstruct the full keyword set so the gate sees execution keywords
@@ -1493,10 +1515,9 @@ async function processKeywordDetector(input) {
             await seedModeStateForExplicitWorkflowSlash(explicitSlash.skill, directory, promptText, sessionId);
         }
     }
-    // Jev shadow points (issue #3669): record skill-trigger and intent
-    // comparisons for later eval (task-size already recorded above).
+    // Jev shadow point (issue #3669): record the intent comparison for later
+    // eval.
     // Fire-and-forget for shadow/off mode; awaited for active mode.
-    void recordSkillTriggerShadow(cleanedText).catch(() => { });
     void recordIntentShadow(cleanedText).catch(() => { });
     const promptPrerequisiteParse = parsePromptPrerequisiteSections(promptText, promptPrerequisiteConfig);
     const executionKeywords = fullKeywords.filter((keywordType) => promptPrerequisiteConfig.executionKeywords.includes(keywordType));
@@ -1762,7 +1783,8 @@ When team verification passes or cancel is requested, allow terminal cleanup beh
 async function processSessionStart(input) {
     const sessionId = input.sessionId;
     const directory = resolveToWorktreeRoot(input.directory);
-    writeSessionStartedMarker(directory, sessionId);
+    const transcript = input;
+    writeSessionStartedMarker(directory, sessionId, transcript.transcriptPath ?? transcript.transcript_path);
     await reconcileAbandonedSessionStarts(directory, sessionId);
     void import('./session-end/worker.js')
         .then(({ reconcileSessionEndJobs }) => reconcileSessionEndJobs(directory))
@@ -1793,16 +1815,11 @@ async function processSessionStart(input) {
             import("../notifications/reply-listener.js"),
             import("../notifications/config.js"),
         ])
-            .then(([{ startReplyListener }, { getReplyConfig, getNotificationConfig, getReplyListenerPlatformConfig, },]) => {
-            const replyConfig = getReplyConfig();
-            if (!replyConfig)
+            .then(([{ startReplyListener }, { getReplyListenerConfig },]) => {
+            const daemonConfig = getReplyListenerConfig();
+            if (!daemonConfig)
                 return;
-            const notifConfig = getNotificationConfig();
-            const platformConfig = getReplyListenerPlatformConfig(notifConfig);
-            startReplyListener({
-                ...replyConfig,
-                ...platformConfig,
-            });
+            startReplyListener(daemonConfig);
         })
             .catch(() => { });
     }
@@ -2600,7 +2617,6 @@ async function processAutopilot(input) {
     if (!state || !state.active) {
         return { continue: true };
     }
-    const config = loadConfig();
     if (hasPipelineTracking(state)) {
         const pipelinePrompt = generatePipelinePrompt(directory, input.sessionId);
         const runtimeInsight = formatAutopilotRuntimeInsight(directory, input.sessionId);
@@ -2614,11 +2630,12 @@ async function processAutopilot(input) {
         return { continue: true };
     }
     // Check phase and inject appropriate prompt
+    const planConfig = loadPlanOutputConfig(state.project_path || directory);
     const context = {
         idea: state.originalIdea,
         specPath: state.expansion.spec_path || ".omc/autopilot/spec.md",
-        planPath: state.planning.plan_path || resolveAutopilotPlanPath(config),
-        openQuestionsPath: resolveOpenQuestionsPlanPath(config),
+        planPath: state.planning.plan_path || resolveAutopilotPlanPath(planConfig),
+        openQuestionsPath: resolveOpenQuestionsPlanPath(planConfig),
     };
     const phasePrompt = getPhasePrompt(state.phase, context);
     const runtimeInsight = formatAutopilotRuntimeInsight(directory, input.sessionId);
@@ -2779,24 +2796,6 @@ async function processHookImpl(hookType, rawInput) {
                 };
                 return await processPreCompact(preCompactInput);
             }
-            case "setup-init":
-            case "setup-maintenance": {
-                if (!validateHookInput(input, requiredKeysForHook(hookType), hookType)) {
-                    return { continue: true };
-                }
-                const { processSetup } = await import("./setup/index.js");
-                // De-normalize: SetupInput expects snake_case fields (session_id, cwd).
-                const rawSetup = input;
-                const setupInput = {
-                    session_id: (rawSetup.sessionId ?? rawSetup.session_id),
-                    cwd: (rawSetup.directory ?? rawSetup.cwd),
-                    transcript_path: rawSetup.transcript_path,
-                    permission_mode: (rawSetup.permission_mode ?? "default"),
-                    hook_event_name: "Setup",
-                    trigger: hookType === "setup-init" ? "init" : "maintenance",
-                };
-                return await processSetup(setupInput);
-            }
             case "permission-request": {
                 if (!validateHookInput(input, requiredKeysForHook("permission-request"), "permission-request")) {
                     return { continue: true };
@@ -2864,7 +2863,7 @@ export async function processHook(hookType, rawInput) {
     // when the hook's family is cut over (event-family cutover, advisory default).
     try {
         const evt = (hookType === 'keyword-detector' ? 'UserPromptSubmit'
-            : hookType === 'session-start' || hookType === 'setup-init' || hookType === 'setup-maintenance' ? 'SessionStart'
+            : hookType === 'session-start' ? 'SessionStart'
                 : hookType === 'pre-tool-use' ? 'PreToolUse'
                     : hookType === 'permission-request' ? 'PermissionRequest'
                         : hookType === 'post-tool-use' ? 'PostToolUse'
@@ -2893,7 +2892,7 @@ export async function processHook(hookType, rawInput) {
     }
     if (isHookShadowEnabled()) {
         try {
-            await runShadowObservation(hookType, output, performance.now() - legacyStarted);
+            await runShadowObservation(hookType, output, performance.now() - legacyStarted, projectDirectory);
         }
         catch {
             // Shadow observation is advisory and must never change hook behavior.

@@ -90,6 +90,52 @@ describe("SlackSocketClient", () => {
       client.stop();
     });
 
+    it.each(["invalid_auth", "not_authed", "token_revoked", "account_inactive", "missing_scope", "not_allowed_token_type", "token_expired", "no_permission"])(
+      "rejects when Slack refuses the token with %s and failOnRefusal is set",
+      async (error) => {
+        mockFetchFailure(error);
+        const client = new SlackSocketClient(config, mockHandler, mockLog);
+
+        await expect(client.start({ failOnRefusal: true })).rejects.toThrow(`apps.connections.open failed: ${error}`);
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("rejects on HTTP 403 whatever Slack's error says when failOnRefusal is set", async () => {
+      vi.mocked(globalThis.fetch).mockResolvedValue({
+        status: 403,
+        json: () => Promise.resolve({ ok: false, error: "ratelimited" }),
+      } as unknown as Response);
+      const client = new SlackSocketClient(config, mockHandler, mockLog);
+
+      await expect(client.start({ failOnRefusal: true })).rejects.toThrow("apps.connections.open failed: ratelimited");
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("rejects on HTTP 401 whose body is not JSON when failOnRefusal is set", async () => {
+      vi.mocked(globalThis.fetch).mockResolvedValue({
+        status: 401,
+        json: () => Promise.reject(new SyntaxError("Unexpected token < in JSON")),
+      } as unknown as Response);
+      const client = new SlackSocketClient(config, mockHandler, mockLog);
+
+      await expect(client.start({ failOnRefusal: true })).rejects.toThrow("Unexpected token < in JSON");
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["ratelimited", "internal_error", "fatal_error"])(
+      "keeps reconnecting after the transient Slack error %s when failOnRefusal is set",
+      async (error) => {
+        mockFetchFailure(error);
+        const client = new SlackSocketClient(config, mockHandler, mockLog);
+
+        await expect(client.start({ failOnRefusal: true })).resolves.toBeUndefined();
+        vi.runOnlyPendingTimers();
+        expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+        client.stop();
+      },
+    );
+
     it("connects and creates WebSocket on success", async () => {
       mockFetchSuccess();
       const client = new SlackSocketClient(config, mockHandler, mockLog);
@@ -249,6 +295,31 @@ describe("SlackSocketClient", () => {
   });
 
   describe("handleEnvelope()", () => {
+    it("hands a file message with no text field to the handler as empty text", async () => {
+      process.env.OMC_CHANNEL_MEDIA = "1";
+      try {
+        const { handler } = await getMessageHandler();
+        handler({
+          data: JSON.stringify({
+            envelope_id: "env-file",
+            type: "events_api",
+            payload: {
+              event: {
+                type: "message",
+                channel: "C123456",
+                user: "U1",
+                ts: "1700000000.000100",
+                files: [{ id: "F1", name: "photo.png", url_private_download: "https://files.slack.com/photo.png" }],
+              },
+            },
+          }),
+        });
+        expect(mockHandler).toHaveBeenCalledWith(expect.objectContaining({ ts: "1700000000.000100", text: "" }));
+      } finally {
+        delete process.env.OMC_CHANNEL_MEDIA;
+      }
+    });
+
     async function getMessageHandler() {
       mockFetchSuccess();
       const client = new SlackSocketClient(config, mockHandler, mockLog);

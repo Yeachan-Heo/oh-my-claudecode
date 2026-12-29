@@ -13,10 +13,7 @@ export interface DetectedKeyword {
     keyword: string;
     position: number;
 }
-/**
- * Priority order for keyword detection. The skill-trigger criteria list in the
- * judgment-point registry is checked against it (points-registry-parity test).
- */
+/** Priority order for keyword detection. */
 export declare const KEYWORD_PRIORITY: KeywordType[];
 export declare function isRetiredWorkflowSlashInvocation(text: string): boolean;
 /**
@@ -95,8 +92,6 @@ export interface TaskSizeFilterOptions {
     largeWordLimit?: number;
     /** Suppress heavy modes for small tasks. Default: true */
     suppressHeavyModesForSmallTasks?: boolean;
-    /** Jev-provided task size result (used in active mode). Overrides heuristic if provided. */
-    jevTaskSizeResult?: TaskSizeResult;
 }
 /**
  * Result of task-size-aware keyword detection
