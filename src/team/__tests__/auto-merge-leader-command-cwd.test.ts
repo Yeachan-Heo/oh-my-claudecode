@@ -261,6 +261,9 @@ describe('auto-merge leader command working directory', () => {
     ["/usr/bin/printf '%s\\n'", true],
     ["/usr/bin/env -i -u HOME LABEL=1 printf '%s\\n'", true],
     ['basename', true],
+    ['true; : done #', true],
+    ["printf '%s' '#' # a | b", true],
+    ['cat /dev/null #', true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -277,6 +280,8 @@ describe('auto-merge leader command working directory', () => {
     ['a path another program opens after an assignment', 'cat; LABEL=1 cat .git/extra'],
     ['a path another program opens after env options', 'cat; env -u LABEL cat .git/extra'],
     ['a path a program named like a text command opens', 'cat; .git/tools/printf .git/extra'],
+    ['a path on the line after a comment', "cat # it's a note\ncat .git/extra"],
+    ['a path after a # inside a word', 'cat; cat /dev/null a#b .git/extra || :'],
     ['a path inside a shell command string', "sh -c 'cat; cat .git/extra'"],
     ['a path inside a command string after more shell options', "env sh -c -e -- \"cat; cat .git/extra\""],
     ['a path inside nested command strings', "sh -ec 'cat; sh -c \"cat .git/extra; :\"'"],

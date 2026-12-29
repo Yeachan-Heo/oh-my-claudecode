@@ -581,6 +581,37 @@ function shellQuotePath(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+/** The command without its comments: an unquoted `#` at the start of a word, up to the end of the line. */
+function withoutShellComments(command: string): string {
+  let text = '';
+  let quote = '';
+  let inWord = false;
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index]!;
+    if (char === '\\' && quote !== "'") {
+      text += command.slice(index, index + 2);
+      index += 1;
+      inWord = true;
+      continue;
+    }
+    if (quote) {
+      if (char === quote) quote = '';
+    } else if (char === "'" || char === '"') {
+      quote = char;
+      inWord = true;
+    } else if (char === '#' && !inWord) {
+      const end = command.indexOf('\n', index);
+      if (end < 0) break;
+      index = end - 1;
+      continue;
+    } else {
+      inWord = !isGitSpace(char) && !';|&<>()'.includes(char);
+    }
+    text += char;
+  }
+  return text;
+}
+
 /**
  * Whether a shell command mentions a relative path that exists only in the
  * leader checkout. This is only a yes/no trigger: the command itself is never
@@ -593,7 +624,8 @@ function shellQuotePath(value: string): string {
  * there every path counts. The command string of `sh -c` and of `eval` is read
  * the same way.
  */
-function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: string, outputIsShown = true): boolean {
+function commandMentionsLeaderPath(cwd: string, commandText: string, incomingTree?: string, outputIsShown = true): boolean {
+  const command = withoutShellComments(commandText);
   let word = '';
   let started = false;
   let quote = '';
@@ -2367,8 +2399,15 @@ export async function startMergeOrchestrator(
     const pending = pendingFanOut.get(entry.workerName);
     let changed = pendingFanOut.delete(entry.workerName);
     for (const receiverName of Object.keys(pending?.receiverBases ?? {})) {
-      const receiver = workers.get(receiverName);
-      if (!pending || !receiver) continue;
+      if (!pending) continue;
+      // After a restart the receiver may not be registered yet. Its saved base is corrected now, while the delivery is still known.
+      const receiver = workers.get(receiverName) ?? {
+        workerName: receiverName,
+        workerBranch: getBranchName(config.teamName, receiverName),
+        workerWorktreePath: getWorktreePath(config.repoRoot, config.teamName, receiverName),
+        lastObservedSha: '',
+        consecutiveFailures: 0,
+      };
       try {
         adoptDelivery(receiver, gitRevParseHead(config.repoRoot, receiver.workerBranch), pending, published);
       } catch {

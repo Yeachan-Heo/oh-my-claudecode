@@ -159,6 +159,42 @@ describe('auto-merge reset after a receiver publication', () => {
     expect(leaderInbox).toContain(receiver.name);
   });
 
+  it.each([
+    ['sender', false], ['receiver', false], ['sender', true], ['receiver', true],
+  ])('does not replay an unconfirmed delivery removed before a restart that registers the %s first (startup base: %s)', async (first, withBase) => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver] = fixture.workers;
+    const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(sender.name, base);
+    await handle.registerWorker(receiver.name, base);
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    const senderSha = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(senderSha)).toBe(0);
+    rmSync(hook, { force: true });
+    // A crashed service leaves the publication unconfirmed, without a final drain.
+    const crashed = readFileSync(statePath, 'utf-8');
+    await drain(handle);
+    writeFileSync(statePath, crashed);
+    expect(Object.keys(JSON.parse(crashed).pendingFanOut.workers[sender.name].receiverBases)).toEqual([receiver.name]);
+
+    git(receiver.worktreePath, 'rebase', leaderBranch);
+    await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    git(repoRoot, 'checkout', leaderBranch);
+    git(repoRoot, 'reset', '--hard', base);
+
+    const restarted = await start();
+    for (const worker of first === 'sender' ? [sender, receiver] : [receiver, sender]) {
+      await restarted.registerWorker(worker.name, withBase ? base : undefined);
+    }
+    for (let poll = 0; poll < 6; poll += 1) await restarted.pollOnce();
+
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(existsSync(join(repoRoot, 'sender.txt'))).toBe(false);
+  });
+
   it('does not revive a withdrawn receiver publication after a restart', async () => {
     const { repoRoot, leaderBranch } = config;
     const { handle, sender, receiver, receiverSha, leader, base } = await withdrawReceiverPublication();
