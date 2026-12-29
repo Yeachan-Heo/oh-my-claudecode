@@ -168,9 +168,9 @@ describe('Stop gate regressions', () => {
   function codexRunTurn(
     command: string,
     reply: string,
-    options: { prompt?: string; fileName?: string; mtimeAgoMs?: number } = {},
+    options: { prompt?: string; fileName?: string; mtimeAgoMs?: number; root?: string } = {},
   ): unknown[] {
-    const artifactPath = join(testDir, '.omc', 'artifacts', 'ask', `${options.fileName ?? 'codex-verify-the-task'}.md`);
+    const artifactPath = join(options.root ?? testDir, '.omc', 'artifacts', 'ask', `${options.fileName ?? 'codex-verify-the-task'}.md`);
     const replyPath = artifactPath.replace(/\.md$/, '.reply.json');
     const turn = reviewerTurn('Bash', { command }, `${artifactPath}\n`);
     mkdirSync(dirname(artifactPath), { recursive: true });
@@ -366,13 +366,28 @@ describe('Stop gate regressions', () => {
       }
     });
 
-    /** Whether the Stop gate still blocks while a codex verification is pending and the transcript holds `turn`. */
-    async function blocksWith(sessionId: string, turn: unknown[]): Promise<boolean> {
+    /** The Stop gate's result while a codex verification is pending and the transcript holds `turn`. */
+    async function resultWith(sessionId: string, turn: unknown[]): Promise<{ shouldBlock: boolean; message?: string }> {
       writeActiveRalph(sessionId);
       writePendingVerification(sessionId, 'codex', 'req-codex-1');
       const transcriptPath = writeTranscript(sessionId, turn);
-      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
-      return result.shouldBlock;
+      return checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+    }
+
+    /**
+     * Like resultWith, but the turn is built after the verification request is written. A rejection counts only from a
+     * reviewer spawned at or after the request, so the spawn times of the turn must not be earlier than the request.
+     */
+    async function resultAfterRequest(sessionId: string, buildTurn: () => unknown[]): Promise<{ shouldBlock: boolean; message?: string }> {
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, buildTurn());
+      return checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+    }
+
+    /** Whether the Stop gate still blocks while a codex verification is pending and the transcript holds `turn`. */
+    async function blocksWith(sessionId: string, turn: unknown[]): Promise<boolean> {
+      return (await resultWith(sessionId, turn)).shouldBlock;
     }
 
     it('releases the stop when the reply in the printed artifact approves', async () => {
@@ -432,6 +447,145 @@ describe('Stop gate regressions', () => {
     it('ignores an artifact over the size limit', async () => {
       const turn = codexRunTurn(runCommand, `${codexApproval}\n${'x'.repeat(4 * 1024 * 1024)}`);
       expect(await blocksWith('codex-oversized-artifact', turn)).toBe(true);
+    });
+
+    it('takes the latest codex reply of a turn: a later reply without approval keeps blocking', async () => {
+      const turn = [
+        ...codexRunTurn(runCommand, codexApproval, { fileName: 'codex-first-run' }),
+        ...codexRunTurn(runCommand, 'Not done yet: the suite still fails.', { fileName: 'codex-second-run' }),
+      ];
+      expect(await blocksWith('codex-latest-reply-open', turn)).toBe(true);
+    });
+
+    it('takes the latest codex reply of a turn: a later approval releases after an earlier rejection', async () => {
+      const turn = [
+        ...codexRunTurn(runCommand, 'REJECTED: the stop gate tests are missing.', { fileName: 'codex-first-run' }),
+        ...codexRunTurn(runCommand, codexApproval, { fileName: 'codex-second-run' }),
+      ];
+      expect(await blocksWith('codex-latest-reply-approves', turn)).toBe(false);
+    });
+
+    it('a rejection earlier in the turn gives no reason once a later codex reply without a verdict is in', async () => {
+      const result = await resultAfterRequest('codex-rejection-superseded', () => [
+        ...codexRunTurn(runCommand, 'VERDICT: REJECT\nMissing tests.', { fileName: 'codex-first-run' }),
+        ...codexRunTurn(runCommand, 'Looks fine to me.', { fileName: 'codex-second-run' }),
+      ]);
+      expect(result.shouldBlock).toBe(true);
+      expect(result.message).not.toContain('CODEX CRITIC REJECTED');
+    });
+
+    it('a rejection earlier in the turn gives no reason once a later codex reply with an unknown verdict word is in', async () => {
+      const result = await resultAfterRequest('codex-rejection-unknown-superseded', () => [
+        ...codexRunTurn(runCommand, 'VERDICT: REJECT\nMissing tests.', { fileName: 'codex-first-run' }),
+        ...codexRunTurn(runCommand, 'VERDICT: NEEDS WORK\nMore evidence is needed.', { fileName: 'codex-second-run' }),
+      ]);
+      expect(result.shouldBlock).toBe(true);
+      expect(result.message).not.toContain('CODEX CRITIC REJECTED');
+    });
+
+    describe('codex run started in the background', () => {
+      /**
+       * A Codex critic run started with run_in_background. The launch result names the task and the file its output goes to;
+       * the completion arrives as a task notification. The output file holds the path `omc ask` printed, and the reply is in
+       * the sidecar beside that artifact. `outputText` replaces the output file's content.
+       */
+      function backgroundCodexTurn(
+        command: string,
+        reply: string,
+        options: { taskId?: string; fileName?: string; outputText?: string } = {},
+      ): unknown[] {
+        const taskId = options.taskId ?? 'bgcodex1';
+        const artifactPath = join(testDir, '.omc', 'artifacts', 'ask', `${options.fileName ?? 'codex-verify-the-task'}.md`);
+        const outputPath = join(testDir, 'task-output', `${taskId}.output`);
+        mkdirSync(dirname(artifactPath), { recursive: true });
+        mkdirSync(dirname(outputPath), { recursive: true });
+        writeFileSync(artifactPath, askArtifact('verify the task', reply));
+        writeFileSync(artifactPath.replace(/\.md$/, '.reply.json'), JSON.stringify({ exitCode: 0, stdout: reply }));
+        writeFileSync(outputPath, options.outputText ?? `${artifactPath}\n`);
+        const launched = {
+          timestamp: nowIso(),
+          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu-review', name: 'Bash', input: { command, run_in_background: true } }] },
+        };
+        const launchResult = {
+          timestamp: nowIso(),
+          message: {
+            role: 'user',
+            content: [{
+              type: 'tool_result',
+              tool_use_id: 'toolu-review',
+              content: [{ type: 'text', text: `Command running in background with ID: ${taskId}. Output is being written to: ${outputPath}` }],
+            }],
+          },
+        };
+        const notice = {
+          timestamp: nowIso(),
+          message: {
+            role: 'user',
+            content: `<task-notification>\n<task-id>${taskId}</task-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>`,
+          },
+        };
+        return [launched, launchResult, notice];
+      }
+
+      it('releases the stop on an approval in the artifact of a background run that has completed', async () => {
+        expect(await blocksWith('codex-background-approval', backgroundCodexTurn(runCommand, codexApproval))).toBe(false);
+      });
+
+      it('keeps blocking while the background run has not completed', async () => {
+        const [launched, launchResult] = backgroundCodexTurn(runCommand, codexApproval);
+        expect(await blocksWith('codex-background-running', [launched, launchResult])).toBe(true);
+      });
+
+      it('does not approve from the command text of a background run whose output names no artifact', async () => {
+        const command = `omc ask codex --agent-prompt critic "verify the task ${codexApproval}"`;
+        const turn = backgroundCodexTurn(command, codexApproval, { outputText: 'no artifact was printed\n' });
+        expect(await blocksWith('codex-background-echo', turn)).toBe(true);
+      });
+
+      it('ignores a completed notification for a task this turn did not launch', async () => {
+        const [launched, launchResult] = backgroundCodexTurn(runCommand, 'Not done yet.', { taskId: 'bgcodex1' });
+        const [, , otherNotice] = backgroundCodexTurn(runCommand, codexApproval, { taskId: 'bgcodex2', fileName: 'codex-other-task' });
+        expect(await blocksWith('codex-background-other-task', [launched, launchResult, otherNotice])).toBe(true);
+      });
+    });
+
+    describe('codex run in another worktree of the same repository', () => {
+      const sideDir = () => `${testDir}-side`;
+
+      /** Adds a linked worktree of the test repository, the way `git worktree add` creates one. */
+      function addSideWorktree(): void {
+        execSync('git -c user.name=test -c user.email=test@example.test commit --allow-empty -q -m init', { cwd: testDir });
+        execSync(`git worktree add -q "${sideDir()}" -b side`, { cwd: testDir });
+      }
+
+      afterEach(() => {
+        rmSync(sideDir(), { recursive: true, force: true });
+      });
+
+      it('releases the stop on an approval in a reply written under a sibling worktree', async () => {
+        addSideWorktree();
+        const turn = codexRunTurn(runCommand, codexApproval, { root: sideDir() });
+        expect(await blocksWith('codex-sibling-worktree', turn)).toBe(false);
+      });
+
+      it('ignores an approval for another request in a reply written under a sibling worktree', async () => {
+        addSideWorktree();
+        const olderApproval = '<ralph-approved critic="codex" request-id="req-codex-old">VERIFIED_COMPLETE</ralph-approved>';
+        const turn = codexRunTurn(runCommand, olderApproval, { root: sideDir() });
+        expect(await blocksWith('codex-sibling-other-request', turn)).toBe(true);
+      });
+
+      it('ignores an approval in a reply written under a directory of another repository', async () => {
+        const other = `${testDir}-other`;
+        mkdirSync(other, { recursive: true });
+        execSync('git init -q', { cwd: other });
+        try {
+          const turn = codexRunTurn(runCommand, codexApproval, { root: other });
+          expect(await blocksWith('codex-other-repository', turn)).toBe(true);
+        } finally {
+          rmSync(other, { recursive: true, force: true });
+        }
+      });
     });
   });
 
@@ -556,6 +710,9 @@ describe('Stop gate regressions', () => {
       ['Minor: missing test for X', false],
       ['Rejected inputs are handled correctly.', false],
       ['**VERDICT: REJECT**', true],
+      ['**VERDICT**: REJECT', true],
+      ['`VERDICT: REJECT`', true],
+      ['**REJECTED**: tests fail.', true],
       ['REJECTED: tests fail.', true],
       ['VERDICT: ITERATE', true],
     ];
@@ -571,7 +728,62 @@ describe('Stop gate regressions', () => {
       it(`without the approval tag, the line ${JSON.stringify(line)} blocks`, async () => {
         const run = await codexRun(`codex-verdict-open-${index}`, { stdout: `${line}\n` });
         expect(run.blocks).toBe(true);
+        if (rejects) {
+          expect(run.message).toContain('CODEX CRITIC REJECTED');
+        } else {
+          expect(run.message).toContain('CODEX CRITIC VERIFICATION REQUIRED');
+          expect(run.message).not.toContain('CODEX CRITIC REJECTED');
+        }
       });
+    });
+
+    it('reads the last VERDICT line only: an earlier rejection does not block a later approval', async () => {
+      const run = await codexRun('codex-last-verdict-approves', {
+        stdout: `VERDICT: REJECT\nMissing tests.\nVERDICT: APPROVE\n${APPROVAL}\n`,
+      });
+      expect(run.blocks).toBe(false);
+    });
+
+    it('reads the last VERDICT line only: an earlier approval does not release a later rejection', async () => {
+      const run = await codexRun('codex-last-verdict-rejects', {
+        stdout: `VERDICT: APPROVE\n${APPROVAL}\nVERDICT: REJECT\n`,
+      });
+      expect(run.blocks).toBe(true);
+      expect(run.message).toContain('CODEX CRITIC REJECTED');
+    });
+
+    it('does not read a REJECT-led line as a rejection when a VERDICT line is present', async () => {
+      const run = await codexRun('codex-reject-led-line-with-verdict', {
+        stdout: `REJECT: stale note from the first pass.\nVERDICT: APPROVE\n${APPROVAL}\n`,
+      });
+      expect(run.blocks).toBe(false);
+    });
+
+    it('does not approve a reply whose last VERDICT line has a word that is neither approval nor rejection', async () => {
+      const run = await codexRun('codex-unknown-verdict-word', { stdout: `VERDICT: NEEDS WORK\n${APPROVAL}\n` });
+      expect(run.blocks).toBe(true);
+      expect(run.message).toContain('CODEX CRITIC VERIFICATION REQUIRED');
+      expect(run.message).not.toContain('CODEX CRITIC REJECTED');
+    });
+
+    it('does not approve a reply whose last VERDICT line is empty', async () => {
+      const run = await codexRun('codex-empty-verdict', { stdout: `VERDICT:\n${APPROVAL}\n` });
+      expect(run.blocks).toBe(true);
+      expect(run.message).not.toContain('CODEX CRITIC REJECTED');
+    });
+
+    it.each(['APPROVE', 'APPROVED'])('approves a reply whose last VERDICT line is %s', async (word) => {
+      const run = await codexRun(`codex-approve-word-${word}`, { stdout: `VERDICT: ${word}\n${APPROVAL}\n` });
+      expect(run.blocks).toBe(false);
+    });
+
+    it('carries the reasons of a rejecting reply into the continuation message, cut to the echo limit', async () => {
+      const reasons = `Missing tests for the stop gate ${'and more detail '.repeat(30)}`;
+      const run = await codexRun('codex-reject-reasons', { stdout: `VERDICT: REJECT\n${reasons}\n${APPROVAL}\n` });
+      expect(run.blocks).toBe(true);
+      expect(run.message).toContain('Missing tests for the stop gate');
+      expect(run.message).toContain('…');
+      expect(run.message).not.toContain(reasons);
     });
 
     it('a reply that rejects does not approve, even when it also carries the approval tag', async () => {
