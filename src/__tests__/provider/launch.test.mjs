@@ -4,11 +4,16 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile, stubProxyProcess, waitProcessGone, PLACEHOLDER_KEY } from './_helpers.mjs';
 
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
+const ACCOUNTS_LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-accounts-launch.cjs', import.meta.url));
+const PROXY = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
+const USER_SWITCHES = fileURLToPath(new URL('../../../scripts/provider/lib/user-switches.cjs', import.meta.url));
+const requireCjs = createRequire(import.meta.url);
 const PROBE = fileURLToPath(new URL('../../../scripts/provider/probe-model-window.sh', import.meta.url));
 const QUOTA_URL = 'https://quota.acme.example/api/monitor/usage/quota/limit';
 const limit5h = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage, nextResetTime: Date.now() + 3600_000 });
@@ -767,5 +772,169 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     expect(r.status, r.stderr).toBe(0);
     await wait(1000);
     expect(existsSync(join(f.dir, 'state', 'catalog'))).toBe(false);
+  });
+
+  // The settings.json of the user: its env block is written to <home>/.claude/settings.json (the default config directory of the fixture).
+  const userSettings = (f, body) => {
+    mkdirSync(join(f.env.HOME, '.claude'), { recursive: true });
+    writeFileSync(join(f.env.HOME, '.claude', 'settings.json'), typeof body === 'string' ? body : `${json({ env: body }, null, 2)}\n`);
+  };
+
+  it('(S1) a switch of the user settings.json reaches the launcher when the shell does not set it: a translated main session starts through a running gateway (exit 0)', async () => {
+    const f = fixture({ models: TRANSLATED_MODELS });
+    userSettings(f, { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
+    const r = await withGateway(f, () => f.run(bg(f, 'prompt')));
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.called).toBe(true);
+  });
+
+  it('(S2) the shell wins over settings.json, an empty shell value too: the translated main session is refused with exit 2 for shell 0 and for shell empty', async () => {
+    const f = fixture({ models: TRANSLATED_MODELS });
+    userSettings(f, { OMC_PROVIDER_TRANSLATED_MAIN: '1' });
+    for (const value of ['0', '']) {
+      const r = await f.run(bg(f, 'prompt'), { OMC_PROVIDER_TRANSLATED_MAIN: value });
+      expect(r.status, `shell value ${JSON.stringify(value)}`).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toContain('OMC_PROVIDER_TRANSLATED_MAIN');
+    }
+  });
+
+  it('(S3) a value the reader does not accept is not loaded: a string other than 1 or 0, and a number, leave the refusal in place (exit 2)', async () => {
+    for (const value of ['yes', 1]) {
+      const f = fixture({ models: TRANSLATED_MODELS });
+      userSettings(f, { OMC_PROVIDER_TRANSLATED_MAIN: value });
+      const r = await f.run(bg(f, 'prompt'));
+      expect(r.status, `settings value ${JSON.stringify(value)}`).toBe(2);
+      expect(r.called).toBe(false);
+    }
+  });
+
+  it('(S4) a project settings.json is never read: a launcher started in a project whose .claude/settings.json sets the switch still refuses (exit 2)', () => {
+    const f = fixture({ models: TRANSLATED_MODELS });
+    const project = join(f.dir, 'project');
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'settings.json'), json({ env: { OMC_PROVIDER_TRANSLATED_MAIN: '1' } }));
+    const r = spawnSync(process.execPath, [LAUNCH, ...bg(f, 'prompt')], { cwd: project, env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: starter }, encoding: 'utf8' });
+    expect(r.status).toBe(2);
+  });
+
+  it('(S5) a broken settings.json gives one line on stderr without the file content, and the start goes on to its own refusal (exit 2)', async () => {
+    const f = fixture({ models: TRANSLATED_MODELS });
+    userSettings(f, '{"env": {"OMC_PROVIDER_TRANSLATED_MAIN": "1", "SECRET_NAME": "secret-value-xyz",}\n');
+    const r = await f.run(bg(f, 'prompt'));
+    expect(r.status).toBe(2);
+    const lines = r.stderr.split('\n').filter((line) => line.includes('settings.json'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('not valid JSON');
+    expect(r.stderr).not.toContain('secret-value-xyz');
+    expect(r.stderr).toContain('wireApi');
+  });
+
+  it('(S6) provider-accounts-launch and provider-proxy read the switch of settings.json too: a kiro profile is refused for OMC_KIRO without it and passes that check with it', () => {
+    const kiro = { opus: { id: 'kiro-large', wireApi: 'kiro' }, sonnet: { id: 'kiro-large', wireApi: 'kiro' }, haiku: { id: 'kiro-small', wireApi: 'kiro' } };
+    const f = fixture({ models: kiro });
+    const without = spawnSync(process.execPath, [ACCOUNTS_LAUNCH], { env: f.env, encoding: 'utf8' });
+    expect(without.status).toBe(2);
+    expect(without.stderr).toContain('set OMC_KIRO=1');
+    const proxyWithout = spawnSync(process.execPath, [PROXY, 'status', '--profile', 'acme'], { env: f.env, encoding: 'utf8' });
+    expect(proxyWithout.stderr).toContain('set OMC_KIRO=1');
+    userSettings(f, { OMC_KIRO: '1' });
+    const accounts = spawnSync(process.execPath, [ACCOUNTS_LAUNCH], { env: f.env, encoding: 'utf8' });
+    expect(accounts.stderr).not.toContain('set OMC_KIRO=1');
+    expect(accounts.stderr).toContain('the account pool is off');
+    const proxy = spawnSync(process.execPath, [PROXY, 'status', '--profile', 'acme'], { env: f.env, encoding: 'utf8' });
+    expect(proxy.stderr).not.toContain('set OMC_KIRO=1');
+    expect(proxy.status).not.toBe(2);
+  });
+
+  describe('loadUserSwitches (lib/user-switches.cjs)', () => {
+    const { loadUserSwitches } = requireCjs(USER_SWITCHES);
+    // A home whose default config directory holds the settings.json body given (an object is written as its env block).
+    const homeWith = (name, body) => {
+      const dir = join(tmp.dir, 'home-' + name);
+      mkdirSync(join(dir, '.claude'), { recursive: true });
+      if (body !== undefined) writeFileSync(join(dir, '.claude', 'settings.json'), typeof body === 'string' ? body : json({ env: body }));
+      return dir;
+    };
+    const load = (env, home) => {
+      const lines = [];
+      loadUserSwitches(env, { home, reportError: (line) => lines.push(line) });
+      return lines;
+    };
+    const ALL = { OMC_KIRO: '1', OMC_MOA: '0', OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1', OMC_PROVIDER_CATALOG_AUTO_UPDATE: '1', OMC_PROVIDER_CATALOG_URL: 'https://catalog.acme.example/providers.json', OMC_PROVIDER_TRANSLATED_MAIN: '1' };
+
+    it('(U1) every listed name is set from the file when the shell does not set it; the value is the file value', () => {
+      const env = {};
+      expect(load(env, homeWith('u1', { ...ALL }))).toEqual([]);
+      expect(env).toEqual(ALL);
+    });
+
+    it('(U2) a shell value wins, an empty one too; the other names still come from the file', () => {
+      const env = { OMC_KIRO: '', OMC_MOA: '1' };
+      load(env, homeWith('u2', { ...ALL }));
+      expect(env.OMC_KIRO).toBe('');
+      expect(env.OMC_MOA).toBe('1');
+      expect(env.OMC_PROVIDER_TRANSLATED_MAIN).toBe('1');
+    });
+
+    it('(U3) names outside the list, test-only names, and values the reader does not accept are skipped', () => {
+      const env = {};
+      load(env, homeWith('u3', {
+        OMC_PROVIDER_RESCUE: 'active', OMC_PROVIDER_DENIAL_NOTICE: '1', OMC_PROVIDER_API_KEY_FILE: '/nonexistent/key', OMC_PROVIDER_BASE_URL: 'http://127.0.0.1:9',
+        OMC_PROVIDER_CLAUDE_BIN: '/bin/false', OMC_PROVIDER_MODEL_CATALOG_URL: 'http://127.0.0.1:9/x', OMC_FOO: '1', OTHER: 'x',
+        OMC_KIRO: 'yes', OMC_MOA: '', OMC_PROVIDER_TRANSLATED_MAIN: 1, OMC_PROVIDER_CATALOG_URL: 'http://catalog.acme.example/x', OMC_PROVIDER_CATALOG_AUTO_UPDATE: 'true',
+      }));
+      expect(env).toEqual({});
+    });
+
+    // The switches set for an environment holding only the config variables given, and the home given.
+    const switchesFor = (configEnv, home) => {
+      const env = { ...configEnv };
+      load(env, home);
+      delete env.CLAUDE_CONFIG_DIR;
+      delete env.OMC_CLAUDE_CONFIG_DIR;
+      return env;
+    };
+
+    it('(U4) the config directory is CLAUDE_CONFIG_DIR, else OMC_CLAUDE_CONFIG_DIR (a blank CLAUDE_CONFIG_DIR does not count), else <home>/.claude', () => {
+      const home = homeWith('u4', { OMC_MOA: '0' });
+      const cfg = join(tmp.dir, 'u4-cfg');
+      mkdirSync(cfg, { recursive: true });
+      writeFileSync(join(cfg, 'settings.json'), json({ env: { OMC_MOA: '1' } }));
+      const omc = join(tmp.dir, 'u4-omc');
+      mkdirSync(omc, { recursive: true });
+      writeFileSync(join(omc, 'settings.json'), json({ env: { OMC_KIRO: '1' } }));
+      expect(switchesFor({ CLAUDE_CONFIG_DIR: cfg, OMC_CLAUDE_CONFIG_DIR: omc }, home)).toEqual({ OMC_MOA: '1' });
+      expect(switchesFor({ CLAUDE_CONFIG_DIR: '  ', OMC_CLAUDE_CONFIG_DIR: omc }, home)).toEqual({ OMC_KIRO: '1' });
+      expect(switchesFor({}, home)).toEqual({ OMC_MOA: '0' });
+    });
+
+    it('(U5) a missing settings.json sets nothing and reports nothing', () => {
+      const env = {};
+      expect(load(env, homeWith('u5'))).toEqual([]);
+      expect(env).toEqual({});
+    });
+
+    it('(U6) an unreadable or broken settings.json gives one fixed line each, without the file content, and sets nothing', () => {
+      const broken = load({}, homeWith('u6', '{"env": {"OMC_KIRO": "1", "SECRET_NAME": "secret-value-xyz",}'));
+      expect(broken).toHaveLength(1);
+      expect(broken[0]).toContain('not valid JSON');
+      expect(broken[0]).not.toContain('secret-value-xyz');
+      const asDirectory = homeWith('u6-dir');
+      mkdirSync(join(asDirectory, '.claude', 'settings.json'));
+      const dir = load({}, asDirectory);
+      expect(dir).toHaveLength(1);
+      expect(dir[0]).toContain('could not be read');
+      const env = {};
+      load(env, homeWith('u6-env', { OMC_KIRO: 1 }));
+      expect(env).toEqual({});
+    });
+
+    it('(U7) requiring the module changes nothing in process.env: the switches are loaded only when a program calls the function', () => {
+      const before = { ...process.env };
+      delete requireCjs.cache[requireCjs.resolve(USER_SWITCHES)];
+      requireCjs(USER_SWITCHES);
+      expect({ ...process.env }).toEqual(before);
+    });
   });
 });
