@@ -129,6 +129,43 @@ describe('runInChildProcess', () => {
     await expect(runInChildProcess('nosuchtask', {}, 10_000)).rejects.toThrow(/Unknown tool task/);
   }, 20_000);
 
+  it('reports a child killed before its reply as a crash of the child', async () => {
+    const script = join(dir, 'killed-child.cjs');
+    writeFileSync(script, `process.kill(process.pid, 'SIGKILL');\n`);
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', script);
+    try {
+      await expect(runInChildProcess('echo', {}, 10_000)).rejects.toThrow(
+        'Tool task echo ended with code null (signal SIGKILL) before it returned a result',
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 20_000);
+
+  it('reports an error that the child replies with as that error, not as a crash', async () => {
+    const script = join(dir, 'replies-error-child.cjs');
+    writeFileSync(
+      script,
+      `process.stdin.resume();\nprocess.stdin.on('end', () => process.stdout.write(JSON.stringify({ ok: false, error: 'bundle broken' })));\n`,
+    );
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', script);
+    try {
+      await expect(runInChildProcess('echo', {}, 10_000)).rejects.toThrow('bundle broken');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 20_000);
+
+  it('reports a child that cannot start with its spawn error', async () => {
+    const execPath = Object.getOwnPropertyDescriptor(process, 'execPath')!;
+    Object.defineProperty(process, 'execPath', { ...execPath, value: join(dir, 'no-such-node') });
+    try {
+      await expect(runInChildProcess('echo', {}, 10_000)).rejects.toThrow('ENOENT');
+    } finally {
+      Object.defineProperty(process, 'execPath', execPath);
+    }
+  }, 20_000);
+
   it('ends a child at its own deadline, with no parent timer running, while its task is stuck', async () => {
     // Spawned directly, so no parent timer exists. The busy task blocks the child's main thread; only the child's own
     // watchdog can end it, by SIGKILL, at the deadline.
