@@ -42,6 +42,7 @@ import {
   isSelectableBundle,
   isSelectableHome,
   limitedKeysOf,
+  membersOf,
   pickRows,
   rowKey,
   savedViewOf,
@@ -111,6 +112,8 @@ type MenuAction =
   | { kind: 'also'; control: Control; queue: Control[]; declined: string[] }
   /** Keeps a value the panel does not know: that switch stays as it is, and the other needs in `queue` go on. */
   | { kind: 'keep'; control: Control; queue: Control[]; declined: string[] }
+  /** Takes back the changes made by hand that turn on a bundle which is on only by hand. */
+  | { kind: 'takeBackByHand'; bundle: string }
   | { kind: 'review' }
   | { kind: 'quit' };
 
@@ -384,14 +387,17 @@ export function effectsOf(change: PendingChange): Effect[] {
     .filter((effect) => effect.mode === undefined || change.mode === undefined || effect.mode === change.mode);
 }
 
-/** The state a feature has after the save, as far as the screen can tell. */
-function stateAfterSave(state: ScreenState, feature: FeatureView): 'on' | 'off' | 'unknown' {
-  const change = state.pending.get(`feature:${feature.id}`);
+/**
+ * The state of a switch after the save, as far as the screen can tell. This is the one answer that the checks of needs, warnings and
+ * proposals read. A switch that another place holds (`held`) keeps the state it has now: the save does not decide it.
+ */
+function stateAfterSave(pending: ReadonlyMap<string, PendingChange>, key: string, view: SwitchView): 'on' | 'off' | 'unknown' {
+  const change = view.held === undefined ? pending.get(key) : undefined;
   if (change !== undefined) {
     const ends = endStates(change);
     return ends.length === 1 ? ends[0] : 'unknown';
   }
-  return feature.state === 'on' || feature.state === 'off' ? feature.state : 'unknown';
+  return view.state === 'on' || view.state === 'off' ? view.state : 'unknown';
 }
 
 /** The features that can meet a need: the features of a `switch` gap (its `anyOf`). Empty for every other gap. */
@@ -422,10 +428,10 @@ function stopsWorking(state: ScreenState, feature: FeatureView): string[] {
   if (feature.state !== 'on') return [];
   const onAfterSave = (id: string): boolean => {
     const other = featureById(state.model, id);
-    return other !== undefined && stateAfterSave(state, other) === 'on';
+    return other !== undefined && stateAfterSave(state.pending, `feature:${other.id}`, other) === 'on';
   };
   return state.model.features
-    .filter((other) => other.id !== feature.id && stateAfterSave(state, other) === 'on')
+    .filter((other) => other.id !== feature.id && stateAfterSave(state.pending, `feature:${other.id}`, other) === 'on')
     .filter((other) =>
       other.requires.some((alternatives) => alternatives.includes(feature.id) && !alternatives.some((id) => id !== feature.id && onAfterSave(id))),
     )
@@ -446,7 +452,7 @@ export function openConditions(state: ScreenState, change: PendingChange): OpenC
   }
   if (!endStates(change).includes('on')) return open;
   // A feature that has no switch of its own (a manual one) is switched by its settings, so a setting does not need it.
-  if (control.isOption && !feature.offeredByHand && stateAfterSave(state, feature) === 'off') {
+  if (control.isOption && !feature.offeredByHand && stateAfterSave(state.pending, `feature:${feature.id}`, feature) === 'off') {
     open.push({ text: `${feature.title} is off, and this setting does nothing without it.`, warning: true });
   }
   for (const gap of gapsAfterSave(state.model, plannedOf(state.model, state.pending), feature)) {
@@ -461,13 +467,11 @@ export function openConditions(state: ScreenState, change: PendingChange): OpenC
 function metBySave(state: ScreenState, id: string): string | undefined {
   if (!id.startsWith('option:')) {
     const feature = featureById(state.model, id);
-    return feature !== undefined && stateAfterSave(state, feature) === 'on' ? feature.title : undefined;
+    return feature !== undefined && stateAfterSave(state.pending, `feature:${feature.id}`, feature) === 'on' ? feature.title : undefined;
   }
   const control = controlOfSwitch(state.model, id);
   if (control === undefined) return undefined;
-  const change = state.pending.get(control.key);
-  const on = change === undefined ? control.view.state === 'on' : endStates(change).length === 1 && endStates(change)[0] === 'on';
-  return on ? control.feature.title : undefined;
+  return stateAfterSave(state.pending, control.key, control.view) === 'on' ? control.feature.title : undefined;
 }
 
 /**
@@ -495,25 +499,23 @@ export function gapsAfterSave(model: PanelModel, planned: readonly PlannedChange
 export function withPending(model: PanelModel, pending: ReadonlyMap<string, PendingChange>): PanelModel {
   if (pending.size === 0) return model;
   const applied = (view: SwitchView, change: PendingChange): SwitchView => {
+    // A switch that another place holds keeps its state: the save does not change it, so the lists show it as it is.
+    if (view.held !== undefined) return view;
     const to = change.to === 'reset' ? change.control.view.whenUnset.state : change.to;
     const mode = to === 'on' ? change.mode ?? view.mode : undefined;
     return { ...view, state: to, mode, ...(change.to === 'reset' ? { source: 'default' as const } : {}) };
   };
-  // A need that a switch meets is met once that switch is on, also when the switch only waits: the gap goes, in the lists and the bundles alike.
-  // A switch that another place holds (`held`) keeps the state of the files until the save, so its waiting change meets no need.
+  // A need that a switch meets is met once that switch is on after the save, also when it only waits: the gap goes, in the lists and the bundles alike.
   const met = new Set<string>();
-  const meet = (id: string, saved: SwitchView, after: SwitchView, waits: boolean): void => {
-    if ((waits && saved.held !== undefined ? saved : after).state === 'on') met.add(id);
-  };
   const withSwitches = model.features.map((feature) => {
     let next = feature;
     const own = pending.get(`feature:${feature.id}`);
     if (own !== undefined) next = { ...next, ...applied(feature, own) };
-    meet(feature.id, feature, next, own !== undefined);
+    if (stateAfterSave(pending, `feature:${feature.id}`, feature) === 'on') met.add(feature.id);
     const options = feature.settings.map((setting) => {
       const change = pending.get(`option:${setting.name}`);
       if (setting.control === undefined) return setting;
-      meet(`option:${setting.name}`, setting.control, change === undefined ? setting.control : applied(setting.control, change), change !== undefined);
+      if (stateAfterSave(pending, `option:${setting.name}`, setting.control) === 'on') met.add(`option:${setting.name}`);
       return change === undefined ? setting : { ...setting, control: applied(setting.control, change) };
     });
     return { ...next, settings: options };
@@ -766,18 +768,21 @@ function forget(state: ScreenState, control: Control): ScreenState {
 function proposals(state: ScreenState, control: Control, declined: readonly string[]): FeatureView[] {
   const { feature } = control;
   const needs = control.isOption
-    ? stateAfterSave(state, feature) === 'off'
+    ? stateAfterSave(state.pending, `feature:${feature.id}`, feature) === 'off'
       ? [[feature]]
       : []
     : feature.gaps
         .map((gap) => gapFeatures(state.model, gap))
-        .filter((named) => named.every((other) => stateAfterSave(state, other) !== 'on'));
+        .filter((named) => named.every((other) => stateAfterSave(state.pending, `feature:${other.id}`, other) !== 'on'));
+  // A switch that already waits to turn on is not offered again: one that another place holds stays off after the save, and its need
+  // then stays open in the confirmation instead of asking the same question once more.
   const open = needs.map((named) =>
     named.filter(
       (other) =>
         other.canToggle &&
         other.state !== 'custom' &&
         heldByHand(other) === undefined &&
+        state.pending.get(`feature:${other.id}`)?.to !== 'on' &&
         !declined.includes(targetKey({ feature: other.id })),
     ),
   );
@@ -1246,11 +1251,13 @@ function bundleSpace(state: ScreenState, id: string): ScreenState {
     // The words follow the files: a bundle that is on only through changes that wait is set by hand, and not saved yet.
     const saved = savedViewOf(state, id)?.state;
     if (saved !== 'on' && saved !== 'setup') {
+      // Turning the bundle off does nothing here: a plan keeps what was changed by hand. Taking those changes back is what turns it off.
+      const hand = handOnOf(state, id);
       return openMenu(state, {
         title: bundle.title,
         text: ['Set by hand and not saved yet; s saves it.'],
         options: [
-          { label: 'Turn the bundle off', action: { kind: 'flow', bundle: id, answers: freshAnswers('off') } },
+          ...(hand.length === 0 ? [] : [{ label: `Take back the ${plural(hand.length, 'change')} made by hand`, action: { kind: 'takeBackByHand' as const, bundle: id } }]),
           { label: 'Leave it as it is', action: { kind: 'close' } },
         ],
       });
@@ -1266,6 +1273,25 @@ function bundleSpace(state: ScreenState, id: string): ScreenState {
     });
   }
   return flow(state, id, freshAnswers('on')).state;
+}
+
+/** The changes made by hand, not by a bundle, that turn on a switch of this bundle: what "take back" undoes. */
+function handOnOf(state: ScreenState, id: string): Array<[string, PendingChange]> {
+  const bundle = state.catalog.bundles.find((candidate) => candidate.id === id);
+  if (bundle === undefined) return [];
+  const members = membersOf(bundle);
+  return [...state.pending].filter(
+    ([key, change]) => change.bundle === undefined && members.includes(change.control.feature.id) && stateAfterSave(state.pending, key, change.control.view) === 'on',
+  );
+}
+
+/** Takes back the changes made by hand that turn on a bundle which is on only by hand, and says how many there were. */
+function takeBackByHand(state: ScreenState, id: string): ScreenState {
+  const hand = handOnOf(state, id);
+  if (hand.length === 0) return say(state, 'Nothing to take back here.');
+  const title = state.catalog.bundles.find((bundle) => bundle.id === id)?.title ?? id;
+  const pending = new Map([...state.pending].filter(([key]) => !hand.some(([taken]) => taken === key)));
+  return say({ ...state, pending }, `Took back ${plural(hand.length, 'change')} made by hand in ${title}.`);
 }
 
 /** The key of the row under the cursor of a bundle view, so the cursor can find the same row again. */
@@ -1313,13 +1339,13 @@ function memberSpace(state: ScreenState, view: Extract<View, { name: 'bundle' }>
   const { catalog } = state;
   const bundle = catalog.bundles.find((candidate) => candidate.id === view.id);
   const choice = bundle?.choices.find((candidate) => candidate.pick === 'one' && candidate.of.some((member) => member.feature === control.feature.id));
-  const now = modelNow(state);
   const turningOn = (state.pending.get(control.key)?.to ?? control.view.state) !== 'on';
   if (choice !== undefined && turningOn) {
+    // A rival counts as on when it is on after the save, so a rival that another place holds on still blocks the second route.
     const rival = choice.of
       .filter((member) => member.feature !== control.feature.id)
-      .map((member) => featureById(now, member.feature))
-      .find((other) => other !== undefined && (state.pending.get(`feature:${other.id}`)?.to ?? other.state) === 'on');
+      .map((member) => featureById(state.model, member.feature))
+      .find((other) => other !== undefined && stateAfterSave(state.pending, `feature:${other.id}`, other) === 'on');
     if (rival !== undefined) return say(state, `Turn off ${rival.title} first; only one of these can be on.`);
   }
   // A switch changed by hand inside the bundle is not the bundle's change: it stays by hand, and `a` leaves it alone.
@@ -1418,6 +1444,8 @@ function answer(closed: ScreenState, action: MenuAction): Step {
       return { state: keep(closed, action.control, action.queue, action.declined) };
     case 'flow':
       return flow(closed, action.bundle, action.answers);
+    case 'takeBackByHand':
+      return { state: takeBackByHand(closed, action.bundle) };
     case 'review':
       return { state: review(closed) };
     case 'quit':

@@ -127,14 +127,20 @@ describe('features screen: how a bundle looks in the list', () => {
 
   it('never shows a state that is not saved as one that is', () => {
     const screen = new Screen().at('checks-all').press(' ');
-    expect(screen.row('Refuse risky file edits')).toMatch(/› +\* Refuse risky file edits +turn on +2 of 3 parts/);
+    expect(screen.row('Refuse risky file edits')).toMatch(/› +\* Refuse risky file edits +turn on +0 of 3 parts/);
     screen.press('enter', 'down', ' ', 'escape');
-    expect(screen.row('Refuse risky file edits')).toMatch(/\* .* turn on +1 of 3 parts/);
-    // A switch changed by hand inside a bundle is shown by its own mark; the bundle row keeps no undo mark for it, as "a" keeps it.
+    expect(screen.row('Refuse risky file edits')).toMatch(/\* .* turn on +0 of 3 parts/);
+    // A switch changed by hand inside a bundle is shown by its own mark, and the bundle row is marked too when that change moves its numbers.
     const [on, catalog] = changed(CHAT_ON);
     const edited = new Screen(on, catalog).at('chat').press('enter').on('chat-ledger').press(' ');
     expect(edited.row('Chat ledger')).toMatch(/\* /);
-    expect(edited.press('escape').row('Chat notifications')).not.toMatch(/\* Chat notifications/);
+    // The add-on that the hand change turns on is not counted in the saved numbers, so the row is marked: its count moves with a change not saved yet.
+    expect(edited.press('escape').row('Chat notifications')).toMatch(/\* Chat notifications +edited +0 of 1 add-ons/);
+  });
+
+  it('counts the saved parts, and marks a bundle whose count a change by hand moves', () => {
+    const screen = new Screen().at('checks-all').press('enter').on('sec-patterns').press(' ', 'escape');
+    expect(screen.row('Refuse risky file edits')).toMatch(/\* Refuse risky file edits +turn on +0 of 3 parts/);
   });
 
   it('in a search, a bundle keeps its word beside its title and its title stays whole in the list at every size from 110 columns', () => {

@@ -347,16 +347,30 @@ const BUNDLE_LOOKS: Record<BundleView['state'], Look> = {
   hand: { sign: '□', word: 'by hand', short: 'by hand', tones: ['dim'] },
 };
 
-/** How a bundle looks: its state, or what the waiting changes make of it. A state that is not saved yet is never shown as one that is. */
+/** The bundle as the files hold it: the state and the numbers that the row and the header show. */
+function savedOf(state: ScreenState, view: BundleView): BundleView {
+  return savedViewOf(state, view.id) ?? view;
+}
+
+/** Whether two views of a bundle count the same: the parts that are on, and the add-ons that are on. */
+function sameCounts(a: BundleView, b: BundleView): boolean {
+  return a.places.on === b.places.on && a.counter?.on === b.counter?.on;
+}
+
+/**
+ * How a bundle looks: its state and its numbers as the files hold them. A waiting change, or a change made by hand, that moves the state
+ * or a number is marked with `*`: a state that is not saved yet is never shown as one that is.
+ */
 function bundleLook(state: ScreenState, view: BundleView): Look {
   const waiting = waitingOf(state, view.id);
-  const saved = savedViewOf(state, view.id)?.state ?? view.state;
-  if (waiting === undefined && saved === view.state) {
-    const look = BUNDLE_LOOKS[view.state];
-    return view.state === 'partly' ? { ...look, word: `partly ${view.places.on} of ${view.places.total}` } : look;
+  const saved = savedOf(state, view);
+  if (waiting === undefined && saved.state === view.state && sameCounts(saved, view)) {
+    const look = BUNDLE_LOOKS[saved.state];
+    return saved.state === 'partly' ? { ...look, word: `partly ${saved.places.on} of ${saved.places.total}` } : look;
   }
   const works = (value: BundleView['state']): boolean => value === 'on' || value === 'setup';
-  const word = view.state === 'off' && saved !== 'off' ? 'turn off' : !works(saved) && (works(view.state) || waiting === 'on') ? 'turn on' : 'edited';
+  const word =
+    view.state === 'off' && saved.state !== 'off' ? 'turn off' : !works(saved.state) && (works(view.state) || waiting === 'on') ? 'turn on' : 'edited';
   return { sign: '*', word, short: word, tones: ['accent', 'strong'] };
 }
 
@@ -394,7 +408,7 @@ function bundleLine(state: ScreenState, view: BundleView, selected: boolean, wid
     [`${look.sign} `, ...look.tones],
     titleSpan(padToWidth(truncateToWidth(view.title, titleWidth - 1, '…'), titleWidth), selected),
     ...(withState ? [[padToWidth(stateWidth < BUNDLE_STATE_WIDTH ? look.short : look.word, stateWidth), ...look.tones] as const] : []),
-    ...(withCounter ? [[counterText(view).padStart(COUNTER_WIDTH), 'dim'] as const] : []),
+    ...(withCounter ? [[counterText(savedOf(state, view)).padStart(COUNTER_WIDTH), 'dim'] as const] : []),
   ];
 }
 
@@ -1100,8 +1114,9 @@ function under(parent: string, title: string, room: number): Line {
 /** The state of a bundle in words, for example '◑ partly 1 of 2 · 0 of 9 add-ons'. The counter goes when the words need more than `room`. */
 function bundleState(state: ScreenState, view: BundleView, room: number): Line {
   const { sign, word, tones } = bundleLook(state, view);
-  const byHand = view.byHand > 0 && view.state === 'on' ? `, ${view.byHand} by hand, not checked` : '';
-  const counter = counterText(view);
+  const saved = savedOf(state, view);
+  const byHand = saved.byHand > 0 && saved.state === 'on' ? `, ${saved.byHand} by hand, not checked` : '';
+  const counter = counterText(saved);
   const shapes = [`${byHand}${counter === '' ? '' : ` · ${counter}`}`, byHand, ''];
   const rest = shapes.find((text) => stringWidth(`${sign} ${word}${text}`) <= room) ?? '';
   return [[`${sign} ${word}`, ...tones], [rest, 'dim']];

@@ -1488,9 +1488,18 @@ describe('features screen: a bundle that is on only by hand, and not saved yet',
     const text = flat(driver.text());
     expect(text).toContain('Set by hand and not saved yet; s saves it.');
     expect(text).not.toContain('This bundle is on.');
-    expect(text).toContain('Turn the bundle off');
+    expect(text).toContain('Take back the 3 changes made by hand');
+    expect(text).not.toContain('Turn the bundle off');
     expect(text).not.toContain('Turn on the rest');
     expect(pendingKeys(driver)).toEqual(['feature:content-rules', 'feature:gen-guard', 'feature:sec-patterns']);
+  });
+
+  it('"Take back" undoes the changes made by hand, and says how many', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press('enter', 'down', ' ', 'down', ' ', 'down', ' ', 'a');
+    driver.press('enter');
+    expect(viewName(driver)).toBe('bundle');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(driver.state.message).toBe('Took back 3 changes made by hand in Refuse risky file edits.');
   });
 
   it('still says the bundle is on when the files hold it on, and offers the rest', () => {
@@ -1616,5 +1625,81 @@ describe('features screen: a need that the planned values decide, in the real pa
     expect(driver.state.pending.get('feature:budget-enforce')?.to).toBe('on');
     expect(aboutOf(driver.state)?.note ?? '').not.toContain(LIMIT);
     expect(flat(driver.press('s').wholeText())).not.toContain(LIMIT);
+  });
+});
+
+describe('features screen: a switch that another place holds does not meet a need', () => {
+  const home = join(tmpdir(), 'omc-features-screen-held-no-such-home');
+  const panelWith = (env: Record<string, string>): PanelModel =>
+    loadPanelWith({ ...defaultDeps(), env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...env }, home, cwd: home });
+
+  it('the shell holds the task list off: the confirmation says the need is still missing, not turned on in this save', () => {
+    const driver = new Driver(panelWith({ OMC_TASK_LIST: '0' }), NORMAL).find('task-journal').press(' ', 'enter', 's');
+    expect(viewName(driver)).toBe('confirm');
+    const text = flat(driver.wholeText());
+    expect(text).toContain('Still missing:');
+    expect(text).not.toContain('turned on in this save');
+  });
+
+  it('without the shell value the planned task list meets the need, so the confirmation lists no open need', () => {
+    const driver = new Driver(panelWith({}), NORMAL).find('task-journal').press(' ', 'enter', 's');
+    const text = flat(driver.wholeText());
+    expect(text).toContain('History of task list changes off → on');
+    expect(text).not.toContain('Still missing:');
+    expect(text).not.toContain('turned on in this save');
+  });
+
+  /** The conditions of a change to `email`, with the given switches waiting to turn on in the same save. */
+  const conditionsAfter = (model: PanelModel, waiting: string[]): ReturnType<typeof openConditions> => {
+    const controls = model.features.flatMap((feature) => controlsOf(feature));
+    const control = (key: string): Control => controls.find((candidate) => candidate.key === key) as Control;
+    const pending = new Map<string, PendingChange>(
+      ['feature:email', ...waiting].map((key) => [key, { control: control(key), to: 'on' as const, force: false }]),
+    );
+    return openConditions({ ...initialState(model, EMPTY_CATALOG), pending }, pending.get('feature:email') as PendingChange);
+  };
+
+  it('a feature that the project file holds off does not meet the need of another one while its change waits', () => {
+    const project = 'A project settings file sets this too, and it wins over what is saved here.';
+    const held = sample({ features: sample().features.map((feature) => (feature.id === 'channel' ? { ...feature, source: 'project', held: project } : feature)) });
+    const heldOpen = conditionsAfter(held, ['feature:channel']);
+    expect(heldOpen.some((condition) => condition.metBy !== undefined)).toBe(false);
+    expect(heldOpen.map((condition) => condition.text).join(' ')).toContain('Turn on channel first.');
+    const plain = conditionsAfter(sample(), ['feature:channel']);
+    expect(plain.find((condition) => condition.metBy !== undefined)?.metBy).toBe('Channel server');
+  });
+
+  it('a setting that the shell holds off does not meet the need of a feature while its change waits', () => {
+    const setting = {
+      name: 'OMC_CHANNEL_MODE',
+      kind: 'option' as const,
+      isSet: false,
+      title: 'Channel mode',
+      summary: 'Pick a mode.',
+      control: switchView({ state: 'off', held: 'The shell sets it; change it there.' }),
+    };
+    const withSetting = (held: boolean): PanelModel =>
+      sample({
+        features: sample().features.map((feature) => {
+          if (feature.id === 'channel') return { ...feature, settings: [held ? setting : { ...setting, control: switchView({ state: 'off' }) }] };
+          if (feature.id === 'email') return { ...feature, gaps: [switchGap('Set the channel mode.', 'option:OMC_CHANNEL_MODE')] };
+          return feature;
+        }),
+      });
+    const heldOpen = conditionsAfter(withSetting(true), ['option:OMC_CHANNEL_MODE']);
+    expect(heldOpen.some((condition) => condition.metBy !== undefined)).toBe(false);
+    expect(heldOpen.map((condition) => condition.text).join(' ')).toContain('Set the channel mode.');
+    expect(conditionsAfter(withSetting(false), ['option:OMC_CHANNEL_MODE']).find((condition) => condition.metBy !== undefined)?.metBy).toBe('Channel server');
+  });
+});
+
+describe('features screen: a route of "one" against a rival that another place holds', () => {
+  it('a rival that the shell holds on still blocks the second route, when its change to off waits', () => {
+    const held = patchedModel({ 'auto-merge': { held: 'The shell sets it; change it there.' } });
+    const driver = new Driver(held, NORMAL, BUNDLE_CATALOG).find('auto-merge').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:auto-merge']);
+    cursorToBundle(driver, 'solo-one', 'area').press('enter', 'down', 'down', ' ');
+    expect(driver.state.message).toBe('Turn off Auto merge first; only one of these can be on.');
+    expect(pendingKeys(driver)).toEqual(['feature:auto-merge']);
   });
 });
