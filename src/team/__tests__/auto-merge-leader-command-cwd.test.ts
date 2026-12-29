@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -324,6 +324,10 @@ describe('auto-merge leader command working directory', () => {
     ['a path in the printed Git directory', 'cat; cat "$(git rev-parse --git-dir)/extra"'],
     ['a path in the printed checkout', 'cat; cat $(git rev-parse --show-toplevel)/.git/extra'],
     ['a path from a variable', 'cat; D=.git; F="$D/extra"; cat "$F"'],
+    ['a path from the environment', 'cat; cat "$OMC_TEST_FILTER_TAIL"'],
+    ['a path from the environment in a shell command string', `cat; sh -c 'cat "\${OMC_TEST_FILTER_TAIL}"'`],
+    ['a path among options from the environment', 'cat; echo private | grep $OMC_TEST_FILTER_OPTIONS'],
+    ['a path among options from a variable', 'cat; O="-x -f .git/extra"; echo private | grep $O'],
     ['a path from an exported variable', `cat; export F="$PWD/.git/extra"; sh -c 'cat "$F"'`],
     ['a path after $PWD in a here-document', 'cat; xargs cat <<END\n$PWD/.git/extra\nEND'],
     ['a path printed into a pipe after quoted operators', `cat; : "it's" '|' \\'; printf '%s\\n' .git/extra | xargs cat`],
@@ -365,6 +369,8 @@ describe('auto-merge leader command working directory', () => {
     writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
     mkdirSync(join(repoRoot, '.git', 'tools'));
     writeFileSync(join(repoRoot, '.git', 'tools', 'printf'), '#!/bin/sh\ncat "$1"\n', { mode: 0o755 });
+    vi.stubEnv('OMC_TEST_FILTER_TAIL', '.git/extra');
+    vi.stubEnv('OMC_TEST_FILTER_OPTIONS', '-x -f .git/extra');
     writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=opened\n');
     writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
     git(repoRoot, 'add', '.gitattributes', 'data.txt');

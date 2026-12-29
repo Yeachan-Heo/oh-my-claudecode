@@ -190,3 +190,93 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
   });
 });
+
+describe('auto-merge of a receiver with an older delivery still pending', () => {
+  const context = useMergeFixture({ workerCount: 3 });
+  const { start, drain, ancestryStatus, installGitHook } = context;
+  let fixture: typeof context.fixture;
+  let config: typeof context.config;
+
+  beforeEach(() => {
+    ({ fixture, config } = context);
+  });
+
+  const park = 'git symbolic-ref -q HEAD && git checkout -B parked';
+
+  /** The service crashes after `sender` published `withdrawn.txt`, before that publication reached the other workers. */
+  async function crashAfterPublication() {
+    const { repoRoot, leaderBranch } = config;
+    const [sender, receiver, other] = fixture.workers;
+    const statePath = join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json');
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    for (const worker of fixture.workers) await handle.registerWorker(worker.name, base);
+    const hook = installGitHook('post-merge', park);
+    const withdrawn = await fixture.commitFile(sender.name, 'withdrawn.txt', 'withdrawn\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(withdrawn)).toBe(0);
+    rmSync(hook, { force: true });
+    const crashed = readFileSync(statePath, 'utf-8');
+    await drain(handle);
+    writeFileSync(statePath, crashed);
+    expect(JSON.parse(crashed).pendingFanOut.workers[sender.name].receiverBases).toHaveProperty(receiver.name);
+    git(repoRoot, 'checkout', leaderBranch);
+    return { sender, receiver, other, base, hook, withdrawn };
+  }
+
+  it('does not publish the older delivery again after a hook gave the receiver a newer one', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { sender, receiver, other, base, hook } = await crashAfterPublication();
+    git(receiver.worktreePath, 'rebase', leaderBranch);
+    const receiverSha = await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver\n');
+    const handle = await start();
+    for (const worker of [other, receiver, sender]) await handle.registerWorker(worker.name, base);
+    git(repoRoot, 'reset', '--hard', base);
+    writeFileSync(hook, [
+      '#!/bin/sh',
+      'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE',
+      `git -C ${JSON.stringify(receiver.worktreePath)} merge --no-edit ${leaderBranch}`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const newer = await fixture.commitFile(other.name, 'newer.txt', 'newer\n');
+    await handle.pollOnce();
+    rmSync(hook, { force: true });
+    expect(ancestryStatus(newer)).toBe(0);
+    expect(ancestryStatus(newer, receiver.branch)).toBe(0);
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+
+    expect(existsSync(join(repoRoot, 'withdrawn.txt'))).toBe(false);
+    expect(ancestryStatus(receiverSha)).toBe(1);
+  }, 30_000);
+
+  it('does not publish the older delivery again after the own publication of the receiver was lost too', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const { receiver, base, hook, withdrawn } = await crashAfterPublication();
+    const handle = await start();
+    await handle.registerWorker(receiver.name, base);
+    writeFileSync(hook, `#!/bin/sh\n${park}\nexit 0\n`, { mode: 0o755 });
+    const own = await fixture.commitFile(receiver.name, 'own.txt', 'own\n');
+    await handle.pollOnce();
+    rmSync(hook, { force: true });
+    expect(ancestryStatus(own)).toBe(0);
+    git(receiver.worktreePath, 'merge', '--no-edit', leaderBranch);
+    git(repoRoot, 'checkout', leaderBranch);
+    git(repoRoot, 'reset', '--hard', base);
+    for (let poll = 0; poll < 2; poll += 1) await handle.pollOnce();
+
+    // The receiver drops its own lost work and keeps the delivery.
+    git(receiver.worktreePath, 'reset', '--hard', withdrawn);
+    const later = await fixture.commitFile(receiver.name, 'later.txt', 'later\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(existsSync(join(repoRoot, 'withdrawn.txt'))).toBe(false);
+    expect(ancestryStatus(later)).toBe(1);
+
+    // Without the delivery its work is published.
+    git(receiver.worktreePath, 'reset', '--hard', base);
+    git(receiver.worktreePath, 'cherry-pick', later);
+    const kept = fixture.getBranchSha(receiver.branch);
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(kept)).toBe(0);
+    expect(existsSync(join(repoRoot, 'withdrawn.txt'))).toBe(false);
+  }, 30_000);
+});

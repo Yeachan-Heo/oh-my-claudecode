@@ -905,15 +905,15 @@ function passesPrintedTextOn(command: string): boolean {
  * there every path counts. The command string of `sh -c` and of `eval` and the
  * commands of a command substitution are read the same way. A here-document is a script for a shell, text for `cat` and
  * for commands that do not read it, and may name files for any other program.
- * `$PWD`, `$(pwd)`, the directories `git rev-parse` prints and variables the
- * command itself assigns are expanded first.
+ * `$PWD`, `$(pwd)`, the directories `git rev-parse` prints, environment
+ * variables and variables the command itself assigns are expanded first.
  */
 function commandMentionsLeaderPath(
   cwd: string,
   commandText: string,
   incomingTree?: string,
   outputIsShown = true,
-  inherited: ReadonlyMap<string, string> = new Map([['PWD', '.']]),
+  inherited: ReadonlyMap<string, string> = new Map([...Object.entries(process.env) as Array<[string, string]>, ['PWD', '.']]),
 ): boolean {
   const variables = new Map(inherited);
   const { command, documents } = splitShellText(commandText);
@@ -1038,8 +1038,13 @@ function commandMentionsLeaderPath(
       const match = expansion.exec(command);
       const value = match ? shellExpansionValue(cwd, match, variables) : undefined;
       if (match && value !== undefined) {
-        word += value;
-        started = true;
+        // Outside quotes the shell splits a value into words, except in an assignment.
+        const splits = !quote && !(program === undefined && SHELL_ASSIGNMENT.test(word));
+        for (const [position, part] of (splits ? value.split(/[ \t\n]+/) : [value]).entries()) {
+          if (position > 0) check();
+          word += part;
+          if (part || !splits) started = true;
+        }
         index += match[0].length - 1;
         continue;
       }
@@ -2839,6 +2844,8 @@ export async function startMergeOrchestrator(
   function withdrawPublication(entry: WorkerEntry, workerSha: string, published: string): void {
     const pending = pendingFanOut.get(entry.workerName);
     let changed = pendingFanOut.delete(entry.workerName);
+    // The worker may have received other lost work after this publication, which the fence on this tip does not cover.
+    const settled = settleLostDeliveries(entry) !== 'unreadable';
     const unverified: Record<string, string> = {};
     for (const [receiverName, receiverBase] of Object.entries(pending?.receiverBases ?? {})) {
       if (!pending) continue;
@@ -2858,7 +2865,7 @@ export async function startMergeOrchestrator(
       }
     }
     if (pending && Object.keys(unverified).length) pendingFanOut.set(entry.workerName, { ...pending, receiverBases: unverified });
-    if (retireReceiver(entry.workerName)) changed = true;
+    if (settled && retireReceiver(entry.workerName)) changed = true;
     if (workerBaseShas.delete(entry.workerName)) changed = true;
     const withdrawn = withdrawnTips.get(entry.workerName);
     // A repeated check of the receivers keeps the fence it started with.
@@ -3036,8 +3043,12 @@ export async function startMergeOrchestrator(
           const receiverSha = gitRevParseHead(config.repoRoot, other.workerBranch);
           const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
           disposition = checkReceiverBase(savedBase, receiverSha, leaderSha);
-          const delivery = pendingFanOut.get(triggeringWorker);
-          if (disposition === 'delivered' && delivery) adoptDelivery(other, receiverSha, delivery, leaderSha);
+          if (disposition === 'delivered') {
+            // Retiring the receiver also removes it from older publications, so those the leader lost are settled first.
+            const delivery = pendingFanOut.get(triggeringWorker);
+            if (settleLostDeliveries(other) === 'unreadable') disposition = 'unknown';
+            else if (delivery) adoptDelivery(other, receiverSha, delivery, leaderSha);
+          }
         } catch {
           disposition = 'unknown';
         }
