@@ -52,6 +52,17 @@ function readRawConfig(): Record<string, unknown> | null {
   }
 }
 
+/**
+ * The `enabled` of the notifications section of the config file, read as getNotificationConfig reads it. Undefined when there is no
+ * section: then the file gives no answer. A section without a boolean `enabled` gives no config there, so it counts as false.
+ */
+export function notificationsFileEnabled(): boolean | undefined {
+  const raw = readRawConfig();
+  if (!raw || !raw.notifications) return undefined;
+  const enabled = (raw.notifications as { enabled?: unknown }).enabled;
+  return typeof enabled === "boolean" ? enabled : false;
+}
+
 /** The legacy tagList of a stopHookCallbacks block, kept on the migrated platform config so the send still tags it. */
 function legacyTagList(block: Record<string, unknown>): { tagList?: string[] } {
   return Array.isArray(block.tagList)
