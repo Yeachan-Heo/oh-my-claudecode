@@ -17,12 +17,13 @@ const SERVER_ADDRESS = '0100007F:11D7';
 const PEER = { remotePort: CLIENT_PORT, localPort: SERVER_PORT };
 
 // Row layout: index, local, remote, state, tx:rx, tr:tm, retransmits, uid, timeout, inode. State 01 is ESTABLISHED.
-function tableRow(local: string, remote: string, uid: number, index = 0, state = '01'): string {
-  return `${String(index).padStart(4)}: ${local} ${remote} ${state} 00000000:00000000 00:00000000 00000000 ${String(uid).padStart(5)}        0 12345 1 0000000000000000 100 0 0 10 0`;
+// Each socket has its own inode, so rows with the same inode are the same socket listed twice.
+function tableRow(local: string, remote: string, uid: number, index = 0, state = '01', inode = 12345 + index): string {
+  return `${String(index).padStart(4)}: ${local} ${remote} ${state} 00000000:00000000 00:00000000 00000000 ${String(uid).padStart(5)}        0 ${inode} 1 0000000000000000 100 0 0 10 0`;
 }
 
 // The client socket: local is the client port, remote is the server port.
-const clientRow = (uid: number, index = 0, state = '01') => tableRow(CLIENT_ADDRESS, SERVER_ADDRESS, uid, index, state);
+const clientRow = (uid: number, index = 0, state = '01', inode = 12345 + index) => tableRow(CLIENT_ADDRESS, SERVER_ADDRESS, uid, index, state, inode);
 // The server socket of the same connection: the addresses are swapped.
 const serverRow = (uid: number, index = 0) => tableRow(SERVER_ADDRESS, CLIENT_ADDRESS, uid, index);
 
@@ -101,6 +102,18 @@ describe('peerAllowed', () => {
 
   it('refuses when two rows match with different owners', () => {
     expect(allowedWith(tableWith(clientRow(OWN_UID, 0), clientRow(OTHER_UID, 1)))).toBe(false);
+  });
+
+  it('counts a row that one read lists twice once', () => {
+    expect(allowedWith(tableWith(clientRow(OWN_UID, 3, '01', 777), clientRow(OWN_UID, 9, '01', 777)))).toBe(true);
+  });
+
+  it('repeats the read when the first one does not list the row', () => {
+    const tables = [tableWith(serverRow(OWN_UID)), tableWith(serverRow(OWN_UID), clientRow(OWN_UID))];
+    let reads = 0;
+    const readTable = () => tables[Math.min(reads++, tables.length - 1)];
+    expect(peerAllowed(PEER, { platform: 'linux', uid: OWN_UID, readTable })).toBe(true);
+    expect(reads).toBe(2);
   });
 
   it.each(['05', '06'])('refuses a client row in state %s (FIN_WAIT2 or TIME_WAIT)', (state) => {
