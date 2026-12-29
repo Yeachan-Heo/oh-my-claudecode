@@ -23,7 +23,7 @@ const file: GroupFile = {
         {
           kind: 'runs-program',
           when: 'on',
-          text: 'Starts a managed Chrome with a debugging port on 127.0.0.1 (18800-18899) and npx for Playwright MCP; an attach profile starts no Chrome.',
+          text: 'Starts a managed Chrome with a debugging port on 127.0.0.1 (18800-18899) and npx for the browser server; an attach profile starts no Chrome.',
         },
         {
           kind: 'sends-data',
@@ -37,7 +37,7 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      // Node 22 and npx are needed in every mode: enable and run refuse Node below 22, and Playwright MCP starts through npx.
+      // Node 22 and npx are needed in every mode: enable and run refuse Node below 22, and the browser server (native or Playwright MCP) starts through npx.
       // The browser check follows the launcher's search; a firefox profile does not need Chrome, so the check is not exact for it.
       needs: [
         { kind: 'node', major: 22 },

@@ -666,7 +666,7 @@ describe('diagnoseFeatureWith', () => {
   it('checks the browser profile that OMC_BROWSER_PROFILE names, not the default one', async () => {
     const cache = join(root, 'ms-playwright', 'firefox-1466');
     mkdirSync(cache, { recursive: true });
-    writeJson(join(project, '.claude', 'omc.jsonc'), { browser: { profiles: { other: { browser: 'firefox' } } } });
+    writeJson(join(project, '.claude', 'omc.jsonc'), { browser: { profiles: { other: { browser: 'firefox', driver: 'playwright' } } } });
     const env = {
       PATH: '',
       CHROME_PATH: join(root, 'no-browser'),
@@ -675,12 +675,14 @@ describe('diagnoseFeatureWith', () => {
     };
     const findings = await diagnoseFeatureWith(depsWith({ env }), 'browser', ctxWith());
     expect(findings.some((finding) => finding.message.startsWith('Install Chrome'))).toBe(false);
+    // The Playwright cache is what this profile checks: without it the install command is the finding.
+    expect(findings.some((finding) => finding.message.includes('install-browser'))).toBe(false);
   });
 
   it('checks the browser profile that the registered omc-browser entry names, not the default one', async () => {
     const cache = join(root, 'ms-playwright', 'firefox-1466');
     mkdirSync(cache, { recursive: true });
-    writeJson(join(project, '.claude', 'omc.jsonc'), { browser: { profiles: { other: { browser: 'firefox' } } } });
+    writeJson(join(project, '.claude', 'omc.jsonc'), { browser: { profiles: { other: { browser: 'firefox', driver: 'playwright' } } } });
     writeJson(join(configDir, '.claude.json'), {
       mcpServers: {
         'omc-browser': { type: 'stdio', command: 'node', args: ['/plugin/scripts/browser-mcp.mjs', 'run', '--profile', 'other'], env: {} },
@@ -689,6 +691,8 @@ describe('diagnoseFeatureWith', () => {
     const env = { PATH: '', CHROME_PATH: join(root, 'no-browser'), PLAYWRIGHT_BROWSERS_PATH: join(root, 'ms-playwright') };
     const findings = await diagnoseFeatureWith(depsWith({ env }), 'browser', ctxWith());
     expect(findings.some((finding) => finding.message.startsWith('Install Chrome'))).toBe(false);
+    // The Playwright cache is what this profile checks: without it the install command is the finding.
+    expect(findings.some((finding) => finding.message.includes('install-browser'))).toBe(false);
   });
 
   it('tells a setting whose config key holds an unknown value to fix the config file', async () => {

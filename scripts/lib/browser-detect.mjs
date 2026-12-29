@@ -6,9 +6,9 @@
  * directories (/usr/bin, /Applications, ...) so tests can search a temporary tree. Every other
  * path (home, environment values) is used as given.
  */
-import { accessSync, constants, readdirSync, statSync } from 'node:fs';
+import { accessSync, constants, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, posix, win32 } from 'node:path';
+import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 
 // Order of the search. The error message lists these names in this order.
 const BROWSERS = ['Chrome', 'Brave', 'Edge', 'Chromium', 'Chrome Canary'];
@@ -121,6 +121,7 @@ const LINUX = {
       '/usr/lib/chromium-browser/chromium-browser',
     ],
   },
+  Firefox: { names: ['firefox'], paths: ['/usr/bin/firefox', '/snap/bin/firefox'] },
   // Linux packages no Chrome Canary.
   'Chrome Canary': { names: [], paths: [] },
 };
@@ -132,6 +133,7 @@ const DARWIN_APPS = {
   Edge: ['Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge'],
   Opera: ['Opera.app', 'Contents', 'MacOS', 'Opera'],
   Chromium: ['Chromium.app', 'Contents', 'MacOS', 'Chromium'],
+  Firefox: ['Firefox.app', 'Contents', 'MacOS', 'firefox'],
   'Chrome Canary': ['Google Chrome Canary.app', 'Contents', 'MacOS', 'Google Chrome Canary'],
 };
 
@@ -150,6 +152,7 @@ const WINDOWS = {
   },
   Chromium: { roots: ['LOCALAPPDATA', 'ProgramFiles'], rel: ['Chromium', 'Application', 'chrome.exe'] },
   'Chrome Canary': { roots: ['LOCALAPPDATA'], rel: ['Google', 'Chrome SxS', 'Application', 'chrome.exe'] },
+  Firefox: { roots: ['ProgramFiles', 'ProgramFiles(x86)'], rel: ['Mozilla Firefox', 'firefox.exe'] },
 };
 
 // Executable names looked up on PATH on Windows. Chrome Canary has none: its executable is chrome.exe as well.
@@ -160,6 +163,7 @@ const WINDOWS_NAMES = {
   Opera: ['opera.exe'],
   Chromium: ['chromium.exe'],
   'Chrome Canary': [],
+  Firefox: ['firefox.exe'],
 };
 
 // Executables inside a Playwright browser folder, per platform.
@@ -272,4 +276,71 @@ export function detectBrowser({
   const last = findBrowserIn(LAST_BROWSERS, context);
   if (last) return last;
   throw new Error(`no browser found (checked: ${[...BROWSERS, 'Playwright Chromium', ...LAST_BROWSERS].join(', ')}); set CHROME_PATH to a browser executable`);
+}
+
+/**
+ * The Firefox that the native driver starts: `executablePath` when the profile names one (null when it is not an executable
+ * file), otherwise the firefox on PATH or in a usual install folder. Null when none is found.
+ */
+export function findFirefox({ executablePath, env = process.env, platform = process.platform, fsRoot = '', home = homedir() } = {}) {
+  if (executablePath !== undefined) return isExecutableFile(executablePath) ? executablePath : null;
+  return findBrowserIn(['Firefox'], { env, platform, fsRoot, home })?.path ?? null;
+}
+
+// Links followed when a chain is read: the same bound the kernel puts on symbolic link resolution.
+const MAX_LINK_HOPS = 40;
+
+/**
+ * Whether a chain of symbolic links from `file` reaches /snap/. Each link is read on its own and its target is resolved against
+ * the folder of the link, so a link to a link into /snap is found. A path that is not a link ends the chain.
+ */
+function linkChainReachesSnap(file) {
+  let current = file;
+  for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
+    let target;
+    try {
+      target = readlinkSync(current);
+    } catch {
+      return false;
+    }
+    current = resolve(dirname(current), target);
+    if (current.startsWith('/snap/')) return true;
+  }
+  return false;
+}
+
+/**
+ * The text of a script with its comments removed: a whole line that starts with `#`, or the part of a line from a `#` that follows a
+ * space. The first line (the shebang) is kept.
+ */
+function scriptCode(text) {
+  const [first, ...rest] = text.split('\n');
+  return [first, ...rest.map((line) => line.replace(/(^|\s)#.*$/, ''))].join('\n');
+}
+
+/**
+ * Whether the Firefox at `file` is a Snap package: a path under /snap/, a link chain into it, or a shell script that starts it (the
+ * /usr/bin/firefox of Ubuntu). A Snap Firefox cannot read a profile dir under a dot folder in HOME, so the launcher refuses it.
+ */
+export function isSnapFirefox(file) {
+  if (file.startsWith('/snap/') || linkChainReachesSnap(file)) return true;
+  try {
+    // A directory on the path may be a link into /snap/, which the chain above does not see.
+    if (realpathSync(file).startsWith('/snap/')) return true;
+  } catch {
+    return false;
+  }
+  try {
+    // A real Firefox is a binary of many megabytes; only a short script can be the wrapper.
+    if (statSync(file).size > 4096) return false;
+    const text = readFileSync(file, 'utf8');
+    return text.startsWith('#!') && /\/snap\/bin\/firefox|snap run firefox/.test(scriptCode(text));
+  } catch {
+    return false;
+  }
+}
+
+/** The message for a Snap Firefox: what it cannot do, and the two ways out. */
+export function snapFirefoxAdvice(file) {
+  return `the Firefox at ${file} is a Snap package, which cannot read the profile folder under ~/.omc; install Firefox from the Mozilla deb package or from mozilla.org, or set "driver": "playwright" on the profile`;
 }
