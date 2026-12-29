@@ -160,25 +160,38 @@ psm_disable_worktree_hooks() {
     return 1
 }
 
-# Returns 0 when $1 is a shell variable name: letters, digits and '_', not starting with a digit.
-psm_is_var_name() {
-    [[ -n "$1" && "$1" != [0-9]* && "$1" != *[!A-Za-z0-9_]* ]]
-}
-
-# Returns 0 when option $2 of interpreter $1 takes the next word as its operand.
+# Returns 0 when option $2 of interpreter $1 takes the next word as its operand. In a cluster of short options (perl -wI DIR)
+# the operand is the next word when the letter that takes one is the last letter; an operand written in the cluster (-Idir) leaves none.
 psm_option_takes_operand() {
-    case "$1:$2" in
-        perl:-I|ruby:-I|ruby:-r|node:-r|node:--require|node:--import|python*:-W|python*:-X) return 0 ;;
+    local interp="$1" opt="$2" rest ch
+    case "$interp:$opt" in
+        bash:--rcfile|bash:--init-file|node:--require|node:--import) return 0 ;;
     esac
+    case "$opt" in
+        -[!-]*) ;;
+        *) return 1 ;;
+    esac
+    rest="${opt#-}"
+    while [[ -n "$rest" ]]; do
+        ch="${rest:0:1}"
+        rest="${rest:1}"
+        case "$interp:-$ch" in
+            perl:-I|ruby:-I|ruby:-r|node:-r|python*:-W|python*:-X)
+                [[ -z "$rest" ]]
+                return
+                ;;
+        esac
+    done
     return 1
 }
 
 # Returns 0 when word $1 of a command is a relative path. A plain word is relative when it has a '/' and does not start with '/' or '~'.
-# The one exception is PATH=/... made of plain characters: it is relative when one of its ':' entries is empty or does not start with '/'.
-# Every other word, including NAME=VALUE with another name, is checked as a whole by the plain rule, so a word such as PYTHONPATH=/opt/x is relative.
+# The one exception is PATH=/... made of plain characters in front of the command (argument $2 is 1: an assignment, or a word after env):
+# it is relative when one of its ':' entries is empty or does not start with '/'. Any other word, and PATH=/... given to the command
+# as an operand (. PATH=/x/f, nice PATH=/x/f), is checked by the plain rule. So PYTHONPATH=/opt/x is relative.
 psm_word_is_relative() {
-    local word="$1" rest
-    if [[ "$word" == PATH=/* && "$word" != *[!A-Za-z0-9_./:=+-]* ]]; then
+    local word="$1" prefix="$2" rest
+    if [[ "$prefix" == 1 && "$word" == PATH=/* && "$word" != *[!A-Za-z0-9_./:=+-]* ]]; then
         rest=":${word#PATH=}:"
         [[ "$rest" == *:[!/]* ]]
         return
@@ -192,13 +205,14 @@ psm_word_is_relative() {
 # or a backslash is refused, because the word split cannot see the bounds of its arguments. A command whose first word is an interpreter
 # (sh, bash, dash, zsh, python, python3, python3.*, node, perl, ruby), after any env with its options and NAME=value words, is also relative
 # when its first argument that is not an option is relative, because the interpreter runs that file. An absolute operand of an option that
-# takes one (perl and ruby -I, ruby -r, node -r, --require, --import, python -W, -X) is skipped, since it names a directory or a preload,
+# takes one (perl and ruby -I, ruby -r, node -r, --require, --import, python -W, -X, bash --rcfile, --init-file, also as the last letter of
+# a cluster such as perl -wI) is skipped, since it names a directory, a preload or an rcfile,
 # and the script after it is checked. A relative operand is refused: python3 -c 'import json' runs a json.py of the PR, because python3 -c
 # looks for modules in the work tree first.
 # Usage: psm_relative_filter <local_repo>
 psm_relative_filter() {
     local local_repo="$1"
-    local entry key value word name interp arg i first k rest ch consumed_next head
+    local entry key value word interp arg i first k rest ch consumed_next head
     local -a words=()
     while IFS= read -r -d '' entry; do
         [[ "$entry" == *$'\n'* ]] || continue
@@ -219,19 +233,12 @@ psm_relative_filter() {
                     ;;
             esac
         fi
-        for word in "${words[@]}"; do
-            if psm_word_is_relative "$word"; then
-                printf '%s\n' "$key"
-                return 0
-            fi
-        done
         # env options, operands, and NAME=value words in front of the interpreter do not change what runs:
         # env [OPTION]... [-] [NAME=VALUE]... [COMMAND [ARG]...]
         first=0
         while (( first < ${#words[@]} )); do
             word="${words[first]}"
-            name="${word%%=*}"
-            if [[ "$word" == *=* ]] && psm_is_var_name "${name%+}"; then
+            if [[ "${word##*/}" == *=* || "$word" == PATH=* ]]; then
                 first=$((first + 1))
                 continue
             fi
@@ -289,6 +296,13 @@ psm_relative_filter() {
                         ;;
                 esac
             done
+        done
+        # Every word is checked. The words before the command (assignments, env and its options) take the PATH exception, the rest the plain rule.
+        for (( i = 0; i < ${#words[@]}; i++ )); do
+            if psm_word_is_relative "${words[i]}" "$(( i < first ))"; then
+                printf '%s\n' "$key"
+                return 0
+            fi
         done
         (( first < ${#words[@]} )) || continue
         interp="${words[first]##*/}"

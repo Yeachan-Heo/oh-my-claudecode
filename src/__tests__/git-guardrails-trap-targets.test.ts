@@ -331,6 +331,33 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(deliveryTargets("trap 'printf -v p %s x' EXIT; npm test", root)).toEqual([]);
   });
 
+  it.each([
+    ["p=echo; sub=push; trap 'read -ap <<< git' DEBUG; $p $sub origin main", 'push'],
+    [`p=echo; sub=push; trap "printf -v 'p[0]' %s git" DEBUG; $p $sub origin main`, 'push'],
+  ])('reads the name a trap action writes with a glued -a or a subscript: %s', (command, kind) => {
+    expect(deliveryTargets(command, root).map((target: { stage: string }) => target.stage)).toEqual([kind]);
+  });
+
+  it.each([
+    "p=echo; sub=push; trap 'echo could not read p' EXIT; $p $sub origin main",
+    "p=echo; sub=push; trap 'echo wait for p' EXIT; $p $sub origin main",
+  ])('does not read a read or for that is an argument of echo in a trap action as a write: %s', (command) => {
+    expect(deliveryTargets(command, root)).toEqual([]);
+  });
+
+  it('does not read a here-document body that an eval of a trap action gives as an assignment when it is data', () => {
+    const command = "export X=status; trap 'eval : <<E\nX=reset\nE\n' EXIT; git --config-env=alias.x=X x --hard";
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(0);
+  });
+
+  it.each([
+    ["trap 'eval : <<E\ngit reset --hard\nE\n' EXIT", 0],
+    ["trap 'eval cat <<E\ngit reset --hard\nE\n' EXIT", 2],
+    ["trap 'eval : <<E; echo $HOME\ngit reset --hard\nE\n' EXIT", 2],
+  ])('reads the body of a here-document that an eval of a trap action gives only when a command may run it: %s', (command, status) => {
+    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(status);
+  });
+
   // The hook runner gives the guard its deadline (OMC_HOOK_DEADLINE_MS) and lets a guard that runs past it through.
   describe('when the time to read the command is over', () => {
     const late = { OMC_HOOK_DEADLINE_MS: '1' };

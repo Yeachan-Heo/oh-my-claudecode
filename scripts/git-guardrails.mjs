@@ -1251,20 +1251,58 @@ function inShellAssignments(commands) {
   }
 }
 
-// The names a command writes without a NAME=value word (namesWrittenBy): the NAME of NAME[i]=value, the variable of printf -v (-v NAME or -vNAME), each later word
-// of read, mapfile, readarray or getopts that is a variable name, the NAME of for NAME, and the value of a NAME=VAR word of declare, typeset or local with a -n option
-// (a nameref, whose target is the name written). These words may follow {, then, do, command or builtin, so the whole word list is read. A word that is not a variable
-// name is not kept. A read names every later variable-like word (read p <<< git also names git): that adds an unknown value, never a missing one.
+// The names a command writes without a NAME=value word (namesWrittenBy): the NAME of NAME[i]=value, the variable of printf -v (-v NAME or -vNAME), each word
+// after read, mapfile, readarray or getopts that names a variable (a subscript ends the name: p[0] writes p; read -aNAME names NAME), the NAME of for NAME, and the
+// value of a NAME=VAR word of declare, typeset or local with a -n option (a nameref, whose target is the name written). read and mapfile with no name write REPLY
+// and MAPFILE. read, mapfile, readarray, getopts and for count only in command position (atCommandPosition): as an argument (echo read x) they write nothing.
+// A read names every later variable-like word (read p <<< git also names git): that adds an unknown value, never a missing one.
 const READ_BUILTINS = new Set(['read', 'mapfile', 'readarray', 'getopts']);
+const DEFAULT_READ_NAMES = new Map([
+  ['read', 'REPLY'],
+  ['mapfile', 'MAPFILE'],
+  ['readarray', 'MAPFILE'],
+]);
 const DECLARE_BUILTINS = new Set(['declare', 'typeset', 'local']);
-const VARIABLE_NAME = /^[A-Za-z_]\w*$/;
+// A name with the subscript that may follow it: p[0] writes p.
+const NAMED_WORD = /^([A-Za-z_]\w*)(?:\[[\s\S]*)?$/;
+// The array name of read -a with the name glued to it: read -ap writes p, read -aarr writes arr (the first a of the word is the option).
+const GLUED_ARRAY_NAME = /^-[a-zA-Z]*?a(\w+)$/;
+// The words that may stand before a command word without being the command: the keywords that open a command, and the wrappers that run one in this
+// shell, with their options (eval runs its words as a command). A function header (function NAME) is skipped too.
+const COMMAND_PREFIX = new Set(['{', '(', '!', 'then', 'do', 'else', 'elif', 'if', 'while', 'until']);
+const COMMAND_WRAPPERS = new Set(['command', 'builtin', 'time', 'eval']);
+// Whether words[at] stands in command position: each word before it is an assignment, a COMMAND_PREFIX word, a function header or a wrapper with its options.
+// Any other word before it makes words[at] an argument of that command.
+function atCommandPosition(words, at) {
+  let i = 0;
+  while (i < at) {
+    const word = words[i];
+    if (COMMAND_PREFIX.has(word) || isAssignment(word)) i += 1;
+    else if (word === 'function') i += 2;
+    else if (COMMAND_WRAPPERS.has(word)) {
+      i += 1;
+      while (i < at && words[i].startsWith('-')) i += 1;
+    } else return false;
+  }
+  return i === at;
+}
 function namesWrittenBy(words) {
   const names = [];
   const addName = (word) => {
-    if (word !== undefined && VARIABLE_NAME.test(word)) names.push(word);
+    const named = word === undefined ? null : NAMED_WORD.exec(word);
+    if (named !== null) names.push(named[1]);
   };
+  const reader = words.findIndex((word, i) => READ_BUILTINS.has(word) && atCommandPosition(words, i));
+  if (reader !== -1) {
+    const before = names.length;
+    for (const word of words.slice(reader + 1)) {
+      const glued = words[reader] === 'read' ? GLUED_ARRAY_NAME.exec(word) : null;
+      if (glued !== null) names.push(glued[1]);
+      else addName(word);
+    }
+    if (names.length === before && DEFAULT_READ_NAMES.has(words[reader])) names.push(DEFAULT_READ_NAMES.get(words[reader]));
+  }
   let printf = false;
-  let read = false;
   let declare = false;
   let nameref = false;
   words.forEach((word, i) => {
@@ -1273,9 +1311,7 @@ function namesWrittenBy(words) {
     if (word === 'printf') printf = true;
     else if (printf && word === '-v') addName(words[i + 1]);
     else if (printf && word.startsWith('-v')) addName(word.slice(2));
-    if (READ_BUILTINS.has(word)) read = true;
-    else if (read) addName(word);
-    if (word === 'for') addName(words[i + 1]);
+    if (word === 'for' && atCommandPosition(words, i)) addName(words[i + 1]);
     if (DECLARE_BUILTINS.has(word)) {
       declare = true;
       nameref = false;
@@ -1301,24 +1337,52 @@ function inShellAssignmentsAt(commands, depth, reading) {
     const text = command?.text;
     if (!text) return own;
     activeBudget.remaining -= text.length;
-    if (depth >= GIT_ALIAS_DEPTH || activeBudget.remaining < 0) {
-      const found = (text.match(/(?<![A-Za-z0-9_])[A-Za-z_]\w*\+?=[^\s;&|'"\\]*/g) ?? []).map(assignmentOf);
-      return [...own, ...found, ...found.map((assignment) => ({ ...assignment, append: true }))];
-    }
     let inside = 'child';
     if (reading === 'action' || command.trap) inside = 'action';
     else if (reading !== 'child' && runsInShell(words)) inside = 'eval';
+    if (depth >= GIT_ALIAS_DEPTH || activeBudget.remaining < 0) {
+      const found = (text.match(/(?<![A-Za-z0-9_])[A-Za-z_]\w*\+?=[^\s;&|'"\\]*/g) ?? []).map(assignmentOf);
+      // A trap action read this way also keeps the names its words write: namesWrittenBy over the words of this text (one level, no further reading).
+      const written = inside === 'action' ? shellCommands(text).flatMap(namesWrittenBy).map((name) => ({ name, value: '', append: false, inEval: false })) : [];
+      return [...own, ...found, ...found.map((assignment) => ({ ...assignment, append: true })), ...written];
+    }
     return [...own, ...inShellAssignmentsAt(actionCommands(text), depth + 1, inside)];
   });
 }
 
+// The builtins that read no input: a here-document body given to them is data.
+const INPUT_FREE_COMMANDS = new Set([':', 'true', 'false', 'echo', 'printf']);
+// Whether the body of a here-document that an action text gives is data, so that no command of the text can run it: every command is an INPUT_FREE_COMMANDS
+// builtin, or an eval whose text holds only such commands (read the same way, one eval deeper each time), and the text has no $, backquote, pipe or process
+// substitution. commands are the commands of the text (parsedSubcommands).
+function bodyIsData(text, commands, depth = 0) {
+  if (depth >= GIT_ALIAS_DEPTH || /[$`|]|[<>]\(/.test(text)) return false;
+  return commands.every((words) => {
+    const word = inShellCommandWord(words);
+    if (INPUT_FREE_COMMANDS.has(word)) return true;
+    if (word !== 'eval') return false;
+    const evalText = words.slice(words.indexOf(word) + 1).join(' ');
+    return bodyIsData(evalText, shellCommands(evalText), depth + 1);
+  });
+}
+
+// The commands a nested eval or trap text runs for the destructive targets: shellCommands, except that the here-document bodies of an eval or trap text that
+// bodyIsData shows to be data are left out (the same test as actionCommands). Without a body that is data, the text is split as before.
+function runCommands(text) {
+  if (!text.includes('<<')) return shellCommands(text);
+  const parsed = tokenizeBash(text);
+  if (parsed.heredocs.length === 0 || parsed.errors.length > 0 || hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return shellCommands(text);
+  const commands = parsedSubcommands(text, parsed.tokens, parsed.heredocs);
+  return commands.some(runsInShell) && bodyIsData(text, commands) ? commands : shellCommands(text);
+}
+
 // The commands of a trap action or an eval text, without its here-document bodies. A text that sources a file may run a body in this shell (. /dev/stdin <<E), and one
 // with a tokenizer error has no reliable tokens, so their lines are all read as commands: that may only add assignments. A text that runs eval or trap next to
-// a here-document may run its body too, so such a text is read as a whole as well.
+// a here-document may run its body too, so such a text is read as a whole as well, unless bodyIsData shows that no command runs the body.
 function actionCommands(text) {
   const parsed = tokenizeBash(text);
   const commands = parsedSubcommands(text, parsed.tokens, parsed.heredocs);
-  const runsBody = parsed.heredocs.length > 0 && commands.some(runsInShell);
+  const runsBody = parsed.heredocs.length > 0 && commands.some(runsInShell) && !bodyIsData(text, commands);
   return parsed.errors.length > 0 || commands.some(sourcesFile) || runsBody ? shellCommands(text) : commands;
 }
 
@@ -2181,7 +2245,8 @@ function fedTexts(source, tokens) {
 // dir is the directory git runs in (cwd when nothing moves it), gitArgs the arguments after the subcommand (the removal options of clean), and
 // targetUncertain is true when dir may not be the directory git acts on: a nested shell text, a label the guard cannot read, or a directory
 // that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
-export function destructiveCommandTargets(command, cwd) {
+// found: the array the targets go into, as they are read. A reading that runs out of time leaves the targets it read in it (commandVerdict keeps them).
+export function destructiveCommandTargets(command, cwd, found = []) {
   const previousBudget = activeBudget;
   activeBudget = freshBudget();
   try {
@@ -2215,7 +2280,7 @@ export function destructiveCommandTargets(command, cwd) {
         appendAll(commands, fed);
       }
     }
-    const targets = [];
+    const targets = found;
     const fromFed = new Set();
     // The commands a trap action runs and the targets they give: a trap action only adds targets and refusals, so its targets never decide the
     // second detector or hide an oversized text.
@@ -2245,7 +2310,7 @@ export function destructiveCommandTargets(command, cwd) {
             if (parentFed) fedOversized = true;
           }
           else {
-            const commandsToRun = shellCommands(nestedCommand);
+            const commandsToRun = runCommands(nestedCommand);
             if (parentFed) for (const nestedFed of commandsToRun) fedCommands.add(nestedFed);
             if (parentTrap || nested.trap) for (const nestedTrap of commandsToRun) trapCommands.add(nestedTrap);
             const holder = tokens === commands[index] && isDirectShell(tokens) ? runsAt : null;
@@ -3798,6 +3863,8 @@ async function commandVerdict(command, payload, guard, preserve) {
   // git branch -f, -M and -C refuse only when the branch they overwrite exists or cannot be checked: a new name loses nothing.
   const refusable = (found) => found.filter((target) => target.label !== LABELS.branchOverwrite || branchMayExist(target));
   let targets;
+  // Every target the reading has found so far, before the refusal filter. A reading that runs out of time keeps them (see the catch below).
+  const read = [];
   const prFlow = prFlowContext(process.env, directory);
   let prFlowRead = prFlow === null;
   // Every reading of the command ends at one deadline.
@@ -3811,20 +3878,32 @@ async function commandVerdict(command, payload, guard, preserve) {
       prFlowRead = true;
       activePrFlow = prFlow;
     }
-    targets = refusable(destructiveCommandTargets(shellCommand, directory));
+    destructiveCommandTargets(shellCommand, directory, read);
+    targets = refusable(read);
     // The hook cannot know the native binding mode. Inspect both forms:
     // legacy drops empty arguments, while modern PowerShell preserves them.
     if (targets.length === 0 && isPowerShell && /''|""/.test(shellCommand)) {
       const legacy = normalizePowerShell(command, 0, false, true);
-      if (legacy !== shellCommand) targets = refusable(destructiveCommandTargets(legacy, directory));
+      if (legacy !== shellCommand) {
+        const legacyTargets = [];
+        destructiveCommandTargets(legacy, directory, legacyTargets);
+        read.push(...legacyTargets);
+        targets = refusable(legacyTargets);
+      }
     }
     // A text that a PowerShell evaluator runs (Invoke-Expression, pwsh -Command, cmd /c, Start-Process) is read as a command of its own.
-    if (isPowerShell) targets.push(...refusable(evaluatedTargets(command, directory)));
+    if (isPowerShell) {
+      const evaluated = evaluatedTargets(command, directory);
+      read.push(...evaluated);
+      targets.push(...refusable(evaluated));
+    }
   } catch (error) {
     if (!(error instanceof RangeError && [TOO_DEEP_LABEL, TOO_SLOW_LABEL].includes(error.message))) throw error;
     // The PR flow is enforced whatever the guard mode is, so a text it could not read is refused here.
     if (!prFlowRead) return { deny: `${prFlowMessage(error.message)}\n` };
-    targets = [{ label: error.message, dir: directory, gitArgs: null, targetUncertain: true }];
+    // The label comes first, as before; the targets read before the time ran out stay in the list, unfiltered: a branch overwrite among them is
+    // taken as one that may exist, since the git check that would decide it is what ran out of time.
+    targets = [{ label: error.message, dir: directory, gitArgs: null, targetUncertain: true }, ...read];
   } finally {
     activeBudget = previousBudget;
   }

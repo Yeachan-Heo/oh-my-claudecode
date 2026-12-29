@@ -356,6 +356,8 @@ function stripPastedCommandPayloads(text) {
 
   for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
+    // Patterns that end in `$` are tested on the line without its CR, so CRLF input matches like LF.
+    const bare = line.replace(/\r$/, '');
 
     // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
     // A stop that is the first payload line stays payload, as on dev: the echo of a cancel is that line.
@@ -382,7 +384,7 @@ function stripPastedCommandPayloads(text) {
         continue;
       }
 
-      if (USER_REQUEST_LINE_PATTERN.test(line)) {
+      if (USER_REQUEST_LINE_PATTERN.test(bare)) {
         magicBlockSawUserRequest = true;
         magicBlockSawRequestPayload = false;
         continue;
@@ -409,7 +411,7 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
-    if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(line)) {
+    if (PASTED_MAGIC_KEYWORD_HEADER_PATTERN.test(bare)) {
       insideMagicKeywordBlock = true;
       sawPastedMagicHeader = true;
       magicBlockSawUserRequest = false;
@@ -439,12 +441,12 @@ function stripPastedCommandPayloads(text) {
       continue;
     }
 
-    if (USER_REQUEST_LINE_PATTERN.test(line) || SKILL_TRANSCRIPT_LINE_PATTERN.test(line)) {
-      previousLineWasUserRequest = USER_REQUEST_LINE_PATTERN.test(line);
+    if (USER_REQUEST_LINE_PATTERN.test(bare) || SKILL_TRANSCRIPT_LINE_PATTERN.test(bare)) {
+      previousLineWasUserRequest = USER_REQUEST_LINE_PATTERN.test(bare);
       continue;
     }
 
-    if (SHELL_TRANSCRIPT_LINE_PATTERN.test(line) && !/^\s*\$\w/.test(line)) {
+    if (SHELL_TRANSCRIPT_LINE_PATTERN.test(bare) && !/^\s*\$\w/.test(bare)) {
       continue;
     }
 

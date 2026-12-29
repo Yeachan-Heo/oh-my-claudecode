@@ -626,7 +626,7 @@ for command in 'env PYTHONPATH=/opt/x:lib python3 /abs/f.py' 'PYTHONPATH=/opt/x:
 done
 
 # Ordinary filters are not refused: the env options before the command are skipped, the command is not an interpreter.
-for command in "git-lfs smudge -- %f" "git-lfs smudge -- '%f'" "env --unset=VAR git-lfs smudge -- %f" "env PATH=/usr/bin git-lfs smudge -- %f"; do
+for command in "git-lfs smudge -- %f" "git-lfs smudge -- '%f'" "env --unset=VAR git-lfs smudge -- %f" "PATH=/usr/bin git-lfs smudge -- %f" "env PATH=/usr/bin git-lfs smudge -- %f"; do
     case_dir="$(new_case "plain-filter-${command// /-}")"
     make_pr_repo "$case_dir"
     git -C "${case_dir}/local" config filter.lfs.smudge "$command"
@@ -656,7 +656,8 @@ assert_equals "empty filter value under set -u: psm_relative_filter returns 1 an
 i=0
 for filter_cmd in "env -i sh smudge.sh" "env -u VAR sh smudge.sh" "env -i -u VAR sh smudge.sh" "env -C 'sub dir' sh smudge.sh" "env VAR=\"a b\" sh smudge.sh" "VAR=\"a b\" sh smudge.sh" "env -C sub\ dir sh smudge.sh" \
     "'env' -C 'sub dir' sh smudge.sh" "\\env -C 'sub dir' sh smudge.sh" "/usr/bin/env -C 'sub dir' sh smudge.sh" "env --unset=VAR sh smudge.sh" \
-    "env PATH=bin:/usr/bin git-lfs smudge -- %f" "perl -I /usr/lib filter.pl" "node -r /abs/reg.js filter.js"; do
+    "env PATH=bin:/usr/bin git-lfs smudge -- %f" "perl -I /usr/lib filter.pl" "node -r /abs/reg.js filter.js" \
+    "env -- a.b=1 sh smudge.sh" ". PATH=/x/f" "nice PATH=/x/f" "perl -wI /usr/lib filter.pl" "bash --rcfile /abs script.sh"; do
     i=$((i + 1))
     case_dir="$(new_case "env-option-filter-${i}")"
     make_pr_repo "$case_dir"
