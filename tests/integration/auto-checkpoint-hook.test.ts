@@ -492,6 +492,14 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
       expect(git(join(process.env.HOME!, state), ['ls-tree', '-r', '--name-only', id])).toBe('a.txt');
     });
 
+    it.each(['sandbox_run', 'sandbox_batch', 'research_exec'])('reads no directory from the input of %s, which has no argument for one', async (tool) => {
+      const { dir, call } = dirtyRepo();
+      const { dir: other } = dirtyRepo();
+      const input = { undefined: other, cwd: other, projectDir: other };
+      expect(await saveWork({ ...call, toolName: `mcp__t__${tool}`, input })).toBeUndefined();
+      expect([listCheckpoints(dir).length, listCheckpoints(other).length]).toEqual([1, 0]);
+    });
+
     it('saves the repository of the shell when the project directory is gone', async () => {
       const { dir, call } = dirtyRepo();
       vi.stubEnv('CLAUDE_PROJECT_DIR', join(dir, 'removed-worktree'));
