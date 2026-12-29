@@ -516,8 +516,10 @@ function treePathLocation(cwd: string, tree: string | undefined, path: string | 
   let links = 0;
   /** Continues at an absolute path if it is inside the checkout, and returns it otherwise. */
   const enter = (target: string): string | undefined => {
-    const inside = unresolvedCheckoutPath(cwd, resolve(target));
-    if (inside === undefined) return target;
+    // Follow symlinks on disk before `..`, as the filesystem does: `link/..` is the parent of the link target.
+    const resolved = cleanCheckoutPath(cwd, target).absolute;
+    const inside = unresolvedCheckoutPath(cwd, resolved);
+    if (inside === undefined) return resolved;
     rest.splice(0, rest.length, ...inside.split('/'));
     followed.length = 0;
     return undefined;
@@ -1119,20 +1121,27 @@ interface ShellFunctions {
   depth: number;
 }
 
-/** Variables when a group, its current list of commands and its current command started, and what decides if they run. */
+/** Variables and function definitions at one point in the shell command. */
+interface ShellState {
+  variables: ReadonlyMap<string, string>;
+  /** Sorted by name, so equal definitions compare and serialize the same way. */
+  functions: ReadonlyArray<[string, ShellFunction]>;
+}
+
+/** Variables and functions when a group, its current list of commands and its current command started, and what decides if they run. */
 interface ShellScope {
-  entry: ReadonlyMap<string, string>;
-  listStart: ReadonlyMap<string, string>;
-  commandStart: ReadonlyMap<string, string>;
+  entry: ShellState;
+  listStart: ShellState;
+  commandStart: ShellState;
   /** Whether a pipe leads into the current command. */
   piped: boolean;
   /** The `&&` or `||` before the current command, the result it depends on if known, and whether it is skipped for that. */
   operator?: 'and' | 'or';
   result?: 'ok' | 'failed';
   skipped: boolean;
-  /** Variables when no branch runs, those after each finished branch, and whether one of the branches always runs. */
-  base?: ReadonlyMap<string, string>;
-  outcomes: Array<ReadonlyMap<string, string>>;
+  /** State when no branch runs, those after each finished branch, and whether one of the branches always runs. */
+  base?: ShellState;
+  outcomes: ShellState[];
   inBranch: boolean;
   complete: boolean;
 }
@@ -1145,6 +1154,18 @@ const SHELL_CALL_DEPTH = 8;
 
 function sameVariables(first: ReadonlyMap<string, string>, second: ReadonlyMap<string, string>): boolean {
   return first.size === second.size && [...first].every(([name, value]) => second.get(name) === value);
+}
+
+function sameState(first: ShellState, second: ShellState): boolean {
+  return sameVariables(first.variables, second.variables) && first.functions.length === second.functions.length
+    && first.functions.every(([name, defined], index) => {
+      const [otherName, other] = second.functions[index]!;
+      return name === otherName && defined.body === other.body && defined.documents.length === other.documents.length
+        && defined.documents.every((document, at) => {
+          const otherDocument = other.documents[at]!;
+          return document.body === otherDocument.body && document.quoted === otherDocument.quoted;
+        });
+    });
 }
 
 /** Special built-in commands: an assignment in front of them stays, and in front of any other command it does not. */
@@ -1432,8 +1453,18 @@ function shellRunMentionsLeaderPath(
   }
   let wordStart = 0;
   let calls = 0;
+  const snapshot = (): ShellState => ({
+    variables: new Map(variables),
+    functions: [...functions].sort(([first], [second]) => (first < second ? -1 : 1)),
+  });
+  const restoreState = (saved: ShellState): void => {
+    variables.clear();
+    for (const [name, value] of saved.variables) variables.set(name, value);
+    functions.clear();
+    for (const [name, defined] of saved.functions) functions.set(name, defined);
+  };
   const newScope = (): ShellScope => {
-    const entry = new Map(variables);
+    const entry = snapshot();
     return { entry, listStart: entry, commandStart: entry, piped: false, skipped: false, outcomes: [], inBranch: false, complete: false };
   };
   const scopes: ShellScope[] = [newScope()];
@@ -1444,10 +1475,6 @@ function shellRunMentionsLeaderPath(
   const removedFromEnvironment = new Set<string>();
   let unsetsFunctions = false;
   let inlineCodeNext = false;
-  const restoreVariables = (saved: ReadonlyMap<string, string>): void => {
-    variables.clear();
-    for (const [name, value] of saved) variables.set(name, value);
-  };
   /** Picks an outcome for a scope that `scopes` may no longer hold. */
   const choose = (count: number, chosen: ShellScope): number => search.choose(count, () => {
     const changes = (values: ReadonlyMap<string, string>): unknown => [
@@ -1459,17 +1486,17 @@ function shellRunMentionsLeaderPath(
     ));
   });
   const finishCommand = (scope: ShellScope): void => {
-    if (scope.piped || scope.skipped) restoreVariables(scope.commandStart);
+    if (scope.piped || scope.skipped) restoreState(scope.commandStart);
     if (scope.skipped) return;
     scope.result = undefined;
-    if (scope.operator && !sameVariables(variables, scope.commandStart) && choose(2, scope) === 1) {
+    if (scope.operator && !sameState(snapshot(), scope.commandStart) && choose(2, scope) === 1) {
       // The command did not run, which tells the result of the one before it.
-      restoreVariables(scope.commandStart);
+      restoreState(scope.commandStart);
       scope.result = scope.operator === 'and' ? 'failed' : 'ok';
     }
   };
   const startCommand = (scope: ShellScope, operator?: 'and' | 'or'): void => {
-    scope.commandStart = new Map(variables);
+    scope.commandStart = snapshot();
     if (!operator) {
       scope.listStart = scope.commandStart;
       scope.result = undefined;
@@ -1480,9 +1507,9 @@ function shellRunMentionsLeaderPath(
   };
   const finishBranches = (scope: ShellScope): void => {
     if (!scope.base) return;
-    const outcomes = [...scope.outcomes, ...(scope.inBranch ? [new Map(variables)] : []), ...(scope.complete ? [] : [scope.base])];
-    const different = outcomes.filter((outcome, index) => outcomes.findIndex(other => sameVariables(other, outcome)) === index);
-    if (different.length > 0) restoreVariables(different[different.length > 1 ? choose(different.length, scope) : 0]!);
+    const outcomes = [...scope.outcomes, ...(scope.inBranch ? [snapshot()] : []), ...(scope.complete ? [] : [scope.base])];
+    const different = outcomes.filter((outcome, index) => outcomes.findIndex(other => sameState(other, outcome)) === index);
+    if (different.length > 0) restoreState(different[different.length > 1 ? choose(different.length, scope) : 0]!);
   };
   const changeScope = (change: ShellScopeChange | undefined): void => {
     if (!change) return;
@@ -1494,7 +1521,7 @@ function shellRunMentionsLeaderPath(
       return;
     }
     if (change === 'pipe') {
-      restoreVariables(scope.commandStart);
+      restoreState(scope.commandStart);
       scope.piped = true;
       return;
     }
@@ -1502,17 +1529,17 @@ function shellRunMentionsLeaderPath(
     finishCommand(scope);
     if (change === 'close' || change === 'leave') {
       scopes.pop();
-      if (change === 'leave') restoreVariables(scope.entry);
+      if (change === 'leave') restoreState(scope.entry);
       else finishBranches(scope);
       return;
     }
-    if (change === 'background') restoreVariables(scope.listStart);
+    if (change === 'background') restoreState(scope.listStart);
     if (change === 'next' || change === 'else') {
-      if (scope.inBranch) scope.outcomes.push(new Map(variables));
-      if (scope.base) restoreVariables(scope.base);
+      if (scope.inBranch) scope.outcomes.push(snapshot());
+      if (scope.base) restoreState(scope.base);
       scope.inBranch = change === 'else';
     } else if (change === 'branch' || change === 'default') {
-      scope.base = new Map(variables);
+      scope.base = snapshot();
       scope.inBranch = true;
     }
     if (change === 'else' || change === 'default') scope.complete = true;

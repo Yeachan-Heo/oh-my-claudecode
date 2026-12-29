@@ -306,6 +306,40 @@ describe('auto-merge leader hooksPath', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  it.skipIf(process.platform === 'win32')('finds the worker hooks path through an untracked symlink before a parent segment in its target', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const log = join(repoRoot, '..', 'symlink-parent-hook.log');
+    const external = join(repoRoot, '..', 'linked-hooks-parent');
+    mkdirSync(join(external, 'child'), { recursive: true });
+    mkdirSync(join(external, 'hooks'), { recursive: true });
+    writeFileSync(join(external, 'hooks', 'pre-merge-commit'),
+      `#!/bin/sh\necho ran >> ${JSON.stringify(log)}\nexit 1\n`, { mode: 0o755 });
+    mkdirSync(join(repoRoot, 'old-hooks'), { recursive: true });
+    writeFileSync(join(repoRoot, 'old-hooks', 'keep.txt'), 'keep\n');
+    symlinkSync('old-hooks', join(repoRoot, '.hooks'));
+    git(repoRoot, 'add', '--', 'old-hooks', '.hooks');
+    git(repoRoot, 'commit', '-m', 'add hooks symlink');
+    // Only the leader checkout has this untracked symlink, and the worker's target crosses it before `..`.
+    symlinkSync(join(external, 'child'), join(repoRoot, 'link'));
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    rmSync(join(worker.worktreePath, '.hooks'));
+    symlinkSync(`${repoRoot}/link/../hooks`, join(worker.worktreePath, '.hooks'));
+    git(worker.worktreePath, 'commit', '-am', 'retarget hooks symlink');
+    const sha = fixture.getBranchSha(worker.branch);
+    const base = fixture.getBranchSha(leaderBranch);
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', '.hooks');
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+
+    expect(existsSync(log) && readFileSync(log, 'utf8')).toBe('ran\n');
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
+
   describe.skipIf(process.platform === 'win32')('when the worker retargets a tracked symlink', () => {
     const places: Record<string, () => string> = {
       'the Git directory': () => '.git/hooks',
