@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execSync, spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { delimiter, dirname, join, win32 } from 'path';
+import { delimiter, dirname, isAbsolute, join, win32 } from 'path';
 import { fileURLToPath } from 'url';
 import { checkPersistentModes } from '../index.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import type { StopContext } from '../../todo-continuation/index.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
@@ -406,6 +407,59 @@ describe('Stop gate regressions', () => {
 
     it('releases the stop when the reply in the printed artifact approves', async () => {
       expect(await blocksWith('codex-artifact-approval', codexRunTurn(runCommand, codexApproval))).toBe(false);
+    });
+
+    it('resolves a relative artifact path printed under a relative OMC_STATE_DIR', async () => {
+      const sessionId = 'codex-relative-state-dir';
+      const previousStateDir = process.env.OMC_STATE_DIR;
+      const previousCwd = process.cwd();
+      process.env.OMC_STATE_DIR = '.state';
+      process.chdir(testDir);
+      try {
+        const omcRoot = getOmcRoot(testDir);
+        const stateDir = join(omcRoot, 'state', 'sessions', sessionId);
+        mkdirSync(stateDir, { recursive: true });
+        writeFileSync(join(stateDir, 'ralph-state.json'), JSON.stringify({
+          active: true,
+          iteration: 2,
+          max_iterations: 10,
+          session_id: sessionId,
+          started_at: nowIso(),
+          prompt: 'Finish the task',
+        }));
+        writeFileSync(join(stateDir, 'ralph-verification-state.json'), JSON.stringify({
+          pending: true,
+          completion_claim: 'Task is complete',
+          verification_attempts: 0,
+          max_verification_attempts: 3,
+          requested_at: nowIso(),
+          original_task: 'Finish the task',
+          critic_mode: 'codex',
+          request_id: 'req-codex-1',
+        }));
+        const artifactDir = join(omcRoot, 'artifacts', 'ask');
+        const artifactPath = join(artifactDir, 'codex-verify-the-task.md');
+        mkdirSync(artifactDir, { recursive: true });
+        writeFileSync(artifactPath, askArtifact('verify the task', codexApproval));
+        writeFileSync(artifactPath.replace(/\.md$/, '.reply.json'), JSON.stringify({ exitCode: 0, stdout: codexApproval }));
+        expect(isAbsolute(artifactPath)).toBe(false);
+        const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+          'Bash',
+          { command: runCommand },
+          `${artifactPath}\n`,
+        ));
+
+        const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+        expect(result.shouldBlock).toBe(false);
+      } finally {
+        process.chdir(previousCwd);
+        if (previousStateDir === undefined) {
+          delete process.env.OMC_STATE_DIR;
+        } else {
+          process.env.OMC_STATE_DIR = previousStateDir;
+        }
+      }
     });
 
     it('keeps blocking when the reply refuses', async () => {

@@ -13,7 +13,7 @@ import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { constants, existsSync, readFileSync, unlinkSync, statSync, fstatSync, openSync, readSync, closeSync, mkdirSync } from 'fs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { basename, dirname, isAbsolute, join, normalize, sep } from 'path';
+import { basename, dirname, join, normalize, resolve, sep } from 'path';
 import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
@@ -1240,7 +1240,7 @@ function askArtifactDirOf(locator: AskArtifactLocator, path: string): string {
   const root = containing[0] ?? locator.workingDir;
   let dir = locator.artifactDirs.get(root);
   if (dir === undefined) {
-    dir = join(getOmcRoot(root), 'artifacts', 'ask');
+    dir = resolve(root, getOmcRoot(root), 'artifacts', 'ask');
     locator.artifactDirs.set(root, dir);
   }
   return dir;
@@ -1312,6 +1312,7 @@ function readCodexReply(artifactPath: string, spawnedAt: number): string | null 
 /**
  * Codex replies of one Bash run. `omc ask` prints only the path of its artifact, so the path is read from the output:
  * it must be a `codex-*.md` directly inside the artifact directory of its worktree, and its reply comes from readCodexReply.
+ * A relative path (when OMC_STATE_DIR is relative) is resolved against the run's working directory.
  */
 function readCodexRunReplies(toolResultText: string, artifacts: AskArtifactLocator, spawnedAt: number | null): string[] {
   if (spawnedAt === null) {
@@ -1321,10 +1322,10 @@ function readCodexRunReplies(toolResultText: string, artifacts: AskArtifactLocat
   const replies: string[] = [];
   for (const line of toolResultText.split('\n')) {
     const candidate = line.trim();
-    if (!isAbsolute(candidate) || !candidate.endsWith('.md')) {
+    if (!candidate.endsWith('.md')) {
       continue;
     }
-    const path = normalize(candidate);
+    const path = resolve(artifacts.workingDir, candidate);
     if (!basename(path).startsWith('codex-') || normalizeWorktreePath(dirname(path)) !== normalizeWorktreePath(askArtifactDirOf(artifacts, path))) {
       continue;
     }
