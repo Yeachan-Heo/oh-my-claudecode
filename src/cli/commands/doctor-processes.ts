@@ -55,7 +55,11 @@ function hasEnded(pid: number): boolean {
   if (!isProcessAlive(pid)) return true;
   if (process.platform !== 'linux') return false;
   try {
-    return /\) [ZX]/.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+    // The command name may contain ') '; the state field follows the closing ')' at the last such delimiter.
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const close = stat.lastIndexOf(')');
+    const state = close === -1 ? '' : stat.slice(close + 1).trimStart().charAt(0);
+    return state === 'Z' || state === 'X';
   } catch {
     return true;
   }

@@ -34,6 +34,10 @@ if (mode === 'detached' || mode === 'shielded') {
   const leader = spawn('sh', ['-c', grandchildScript, out + '.grandchild', shieldedGrandchild], { detached: true, stdio: 'ignore' });
   leader.unref();
   pid = leader.pid;
+} else if (mode === 'named') {
+  const child = spawn(process.execPath, ['-e', "require('node:fs').writeFileSync('/proc/self/comm', 'foo) Z'); setInterval(() => {}, 1000)"], { stdio: 'ignore' });
+  child.unref();
+  pid = child.pid;
 } else {
   const child = spawn('sleep', ['1000'], { stdio: 'ignore' });
   child.unref();
@@ -53,7 +57,10 @@ writeFileSync(out, String(pid));
 function endedNow(pid: number): boolean {
   if (process.platform === 'linux') {
     try {
-      return /\) [ZX]/.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const close = stat.lastIndexOf(')');
+      const state = close === -1 ? '' : stat.slice(close + 1).trimStart().charAt(0);
+      return state === 'Z' || state === 'X';
     } catch {
       return true;
     }
@@ -131,7 +138,7 @@ describe('omc doctor processes', () => {
 
   // Starts a registrant under the temporary home and returns the pid it registered. The registrant has exited and
   // been reaped when this returns. Detached mode also returns the grandchild pid it started.
-  function registerAsOrphan(mode: 'detached' | 'shielded' | 'plain', kind: string, group: boolean): { pid: number; grandchild?: number } {
+  function registerAsOrphan(mode: 'detached' | 'shielded' | 'plain' | 'named', kind: string, group: boolean): { pid: number; grandchild?: number } {
     const script = join(home, `registrant-${randomUUID()}.mjs`);
     writeFileSync(script, REGISTRANT);
     const out = join(home, `pid-${randomUUID()}`);
@@ -143,7 +150,7 @@ describe('omc doctor processes', () => {
     expect(result.status).toBe(0);
     const pid = Number(readFileSync(out, 'utf8'));
     pids.push(pid);
-    if (mode === 'plain') return { pid };
+    if (mode === 'plain' || mode === 'named') return { pid };
     const grandchild = Number(readFileSync(`${out}.grandchild`, 'utf8'));
     expect(grandchild).toBeGreaterThan(1);
     pids.push(grandchild);
@@ -333,6 +340,29 @@ describe('omc doctor processes', () => {
     expect(code).toBe(0);
     expect(logged.join('\n')).toContain('already-ended');
     expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
+    expect(recordFiles(home)).toEqual([]);
+  });
+
+  it.skipIf(process.platform !== 'linux')('does not take text inside the process name for a zombie state', async () => {
+    const { pid } = registerAsOrphan('named', 'lsp', false);
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
+    let comm = '';
+    for (let i = 0; i < 200 && comm.trim() !== 'foo) Z'; i++) {
+      try {
+        comm = readFileSync(`/proc/${pid}/comm`, 'utf8');
+      } catch {
+        // The child has not started or has already ended.
+      }
+      if (comm.trim() !== 'foo) Z') await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(comm.trim()).toBe('foo) Z');
+
+    const code = await doctorProcessesCommand({ stop: String(pid) });
+
+    expect(code).toBe(0);
+    expect(logged.join('\n')).toContain('signalled');
+    expect(logged.join('\n')).not.toContain('already-ended');
+    expect(await waitEnded(pid)).toBe(true);
     expect(recordFiles(home)).toEqual([]);
   });
 

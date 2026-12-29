@@ -403,13 +403,13 @@ describe('prompt prerequisites on the plugin hooks', () => {
   });
 
   // A file without an extension is judged by its first 8 KB: a NUL byte there makes it binary, so no requirement is saved for it. A NUL
-  // byte after those 8 KB does not.
+  // byte after those 8 KB does not. The paths carry an explicit ./ prefix so the prompt parser accepts extensionless files.
   it('saves no requirement on a file with a NUL byte in its first 8 KB, and keeps a text file or one whose NUL comes later', () => {
     const sb = sandbox(ENABLED);
     writeFileSync(join(sb.project, 'src', 'blob'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]));
     writeFileSync(join(sb.project, 'src', 'plain'), 'just text\n');
     writeFileSync(join(sb.project, 'src', 'late-nul'), Buffer.concat([Buffer.alloc(8192, 0x61), Buffer.from([0x00])]));
-    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `src/blob`, `src/plain` and `src/late-nul` before editing.\n');
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `./src/blob`, `./src/plain` and `./src/late-nul` before editing.\n');
     const required = stateJson(stateOf(sb) as string).required_file_paths.map((path) => basename(path)).sort();
     expect(required).toEqual(['late-nul', 'notes.md', 'plain']);
   });
