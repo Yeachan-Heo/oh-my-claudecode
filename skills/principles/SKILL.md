@@ -1,6 +1,6 @@
 ---
 name: principles
-description: "Twenty-four engineering principles for design, debugging, or delegation briefs."
+description: "Twenty-four engineering principles and design guidelines for design, debugging, or delegation briefs."
 aliases: []
 metadata:
   credits:

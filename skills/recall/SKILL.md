@@ -1,6 +1,6 @@
 ---
 name: recall
-description: "Reconstruct working context from artifacts after a break or crash, then name the next action."
+description: "Reconstruct working context from artifacts after a break, crash or lost session, then name the next action. Use to resume where you left off."
 aliases: []
 metadata:
   credits:

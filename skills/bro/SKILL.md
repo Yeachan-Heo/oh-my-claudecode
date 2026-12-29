@@ -1,6 +1,6 @@
 ---
 name: bro
-description: "Restate the last technical message in plain language, keeping every fact. For 'say it plainly'."
+description: "Restate or simplify the last technical message or explanation in plain English or simple words, keeping every fact and detail. For 'say it plainly'."
 aliases: []
 metadata:
   credits:

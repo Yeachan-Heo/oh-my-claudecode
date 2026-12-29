@@ -1,6 +1,6 @@
 ---
 name: skill-router
-description: Find and load an on-demand OMC skill for a task from the generated catalog. Use when a workflow names a skill that is not listed here.
+description: "Load one on-demand OMC skill when no listed skill fits a specialised request: diagrams, other-model advice, tracing, PR/CI/stacks, session recall/memory, docs/tech writing, benchmarks/formal checks, HUD/notifications, principles/teaching."
 argument-hint: "[task or --load <skill>]"
 ---
 

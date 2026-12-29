@@ -1,6 +1,6 @@
 ---
 name: diagram
-description: "Show control flow as tree, Mermaid diagram, or diff. Skip it when prose already answers the question"
+description: "Show control flow as tree, Mermaid diagram, flowchart or diff. Skip it when prose already answers the question"
 level: 2
 disable-model-invocation: true
 omc-on-demand: true

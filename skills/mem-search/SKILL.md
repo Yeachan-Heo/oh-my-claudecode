@@ -1,6 +1,6 @@
 ---
 name: mem-search
-description: "Answer a question about an earlier session of this project: a decision, command or error."
+description: "Search earlier sessions or past conversations of this project to answer a question about a decision, command or error."
 argument-hint: "<what to find in past sessions>"
 context: fork
 background: false

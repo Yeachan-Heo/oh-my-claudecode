@@ -149,6 +149,26 @@ describe('skill-router on-demand catalog', () => {
     }
   });
 
+  it('routes the setup HUD handoff through skill-router in a compact plugin layout', async () => {
+    const configurePhase = readFileSync(join(REPO_ROOT, 'skills', 'omc-setup', 'phases', '02-configure.md'), 'utf8');
+    expect(configurePhase).toContain('`--load hud -- setup`');
+
+    const resolver = (await import(pathToFileURL(ROUTER_SCRIPT).href)) as ResolverModule;
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'omc-skill-router-hud-handoff-'));
+    try {
+      mkdirSync(join(pluginRoot, 'skills'), { recursive: true });
+      for (const name of ['skill-router', 'hud']) {
+        cpSync(join(SKILLS_DIR, name), join(pluginRoot, 'skills', name), { recursive: true });
+      }
+      expect(compactPluginSkillPayload(pluginRoot).errors).toEqual([]);
+      const resolved = resolver.resolveOnDemandSkill('hud', join(pluginRoot, 'skills', 'skill-router'));
+      expect(resolved).toBe(join(pluginRoot, 'skill-bodies', 'hud', 'SKILL.md'));
+      expect(readFileSync(resolved, 'utf8')).toBe(readFileSync(join(SKILLS_DIR, 'hud', 'SKILL.md'), 'utf8'));
+    } finally {
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
+  });
+
   it('does not invoke an adaptive skill through the Skill tool in shipped prompts', () => {
     const promptFiles = [
       ...['skills', 'agents', 'hooks', 'templates', 'commands'].flatMap((dir) => textFilesUnder(join(REPO_ROOT, dir))),
@@ -187,5 +207,122 @@ describe('skill-router on-demand catalog', () => {
     const rejected = spawnSync(process.execPath, [ROUTER_SCRIPT, 'launch'], { encoding: 'utf8' });
     expect(rejected.status).toBe(1);
     expect(rejected.stderr).toContain('Unknown on-demand skill');
+  });
+});
+
+describe('skill-router lexical selection', () => {
+  // A deterministic lexical proxy for ordinary user requests. This is not a live
+  // model test; it checks that catalog wording carries the terms a user uses.
+  const STOP_WORDS = new Set([
+    'a', 'an', 'the', 'and', 'or', 'for', 'to', 'of', 'in', 'on', 'at', 'with', 'from', 'by', 'as',
+    'is', 'are', 'was', 'were', 'be', 'been', 'being', 'it', 'its', 'this', 'that', 'these', 'those',
+    'my', 'your', 'our', 'their', 'me', 'you', 'we', 'they', 'i', 'do', 'does', 'did', 'can', 'could',
+    'should', 'would', 'will', 'what', 'which', 'who', 'when', 'where', 'why', 'not', 'no', 'if', 'then',
+    'than', 'so', 'but', 'about', 'into', 'over', 'after', 'before', 'up', 'out', 'off', 'also', 'just',
+    'some', 'any', 'all', 'more', 'most', 'very', 'use', 'using', 'need', 'want', 'help', 'get', 'have',
+    'has', 'had',
+  ]);
+
+  function normalize(token: string): string {
+    if (token.length > 4 && token.endsWith('ies')) return `${token.slice(0, -3)}y`;
+    if (token.length > 3 && token.endsWith('s') && !token.endsWith('ss')) return token.slice(0, -1);
+    if (token.length > 5 && token.endsWith('ing')) return token.slice(0, -3);
+    return token;
+  }
+
+  function tokenSet(text: string): Set<string> {
+    return new Set(
+      text
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .split(/\s+/)
+        .filter((token) => token.length >= 2 && !STOP_WORDS.has(token))
+        .map(normalize),
+    );
+  }
+
+  const catalog = readFileSync(join(ROUTER_DIR, 'catalog.md'), 'utf8');
+  const entries = [...catalog.matchAll(/^- `([a-z][a-z0-9-]+)` — (.+)$/gm)].map((match) => ({
+    name: match[1],
+    description: match[2],
+  }));
+  const docs = entries.map((entry) => ({
+    name: entry.name,
+    nameTokens: tokenSet(entry.name.replace(/-/g, ' ')),
+    descriptionTokens: tokenSet(entry.description),
+  }));
+  const documentFrequency = new Map<string, number>();
+  for (const doc of docs) {
+    for (const token of new Set([...doc.nameTokens, ...doc.descriptionTokens])) {
+      documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
+    }
+  }
+  const idf = (token: string) => Math.log((docs.length + 1) / ((documentFrequency.get(token) ?? 0) + 1)) + 1;
+
+  function pick(prompt: string): string {
+    const promptTokens = tokenSet(prompt);
+    let best = { name: '', score: -1 };
+    for (const doc of docs) {
+      let score = 0;
+      for (const token of promptTokens) {
+        if (doc.nameTokens.has(token)) score += idf(token) * 2;
+        if (doc.descriptionTokens.has(token)) score += idf(token);
+      }
+      if (score > best.score || (score === best.score && doc.name < best.name)) best = { name: doc.name, score };
+    }
+    return best.name;
+  }
+
+  const paraphrasePrompts: Array<[string, string]> = [
+    ['recall', 'I lost my place after a crash, help me figure out where I left off'],
+    ['bro', 'explain that last technical paragraph in plain English'],
+    ['stacked-delivery', 'split this feature into a chain of dependent pull requests'],
+    ['mem-search', 'did we decide something about this earlier in a previous conversation?'],
+    ['technical-writing', 'help me write a clear README for this package'],
+    ['benchmark-checklist', 'before I trust this benchmark number, what should I check?'],
+    ['how', 'walk me through how the authentication flow works'],
+    ['principles', 'what engineering principles should guide this design?'],
+    ['diagram', 'draw a mermaid chart of the request flow'],
+    ['ask', 'get a second opinion from another AI model'],
+    ['fix-ci', 'GitHub checks are red, fix the failing tests'],
+    ['get-pr-comments', 'address the reviewer comments on my pull request'],
+    ['trace', 'hunt down where this bug is coming from'],
+    ['hud', 'change my status bar layout'],
+    ['fix-merge-conflicts', 'resolve the conflict on my branch'],
+  ];
+
+  const heldOutPrompts: Array<[string, string]> = [
+    ['recall', 'resume where I stopped before the session broke and tell me what to do next'],
+    ['bro', 'put that dense explanation into simple words without dropping details'],
+    ['stacked-delivery', 'break this into sequential pull requests that depend on each other'],
+    ['mem-search', 'find the command we ran in an earlier chat on this repo'],
+    ['technical-writing', 'draft an RFC and commit message for this change'],
+    ['benchmark-checklist', 'what must I check before reporting this performance measurement?'],
+    ['how', 'help me understand how this module is implemented before I edit it'],
+    ['principles', 'give me design guidelines for writing this delegation brief'],
+    ['diagram', 'show the control flow as a tree or diff'],
+    ['ask', 'consult Codex and Gemini for their answers'],
+    ['fix-ci', 'the PR check is failing, read the logs and make it green'],
+    ['get-pr-comments', 'fetch and triage the review threads before I reply'],
+    ['trace', 'test competing hypotheses for the root cause of this failure'],
+    ['hud', 'configure the statusline presets and display elements'],
+    ['fix-merge-conflicts', 'resolve the merge conflict keeping both changes'],
+    ['accounts', 'rank or select among provider accounts'],
+    ['sdd', 'run a spec-driven development workflow with interview and plan'],
+    ['ketchup', 'catch me up on what happened since I last spoke'],
+    ['reframe', 'give me the expert name for what I am building'],
+    ['task-list', 'show and edit my task list'],
+  ];
+
+  it('selects the expected entry for the paraphrase prompts', () => {
+    for (const [expected, prompt] of paraphrasePrompts) {
+      expect(pick(prompt), prompt).toBe(expected);
+    }
+  });
+
+  it('selects the expected entry for fresh held-out paraphrases', () => {
+    for (const [expected, prompt] of heldOutPrompts) {
+      expect(pick(prompt), prompt).toBe(expected);
+    }
   });
 });
