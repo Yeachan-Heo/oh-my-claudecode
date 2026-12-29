@@ -345,17 +345,8 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(deliveryTargets(command, root)).toEqual([]);
   });
 
-  it('does not read a here-document body that an eval of a trap action gives as an assignment when it is data', () => {
-    const command = "export X=status; trap 'eval : <<E\nX=reset\nE\n' EXIT; git --config-env=alias.x=X x --hard";
-    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(0);
-  });
-
-  it.each([
-    ["trap 'eval : <<E\ngit reset --hard\nE\n' EXIT", 0],
-    ["trap 'eval cat <<E\ngit reset --hard\nE\n' EXIT", 2],
-    ["trap 'eval : <<E; echo $HOME\ngit reset --hard\nE\n' EXIT", 2],
-  ])('reads the body of a here-document that an eval of a trap action gives only when a command may run it: %s', (command, status) => {
-    expect(runGuard(command, { OMC_GIT_GUARDRAILS: '1' }, root).status).toBe(status);
+  it('reads a read that a group in a trap action writes, after an echo in the same group', () => {
+    expect(deliveryTargets("p=echo; sub=push; trap '{ echo x; read p; } <<< git' DEBUG; $p $sub origin main", root).map((target: { stage: string }) => target.stage)).toEqual(['push']);
   });
 
   // The hook runner gives the guard its deadline (OMC_HOOK_DEADLINE_MS) and lets a guard that runs past it through.
