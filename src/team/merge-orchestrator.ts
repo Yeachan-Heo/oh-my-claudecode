@@ -448,8 +448,38 @@ function leaderTracksPath(cwd: string, path: string): boolean {
   });
 }
 
+/** A path inside the checkout, relative to its root, with symlinks and `..` left for the checkout that opens it. */
+function unresolvedCheckoutPath(cwd: string, path: string): string | undefined {
+  const toSlashes = (value: string): string => process.platform === 'win32' ? value.replace(/\\/g, '/') : value;
+  let name = toSlashes(path);
+  if (isAbsolute(path)) {
+    const root = [resolve(cwd), safeRealpath(cwd)].map(value => `${toSlashes(value)}/`).find(value => name.startsWith(value));
+    if (root === undefined) return undefined;
+    name = name.slice(root.length);
+  }
+  return name.split('/').filter(part => part && part !== '.').join('/') || undefined;
+}
+
+/** True when the path exists in a checkout of `tree`, following the symlinks of that tree and not those on disk. */
+function treeResolvesPath(cwd: string, tree: string | undefined, path: string | undefined): boolean {
+  if (!tree || !path || path.includes('\n')) return false;
+  try {
+    const object = execFileSync('git', ['cat-file', '--batch-check', '--follow-symlinks'], {
+      cwd,
+      input: `${tree}:${path}\n`,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    });
+    return /^[0-9a-f]+ (?:blob|tree) \d+$/m.test(object);
+  } catch {
+    return false; // Git refuses a path that leaves the repository.
+  }
+}
+
 function treeTracksPath(cwd: string, tree: string | undefined, path: string): boolean {
   if (!tree) return false;
+  if (treeResolvesPath(cwd, tree, unresolvedCheckoutPath(cwd, path))) return true;
   return cleanCheckoutPath(cwd, path).tracked.some((name) => {
     try {
       gitOutput(cwd, 'cat-file', '-e', `${tree}:${name}`);
@@ -830,6 +860,9 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
   if (kind === 'hooks-path' || kind === 'tree-path') {
     const privatePath = absoluteLeaderPrivatePath(cwd, path);
     if (privatePath !== undefined) return `${optional}${privatePath}`;
+    // The merge can retarget a versioned symlink, so a path that needs no untracked directory is left for the candidate.
+    const unresolved = unresolvedCheckoutPath(cwd, path);
+    if ([incomingTree, 'HEAD'].some(tree => treeResolvesPath(cwd, tree, unresolved))) return `${optional}${unresolved}`;
     const resolved = cleanCheckoutPath(cwd, path);
     const tracked = leaderTracksPath(cwd, path) || treeTracksPath(cwd, incomingTree, path);
     if (tracked) return `${optional}${resolved.tracked[0]}`;

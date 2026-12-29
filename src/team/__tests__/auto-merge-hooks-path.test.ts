@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 
@@ -257,4 +257,44 @@ describe('auto-merge leader hooksPath', () => {
       expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
     },
   );
+
+  it.skipIf(process.platform === 'win32').each([
+    ['as written', () => 'link/../.hooks'],
+    ['with a leading dot', () => './link/../.hooks'],
+    ['as an absolute path', () => `${config.repoRoot}/link/../.hooks`],
+  ])('runs the hook behind a symlink that the worker retargets, configured %s', async (_label, hooksPath) => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    for (const [root, exitCode] of [[repoRoot, 0], [worker.worktreePath, 1]] as const) {
+      const side = exitCode ? 'new' : 'old';
+      mkdirSync(join(root, side, 'sub'), { recursive: true });
+      mkdirSync(join(root, side, '.hooks'), { recursive: true });
+      writeFileSync(join(root, side, 'sub', 'keep.txt'), 'keep\n');
+      writeFileSync(join(root, side, '.hooks', 'pre-merge-commit'), [
+        '#!/bin/sh',
+        `echo ${side} >> ${JSON.stringify(join(repoRoot, '..', 'retargeted-hook.log'))}`,
+        `exit ${exitCode}`,
+        '',
+      ].join('\n'), { mode: 0o755 });
+      if (exitCode) {
+        git(root, 'merge', '--ff-only', leaderBranch);
+        rmSync(join(root, 'link'));
+      }
+      symlinkSync(`${side}/sub`, join(root, 'link'));
+      git(root, 'add', '--', side, 'link');
+      git(root, 'commit', '-m', `${side} hooks`);
+    }
+    git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', hooksPath());
+    const sha = fixture.getBranchSha(worker.branch);
+    const base = fixture.getBranchSha(leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name, base);
+
+    await handle.pollOnce();
+
+    expect(readFileSync(join(repoRoot, '..', 'retargeted-hook.log'), 'utf8')).toBe('new\n');
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+  });
 });
