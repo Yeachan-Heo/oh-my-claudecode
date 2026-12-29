@@ -95,7 +95,7 @@ export interface BundlePlan {
 const SESSION_OLD_NOTE = 'This session still holds an earlier value; start a new session. If your shell sets it, change it there.';
 const SECOND_SOURCE_OFF_NOTE = 'Reset would leave it on through another place, so it is set off.';
 const READER_DEPENDS_OFF_NOTE = 'OMC_NOTIFY is not set, so the config file may still send notices; this sets it off.';
-const STRICT_RERUN_NOTE = 'Once security is saved off, run this command again to turn this switch off.';
+const STRICT_RERUN_NOTE = 'Saving security off lifts this limit unless a config file keeps it on; run this command again to see what is left.';
 const CUSTOM_TEXT = 'holds a value the panel does not know';
 const ON_BY_DEFAULT = 'on by default';
 const NOT_REMEMBERED = 'does not remember that you turned it off';
@@ -886,8 +886,8 @@ function planOff(model: PanelModel, catalog: Catalog, b: BundleEntry, options: P
       continue;
     }
     if (view.held !== undefined) {
-      // With `also` naming security, the write turns strict off, but only once it is saved: the limit is then set by running the command again.
-      const again = view.forcedByStrict === true && also.has('security') ? ` ${STRICT_RERUN_NOTE}` : '';
+      // With `also` naming security, the write turns off strict that settings.json sets: only a limit a config file keeps on is then left.
+      const again = view.forcedByStrict === true && view.source === 'settings' && also.has('security') ? ` ${STRICT_RERUN_NOTE}` : '';
       byHand.push({ id: m.feature, title: view.title, howTo: `${view.held}${again}` });
       continue;
     }

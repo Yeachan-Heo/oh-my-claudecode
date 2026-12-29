@@ -1092,7 +1092,7 @@ describe('a limit that OMC_SECURITY=strict forces, when the same plan turns secu
   it('with --also security: the limit is still left by hand, and the sentence says to run the command again once security is saved', () => {
     const plan = planBundle(loadPanelWith(depsWith({}, { OMC_SECURITY: 'strict' })), cat, 'guard', 'off', { also: ['security'] });
     expect(plan.byHand).toContainEqual(
-      expect.objectContaining({ id: 'security-disable-auto-update', howTo: `${HELD} Once security is saved off, run this command again to turn this switch off.` }),
+      expect.objectContaining({ id: 'security-disable-auto-update', howTo: `${HELD} Saving security off lifts this limit unless a config file keeps it on; run this command again to see what is left.` }),
     );
   });
 });
