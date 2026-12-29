@@ -220,6 +220,14 @@ describe('git guardrails: a PowerShell reading that runs past its time limit end
     expect(() => powershellDelivery(`git push origin ${'a'.repeat(50_000)}`, '/cwd', throwsOnFifthCall())).toThrow(RangeError);
     expect(() => powershellDelivery(`git push origin '${'a'.repeat(50_000)}'`, '/cwd', throwsOnFifthCall())).toThrow(RangeError);
   });
+
+  it('checks the deadline while the sieve scans many git words', () => {
+    const throwOnFirstCall = () => {
+      throw new RangeError('reading it takes too long');
+    };
+    const command = 'git status; '.repeat(50);
+    expect(() => powershellDelivery(command, '/cwd', throwOnFirstCall)).toThrow(RangeError);
+  });
 });
 
 describe('git guardrails: an empty quoted argument is read as the legacy binding reads it', () => {
