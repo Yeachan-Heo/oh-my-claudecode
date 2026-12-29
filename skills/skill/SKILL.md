@@ -4,6 +4,7 @@ description: Manage local skills - list, add, remove, search, edit, setup wizard
 argument-hint: "<command> [args]"
 level: 2
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Skill Management CLI
@@ -471,7 +472,7 @@ Analyze the current conversation context to identify potential skill-worthy patt
 - Codebase-specific workarounds discovered
 - Error patterns that took time to resolve
 
-Report findings and ask if user wants to extract any as skills (invoke `/skillify`).
+Report findings and ask if user wants to extract any as skills (load `skillify` through `skill-router`, or point the user to `/oh-my-claudecode:skillify`).
 
 **Option 4: Import Skill**
 
@@ -722,7 +723,7 @@ How to work with this integration correctly:
 When invoked with an argument, skip the interactive wizard:
 
 - `/oh-my-claudecode:skill list` - Show detailed skill inventory
-- `/oh-my-claudecode:skill add` - Start skill creation (invoke skillify)
+- `/oh-my-claudecode:skill add` - Start skill creation (load `skillify` through `skill-router`, or point the user to `/oh-my-claudecode:skillify`)
 - `/oh-my-claudecode:skill scan` - Scan both skill directories
 
 ### Interactive Mode
@@ -822,7 +823,7 @@ What would you like to do?
 ## Tips for Users
 
 - Run `/oh-my-claudecode:skill list` periodically to review your skill library
-- After solving a tricky bug, immediately run skillify to capture it
+- After solving a tricky bug, immediately load `skillify` through `skill-router` to capture it
 - Use project-level skills for codebase-specific knowledge
 - Use user-level skills for general patterns that apply everywhere
 - Review and refine triggers over time to improve matching accuracy

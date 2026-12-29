@@ -15,6 +15,7 @@ triggers:
   - "slack webhook"
 level: 2
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Configure Notifications

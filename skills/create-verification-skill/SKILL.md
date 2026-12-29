@@ -11,6 +11,7 @@ metadata:
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Create a verification skill
@@ -94,4 +95,4 @@ Use the ledger's locked writer. Import `appendLedgerEntry` and `defaultLedgerPat
 
 Record `live-ui-verified` only for an exercised real UI, `unit-test-verified` for an executed test suite, and `type-check-only` for build, lint, or typecheck alone. Describe a live CLI or API journey precisely rather than calling it a UI run. Use `verifier-failed` for a failed verification and `verifier-blocked` for an unmet prerequisite. Nothing runnable earns no positive row. Never claim a check ran when it did not.
 
-Hand future command, feature, or driver drift to `maintain-verification-skill`. State the canonical verification path, what ran, what remains uncovered, and where the retained proof lives.
+Load `maintain-verification-skill` through `skill-router` and hand future command, feature, or driver drift to it. State the canonical verification path, what ran, what remains uncovered, and where the retained proof lives.

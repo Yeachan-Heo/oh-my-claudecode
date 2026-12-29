@@ -147,7 +147,7 @@ describe('MINGW64 escape safety: no "!" in node -e inline scripts (issue #729)',
         join(REPO_ROOT, 'skills', 'omc-setup', 'phases', '02-configure.md'),
         'utf-8'
       );
-      expect(content).toContain('Use the Skill tool to invoke: `hud` with args: `setup`');
+      expect(content).toContain('Use the `skill-router` skill with args: `--load hud -- setup`');
       expect(content).toContain('Configure `statusLine` in `~/.claude/settings.json`');
       expect(content).not.toContain('Read `~/.claude/settings.json`, then update/add the `statusLine` field.');
       expect(content).not.toContain('"statusLine": {');

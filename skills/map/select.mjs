@@ -124,7 +124,24 @@ function select({ invocation, intent = 'help', owner }) {
   const skillName = frontmatter('name');
   if (!/^[a-z0-9][a-z0-9-]*$/.test(skillName ?? '')) throw new Error('Missing registered skill name');
   const manual = frontmatter('disable-model-invocation')?.toLowerCase() === 'true';
-  const dispatch = intent === 'work' && !manual ? { skill: standalone ? skillName : `oh-my-claudecode:${skillName}`, args } : null;
+  const onDemand = frontmatter('omc-on-demand')?.toLowerCase() === 'true';
+  let dispatch = null;
+  if (intent === 'work') {
+    if (!manual) dispatch = { skill: standalone ? skillName : `oh-my-claudecode:${skillName}`, args };
+    else if (onDemand) {
+      const routerDir = standalone
+        ? ['omc-skill-router', 'skill-router'].find(name =>
+          existsSync(new URL(`../${name}/${STANDALONE_MARKER}`, import.meta.url)))
+        : 'skill-router';
+      if (!routerDir) throw new Error('Missing on-demand skill router');
+      const router = readFrontmatter(readFileSync(new URL(`../${routerDir}/SKILL.md`, import.meta.url), 'utf8'));
+      if (router('disable-model-invocation')?.toLowerCase() === 'true') throw new Error('On-demand skill router is manual-only');
+      dispatch = {
+        skill: standalone ? 'skill-router' : 'oh-my-claudecode:skill-router',
+        args: `--load ${skillName} -- ${args}`,
+      };
+    }
+  }
   return { id, owner: recipe.owner, resource: recipe.resource, dispatch };
 }
 

@@ -3,6 +3,7 @@ name: diagram
 description: "Show control flow as tree, Mermaid diagram, or diff. Skip it when prose already answers the question"
 level: 2
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 **Diagrams are load-bearing, not decoration.** Reach for one only when prose forces the reader to hold a whole shape in their head at once — then pick the smallest view that lets them see the shape instead of reconstructing it from sentences. Everything here renders in the conversation as text blocks or Mermaid; at most one artifact file is ever written.

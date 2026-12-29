@@ -6,6 +6,7 @@ role: config-writer  # DOCUMENTATION ONLY - This skill writes to ~/.claude/ path
 scope: ~/.claude/**  # DOCUMENTATION ONLY - Allowed write scope
 level: 2
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # HUD Skill

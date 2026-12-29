@@ -5,6 +5,7 @@ argument-hint: "<descriptor.json | describe the pipeline> [--runs-root <dir>]"
 aliases: []
 level: 4
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Graph Skill

@@ -5,6 +5,7 @@ argument-hint: "<observation to trace>"
 agent: tracer
 level: 2
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Trace Skill

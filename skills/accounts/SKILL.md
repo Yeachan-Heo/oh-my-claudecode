@@ -4,6 +4,7 @@ description: Provider account pool
 argument-hint: "[list | status | pin <id> [--strict] | auto | reset <id> | next]"
 level: 2
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Accounts Skill

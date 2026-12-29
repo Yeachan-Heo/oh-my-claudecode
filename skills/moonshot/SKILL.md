@@ -11,12 +11,12 @@ disable-model-invocation: true
 
 # Moonshot
 
-Run this only when the user explicitly asks for a large jump in one of four modes. Do not start it for an ordinary fix, for a single metric climbed over many rounds (use `hillclimb`), or for a known regression with a known cause (use `debug`).
+Run this only when the user explicitly asks for a large jump in one of four modes. Do not start it for an ordinary fix, for a single metric climbed over many rounds (load `hillclimb` through `skill-router`), or for a known regression with a known cause (use `debug`).
 
 ## Rules
 
 - Plan before the first cut: state the claim, the threshold that decides success, the files in scope, and the check for each claim.
-- Name the physical limit as a number: bytes per second, cores, or the Amdahl bound from `benchmark-checklist`. Label every number as measured or estimated. Report only measured numbers as results.
+- Name the physical limit as a number: bytes per second, cores, or the Amdahl bound from `benchmark-checklist` (load it through `skill-router`). Label every number as measured or estimated. Report only measured numbers as results.
 - Cut in small steps. Run the check after each step and revert only the step that failed.
 - A counterexample is evidence, not permission to fix. A fix needs its own plan.
 - Give a narrow slice to `executor` or `architect`. Do not hand the whole goal to one agent.
@@ -36,7 +36,7 @@ Write four sections:
 
 1. Claim and threshold: the goal, the number that decides success, and the physical limit.
 2. Plan: the options or cuts in order, with the expected effect of each.
-3. Evidence: each measured or checked result, with the command or test that produced it. Timings follow `benchmark-checklist`; profiles follow `perf-diagnosis`.
+3. Evidence: each measured or checked result, with the command or test that produced it. Timings follow `benchmark-checklist` loaded through `skill-router`; profiles follow `perf-diagnosis`.
 4. Status: each claim labeled `Proved`, `Falsified`, or `Unverified`, with its proof. Keep failed and untested rows.
 
 Do not report a speedup that came from an estimate.

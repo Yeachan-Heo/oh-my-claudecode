@@ -11,6 +11,7 @@ metadata:
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Recall
@@ -52,7 +53,8 @@ trust:
 - A thread with no artifact behind it is reported as "mentioned but not
   persisted", never reconstructed from vibes.
 - Human rulings encountered in the trails keep their original wording, attributed
-  to their source (the `why` skill's evidence tiers).
+  to their source (the `why` skill's evidence tiers; load `why` through
+  `skill-router`).
 <!-- omc-native-guidance:playbooks:start -->
 ## Bundled playbooks
 Catalog: `../map/playbooks/index.json` relative to this skill directory.

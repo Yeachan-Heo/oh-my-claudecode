@@ -1,6 +1,6 @@
 # Babysit
 
-> **Deprecated.** The `babysit` skill is removed in the next major release. For a red check use [fix-ci](../../fix-ci/SKILL.md), for review threads [get-pr-comments](../../get-pr-comments/SKILL.md), for conflicts [fix-merge-conflicts](../../fix-merge-conflicts/SKILL.md), and for a queued stack [stacked-delivery](../../stacked-delivery/SKILL.md).
+> **Deprecated.** The `babysit` skill is removed in the next major release. For a red check load [fix-ci](../../fix-ci/SKILL.md), for review threads [get-pr-comments](../../get-pr-comments/SKILL.md), for conflicts [fix-merge-conflicts](../../fix-merge-conflicts/SKILL.md), and for a queued stack [stacked-delivery](../../stacked-delivery/SKILL.md) through `skill-router`.
 
 Native owner: [babysit](../../babysit/SKILL.md). Selection returns a status-and-repair recipe. It does not poll, start a watcher, write a comment, or authorize a merge.
 

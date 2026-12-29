@@ -11,11 +11,12 @@ metadata:
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # TypeScript Best Practices
 
-Apply the type system discipline in [principles](../principles/SKILL.md#type-system-discipline).
+Load and apply the type system discipline in [principles](../principles/SKILL.md#type-system-discipline) through `skill-router`.
 Before writing or reviewing TypeScript, read [the concrete patterns](references/patterns.md).
 
 - **Schema-first boundaries.** External JSON, environment values, CLI arguments, and responses enter as `unknown`. Reuse the repository's runtime schema library and existing schemas before hand-writing property guards. This repository already uses Zod. Infer the type from the schema with `z.infer` or the installed library's equivalent. Do not add a schema dependency for one guard.

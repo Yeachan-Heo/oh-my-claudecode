@@ -11,6 +11,7 @@ metadata:
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Hillclimb
@@ -35,15 +36,15 @@ One accepted commit per verified win; the log is the climb's memory.
 
 1. **Fix the baseline**: the metric's definition, the exact command that
    measures it, and the current value — measured, not estimated
-   (`benchmark-checklist` discipline). The baseline command never changes
+   (`benchmark-checklist` discipline, loaded through `skill-router`). The baseline command never changes
    mid-climb; if it must, the climb restarts.
 2. **Log the target and the climb** in the task's decision trail via
-   `show-me-your-work` (`defaultDecisionTrailPath`, canonical
+   `show-me-your-work` (loaded through `skill-router`; `defaultDecisionTrailPath`, canonical
    `<OMC root>/<project scope>/state/decision-trail-{task-slug}.tsv`): one row per round.
 3. **One hypothesis per round**: what you believe will move the metric and
    why. State it before touching code.
 4. **Implement on a branch**, measure with the baseline command, and apply
-   `benchmark-checklist` before believing any number.
+   `benchmark-checklist` (loaded through `skill-router`) before believing any number.
 5. **Decide**: a verified win is committed alone (one commit per win, so any
    regression bisects to a single round); a loss or wash is reverted and
    logged with what was learned. Neither counts as failure — both are data.
@@ -57,8 +58,8 @@ One accepted commit per verified win; the log is the climb's memory.
 - Never move the baseline, relax the check, or cherry-pick the favorable
   run — a climb that cheats its measurement is worse than no climb.
 - Every decision row names its measurement evidence; every claim is
-  labeled measured, inferred, or guess (`principles` skill, Explain the
-  number).
+  labeled measured, inferred, or guess (`principles` skill via `skill-router`,
+  Explain the number).
 - The final reply reports: rounds run, wins kept, the measured delta from
   the original baseline, and what was tried and rejected.
 

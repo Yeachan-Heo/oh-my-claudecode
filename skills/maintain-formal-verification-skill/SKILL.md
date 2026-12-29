@@ -11,6 +11,7 @@ metadata:
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Maintain a formal verification skill
@@ -32,7 +33,7 @@ Edit only the verification skill, models, owned drivers, and property files. Do 
 
 ## 1. Find the existing checks and bindings
 
-Use native project discovery or the target named by the user. Find checks by their behavior, not only a `verify-formal-*` filename. Keep the resolved canonical project directory. If no check exists, point to `create-formal-verification-skill` rather than inventing a target.
+Use native project discovery or the target named by the user. Find checks by their behavior, not only a `verify-formal-*` filename. Keep the resolved canonical project directory. If no check exists, load and point to `create-formal-verification-skill` through `skill-router` rather than inventing a target.
 
 For each check, collect the promise, covered files and functions, source bindings, state writers, assumptions, bounds, tool version, run command, replay instructions, evidence location, and synchronization commit. When no synchronization commit was recorded, use the last commit that changed its verification files and state that fallback. Include current worktree changes in the review and identify their diff separately from the commit.
 
@@ -78,7 +79,7 @@ Run the updated verification and retain its output.
 - On a pass, make an intentional promise-breaking change in the actual covered code in an isolated scratch copy. Follow the updated skill unchanged and confirm that it detects the break. For model-based verification, this includes the code-to-abstraction synchronization check. Changing only a hand model is insufficient. If detection fails, the verification is not proven current. Restore only the owned scratch change and confirm the original result returns.
 - On a failure, replay the counterexample against real code step by step. An impossible step is a modeling error. Correct that mapping and explain it. A trace whose steps all occur in the implementation is a product bug. Report the introducing commit when identifiable, the steps in the code's terms, and the user harm. Retain any cheap actual-code reproduction without modifying the product tree.
 
-After the safe prerequisite checks above, invoke the canonical [`statechart`](../statechart/SKILL.md) skill for every TLA+ result. Refer to `statechart` by name in the maintained skill. Follow its installed instructions within that boundary rather than copying machine-specific commands, options, or script paths.
+After the safe prerequisite checks above, invoke the canonical [`statechart`](../statechart/SKILL.md) skill through `skill-router` for every TLA+ result. Refer to `statechart` by name in the maintained skill. Follow its installed instructions within that boundary rather than copying machine-specific commands, options, or script paths.
 
 When no suitable verifier supports the implementation language, generated-input checks must call the actual code. Report their seed, sampled cases, and limits as testing, not proof. They never become `formally-verified` by changing the label.
 

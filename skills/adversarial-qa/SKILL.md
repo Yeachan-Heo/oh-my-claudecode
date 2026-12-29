@@ -15,7 +15,7 @@ Run a hostile, dynamic end-to-end pass over runnable behavior. Generate scenario
 
 Choose the right lane:
 - `/oh-my-claudecode:verify` - evidence that the requested behavior works.
-- `interrogate` - read-only adversarial review of a design or diff, no fixes.
+- load `interrogate` through `skill-router` - read-only adversarial review of a design or diff, no fixes.
 - `adversarial-qa` - scenarios that actively break runnable behavior, then repair.
 
 ## Inputs

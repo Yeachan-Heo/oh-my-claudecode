@@ -3,6 +3,7 @@ name: visual-verdict
 description: Structured visual QA verdict for screenshot-to-reference comparisons
 level: 2
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 <Purpose>

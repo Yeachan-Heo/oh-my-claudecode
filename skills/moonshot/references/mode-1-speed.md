@@ -2,7 +2,7 @@
 
 Goal: a 10x to 100x gain on one named operation, with the claim written before any run.
 
-1. Measure the baseline first. Set the claim, the threshold, and the workload, then follow `benchmark-checklist`: run the original and the changed code alternately (A, B, A, B), at least five runs each, and report the median and the range.
+1. Measure the baseline first. Set the claim, the threshold, and the workload, then load and follow `benchmark-checklist` through `skill-router`: run the original and the changed code alternately (A, B, A, B), at least five runs each, and report the median and the range.
 2. Find the hotspot with `perf-diagnosis`: plan the capture, run the target yourself, and read the profile back. Keep self time and inclusive time apart.
 3. Apply the elimination lens. Before tuning local code, ask which structural assumption must change to remove a whole class of cost, or which layer can be deleted outright. Typical answers: a full scan where a provably sound prefilter would do; repeated subprocess or IPC round-trips; redundant decoding or allocation; a missing index or batching.
 4. Write two to four structural options. For each, give the expected gain and the fraction of total time it can touch. Amdahl's bound caps the result at 1 / (1 - f), so an option that touches 10% of the time cannot yield a 10x gain.

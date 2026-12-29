@@ -3,6 +3,7 @@ name: undo
 description: Show agent changes since a checkpoint; restore chosen files, or the whole tree after confirmation
 argument-hint: "[<checkpoint-id>] [--path <file>...]"
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Undo

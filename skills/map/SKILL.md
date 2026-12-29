@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 # Map
 
-You know something needs doing; you do not know which skill owns it. Find the job below. For a help question, read the relevant skill and return a grounded suggested prompt and source pointer. This help turn ends there. An explicit request to do the work may route to a model-invocable skill; manual-only routes give the user its slash command. Each routed skill owns its procedure.
+You know something needs doing; you do not know which skill owns it. Find the job below. For a help question, read the relevant skill and return a grounded suggested prompt and source pointer. This help turn ends there. An explicit request to do the work may route to a model-invocable skill or, for an on-demand skill in `skill-router`'s catalog, through `skill-router`; deliberately manual-only routes give the user its slash command. Each routed skill owns its procedure.
 
 ## Explicit bundled recipes
 
@@ -15,7 +15,7 @@ For a turn mentioning `--playbook`, resolve and run the bundled helper from this
 
 For `--playbook <id>`, read [the bundled catalog](playbooks/index.json), then the selected recipe under `playbooks/`. The catalog owns the allowed IDs and native owners. Match exactly one ID and forward it with the task to that owner. Reject unknown, repeated, missing, or owner-incompatible selections; treat quoted examples, escaped flags, and text after an unquoted `--` as task data. A recipe is additional instructions, not proof that work ran or permission to start a mode, publish, merge, delete, install, or spend an evaluation budget.
 
-Read the selected recipe before following it. Report its named unavailable-host requirements rather than substituting a fake implementation. The map can explain a recipe without invoking its owner. Explicit execution still follows the owner's approval and permission boundaries.
+Read the selected recipe before following it. When a recipe names an on-demand skill (one in `skill-router`'s catalog), load it through `skill-router` rather than calling the Skill tool directly. Report its named unavailable-host requirements rather than substituting a fake implementation. The map can explain a recipe without invoking its owner. Explicit execution still follows the owner's approval and permission boundaries.
 
 ## The delivery loop
 
@@ -131,11 +131,11 @@ For one open PR. Explicit steps only: no polling, no watcher, no merge, no rebas
    ```
    A source checkout runs `node --import tsx` on `src/features/watch-pr/capture-cli.ts` and `cli.ts` with the same arguments. If capture exits nonzero, stop: report the reason and detail fields from `$obs`; do not run status. Status exit codes: 0 clear, 2 conflicts, 3 unresolved threads, 4 CI blockers, 5 waiting, 6 other gates, 7 query failure, 1 invalid input. A nonzero exit is not readiness.
 2. Check that the checkout sits on the observed head. Then take the first step that matches, in this order. Snapshots are the PR rows in `$obs`.
-   - Conflict (exit 2, or mergeable CONFLICTING): `fix-merge-conflicts`, merge commit only.
+   - Conflict (exit 2, or mergeable CONFLICTING): load `fix-merge-conflicts` through `skill-router`, merge commit only.
    - BEHIND (a snapshot with `mergeStateStatus` BEHIND, even when status exits 3): merge the base branch into the own branch with a merge commit. A conflict in that merge is a conflict step. Status reports BEHIND only after threads, so read the snapshot.
-   - Threads not yet fixed in this run (exit 3): `get-pr-comments` triages, then `execute` makes the fix. Replies and resolutions need the owner's consent.
-   - CI (exit 4, or a snapshot check in fail or `cancel`): `fix-ci`.
-3. After each fix, commit what the fix left uncommitted and `git push` the PR's own branch; never `--force`. A refused push: stop and report. Under `OMC_FLEET=1`, record each conflict or thread lane that ran: `omc fleet record --repo HOST/OWNER/REPO --pr N --round K --verdict progress|blocked|failed`, K as `fix-ci` defines it. CI lanes are recorded by `fix-ci`. Then read the gates again; never act on an earlier observation.
+   - Threads not yet fixed in this run (exit 3): load `get-pr-comments` through `skill-router` to triage, then `execute` makes the fix. Replies and resolutions need the owner's consent.
+   - CI (exit 4, or a snapshot check in fail or `cancel`): load `fix-ci` through `skill-router`.
+3. After each fix, commit what the fix left uncommitted and `git push` the PR's own branch; never `--force`. A refused push: stop and report. Under `OMC_FLEET=1`, record each conflict or thread lane that ran: `omc fleet record --repo HOST/OWNER/REPO --pr N --round K --verdict progress|blocked|failed`, K as `fix-ci` (loaded through `skill-router`) defines it. CI lanes are recorded by `fix-ci`. Then read the gates again; never act on an earlier observation.
 4. A thread this run fixed and pushed, still open only for its close, goes into the report and does not hold CI. Then read CI from the snapshot: pending or unavailable checks wait; a failed check is a CI step.
 5. Stop and report the head, verdict, and blockers when:
    - clear: merge-ready; the human decides the merge;

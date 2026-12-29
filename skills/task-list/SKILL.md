@@ -2,6 +2,7 @@
 name: task-list
 description: "Show, edit, export or import the task list."
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Task list

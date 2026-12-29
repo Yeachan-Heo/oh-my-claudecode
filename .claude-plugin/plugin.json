@@ -179,6 +179,7 @@
     "./skills/show-me-your-work/",
     "./skills/skill/",
     "./skills/skillify/",
+    "./skills/skill-router/",
     "./skills/stacked-delivery/",
     "./skills/standup/",
     "./skills/statechart/",

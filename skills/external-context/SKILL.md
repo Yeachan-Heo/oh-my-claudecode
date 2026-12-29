@@ -4,6 +4,7 @@ description: Invoke parallel document-specialist agents for external web searche
 argument-hint: <search query or topic>
 level: 4
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # External Context Skill

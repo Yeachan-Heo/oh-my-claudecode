@@ -1058,9 +1058,14 @@ describe('pre-tool-use packaged artifacts', () => {
           const visibleHook = visible.hookSpecificOutput as Record<string, unknown>;
           expect(visible.continue).toBe(true);
           expect(visibleHook.permissionDecision).toBe('deny');
-          expect(String(visibleHook.permissionDecisionReason ?? '')).toContain(
-            `Skill(skill="oh-my-claudecode:${skill}")`,
-          );
+          const reason = String(visibleHook.permissionDecisionReason ?? '');
+          if (skill === 'remember') {
+            expect(reason).toContain('skill-router');
+            expect(reason).toContain('--load remember');
+            expect(reason).not.toContain('Skill(skill="oh-my-claudecode:remember")');
+          } else {
+            expect(reason).toContain(`Skill(skill="oh-my-claudecode:${skill}")`);
+          }
         }
       }
     } finally {

@@ -3,6 +3,7 @@ name: sdd
 description: "Spec-Driven Development: interview, spec, plan, test-first. `/sdd full` runs 6 phases."
 level: 3
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # SDD (lite)

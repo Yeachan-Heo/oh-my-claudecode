@@ -156,10 +156,37 @@ function canonicalizeSubagentType(subagentType: string): string {
  * mistake the failure for a typo and substitute a closest-match agent.
  * Exact match only — no fuzzy substitution.
  */
+function bundledSkillExecutionFlags(primary: string): { manual: boolean; onDemand: boolean } {
+  const directPath = join(getSkillsDir(), primary, 'SKILL.md');
+  if (!existsSync(directPath)) {
+    return { manual: false, onDemand: false };
+  }
+  try {
+    const fmMatch = readFileSync(directPath, 'utf-8').replace(/^\uFEFF/, '').match(/^---[\r\n]+([\s\S]*?)[\r\n]+---/);
+    if (!fmMatch) {
+      return { manual: false, onDemand: false };
+    }
+    const flag = (key: string): boolean => new RegExp(`^${key}:\\s*(?:true|["']true["'])\\s*(?:#.*)?$`, 'm').test(fmMatch[1]);
+    return {
+      manual: flag('disable-model-invocation'),
+      onDemand: flag('omc-on-demand'),
+    };
+  } catch {
+    return { manual: false, onDemand: false };
+  }
+}
+
 function skillInvocationHint(agentType: string, originalSubagentType?: string): string | null {
   const primary = resolveBundledSkillPrimary(agentType, originalSubagentType);
   if (!primary) {
     return null;
+  }
+  const flags = bundledSkillExecutionFlags(primary);
+  if (flags.manual) {
+    const recovery = flags.onDemand
+      ? `use the user command /oh-my-claudecode:${primary}, or load it through the skill-router skill: Skill(skill="oh-my-claudecode:skill-router") with args "--load ${primary}"`
+      : `use the user command /oh-my-claudecode:${primary}`;
+    return ` "${agentType}" is a bundled Skill, not an agent — ${recovery} instead of Task/Agent subagent_type, and do NOT substitute a similarly-named agent`;
   }
   return ` "${agentType}" is a bundled Skill, not an agent — invoke it with the Skill tool (Skill(skill="oh-my-claudecode:${primary}")) instead of Task/Agent subagent_type, and do NOT substitute a similarly-named agent`;
 }

@@ -11,6 +11,7 @@ metadata:
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Sharpen
@@ -41,8 +42,8 @@ itself should decide.
 5. **One question, if a real fork remains**: if two different tasks both
    satisfy the brief and the choice changes the work materially, ask —
    one question, with the options and what each would cost. Otherwise
-   proceed and report the interpretation you took (`principles` skill,
-   Never block on the human).
+   proceed and report the interpretation you took (`principles` skill via
+   `skill-router`, Never block on the human).
 6. **Keep experiment-settleable choices executable**: the rewritten brief
    asks the next agent to prototype any choice an experiment can settle,
    within existing scope and permissions, and to recommend an option based

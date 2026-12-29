@@ -2,6 +2,7 @@
 name: ask
 description: "Process-first advisor routing: ask Claude, Codex, Gemini, Grok, Cursor, Muse, Antigravity."
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Ask

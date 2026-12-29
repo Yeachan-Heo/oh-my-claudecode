@@ -11,6 +11,7 @@ metadata:
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Get PR Comments
@@ -62,4 +63,4 @@ Bring the review surface into one list a human (or a fix lane) can act on.
   authorizes it for that PR. The agent that acts on the finding does it; this
   skill never posts or resolves.
 - Reviewer intent is quoted verbatim when the interpretation matters
-  (`why` skill epistemics).
+  (`why` skill epistemics; load `why` through `skill-router`).

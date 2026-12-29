@@ -24,7 +24,7 @@ Put one decision to models from different labs. Each seat argues, answers the ot
 
 ## When not to use
 
-- the user needs a plan (`plan`), requirements (`deep-interview`), a name for an idea (`reframe`), or a review of finished work (`review`, `interrogate`)
+- the user needs a plan (`plan`), requirements (`deep-interview`), a name for an idea (load `reframe` through `skill-router`), or a review of finished work (`review`, or load `interrogate` through `skill-router`)
 - only one model family is available: say so, then give a pro and con from one model, labelled "one model", and stop there
 
 ## Input

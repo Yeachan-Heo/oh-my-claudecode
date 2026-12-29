@@ -2,6 +2,7 @@
 name: skillify
 description: Turn a repeatable workflow from the current session into a reusable OMC skill draft
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Skillify

@@ -11,6 +11,7 @@ metadata:
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Maintain a verification skill
@@ -25,7 +26,7 @@ Edit only the selected verification directory, including its `SKILL.md`, `featur
 
 ## 1. Locate the existing contract
 
-Use native project discovery. Respect `.claude/skills/verify/SKILL.md` before the OMC skill at `<getOmcRoot()>/skills/verify/SKILL.md`, normally `.omc/skills/verify/SKILL.md`. Follow the effective OMC state root and any per-app skills linked by the canonical entry. Keep the resolved canonical home. If the user named a verification skill, use it. If several unlinked targets remain, report the ambiguity rather than editing all of them. If none exists, point to `create-verification-skill`.
+Use native project discovery. Respect `.claude/skills/verify/SKILL.md` before the OMC skill at `<getOmcRoot()>/skills/verify/SKILL.md`, normally `.omc/skills/verify/SKILL.md`. Follow the effective OMC state root and any per-app skills linked by the canonical entry. Keep the resolved canonical home. If the user named a verification skill, use it. If several unlinked targets remain, report the ambiguity rather than editing all of them. If none exists, load and point to `create-verification-skill` through `skill-router`.
 
 Read the skill, feature index, feature files, and helper invocations. Collect every recorded command, manual check, user entry point, prerequisite, expected outcome, and evidence path. Note the last recorded revision for comparison with changed sources.
 

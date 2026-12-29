@@ -23,10 +23,10 @@ const SHIM_DESCRIPTION_BUDGET = 240;
 // Includes the registered omc- prefixes on plan and review.
 // Raising a limit: change the constant in the same PR that adds the always-on
 // text, and state the new size and the reason in that PR's description.
-const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 3150;
+const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 3320;
 const ALWAYS_ON_AGENT_DESCRIPTION_CHARS = 1528;
 const MODEL_INVOKED_SKILL_COUNT_BUDGET = 25;
-const MODEL_INVOKED_SKILL_DESCRIPTION_BUDGET_CHARS = 1900;
+const MODEL_INVOKED_SKILL_DESCRIPTION_BUDGET_CHARS = 2040;
 
 function shippedSkillNames(skillsDir: string = SKILLS_DIR): string[] {
   return readdirSync(skillsDir, { withFileTypes: true })

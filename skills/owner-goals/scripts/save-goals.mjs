@@ -116,7 +116,7 @@ function suggestedMarkdown(rules) {
   const lines = [
     '# Rules suggested by the last save',
     '',
-    'Nothing here is stored. Save each approved line with the remember skill; dismiss a rule with --dismiss-rule ID.',
+    'Nothing here is stored. Load the remember skill through skill-router and save each approved line; dismiss a rule with --dismiss-rule ID.',
     '',
   ];
   for (const rule of rules.filter((item) => item.status === 'active')) {

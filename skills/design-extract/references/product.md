@@ -12,7 +12,7 @@ Detect the stack from manifests and config files (`package.json`, `pyproject.tom
 
 ## 3. Architecture (C4)
 
-Write `20_product/c4.mmd` in Mermaid: a context diagram and a container diagram. Use the `diagram` skill for the visual choice. Every box is a directory, service or deployment unit that you saw in the tree.
+Write `20_product/c4.mmd` in Mermaid: a context diagram and a container diagram. Load and use the `diagram` skill through `skill-router` for the visual choice. Every box is a directory, service or deployment unit that you saw in the tree.
 
 ## 4. Feature inventory
 

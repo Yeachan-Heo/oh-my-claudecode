@@ -6,6 +6,7 @@ context: fork
 background: false
 allowed-tools: mcp__plugin_oh-my-claudecode_t__session_search
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Mem Search

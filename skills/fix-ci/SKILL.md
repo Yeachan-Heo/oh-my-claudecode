@@ -11,6 +11,7 @@ metadata:
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
 disable-model-invocation: true
+omc-on-demand: true
 ---
 
 # Fix CI
@@ -71,7 +72,7 @@ Recording starts no poller: the host owns observation timing.
 ## Rules
 
 - Never merge, rebase, force-push, or approve a review from this lane. A
-  conflict goes to `fix-merge-conflicts`, merge commit only (no rebase, no force-push).
+  conflict loads `fix-merge-conflicts` through `skill-router`, merge commit only (no rebase, no force-push).
 - A rerun that turns green without a change is a flake confession, not a
   fix — it gets the flaky-classification handling.
 - Never weaken an assertion or skip a test to go green; that is a real

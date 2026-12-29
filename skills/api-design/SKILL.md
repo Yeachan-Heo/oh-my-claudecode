@@ -69,4 +69,4 @@ For each endpoint or method, document:
 5. Authentication/authorization requirements.
 6. Rate limits if applicable.
 
-Types, module boundaries and state ownership are outside this checklist; use [architect](../architect/SKILL.md) and `typescript-best-practices` for them, because this source does not cover them.
+Types, module boundaries and state ownership are outside this checklist; load [architect](../architect/SKILL.md) and `typescript-best-practices` through `skill-router` for them, because this source does not cover them.
