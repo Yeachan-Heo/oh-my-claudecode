@@ -2,7 +2,12 @@ import { readdirSync, readFileSync } from 'node:fs';
 
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
 
-export function readLinuxProcStat(pid: number): { state: string; pgid: number; session: number; startTicks: number } | null {
+/** PF_EXITING in the flags of /proc/<pid>/stat: the kernel sets it before it drops the environment, and the state follows later. */
+const PROCESS_EXITING_FLAG = 0x4;
+
+export function readLinuxProcStat(
+  pid: number,
+): { state: string; pgid: number; session: number; startTicks: number; exiting: boolean } | null {
   const stat = (() => {
     try {
       return readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -23,7 +28,8 @@ export function readLinuxProcStat(pid: number): { state: string; pgid: number; s
   if (!state || !Number.isInteger(pgid) || !Number.isInteger(session) || !Number.isFinite(startTicks)) {
     throw new Error('invalid_linux_proc_stat');
   }
-  return { state, pgid, session, startTicks };
+  const exiting = state === 'Z' || state === 'X' || (Number(fields[6]) & PROCESS_EXITING_FLAG) !== 0;
+  return { state, pgid, session, startTicks, exiting };
 }
 
 export function uniquePids(pids: number[]): number[] {
@@ -140,9 +146,9 @@ function scanScaleUpDescendants(
       unknown.push({ pid, reason: `proc_stat_unreadable:${pid}` });
       continue;
     }
-    if (!stat || stat.state === 'Z' || stat.state === 'X') {
+    if (!stat || stat.exiting) {
       exited = true;
-      // A zombie cannot fork again, so its exit is settled once.
+      // An exiting process cannot fork again, so its exit is settled once.
       if (stat) unrelated.add(pid);
       continue;
     }
@@ -172,7 +178,7 @@ function scanScaleUpDescendants(
         unknown.push({ pid, reason: `proc_stat_recheck_unreadable:${pid}` });
         continue;
       }
-      if (!recheck || recheck.state === 'Z' || recheck.state === 'X' || recheck.startTicks !== stat.startTicks) {
+      if (!recheck || recheck.exiting || recheck.startTicks !== stat.startTicks) {
         exited = true;
         continue;
       }
@@ -183,7 +189,19 @@ function scanScaleUpDescendants(
       unknown.push({ pid, reason: `proc_environ_unreadable:${pid}` });
       continue;
     }
-    if (raw.split('\0').includes(expected)) alive.push(pid);
+    if (raw.split('\0').includes(expected)) {
+      alive.push(pid);
+      continue;
+    }
+    // The environment of a process that exits during the read is empty, so only a process that still runs is ruled out.
+    let current: ReturnType<typeof readLinuxProcStat>;
+    try {
+      current = readLinuxProcStat(pid);
+    } catch {
+      unknown.push({ pid, reason: `proc_stat_recheck_unreadable:${pid}` });
+      continue;
+    }
+    if (!current || current.exiting || current.startTicks !== stat.startTicks) exited = true;
     else unrelated.add(pid);
   }
   if (alive.length > 0) return { status: 'alive', pids: uniquePids(alive) };

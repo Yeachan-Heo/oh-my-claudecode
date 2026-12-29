@@ -10,6 +10,8 @@ const fault = vi.hoisted(() => ({
   statReads: 0,
   failStatAfter: 0,
   procEntries: null as string[] | null,
+  emptyEnvironPid: 0,
+  afterEmptyEnviron: '' as '' | 'gone' | 'exiting' | 'reused',
   readPaths: [] as string[],
 }));
 
@@ -33,6 +35,19 @@ vi.mock('node:fs', async (importOriginal) => {
       fault.readPaths.push(path);
       if (fault.environPid && path === `/proc/${fault.environPid}/environ`) {
         throw Object.assign(new Error('EIO: simulated environ read failure'), { code: 'EIO' });
+      }
+      if (fault.emptyEnvironPid && path === `/proc/${fault.emptyEnvironPid}/environ`) {
+        fault.statReads = 1;
+        return '';
+      }
+      if (fault.emptyEnvironPid && fault.statReads && path === `/proc/${fault.emptyEnvironPid}/stat`) {
+        if (fault.afterEmptyEnviron === 'gone') throw Object.assign(new Error('ESRCH: simulated exit'), { code: 'ESRCH' });
+        const stat = String(realReadFileSync(path, 'utf8'));
+        const close = stat.lastIndexOf(')') + 2;
+        const fields = stat.slice(close).split(' ');
+        if (fault.afterEmptyEnviron === 'exiting') fields[6] = String(Number(fields[6]) | 0x4);
+        if (fault.afterEmptyEnviron === 'reused') fields[19] = String(Number(fields[19]) + 1);
+        return stat.slice(0, close) + fields.join(' ');
       }
       if (fault.statPid && path === `/proc/${fault.statPid}/stat`) {
         fault.statReads += 1;
@@ -75,6 +90,8 @@ afterEach(() => {
   fault.statReads = 0;
   fault.failStatAfter = 0;
   fault.procEntries = null;
+  fault.emptyEnvironPid = 0;
+  fault.afterEmptyEnviron = '';
   fault.readPaths = [];
   for (const child of children.splice(0)) {
     try {
@@ -158,6 +175,34 @@ describe('scale-up descendant inspection', () => {
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux').each(['gone', 'exiting', 'reused'] as const)(
+    'scans again when a process with an empty environment turns out to be %s',
+    async (after) => {
+      const marker = `scale-up-empty-${after}-${process.pid}`;
+      const parent = spawnChild();
+      const pid = spawnChild(marker);
+      await vi.waitFor(() => {
+        expect(readFileSync(`/proc/${pid}/environ`, 'utf8')).toContain(`${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`);
+      }, { timeout: 5_000 });
+      // The process forked the marked child after the list was read and exited while its environment was read.
+      fault.procEntries = [String(parent)];
+      fault.emptyEnvironPid = parent;
+      fault.afterEmptyEnviron = after;
+
+      expect(inspectScaleUpDescendants(marker, testStartIdentity())).toEqual({ status: 'alive', pids: [pid] });
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
+    'rules out a running process with an empty environment in one scan',
+    () => {
+      const running = spawnChild();
+      fault.procEntries = [String(running)];
+      fault.emptyEnvironPid = running;
+      expect(inspectScaleUpDescendants(`scale-up-empty-${process.pid}`, testStartIdentity())).toEqual({ status: 'stopped' });
     },
   );
 
