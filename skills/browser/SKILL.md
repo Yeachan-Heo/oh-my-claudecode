@@ -48,7 +48,7 @@ Google officially supports only Chrome and Chrome for Testing. Edge, Brave, Chro
 
 ## Firefox
 
-Declare `{"browser": "firefox"}` for a profile. With the native driver it runs the Firefox installed on the machine: found on PATH, in `/Applications/Firefox.app`, in Program Files, or at `executablePath`. Logins are kept in `~/.omc/browser/<name>`.
+Declare `{"browser": "firefox"}` for a profile. With the native driver it runs the Firefox installed on the machine: found on PATH, in `/Applications/Firefox.app`, in Program Files, or at `executablePath`. Logins are kept in `~/.omc/browser/<name>`. A Firefox from Snap (the default on Ubuntu) cannot read `~/.omc`, so `run` and `doctor` refuse it: install Firefox from the Mozilla deb package or from mozilla.org, or set `"driver": "playwright"`.
 
 The first session of a profile runs on that data dir. A session that starts while another one holds it runs on a copy of the data dir, logins included, under `~/.omc/browser/<name>.sessions/<pid>`. The copy is removed when its session ends, so what a later session saves is discarded; the profile keeps what the first session saved. `mode: "attach"` and a `dialogPolicy` other than `must_respond` are refused for Firefox.
 

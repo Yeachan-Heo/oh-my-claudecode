@@ -42,6 +42,7 @@ import {
 } from '../../scripts/lib/browser-session.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
 import { relayStdio } from '../../scripts/lib/browser-relay.mjs';
+import { isSnapFirefox } from '../../scripts/lib/browser-detect.mjs';
 import { claudeInvocation, main as launcherMain, nodeProblem } from '../../scripts/browser-mcp.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -126,10 +127,21 @@ wss.on('connection', (socket) => {
       socket.send(JSON.stringify({ method: 'Page.javascriptDialogOpening', params: { type: 'confirm', message: 'x' }, sessionId: 'S1' }));
     } else if (message.method === 'Target.createTarget' || message.method === 'Target.closeTarget') {
       // FAKE_CHROME_WINDOW_FAIL=create or =close: that command is refused, as a Chrome that cannot open or close a window refuses it.
-      fs.appendFileSync(path.join(root, 'windows.log'), JSON.stringify(message) + '\n');
+      fs.appendFileSync(path.join(root, 'windows.log'), JSON.stringify(message) + '\\n');
       const refused = process.env.FAKE_CHROME_WINDOW_FAIL === (message.method === 'Target.createTarget' ? 'create' : 'close');
       if (refused) socket.send(JSON.stringify({ id: message.id, error: { code: -32000, message: 'window refused' } }));
       else socket.send(JSON.stringify({ id: message.id, result: message.method === 'Target.createTarget' ? { targetId: 'W1' } : {} }));
+    } else if (message.method === 'Runtime.evaluate') {
+      // window.open of a new page: its fragment tag is logged, and Target.getTargets then lists that page.
+      const match = /#omc-([0-9a-f]+)/.exec(String(message.params.expression));
+      if (match) fs.appendFileSync(path.join(root, 'tabs.log'), match[1] + '\\n');
+      socket.send(JSON.stringify({ id: message.id, result: { result: { type: 'object' } } }));
+    } else if (message.method === 'Target.getTargets') {
+      // The window of the session, a page of another session that must never be closed, and the pages opened by window.open.
+      const tags = fs.existsSync(path.join(root, 'tabs.log')) ? fs.readFileSync(path.join(root, 'tabs.log'), 'utf8').split('\\n').filter((tag) => tag !== '') : [];
+      const targetInfos = [{ targetId: 'W1', type: 'page', url: 'about:blank' }, { targetId: 'OTHER', type: 'page', url: 'https://other.test/' }];
+      tags.forEach((tag, index) => targetInfos.push({ targetId: 'T' + (index + 1), type: 'page', url: 'about:blank#omc-' + tag }));
+      socket.send(JSON.stringify({ id: message.id, result: { targetInfos } }));
     } else if (message.method === 'Page.handleJavaScriptDialog') {
       fs.appendFileSync(path.join(root, 'dialog-replies.log'), JSON.stringify(message) + '\\n');
     }
@@ -148,6 +160,14 @@ process.on('SIGTERM', () => process.exit(0));
 const fs = require('fs');
 const path = require('path');
 const mode = process.env.FAKE_MCP_MODE;
+// The pages of mode relay: the first is another session's page, then one per page window.open made (tabs.log of FAKE_ROOT).
+function pagesText() {
+  const lines = ['## Pages', '1: https://other.test [selected]'];
+  const file = path.join(process.env.FAKE_ROOT, 'tabs.log');
+  const tags = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\\n').filter((tag) => tag !== '') : [];
+  tags.forEach((tag, index) => lines.push((index + 2) + ': about:blank#omc-' + tag));
+  return lines.join('\\n');
+}
 if (mode) {
   fs.writeFileSync(path.join(process.env.FAKE_ROOT, 'mcp-argv.json'), JSON.stringify(process.argv.slice(2)));
   if (mode === 'exit') process.exit(1);
@@ -177,6 +197,23 @@ if (mode) {
             { name: 'browser_navigate', inputSchema: { type: 'object', properties: { url: { type: 'string' } } } },
             { name: 'browser_snapshot', inputSchema: { type: 'object' } },
           ] } }) + '\\n');
+        }
+      } else if (message.method === 'tools/call' && mode === 'relay') {
+        const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
+        const name = message.params.name;
+        const args = message.params.arguments || {};
+        if (name === 'list_pages') {
+          const answer = () => {
+            if (process.env.FAKE_LIST_ERROR) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'list failed' } }) + '\\n');
+            else reply({ content: [{ type: 'text', text: pagesText() }] });
+          };
+          const delay = Number(process.env.FAKE_LIST_DELAY_MS || 0);
+          if (delay > 0) setTimeout(answer, delay);
+          else answer();
+        } else if (name === 'navigate_page') {
+          reply({ content: [{ type: 'text', text: 'navigated page ' + args.pageId + ' to ' + args.url }] });
+        } else {
+          reply({ content: [{ type: 'text', text: name + ' ok' }] });
         }
       } else {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }) + '\\n');
@@ -2596,7 +2633,9 @@ describe.runIf(NODE_22_OR_NEWER && process.platform !== 'win32')('native firefox
 
   it('starts @mozilla/firefox-mcp with --headless and --firefox-path for a native profile that names an executable', () => {
     const sb = makeSandbox({ chrome: false });
-    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox', headless: true, executablePath: '/opt/ff/firefox' } } } });
+    const firefoxExe = join(sb.root, 'firefox-bin');
+    writeExecutable(firefoxExe, '');
+    writeUserConfig(sb, { browser: { profiles: { ff: { browser: 'firefox', headless: true, executablePath: firefoxExe } } } });
     const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffargs' });
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
     expect(argvOf(sb, 'ffargs')).toEqual([
@@ -2606,8 +2645,53 @@ describe.runIf(NODE_22_OR_NEWER && process.platform !== 'win32')('native firefox
       ffDir(sb),
       '--headless',
       '--firefox-path',
-      '/opt/ff/firefox',
+      firefoxExe,
     ]);
+  }, 60_000);
+
+  it('passes the Firefox found on PATH as --firefox-path when the profile names no executable', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeExecutable(join(sb.bin, 'firefox'), '');
+    writeUserConfig(sb, FF);
+    const result = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffpath' });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(argValue(argvOf(sb, 'ffpath'), '--firefox-path')).toBe(join(sb.bin, 'firefox'));
+  }, 60_000);
+
+  it('refuses a Snap Firefox on run and reports it on doctor: the profile dir under ~/.omc cannot be read by it', () => {
+    const sb = makeSandbox({ chrome: false });
+    // The Ubuntu /usr/bin/firefox shape: a shell script that starts the Snap.
+    writeFileSync(join(sb.bin, 'firefox'), '#!/bin/sh\nexec /snap/bin/firefox "$@"\n');
+    chmodSync(join(sb.bin, 'firefox'), 0o755);
+    writeUserConfig(sb, FF);
+    const run = launcher(sb, ['run', '--profile', 'ff'], { FAKE_NPX_ID: 'ffsnap' });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain('is a Snap package');
+    expect(existsSync(join(sb.root, 'npx-ffsnap.json'))).toBe(false);
+    expect(existsSync(ffDir(sb))).toBe(false);
+    const doctor = launcher(sb, ['doctor', '--profile', 'ff']);
+    expect(doctor.status).toBe(1);
+    expect(doctor.stdout).toMatch(/fail firefox: the Firefox at .* is a Snap package/);
+  }, 60_000);
+
+  it('keeps the copy of a live second session when a third session starts', async () => {
+    const sb = makeSandbox({ chrome: false });
+    writeUserConfig(sb, FF);
+    const release = (id: string) => join(sb.root, `release-${id}`);
+    const first = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'live1', FAKE_NPX_RELEASE: release('live1') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-live1.json')));
+    const second = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'live2', FAKE_NPX_RELEASE: release('live2') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-live2.json')));
+    const liveCopy = argValue(argvOf(sb, 'live2'), '--profile-path') as string;
+    expect(liveCopy.startsWith(`${ffDir(sb)}.sessions/`)).toBe(true);
+
+    const third = startSession(sb, { OMC_BROWSER_PROFILE: 'ff', FAKE_NPX_ID: 'live3', FAKE_NPX_RELEASE: release('live3') });
+    await waitFor(() => existsSync(join(sb.root, 'npx-live3.json')));
+    expect(existsSync(liveCopy)).toBe(true);
+    expect(existsSync(join(liveCopy, 'omc-owner.json'))).toBe(true);
+
+    for (const id of ['live1', 'live2', 'live3']) writeFileSync(release(id), '');
+    await Promise.all([first.done, second.done, third.done]);
   }, 60_000);
 
   it('gives a second session a copy without the lock files, and removes the copy when that session ends', async () => {
@@ -2810,16 +2894,26 @@ describe.runIf(NODE_22_OR_NEWER)('native chrome session window', () => {
   }, 60_000);
 });
 
-// The relay of a native Chrome session, with a fake server (a child process that logs what it gets) and a fake browser on a
-// DevTools WebSocket (which logs the scripts run on each page).
+// The relay of a native Chrome session. The in-process tests drive relayStdio with a fake server (a child process that logs what it
+// gets) and a fake browser on a DevTools WebSocket. The launcher tests run `run` with the fake Chrome and the fake server in relay mode.
 describe.runIf(NODE_22_OR_NEWER)('native chrome relay', () => {
-  // The fake server answers tools/call. list_pages shows a page of another session, and the page of a window.open whose fragment
-  // the fake browser logged; FAKE_TAB_MISSING=1 hides that page. Every line it gets goes to raw.log, and its stdin end to the log too.
+  // The fake server answers tools/call: list_pages lists the pages window.open made (evaluated.log), navigate_page and the rest
+  // echo. Every line it gets goes to raw.log, and its stdin end goes there too. FAKE_LIST_DELAY_MS delays list_pages, FAKE_LIST_ERROR
+  // makes it fail, and FAKE_STRAY_OWN adds an answer with an id the relay sent to itself and no longer waits for.
   const SERVER_SCRIPT = `
 const fs = require('fs');
 const path = require('path');
 const root = process.env.FAKE_ROOT;
 const rawLog = path.join(root, 'raw.log');
+const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+function pagesText() {
+  const lines = ['## Pages', '1: https://other.test [selected]'];
+  const file = path.join(root, 'evaluated.log');
+  const evaluated = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const tags = [...evaluated.matchAll(/#omc-([0-9a-f]+)/g)].map((match) => match[1]);
+  tags.forEach((tag, index) => lines.push((index + 2) + ': about:blank#omc-' + tag));
+  return lines.join('\\n');
+}
 let buffer = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
@@ -2831,50 +2925,71 @@ process.stdin.on('data', (chunk) => {
     fs.appendFileSync(rawLog, line + '\\n');
     const message = JSON.parse(line);
     if (message.method !== 'tools/call') continue;
+    if (process.env.FAKE_STRAY_OWN) reply('omc-relay:99', { content: [{ type: 'text', text: 'LEAKED' }] });
     const name = message.params.name;
     const args = message.params.arguments || {};
-    const text = name === 'list_pages' ? pagesText() : name === 'navigate_page' ? 'navigated page ' + args.pageId + ' to ' + args.url : name + ' ok';
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text }] } }) + '\\n');
+    if (name === 'list_pages') {
+      const answer = () => {
+        if (process.env.FAKE_LIST_ERROR) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'list failed' } }) + '\\n');
+        else reply(message.id, { content: [{ type: 'text', text: pagesText() }] });
+      };
+      const delay = Number(process.env.FAKE_LIST_DELAY_MS || 0);
+      if (delay > 0) setTimeout(answer, delay);
+      else answer();
+    } else if (name === 'navigate_page') {
+      reply(message.id, { content: [{ type: 'text', text: 'navigated page ' + args.pageId + ' to ' + args.url }] });
+    } else {
+      reply(message.id, { content: [{ type: 'text', text: name + ' ok' }] });
+    }
   }
 });
 process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); process.exit(0); });
-function pagesText() {
-  const lines = ['## Pages', '1: https://other.test [selected]'];
-  const evaluated = fs.existsSync(path.join(root, 'evaluated.log')) ? fs.readFileSync(path.join(root, 'evaluated.log'), 'utf8') : '';
-  const match = /#omc-([0-9a-f]+)/.exec(evaluated);
-  if (match && process.env.FAKE_TAB_MISSING !== '1') lines.push('2: about:blank#omc-' + match[1]);
-  return lines.join('\\n');
-}
 `;
 
   interface FakeBrowser {
     wsUrl: string;
     evaluations: Array<{ path: string; expression: string; userGesture: unknown }>;
+    tabs: Array<{ targetId: string; url: string }>;
+    closed: string[];
     close: () => void;
   }
 
-  // Answers Runtime.evaluate on a page socket. With `refuse`, the script throws, as a page that blocks window.open does.
+  // A DevTools endpoint for the browser and for its pages, on one port. Runtime.evaluate on a page runs window.open: with a tag it
+  // makes a page whose fragment is the tag (with `refuse`, the script throws instead). Target.getTargets lists the window W1, a page
+  // of another session (OTHER), and the pages made so far. Target.closeTarget records the id it closes.
   async function fakeBrowser(root: string, refuse: boolean): Promise<FakeBrowser> {
     const evaluations: FakeBrowser['evaluations'] = [];
+    const tabs: FakeBrowser['tabs'] = [];
+    const closed: string[] = [];
     const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     await new Promise<void>((resolveListen) => wss.once('listening', () => resolveListen()));
     const port = (wss.address() as AddressInfo).port;
     wss.on('connection', (socket, request) => {
       socket.on('message', (data) => {
         const message = JSON.parse(String(data));
-        if (message.method !== 'Runtime.evaluate') return;
-        const { expression, userGesture } = message.params;
-        evaluations.push({ path: request.url ?? '', expression, userGesture });
-        appendFileSync(join(root, 'evaluated.log'), `${expression}\n`);
-        const result = refuse ? { exceptionDetails: { text: 'Uncaught' } } : { result: { type: 'object' } };
-        socket.send(JSON.stringify({ id: message.id, result }));
+        if (message.method === 'Runtime.evaluate') {
+          const { expression, userGesture } = message.params;
+          evaluations.push({ path: request.url ?? '', expression, userGesture });
+          appendFileSync(join(root, 'evaluated.log'), `${expression}\n`);
+          const match = /#omc-([0-9a-f]+)/.exec(expression);
+          if (!refuse && match) tabs.push({ targetId: `T${tabs.length + 1}`, url: `about:blank#omc-${match[1]}` });
+          const result = refuse ? { exceptionDetails: { text: 'Uncaught' } } : { result: { type: 'object' } };
+          socket.send(JSON.stringify({ id: message.id, result }));
+        } else if (message.method === 'Target.getTargets') {
+          const pages = [{ targetId: 'W1', type: 'page', url: 'about:blank' }, { targetId: 'OTHER', type: 'page', url: 'https://other.test/' }];
+          const open = tabs.filter((tab) => !closed.includes(tab.targetId));
+          socket.send(JSON.stringify({ id: message.id, result: { targetInfos: [...pages, ...open] } }));
+        } else if (message.method === 'Target.closeTarget') {
+          closed.push(message.params.targetId);
+          socket.send(JSON.stringify({ id: message.id, result: {} }));
+        }
       });
     });
-    return { wsUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`, evaluations, close: () => wss.close() };
+    return { wsUrl: `ws://127.0.0.1:${port}/devtools/browser/fake`, evaluations, tabs, closed, close: () => wss.close() };
   }
 
-  // A relay between a client (the test) and the fake server, with the window the session opened, or null for none.
-  function startRelay(sb: Sandbox, sessionWindow: { wsUrl: string; targetId: string } | null, extra: Record<string, string> = {}) {
+  // A relay between a client (the test) and the fake server. `sessionWindow` is the window the session opened, or null for none.
+  function startRelay(sb: Sandbox, sessionWindow: { wsUrl: string; targetId: string; tabs: string[] } | null, extra: Record<string, string> = {}) {
     writeFileSync(join(sb.root, 'server.cjs'), SERVER_SCRIPT);
     const server = spawn(process.execPath, [join(sb.root, 'server.cjs')], {
       cwd: sb.root,
@@ -2888,9 +3003,11 @@ function pagesText() {
     output.on('data', (chunk: string) => {
       text += chunk;
     });
-    relayStdio({ server, input, output, sessionWindow });
+    const { drained } = relayStdio({ server, input, output, sessionWindow });
     const exited = new Promise<number | null>((resolveExit) => server.on('close', (code) => resolveExit(code)));
     return {
+      output,
+      drained,
       send: (message: unknown) => input.write(`${JSON.stringify(message)}\n`),
       sendRaw: (chunk: string) => input.write(chunk),
       clientLines: (): Array<Record<string, any>> => text.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line)),
@@ -2905,11 +3022,16 @@ function pagesText() {
   const newPage = (id: number, args: Record<string, unknown>) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'new_page', arguments: args } });
   const listPages = (id: number) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'list_pages', arguments: {} } });
   const navigates = (sb: Sandbox) => serverLines(sb).map((line) => JSON.parse(line)).filter((message) => message.params?.name === 'navigate_page');
+  const closedTargets = (sb: Sandbox): string[] => readLines(join(sb.root, 'windows.log'))
+    .map((line) => JSON.parse(line))
+    .filter((message) => message.method === 'Target.closeTarget')
+    .map((message) => message.params.targetId);
 
-  it('opens a new page in the session window, navigates it to the URL, and answers under the client id with no answer of its own', async () => {
+  it('opens a new page in the session window, navigates it to the URL, and answers with no answer of the relay itself', async () => {
     const sb = makeSandbox({ chrome: false });
     const browser = await fakeBrowser(sb.root, false);
-    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' });
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow);
     try {
       relay.send(newPage(7, { url: 'https://example.com/a', timeout: 3000 }));
       await waitFor(() => relay.clientLines().length === 1);
@@ -2918,6 +3040,7 @@ function pagesText() {
       expect(browser.evaluations[0].path).toBe('/devtools/page/W1');
       expect(browser.evaluations[0].expression).toMatch(/^window\.open\('about:blank#omc-[0-9a-f]+', '_blank', 'noopener'\)$/);
       expect(browser.evaluations[0].userGesture).toBe(true);
+      expect(sessionWindow.tabs).toEqual(['T1']);
       expect(navigates(sb)).toEqual([{ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'navigate_page', arguments: { type: 'url', url: 'https://example.com/a', pageId: 2, timeout: 3000 } } }]);
       expect(serverLines(sb).some((line) => line.includes('"name":"new_page"'))).toBe(false);
       // The relay's own list_pages went to the server under its own id, and its answer stayed off the client.
@@ -2932,7 +3055,7 @@ function pagesText() {
   it('names the pages this session opened in list_pages, and keeps the other pages of the browser in the answer', async () => {
     const sb = makeSandbox({ chrome: false });
     const browser = await fakeBrowser(sb.root, false);
-    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' });
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] });
     try {
       relay.send(newPage(7, { url: 'https://example.com/a' }));
       await waitFor(() => relay.clientLines().length === 1);
@@ -2950,7 +3073,7 @@ function pagesText() {
   it('says no page is opened by the session before one is', async () => {
     const sb = makeSandbox({ chrome: false });
     const browser = await fakeBrowser(sb.root, false);
-    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' });
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] });
     try {
       relay.send(listPages(8));
       await waitFor(() => relay.clientLines().length === 1);
@@ -2962,16 +3085,18 @@ function pagesText() {
     }
   }, 60_000);
 
-  it('passes the new_page on unchanged when window.open fails in the session window', async () => {
+  it('passes the new_page on unchanged when window.open fails in the session window, and records no page', async () => {
     const sb = makeSandbox({ chrome: false });
     const browser = await fakeBrowser(sb.root, true);
-    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' });
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow);
     try {
       const message = newPage(9, { url: 'https://example.com/b' });
       relay.send(message);
-      await waitFor(() => relay.clientLines().length === 1);
+      await waitFor(() => relay.clientLines().length === 1, 30_000);
       expect(serverLines(sb)).toContain(JSON.stringify(message));
       expect(navigates(sb)).toEqual([]);
+      expect(sessionWindow.tabs).toEqual([]);
       expect(relay.clientLines()).toEqual([{ jsonrpc: '2.0', id: 9, result: { content: [{ type: 'text', text: 'new_page ok' }] } }]);
     } finally {
       relay.kill();
@@ -2979,17 +3104,51 @@ function pagesText() {
     }
   }, 60_000);
 
-  it('passes the new_page on unchanged when the new page does not show in list_pages within 5 s', async () => {
+  it('closes the page it made and passes the new_page on unchanged when list_pages fails', async () => {
     const sb = makeSandbox({ chrome: false });
     const browser = await fakeBrowser(sb.root, false);
-    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' }, { FAKE_TAB_MISSING: '1' });
+    const sessionWindow = { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] as string[] };
+    const relay = startRelay(sb, sessionWindow, { FAKE_LIST_ERROR: '1' });
     try {
       const message = newPage(10, { url: 'https://example.com/c' });
       relay.send(message);
       await waitFor(() => relay.clientLines().length === 1);
       expect(serverLines(sb)).toContain(JSON.stringify(message));
       expect(navigates(sb)).toEqual([]);
-      expect(serverLines(sb).filter((line) => line.includes('"list_pages"')).length).toBeGreaterThan(1);
+      expect(browser.closed).toEqual(['T1']);
+      expect(sessionWindow.tabs).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('waits for a slow list_pages as long as the server runs, and still moves the page', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_LIST_DELAY_MS: '6000' });
+    try {
+      relay.send(newPage(11, { url: 'https://example.com/slow' }));
+      await waitFor(() => relay.clientLines().length === 1, 30_000);
+      expect(navigates(sb).map((message) => message.params.arguments.pageId)).toEqual([2]);
+      expect(relay.clientLines()[0].result.content[0].text).toBe("navigated page 2 to https://example.com/slow\nOpened page 2 in this session's window.");
+      expect(browser.closed).toEqual([]);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('never sends an answer with the relay\'s own id to the client', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_STRAY_OWN: '1' });
+    try {
+      relay.send(newPage(12, { url: 'https://example.com/d' }));
+      await waitFor(() => relay.clientLines().length === 1);
+      relay.send(listPages(13));
+      await waitFor(() => relay.clientLines().length === 2);
+      expect(JSON.stringify(relay.clientLines())).not.toContain('LEAKED');
     } finally {
       relay.kill();
       browser.close();
@@ -3000,11 +3159,11 @@ function pagesText() {
     const sb = makeSandbox({ chrome: false });
     const relay = startRelay(sb, null);
     try {
-      const message = newPage(11, { url: 'https://example.com/d' });
+      const message = newPage(14, { url: 'https://example.com/e' });
       relay.send(message);
       await waitFor(() => relay.clientLines().length === 1);
       expect(serverLines(sb)).toEqual([JSON.stringify(message)]);
-      relay.send(listPages(12));
+      relay.send(listPages(15));
       await waitFor(() => relay.clientLines().length === 2);
       expect(relay.clientLines()[1].result.content[0].text).toBe('## Pages\n1: https://other.test [selected]');
     } finally {
@@ -3015,18 +3174,17 @@ function pagesText() {
   it('passes other messages on unchanged, and a new_page with isolatedContext too', async () => {
     const sb = makeSandbox({ chrome: false });
     const browser = await fakeBrowser(sb.root, false);
-    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1' });
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] });
     try {
       const sent = [
-        { jsonrpc: '2.0', id: 12, method: 'tools/list' },
-        newPage(13, { url: 'https://example.com/e', isolatedContext: 'ctx' }),
+        { jsonrpc: '2.0', id: 16, method: 'tools/list' },
+        newPage(17, { url: 'https://example.com/f', isolatedContext: 'ctx' }),
         { jsonrpc: '2.0', method: 'notifications/initialized' },
       ].map((message) => JSON.stringify(message));
       for (const line of sent) relay.sendRaw(`${line}\n`);
       await waitFor(() => serverLines(sb).length === 3);
       expect(serverLines(sb)).toEqual(sent);
       expect(browser.evaluations).toHaveLength(0);
-      await waitFor(() => relay.clientLines().length === 1);
     } finally {
       relay.kill();
       browser.close();
@@ -3055,6 +3213,91 @@ function pagesText() {
     expect(await relay.exited).toBe(0);
     expect(readLines(join(sb.root, 'raw.log'))).toContain('STDIN-ENDED');
   }, 60_000);
+
+  it('ends the server when the client stdout fails, and the relay drains', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const relay = startRelay(sb, null);
+    relay.output.emit('error', new Error('write EPIPE'));
+    expect(await relay.exited).toBe(0);
+    await relay.drained;
+    expect(readLines(join(sb.root, 'raw.log'))).toContain('STDIN-ENDED');
+  }, 60_000);
+
+  // The client side of the launcher's `run` with native Chrome: its stdio is piped to the test.
+  function startRelayedRun(sb: Sandbox, extra: Record<string, string>) {
+    const child = spawn(process.execPath, [SCRIPT, 'run'], { cwd: sb.root, env: sandboxEnv(sb, extra), stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      out += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      err += chunk;
+    });
+    const exited = new Promise<number | null>((resolveExit) => child.on('exit', (code) => resolveExit(code)));
+    return {
+      send: (message: unknown) => child.stdin?.write(`${JSON.stringify(message)}\n`),
+      end: () => child.stdin?.end(),
+      responses: (): Array<Record<string, any>> => out.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line)),
+      stderr: () => err,
+      exited,
+      kill: () => child.kill(),
+    };
+  }
+
+  it('the launcher run with native Chrome puts the relay between client and server, and closes its page and window at the end only', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const run = startRelayedRun(sb, { FAKE_MCP_MODE: 'relay' });
+    try {
+      run.send(newPage(1, { url: 'https://example.com/x' }));
+      await waitFor(() => run.responses().length === 1);
+      expect(run.responses()[0].result.content[0].text).toBe("navigated page 2 to https://example.com/x\nOpened page 2 in this session's window.");
+
+      run.send(listPages(2));
+      await waitFor(() => run.responses().length === 2);
+      expect(run.responses()[1].result.content[0].text.endsWith('\nPages opened by this session: 2')).toBe(true);
+
+      run.end();
+      expect(await run.exited, run.stderr()).toBe(0);
+      // The page of this session, then its window. The window of the other session (OTHER) is not closed.
+      expect(closedTargets(sb)).toEqual(['T1', 'W1']);
+    } finally {
+      run.kill();
+    }
+  }, 60_000);
+
+  it('the launcher run waits for a slow list_pages of the server before it answers the new_page', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const run = startRelayedRun(sb, { FAKE_MCP_MODE: 'relay', FAKE_LIST_DELAY_MS: '6000' });
+    try {
+      run.send(newPage(1, { url: 'https://example.com/slow' }));
+      await waitFor(() => run.responses().length === 1, 30_000);
+      expect(run.responses()[0].result.content[0].text).toContain("Opened page 2 in this session's window.");
+      run.end();
+      expect(await run.exited, run.stderr()).toBe(0);
+    } finally {
+      run.kill();
+    }
+  }, 60_000);
+});
+
+describe('snap Firefox detection', () => {
+  it('takes a path under /snap/ and a shell script that starts the Snap for a Snap Firefox, and not a plain script', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-snap-'));
+    try {
+      const wrapper = join(dir, 'firefox');
+      writeFileSync(wrapper, '#!/bin/sh\nexec /snap/bin/firefox "$@"\n');
+      const plain = join(dir, 'plain');
+      writeFileSync(plain, '#!/bin/sh\necho hello\n');
+      expect(isSnapFirefox('/snap/bin/firefox')).toBe(true);
+      expect(isSnapFirefox(wrapper)).toBe(true);
+      expect(isSnapFirefox(plain)).toBe(false);
+      expect(isSnapFirefox(join(dir, 'missing'))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('browser skill', () => {

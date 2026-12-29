@@ -17,6 +17,12 @@ export function findOnPath(name: string, env?: Env, platform?: string): string |
  */
 export function findFirefox(options?: { executablePath?: string; env?: Env; platform?: string; home?: string; fsRoot?: string }): string | null;
 
+/** Whether the Firefox at `file` is a Snap package: under /snap/, a link into it, or a shell script that starts it. */
+export function isSnapFirefox(file: string): boolean;
+
+/** The message for a Snap Firefox: what it cannot do, and the two ways out. */
+export function snapFirefoxAdvice(file: string): string;
+
 /** The folder of Playwright's own Firefox build (`firefox-<number>`), or null when there is none. */
 export function findPlaywrightFirefox(options?: { env?: Env; platform?: string; home?: string }): string | null;
 

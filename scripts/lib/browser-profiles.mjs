@@ -225,14 +225,14 @@ export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_
 /**
  * The MCP server argv of a profile. The playwright driver gets buildPlaywrightArgs. The native driver gets the browser maker's
  * server: chrome-devtools-mcp attaches to the DevTools endpoint of the managed Chrome, and @mozilla/firefox-mcp starts Firefox on
- * `dataDir` (the profile's own data dir unless a session copy is given).
+ * `dataDir` (the profile's own data dir unless a session copy is given). `firefoxPath` is the Firefox the launcher found for it.
  */
-export function buildMcpArgs({ profile, wsEndpoint, dataDir = browserDataDir(profile.name) }) {
+export function buildMcpArgs({ profile, wsEndpoint, dataDir = browserDataDir(profile.name), firefoxPath = null }) {
   if (profile.driver === 'playwright') return buildPlaywrightArgs({ profile, wsEndpoint });
   if (profile.browser === 'firefox') {
     const args = ['-y', `@mozilla/firefox-mcp@${FIREFOX_MCP_VERSION}`, '--profile-path', dataDir];
     if (profile.headless) args.push('--headless');
-    if (profile.executablePath) args.push('--firefox-path', profile.executablePath);
+    if (firefoxPath !== null) args.push('--firefox-path', firefoxPath);
     return args;
   }
   return [

@@ -1,8 +1,9 @@
 /* global WebSocket, setTimeout, clearTimeout */
 /**
  * One window per native Chrome session, opened and closed over the browser's DevTools WebSocket (Target.createTarget and
- * Target.closeTarget). A session closes only the window it opened: the windows of other sessions and of the user are left alone.
- * A page is opened in a session's window with window.open on that window's own page (openTabInWindow).
+ * Target.closeTarget). A session closes only the window it opened and the pages it opened in it: the windows and pages of other
+ * sessions and of the user are left alone. A page is opened in a session's window with window.open on that window's own page
+ * (openTabInWindow), and found again by the tag in its fragment (targetWithTag).
  */
 // A browser that does not answer a window command within this time is not waited for: the session goes on without a window.
 export const WINDOW_TIMEOUT_MS = 10_000;
@@ -41,14 +42,27 @@ export async function openSessionWindow(wsUrl, { timeoutMs = WINDOW_TIMEOUT_MS }
   return targetId;
 }
 
-/** Closes the window of one target id, and only that one. */
-export async function closeSessionWindow(wsUrl, targetId, { timeoutMs = WINDOW_TIMEOUT_MS } = {}) {
+/** Closes one target by its id: a session window, or a page the session opened. Only that target is closed. */
+export async function closeTarget(wsUrl, targetId, { timeoutMs = WINDOW_TIMEOUT_MS } = {}) {
   await command(wsUrl, 'Target.closeTarget', { targetId }, timeoutMs);
+}
+
+/** The targets the browser has now (Target.getTargets), each with its targetId and url. */
+export async function listTargets(wsUrl, { timeoutMs = WINDOW_TIMEOUT_MS } = {}) {
+  const { targetInfos } = await command(wsUrl, 'Target.getTargets', {}, timeoutMs);
+  return Array.isArray(targetInfos) ? targetInfos : [];
+}
+
+/** The target id of the target whose url ends with the fragment `#omc-<tag>`, or null when no target has it. */
+export function targetWithTag(targets, tag) {
+  const fragment = `#omc-${tag}`;
+  const found = targets.find((target) => typeof target.url === 'string' && target.url.endsWith(fragment));
+  return found?.targetId ?? null;
 }
 
 /**
  * Runs window.open on the page of the window `targetId`, as a user gesture, so the page it opens joins that window. The new page
- * gets the about:blank URL with `tag` as its fragment, which is how the caller finds it in list_pages. Rejects when the script fails.
+ * gets the about:blank URL with `tag` as its fragment, which is how the caller finds it. Rejects when the script fails.
  */
 export async function openTabInWindow(wsUrl, targetId, tag, { timeoutMs = WINDOW_TIMEOUT_MS } = {}) {
   const pageUrl = new URL(wsUrl);

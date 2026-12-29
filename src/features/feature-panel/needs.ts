@@ -6,7 +6,7 @@
  * writes nothing: a file it reads is read as it is, with no pin or cache written on the way.
  */
 
-import { findFirefox, findOnPath, findPlaywrightFirefox, profileExecutable } from '../../../scripts/lib/browser-detect.mjs';
+import { findFirefox, findOnPath, findPlaywrightFirefox, isSnapFirefox, profileExecutable } from '../../../scripts/lib/browser-detect.mjs';
 // @ts-expect-error browser-profiles.mjs is a standalone JavaScript module without a declaration file
 import { DEFAULT_PROFILE_NAME, PLAYWRIGHT_MCP_VERSION, readBrowserProfilesSync as readBrowserProfilesScript } from '../../../scripts/lib/browser-profiles.mjs';
 import { ADAPTERS, PROVIDER_NAMES, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
@@ -56,6 +56,7 @@ const BROWSER_CHROME_TEXT = 'Install Chrome, Chromium or Brave, or set CHROME_PA
 const BROWSER_EXECUTABLE_TEXT = 'Set the executablePath of the browser profile to a browser executable.';
 const BROWSER_FIREFOX_TEXT = `Install Firefox for Playwright: npx @playwright/mcp@${PLAYWRIGHT_MCP_VERSION} install-browser firefox.`;
 const BROWSER_FIREFOX_NATIVE_TEXT = 'Install Firefox, or set the executablePath of the browser profile to a Firefox executable.';
+const BROWSER_FIREFOX_SNAP_TEXT = 'Firefox from Snap cannot read the profile folder: install Firefox from the Mozilla deb package or mozilla.org, or set the driver of the browser profile to playwright.';
 const BROWSER_CONFIG_TEXT = 'Fix the browser profiles in the config file.';
 const MEDIA_CONFIG_TEXT = 'Fix the media settings in the config file.';
 const PROFILE_CONFIG_TEXT = 'Fix the provider profiles file.';
@@ -182,7 +183,7 @@ function browserProfileName(env: NodeJS.ProcessEnv): string {
 
 /**
  * Whether the browser of the chosen profile can start, found by its files only. An attach profile needs no program. A
- * Firefox profile needs the Firefox findFirefox finds, and a playwright Firefox profile needs Playwright's Firefox folder. A
+ * Firefox profile needs the Firefox findFirefox finds, which is not a Snap package, and a playwright Firefox profile needs Playwright's Firefox folder. A
  * Chrome-family profile needs the browser profileExecutable finds, which
  * reads CHROME_PATH first, or the executablePath of the profile.
  */
@@ -197,7 +198,9 @@ function browserResult(context: NeedContext, env: NodeJS.ProcessEnv): CheckResul
   if (profile.mode === 'attach') return { met: true, text: BROWSER_CHROME_TEXT };
   if (profile.browser === 'firefox') {
     if (profile.driver === 'native') {
-      return { met: findFirefox({ executablePath: profile.executablePath, env }) !== null, text: BROWSER_FIREFOX_NATIVE_TEXT };
+      const firefox = findFirefox({ executablePath: profile.executablePath, env });
+      if (firefox !== null && isSnapFirefox(firefox)) return { met: false, text: BROWSER_FIREFOX_SNAP_TEXT };
+      return { met: firefox !== null, text: BROWSER_FIREFOX_NATIVE_TEXT };
     }
     return { met: findPlaywrightFirefox({ env }) !== null, text: BROWSER_FIREFOX_TEXT };
   }

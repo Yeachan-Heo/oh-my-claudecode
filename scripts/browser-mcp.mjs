@@ -30,9 +30,9 @@ import {
   browserDataDir,
   PLAYWRIGHT_MCP_VERSION,
 } from './lib/browser-profiles.mjs';
-import { findFirefox, findPlaywrightFirefox, profileExecutable } from './lib/browser-detect.mjs';
+import { findFirefox, findPlaywrightFirefox, isSnapFirefox, profileExecutable, snapFirefoxAdvice } from './lib/browser-detect.mjs';
 import { openFirefoxSession } from './lib/firefox-sessions.mjs';
-import { closeSessionWindow, openSessionWindow } from './lib/browser-window.mjs';
+import { closeTarget, openSessionWindow } from './lib/browser-window.mjs';
 import { relayStdio } from './lib/browser-relay.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
 import { loadBrowserPackage } from './lib/browser-packages.mjs';
@@ -95,25 +95,40 @@ function opensWindow(profile) {
   return profile.driver === 'native' && profile.browser === 'chrome';
 }
 
-// The window a session opened, with the endpoint it was opened on. A window that cannot be opened is reported, and the session
-// goes on without one.
+// The window a session opened, with the endpoint it was opened on and the pages the session opens in it (tabs, filled by the
+// relay). A window that cannot be opened is reported, and the session goes on without one.
 async function openWindow(wsUrl) {
   try {
-    return { wsUrl, targetId: await openSessionWindow(wsUrl) };
+    return { wsUrl, targetId: await openSessionWindow(wsUrl), tabs: [] };
   } catch (error) {
     console.error(`omc-browser: cannot open a window for this session: ${redactUrl(error.message)}`);
     return null;
   }
 }
 
-// Closes only the window the session opened. A failure is reported; it does not stop the cleanup.
+// Closes the pages the session opened, then its window: each target on its own, so a failure is reported and the rest are still
+// closed. Nothing else is closed.
 async function closeWindow(sessionWindow) {
   if (sessionWindow === null) return;
+  for (const targetId of sessionWindow.tabs) {
+    try {
+      await closeTarget(sessionWindow.wsUrl, targetId);
+    } catch (error) {
+      console.error(`omc-browser: cannot close a page of this session: ${redactUrl(error.message)}`);
+    }
+  }
   try {
-    await closeSessionWindow(sessionWindow.wsUrl, sessionWindow.targetId);
+    await closeTarget(sessionWindow.wsUrl, sessionWindow.targetId);
   } catch (error) {
     console.error(`omc-browser: cannot close the window of this session: ${redactUrl(error.message)}`);
   }
+}
+
+// The Firefox a native Firefox profile starts, as the server would find it: the executablePath of the profile, else the firefox on
+// PATH or in a usual install folder. Null for other profiles, and when none is found.
+function nativeFirefoxPath(profile, env) {
+  if (profile.browser !== 'firefox' || profile.driver !== 'native') return null;
+  return findFirefox({ executablePath: profile.executablePath, env });
 }
 
 async function runSession({ profile, env }) {
@@ -123,6 +138,12 @@ async function runSession({ profile, env }) {
     console.error('omc-browser: npx not found; install Node.js with npm (on Windows, npm\'s npx-cli.js must sit next to node.exe)');
     return 1;
   }
+  // Refused before a browser is started: the Snap Firefox cannot read the profile dir.
+  const firefoxPath = nativeFirefoxPath(profile, env);
+  if (firefoxPath !== null && isSnapFirefox(firefoxPath)) {
+    console.error(`omc-browser: ${snapFirefoxAdvice(firefoxPath)}`);
+    return 1;
+  }
   const ownerPid = process.ppid;
   let acquired = false;
   let guard = null;
@@ -130,6 +151,7 @@ async function runSession({ profile, env }) {
   let requestedSignal = null;
   let firefoxSession = null;
   let sessionWindow = null;
+  let relay = null;
   const controller = new AbortController();
   const onSignal = (signal) => {
     if (requestedSignal !== null) return;
@@ -177,11 +199,11 @@ async function runSession({ profile, env }) {
 
     // A native Chrome server talks to the client through this launcher, which relays the messages (browser-relay.mjs).
     const relayed = opensWindow(profile);
-    child = spawn(npx.command, [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, dataDir })], {
+    child = spawn(npx.command, [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, dataDir, firefoxPath })], {
       stdio: relayed ? ['pipe', 'pipe', 'inherit'] : 'inherit',
       env: serverEnv(profile, env),
     });
-    if (relayed) relayStdio({ server: child, input: process.stdin, output: process.stdout, sessionWindow });
+    if (relayed) relay = relayStdio({ server: child, input: process.stdin, output: process.stdout, sessionWindow });
     const code = await new Promise((resolveExit) => {
       child.on('error', (error) => {
         console.error(`omc-browser: cannot start npx: ${error.message}`);
@@ -189,6 +211,8 @@ async function runSession({ profile, env }) {
       });
       child.on('close', (exitCode, signal) => resolveExit(exitCode ?? (signal ? 1 : 0)));
     });
+    // The pages of the last new_page may still be opening: the session is cleaned up after they are recorded.
+    await relay?.drained;
     return code;
   } finally {
     process.off('SIGINT', onSigint);
@@ -336,7 +360,7 @@ async function deepCheck({ profile, env, out, npx }) {
   try {
     await client.connect(new StdioClientTransport({
       command: npx.command,
-      args: [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, dataDir: session?.dataDir })],
+      args: [...npx.prefix, ...buildMcpArgs({ profile, wsEndpoint, dataDir: session?.dataDir, firefoxPath: nativeFirefoxPath(profile, env) })],
       env: serverEnv(profile, env),
       stderr: 'ignore',
     }));
@@ -386,7 +410,8 @@ async function doctor({ profile, deep, env, out, problem }) {
 
   if (profile.browser === 'firefox' && profile.driver === 'native') {
     const firefox = findFirefox({ executablePath: profile.executablePath, env });
-    if (firefox !== null) report('ok', 'firefox', firefox);
+    if (firefox !== null && isSnapFirefox(firefox)) report('fail', 'firefox', snapFirefoxAdvice(firefox));
+    else if (firefox !== null) report('ok', 'firefox', firefox);
     else report('warn', 'firefox', 'no Firefox executable found: install Firefox, or set the executablePath of the profile to one');
   } else if (profile.browser === 'firefox') {
     const folder = findPlaywrightFirefox({ env });

@@ -102,7 +102,7 @@ function copyTree(src, dst) {
     const from = join(src, entry.name);
     const to = join(dst, entry.name);
     if (entry.isDirectory()) {
-      mkdirSync(to, { mode: 0o700 });
+      mkdirSync(to, { mode: 0o700, recursive: true });
       copyTree(from, to);
     } else if (entry.isFile()) {
       try {
@@ -121,7 +121,7 @@ async function removeCopy(dir) {
   const deadline = Date.now() + CLOSE_WAIT_MS;
   let absent = 0;
   for (;;) {
-    rmSync(dir, { recursive: true, force: true });
+    removeQuietly(dir);
     absent = existsSync(dir) ? 0 : absent + 1;
     if (absent === 2) return true;
     if (Date.now() >= deadline) return false;
@@ -137,18 +137,28 @@ async function closeCopy(dir) {
   }
 }
 
-// Removes the copies whose session is gone. A copy with a live owner belongs to a running session and stays.
+// Removes a copy dir. A failure is reported and does not stop the caller: a copy that stays is swept at a later start.
+function removeQuietly(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch (error) {
+    console.error(`omc-browser: cannot remove the profile copy ${dir}: ${error.message}`);
+  }
+}
+
+// Removes the copies whose session is gone. A copy with a live owner belongs to a running session and stays. Each copy is handled
+// on its own, so a copy that cannot be removed does not stop the others or the start of the session.
 function removeDeadCopies(sessions) {
   let names;
   try {
     names = readdirSync(sessions);
   } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
+    if (error.code !== 'ENOENT') console.error(`omc-browser: cannot read the profile copies in ${sessions}: ${error.message}`);
+    return;
   }
   for (const name of names) {
     const dir = join(sessions, name);
-    if (!ownerLive(readOwner(dir))) rmSync(dir, { recursive: true, force: true });
+    if (!ownerLive(readOwner(dir))) removeQuietly(dir);
   }
 }
 
@@ -168,7 +178,7 @@ export async function openFirefoxSession({ profile, env, pid = process.pid }) {
     removeDeadCopies(sessions);
     if (ownerLive(readOwner(dataDir))) {
       // The profile dir is in use: this session gets its own copy. The owner goes in before the copy, so no sweep removes it.
-      rmSync(copy, { recursive: true, force: true });
+      removeQuietly(copy);
       mkdirSync(copy, { recursive: true, mode: 0o700 });
       claimDir(copy, pid);
       return false;

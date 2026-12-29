@@ -6,7 +6,7 @@
  * directories (/usr/bin, /Applications, ...) so tests can search a temporary tree. Every other
  * path (home, environment values) is used as given.
  */
-import { accessSync, constants, readdirSync, statSync } from 'node:fs';
+import { accessSync, constants, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, posix, win32 } from 'node:path';
 
@@ -285,4 +285,30 @@ export function detectBrowser({
 export function findFirefox({ executablePath, env = process.env, platform = process.platform, fsRoot = '', home = homedir() } = {}) {
   if (executablePath !== undefined) return isExecutableFile(executablePath) ? executablePath : null;
   return findBrowserIn(['Firefox'], { env, platform, fsRoot, home })?.path ?? null;
+}
+
+/**
+ * Whether the Firefox at `file` is a Snap package: a path under /snap/, a link into it, or a shell script that starts it (the
+ * /usr/bin/firefox of Ubuntu). A Snap Firefox cannot read a profile dir under a dot folder in HOME, so the launcher refuses it.
+ */
+export function isSnapFirefox(file) {
+  if (file.startsWith('/snap/')) return true;
+  try {
+    if (realpathSync(file).startsWith('/snap/')) return true;
+  } catch {
+    return false;
+  }
+  try {
+    // A real Firefox is a binary of many megabytes; only a short script can be the wrapper.
+    if (statSync(file).size > 4096) return false;
+    const text = readFileSync(file, 'utf8');
+    return text.startsWith('#!') && /\/snap\/bin\/firefox|snap run firefox/.test(text);
+  } catch {
+    return false;
+  }
+}
+
+/** The message for a Snap Firefox: what it cannot do, and the two ways out. */
+export function snapFirefoxAdvice(file) {
+  return `the Firefox at ${file} is a Snap package, which cannot read the profile folder under ~/.omc; install Firefox from the Mozilla deb package or from mozilla.org, or set "driver": "playwright" on the profile`;
 }
