@@ -23,8 +23,10 @@ const SHIM_DESCRIPTION_BUDGET = 240;
 // Includes the registered omc- prefixes on plan and review.
 // Raising a limit: change the constant in the same PR that adds the always-on
 // text, and state the new size and the reason in that PR's description.
-const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 9918;
+const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 3150;
 const ALWAYS_ON_AGENT_DESCRIPTION_CHARS = 1528;
+const MODEL_INVOKED_SKILL_COUNT_BUDGET = 25;
+const MODEL_INVOKED_SKILL_DESCRIPTION_BUDGET_CHARS = 1900;
 
 function shippedSkillNames(skillsDir: string = SKILLS_DIR): string[] {
   return readdirSync(skillsDir, { withFileTypes: true })
@@ -160,6 +162,25 @@ describe('shipped skill frontmatter', () => {
       });
     }
     expect(offenders).toEqual([]);
+  });
+
+  it('keeps the model-invoked skill surface within the adaptive budget and every other skill user-callable', () => {
+    let modelInvoked = 0;
+    let descriptionChars = 0;
+    for (const skillName of shippedSkillNames()) {
+      const metadata = parseShippedSkillFrontmatter(skillName);
+      if (metadata['disable-model-invocation'] === true) {
+        // On-demand skills stay discoverable and callable by the user even when the model does not list them.
+        expect(metadata['user-invocable'], `${skillName} user-invocable`).not.toBe(false);
+        expect(typeof metadata.description === 'string' && metadata.description.length > 0, `${skillName} description`).toBe(true);
+        continue;
+      }
+      modelInvoked += 1;
+      descriptionChars += (metadata.description as string).length;
+    }
+
+    expect(modelInvoked, 'model-invoked skill count').toBeLessThanOrEqual(MODEL_INVOKED_SKILL_COUNT_BUDGET);
+    expect(descriptionChars, 'model-invoked skill description characters').toBeLessThanOrEqual(MODEL_INVOKED_SKILL_DESCRIPTION_BUDGET_CHARS);
   });
 
   it('ratchets the always-on listing size of skills, commands and agents', () => {

@@ -3,6 +3,7 @@ name: accounts
 description: Provider account pool
 argument-hint: "[list | status | pin <id> [--strict] | auto | reset <id> | next]"
 level: 2
+disable-model-invocation: true
 ---
 
 # Accounts Skill

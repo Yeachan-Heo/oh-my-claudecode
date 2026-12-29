@@ -2,6 +2,7 @@
 name: deepinit
 description: Deep codebase initialization with hierarchical AGENTS.md documentation
 level: 4
+disable-model-invocation: true
 ---
 
 # Deep Init Skill

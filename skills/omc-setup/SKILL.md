@@ -2,6 +2,7 @@
 name: omc-setup
 description: "Install or refresh oh-my-claudecode for plugin, npm, or local-dev setups."
 level: 2
+disable-model-invocation: true
 ---
 
 # OMC Setup

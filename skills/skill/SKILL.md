@@ -3,6 +3,7 @@ name: skill
 description: Manage local skills - list, add, remove, search, edit, setup wizard
 argument-hint: "<command> [args]"
 level: 2
+disable-model-invocation: true
 ---
 
 # Skill Management CLI

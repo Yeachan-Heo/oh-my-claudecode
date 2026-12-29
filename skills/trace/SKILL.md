@@ -4,6 +4,7 @@ description: "Evidence-driven tracing lane: competing tracer hypotheses in Claud
 argument-hint: "<observation to trace>"
 agent: tracer
 level: 2
+disable-model-invocation: true
 ---
 
 # Trace Skill

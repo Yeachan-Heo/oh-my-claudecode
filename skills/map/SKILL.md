@@ -31,13 +31,13 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Hands-off idea-to-code | `autopilot` |
 | Work needs coordinated parallel workers | `team` |
 | One approved task carried through verified code | `execute` |
-| One attempt risks locking in the wrong shape | `arena` |
-| Code crosses a function boundary; designs should compete first | `architect` |
-| Finished work needs attack before it ships | `interrogate` |
+| One attempt risks locking in the wrong shape | `arena`; manual: `/oh-my-claudecode:arena` |
+| Code crosses a function boundary; designs should compete first | `architect`; manual: `/oh-my-claudecode:architect` |
+| Finished work needs attack before it ships | `interrogate`; manual: `/oh-my-claudecode:interrogate` |
 | A design question prose cannot settle | `loft` |
 | Finished work needs judgment | `review` |
 | Something claims to be done | `verify` |
-| Work is landing as a PR | `pr` |
+| Work is landing as a PR | `pr`; manual: `/oh-my-claudecode:pr` |
 | An open PR needs driving to merge-ready | [readiness loop](#drive-a-pr-to-merge-ready) |
 | The run taught the environment something | `refit`; run `/oh-my-claudecode:refit` manually |
 
@@ -45,18 +45,18 @@ Read the selected recipe before following it. Report its named unavailable-host 
 
 | Job | Skill |
 |---|---|
-| A bug needs its root cause | `debug`; competing-hypothesis tracing: `trace` |
-| The question is why the code is this way | `why` |
-| A subsystem needs explaining | `how`; as a lesson: `teach` |
-| A risky change needs its blast radius mapped | `blast-radius` |
+| A bug needs its root cause | `debug`; competing-hypothesis tracing: `trace`; manual: `/oh-my-claudecode:trace` |
+| The question is why the code is this way | `why`; manual: `/oh-my-claudecode:why` |
+| A subsystem needs explaining | `how`; as a lesson: `teach`; manual: `/oh-my-claudecode:how`, `/oh-my-claudecode:teach` |
+| A risky change needs its blast radius mapped | `blast-radius`; manual: `/oh-my-claudecode:blast-radius` |
 | A two-sided decision needs models from different labs to argue both sides | `debate` — run `/oh-my-claudecode:debate` manually |
-| The same agent mistake keeps recurring | `correct` |
-| Long autonomous work needs an audit trail | `show-me-your-work` |
-| No bundled skill fits the task shape | `figure-it-out` (designs one, validated against anchors) |
-| A property tests cannot reach needs formal proof | `create-formal-verification-skill`; drifted spec: `maintain-formal-verification-skill` |
-| A flow or protocol bug shows up as a path through states | `statechart` |
-| The repo needs its own verification commands recorded | `create-verification-skill`; drifted commands: `maintain-verification-skill` |
-| Roles should run on chosen models | `models` |
+| The same agent mistake keeps recurring | `correct`; manual: `/oh-my-claudecode:correct` |
+| Long autonomous work needs an audit trail | `show-me-your-work`; manual: `/oh-my-claudecode:show-me-your-work` |
+| No bundled skill fits the task shape | `figure-it-out` (designs one, validated against anchors); manual: `/oh-my-claudecode:figure-it-out` |
+| A property tests cannot reach needs formal proof | `create-formal-verification-skill`; drifted spec: `maintain-formal-verification-skill`; manual: `/oh-my-claudecode:create-formal-verification-skill`, `/oh-my-claudecode:maintain-formal-verification-skill` |
+| A flow or protocol bug shows up as a path through states | `statechart`; manual: `/oh-my-claudecode:statechart` |
+| The repo needs its own verification commands recorded | `create-verification-skill`; drifted commands: `maintain-verification-skill`; manual: `/oh-my-claudecode:create-verification-skill`, `/oh-my-claudecode:maintain-verification-skill` |
+| Roles should run on chosen models | `models`; manual: `/oh-my-claudecode:models` |
 | Tests should drive the implementation | `tdd` |
 | A test lane is redundant, weak, or unbreakable and needs pruning | `test-audit`; run `/oh-my-claudecode:test-audit` manually |
 | The codebase is getting harder to change | `architecture-survey`; run `/oh-my-claudecode:architecture-survey` manually |
@@ -74,16 +74,16 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A structural refactor needs a code map, test assessment, and checked steps | `refactor`; run `/oh-my-claudecode:refactor` manually |
 | Cross-project status, a periodic report, or a correction to owed work | `manager` (manual: `/oh-my-claudecode:manager`) |
-| A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
+| A measured number needs vetting before it is reported or acted on | `benchmark-checklist`; manual: `/oh-my-claudecode:benchmark-checklist` |
 | A draft needs point-and-fix rounds scored per criterion against a rubric profile | `refine` — run `/oh-my-claudecode:refine` manually |
-| A delegated brief needs cross-cutting judgment guardrails | `principles` |
+| A delegated brief needs cross-cutting judgment guardrails | `principles`; manual: `/oh-my-claudecode:principles` |
 | A prompt the model reads needs rewriting, or a tool description needs measuring | `prompt-craft`; run `/oh-my-claudecode:prompt-craft` manually |
-| An open question needs grounded answers | `research`; external docs: `external-context` |
-| Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
+| An open question needs grounded answers | `research`; external docs: `external-context`; manual: `/oh-my-claudecode:external-context` |
+| Knowledge should compound across sessions | `wiki`; durable project memory: `remember`; manual: `/oh-my-claudecode:remember` |
 | A decision has several viable approaches | `one-three-one` — run `/oh-my-claudecode:one-three-one` manually |
-| A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
+| A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal`; manual: `/oh-my-claudecode:self-improve` |
 | A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
-| Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |
+| Visual work needs verdicts or diagrams | `visual-verdict`; `diagram`; manual: `/oh-my-claudecode:diagram`, `/oh-my-claudecode:visual-verdict` |
 | A project's design needs an audit against a fixed rubric | `design-audit`; run `/oh-my-claudecode:design-audit` manually |
 | Work touches a Figma file or Figma design | `figma` — run `/oh-my-claudecode:figma` manually |
 
@@ -91,31 +91,31 @@ Read the selected recipe before following it. Report its named unavailable-host 
 
 | Job | Skill |
 |---|---|
-| Install, diagnose, configure | `omc-setup`; `omc-doctor`; `configure-notifications` |
-| Manage skills themselves | `skill` (local); `skillify` (extract from session) |
+| Install, diagnose, configure | `omc-setup`; `omc-doctor`; `configure-notifications`; manual: `/oh-my-claudecode:configure-notifications`, `/oh-my-claudecode:omc-doctor`, `/oh-my-claudecode:omc-setup` |
+| Manage skills themselves | `skill` (local); `skillify` (extract from session); manual: `/oh-my-claudecode:skill`, `/oh-my-claudecode:skillify` |
 | A change needs its companion files in the same PR | `co-change`; run `/oh-my-claudecode:co-change` manually |
-| Inspect orchestration state | `trace` (also the tracing lane); `graph` (DAG runtime) |
+| Inspect orchestration state | `trace` (also the tracing lane); `graph` (DAG runtime); manual: `/oh-my-claudecode:graph`, `/oh-my-claudecode:trace` |
 | Cancel a mode | `cancel` |
-| CI is red on a PR you own | `fix-ci`; review threads: `get-pr-comments`; conflicts: `fix-merge-conflicts` |
-| The user missed the session | `ketchup`; as a subtitled video: `ketchup-video`; after a break or crash: `recall` |
-| A brief is vague | `sharpen`; playback before starting: `in-your-own-words` |
-| A reply was too dense | `bro` |
-| An API needs review against its rules | `api-design` — run `/oh-my-claudecode:api-design` manually; types, boundaries and state: `architect` |
+| CI is red on a PR you own | `fix-ci`; review threads: `get-pr-comments`; conflicts: `fix-merge-conflicts`; manual: `/oh-my-claudecode:fix-ci`, `/oh-my-claudecode:fix-merge-conflicts`, `/oh-my-claudecode:get-pr-comments` |
+| The user missed the session | `ketchup`; as a subtitled video: `ketchup-video`; after a break or crash: `recall`; manual: `/oh-my-claudecode:ketchup`, `/oh-my-claudecode:ketchup-video`, `/oh-my-claudecode:recall` |
+| A brief is vague | `sharpen`; playback before starting: `in-your-own-words`; manual: `/oh-my-claudecode:in-your-own-words`, `/oh-my-claudecode:sharpen` |
+| A reply was too dense | `bro`; manual: `/oh-my-claudecode:bro` |
+| An API needs review against its rules | `api-design` — run `/oh-my-claudecode:api-design` manually; types, boundaries and state: `architect`; manual: `/oh-my-claudecode:architect` |
 | User-facing strings need a clarity review | `string-review` — run `/oh-my-claudecode:string-review` manually |
-| Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
+| Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices`; manual: `/oh-my-claudecode:technical-writing`, `/oh-my-claudecode:typescript-best-practices` |
 | A prompt, skill or spec must shrink for a model reader without losing rules | `compress-file` (manual: `/oh-my-claudecode:compress-file`) |
-| The period's authored work needs summarizing | `what-did-i-get-done` |
+| The period's authored work needs summarizing | `what-did-i-get-done`; manual: `/oh-my-claudecode:what-did-i-get-done` |
 | Reference pages need their pattern and structure taken apart | `content-anatomy` (manual: `/oh-my-claudecode:content-anatomy`) |
 | The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` (manual: `/oh-my-claudecode:owner-goals`) |
 | The project's history needs a narrative report, weekly chapters or a local year review | `project-journey` (manual: `/oh-my-claudecode:project-journey`) |
-| A queue must land as one stacked PR chain | `stacked-delivery`; each PR's repairs: [readiness loop](#drive-a-pr-to-merge-ready) |
-| A measured target needs climbing over multiple rounds | `hillclimb` |
+| A queue must land as one stacked PR chain | `stacked-delivery`; each PR's repairs: [readiness loop](#drive-a-pr-to-merge-ready); manual: `/oh-my-claudecode:stacked-delivery` |
+| A measured target needs climbing over multiple rounds | `hillclimb`; manual: `/oh-my-claudecode:hillclimb` |
 | A hook must be written or its misfire debugged | `hook-author` — run `/oh-my-claudecode:hook-author` manually |
-| A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
-| A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
+| A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify`; manual: `/oh-my-claudecode:reflect`, `/oh-my-claudecode:skillify` |
+| A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember`; manual: `/oh-my-claudecode:personal-mode`, `/oh-my-claudecode:remember` |
 | Multi-session work in a repo with `.beads/` needs persistent tasks | `beads` — run `/oh-my-claudecode:beads` manually |
 | A published release needs watching for 24 hours | `release-watch` — run `/oh-my-claudecode:release-watch` manually |
-| The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember`; run `/oh-my-claudecode:screenpipe` manually |
+| The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember`; run `/oh-my-claudecode:screenpipe` manually; manual: `/oh-my-claudecode:remember` |
 | Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
 | A source query needs routing, evidence cards or an ops brief | `connectors` — manual only: run `/oh-my-claudecode:connectors` manually, needs `OMC_CONNECTORS=1` |
 

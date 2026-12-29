@@ -10,6 +10,7 @@ metadata:
     port: pstack-claude
     port-author: Michael Denyer
     port-url: "https://github.com/michael-denyer/pstack-claude"
+disable-model-invocation: true
 ---
 
 # Maintain a verification skill

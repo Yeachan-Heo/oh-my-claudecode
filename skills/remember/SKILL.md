@@ -1,6 +1,7 @@
 ---
 name: remember
 description: "Route knowledge to auto memory, project memory, notepad, CLAUDE.md, or durable docs."
+disable-model-invocation: true
 ---
 
 # Remember

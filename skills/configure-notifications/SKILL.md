@@ -14,6 +14,7 @@ triggers:
   - "setup slack"
   - "slack webhook"
 level: 2
+disable-model-invocation: true
 ---
 
 # Configure Notifications
