@@ -362,7 +362,9 @@ function keptUnderDisableOmc(hook: string, files: Files): boolean {
 /** One unknown finding for hooks that are switched off: the part of the feature that runs in hooks will not work. */
 function hookOff(entry: FeatureEntry, names: readonly string[], cause: string, step: string): Finding {
   if (names.length === 0) return unknown(`${cause}. If ${entry.title} uses hooks, that part will not run.`, step);
-  return unknown(`${cause}, so the hooks ${names.join(', ')} do not run. The part of ${entry.title} that runs in hooks will not work.`, step);
+  const others = (entry.hooks ?? []).filter((hook) => !names.includes(hook));
+  const rest = others.length > 0 ? `Its part in ${others.join(', ')} is not affected.` : `The part of ${entry.title} that runs in hooks will not work.`;
+  return unknown(`${cause}, so the hooks ${names.join(', ')} do not run. ${rest}`, step);
 }
 
 /**

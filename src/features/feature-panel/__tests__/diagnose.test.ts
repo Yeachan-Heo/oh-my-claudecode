@@ -431,7 +431,7 @@ describe('diagnoseFeatureWith', () => {
     );
     const off = findings.find((finding) => finding.message.includes('DISABLE_OMC'));
     expect(off?.message).toContain('the hooks code-pointers do not run');
-    expect(off?.message).not.toContain('git-guardrails');
+    expect(off?.message).toContain('the hooks code-pointers do not run. Its part in git-guardrails is not affected.');
   });
 
   it('gives no hook finding for a command-line feature', async () => {
@@ -1230,7 +1230,7 @@ describe('diagnoseFeatureWith', () => {
 
   it.each([{ DISABLE_OMC: '1' }, { OMC_SKIP_HOOKS: 'pre-tool-use' }])('says for preserve-dirty that the copies before programs stop with %j', async (off) => {
     const findings = await diagnoseFeatureWith(depsWith({ env: { PATH: '', ...off } }), 'preserve-dirty', ctxWith());
-    expect(findings.map((finding) => finding.message).join('\n')).toContain('pre-tool-use do not run');
+    expect(findings.map((finding) => finding.message).join('\n')).toContain('the hooks pre-tool-use do not run. Its part in git-guardrails is not affected.');
   });
 
   it('does not report git-guardrails as switched off by OMC_SKIP_HOOKS, which its script does not read', async () => {
@@ -1242,7 +1242,7 @@ describe('diagnoseFeatureWith', () => {
     );
     const off = findings.find((finding) => finding.message.includes('OMC_SKIP_HOOKS in'));
     expect(off?.message).toContain('the hooks code-pointers do not run');
-    expect(off?.message).not.toContain('git-guardrails');
+    expect(off?.message).toContain('the hooks code-pointers do not run. Its part in git-guardrails is not affected.');
   });
 
   it('tells a session that holds an old settings value to start a new session, when CLAUDECODE is set', async () => {

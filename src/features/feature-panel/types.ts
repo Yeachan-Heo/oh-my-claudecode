@@ -283,7 +283,7 @@ export interface FeatureView extends SwitchView {
   gaps: Gap[];
   /** A manual switch with no variable: the panel cannot see its state. */
   offeredByHand: boolean;
-  /** The `feature` needs as choices: each list names the features of one need, and one of them on is enough. */
+  /** The needs on other features, by name or through a variable, list item or check their switch sets: one feature of each list is enough. */
   requires: string[][];
   appliesAfter: 'restart' | 'next-command' | 'now';
   settings: SettingView[];

@@ -1312,7 +1312,7 @@ function readCodexReply(artifactPath: string, spawnedAt: number): string | null 
 /**
  * Codex replies of one Bash run. `omc ask` prints only the path of its artifact, so the path is read from the output:
  * it must be a `codex-*.md` directly inside the artifact directory of its worktree, and its reply comes from readCodexReply.
- * A relative path (when OMC_STATE_DIR is relative) is resolved against the run's working directory.
+ * A relative path (when OMC_STATE_DIR is relative) is resolved against the root of this working tree.
  */
 function readCodexRunReplies(toolResultText: string, artifacts: AskArtifactLocator, spawnedAt: number | null): string[] {
   if (spawnedAt === null) {
