@@ -113,6 +113,34 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     expect(existsSync(join(config.repoRoot, 'leader.txt'))).toBe(false);
   });
 
+  it.each([false, true])('publishes receiver work after Git pruned the dropped sides (restart: %s)', async (restart) => {
+    const { repoRoot } = config;
+    const { sender, receiver, base, leaderSha, senderSha, receiverSha } = await removeBothSidesAfterCrash();
+    let handle = await start();
+    await handle.registerWorker(receiver.name, base);
+    await handle.registerWorker(sender.name, base);
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    if (restart) await drain(handle);
+    git(receiver.worktreePath, 'reset', '--hard', base);
+    git(receiver.worktreePath, 'cherry-pick', receiverSha);
+    git(sender.worktreePath, 'reset', '--hard', base);
+    git(repoRoot, 'branch', '-D', 'parked');
+    git(join(repoRoot, '.omc', 'team', config.teamName, 'merger'), 'checkout', '--detach', '--force', base);
+    git(repoRoot, 'reflog', 'expire', '--expire=now', '--expire-unreachable=now', '--all');
+    git(repoRoot, 'prune', '--expire=now');
+    for (const sha of [leaderSha, senderSha]) expect(() => git(repoRoot, 'cat-file', '-e', sha)).toThrow();
+    if (restart) {
+      handle = await start();
+      await handle.registerWorker(receiver.name, base);
+    }
+    const kept = fixture.getBranchSha(receiver.branch);
+    for (let poll = 0; poll < 5; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(kept)).toBe(0);
+    expect(existsSync(join(repoRoot, 'sender.txt'))).toBe(false);
+    expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
+  });
+
   it.each(
     (['first', 'second'] as const).flatMap(restored => [false, true].map(restart => [restored, restart] as const)),
   )('waits for both parents of an amended merge when only the %s is restored (restart: %s)', async (restored, restart) => {

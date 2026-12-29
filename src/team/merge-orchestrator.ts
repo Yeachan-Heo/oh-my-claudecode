@@ -875,6 +875,79 @@ function shellExpansionValue(cwd: string, match: RegExpExecArray, variables: Map
   }
 }
 
+/** The index of the `}` that ends the parameter expansion whose `${` is at `index`. */
+function parameterEnd(text: string, index: number, doubleQuoted: boolean): number | undefined {
+  let innerQuoted = false;
+  for (let at = index + 2; at < text.length; at += 1) {
+    const char = text[at]!;
+    let end: number | undefined = at;
+    if (char === '\\') end = at + 1;
+    else if (text.startsWith('${', at)) end = parameterEnd(text, at, doubleQuoted || innerQuoted);
+    else if (char === '`' || text.startsWith('$(', at)) end = substitutionAt(text, at)?.end;
+    else if (char === '"') innerQuoted = !innerQuoted;
+    else if (char === "'" && !doubleQuoted && !innerQuoted) end = text.indexOf("'", at + 1);
+    else if (char === '}' && !innerQuoted) return at;
+    if (end === undefined || end < at) return undefined;
+    at = end;
+  }
+  return undefined;
+}
+
+/**
+ * The text with the `${NAME:-word}` at `index` (also `-`, `=`, `+` and `?`, with or without the colon) replaced by what
+ * the shell uses: the word, or the plain `${NAME}`. Undefined when there is no such expansion. `context` tells how the
+ * shell reads the word: inside double quotes, as part of an assignment (not split), or as plain words.
+ */
+function resolveDefaultValue(
+  text: string,
+  index: number,
+  variables: Map<string, string>,
+  context: 'quoted' | 'assignment' | 'words',
+): string | undefined {
+  const start = /^\$\{([A-Za-z_][A-Za-z0-9_]*|[0-9]+)(:?)([-=+?])/.exec(text.slice(index));
+  const end = start ? parameterEnd(text, index, context === 'quoted') : undefined;
+  if (!start || end === undefined) return undefined;
+  const [opening, name, colon, operator] = start;
+  const word = text.slice(index + opening.length, end);
+  const value = variables.get(name!);
+  const isSet = value !== undefined && !(colon && value === '');
+  let used = `\${${name}}`;
+  if (operator === '+' ? isSet : !isSet && operator !== '?') {
+    // Quotes inside a quoted expansion do not end the outer ones. Elsewhere, operators in the word are plain text.
+    used = word.replace(/\\[\s\S]|\$\([^)]*\)|`[^`]*`|'[^']*'|"[^"]*"|[\s;|&<>()]/g, (part) => {
+      if (context === 'quoted') return part.startsWith('"') ? part.slice(1, -1) : part;
+      return /^[;|&<>()]$/.test(part) || (context === 'assignment' && /^\s$/.test(part)) ? `\\${part}` : part;
+    });
+  } else if (operator === '+') {
+    used = '';
+  }
+  if (operator === '=' && !isSet) {
+    const assigned = resolveDefaultValues(word, variables)
+      .replace(new RegExp(SHELL_EXPANSION, 'g'), (match, plain?: string, braced?: string, directory?: string, quoted?: string) => (
+        variables.get(plain ?? braced ?? '') ?? (/pwd|show-toplevel/.test(directory ?? quoted ?? '') ? '.' : match)
+      ))
+      .replace(/\\([\s\S])|["']/g, '$1');
+    variables.set(name!, assigned);
+  }
+  return text.slice(0, index) + used + text.slice(end + 1);
+}
+
+/** The text of a here-document or an assigned value with every default value resolved. */
+function resolveDefaultValues(text: string, variables: Map<string, string>): string {
+  let resolved = text;
+  for (let index = 0; index < resolved.length; index += 1) {
+    if (resolved[index] === '\\') {
+      index += 1;
+      continue;
+    }
+    const next = resolveDefaultValue(resolved, index, variables, 'quoted');
+    if (next === undefined) continue;
+    resolved = next;
+    index -= 1;
+  }
+  return resolved;
+}
+
 /**
  * Whether text that a command prints may reach something that opens it: through a pipe, a substitution or a file. Only
  * operators the shell reads count, not quoted ones, `||`, `>&2` or `> /dev/null`. A known expansion prints only a path.
@@ -906,7 +979,7 @@ function passesPrintedTextOn(command: string): boolean {
  * commands of a command substitution are read the same way. A here-document is a script for a shell, text for `cat` and
  * for commands that do not read it, and may name files for any other program.
  * `$PWD`, `$(pwd)`, the directories `git rev-parse` prints, environment
- * variables and variables the command itself assigns are expanded first.
+ * variables and variables the command itself assigns are expanded first, also with a default value (`${NAME:-word}`).
  */
 function commandMentionsLeaderPath(
   cwd: string,
@@ -916,7 +989,8 @@ function commandMentionsLeaderPath(
   inherited: ReadonlyMap<string, string> = new Map([...Object.entries(process.env) as Array<[string, string]>, ['PWD', '.']]),
 ): boolean {
   const variables = new Map(inherited);
-  const { command, documents } = splitShellText(commandText);
+  const { command: splitCommand, documents } = splitShellText(commandText);
+  let command = splitCommand;
   let nextDocument = 0;
   let commandDocuments: HereDocument[] = [];
   let word = '';
@@ -1018,7 +1092,7 @@ function commandMentionsLeaderPath(
     && (hasPathSeparator(name) || existsSync(join(cwd, name)))
     && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined);
   const documentMentionsPath = ({ body: text, quoted }: HereDocument): boolean => {
-    const body = quoted ? text : text.replace(new RegExp(`\\\\[\\s\\S]|${SHELL_EXPANSION}`, 'g'), (...match) => (
+    const body = quoted ? text : resolveDefaultValues(text, variables).replace(new RegExp(`\\\\[\\s\\S]|${SHELL_EXPANSION}`, 'g'), (...match) => (
       match[0] === '\\\n' ? '' : match[0].startsWith('\\') ? match[0] : shellExpansionValue(cwd, match as unknown as RegExpExecArray, variables) ?? match[0]
     ));
     // The shell runs command substitutions in a here-document whose end word is not quoted.
@@ -1034,12 +1108,19 @@ function commandMentionsLeaderPath(
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
     if (quote !== "'" && (char === '$' || char === '`')) {
+      const assigns = program === undefined && SHELL_ASSIGNMENT.test(word);
+      const resolved = resolveDefaultValue(command, index, variables, quote ? 'quoted' : assigns ? 'assignment' : 'words');
+      if (resolved !== undefined) {
+        command = resolved;
+        index -= 1;
+        continue;
+      }
       expansion.lastIndex = index;
       const match = expansion.exec(command);
       const value = match ? shellExpansionValue(cwd, match, variables) : undefined;
       if (match && value !== undefined) {
         // Outside quotes the shell splits a value into words, except in an assignment.
-        const splits = !quote && !(program === undefined && SHELL_ASSIGNMENT.test(word));
+        const splits = !quote && !assigns;
         for (const [position, part] of (splits ? value.split(/[ \t\n]+/) : [value]).entries()) {
           if (position > 0) check();
           word += part;
@@ -2775,8 +2856,8 @@ export async function startMergeOrchestrator(
     } catch (err) {
       // A reset to a newly verified base can leave the previous rebase target unreachable.
       if (!isMissingObject(inheritedSha)) throw err;
+      // The base stays: a worker that dropped a lost delivery recovers only while it is known to have had one.
       entry.rebaseBaseSha = undefined;
-      if (entry.baseSha === inheritedSha) entry.baseSha = undefined;
       return false;
     }
   }
