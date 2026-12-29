@@ -402,16 +402,16 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(required).toEqual(['guide.pdf', 'notes.md', 'photo.jpg', 'shot.png']);
   });
 
-  // A file without an extension is judged by its first 8 KB: a NUL byte there makes it binary, so no requirement is saved for it. A NUL
-  // byte after those 8 KB does not.
+  // A file whose extension is not on the binary-extension list is judged by its first 8 KB: a NUL byte there makes it binary, so no
+  // requirement is saved for it. A NUL byte after those 8 KB does not.
   it('saves no requirement on a file with a NUL byte in its first 8 KB, and keeps a text file or one whose NUL comes later', () => {
     const sb = sandbox(ENABLED);
-    writeFileSync(join(sb.project, 'src', 'blob'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]));
-    writeFileSync(join(sb.project, 'src', 'plain'), 'just text\n');
-    writeFileSync(join(sb.project, 'src', 'late-nul'), Buffer.concat([Buffer.alloc(8192, 0x61), Buffer.from([0x00])]));
-    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `src/blob`, `src/plain` and `src/late-nul` before editing.\n');
+    writeFileSync(join(sb.project, 'src', 'blob.raw'), Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01]));
+    writeFileSync(join(sb.project, 'src', 'plain.txt'), 'just text\n');
+    writeFileSync(join(sb.project, 'src', 'late-nul.txt'), Buffer.concat([Buffer.alloc(8192, 0x61), Buffer.from([0x00])]));
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `src/blob.raw`, `src/plain.txt` and `src/late-nul.txt` before editing.\n');
     const required = stateJson(stateOf(sb) as string).required_file_paths.map((path) => basename(path)).sort();
-    expect(required).toEqual(['late-nul', 'notes.md', 'plain']);
+    expect(required).toEqual(['late-nul.txt', 'notes.md', 'plain.txt']);
   });
 
   // OMC_IMAGE_DOWNSCALE: a full Read of a large PNG runs on its copy in <state>/images, named by a hash of the bytes it was made from. PostToolUse
