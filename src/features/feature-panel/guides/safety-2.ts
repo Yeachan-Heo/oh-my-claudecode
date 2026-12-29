@@ -5,7 +5,7 @@ export const guide: GuideFile = {
     'git-safety': {
       does: "If Claude or a script destroys changes you have not committed, you can take the files back. OMC saves the files once for each message you send, before Claude's first change, and again before Claude runs a program. An optional guard refuses git commands that discard such work.",
       when: 'Claude works in a project where you also have changes of your own that are not committed yet.',
-      after: "The copy per message is already on in most git projects; the set adds the one before programs, which start a little later. Files that git ignores are usually not copied. Claude can still run git push and git reset --hard unless you turn on the guard; OMC's unattended modes refuse them. Most copies expire after 7 days.",
+      after: "The copy per message is already on in most git projects; this bundle adds the one before programs, which start a little later. Files that git ignores are usually not copied. Claude can still run git push and git reset --hard unless you turn on the guard; OMC's unattended modes refuse them. Most copies last 7 days.",
       youNeed: 'A project in git, and OMC installed as a Claude Code plugin.',
     },
     'write-checks': {
@@ -15,9 +15,9 @@ export const guide: GuideFile = {
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
     'tamper-checks': {
-      does: 'Three checks look for changes that could give others power over your computer. OMC checks its own hook files (small programs Claude Code starts by itself) for changes, refuses pull requests that give Claude more rights, and scans a skill you import from a web address.',
+      does: "Claude cannot quietly open a pull request that gives it more rights: OMC refuses it. A skill you import from a web address is scanned before it is saved. A third check, off at first, tells you whether OMC's hook files, small programs Claude Code starts by itself, have changed.",
       when: 'You install skills written by strangers, or Claude opens pull requests in a project with .claude settings.',
-      after: 'A changed hook still runs and only the debug log says so; run omc hook-integrity verify to check. Commands such as cp notes.txt ~/ are now refused, because the saved fingerprints lie below your home folder. A clean skill scan is no proof that the skill is safe.',
+      after: 'The refusal is a warning sign, not a lock: Claude can repeat the command with an approval in front. A clean scan does not prove that a skill is safe. The check of the hook files is off because it also refuses commands such as cp notes.txt ~/, and it reports a changed file only in a debug log.',
       youNeed: 'OMC installed as a Claude Code plugin. The skill scan also needs curl and the omc command.',
     },
     'private-data': {
@@ -41,7 +41,7 @@ export const guide: GuideFile = {
     'protected-effects': {
       does: 'A program of your own decides whether Claude may do things such as publish a release. OMC stops the commands you list in a rules file, and Claude has to hand the action to your program, which carries it out or refuses.',
       when: 'Claude may prepare a release, but nothing may go out before the approval system of your company agrees.',
-      after: 'OMC brings no approval program: you write it. Without a rules file no command is held back. With one, Claude also cannot git clean the whole project or delete a path held in a variable. Rules match plain text, so other wording passes, and they stay after you turn this set off.',
+      after: 'OMC brings no approval program: you write it. Without a rules file no command is held back. With one, Claude also cannot git clean the whole project or delete a path held in a variable. Rules match plain text, so other wording passes, and they stay after you turn this bundle off.',
       youNeed: 'A program that answers JSON requests, its command in OMC_EFFECT_PROVIDER_CMD, and rules in .omc/effect-accept.json. The section Provider Effects in docs/TOOLS.md shows both formats.',
     },
   },
@@ -152,7 +152,7 @@ export const guide: GuideFile = {
     'public-boundary': {
       does: 'OMC reads what Claude sends to GitHub with gh, git push or a GitHub tool. The call is refused if the text holds a password or key, a path on your computer such as /home/name, or a word you listed as internal. Claude is told the kind and the line.',
       when: 'Claude pastes a log into a public issue, and the log shows your user name and a token.',
-      after: 'Harmless text is refused too, for example /tmp/x.log as a path. So is text OMC cannot read, such as --body "$(cat notes.md)". Pushes to private repositories are checked until publicBoundary.publicRemotes in .omc-config.json lists the public ones. curl is not checked. It works only in the plugin install.',
+      after: 'Harmless text is refused too, for example /tmp/x.log as a path. So is text OMC cannot read, such as --body "$(cat notes.md)". Pushes to private repositories are checked until publicBoundary.publicRemotes in ~/.claude/.omc-config.json lists the public ones. curl is not checked. It works only in the plugin install.',
       with: [
         { feature: 'redact-tool-output', why: 'Masks known keys in results, so Claude does not copy them into a post.' },
       ],
@@ -197,7 +197,7 @@ export const guide: GuideFile = {
     'secrets-probe': {
       does: 'OMC writes down which kinds of input forms Claude Code says it supports. Its developers use the record to find out whether a secret could be typed into a form and not only into a terminal.',
       when: 'You help to develop OMC and test secret requests in your version of Claude Code.',
-      after: 'Nothing changes in the chat, and the record contains no secret. Each start of the OMC tools replaces the file secret-probe.json in ~/.omc/state. In the OMC folder, node scripts/secret-probe.mjs capabilities prints it.',
+      after: 'Nothing changes in the chat, and the record contains no secret. Each start of the OMC tools replaces the file secret-probe.json in ~/.omc/state. The command node ~/.claude/plugins/cache/omc/oh-my-claudecode/<version>/scripts/secret-probe.mjs capabilities prints it.',
       with: [
         { feature: 'tools-secrets', why: 'The record is about its requests; without it there is nothing to test.' },
       ],
@@ -237,7 +237,7 @@ export const guide: GuideFile = {
       ],
     },
     'tools-http': {
-      does: "Other programs on this computer can use OMC's tools, for example to read its notes. The command omc tools serve starts a small server, and each request must carry the token you set in OMC_TOOLS_HTTP_TOKEN.",
+      does: "Other programs on this computer can use OMC's tools, for example to read its notes. The command omc tools serve starts a small server, and each request sends your token, set in OMC_TOOLS_HTTP_TOKEN, in the header Authorization: Bearer <token>.",
       when: "A script or editor of yours should read OMC's notes without starting Claude.",
       example: "omc tools call notepad_read prints OMC's notes for the project. This single call needs no server.",
       after: 'This panel cannot start the server. Whoever has the token, at least 24 characters long, can run the open tools, and nobody asks you first. At the start only tools that just read are open; OMC_TOOLS_HTTP_ALLOW opens others by name. Secrets and python_repl stay closed. Other computers cannot connect.',
@@ -252,7 +252,7 @@ export const guide: GuideFile = {
   },
   options: {
     OMC_AUTO_COMMIT_DIRTY: 'On by default. Turn it off if OMC should not commit your own work. Your changes then stay uncommitted, but if Claude edits the same file, its commit contains your changes to that file too.',
-    OMC_CONTENT_RULES_WHEN: 'Turn it on for rules with a when block; without it the block is ignored. If a rule asks a judge model, that model gets masked text, may cost money and needs OMC_JEV=content-rule-judge:active plus TYPESAFE_API_KEY or a local endpoint.',
+    OMC_CONTENT_RULES_WHEN: 'Turn it on for rules with a when block, otherwise ignored. With OMC_JEV=content-rule-judge, a judge question sends masked text and may cost money; only :active uses the answer. Needs TYPESAFE_API_KEY or a local endpoint.',
     OMC_PUBLIC_BOUNDARY_LOCK: 'Turn it on if Claude works alone and must not loosen the rules. Shell commands that name .omc-config.json are then refused. After you change a rule yourself, sends are refused until you start a new session.',
     OMC_REDACT_KEY_SHAPES: 'Turn it on if your notifications carry command output or answers. It also hides lines such as API_KEY=value, not only known token formats. Harmless text such as PASSED=42 is masked too. It works without the masking of tool output.',
   },

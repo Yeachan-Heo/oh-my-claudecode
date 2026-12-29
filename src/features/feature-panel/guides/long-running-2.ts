@@ -3,21 +3,21 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'stop-order': {
-      does: 'When Claude is about to finish, five OMC checks can each object with a message of their own. This set joins them into one, the most important first. A second part, for reviews by Codex in ralph, a mode that works until a task is done, does not work properly yet.',
+      does: 'When Claude is about to finish, five OMC checks can each object with a message of their own. This bundle joins them into one, the most important first. A second part, off at first, is stricter about reviews by Codex in ralph, a mode that works until a task is done.',
       when: 'Claude tries to finish a long run and gets three separate orders to keep going.',
-      after: 'The five checks stay as strict; only their answers are joined. Leave the Codex review rule out for now: with it, a ralph run with --critic=codex never sees an approval and never ends by itself. Two add-ons stay off; they change when Claude may stop.',
+      after: 'The five checks stay as strict; only their answers are joined. With the Codex part on, a review by Codex counts only when Claude ran it as one plain command. Otherwise ralph goes on and Claude asks Codex again, which costs another paid review. Two add-ons stay off; they change when Claude may stop.',
       youNeed: 'OMC installed as a Claude Code plugin, for the joined reply. The review rule matters only in ralph runs with --critic=codex, which need the codex program.',
     },
     'autopilot-runs': {
       does: 'Autopilot turns your idea into working code by itself, and here you decide how. Run settings limit repeated tests and reviews, skip steps or make autopilot wait for your yes. A named workflow is a saved order of stages that you start by its name.',
       when: 'Autopilot has been testing and fixing for an hour, and you want a limit or a moment to step in.',
-      after: 'The panel can switch the two pauses and the two skipped steps. Limits and workflows you write yourself in .claude/omc.jsonc or your user config. Most run settings are instructions that Claude can miss; OMC enforces only maxIterations. Pauses and skipped steps do not apply to named workflows.',
+      after: 'The panel can switch the two pauses and the two skipped steps. Limits and workflows you write yourself in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc. Most run settings are instructions that Claude can miss; OMC enforces only maxIterations. Named workflows ignore pauses and skipped steps.',
       youNeed: 'Nothing else for the run settings. Named workflows need Linux with the flock program.',
     },
     'scheduled-watch': {
       does: 'Your chat tells you what happened in a project while you were away. A watcher runs in the background and reports new commits, a changed branch and tmux terminals that have gone quiet. It can also follow pull requests and automatic checks of one GitHub repository.',
       when: 'A colleague merges your pull request during lunch, and you want to hear about it on your phone.',
-      after: 'Turning this on starts nothing. Run omc event-watch start in the project, and add --gh owner/repo for GitHub. Commit titles and terminal lines with your keywords are sent to the chat. Run omc event-watch stop before you turn the set off, otherwise the watcher keeps running.',
+      after: 'Turning this on starts nothing. Run omc event-watch start in the project, and add --gh owner/repo for GitHub. Commit titles and terminal lines with your keywords are sent to the chat. Run omc event-watch stop before you turn this bundle off, otherwise the watcher keeps running.',
       youNeed: 'git, and a connected Telegram, Discord, Slack, Feishu or webhook. For GitHub, the gh program, signed in.',
     },
   },
@@ -29,10 +29,10 @@ export const guide: GuideFile = {
       with: [],
     },
     'stop-gate-strict-critic': {
-      does: 'It is meant to stop other text from passing as Codex\'s approval in ralph, a mode that works until a task is done. Only a single omc ask codex command then counts. Such a command prints just the name of its answer file, so no approval is seen.',
-      when: 'The review and a second command ran in one line, and ralph took the output of the second for a yes from Codex.',
-      example: 'A plain omc ask codex --agent-prompt critic "..." counts as the review, but shows only a file name, not the verdict.',
-      after: 'Leave it off for now. With it, a ralph run with --critic=codex never sees the approval and never ends by itself: after each message of yours, Claude is sent back for another paid Codex review. End such a run with /oh-my-claudecode:cancel. Without --critic=codex it changes nothing.',
+      does: 'In a ralph run started with --critic=codex, Codex decides when the work is finished. Ralph is a mode that works until a task is done. With this on, the review counts only when Claude ran omc ask codex as one command of its own, not joined with others.',
+      when: 'Claude put the Codex review and other commands in one line, and you want a review of its own before ralph may finish.',
+      example: 'omc ask codex --agent-prompt critic "..." counts as the review. The same command with && npm test behind it does not, and Claude has to ask Codex again.',
+      after: "Ralph ends once Codex approves in a review that counts. A review inside a longer command costs you a second paid one. OMC reads the verdict from the file with Codex's answer, with or without this switch, so other text on the screen cannot pass as a yes. Without --critic=codex it changes nothing.",
       with: [],
     },
     'stop-gate-fallthrough': {
@@ -53,7 +53,7 @@ export const guide: GuideFile = {
       does: 'You decide how far autopilot goes without you. It describes your idea in detail, plans, writes the code, tests and reviews it. You can limit how often it repeats tests and reviews, leave those steps out, or have it wait for your yes after the description or the plan.',
       when: 'Autopilot should build a feature, but you want to read the plan before it writes any code.',
       example: 'With {"autopilot": {"pauseAfterPlanning": true}} in .claude/omc.jsonc, autopilot makes the plan and then asks you before it goes on.',
-      after: 'Nothing changes until you set a key in .claude/omc.jsonc or your user config. Most keys are instructions that Claude can miss. The OMC plugin enforces only maxIterations, 1 to 19: how often it sends autopilot back to work. The default limit is 20. After the limit, the run is kept and you can resume it.',
+      after: 'Nothing changes until you set a key in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc. Most keys are instructions that Claude can miss. The plugin enforces only maxIterations, 1 to 19: how often it sends autopilot back to work, by default 20 times. After the limit, the run is kept and you can resume it.',
       with: [
         { feature: 'autopilot-workflows', why: 'Pauses and skipped steps do not apply there: a named workflow has its own stages.' },
       ],
@@ -62,14 +62,14 @@ export const guide: GuideFile = {
       does: 'Autopilot goes through the stages you saved, and OMC holds Claude at each one until it is finished. Every workflow starts with a reviewed plan and the coding. You can add ralph, a loop that works until the result is confirmed, a test stage called qa, or both.',
       when: 'You build many small features the same way and want plan, code and tests each time, in that order.',
       example: 'Save {"version": 1, "stages": ["ralplan", "execution", "qa"]} as plan-build-qa, then run /oh-my-claudecode:autopilot --workflow plan-build-qa add a search box.',
-      after: 'Every stage uses paid model time. Claude cannot finish before the last stage is done; /oh-my-claudecode:cancel ends the run. It needs Linux with the flock program. You write workflows under autopilot.workflows in .claude/omc.jsonc or your user config, and only four fixed stage lists are allowed.',
+      after: 'Every stage uses paid model time. Claude cannot finish before the last stage is done; /oh-my-claudecode:cancel ends the run. It needs Linux with the flock program. You write workflows under autopilot.workflows in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc; only four fixed stage lists are allowed.',
       with: [],
     },
     'event-watch': {
       does: 'You get a chat message when something happens in a project: a new commit, another branch, or no new output for 10 minutes in tmux, a program that keeps terminals running. If you ask for it, the watcher also reports pull requests and automatic checks on GitHub.',
       when: 'A long build runs in a terminal, and you want to know that it has gone quiet without looking at it.',
       example: 'omc event-watch start --gh my-team/shop watches the current project, your tmux terminals and the GitHub repository my-team/shop.',
-      after: 'Commit titles and terminal lines with keywords you set go to the chat. Run omc event-watch stop before turning this off: later the command is refused while the watcher runs on. After a computer restart, start it again. It needs git, notifications enabled in .omc-config.json and, for --gh, the gh program, signed in.',
+      after: 'Commit titles and terminal lines with keywords you set go to the chat. Run omc event-watch stop before turning this off: later the command is refused while the watcher runs on. After a computer restart, start it again. It needs git, notifications enabled in ~/.claude/.omc-config.json and, for --gh, gh, signed in.',
       with: [
         { feature: 'telegram', why: 'One way to get the messages. Discord, Slack, Feishu or a webhook work too.' },
       ],

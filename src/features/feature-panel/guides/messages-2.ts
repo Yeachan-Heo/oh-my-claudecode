@@ -20,9 +20,9 @@ export const guide: GuideFile = {
       ],
     },
     whatsapp: {
-      does: 'A WhatsApp account that you link by scanning a QR code sends the notices to one person or group. You need no business number from Meta. OMC signs in with Baileys, a program library that WhatsApp did not make. It reads private chats only, not groups.',
+      does: 'A WhatsApp account that you link by scanning a QR code sends the notices to one person or group. OMC signs in with Baileys, a library that WhatsApp did not make. The code is a file: ~/.local/state/omc/notify/whatsapp-auth/pairing-qr.txt (macOS, Windows: under ~/.omc/state).',
       when: 'You want the notices in WhatsApp, have no Meta business account and own a spare phone number.',
-      after: 'Ban risk: use a spare number. First run omc setup whatsapp --accept-ban-risk, then scan pairing-qr.txt from the OMC state folder, made while Reply to notifications is on. Answers need your id in OMC_WHATSAPP_ALLOWED_USERS and a notifications.reply.routes entry with "activation": "always" (OMC_REPLY_ROUTES=1).',
+      after: 'Ban risk: use a spare number. First run omc setup whatsapp --accept-ban-risk, then scan the QR code, made while Reply to notifications is on. Answers need your id in OMC_WHATSAPP_ALLOWED_USERS and a notifications.reply.routes entry with "activation": "always" (OMC_REPLY_ROUTES=1). Groups are not read.',
       with: [
         { feature: 'reply-enabled', why: 'Required for linking the account: it creates the QR code you scan.' },
         { feature: 'whatsapp-cloud', why: 'The official alternative: a business number from Meta, no personal account.' },
@@ -39,9 +39,9 @@ export const guide: GuideFile = {
       ],
     },
     'zalo-personal': {
-      does: 'Notices are sent from a personal Zalo account that you link by scanning a QR code, to one person or one group. Zalo is a messenger used mostly in Vietnam. OMC signs in with zca-js, a program library that Zalo did not make. For a group, set OMC_ZALO_PERSONAL_HOME_TYPE=group.',
+      does: 'Notices go from a personal Zalo account, linked by a QR code, to one person or, with OMC_ZALO_PERSONAL_HOME_TYPE=group, one group. Zalo did not make zca-js, the library used. The code is ~/.local/state/omc/notify/zalo-personal/pairing-qr.png (macOS, Windows: under ~/.omc/state).',
       when: 'You use Zalo, do not want to set up a bot there and have a second account that can send the notices.',
-      after: 'Zalo can restrict such an account, so link a spare one. Nothing is sent until you scan pairing-qr.png, made in the OMC state folder while Reply to notifications is on. Answers need your id in OMC_ZALO_PERSONAL_ALLOWED_USERS and a route with "activation": "always" in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
+      after: 'Zalo can restrict such an account, so link a spare one. Nothing is sent until you scan the QR code, which is made while Reply to notifications is on. Answers need your id in OMC_ZALO_PERSONAL_ALLOWED_USERS and a route with "activation": "always" in notifications.reply.routes (OMC_REPLY_ROUTES=1).',
       with: [
         { feature: 'reply-enabled', why: 'Required for linking the account: it creates the QR code you scan.' },
         { feature: 'zalo-bot', why: 'The official alternative: Zalo\'s bot service, no personal account.' },
@@ -116,7 +116,7 @@ export const guide: GuideFile = {
       ],
     },
     'secrets-op': {
-      does: 'Your chat tokens stay in the password manager 1Password. The file .omc-config.json holds only a reference under secrets.op, such as op://vault/item/field, and OMC asks 1Password\'s command line program, op, for the value when it needs it.',
+      does: 'Your chat tokens stay in the password manager 1Password. The file ~/.claude/.omc-config.json holds only a reference under secrets.op, such as op://vault/item/field, and OMC asks 1Password\'s command line program, op, for the value when it needs it.',
       when: 'You already use 1Password and do not want a bot token as plain text in a settings file.',
       after: 'Among chat apps it covers the tokens and webhook links of Telegram, Discord and Slack and the Feishu app secret. It needs a 1Password service account token in ~/.omc/secrets/op-token that only you can read. If op fails or takes over a second, that notice may not arrive. A token in the settings or shell normally wins.',
       with: [
@@ -126,7 +126,7 @@ export const guide: GuideFile = {
       ],
     },
     'secrets-helper': {
-      does: 'Your chat tokens can stay in any password manager that a command can read. OMC runs the command you wrote under secrets.command in .omc-config.json and takes the tokens it prints, one NAME=value on each line.',
+      does: 'Your chat tokens can stay in any password manager that a command can read. OMC runs the command you wrote under secrets.command in ~/.claude/.omc-config.json and takes the tokens it prints, one NAME=value on each line.',
       when: 'Your bot token is in pass or the macOS Keychain, and you do not want a second copy in a settings file.',
       example: 'Your script prints OMC_TELEGRAM_BOT_TOKEN=123:abc. The next notice uses that token, and no settings file contains it.',
       after: 'Write the command as a JSON list of words. Expect it to run for each notice; if it takes over a second, that notice may not arrive. A token already in the settings or shell normally wins. From chat apps, only the tokens and webhook links of Telegram, Discord and Slack and the Feishu app secret are read.',

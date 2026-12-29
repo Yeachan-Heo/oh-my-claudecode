@@ -5,8 +5,8 @@ export const guide: GuideFile = {
   features: {
     'jev-onnx': {
       does: 'Keeps Jev\'s questions on this computer: a small server answers them, so excerpts of your session do not go to the Jev service. It uses a downloaded model that can only pick between given answers. OMC_JEV_ENDPOINT must hold its address.',
-      when: 'You want to try Jev\'s judgments on work that must not leave your computer, or you have no Jev API key.',
-      example: 'Run OMC_JEV_ONNX=1 omc jev-onnx serve in one terminal. In another, start Claude with OMC_JEV=context-pruning and OMC_JEV_ENDPOINT=http://127.0.0.1:8768/v1/systemone: answers are only logged.',
+      when: "You want to try Jev's judgments without sending text to the Jev service, or you have no Jev API key.",
+      example: 'Run omc jev-onnx serve in one terminal. In another, start Claude with OMC_JEV=context-pruning and OMC_JEV_ENDPOINT=http://127.0.0.1:8768/v1/systemone: answers are only logged.',
       after: 'The switch only permits the server. In the same project, first run omc jev-onnx install-runtime and omc jev-onnx download gliclass-edge-v3.0 (about 130 MB), then keep serve running. For text over about 1,500 characters OMC\'s rule decides. In one small test this model did no better than one fixed answer.',
       with: [
         { feature: 'jev', why: 'Asks the questions. Without it the server has nothing to answer.' },

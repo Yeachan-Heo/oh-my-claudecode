@@ -3,9 +3,9 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'team-run': {
-      does: 'The command omc team starts several AI programs on one job, such as Claude Code, Codex or Gemini, each in its own terminal pane. Give one numbered item per worker and each gets its own; a mismatch can be refused. The set adds load and shared-file warnings and counts results.',
+      does: 'You get several AI programs working on one job at once, such as Claude Code, Codex or Gemini, each in its own terminal pane. Number the parts of the job and each worker gets one. OMC warns you when the computer is busy or two workers edit one file, and counts the results.',
       when: 'A job has three separate parts, such as tests, docs and a bug fix, and you want them done at the same time.',
-      after: 'omc team works without this set too, and every worker uses up your subscription or API credit. Two parts act only in the skill /oh-my-claudecode:team, which uses Claude helpers: the order of steps and the readiness check. The number of workers, their roles and other AI programs are set by hand.',
+      after: 'omc team works even with this bundle off. Every worker uses up your subscription or API credit. The part that keeps the steps in order acts only in the skill /oh-my-claudecode:team, which uses Claude helpers. The check of the final report is off at first. You set the number of workers and other AI programs by hand.',
       youNeed: 'tmux, a program that keeps terminals running (psmux on Windows), and the command-line program of each worker, installed and signed in. Workers use Claude Code unless you name another.',
     },
     'team-delivery': {
@@ -15,7 +15,7 @@ export const guide: GuideFile = {
       youNeed: 'A git project. Pull requests need the GitHub program gh, signed in, and a remote named origin. Automatic merge needs a branch other than main or master.',
     },
     'team-worker-safety': {
-      does: 'Before a worker starts, OMC checks that other users of the computer cannot change its program. A saved start that points to a temporary folder is refused. Read-only questions sent to Claude or Codex with omc ask run without MCP servers, add-ons that give an AI more tools.',
+      does: 'You can be surer which programs your team workers really start. OMC refuses a worker whose program other users of the computer can change, or that would come back from a temporary folder. Read-only questions to Claude or Codex run without MCP servers, their extra tools.',
       when: 'You run teams on a computer that other people use too, and want to be sure which programs your workers really start.',
       after: 'A worker whose program fails a check does not start. Workers can still edit files and run commands without asking. To hold reviewers to reading, turn on Read-only team roles. To keep workers away from your other files, run them in containers. On Windows the program file is not checked.',
       youNeed: 'A working omc team. The optional containers need Docker or Podman and an image with the worker program, git and omc.',
@@ -86,7 +86,7 @@ export const guide: GuideFile = {
       does: 'Helps when workers do not start, miss a message or leave programs running. Each option below changes one detail of how omc team starts, watches or closes its workers. Longer waiting times are set with variables.',
       when: 'On a slow computer omc team gives up on a worker that would have been ready a few seconds later.',
       example: 'Run OMC_TEAM_READY_TIMEOUT_MS=90000 omc team 2:claude "fix the tests". OMC now waits up to 90 seconds for a worker to be ready, not 30.',
-      after: 'There is no single switch, and a team that runs well needs none of this. You can turn on the options here. Waiting times are different: when you type omc team in your own terminal, set them in that terminal, because OMC does not read them from settings.json there.',
+      after: 'There is no single switch, and a team that runs well needs none of this. You can turn on the options here. Waiting times for the start of workers you write yourself in the env block of ~/.claude/settings.json. omc team reads them there, also in your own terminal; a value set in the terminal wins.',
       with: [],
     },
     'team-routing': {
@@ -111,7 +111,7 @@ export const guide: GuideFile = {
       does: 'Each worker hands in its work as a pull request, a proposed change on GitHub. It works in its own copy of the project, sends its branch to GitHub and gives you the link. A worker that changed files cannot finish its task without that link.',
       when: 'You want to read what each worker did, one change at a time, before any of it reaches your branch.',
       example: 'On a clean branch run omc team 1:claude "add tests for the login form". The worker opens a pull request against the branch you are on.',
-      after: 'Merging stays with you: Claude workers are refused gh pr merge, other programs are only told not to use it. Workers may push only their own branch. It needs the GitHub program gh, signed in, a remote named origin and git 2.31 or newer. If gh fails, the worker reports its task as failed.',
+      after: 'Claude workers are refused gh pr merge and any push except of their own branch; other programs are only told not to merge or push your branch. It needs the GitHub program gh, signed in, a remote named origin and git 2.31 or newer. If gh fails, the worker reports its task as failed.',
       with: [
         { feature: 'team-stack-base', why: 'Lets a worker build on the finished work of another before that is merged.' },
         { feature: 'team-container', why: 'In a container a worker is not held to pushing only its own branch.' },
@@ -121,7 +121,7 @@ export const guide: GuideFile = {
       does: 'The workers\' changes appear in your branch while they are still working. OMC commits what each worker writes, merges it into the branch you started from and passes it on to the other workers.',
       when: 'The workers build parts that depend on each other, and each needs the latest code of the others.',
       example: 'git switch -c team-work, then omc team 2:claude --auto-merge "add a search page". The option --auto-merge does the same for one team without this switch.',
-      after: 'Nobody reviews a change before it is in your branch, and files a worker leaves are committed too, except ignored ones. A start on main or master is refused. When changes clash, the merge waits to be solved; the only note is in leader/inbox.md in the team\'s state folder. omc team shutdown <team-name> stops merging.',
+      after: 'Nobody reviews a change before it is in your branch, and files a worker leaves are committed too, except ignored ones. A start on main or master is refused. When changes clash, the merge waits; the only note is in .omc/state/team/<team-name>/leader/inbox.md. omc team shutdown <team-name> stops merging.',
       with: [],
     },
     'team-stack-base': {

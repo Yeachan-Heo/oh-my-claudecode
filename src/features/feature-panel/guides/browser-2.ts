@@ -5,7 +5,7 @@ export const guide: GuideFile = {
     'desktop-control': {
       does: 'Claude can read the windows of programs on your desktop and click and type in them. You pick the way: with pictures of the screen, through a separate driver program, or, on Linux, through the text that programs give to screen readers.',
       when: 'The work is in a program that has no commands and no web page, such as an old accounting program.',
-      after: 'Claude acts on your real desktop, and what it reads goes into the conversation. Neither way asks before a click; only Claude Code\'s permission questions do. Turning the screen way off ends the plugin\'s block on terminals and password managers, but keeps the driver: remove it by hand. Restart Claude Code after changes.',
+      after: 'Claude acts on your real desktop, and what it reads goes into the conversation. Neither way asks before a click. The screen way blocks only launching terminals and password managers, not using open ones. Turning it off ends that block but keeps the driver: remove it by hand. Restart Claude Code after changes.',
       youNeed: 'For the screen: the program qwen-cua-driver, installed by you. For Linux windows: python3-gi, gir1.2-atspi-2.0 and xdotool. On Linux both ways need X11.',
     },
     'web-search': {
@@ -17,7 +17,7 @@ export const guide: GuideFile = {
     'mcp-servers': {
       does: 'You can search a public list of MCP servers, the programs that give Claude extra tools, and add one from the terminal. Claude is also told at session start when a server that you listed as required is not connected.',
       when: 'You use several servers and notice only in the middle of a task that one of them is not running.',
-      after: 'The search works without this set. The warning normally says nothing until you list your servers under mcp.required in .omc-config.json in your Claude settings folder, and it shows the last check, not the current moment. Starting servers on request and calling them from the terminal stay off until you turn them on.',
+      after: 'The search works even with this bundle off. The warning normally says nothing until you list your servers under mcp.required in ~/.claude/.omc-config.json, and it shows the last check, not the current moment. Starting servers on request and calling them from the terminal stay off until you turn them on.',
       youNeed: 'For the warning: OMC as a Claude Code plugin and a project in git. For servers from the list: npx, which comes with Node.js.',
     },
     'special-files': {
@@ -31,7 +31,7 @@ export const guide: GuideFile = {
     computer: {
       does: 'Claude takes pictures of your screen, which go into the conversation, reads the parts of a window, clicks, types and starts programs. The work is done by qwen-cua-driver, a separate program that OMC adds to the tool servers of Claude Code and Codex.',
       when: 'You want Claude to check a desktop program the way a person would: open it, press a button and look at the result.',
-      after: 'The driver never asks before acting. With OMC as a plugin, Claude may not open terminals or password managers or type API keys OMC knows; plain passwords get through. Turning this off ends this guard, not the driver: delete qwen-cua-driver from the OMC, Claude and Codex settings. Linux needs X11. Restart afterwards.',
+      after: 'It never asks. The OMC plugin stops only launching terminals and password managers and typing text like an API key; open windows and plain passwords are not protected. Turning this off ends the guard but keeps the driver: delete qwen-cua-driver from the OMC, Claude and Codex settings. Linux needs X11. Restart after.',
       with: [
         { feature: 'desktop', why: 'On Linux, reads windows as text and needs no separate driver.' },
       ],
@@ -73,14 +73,14 @@ export const guide: GuideFile = {
     'mcp-health': {
       does: 'Claude learns at the start that a server it needs is down, and does not count on its tools. An MCP server is a program that gives Claude extra tools. OMC runs claude mcp list in the background, and the next session gets the result.',
       when: 'A task depends on your database server, and Claude should know that it is down before the work begins.',
-      example: 'Put "mcp": {"required": ["github"]} in .omc-config.json in your Claude settings folder. If the server is down, Claude reads "github: failed (required)".',
+      example: 'Put "mcp": {"required": ["github"]} in ~/.claude/.omc-config.json. If the server is down, Claude reads "github: failed (required)".',
       after: 'Without that list it normally says nothing: other servers are named only if tool search in Claude Code is off. The result comes from an earlier check, up to 24 hours old, so the first session shows nothing. It needs OMC as a plugin and a git project. omc doctor mcp checks at once, even with this off.',
       with: [],
     },
     'ext-manager': {
       does: 'MCP servers that you seldom use stay out of your sessions until Claude needs one. Such a server is a program that gives Claude extra tools. Claude searches the servers you marked as dormant, starts one and can stop it again.',
       when: 'You have ten servers, need most of them once a month, and all of them start with every session.',
-      after: 'First add "dormant": true to a server in mcp-registry.json in the OMC config folder, run omc setup and restart Claude Code. Only servers started by a command can be woken; one with a web address stays unavailable while it is marked. After you turn this off, run omc setup again to get the marked servers back.',
+      after: 'First add "dormant": true to a server in ~/.config/omc/mcp-registry.json (macOS and Windows: ~/.omc/mcp-registry.json), run omc setup and restart Claude Code. Only servers started by a command can be woken; one with a web address stays unavailable. After you turn this off, run omc setup again to get them back.',
       with: [],
     },
     'mcp-call': {

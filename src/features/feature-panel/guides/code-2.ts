@@ -3,9 +3,9 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'lean-reading': {
-      does: 'Large files and repeated reads take up less of the conversation. Claude gets a warning at its first full read of a large file and is refused after that. A large source file is shown as an outline, and reading an unchanged file a second time is refused once.',
+      does: 'Large files and repeated reads take up less of the conversation. A first full read of a large file gets a warning, later ones are refused. A large source file is shown as an outline instead. Reading unchanged lines again is refused, and asking once more gets them.',
       when: 'Long sessions fill up quickly because Claude keeps loading whole files to look at a few lines.',
-      after: 'The limit on large files and the skipping of loaded rules are on by default; the set adds the outline and the check for repeated reads. The limit never blocks a read of chosen lines; the repeat check can refuse one once. The outline does not work in WSL or the permission mode auto; a large file then gets the warning.',
+      after: "On by default: the limit on large files, and leaving out rule files Claude Code already loaded. This bundle adds the outline and the check for repeated reads. Reads of chosen lines pass the limit; the check may refuse one once. In WSL or Claude Code's auto mode there is no outline, only the warning and refusals.",
       youNeed: 'OMC installed as a Claude Code plugin. The outline also needs the npm package @ast-grep/napi and works for JavaScript, TypeScript and Python.',
     },
     'skill-library': {
@@ -17,7 +17,7 @@ export const guide: GuideFile = {
     'project-extensions': {
       does: 'Claude can use tools that are not part of OMC. They come from a server that one of your skills names, or from small tool files that you write yourself. You pick one of the two or both.',
       when: 'You have a script or a service that Claude should call as a tool, without changing OMC.',
-      after: 'Tool files and local servers run on your computer with your rights; a web server receives what Claude sends it. Tools and servers named by the project stay refused unless you trust it. Your own tool files are deprecated and go away in the next major version of OMC. Restart Claude Code to get the tools.',
+      after: "Tool files and local servers run with your rights; web servers get what Claude sends. Tools and servers a project names are refused unless you turn on Run programs named by the project. OMC's next major version drops tool files; for new tools use an MCP server (claude mcp add). Restart Claude Code to get the tools.",
       youNeed: 'A skill whose SKILL.md file names a server, or a tool file that you wrote.',
     },
   },
@@ -88,13 +88,13 @@ export const guide: GuideFile = {
       does: 'Once a day the Claude model Haiku reads parts of your past sessions. It rewrites the learned skills of the project that were used, and suggests a new wording for a saved instruction that you have corrected since. omc tune review lists the suggestions.',
       when: 'You correct Claude on the same point every week, although a skill of the project should cover it.',
       example: 'Run omc tune on in the project. If a rewritten skill is worse, omc tune revert <skill> brings the old text back.',
-      after: 'It sends session text to Claude, in paid calls: by default up to 10 a day for skills and 10 for instructions (OMC_TUNER_DAILY_CALLS). Skills are rewritten without asking you. Until you confirm or reject it, Claude reads a suggestion instead of your instruction. The daily run needs the OMC plugin and 30 quiet minutes.',
+      after: 'Paid calls send session text to Claude: by default up to 10 a day for skills, 10 for instructions (OMC_TUNER_DAILY_CALLS). Skills change without asking. A suggested instruction replaces yours until you run omc tune confirm or reject. Daily runs need the plugin and start with a session, if others were idle 30 minutes.',
       with: [],
     },
     'skill-mcp': {
       does: 'Some skills name an MCP server, a program or web service that offers tools to Claude. With this on, Claude can list the tools of such a server and call them. The server starts at the first call and closes after five minutes without one.',
       when: 'You wrote a skill about your documentation, and it should look up pages through a server.',
-      after: 'A local server runs as a program with your rights. A server on the web receives what Claude sends in each call; if it asks for a login, Claude gives you the address, and the login token is saved in the OMC config folder. Servers from skills of the project are refused by default. Restart Claude Code to get the tools.',
+      after: 'A local server runs as a program with your rights. A server on the web receives what Claude sends in each call; if it asks for a login, Claude gives you the address, and the login token is saved on this computer. Servers from skills of the project are refused by default. Restart Claude Code to get the tools.',
       with: [
         { feature: 'trust-project-tools', why: 'Also allows the servers that skills of the project name.' },
         { feature: 'security-disable-remote-mcp', why: 'Refuses every skill server that is on the web.' },

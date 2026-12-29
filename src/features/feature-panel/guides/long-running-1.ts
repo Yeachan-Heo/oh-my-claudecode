@@ -3,15 +3,15 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'ultragoal-review': {
-      does: 'A long job counts as finished only after two review agents have approved the code as it is now. This is for ultragoal, the OMC mode that splits a big job into goals. The set also adds a plan checker, and refuses new goals in a plan that one /goal closed all at once.',
+      does: 'A long job counts as finished only after two review agents have approved the code as it is now. This is for ultragoal, the OMC mode that splits a big job into goals. This bundle also checks the plan for errors and refuses to add goals to a plan that one /goal has closed.',
       when: 'You leave Claude on a job of many steps and do not want it to call the work finished on its own word.',
-      after: 'If a reviewer objects or the code changes after the review, the last goal stays open and the review has to run again, which uses tokens. Questions during a run are only written to a log, not refused. Reviews after every goal and the guard for your ratings stay off until you choose them.',
+      after: 'If a reviewer objects or the code changes after the review, the last goal stays open and the review runs again, which uses tokens. Questions during a run are only logged, unless you turn on Let a stuck ultragoal stop. Reviews after every goal and the guard for your ratings stay off until you choose them.',
       youNeed: 'A project in git, and OMC installed as a Claude Code plugin, because the plugin records the reviews.',
     },
     'ralph-runs': {
       does: 'Claude works on a task in new sessions until your checks pass. You start it with omc ralph loop. In each round one session does the work and a second one reviews it. When the reviewer accepts, OMC runs the check commands from your task file, and all of them must succeed.',
       when: 'A task is too long for one conversation, and your tests can tell whether it is done.',
-      after: 'The set starts nothing by itself. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. The parts that check Ralph\'s claims, reuse old check results or load your own settings stay off until you choose them.',
+      after: "Turning this bundle on starts nothing. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. The parts that check Ralph's claims, reuse old check results or load your own settings stay off until you choose them.",
       youNeed: 'The claude program, and a file prd.json in the project with the task and its check commands (feedbackCommands). Without these commands the loop does not start.',
     },
     'graph-flows': {
@@ -29,7 +29,7 @@ export const guide: GuideFile = {
     'unattended-runs': {
       does: 'The computer does not fall asleep while a Claude session is working. When you open a new session, Claude is told about long runs that a crash left marked as active, so you can continue or cancel them. Optional parts resume work after a usage limit or a restart.',
       when: 'You start a long task in the evening and want to find it finished, not cut short because the laptop went to sleep.',
-      after: 'Closing a laptop lid can still put it to sleep. Behind a locked screen Claude works on; on Linux you cannot suspend by hand meanwhile. The report on abandoned runs is always on, also without this set. The parts that resume work, skip permission prompts or send messages stay off until you choose them.',
+      after: 'Closing a laptop lid can still put it to sleep. Behind a locked screen Claude works on; on Linux you cannot suspend by hand meanwhile. The report on abandoned runs is always on, also without this bundle. The parts that resume work, skip permission prompts or send messages stay off until you choose them.',
       youNeed: 'OMC installed as a Claude Code plugin, and the system tool that prevents sleep: caffeinate on macOS, systemd-inhibit on Linux, PowerShell on Windows.',
     },
   },
@@ -54,7 +54,7 @@ export const guide: GuideFile = {
       when: 'You come back to a run after two hours, and it has been waiting since the first minute for an answer about a file name.',
       after: 'On its own it refuses nothing, and every question still reaches you. With OMC_JEV_STOP_PROGRESS=1 Claude must first record what blocks it and may then ask one question; that option also lets a run stop at the seventh try without progress. Helper agents are not checked. Needs OMC installed as a plugin.',
       with: [
-        { feature: 'jev', why: 'Holds the option Ultragoal stop progress rule, which turns the log into refusals.' },
+        { feature: 'jev', why: 'Holds the option Let a stuck ultragoal stop, which turns the log into refusals.' },
       ],
     },
     'ultragoal-append-guard': {
@@ -74,11 +74,11 @@ export const guide: GuideFile = {
     'reward-guard': {
       does: 'You can rate a goal of an ultragoal run with omc ultragoal reward, and the rating should be yours. With this on, Claude is refused when it tries to save a rating or to change decisions.jsonl, the file with the ratings. Ultragoal is the OMC mode that splits a big job into goals.',
       when: 'You rate Claude\'s work to compare runs, and a rating that Claude gave itself would spoil the comparison.',
-      after: 'It reads only the text of a call. A script that Claude wrote earlier, or a file name put together while a command runs, gets past it. Even without it, the command that saves a rating refuses to run outside a terminal. Needs OMC installed as a plugin.',
+      after: "It reads only the text of a call. A script that Claude wrote earlier, or a file name put together while a command runs, gets past it. Even without it, the command that saves a rating does not run from Claude's Bash tool, only in your own terminal. Needs OMC installed as a plugin.",
       with: [],
     },
     'ralph-loop': {
-      does: 'You get omc ralph loop, which works on one task in rounds. A new Claude session does the work, a second one that cannot edit files reviews it, and its notes go to the next round. The loop ends when the reviewer accepts and every check command in your task file succeeds.',
+      does: 'You get omc ralph loop, which works on one task in rounds. A new Claude session does the work, a second one with no file-editing tools reviews it, and its notes go to the next round. The loop ends when the reviewer accepts and every check command in your task file succeeds.',
       when: 'A refactoring needs several attempts, and by the third one the old conversation is full of dead ends.',
       example: 'omc ralph loop "move the date helpers to one file" --max-iterations 3 asks you to confirm up to 6 sessions and then starts.',
       after: 'Two paid sessions a round; 10 rounds by default, at most 20. A hard cost limit set in OMC may not stop them. Workers edit files without asking. It starts only if prd.json, the project\'s task file, lists feedbackCommands; package.json scripts do not count. A worker that needs your decision ends the loop.',
@@ -180,7 +180,7 @@ export const guide: GuideFile = {
       ],
     },
     'cadence-hint': {
-      does: 'Claude is told to finish one whole piece of work when two rounds in a row saved no file and ran no test. This works in ralph, autopilot and team, the OMC modes that send Claude back to work until a job is done. While a helper agent runs, Claude is told to wait for it.',
+      does: 'Claude is told to finish one whole piece of work when two rounds in a row saved no file and ran no test. This works in ralph, autopilot and team, the OMC modes that send Claude back to work until a job is done.',
       when: 'Every round of an overnight run ends with a status report, and no file has changed since midnight.',
       after: 'It only adds a line to the text that sends Claude back to work, and it never stops a run. In ultragoal, another such mode, the line appears only with OMC_JEV_STOP_PROGRESS=1. In any session you see a wait line when Claude stops while a helper agent runs. Needs OMC installed as a plugin.',
       with: [],

@@ -175,7 +175,7 @@ export const guide: GuideFile = {
     batch: {
       does: 'The same request runs over many files at once, for example a summary of each. You list the files in a plan, a provider works on them in the background, and OMC writes every answer to the file you named. It uses the batch service of Anthropic or a compatible provider.',
       when: 'Two hundred documents need a short summary each, and it is fine if the answers come tomorrow.',
-      example: 'Run node <OMC folder>/scripts/provider/provider-batch.cjs run plan.json --dry-run from your project folder. It shows the highest cost and sends nothing.',
+      example: 'node ~/.claude/plugins/cache/omc/oh-my-claudecode/<version>/scripts/provider/provider-batch.cjs run plan.json --dry-run, run in your project folder, shows the highest cost and sends nothing.',
       after: 'The provider bills an API key, not your Claude subscription, and gets every listed file. In your shell, set OMC_BATCH=1 and the prices per million tokens (OMC_BATCH_INPUT_PRICE_PER_1M_USD, OMC_BATCH_OUTPUT_PRICE_PER_1M_USD). A plan over its cost limit is refused. Needs a provider profile. No file is overwritten.',
       with: [],
     },

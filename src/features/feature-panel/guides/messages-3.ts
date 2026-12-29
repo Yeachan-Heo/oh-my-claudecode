@@ -11,7 +11,7 @@ export const guide: GuideFile = {
     'session-channel': {
       does: 'Claude hears about things that happen in other programs. You start the session with omc channel launch and name what it listens to: comments you write in the code, changes in Microsoft 365, or devices in Home Assistant, a smart home system. Each event appears as a message.',
       when: 'Claude should react in the open session when a meeting transcript is ready or when you mark a line of code for it.',
-      after: 'Sessions started as usual get no events. The start command uses a Claude Code flag that skips the usual list of approved channels. Events add text and can make Claude work. The panel cannot switch the sources on: name them after --sources. Code comments also need omc watch comments --sink channel running.',
+      after: 'Sessions started the usual way get no events; name your sources after --sources when you start one. The start command skips the usual list of approved channels. An event can make Claude work, which uses your limit. The panel cannot turn the sources on. Code comments also need omc watch comments --sink channel.',
       youNeed: 'Channels allowed by your organization, and one source: a git project for code comments; an app registered with Microsoft and a public https address; or a Home Assistant access token and Node.js 22.',
     },
     'mail-to-session': {
@@ -192,7 +192,7 @@ export const guide: GuideFile = {
     OMC_CHANNEL_MEDIA: 'For a screenshot or a PDF sent from your phone. Up to 5 files per message land in .omc/inbox of the project: images to 8 MB, PDF and MP4 to 20 MB. Other types are dropped; audio needs a speech recognizer. Long notices are split, not cut.',
     OMC_REPLY_CARRY_CURSORS: 'For people with chat routes who also write when no session is open. Normally those messages are skipped. With this on they are typed in later, so an old instruction can arrive when it no longer fits. Covers Telegram, Discord and Feishu.',
     OMC_REPLY_INCLUDE_PREFIX: 'On by default, so Claude can tell a chat reply from what you type yourself. Turn it off if a reply must arrive without the mark, for example one that starts with a slash command.',
-    OMC_REPLY_ROUTES: 'To write first, or for apps such as SMS or IRC. notifications.reply.routes names app, chat, senders, session. By default the bot must be mentioned; SMS, IRC, Slack need activation "always" or mentionPatterns. One bad entry stops all routes.',
+    OMC_REPLY_ROUTES: 'Listed senders can steer a session. notifications.reply.routes: platform, chat, allowFrom, target. By default the bot must be mentioned; SMS, IRC, Slack need activation "always" or mentionPatterns. One bad entry stops all routes.',
     OMC_CHANNEL_GROUP_PERSONA: 'For a QQ chat that wants to talk to Claude. Each message from an allowed person is a Claude run on your limit, up to 50 a day per chat. Claude has no tools there and reads none of your files. Notice replies and routes work as before.',
     OMC_ROOM_EVENTS: 'For a team chat that Claude should follow without being interrupted. The newest 50 messages of each room in notifications.reply.rooms are kept. Claude reads them with Chat rooms for Claude (tools-channels). It needs OMC_REPLY_ROUTES=1.',
     OMC_VOICE_REWRITE: 'For voice answers in Telegram. A small model rewords the answer as natural speech, one extra Claude call each time. Without it, fixed rules read a web address as "link" and only name code blocks. Needs OMC_VOICE_TELEGRAM_REPLY=1.',

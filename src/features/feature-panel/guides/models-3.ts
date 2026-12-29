@@ -17,7 +17,7 @@ export const guide: GuideFile = {
   },
   options: {
     OMC_JEV_QUIET: 'For people who set Jev up on purpose and do not want its start and settings warnings in the hook output. Failed calls and pauses of Jev are still reported. A mistake in a Jev setting is then ignored without a word.',
-    OMC_JEV_PLAN_MODE: 'For plans that should not leave your computer: with off, Jev is not asked in Claude Code\'s plan mode. With shadow, it is asked, but OMC\'s rules decide. Exception: questions from "Your own text rules" are sent in both cases.',
+    OMC_JEV_PLAN_MODE: 'To keep plan-mode text from Jev, set off; with shadow it is still sent, but OMC\'s rules decide. Exception: "Your own text rules" questions are sent in both cases.',
     OMC_JEV_LOG_CONTEXT: 'Adds the ids of the session, the tool call and the request to each log line, and logs calls that died without an answer. For tracing one decision through the logs. It sends nothing more to Jev; the logs then also hold your project path.',
     OMC_JEV_STATE_OMIT_IDS: 'Stops sending the session id with the question about loops and the project path with the one about simplifying code. Jev does not need them to judge. Everything else in the excerpts is still sent.',
     OMC_JEV_ROW_TELEMETRY: 'For measuring what Jev reads and uses: each log line also shows how much text was sent and cut, and how many tokens Jev counted. To link a line to a session, use "Add call ids to Jev logs" instead.',

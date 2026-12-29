@@ -12,12 +12,12 @@ export const guide: GuideFile = {
       does: 'Claude can ring a number, talk with the person about a task you give it and report what was said. The call goes through your account at Twilio, Telnyx or Plivo, companies that place calls for programs. Only with Twilio does Claude hear the answers.',
       when: 'You want to know whether a restaurant has a free table tonight, and you are in the middle of other work.',
       after: 'The provider bills every call, and Claude\'s answers use your model quota. The other person\'s words go to the provider and to Claude. Without calls.json OMC only pretends to call. Until you change defaultPolicy in that file, Claude says only lines you order. The tool appears in the next Claude Code session.',
-      youNeed: 'An account and number at Twilio, Telnyx or Plivo, its secret key as an environment variable, a public https address that leads to this computer, and calls.json (see docs/TOOLS.md).',
+      youNeed: 'An account and number at Twilio, Telnyx or Plivo, its key as an environment variable, a public https address that leads to this computer, and ~/.claude/.omc/voice/calls.json (see docs/TOOLS.md).',
     },
     'meeting-notes': {
       does: 'OMC keeps what was said in a meeting as text. Every five minutes Claude turns it into notes with participants, decisions, tasks and risks. The lines come from you or from Claude; OMC does not listen to your call.',
       when: 'You type the main points while people talk, and want a list of decisions and tasks when the call ends.',
-      after: 'No notes are written until you run omc meet transcript start with a name for the meeting. Each round of notes sends the text to Claude and uses your quota. The files stay in .omc/meetings in your Claude settings folder until you delete them. Speech from Discord stays off, because it needs a bot and more setup.',
+      after: 'No notes are written until you run omc meet transcript start with a name for the meeting. Each round of notes sends the text to Claude and uses your quota. The files stay in ~/.claude/.omc/meetings until you delete them. Speech from Discord stays off, because it needs a bot and more setup.',
       youNeed: 'The claude program in your terminal, and a terminal that stays open during the meeting.',
     },
     'remote-hosts': {
@@ -29,7 +29,7 @@ export const guide: GuideFile = {
     'make-media': {
       does: 'Claude makes a picture, a spoken recording, a song or a short video from your description and puts the file in the project. You choose which kinds to turn on. The work is done by an outside service such as OpenAI, Google, fal or Letta Cloud.',
       when: 'A project page needs a picture, a spoken introduction and a short tune, and you want to describe them instead of searching for them.',
-      after: 'Most services bill each request, including results you do not like. Your description, and any picture you want edited, goes to the service. Keys are environment variables that you set yourself. Video and music tools appear only with a provider in .omc-config.json, or Letta\'s variables for video.',
+      after: "Most services bill each request, including results you do not like. Your description, and any picture you want edited, goes to the service. Keys are environment variables that you set yourself. Video and music tools appear only with a provider in ~/.claude/.omc-config.json, or Letta's variables for video.",
       youNeed: 'An account and key for each kind: pictures (OpenAI, Gemini, OpenRouter or Alibaba), speech (OpenAI or xAI), songs (Letta Cloud), video (fal or Letta Cloud).',
     },
     'read-media': {
@@ -62,16 +62,16 @@ export const guide: GuideFile = {
     'cookie-export': {
       does: 'A script copies the cookies of one site from a browser profile to a file. Cookies are small records that keep you signed in. A profile of the controlled browser can load the file, so Claude starts on that site already signed in.',
       when: 'Claude should test pages behind a login, and you do not want to sign in by hand in its browser each time.',
-      example: 'In the OMC folder: node scripts/cookie-export.mjs --browser firefox --profile <dir> --domain example.com. It prints the path of the file and the number of cookies.',
+      example: 'node ~/.claude/plugins/cache/omc/oh-my-claudecode/<version>/scripts/cookie-export.mjs --browser firefox --profile <dir> --domain example.com prints the path of the file and the number of cookies.',
       after: 'Whoever gets the file can use the login until it expires. Your everyday profile is refused; use a separate one. Chrome cookies are read only on Linux; Firefox session cookies are not exported. Loading the file (storageState) runs Playwright. It needs better-sqlite3 and, in a plain terminal, OMC_COOKIE_EXPORT=1.',
       with: [
         { feature: 'browser', why: 'A profile with storageState set to this file starts signed in.' },
       ],
     },
     'voice-call': {
-      does: 'Turns on the part of OMC that places calls and receives the phone provider\'s messages about them. Its settings are in calls.json, in the folder .omc/voice of your Claude settings. With Twilio it can also call you back when you ring its number.',
+      does: "Turns on the part of OMC that places calls and receives the phone provider's messages about them. Its settings are in ~/.claude/.omc/voice/calls.json. With Twilio it can also call you back when you ring its number.",
       when: 'You are away from the computer, ring the Twilio number, and OMC calls you back so that you can talk to Claude.',
-      after: 'Real calls cost money. This switch alone gives Claude no tool. The provider must reach this computer over public https. For callbacks set ownerNumber and a defaultPolicy other than none in calls.json, then run OMC_VOICE_CALL=1 omc voice serve; at most 5 an hour, 20 a day. Call text is saved in calls.jsonl.',
+      after: 'Real calls cost money. This switch alone gives Claude no tool. The provider must reach this computer over public https. For callbacks set ownerNumber and a defaultPolicy other than none in calls.json, then run omc voice serve; at most 5 an hour, 20 a day. Call text is saved in calls.jsonl.',
       with: [
         { feature: 'tools-voice', why: 'Gives Claude the tool that places the calls.' },
       ],
@@ -86,10 +86,10 @@ export const guide: GuideFile = {
       ],
     },
     meetings: {
-      does: 'The omc meet commands save what was said, line by line, with the name of the speaker. While omc meet transcript start runs, Claude writes a notes file every five minutes and once more at the end: participants, decisions, tasks and risks.',
+      does: "omc meet keeps what was said, line by line, with the speaker's name. You or Claude add each line, or Discord voice if you set it up. While omc meet transcript start runs, Claude writes a notes file every five minutes and at the end: participants, decisions, tasks and risks.",
       when: 'You lead a weekly call, and afterwards somebody has to send round what was decided.',
       example: 'Run omc meet transcript start weekly in one terminal. In another: omc meet transcript add weekly Anna "We ship on Friday". The notes list it under Decisions.',
-      after: 'Each round of notes is a Claude run that uses your quota. In a very long meeting the notes cover only the newest part. omc meet join opens a Teams or Zoom call in a browser but records nothing, and it needs the playwright package, which OMC does not install. Transcripts and notes stay until you delete them.',
+      after: 'Each round of notes is a Claude run that uses your quota; the notes of a very long meeting cover only its newest part. It needs the omc and claude commands, not the OMC plugin. omc meet join only opens a Teams or Zoom call in a browser; it needs playwright, which OMC does not install. Files stay until you delete them.',
       with: [
         { feature: 'tools-meetings', why: 'Claude can add lines and read the notes from the chat.' },
         { feature: 'discord-voice', why: 'Fills the transcript with speech from a Discord voice channel.' },
@@ -150,7 +150,7 @@ export const guide: GuideFile = {
     'tools-media': {
       does: 'Claude orders a video or a piece of music from a service and goes on working while it is made. It can ask how the job is going, and the finished file is saved in the project. If a service refuses the job, OMC can try the next one on your list.',
       when: 'You need a short clip for a product page, and making it takes several minutes.',
-      after: 'Each job is a paid request. The tools appear after you set a provider in the media section of .omc-config.json (fal with FAL_KEY, a gateway or your program), or for video the Letta variables. A file over 16 MB is not saved, though paid; the job only says where it is. maxMb in that section raises the limit.',
+      after: 'Each job is a paid request. The tools appear after you set a provider in the media section of ~/.claude/.omc-config.json (fal with FAL_KEY, a gateway or your program), or for video the Letta variables. A file over 16 MB is not saved, though paid; the job only says where it is. maxMb in that section raises the limit.',
       with: [
         { feature: 'video-provider', why: 'Adds Letta Cloud as a service for videos.' },
         { feature: 'tools-music', why: 'Makes songs with Letta Cloud and waits for the finished file.' },
@@ -214,7 +214,7 @@ export const guide: GuideFile = {
     'media-memory': {
       does: 'When Claude opens an image, OMC saves the text in it together with its type and size. For sound and video it saves the length and, if you set a speech service, the spoken words of sound files. Claude can look this up later in the project.',
       when: 'Early in a long session Claude opened a scanned invoice, and an hour later you ask for its total.',
-      example: 'In a terminal, OMC_MEDIA_MEMORY=1 omc media-memory add scan.png --session <id> saves a file without opening it in the chat and prints its short code, such as media:1a2b3c4d.',
+      example: 'In a terminal, omc media-memory add scan.png --session <id> saves a file without opening it in the chat and prints its short code, such as media:1a2b3c4d.',
       after: 'With OMC_VOICE_STT_URL set, sound goes to that address. Text in images needs the program tesseract, sound and video need ffprobe; without them that part stays empty. Opening a media file can take up to 30 seconds. Claude gets the lookup tool in the next session. Automatic saving works only with the OMC plugin.',
       with: [
         { feature: 'media-understanding', why: 'Reads sound and video at once when you name them in a message.' },

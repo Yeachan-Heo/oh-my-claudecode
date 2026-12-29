@@ -3,15 +3,15 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'after-compaction': {
-      does: 'Claude Code replaces the older part of a long chat with a summary, and details get lost. OMC writes down your requests, changed files, failed commands and open tasks, and gives Claude the main points right after that. It also carries a handoff file over /clear.',
+      does: 'After a long chat is shortened, Claude still knows what you asked, which files changed, which commands failed and what is open. Claude Code replaces the older part with a summary that loses details; OMC notes the main points for Claude. It also carries a handoff file over /clear.',
       when: 'After two hours Claude suddenly asks what the task was, or repeats a fix that has already failed.',
-      after: 'Your prompts are saved in a file on this computer, with the secrets OMC recognises hidden. Claude gets a list of at most 2 KB, so not every detail comes back. Loading HANDOFF.md after /clear is on by default. The set does not make chats longer and does not prevent the shortening.',
+      after: 'Your prompts are saved in a file on this computer, with the secrets OMC recognises hidden. Claude gets a list of at most 2 KB, so not every detail comes back. Loading HANDOFF.md after /clear is on by default. This bundle does not make chats longer and does not prevent the shortening.',
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
     'session-trace': {
       does: 'You can ask Claude for a timeline of the session: which tools and helper agents it used, how long they took and what went wrong. It also covers OMC\'s own scripts, called hooks. Extras name the kind of each error and find agents that repeat in a loop.',
       when: 'A session is slow or uses far more agents than you expected, and you want to know why.',
-      after: 'Look at the timeline before you close or /clear the session: OMC deletes the recording then. Turn the set on before the session starts, or tool calls are missing. To see it, ask Claude for the trace timeline or the trace summary. Commands and output are not recorded, apart from up to 200 characters of each error.',
+      after: 'Look at the timeline before you close or /clear the session: OMC deletes the recording then. Turn this bundle on before the session starts, or tool calls are missing. To see it, ask Claude for the trace timeline or the trace summary. Commands and output are not recorded, apart from up to 200 characters of each error.',
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
     'past-sessions': {
@@ -23,7 +23,7 @@ export const guide: GuideFile = {
     'sdk-sessions': {
       does: 'For programmers: when your own program starts Claude with createOmcSession(), these settings decide what it knows and may use from the start, such as project files, work rules, code search and library documentation. The SDK is the Claude Agent SDK, a library for such programs.',
       when: 'You write a Node.js program that runs Claude with OMC\'s helper agents, and you want to choose its defaults.',
-      after: 'In Claude Code this does nothing. All of it is on by default, so the set changes something only where you had switched a part off. Library questions go to Context7, an outside service. Exa, language server tools and the approvals for Edit, Write and Bash are on by default too; the set leaves them as they are.',
+      after: 'In Claude Code this does nothing. All of it is on by default, so this bundle only turns back on what you had switched off. Library questions go to Context7, an outside service. Exa, language server tools and the approvals for Edit, Write and Bash are on by default too; this bundle leaves them as they are.',
       youNeed: 'A Node.js program that uses the packages oh-my-claude-sisyphus (this is OMC) and @anthropic-ai/claude-agent-sdk.',
     },
   },
@@ -32,7 +32,7 @@ export const guide: GuideFile = {
       does: 'Right after a long chat is shortened, Claude gets a list of your requests, changed files, failed commands, open tasks and git commands. Claude Code shortens a chat that gets too long by itself; this is called compaction. OMC writes the list while you work.',
       when: 'The chat is shortened in the middle of a task, and Claude forgets a rule you gave it at the start.',
       example: 'The chat is shortened while a test still fails. Claude gets your last request, the failed command with its error and the names of the files it changed.',
-      after: 'Your prompts are saved in the project\'s OMC state folder, with the secrets OMC recognises hidden. Files not used for 30 days are removed. The list has at most 2 KB, so older items can be missing. After a restart Claude also has the tool session_resume, which reads a saved item in full. Works only with the OMC plugin.',
+      after: 'Your prompts are saved in the project\'s .omc folder, with the secrets OMC recognises hidden. Files not used for 30 days are removed. The list has at most 2 KB, so older items can be missing. After a restart Claude also has the tool session_resume, which reads a saved item in full. Works only with the OMC plugin.',
       with: [
         { feature: 'precompact-modes', why: 'Adds the stage of a ralplan or ultragoal run, which the journal does not hold.' },
         { feature: 'handoff', why: 'Covers /clear, after which the journal is not given back.' },
@@ -85,7 +85,7 @@ export const guide: GuideFile = {
       does: 'Claude can look up what was said and done in earlier sessions of this project. Claude Code keeps each session in a file, the transcript. One tool finds matching messages, one lists the messages around them, and one opens the chosen ones.',
       when: 'You had the same error last week, and all you remember is one word of the message.',
       example: 'Ask: how did we fix ECONNREFUSED last week? Claude searches the old sessions, opens the matching message and answers.',
-      after: 'The tools appear after a restart of Claude Code and search only this project. The first search reads all its transcripts into an index in the OMC state folder. That text stays in the index even after Claude Code deletes the session; the secrets OMC recognises are hidden. The OMC archive is not read.',
+      after: 'The tools appear after a restart of Claude Code and search only this project. The first search reads all its transcripts into an index in the project\'s .omc folder. That text stays in the index even after Claude Code deletes the session; the secrets OMC recognises are hidden. The OMC archive is not read.',
       with: [
         { feature: 'observations', why: 'Adds notes about tool calls, which these tools can search too.' },
       ],

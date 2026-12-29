@@ -5,13 +5,13 @@ export const guide: GuideFile = {
     'second-opinion': {
       does: 'You do not have to rely on a single answer. Pick one or more ways: a second Claude that reviews the work while it goes on, a council where several models criticize each other, or questions to GitHub Copilot.',
       when: 'Claude is sure of its solution, and you want to hear another view before you build on it.',
-      after: 'Project content goes to every service you use, and each call is billed or counted by that service. The second Claude works without being asked, about every 20 minutes. The council answers when called; Claude may also ask Copilot itself. Codex or Gemini alone can be asked with /oh-my-claudecode:ask, without this set.',
+      after: 'Project content goes to every service you use, and each call is billed or counted by that service. The second Claude works without being asked, about every 20 minutes. The council answers when called; Claude may also ask Copilot itself. Codex or Gemini alone can be asked with /oh-my-claudecode:ask, without this bundle.',
       youNeed: 'The programs of the way you pick, signed in: claude for the reviews, two of codex, gemini and claude for the council, copilot for Copilot. The reviews also need the OMC plugin.',
     },
     'agent-model-choice': {
-      does: 'Strong models do the hard work and cheaper ones the rest, as you decide. You choose a Claude model for each helper agent, such as the planner, and a standard model for team workers from other companies, such as Codex or Gemini.',
+      does: 'Strong models do the hard work and cheaper ones the rest, as you decide. You choose a Claude model for each helper agent, such as the planner, and one default model for each outside program used in teams, such as Codex or Gemini.',
       when: 'The planning and review agents run on opus, and your limit is used up by noon.',
-      after: 'The panel cannot enter the names: you write them in .claude/omc.jsonc or your user config. Stronger models cost more. Names for outside workers apply to teams you start afterwards. The two add-ons stay off: one needs Codex, the other matters only in editors that use OMC through ACP.',
+      after: 'You write the names yourself in .claude/omc.jsonc, or for all projects in ~/.config/claude-omc/config.jsonc. Stronger models cost more. Names for outside workers apply to teams you start afterwards. The two add-ons stay off: one needs Codex, the other matters only in editors that use OMC through ACP.',
       youNeed: 'For helper agents, OMC installed as a Claude Code plugin. For outside workers, their program, for example codex or gemini, signed in.',
     },
   },
@@ -45,13 +45,13 @@ export const guide: GuideFile = {
       does: 'Each helper agent of OMC runs on the Claude model you pick for it: haiku, sonnet, opus or fable. Agents come with a model already chosen, and your entry replaces it. Several choices can be saved together as a profile and switched by name.',
       when: 'Your project is hard, and the agent that writes the code should use opus, not sonnet.',
       example: 'With {"agents": {"executor": {"model": "opus"}}} in .claude/omc.jsonc, the agent that writes code uses opus in this project.',
-      after: 'Stronger models cost more or use up your limit sooner. You write the names in .claude/omc.jsonc or, for all projects, in your user config. A model that Claude names when it starts an agent wins. The main conversation keeps its own model. Without the OMC plugin, only editors using OMC through ACP read these names.',
+      after: 'Stronger models cost more or use up your limit sooner. You write the names in .claude/omc.jsonc or, for all projects, in ~/.config/claude-omc/config.jsonc. A model that Claude names for an agent wins. The main conversation keeps its own model. Without the OMC plugin, only editors using OMC through ACP read these names.',
       with: [
         { feature: 'routing-force-inherit', why: 'Changes only agents without a model set here, in editors that use OMC through ACP.' },
       ],
     },
     'external-models': {
-      does: 'Team workers from other companies start with the model you chose, so you do not name it each time. In an OMC team, a worker can be another AI program: Codex, Gemini, Antigravity, Grok, Cursor or opencode. Each program gets one standard model.',
+      does: 'Team workers from other companies start with the model you chose, so you do not name it each time. In an OMC team, a worker can be another AI program: Codex, Gemini, Antigravity, Grok, Cursor or opencode. You choose one default model for each program.',
       when: 'Your Codex workers should use a smaller model, because the large one eats up your plan.',
       example: 'With {"externalModels": {"defaults": {"codexModel": "gpt-5.5"}}} in .claude/omc.jsonc, omc team 2:codex "review the login" uses gpt-5.5.',
       after: 'Setting a name starts nothing. When you do use such a worker, project content goes to that company, which bills or counts the work. A model set for a role in team.roleRouting wins, and a running team keeps its models. You need the program of each worker, signed in. omc ask ignores these names.',

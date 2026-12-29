@@ -172,7 +172,7 @@ export const guide: GuideFile = {
     'tools-github-write': {
       does: 'What Claude writes on GitHub appears under an account you name, for example a bot, so people can tell it from your own words. Claude can open issues, comment, edit, ask for reviews, and merge or close pull requests.',
       when: 'Claude looks after the issues of your project, and colleagues should see which comments came from it.',
-      after: 'Claude can merge and close too, and OMC does not ask you first. It writes only to the project you are working in. You name the account under githubIdentity in .omc-config.json and either set its token in OMC_GITHUB_BOT_TOKEN or sign it in with gh; without that every write is refused. It needs gh.',
+      after: 'Claude can merge and close too, and OMC does not ask you first. It writes only to the project you are working in. Name the account under githubIdentity in ~/.claude/.omc-config.json and set its token in OMC_GITHUB_BOT_TOKEN or sign it in with gh; without that every write is refused. It needs gh.',
       with: [
         { feature: 'tools-github', why: 'Its status tool shows which account Claude would write as.' },
       ],

@@ -11,7 +11,7 @@ export const guide: GuideFile = {
     'omc-updates': {
       does: 'You choose how to keep up with OMC. With the notice, Claude is told at session start that new switches wait for your decision. With automatic updates, OMC installs its new versions in the background; this works only for OMC installed with npm, not for the plugin.',
       when: 'You keep putting off omc update, or you want to hear when OMC has a new switch to decide on.',
-      after: 'The message that a new OMC version exists appears even without this set. An automatic update installs new code without asking you. The plugin is not updated by this set: run /plugin marketplace update omc in Claude Code. The notice of new switches goes to Claude; omc whats-new shows you the list.',
+      after: 'The message that a new OMC version exists appears even without this bundle. An automatic update installs new code without asking you. The plugin is not updated this way: run /plugin marketplace update omc in Claude Code. The notice of new switches goes to Claude; omc whats-new shows you the list.',
       youNeed: 'For automatic updates: OMC installed with npm, and the OMC plugin not enabled. For the notice: a Telegram bot, because the only switch it counts today needs one.',
     },
   },
@@ -74,7 +74,7 @@ export const guide: GuideFile = {
       does: 'You can see which parts of OMC\'s start text change from one session to the next. For each part OMC saves the heading, size, position and a checksum, a short code that changes when the text changes. omc doctor cache turns this into a report.',
       when: 'You want to know why the beginning of each session is not reused from the provider\'s cache, where repeated text is cheaper.',
       example: 'After a few sessions, run omc doctor cache. It lists each part and how often it changed.',
-      after: 'Your sessions stay the same. The texts are not saved, but their headings are. The last 50 starts are kept in the project\'s OMC state folder; a start in which OMC added no text is not counted. Works only with the OMC plugin.',
+      after: 'Your sessions stay the same. The texts are not saved, but their headings are. The last 50 starts are kept in the project\'s .omc folder; a start in which OMC added no text is not counted. Works only with the OMC plugin.',
       with: [],
     },
     'whats-new-notice': {
@@ -87,7 +87,7 @@ export const guide: GuideFile = {
     'auto-update-silent': {
       does: 'OMC stays current without your help. When a session starts, it looks for a newer version in the background and installs it. This works only for OMC installed with npm. The OMC plugin is updated through Claude Code instead.',
       when: 'You use OMC from npm on several computers and keep forgetting to run omc update.',
-      after: 'New versions are installed without asking, so OMC can behave differently from one day to the next. It looks at most once in 24 hours, and never while the OMC plugin is enabled or strict security mode is on. After three failures in a row it waits for days. The log is .omc-update.log in your Claude settings folder.',
+      after: 'New versions are installed without asking, so OMC can behave differently from one day to the next. It looks at most once in 24 hours, and never while the OMC plugin is enabled or strict security mode is on. After three failures in a row it waits for days. The log is ~/.claude/.omc-update.log.',
       with: [
         { feature: 'security-disable-auto-update', why: 'While it is on, no automatic update runs.' },
       ],
@@ -151,7 +151,7 @@ export const guide: GuideFile = {
       does: 'Claude shows you around OMC. It gets a list of ten things to try together, among them planning, memory, the status line and notifications. It marks each one when you have tried or declined it, and the open ones come back in the next new session.',
       when: 'You have just installed OMC and do not know where to start.',
       example: 'Claude offers to plan a small task with you. You say skip, and it marks that item, so it is not offered again.',
-      after: 'The open items use some room in every new conversation until all are marked; then the tour does not return. Claude may ask for permission to edit the list, a file in your Claude settings folder. Resumed sessions, agents and team workers do not get the list. Works only with the OMC plugin.',
+      after: 'The open items use some room in every new conversation until all are marked; then the tour does not return. Claude may ask for permission to edit the list, a file in ~/.claude. Resumed sessions, agents and team workers do not get the list. Works only with the OMC plugin.',
       with: [],
     },
     'claude-md-management': {

@@ -11,11 +11,11 @@ export const guide: GuideFile = {
     'saved-plans': {
       does: 'Plans stay easy to find after the conversation that made them. A new session starts with a reminder of the latest unfinished plan, omc plans lists and archives plans, and Claude is told when a plan whose text you recorded has changed.',
       when: 'You return to a project after a few days and no longer know which plan was current or how far it got.',
-      after: 'The reminder is already on by default; the set adds the command omc plans and the warning. The warning covers only plans you record with /oh-my-claudecode:plan-attest and the file\'s path. The list does not show plans from Claude Code\'s own plan mode. Plans unchanged for 14 days are not brought up.',
+      after: "The reminder is already on by default; this bundle adds the command omc plans and the warning. The warning covers only plans you record with /oh-my-claudecode:plan-attest and the file's path. The list does not show plans from Claude Code's own plan mode. Plans unchanged for 14 days are not brought up.",
       youNeed: 'OMC installed as a Claude Code plugin, for the reminder and the warning. omc plans works without it.',
     },
     'mode-triggers': {
-      does: 'Asking about an OMC mode no longer starts it. OMC reacts to words in your messages, for example ralph, a mode that works until a task is done. In a question about it ending with "?", such a word now starts nothing. Without such a word, Claude may get a skill suggestion.',
+      does: 'You can ask about an OMC mode without starting it. OMC reacts to certain words, for example ralph, a mode that works until a task is done. In a question that ends with "?", such a word now starts nothing. For other messages, Claude may get a tip about a skill that fits.',
       when: 'You only wanted to know what ralph can do, and OMC treated your question as an order.',
       after: 'Requests such as "can you run autopilot?" and commands such as /oh-my-claudecode:ralph still start a mode. If a request phrased as a question starts nothing, use the command. Tips go to Claude, each skill at most once per session.',
       youNeed: 'OMC installed as a Claude Code plugin.',
@@ -39,9 +39,9 @@ export const guide: GuideFile = {
       youNeed: 'The OMC plugin, so that your answers reach Claude. A project in git, for the suggestions from commits.',
     },
     beads: {
-      does: 'Claude learns that your project keeps its tasks in Beads, a separate task tracker with the command bd. In Claude Code sessions on the web, OMC can also install bd when it is missing.',
+      does: 'Claude learns that your project keeps its tasks in Beads, a separate task tracker with the command bd. A second part, off at first, installs bd in Claude Code sessions on the web when it is missing there.',
       when: 'Your team tracks work in Beads, but Claude keeps a list of its own and never opens the team\'s tasks.',
-      after: 'The two parts work in different setups. The hint appears while taskTool in .omc-config.json is not set to Beads. A web session does not get your own settings, so its setup must give it OMC_BEADS_WEB_INSTALL=1 and taskTool beads; a .beads folder may be added. On your computer, install bd yourself.',
+      after: 'At first you get only the hint. It appears while taskTool in ~/.claude/.omc-config.json is not set to Beads. A web session does not get your own settings: to install bd there, its setup must set OMC_BEADS_WEB_INSTALL=1 and taskTool beads. That may add a .beads folder. On your computer, install bd yourself.',
       youNeed: 'For the hint, a project with a .beads folder. For the installation, OMC installed as a Claude Code plugin.',
     },
   },
@@ -185,7 +185,7 @@ export const guide: GuideFile = {
       ],
     },
     'research-gate': {
-      does: 'Claude is reminded to finish research it would leave half done. When it stops while a research run is open, it is told which runs are left and asked to judge each claim and write the final report.',
+      does: "Claude is reminded to finish research it would leave half done. A research run is a study in Python that Claude starts with OMC's research tools when you ask. When it stops while one is open, it is told which are left and asked to judge each claim and write the final report.",
       when: 'Claude ran several calculations and stopped, and you never got a conclusion.',
       after: 'Each reminder starts another round, which uses tokens. If Claude stops again straight after it, it is let go. At most three reminders come without a new step or note in the research. Claude can also close a run early with a draft report. Runs untouched for 24 hours are ignored.',
       with: [
@@ -211,7 +211,7 @@ export const guide: GuideFile = {
     'beads-detect': {
       does: 'Claude starts a session knowing that this project uses Beads, a task tracker with the command bd. The hint says how to see open tasks, how to take one over, and what belongs in Beads rather than in Claude\'s own list.',
       when: 'A colleague added Beads to the project, and Claude does not look at the tasks there.',
-      after: 'It is only a hint, so Claude may still use its own list. OMC looks for a .beads folder where you start Claude Code and at the top of the git project, and does not check that bd is installed. With the OMC plugin, taskTool set to beads or beads-rust in .omc-config.json replaces it with fuller instructions.',
+      after: 'It is only a hint, so Claude may still use its own list. OMC looks for a .beads folder where you start Claude Code and at the top of the git project, and does not check that bd is installed. With the OMC plugin, taskTool set to beads or beads-rust in ~/.claude/.omc-config.json replaces it with fuller instructions.',
       with: [],
     },
     'beads-web-install': {

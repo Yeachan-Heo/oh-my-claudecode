@@ -21,9 +21,9 @@ export const guide: GuideFile = {
       youNeed: 'A limit in dollars or tokens that you set yourself, and OMC installed as a Claude Code plugin.',
     },
     'quiet-context': {
-      does: 'OMC adds its own hints and instructions to the conversation while Claude works. This drops the routine hints around tool calls and does not send in full what Claude has already been given. Messages about failures still come.',
+      does: 'OMC adds its own hints and instructions to the conversation while Claude works. This leaves out the routine hints around tool calls and shortens the reminders that long runs repeat. Messages about failures still come.',
       when: 'A long run with many edits and commands gets the same OMC hints again and again, and they fill up the conversation.',
-      after: 'You will notice little, as these texts are for Claude. Claude is no longer reminded to test its edits. A prompt repeated word for word gets no OMC instructions again, sometimes even after Esc Esc removed the first. In ralph and autopilot --workflow runs a file path may replace a repeated text.',
+      after: 'Claude is no longer reminded to test its edits. In ralph and autopilot --workflow runs a file path may replace a repeated text. If you also pick Do not repeat the same instructions (off at first), a prompt repeated word for word gets no OMC instructions again, sometimes even after Esc Esc removed the first.',
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
   },
@@ -41,7 +41,7 @@ export const guide: GuideFile = {
       does: 'Keeps the full text of command output that OMC shortened. Claude gets two tools: one searches the saved output, the other opens a chosen part.',
       when: 'A log of a passing build or test run was cut, and a detail you need is in the removed part.',
       example: 'After a long npx vitest run that passed, ask Claude how long one test file took. It searches the saved log and does not run the tests again.',
-      after: 'Output of a failed command is not saved. The saved text stays in the OMC state folder of the project and can be searched for 7 days. The tools appear after you restart Claude Code. If nothing is shortened, there is little to search.',
+      after: 'Output of a failed command is not saved. The saved text stays in the .omc folder of the project and can be searched for 7 days. The tools appear after you restart Claude Code. If nothing is shortened, there is little to search.',
       with: [
         { feature: 'compress-output', why: 'It shortens the output whose original is kept here.' },
       ],
@@ -194,10 +194,10 @@ export const guide: GuideFile = {
       with: [],
     },
     'session-start-context': {
-      does: 'A new session does not begin with pages of OMC text. All that OMC adds at the start, such as saved notes and project memory, shares one limit of 6,000 characters. What does not fit is left out, and a notice says so.',
+      does: 'A new session does not begin with pages of OMC text. All that OMC adds at the start, such as saved notes and project memory, shares one limit of 6,000 characters. What does not fit is left out, and a notice says so. Text from the beads task tracker is counted apart.',
       when: 'At the start of a session Claude does not know a note you saved, and you want to make room for more.',
       example: 'OMC_SESSION_START_CONTEXT_BUDGET=9000 in the env block of settings.json leaves more room for notes.',
-      after: 'There is no switch, only a number you can change. Claude Code itself cuts such text at 10,000 characters, so a much higher number gains nothing. If you turned on the repository map, the default limit grows to at most 9,800.',
+      after: "There is no switch, only a number you can change. Claude Code itself cuts such text at 10,000 characters, so a much higher number gains nothing. With OMC_REPO_MAP_START=1, which adds a short map of the project's code, the default grows by the map's size, to 9,800 at most.",
       with: [],
     },
     'mcp-payload-filter': {

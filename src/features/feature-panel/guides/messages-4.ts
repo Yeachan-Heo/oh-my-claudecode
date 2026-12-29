@@ -29,7 +29,7 @@ export const guide: GuideFile = {
     'tools-homeassistant': {
       does: 'Adds homeassistant to OMC_ENABLE_TOOLS, the list of extra tool groups that Claude gets. The group holds the four tools that list your smart home devices, read their states, list the possible actions and run them.',
       when: 'You keep all extra tools in one list, such as OMC_ENABLE_TOOLS=jq,homeassistant, and want no separate variable for this one.',
-      after: 'Turning it off does not remove the tools while OMC_HOMEASSISTANT=1 is set. The access token goes in HASS_TOKEN, and HASS_URL is needed if Home Assistant is not at http://homeassistant.local:8123. Claude acts on real devices. A change of the list works after you restart Claude Code.',
+      after: 'Turning off this entry leaves the tools on while OMC_HOMEASSISTANT=1 is set. The access token goes in HASS_TOKEN, and HASS_URL is needed if Home Assistant is not at http://homeassistant.local:8123. Claude acts on real devices. A change of the list works after you restart Claude Code.',
       with: [
         { feature: 'homeassistant', why: 'The main switch for the same tools. One of the two is enough.' },
       ],
@@ -42,7 +42,7 @@ export const guide: GuideFile = {
       with: [],
     },
     'stop-callback-telegram': {
-      does: 'Your own Telegram bot writes to you when a session ends, with the session id, the reason and the number of helper agents. Its lines for duration and OMC modes usually read unknown and none. It can mention people you list.',
+      does: 'Your own Telegram bot writes to you when a session ends, with the session id, the reason and the number of helper agents. Its lines for duration and OMC modes usually read unknown and none. With --tag-list name1,name2 in the setup command it also mentions those people.',
       when: 'Long runs finish at night, and in the morning you want one message per session and nothing else.',
       example: 'omc config-stop-callback telegram --enable --token <token> --chat <id> saves the bot and turns the summary on.',
       after: 'This older setting is removed in the next major version. It needs both a bot token and a chat id. No summary is sent if Telegram notifications already report session ends. With OMC_TELEGRAM=1 and no other notification settings, start and idle messages reach the chat too. A failed send is not repeated.',
@@ -72,7 +72,7 @@ export const guide: GuideFile = {
       does: 'Your OpenClaw agent learns what happens in a Claude session and can react to it. OpenClaw is a separate agent program. For each event you choose, such as a prompt, a tool call, a question or a stop, OMC sends it a message or runs a command of yours.',
       when: 'OpenClaw already writes to you on your phone, and it should pass on the questions that Claude asks.',
       example: 'Link ask-user-question to your gateway in the config file. When Claude asks something, OpenClaw gets the question and the project name.',
-      after: 'Nothing is sent until omc_config.openclaw.json in your Claude settings folder has "enabled": true, a gateway (an address or a command) and the events. Prompts, commands, questions and, in tmux, terminal lines go out unmasked. The address must use https unless it is local. A stop with no project change may be left out.',
+      after: 'Nothing is sent until ~/.claude/omc_config.openclaw.json has "enabled": true, a gateway (an address or a command) and the events. Prompts, commands, questions and, in tmux, terminal lines go out unmasked. The address must use https unless it is local. A stop with no project change may be left out.',
       with: [
         { feature: 'private-tags', why: 'Leaves text between <private> tags out of the prompts that are sent.' },
       ],
@@ -95,8 +95,8 @@ export const guide: GuideFile = {
     observer: {
       does: 'Decisions, promises and plans from a group chat become notes in the project\'s wiki, the pages OMC keeps for Claude. While omc observe runs, it collects messages from the chats you connected, and a Claude model turns them into short notes.',
       when: 'Your team settles things in Slack, and Claude should know what was decided when it works on the project.',
-      example: 'With the bot token in OMC_OBSERVER_SLACK_TOKEN, OMC_OBSERVER=1 omc observe slack add --name team --channel <id> --dry-run checks the channel and prints the notice to post there.',
-      after: 'Chat text goes to Claude; only key-like strings and PASSWORD=value are masked. A new Slack source reads the last 30 days. Each batch of chat is one Claude call. iMessage needs a line from Photon, an outside service. One-to-one chats are skipped by default. In your terminal, put OMC_OBSERVER=1 before each command.',
+      example: 'With the bot token in OMC_OBSERVER_SLACK_TOKEN, omc observe slack add --name team --channel <id> --dry-run checks the channel and prints the notice to post there.',
+      after: 'Chat text goes to Claude; only key-like strings and PASSWORD=value are masked. A new Slack source reads the last 30 days. Each batch of chat is one Claude call. iMessage needs a line from Photon, an outside service. One-to-one chats are skipped by default. Set the Slack token in the terminal that runs omc observe.',
       with: [],
     },
   },

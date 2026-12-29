@@ -3,7 +3,7 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'project-recall': {
-      does: 'When you ask about something settled before, Claude gets the matching notes from this project together with your question. The set also improves note search, collects lines worth keeping for your review, checks new notes, and repeats your most important rules.',
+      does: 'When you ask about something settled before, Claude gets the matching notes from this project together with your question. This bundle also makes notes easier to find, collects lines worth keeping for your review, checks new notes, and repeats your most important rules.',
       when: 'You ask Claude to remember why the project uses this database, and it guesses although the reason is in the notes.',
       after: 'Claude Code\'s own memory is not searched. Session start marks saved rules as background, so Claude may follow them less. The lookup needs words such as remember or last time. Notes stay on your computer unless you set up an outside service. Repeated rules make the chat longer. New tools appear after a restart.',
       youNeed: 'Some saved notes, rules or wiki pages in the project, and OMC installed as a Claude Code plugin.',
@@ -15,7 +15,7 @@ export const guide: GuideFile = {
       youNeed: 'For dated copies, the OMC plugin. For sync, git, gh and a private GitHub repository. For other apps, an Obsidian vault, a Notion token or the gbrain program.',
     },
     'wiki-upkeep': {
-      does: 'You can check what a wiki statement is based on and what a page said before. The wiki is a folder of pages where Claude keeps knowledge about the project. The set saves old versions, evidence for statements, and named links between pages.',
+      does: 'You can check what a wiki statement is based on and what a page said before. The wiki is a folder of pages where Claude keeps knowledge about the project. This bundle saves old versions, evidence for statements, and named links between pages.',
       when: 'A wiki page says the opposite of what you remember, and nobody knows when it changed.',
       after: 'Old versions are saved from now on; earlier changes cannot be recovered. Evidence and links are saved only when Claude adds them, so ask for them. Links also need a table of link types in .omc/wiki/SCHEMA.md. For the report, ask Claude to check the wiki. The new tools appear after you restart Claude Code.',
       youNeed: 'A project wiki. To start one, ask Claude to add a page with /oh-my-claudecode:wiki.',
@@ -117,7 +117,7 @@ export const guide: GuideFile = {
       does: 'A new session starts with a summary of what you did in earlier ones. Once a day per project, OMC sends excerpts of past sessions to a Claude model, which writes the summary. It may also draft skills, which are saved instructions for repeated work.',
       when: 'Every Monday you explain to Claude again what you worked on last week.',
       example: 'omc memory view shows the current summary, and omc memory clear deletes it for this project.',
-      after: 'It uses your Claude plan: up to nine model calls a day for each project. This switch covers all projects; /oh-my-claudecode:omc-setup can allow only one. The summary can contain mistakes. Skill drafts do nothing until you approve them. It needs the OMC plugin and a Claude login; an API key is not enough.',
+      after: 'It uses your Claude plan: up to nine model calls a day per project. This switch covers all projects. For one project only, leave it alone and say yes in /oh-my-claudecode:omc-setup there. The summary can be wrong; skill drafts wait for your approval. Needs the OMC plugin and a Claude login, not just an API key.',
       with: [
         { feature: 'memory-capture', why: 'The way without model calls: it collects only lines you wrote yourself.' },
       ],
@@ -192,7 +192,7 @@ export const guide: GuideFile = {
       ],
     },
     'knowledge-gates': {
-      does: 'Claude does not look for passing tests to prove that a report is finished. When you start autopilot, ralph or ultragoal on a document, it is told to compare the result with the agreed criteria. With ralplan, the plan must name the readers and the sources.',
+      does: 'When you start autopilot, ralph or ultragoal on a document, Claude is told to check the result against the agreed criteria, not by running tests. With ralplan, it is told that the plan names the readers and the sources.',
       when: 'You let autopilot write a market research report, and it tries to run tests at the end.',
       after: 'It adds one sentence for Claude; nothing checks the document. The task must be recognised as document work, from two or more words such as report and research or from /oh-my-claudecode:km on. /oh-my-claudecode:ralplan and :ultragoal get no sentence; write run ralplan or run ultragoal instead. Other modes get nothing.',
       with: [

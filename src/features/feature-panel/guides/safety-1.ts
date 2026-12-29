@@ -3,14 +3,14 @@ import type { GuideFile } from '../types.js';
 export const guide: GuideFile = {
   bundles: {
     'strict-security': {
-      does: 'Limits what OMC itself can do: which files its tools open, whether research runs execute Python, whether it loads project skills or updates itself, and which outside servers and AI services it uses. You choose strict mode, which covers everything, or single limits.',
+      does: 'Limits what OMC itself can do: which files its tools open, whether research runs execute Python, whether it loads project skills or updates itself, and which outside servers and AI services it uses. You choose strict mode, which turns on all six limits, or single limits.',
       when: 'You open a repository from someone you do not know, or your company allows no AI service other than Claude to see its code.',
-      after: 'Nothing is picked for you. Claude Code\'s own tools, such as Read and Bash, are not limited. Strict mode covers what Claude Code starts; for omc commands in your own terminal, set OMC_SECURITY=strict there. Single limits are saved in the OMC config file and cover both. Restart Claude Code after a change.',
+      after: "Nothing is picked for you. The limits cover OMC, also omc commands in your own terminal. They do not cover Claude Code's own tools, such as Read and Bash, or models from a provider profile. Strict mode is saved in settings.json, single limits in OMC's own config file. Restart Claude Code after a change.",
       youNeed: 'Nothing else.',
     },
     'state-location': {
-      does: 'OMC writes its plans, notes and progress to a folder named .omc. Two checks keep these files out of a marked workspace under /tmp and stop a copy of old session files that would go through a linked folder. Two extras, off at first, change which folder is used.',
-      when: 'You work in a marked workspace under /tmp, copy old session files where folders are links, or want all OMC files in one folder.',
+      does: 'OMC keeps its plans, notes and progress in a folder named .omc. Two checks keep these files out of a workspace under /tmp, which the system may empty, and refuse to copy old session files through a linked folder. Two extras, off at first, let you move or split the folder.',
+      when: 'You work under /tmp in a workspace, a folder marked with a file .omc-workspace, or you want all OMC files in one place.',
       after: 'You may notice no change: on most Linux systems OMC avoids /tmp already, and the second check concerns one rarely used tool. Files that OMC has already written are not moved. The extras stay off because one needs a folder from you and the other separates notes that repositories may share on purpose.',
       youNeed: 'Nothing else.',
     },
@@ -23,12 +23,12 @@ export const guide: GuideFile = {
   },
   features: {
     security: {
-      does: 'One switch for all six limits. OMC file tools stay in the project, research runs execute no Python, project skills and silent updates are off, and tool servers on the network and AI services other than Claude are refused. Ralph loops also end sooner.',
+      does: 'One switch for all six limits. Most OMC file tools stay in the project, research runs execute no Python, project skills and silent updates are off, and OMC refuses remote tool servers and workers such as Codex. Models from a provider profile still work. Ralph loops end sooner.',
       when: 'You start Claude in a repository you do not trust yet and want every OMC limit on, without choosing them one by one.',
       example: 'Claude tries to start a Codex worker with omc team 1:codex. OMC refuses and says that the provider is blocked by security policy.',
-      after: 'Codex and Gemini workers and picture and speech tools stop working. No single limit can be loosened while this is on. Ralph loops end after 200 rounds, normally 500. Claude Code\'s Read, Bash and the tool servers you added to it are not limited. In your own terminal, omc needs OMC_SECURITY=strict set there.',
+      after: "Codex and Gemini workers and picture and speech tools stop working. No single limit can be loosened while this is on. Ralph loops end after 200 rounds, normally 500. Claude Code's Read, Bash and the tool servers you added to it are not limited. The switch also covers omc commands in your own terminal.",
       with: [
-        { feature: 'security-disable-external-llm', why: 'A single limit like this one also covers omc commands in your own terminal.' },
+        { feature: 'security-disable-external-llm', why: 'This limit alone, if you only want to keep out other AI services.' },
       ],
     },
     'security-restrict-tool-paths': {
@@ -73,10 +73,10 @@ export const guide: GuideFile = {
       ],
     },
     'security-disable-external-llm': {
-      does: 'Only Claude may work for OMC. Team workers and council seats of other companies, such as Codex and Gemini, are refused. So are omc ask, the tools that make pictures, video, music and speech or describe pictures, and memory services outside your computer, except Hindsight.',
+      does: 'OMC turns away most AI services other than Claude. Team workers and council seats such as Codex and Gemini are refused. So are omc ask, the tools that make pictures, video, music and speech or describe pictures, and memory services outside your computer, except Hindsight.',
       when: 'Your contract lets you send code to Anthropic but to no other AI company.',
       example: 'Run omc team 1:gemini. It stops with the error: External LLM provider "gemini" is blocked by security policy.',
-      after: 'Not all outgoing data stops: web search works except with Perplexity, Bash is not checked, and the Hindsight memory tools still send text to their server. Speech tools are refused even with a voice program on your computer. Memory search by meaning and Jev, OMC\'s judging model, may use only a local address.',
+      after: "Data can still leave: models from a provider profile, web search except with Perplexity, the Hindsight memory tools and Bash are not blocked. Speech tools are refused even with a voice program on your computer. Memory search by meaning and Jev, OMC's judging model, may use only a local address.",
       with: [
         { feature: 'council', why: 'A council then starts only when every seat is Claude.' },
       ],
@@ -101,7 +101,7 @@ export const guide: GuideFile = {
       does: 'Plans, notes and progress of every project go to one folder that you choose, with a subfolder for each project. Normally they lie in .omc inside the project and disappear when you delete that copy of it.',
       when: 'You make a separate working copy (git worktree) for each task, delete it afterwards, and want to keep its plans and notes.',
       example: 'Write "OMC_STATE_DIR": "/home/you/omc-state" in the env block of settings.json and restart Claude Code. New plans appear in that folder.',
-      after: 'OMC no longer sees the files in the old .omc folders, so copy them first. A program started without this variable goes on using .omc. Worktrees of one repository share a subfolder, and so do clones with the same folder name and remote address. Folders without git share the subfolder non-git.',
+      after: 'Copy the files from the old .omc folders first; OMC no longer sees them. omc in your own terminal does not read this value from settings.json: set it in the shell too, or it goes on using .omc. Worktrees of one repository share a subfolder, and so do clones with the same folder name and remote address.',
       with: [
         { feature: 'disable-multirepo', why: 'Gives each repository of a marked workspace its own subfolder here.' },
       ],
@@ -166,7 +166,7 @@ export const guide: GuideFile = {
     },
   },
   options: {
-    OMC_TOOL_POLICY_NO_DOWNLOAD: 'A pack is a set of ready rules. With this on, download it yourself, look into it and add it from disk with omc tool-policy add. This covers Claude\'s commands; in your own terminal, also set OMC_TOOL_POLICY_NO_DOWNLOAD=1.',
+    OMC_TOOL_POLICY_NO_DOWNLOAD: 'A pack is a set of ready rules. With this on, download it yourself, look into it and add it from disk with omc tool-policy add. It also covers omc commands you type in your own terminal.',
     'policy:block-sudo': 'Turn it on where Claude should not use sudo. It is found also behind env or timeout and inside bash -c, but su, doas and sudo inside a script file pass. If an installation needs it, you run that command yourself.',
     'policy:block-rm-rf': 'For anyone who could lose files to a wrong path. Only node_modules, dist, build, .next, __pycache__, coverage and .turbo directly in the current folder may be deleted. rm without -r still works, and so does deleting from a script file.',
     'policy:block-sql-destructive': 'Choose it when Claude can reach a database with real data. It reads only SQL written in the command itself. SQL in a file, sent through docker exec or run by your own program is not checked.',
