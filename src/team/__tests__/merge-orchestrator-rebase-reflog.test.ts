@@ -329,7 +329,42 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
     expect(isAncestor(repoRoot, foreign, worker2Tip)).toBe(false);
   }, 30_000);
 
-  it.each((['reset', 'partial reset', 'merge', 'rebase'] as const).flatMap((kind) => [
+  it.each([
+    ['temporary branch', 'its tip', ''],
+    ['detached HEAD', 'its tip', ''],
+    ['temporary branch', 'an earlier commit', '~1'],
+  ])('merges a worker after a %s was rebased onto %s and the fan-out rebase was refused', async (holder, _target, suffix) => {
+    const teamName = `temp-branch-own-tip-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, handle } = await setupTwoWorkers(teamName);
+    const worker2 = fixture.workers[1]!;
+    const worker1Sha = await fixture.commitFile('worker-1', 'worker-1.txt', 'one\n');
+    await fixture.commitFile('worker-2', 'worker-2.txt', 'two\n');
+    const worker2Sha = await fixture.commitFile('worker-2', 'worker-2-more.txt', 'more\n');
+
+    git(worker2.worktreePath, 'checkout', ...(holder === 'detached HEAD' ? ['--detach'] : ['-b', 'temp']), base);
+    writeFileSync(join(worker2.worktreePath, 'temp.txt'), 'temp\n');
+    git(worker2.worktreePath, 'add', 'temp.txt');
+    git(worker2.worktreePath, 'commit', '-qm', 'temp work');
+    const tempSha = git(worker2.worktreePath, 'rev-parse', 'HEAD');
+    git(worker2.worktreePath, 'rebase', `${worker2Sha}${suffix}`);
+    git(worker2.worktreePath, 'checkout', worker2.branch);
+    // Git refuses to rebase a worktree with unstaged edits.
+    writeFileSync(join(worker2.worktreePath, 'worker-2.txt'), 'unstaged\n');
+
+    await handle.pollOnce();
+    await handle.pollOnce();
+    const drained = await handle.drainAndStop();
+    handles = handles.filter((entry) => entry !== handle);
+
+    expect(readFileSync(join(repoRoot, '.omc', 'state', 'team', teamName, 'orchestrator-events.jsonl'), 'utf-8'))
+      .toContain('rebase_start_failed');
+    expect(drained.unmerged).toEqual([]);
+    expect(isAncestor(repoRoot, worker1Sha, `refs/heads/${fixture.leaderBranch}`)).toBe(true);
+    expect(isAncestor(repoRoot, worker2Sha, `refs/heads/${fixture.leaderBranch}`)).toBe(true);
+    expect(isAncestor(repoRoot, tempSha, `refs/heads/${fixture.leaderBranch}`)).toBe(false);
+  }, 30_000);
+
+  it.each((['reset', 'partial reset', 'target reset', 'merge', 'rebase'] as const).flatMap((kind) => [
     { kind, holder: 'temporary-branch' }, { kind, holder: 'detached-HEAD' },
   ]))(
     'fails closed when a $holder rebase result is brought into the worker branch by $kind',
@@ -355,9 +390,10 @@ describe('auto-merge rebase reflog parsing and no-reflog conflicts', () => {
       git(worker.worktreePath, 'checkout', worker.branch);
       if (kind === 'reset') git(worker.worktreePath, 'reset', '--hard', tempResult);
       else if (kind === 'partial reset') git(worker.worktreePath, 'reset', '--hard', `${tempResult}~1`);
+      else if (kind === 'target reset') git(worker.worktreePath, 'reset', '--hard', foreign);
       else if (kind === 'merge') git(worker.worktreePath, 'merge', '--no-edit', tempResult);
       else git(worker.worktreePath, 'rebase', tempResult);
-      expect(isAncestor(repoRoot, tempResult, `refs/heads/${worker.branch}`)).toBe(kind !== 'partial reset');
+      expect(isAncestor(repoRoot, tempResult, `refs/heads/${worker.branch}`)).toBe(kind !== 'partial reset' && kind !== 'target reset');
       expect(isAncestor(repoRoot, foreign, `refs/heads/${fixture.leaderBranch}`)).toBe(false);
 
       const stateDir = join(repoRoot, '.omc', 'state', 'team', teamName);

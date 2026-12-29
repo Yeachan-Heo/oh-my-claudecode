@@ -882,10 +882,12 @@ export async function startMergeOrchestrator(
    * without the attempts Git aborted. An attempt that neither finished nor aborted still counts:
    * `git rebase --quit` can leave its target in the worker's history. A finished rebase that
    * returned to another branch, or one of a detached HEAD that was left for the worker branch,
-   * does not count unless its target was brought into the worker branch. Undefined unless the HEAD reflog reaches back to originalSha, has no ambiguous
-   * entry after it, every recorded target is an ancestor of the current leader, and a missing
-   * start entry leaves originalSha in the worker tip (a rewrite without a matched start entry
-   * stays unknown).
+   * does not count unless its target was brought into the worker branch. A target the worker had
+   * before the attempt brought nothing new, so it need not be in the leader. Undefined unless the
+   * HEAD reflog reaches back to originalSha, has no ambiguous entry after it, and a missing start
+   * entry leaves originalSha in the worker tip (a rewrite without a matched start entry stays
+   * unknown). `fromLeader` holds the targets that the current leader or a recorded former leader
+   * tip contains; one that was removed from the leader since then proves no base.
    */
   function provenRebaseTargets(
     entries: HeadReflogEntry[],
@@ -893,10 +895,14 @@ export async function startMergeOrchestrator(
     workerSha: string,
     leaderSha: string,
     workerBranch: string,
-  ): { targets: string[]; allInLeader: boolean } | undefined {
+    formerLeaderShas: string[],
+  ): { fromLeader: string[]; allProven: boolean } | undefined {
     if (entries.length === 0) return undefined;
     const boundary = entries.findIndex((entry) => entry.oldSha === originalSha || entry.newSha === originalSha);
     if (boundary < 0) return undefined;
+    // When a rebase start is what first checked out originalSha, that commit is the target and not the worker's earlier tip.
+    const first = entries[boundary]!;
+    const originalWasFirst = first.oldSha === originalSha || parseRebaseReflogPhase(first.message) !== 'start';
     const attempts: Array<{
       startedFrom: string;
       target: string;
@@ -928,8 +934,9 @@ export async function startMergeOrchestrator(
       }
     }
     const workerRef = `refs/heads/${workerBranch}`;
-    const targets: string[] = [];
-    let allInLeader = true;
+    const fromLeader: string[] = [];
+    let counted = 0;
+    let allProven = true;
     for (let index = 0; index < attempts.length; index += 1) {
       const attempt = attempts[index]!;
       if (attempt.aborted) continue;
@@ -945,17 +952,21 @@ export async function startMergeOrchestrator(
         || (attempt.finishReturn !== undefined && attempt.finishReturn !== workerRef);
       if (otherBranch && ![workerSha, ...attempts.slice(index + 1).map((later) => later.startedFrom)]
         .some((head) => isAncestor(target, head))) continue;
-      targets.push(target);
-      if (!isAncestor(target, leaderSha)) allInLeader = false;
+      counted += 1;
+      const current = isAncestor(target, leaderSha);
+      const removed = !current && formerLeaderShas.some((sha) => isAncestor(target, sha));
+      if (current || removed) fromLeader.push(target);
+      if (!current && (removed || !originalWasFirst || !isAncestor(target, originalSha))) allProven = false;
     }
-    if (targets.length === 0 && !isAncestor(originalSha, workerSha)) return undefined;
-    return { targets, allInLeader };
+    if (counted === 0 && !isAncestor(originalSha, workerSha)) return undefined;
+    return { fromLeader, allProven };
   }
 
   /**
    * Resolve the durable base after a rewrite. A proven landed target in the worker's history
-   * authorizes only that real target, and only while every recorded target is in the
-   * leader's history; it never falls back to a stale snapshot. The retired base is restored
+   * authorizes only that real target, and only while every recorded target is in the leader's
+   * history or was the worker's own; it never falls back to a stale snapshot. A target that never was in
+   * the leader is not reported as landed: it can be the worker's unmerged work. The retired base is restored
    * only when the worker tip still contains the original commit and ancestry confirms it.
    * Throws when Git's data cannot be read; the caller then keeps the evidence.
    */
@@ -994,17 +1005,18 @@ export async function startMergeOrchestrator(
           || !isAncestor(evidence.ontoSha, leaderSha)) return {};
       return { base: evidence.baseSha };
     }
-    const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch);
+    const formerLeaderShas = [evidence.ontoSha, evidence.observedOnto].filter((sha) => sha !== undefined);
+    const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch, formerLeaderShas);
     if (!proof) return {};
-    // The last real rebase target still in the worker's history is the base the rewrite landed on.
+    // The last leader commit a rebase targeted that is still in the worker's history is the base the rewrite landed on.
     let landed: string | undefined;
-    for (const target of proof.targets) {
+    for (const target of proof.fromLeader) {
       if (isAncestor(target, workerSha)) landed = target;
     }
     if (landed) {
-      return { landedOnto: landed, ...(proof.allInLeader ? { base: landed } : {}) };
+      return { landedOnto: landed, ...(proof.allProven ? { base: landed } : {}) };
     }
-    if (!proof.allInLeader) return {};
+    if (!proof.allProven) return {};
     if (evidence.ontoSha && isAncestor(evidence.ontoSha, workerSha)) {
       return {
         landedOnto: evidence.ontoSha,
