@@ -218,14 +218,15 @@ describe('omc features', () => {
       expect(stdout.join('\n')).toBe(bare);
     });
 
-    it('lists every registry feature with its state, and list --json has only id, title, state and missing', async () => {
+    it('lists every registry feature with its state, and list --json has only id, title, state, effective and missing', async () => {
       await run('list', '--json');
       expect(exitCodeNow()).toBe(0);
       const parsed = JSON.parse(stdout.join('\n')) as { features: Array<Record<string, unknown>> };
       expect(parsed.features.map((feature) => feature.id)).toEqual(REGISTRY.features.map((feature) => feature.id));
       for (const feature of parsed.features) {
-        expect(Object.keys(feature).sort()).toEqual(['id', 'missing', 'state', 'title']);
+        expect(Object.keys(feature).sort()).toEqual(['effective', 'id', 'missing', 'state', 'title']);
         expect(['on', 'off', 'not set', 'other']).toContain(feature.state);
+        expect(['on', 'off', 'depends', 'custom']).toContain(feature.effective);
       }
       expect(stdout.join('\n')).not.toContain('"settings"');
     });
@@ -429,6 +430,26 @@ describe('omc features', () => {
       expectPreviewBeforeSave();
       expect(output()).not.toContain(TOKEN);
     });
+  });
+
+  it('a repeated enable without --mode keeps the mode of a feature that is on', async () => {
+    await run('enable', 'loop-guard', '--mode', 'stop');
+    await run('enable', 'loop-guard');
+    expect(settingsEnv().OMC_LOOP_GUARD).toBe('stop');
+    await run('enable', 'loop-guard', '--mode', 'warn');
+    expect(settingsEnv().OMC_LOOP_GUARD).toBe('warn');
+  });
+
+  it('list says what the default gives for a feature that is not set', async () => {
+    await run('list', '--json');
+    const parsed = JSON.parse(stdout.join('\n')) as { features: Array<{ id: string; state: string; effective: string }> };
+    const of = (id: string) => parsed.features.find((feature) => feature.id === id);
+    expect(of('context7')).toMatchObject({ state: 'not set', effective: 'on' });
+    expect(of('memory-backup')).toMatchObject({ state: 'not set', effective: 'off' });
+    stdout.length = 0;
+    await run('list');
+    expect(stdout.join('\n')).toMatch(/^context7 +not set \(on\) /m);
+    expect(stdout.join('\n')).toMatch(/^memory-backup +not set \(off\) /m);
   });
 
   describe('effects of a mode', () => {
@@ -1208,6 +1229,23 @@ describe('omc features', () => {
       expect(exitCodeNow()).toBe(1);
       expect(stdout.join('\n')).toContain('[problem] The bot token is not set.');
       expect(stdout.join('\n')).toContain('next: Set it in your shell.');
+    });
+
+    it('without an id, an unmet need of a feature that is on only by default is unknown and leaves exit code 0', async () => {
+      vi.mocked(diagnoseFeature).mockImplementation(async (id) =>
+        id === 'exa' ? [{ status: 'problem', message: 'Set EXA_API_KEY.', nextStep: 'Set it in your shell.' }] : []);
+      await run('doctor');
+      expect(exitCodeNow()).toBe(0);
+      expect(stdout.join('\n')).toContain('[unknown] On by default, but it does nothing yet. Set EXA_API_KEY.');
+      await run('doctor', 'exa');
+      expect(exitCodeNow()).toBe(1);
+    });
+
+    it('without an id, another problem of a feature that is on by default stays a problem', async () => {
+      vi.mocked(diagnoseFeature).mockImplementation(async (id) =>
+        id === 'exa' ? [{ status: 'problem', message: 'The hook file is missing.', nextStep: 'Install it again.' }] : []);
+      await run('doctor');
+      expect(exitCodeNow()).toBe(1);
     });
 
     it('without an id checks the features that are on', async () => {
