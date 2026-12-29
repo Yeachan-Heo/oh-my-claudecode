@@ -4,11 +4,12 @@
 
 #6267: context-guard-stop no longer blocks a stop to ask for /compact; it shows one notice per session and continues.
 
-Release with **4 new features**, **19 bug fixes**, **4 other changes** across **28 merged PRs**.
+Release with **4 new features**, **22 bug fixes**, **5 other changes** across **33 merged PRs**.
 
 ### Highlights
 
 - **fix(guard): context-guard-stop no longer blocks a stop to ask for /compact; it shows one notice per session and continues** (#6267)
+- **fix(hooks): stop repeated post-tool-verifier context growth** (#6296)
 - **feat(checkpoint): save the work tree before every program call** (#6282)
 - **feat(team): guard a Claude worker's push in git under the PR flow** (#6281)
 - **feat(web-search): send X-Pplx-Integration header on Perplexity Search** (#6270)
@@ -23,6 +24,9 @@ Release with **4 new features**, **19 bug fixes**, **4 other changes** across **
 
 ### Bug Fixes
 
+- **fix(team): align stalled-waiters delivery and jsonl dedup with mailbox-outstanding** (#6301)
+- **fix(glob): preserve path-segment boundaries for **/ patterns** (#6300)
+- **fix(hooks): stop repeated post-tool-verifier context growth** (#6296)
 - **fix: review follow-ups for work points, the acp_run guard and features show** (#6294)
 - **fix: close review follow-ups in process checks, checkpoints, agent definitions and the features screen** (#6292)
 - **fix: close more review follow-ups in checkpoints, the git guard, the features panel and process checks** (#6290)
@@ -44,6 +48,7 @@ Release with **4 new features**, **19 bug fixes**, **4 other changes** across **
 
 ### Other Changes
 
+- **ci: accept the digest line in the release smoke test** (#6303)
 - **Add a reading limit for PowerShell commands and further review follow-ups** (#6287)
 - **Close the open git guard findings and further review follow-ups** (#6286)
 - **ci: skip the release acceptance step on heads that predate its script** (#6274)
@@ -52,7 +57,7 @@ Release with **4 new features**, **19 bug fixes**, **4 other changes** across **
 
 ### Stats
 
-- **28 PRs merged** | **4 new features** | **19 bug fixes** | **0 security/hardening improvements** | **4 other changes**
+- **33 PRs merged** | **4 new features** | **22 bug fixes** | **0 security/hardening improvements** | **5 other changes**
 
 ### Install / Update
 
@@ -76,4 +81,4 @@ npm install -g oh-my-claude-sisyphus@5.31.0
 
 Thank you to all contributors who made this release possible!
 
-@Bensonluo @iyoda @maciejdrazkowski @seunggabi @Yeachan-Heo
+@Bensonluo @iyoda @maciejdrazkowski @seunggabi @xqnode @Yeachan-Heo
