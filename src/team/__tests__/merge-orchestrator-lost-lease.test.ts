@@ -93,4 +93,34 @@ describe('auto-merge lost generation lease release', () => {
     expect(uncaught).toEqual([]);
     stderr.mockRestore();
   }, 30_000);
+
+  it('releases the lease when the first ownership check of a drain is inconclusive', async () => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `unknown-lease-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 0, teamName, keepLeaderBranchCheckedOut: true });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    const ledgerPath = join(repoRoot, '.git', 'omc-harness-merge.json');
+    let ownership: ServiceOwnershipStatus = 'owned';
+    const handle = await startMergeOrchestrator({
+      teamName,
+      repoRoot,
+      leaderBranch: fixture.leaderBranch,
+      cwd: repoRoot,
+      pollIntervalMs: 60_000,
+      drainTimeoutMs: 500,
+      checkServiceOwnership: () => ownership,
+    });
+    active = handle;
+    expect(existsSync(ledgerPath)).toBe(true);
+
+    ownership = 'unknown';
+    await expect(handle.drainAndStop()).rejects.toThrow('auto_merge_service_ownership_unknown');
+    expect(existsSync(ledgerPath)).toBe(false);
+    ownership = 'owned';
+    await expect(handle.drainAndStop()).resolves.toEqual({ unmerged: [] });
+    expect(existsSync(ledgerPath)).toBe(false);
+  }, 30_000);
 });

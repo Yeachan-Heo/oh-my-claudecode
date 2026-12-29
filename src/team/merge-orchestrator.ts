@@ -1193,12 +1193,21 @@ export async function startMergeOrchestrator(
     }
   }
 
+  /** Why host git must not run in a worker worktree; an unreadable `.git` refuses that worker without failing the others. */
+  function refusedWorktreeGit(wtPath: string): string | undefined {
+    try {
+      return untrustedWorktreeGit(config.repoRoot, wtPath);
+    } catch {
+      return 'an unreadable path';
+    }
+  }
+
   async function fanOutRebase(triggeringWorker: string): Promise<void> {
     for (const other of workers.values()) {
       if (stopped || !ownsService()) return;
       if (other.workerName === triggeringWorker) continue;
       const wtPath = other.workerWorktreePath;
-      const foreign = untrustedWorktreeGit(config.repoRoot, wtPath);
+      const foreign = refusedWorktreeGit(wtPath);
       if (foreign) {
         console.warn(`[team] rebase skipped for ${other.workerName}: ${wtPath}/.git names ${foreign}, not ${config.repoRoot}`);
         continue;
@@ -1437,7 +1446,7 @@ export async function startMergeOrchestrator(
       const initialGate = processGate(entry, deadline);
       if (!initialGate.run) return initialGate.reason;
       // The worker can rewrite its .git file; host git in its worktree would then read a foreign repository's config and hooks.
-      const foreign = untrustedWorktreeGit(config.repoRoot, entry.workerWorktreePath);
+      const foreign = refusedWorktreeGit(entry.workerWorktreePath);
       if (foreign) {
         if (!refusedWorkers.has(entry.workerName)) {
           refusedWorkers.add(entry.workerName);
@@ -1460,7 +1469,19 @@ export async function startMergeOrchestrator(
         return 'worker-base-unknown';
       }
 
-      const wasPaused = entry.rebase !== undefined || isHookPaused(wtPath);
+      let wasPaused: boolean;
+      try {
+        wasPaused = entry.rebase !== undefined || isHookPaused(wtPath);
+      } catch (err) {
+        // Only this worker waits until its pause marker is readable again.
+        entry.consecutiveFailures += 1;
+        await logEvent({
+          type: 'commit_observed',
+          worker: entry.workerName,
+          reason: `pause_check_failed:${err instanceof Error ? err.message : String(err)}`,
+        });
+        return 'worker-base-unknown';
+      }
       const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused && entry.retiredBase === undefined;
       if (idle && workerSha === entry.baseSha) return;
       let mergeBaseEvidence: RetiredBaseEvidence | undefined;
@@ -1850,15 +1871,11 @@ export async function startMergeOrchestrator(
     async drainAndStop(options: { handOff?: boolean } = {}): Promise<{ unmerged: Array<{ workerName: string; reason: string }> }> {
       stopped = true;
       clearInterval(interval);
-      // A confirmed ownership loss stops cleanly; an inconclusive read must fail so callers retry.
-      if (requireKnownOwnership() === 'lost') {
-        releaseHarnessLease();
-        return { unmerged: [] };
-      }
-
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
       try {
+        // A confirmed ownership loss stops cleanly; an inconclusive read must fail so callers retry.
+        if (requireKnownOwnership() === 'lost') return { unmerged: [] };
         for (const entry of workers.values()) {
           if (requireKnownOwnership() === 'lost') break;
           if (workers.get(entry.workerName) !== entry) continue;
