@@ -979,6 +979,29 @@ interface ShellSegment {
   outer?: ShellSegment;
 }
 
+/**
+ * What an operator or group does to variables: `open` and `close` a group, `leave` a subshell, `pipe` the command before
+ * it, put it into the `background`, or `end` it.
+ */
+type ShellScopeChange = 'open' | 'close' | 'leave' | 'pipe' | 'background' | 'end';
+
+interface ShellFlow {
+  passesOn: (index: number) => boolean;
+  scopeChanges: Map<number, ShellScopeChange>;
+}
+
+/** Variables when a group and its current command started. `piped` tells whether a pipe leads into that command. */
+interface ShellScope {
+  entry: ReadonlyMap<string, string>;
+  commandStart: ReadonlyMap<string, string>;
+  piped: boolean;
+}
+
+/** Special built-in commands: an assignment in front of them stays, and in front of any other command it does not. */
+const SHELL_SPECIAL_BUILTINS = new Set([
+  ':', '.', 'break', 'continue', 'eval', 'exec', 'exit', 'export', 'readonly', 'return', 'set', 'shift', 'times', 'trap', 'unset',
+]);
+
 const SHELL_GROUP_ENDS: Record<string, string> = { '{': '}', if: 'fi', case: 'esac', for: 'done', while: 'done', until: 'done', select: 'done' };
 
 /**
@@ -986,8 +1009,10 @@ const SHELL_GROUP_ENDS: Record<string, string> = { '{': '}', if: 'fi', case: 'es
  * that command or after a group around it, a process substitution or a file. Only operators the shell reads count, not
  * quoted ones, `||`, `>&2` or `> /dev/null`. Command substitutions are read on their own. When a function or `exec`
  * can connect commands in another way, or a quote or substitution does not end, one such operator counts for all.
+ * `scopeChanges` holds the places where variables may return to earlier values.
  */
-function printedTextFlow(command: string): (index: number) => boolean {
+function shellFlow(command: string): ShellFlow {
+  const scopeChanges = new Map<number, ShellScopeChange>();
   const segments: Array<{ end: number; segment: ShellSegment }> = [];
   const groups: Array<{ closer: string; outer: ShellSegment }> = [];
   let current: ShellSegment = { passesOn: false };
@@ -1011,17 +1036,23 @@ function printedTextFlow(command: string): (index: number) => boolean {
   const close = (end: number, closer: string): void => {
     // The `)` of a case pattern closes nothing.
     if (groups.at(-1)?.closer !== closer) {
+      scopeChanges.set(end - closer.length, 'end');
       switchTo(end, { passesOn: false, outer: current.outer });
       return;
     }
+    scopeChanges.set(end - closer.length, closer === ')' ? 'leave' : 'close');
     switchTo(end, groups.pop()!.outer);
     commandPosition = false;
   };
   const token = /\\[\s\S]|'[^']*'|"|`|\$\(|\$\{|<<<|[<>]\(|>\s*\/dev\/null(?![^\s;|&<>()])|>&[0-9-]|<&|&?>[>|&]?|<>?|\|\||&&|\|&?|[;&\n()]|[^\s\\'"`$<>|&;()]+|\S/g;
   let doubleQuoted = false;
+  let afterPipe = false;
   for (let match = token.exec(command); match; match = token.exec(command)) {
     const text = match[0];
     const end = token.lastIndex;
+    // A command may start on a line after the pipe.
+    const continuesPipe: boolean = afterPipe && text === '\n';
+    afterPipe = continuesPipe || (!doubleQuoted && (text === '|' || text === '|&'));
     if (text === '`' || text === '$(' || text === '${') {
       const last = text === '${' ? parameterEnd(command, match.index, doubleQuoted) : substitutionAt(command, match.index)?.end;
       if (last === undefined) {
@@ -1039,22 +1070,27 @@ function printedTextFlow(command: string): (index: number) => boolean {
       if (!text.startsWith('\\')) token.lastIndex = match.index + 1;
     } else if (text === '<(' || text === '>(') {
       if (text === '>(') passOn();
+      scopeChanges.set(end - 1, 'open');
       open(end, ')', text === '<(');
     } else if (/^&?>/.test(text)) {
       if (!/^>(?:\s*\/dev\/null|&[0-9-])$/.test(text)) passOn();
     } else if (text === '|' || text === '|&') {
       passOn();
+      scopeChanges.set(match.index, 'pipe');
       switchTo(end, { passesOn: false, outer: current.outer });
     } else if (text === '(') {
       if (/^\(\s*\)/.test(command.slice(match.index))) separable = false;
+      scopeChanges.set(match.index, 'open');
       open(end, ')');
     } else if (text === ')') {
       close(end, ')');
     } else if (/^(?:;|&&?|\|\||\n)$/.test(text)) {
+      if (!continuesPipe) scopeChanges.set(match.index, text === '&' ? 'background' : 'end');
       switchTo(end, { passesOn: false, outer: current.outer });
     } else if (commandPosition && !text.startsWith('<')) {
       if (text === 'exec' || text === 'function' || text === 'coproc') separable = false;
       if (Object.hasOwn(SHELL_GROUP_ENDS, text)) {
+        scopeChanges.set(match.index, 'open');
         open(end, SHELL_GROUP_ENDS[text]!);
         commandPosition = text === '{' || text === 'if' || text === 'while' || text === 'until';
       } else if (Object.values(SHELL_GROUP_ENDS).includes(text)) {
@@ -1066,13 +1102,14 @@ function printedTextFlow(command: string): (index: number) => boolean {
   }
   if (doubleQuoted) separable = false;
   segments.push({ end: Infinity, segment: current });
-  return (index) => {
+  const passesOn = (index: number): boolean => {
     if (!separable) return anyPassesOn;
     for (let segment: ShellSegment | undefined = segments.find(({ end }) => end > index)!.segment; segment; segment = segment.outer) {
       if (segment.passesOn) return true;
     }
     return false;
   };
+  return { passesOn, scopeChanges };
 }
 
 /**
@@ -1083,11 +1120,12 @@ function printedTextFlow(command: string): (index: number) => boolean {
  * with the path of a system directory or after env, and the arguments of test/[
  * that it does not look up as files (testFileOperands). A command whose output goes
  * into a pipe or a file may pass printed text on to something that opens it, so
- * there every path counts (printedTextFlow). The command string of `sh -c` and of `eval` and the
+ * there every path counts (shellFlow). The command string of `sh -c` and of `eval` and the
  * commands of a command substitution are read the same way. A here-document is a script for a shell, text for `cat` and
  * for commands that do not read it, and may name files for any other program.
  * `$PWD`, `$(pwd)`, the directories `git rev-parse` prints, environment
  * variables and variables the command itself assigns are expanded first, also with a default value (`${NAME:-word}`).
+ * An assignment in a subshell, a pipeline or the background, or in front of a command, does not reach later commands.
  */
 function commandMentionsLeaderPath(
   cwd: string,
@@ -1115,8 +1153,34 @@ function commandMentionsLeaderPath(
   let shellCommandNext = false;
   let optionArgumentNext = false;
   let position = 0;
-  let passesOn = printedTextFlow(command);
-  const printedTextIsData = (): boolean => outputIsShown && !passesOn(position);
+  let flow = shellFlow(command);
+  const scopes: ShellScope[] = [{ entry: new Map(variables), commandStart: new Map(variables), piped: false }];
+  // Assignments in front of the current command: the values they replaced, and what the command gets in its environment.
+  const replacedValues = new Map<string, string | undefined>();
+  const commandEnvironment = new Map<string, string>();
+  const restoreVariables = (saved: ReadonlyMap<string, string>): void => {
+    variables.clear();
+    for (const [name, value] of saved) variables.set(name, value);
+  };
+  const changeScope = (change: ShellScopeChange | undefined): void => {
+    const scope = scopes.at(-1)!;
+    if (change === 'open') {
+      scopes.push({ entry: new Map(variables), commandStart: new Map(variables), piped: false });
+    } else if (change === 'close' || change === 'leave') {
+      if (scopes.length === 1) return;
+      scopes.pop();
+      if (change === 'leave') restoreVariables(scope.entry);
+      else if (scope.piped) restoreVariables(scope.commandStart);
+    } else if (change === 'pipe') {
+      restoreVariables(scope.commandStart);
+      scope.piped = true;
+    } else if (change) {
+      if (scope.piped || change === 'background') restoreVariables(scope.commandStart);
+      scope.commandStart = new Map(variables);
+      scope.piped = false;
+    }
+  };
+  const printedTextIsData = (): boolean => outputIsShown && !flow.passesOn(position);
   const isShellCommandText = (): boolean => {
     if (inputRedirection) return false;
     if (program === 'eval') return true;
@@ -1157,6 +1221,8 @@ function commandMentionsLeaderPath(
       return;
     }
     if (SHELL_PREFIX_WORDS.has(word) || SHELL_ASSIGNMENT.test(word)) {
+      const assigned = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/.exec(word)?.[1];
+      if (assigned !== undefined && !replacedValues.has(assigned)) replacedValues.set(assigned, variables.get(assigned));
       rememberAssignment();
       return;
     }
@@ -1169,10 +1235,19 @@ function commandMentionsLeaderPath(
     const name = word.replace(SYSTEM_BIN_PREFIX, '');
     if (Object.hasOwn(COMMAND_RUNNERS, name)) runner = name;
     else program = name;
+    if (program === undefined || (runner === undefined && SHELL_SPECIAL_BUILTINS.has(program))) return;
+    // The shell expands the arguments with the values from before these assignments.
+    for (const [assigned, previous] of replacedValues) {
+      commandEnvironment.set(assigned, variables.get(assigned)!);
+      if (previous === undefined) variables.delete(assigned);
+      else variables.set(assigned, previous);
+    }
+    replacedValues.clear();
   };
+  const startedShellVariables = (): ReadonlyMap<string, string> => new Map([...variables, ...commandEnvironment]);
   const check = (): void => {
     if (!started) return;
-    if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData(), variables)) opensPath = true;
+    if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData(), startedShellVariables())) opensPath = true;
     // A bare word is a file or directory only as an operand or a redirection (`python3 filter.py`, `cd .git`): as the
     // program it is looked up in PATH.
     const isOperand = inputRedirection || program !== undefined;
@@ -1207,7 +1282,7 @@ function commandMentionsLeaderPath(
     ));
     // The shell runs command substitutions in a here-document whose end word is not quoted.
     if (!quoted && /\$\(|`/.test(body) && documentNamesPath(body)) return true;
-    if (shellOptions) return commandMentionsLeaderPath(cwd, body, incomingTree, printedTextIsData(), variables);
+    if (shellOptions) return commandMentionsLeaderPath(cwd, body, incomingTree, printedTextIsData(), startedShellVariables());
     if (program !== undefined && (TEXT_COMMANDS.has(program) || program === 'test' || program === '[')) return false;
     if (program === 'cat' && printedTextIsData()) return false;
     return documentNamesPath(body);
@@ -1223,7 +1298,7 @@ function commandMentionsLeaderPath(
       const resolved = resolveDefaultValue(command, index, variables, quote ? 'quoted' : assigns ? 'assignment' : 'words');
       if (resolved !== undefined) {
         command = resolved;
-        passesOn = printedTextFlow(command);
+        flow = shellFlow(command);
         index -= 1;
         continue;
       }
@@ -1292,6 +1367,9 @@ function commandMentionsLeaderPath(
         inputRedirection = true;
       } else if (!isGitSpace(char) || char === '\n') {
         if (mentionsFile()) return true;
+        replacedValues.clear();
+        commandEnvironment.clear();
+        changeScope(flow.scopeChanges.get(index));
         commandDocuments = [];
         program = undefined;
         runner = undefined;
@@ -1317,6 +1395,8 @@ function commandMentionsLeaderPath(
       }
       continue;
     }
+    // A word such as `{` or `done` that opens or closes a group.
+    if (!started) changeScope(flow.scopeChanges.get(index));
     word += char;
     started = true;
   }
@@ -3545,6 +3625,12 @@ export async function startMergeOrchestrator(
       let promotedBase: string | undefined;
       try {
         const liveWorkerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+        // The base covers only worker commits. Leader work the worker took over must not return with them after a reset.
+        rememberLostParts(
+          entry.workerName,
+          sharedTips(tips.leaderSha, liveWorkerSha).filter(sha => !isAncestor(sha, tips.workerSha)),
+          tips.leaderSha,
+        );
         const retained = isAncestor(tips.workerSha, liveWorkerSha)
           ? tips.workerSha
           : retainedPublication(entry, tips, liveWorkerSha);

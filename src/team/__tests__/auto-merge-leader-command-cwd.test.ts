@@ -304,6 +304,7 @@ describe('auto-merge leader command working directory', () => {
     ["T=$(true | cat); printf '%s\\n' {path} \"$(true | cat)\"", true],
     ["sh -c 'true | cat; echo {path}'", true],
     ["F=${NONE:-{path}}; true | cat; echo ${NONE:-{path}}", true],
+    ['(F={path}; true); F={path} true; test -z "$F" || cat "$F"', true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -409,6 +410,18 @@ describe('auto-merge leader command working directory', () => {
     ['a path inside a command string after more shell options', "env sh -c -e -- \"cat; cat .git/extra\""],
     ['a path inside nested command strings', "sh -ec 'cat; sh -c \"cat .git/extra; :\"'"],
     ['a path inside an evaluated string', "eval 'cat; cat .git/extra'"],
+    ['a variable another value has in a subshell', 'cat; F=.git/extra; (F=unused); cat "$F"'],
+    ['a variable a subshell with a case changes', 'cat; F=.git/extra; (case a in b) :;; a) F=unused;; esac; F=other); cat "$F"'],
+    ['a variable the start of a pipeline changes', 'cat; F=.git/extra; F=unused | true; cat "$F"'],
+    ['a variable the end of a pipeline changes', 'cat; F=.git/extra; true |\nF=unused; cat "$F"'],
+    ['a variable a piped group changes', 'cat; F=.git/extra; { F=unused; } | true; cat "$F"'],
+    ['a variable a background command changes', 'cat; F=.git/extra; F=unused & wait; cat "$F"'],
+    ['a variable another command gets a value for', 'cat; F=.git/extra; F=unused true; cat "$F"'],
+    ['a variable the command itself gets a value for', 'cat; F=.git/extra; F=unused cat "$F"'],
+    ['a variable a shell gets a value for', `cat; F=.git/extra sh -c 'cat "$F"'`],
+    ['a variable set in the same subshell', 'cat; (F=.git/extra; cat "$F")'],
+    ['a variable set in a group', 'cat; { F=.git/extra; }; if true; then G=$F; fi; cat "$G"'],
+    ['a variable set in front of a special command', 'cat; F=.git/extra :; cat "${F:-.git/extra}"'],
   ])('runs a filter with %s from the leader checkout', async (_name, smudge) => {
     const { repoRoot, leaderBranch } = config;
     writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');

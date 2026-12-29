@@ -255,6 +255,54 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
     expect(ancestryStatus(amended)).toBe(0);
   }, 30_000);
 
+  it.each(
+    (['first', 'every'] as const).flatMap(kept => [false, true].map(restart => [kept, restart] as const)),
+  )('does not replay leader work a worker took over with its %s published commit (restart: %s)', async (kept, restart) => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    let handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first\n');
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'second\n');
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-m', 'leader work');
+    const leaderSha = fixture.getBranchSha(leaderBranch);
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    await handle.pollOnce();
+    expect(ancestryStatus(second)).toBe(0);
+    rmSync(hook, { force: true });
+
+    // Before the checkout is confirmed, the worker takes the leader work over. Its new merge is refused.
+    const back = kept === 'first' ? first : second;
+    git(worker.worktreePath, 'reset', '--hard', back);
+    git(worker.worktreePath, 'merge', '--no-edit', leaderSha);
+    await fixture.commitFile(worker.name, 'newer.txt', 'newer\n');
+    git(repoRoot, 'checkout', leaderBranch);
+    const refusal = join(dirname(hook), 'pre-merge-commit');
+    writeFileSync(refusal, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    for (let poll = 0; poll < 3; poll += 1) await handle.pollOnce();
+    const state = JSON.parse(readFileSync(join(repoRoot, '.omc', 'state', 'team', config.teamName, 'auto-merge-state.json'), 'utf-8'));
+    expect(state.pendingFanOut?.workers?.[worker.name]).toBeUndefined();
+    git(repoRoot, 'reset', '--hard', back);
+    rmSync(refusal, { force: true });
+    if (restart) {
+      await drain(handle);
+      handle = await start();
+      await handle.registerWorker(worker.name, base);
+    }
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(back);
+
+    // Without the leader work its commits are published.
+    git(worker.worktreePath, 'reset', '--hard', back);
+    const fresh = await fixture.commitFile(worker.name, 'fresh.txt', 'fresh\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(fresh)).toBe(0);
+    expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
+  }, 30_000);
+
   it('does not replay the kept commit of a rewritten publication after a restart', async () => {
     const { repoRoot, leaderBranch } = config;
     const [worker] = fixture.workers;
