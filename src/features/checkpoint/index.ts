@@ -348,9 +348,9 @@ function isIgnored(repo: Repo, path: string): boolean {
 }
 
 /** Resolve the enclosing repository toplevel; throws outside git. */
-function repoToplevel(cwd: string): string {
+function repoToplevel(cwd: string, deadline?: number): string {
   // LC_ALL=C: the not-a-repository check of resolveRepo matches git's English message.
-  const toplevel = git({ ...plainRepo(cwd), env: { ...process.env, LC_ALL: "C" } }, ["rev-parse", "--show-toplevel"]);
+  const toplevel = git({ ...plainRepo(cwd), env: { ...process.env, LC_ALL: "C" }, deadline }, ["rev-parse", "--show-toplevel"]);
   if (!toplevel) {
     throw new CheckpointError("not inside a git repository");
   }
@@ -371,9 +371,24 @@ function shadowRepo(cwd: string, deadline?: number): Repo {
   const gitDir = join(getGlobalOmcStateRoot(), "checkpoints", `${createHash("sha256").update(worktree).digest("hex").slice(0, 32)}.git`);
   if (!existsSync(join(gitDir, "HEAD"))) {
     mkdirSync(dirname(gitDir), { recursive: true });
-    git(plainRepo(worktree), ["init", "--bare", "-q", gitDir]);
-    git(plainRepo(worktree), ["--git-dir", gitDir, "config", "core.bare", "false"]);
-    writeFileSync(join(gitDir, "info", "exclude"), ".git/\nnode_modules/\n.omc/\n");
+    const outside = { ...plainRepo(worktree), deadline };
+    const make = (path: string): void => {
+      git(outside, ["init", "--bare", "-q", path]);
+      git(outside, ["--git-dir", path, "config", "core.bare", "false"]);
+      writeFileSync(join(path, "info", "exclude"), ".git/\nnode_modules/\n.omc/\n");
+    };
+    // Other sessions of the directory use the repository as soon as it is there, so it gets its name only when it is complete.
+    const made = mkdtempSync(`${gitDir}.`);
+    try {
+      make(made);
+      renameSync(made, gitDir);
+    } catch (error) {
+      rmSync(made, { recursive: true, force: true });
+      if (!existsSync(gitDir)) throw error;
+      // With HEAD, another session was first and its repository is complete. Without, a killed `git init` left the directory: complete it there,
+      // because removing it could take the points of a session that does the same.
+      if (!existsSync(join(gitDir, "HEAD"))) make(gitDir);
+    }
   }
   return {
     cwd: worktree,
@@ -386,7 +401,7 @@ function shadowRepo(cwd: string, deadline?: number): Repo {
 /** The git context of a directory: its repository, or the shadow repository when the caller allows one. */
 function resolveRepo(cwd: string, shadowFallback: boolean, deadline?: number): Repo {
   try {
-    return { ...plainRepo(repoToplevel(cwd)), deadline };
+    return { ...plainRepo(repoToplevel(cwd, deadline)), deadline };
   } catch (error) {
     // Only a directory outside git gets the shadow repository; any other git failure stays an error.
     const outsideGit = error instanceof CheckpointError && /not (a|inside a) git repository/.test(error.message);
@@ -787,6 +802,7 @@ function isRepositoryRoot(worktree: string, dir: string, deadline?: number): boo
 interface RefEntry {
   readonly ref: string;
   readonly sha: string;
+  readonly tree: string;
   readonly createdAt: string;
   readonly label: string;
 }
@@ -795,14 +811,14 @@ interface RefEntry {
 function listRefs(repo: Repo): RefEntry[] {
   const raw = git(repo, [
     "for-each-ref",
-    "--format=%(refname)%09%(objectname)%09%(creatordate:iso-strict)%09%(subject)",
+    "--format=%(refname)%09%(objectname)%09%(tree)%09%(creatordate:iso-strict)%09%(subject)",
     "--sort=creatordate",
     REF_PREFIX,
   ]);
   if (!raw) return [];
   return raw.split("\n").map((line) => {
-    const [ref, sha, createdAt, subject = ""] = line.split("\t");
-    return { ref, sha, createdAt, label: subject.replace(/^omc checkpoint: /, "") };
+    const [ref, sha, tree, createdAt, subject = ""] = line.split("\t");
+    return { ref, sha, tree, createdAt, label: subject.replace(/^omc checkpoint: /, "") };
   });
 }
 
@@ -882,6 +898,65 @@ function refExists(repo: Repo, ref: string): boolean {
   }
 }
 
+/** Work points lie under the checkpoint namespace, so listing and rollback find them. */
+const WORK_PREFIX = `${REF_PREFIX}work/`;
+/** A long turn can write one work point per call, so more are kept than of the turn points. */
+const WORK_POINTS_KEPT = 200;
+const WORK_POINT_REUSE_MS = 60 * 60 * 1000;
+
+interface AutomaticPointOptions {
+  shadowFallback?: boolean;
+  timeoutMs?: number;
+}
+
+/** The tree of an automatic point, taken from the live worktree. */
+function automaticTree(cwd: string, label: string, options: AutomaticPointOptions) {
+  const { exclude } = checkpointRequest(label, undefined, undefined);
+  const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+  const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
+  // Refused here and not in resolveRepo: a manual point, a rollback or a fork in the home directory works as it does in any repository.
+  if (unsafeCheckpointRoot(repo.cwd)) {
+    throw new CheckpointError(`refusing an automatic checkpoint of ${repo.cwd}: it is the home directory, the filesystem root, or holds the home directory`);
+  }
+  // The automatic point leaves untracked secrets out (see snapshotSecretPath).
+  return { repo, exclude, tree: snapshotTree(repo, exclude, "skip", false, true) };
+}
+
+/**
+ * Record the work tree before a program runs, unless one of the newer work points already holds the same tree. Sessions in several
+ * worktrees share the refs, so the newest point is often another worktree's. A point that is old, or in the older half of those kept,
+ * is not reused: pruning could remove it soon after the program destroyed the work.
+ */
+export function recordWorkPoint(cwd: string, label: string, options: AutomaticPointOptions = {}): void {
+  const { repo, exclude, tree } = automaticTree(cwd, label, options);
+  const since = Date.now() - Math.min(WORK_POINT_REUSE_MS, autoCheckpointLimits().maxAgeMs / 2);
+  const reusable = workPoints(repo).slice(-WORK_POINTS_KEPT / 2);
+  if (reusable.some((entry) => entry.tree === tree && Date.parse(entry.createdAt) > since)) return;
+  const saved = snapshotCommit(repo, label, { exclude, tree, refPrefix: WORK_PREFIX });
+  try {
+    // The program waits for this, so the pruning ends at the deadline of the snapshot (repo.deadline).
+    pruneWorkEntries(repo, saved);
+  } catch {
+    // The work is saved. The next point prunes again.
+  }
+}
+
+/** The work points, oldest first. Their own ref namespace tells them from a user's checkpoint with a similar label. */
+function workPoints(repo: Repo): RefEntry[] {
+  return listRefs(repo).filter((entry) => entry.ref.startsWith(WORK_PREFIX));
+}
+
+/** Remove the work points beyond the newest 200 or older than OMC_AUTO_CHECKPOINT_DAYS. Returns the count. */
+export function pruneWorkPoints(cwd: string, options: { shadowFallback?: boolean } = {}): number {
+  return pruneWorkEntries(resolveRepo(cwd, options.shadowFallback === true));
+}
+
+/** pruneEntries always keeps the last entry, so the point just `saved` goes last: the dates count whole seconds, and another point can sort after it. */
+function pruneWorkEntries(repo: Repo, saved?: string): number {
+  const points = workPoints(repo).sort((a, b) => Number(a.sha === saved) - Number(b.sha === saved));
+  return pruneEntries(repo, points, { keep: WORK_POINTS_KEPT, maxAgeMs: autoCheckpointLimits().maxAgeMs });
+}
+
 /**
  * Record the first write of a turn of a session. A tree equal to the newest checkpoint of the same session writes no new
  * point: the turn's alias names that point, which holds the state the turn started from. Otherwise the point is written
@@ -892,23 +967,15 @@ export function recordTurnPoint(
   session: string,
   turn: number,
   label: string,
-  options: { shadowFallback?: boolean; timeoutMs?: number } = {},
+  options: AutomaticPointOptions = {},
 ): string {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(session) || !Number.isInteger(turn) || turn < 1) {
     throw new CheckpointError(`invalid session "${session}" or turn ${turn}`);
   }
-  const { exclude } = checkpointRequest(label, undefined, undefined);
-  const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
-  const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
-  // Refused here and not in resolveRepo: a manual point, a rollback or a fork in the home directory works as it does in any repository.
-  if (unsafeCheckpointRoot(repo.cwd)) {
-    throw new CheckpointError(`refusing an automatic checkpoint of ${repo.cwd}: it is the home directory, the filesystem root, or holds the home directory`);
-  }
-  // The automatic point leaves untracked secrets out (see snapshotSecretPath).
-  const tree = snapshotTree(repo, exclude, "skip", false, true);
+  const { repo, exclude, tree } = automaticTree(cwd, label, options);
   const sessionPoints = listRefs(repo).filter((entry) => AUTO_TURN_LABEL.exec(entry.label)?.[2] === session);
   const newest = sessionPoints[sessionPoints.length - 1];
-  const point = newest && git(repo, ["rev-parse", `${newest.sha}^{tree}`]) === tree
+  const point = newest?.tree === tree
     ? newest.sha
     : snapshotCommit(repo, label, { exclude, tree });
   const alias = `${TURN_PREFIX}${session}/${turn}`;
@@ -998,8 +1065,9 @@ export function isWorktreeDirty(cwd: string, options: { shadowFallback?: boolean
  * The local clean and process filters of the repository (`filter.<name>.clean` or `.process`). A snapshot runs them through
  * `git add`, so the automatic checkpoints of a repository that configures one are not taken.
  */
-export function snapshotFilters(cwd: string, options: { shadowFallback?: boolean } = {}): string[] {
-  const repo = resolveRepo(cwd, options.shadowFallback === true);
+export function snapshotFilters(cwd: string, options: AutomaticPointOptions = {}): string[] {
+  const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+  const repo = resolveRepo(cwd, options.shadowFallback === true, deadline);
   // --includes follows include.path. With --show-scope each value is preceded by its scope, both NUL-terminated.
   const fields = nulRecords(
     gitBytes(repo, ["config", "--includes", "--show-scope", "-z", "--name-only", "--get-regexp", "^filter\\..+\\.(clean|process)$"], { noMatchStatus: 1 }),
@@ -1381,9 +1449,12 @@ export interface PruneOptions {
 /** Remove checkpoints that match the prefix and are beyond the newest `keep`, or older than `maxAgeMs`. Returns the count. */
 export function pruneCheckpoints(cwd: string, options: PruneOptions): number {
   const repo = resolveRepo(cwd, options.shadowFallback === true);
-  const matching = listRefs(repo).filter((entry) => entry.label.startsWith(options.prefix));
-  const cutoff = Date.now() - options.maxAgeMs;
-  const beyondKeep = Math.max(0, matching.length - Math.max(0, options.keep));
+  return pruneEntries(repo, listRefs(repo).filter((entry) => entry.label.startsWith(options.prefix)), options);
+}
+
+function pruneEntries(repo: Repo, matching: readonly RefEntry[], limits: { keep: number; maxAgeMs: number }): number {
+  const cutoff = Date.now() - limits.maxAgeMs;
+  const beyondKeep = Math.max(0, matching.length - Math.max(0, limits.keep));
   let removed = 0;
   matching.forEach((entry, index) => {
     // The newest point is kept by age too: a turn that changed nothing must not leave the run without a point to return to.

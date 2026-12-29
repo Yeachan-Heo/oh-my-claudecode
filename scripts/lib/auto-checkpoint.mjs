@@ -9,17 +9,31 @@
 //   saved       the user's dirty tracked files were saved apart in this turn
 //   notified    the commit failure notice was already shown in this session
 //   snapshotNotified, filterNotified  the timeout and the filter notices were already shown in this session
+//
+// The work points of OMC_PRESERVE_DIRTY (saveWork) do not use that state: a team worker, or a call in another worktree than the
+// prompt's, has no turn. Their own file, work-point.json next to it, holds for each repository, by its root:
+//   pausedUntil     a snapshot failed, and none is tried before this time
+//   filterNotified  the filter notice was already shown
 
-import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { accessSync, constants, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
 import { commitTurnChanges, dirtySnapshot, repoRoot, saveDirtyTracked } from './auto-commit.mjs';
 import { TOOLPRUNE_MCP_PREFIX } from './toolprune.mjs';
-import { autoCheckpointsOn } from './auto-checkpoint-switch.mjs';
+import { autoCheckpointsOn, gitRoot } from './auto-checkpoint-switch.mjs';
 import { bashOnlyReads } from './effect-guard.mjs';
+import { preserveModeFromEnv } from './preserve-worktree.mjs';
+import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell', 'ast_grep_replace', 'lsp_rename', 'python_repl']);
+// The tools that run a program or another agent. The text of the call does not tell which files it changes or removes. A custom tool of the user
+// has a name of its own, so it is not here.
+const PROGRAM_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell', 'python_repl', 'research_exec', 'debug', 'acp_run', 'sandbox_run', 'sandbox_batch']);
+// These run in the directory of the shell, which a cd moves. The other program tools run in the process of the OMC tool server.
+const SHELL_TOOLS = new Set(['Bash', 'Monitor', 'PowerShell']);
+// The argument that names the directory a program tool runs in.
+const DIRECTORY_ARGUMENTS = new Map([['debug', 'cwd'], ['acp_run', 'cwd'], ['python_repl', 'projectDir']]);
 // The OMC tool server names its tools mcp__plugin_oh-my-claudecode_t__<name> in the plugin and mcp__t__<name> in an SDK session.
 const OMC_MCP_PREFIXES = [TOOLPRUNE_MCP_PREFIX, 'mcp__t__'];
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -28,6 +42,9 @@ const SNAPSHOT_TIMEOUT_MS = 8000;
 const SNAPSHOT_TIMED_OUT = /timed out|time limit reached/;
 export const AUTO_CHECKPOINT_TIMEOUT_NOTICE = `OMC auto checkpoint skipped: the snapshot of this turn took longer than ${SNAPSHOT_TIMEOUT_MS / 1000} s, so this turn has no checkpoint and undo cannot restore its files from one.`;
 export const AUTO_CHECKPOINT_FILTER_NOTICE = 'OMC auto checkpoint skipped: this repository configures a git clean or process filter (filter.<name>.clean or .process). A snapshot would run that program before you approve anything, so automatic checkpoints stay off here while it is configured. Undo cannot restore the files of this turn.';
+// A failed snapshot can take SNAPSHOT_TIMEOUT_MS, so the calls after it do not each try again.
+const WORK_POINT_PAUSE_MS = 5 * 60 * 1000;
+export const WORK_POINT_FAILED_NOTICE = `OMC could not save your uncommitted work before this program ran, and does not try again for ${WORK_POINT_PAUSE_MS / 60_000} minutes. Work a program destroys until then cannot be restored from a checkpoint. Reason:`;
 // Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
 // A lock older than LOCK_STALE_MS was left by a killed process.
 const LOCK_WAIT_MS = 20_000;
@@ -97,6 +114,10 @@ async function withStateLock(path, fn) {
       }
     }
   }
+}
+
+function loadCheckpoints() {
+  return import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'features', 'checkpoint', 'index.js')).href);
 }
 
 /** Checkpoint label part for the agent: the agent id when the call comes from a subagent, otherwise "main". */
@@ -182,19 +203,20 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
 
     // Every agent's first write of a turn is recorded. An unchanged tree writes no point: the turn's alias names the session's
     // newest point, so --turn still finds the state the turn started from.
-    const checkpoint = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist', 'features', 'checkpoint', 'index.js')).href);
-    // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
-    // is configured, and the user hears about it once per session.
-    if (checkpoint.snapshotFilters(cwd, { shadowFallback: true }).length > 0) {
-      if (state.filterNotified === true) return undefined;
-      state.filterNotified = true;
-      writeState(path, state);
-      return AUTO_CHECKPOINT_FILTER_NOTICE;
-    }
+    const checkpoint = await loadCheckpoints();
     // The session is part of the label: turn numbers count per session.
     const label = `auto t${state.turn} ${sessionId}/${agent}: ${state.prompt}`;
+    const deadline = Date.now() + timeoutMs;
     try {
-      checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs });
+      // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
+      // is configured, and the user hears about it once per session.
+      if (checkpoint.snapshotFilters(cwd, { shadowFallback: true, timeoutMs }).length > 0) {
+        if (state.filterNotified === true) return undefined;
+        state.filterNotified = true;
+        writeState(path, state);
+        return AUTO_CHECKPOINT_FILTER_NOTICE;
+      }
+      checkpoint.recordTurnPoint(cwd, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: deadline - Date.now() });
       checkpoint.pruneCheckpoints(cwd, { prefix: 'auto ', ...checkpoint.autoCheckpointLimits(), shadowFallback: true });
     } catch (error) {
       if (!SNAPSHOT_TIMED_OUT.test(String(error?.message ?? ''))) throw error;
@@ -205,6 +227,73 @@ export async function onPreTool({ sessionId, toolName, agentId, command, cwd, st
       return AUTO_CHECKPOINT_TIMEOUT_NOTICE;
     }
     return undefined;
+  });
+}
+
+function canEnter(directory) {
+  try {
+    accessSync(directory, constants.X_OK);
+    return statSync(directory).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The directory a program tool runs in. A shell tool runs in `cwd`. The tool server runs in the project directory: its tools start there, or in the
+ * directory the call names (DIRECTORY_ARGUMENTS), relative to it. A name that is no directory, or one that cannot be entered, counts as none: the
+ * tool fails, and the work in the project is saved as usual. Without a usable project directory, `cwd` stands in for it.
+ */
+function programDirectory(tool, input, cwd) {
+  if (SHELL_TOOLS.has(tool)) return cwd;
+  const project = canEnter(process.env.CLAUDE_PROJECT_DIR) ? process.env.CLAUDE_PROJECT_DIR : cwd;
+  const argument = DIRECTORY_ARGUMENTS.get(tool);
+  const named = argument && input?.[argument];
+  if (typeof named !== 'string') return project;
+  const directory = resolve(project, named);
+  return canEnter(directory) ? directory : project;
+}
+
+/**
+ * PreToolUse with OMC_PRESERVE_DIRTY: before a tool runs a program, record the work tree, whatever the call says it does. A failed
+ * snapshot never blocks the tool. Returns the notice for the user, if any.
+ */
+export async function saveWork({ sessionId, toolName, agentId, command, input, cwd, stateDir, timeoutMs = SNAPSHOT_TIMEOUT_MS }) {
+  if (preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY) === 'off' || !SESSION_ID.test(sessionId) || typeof toolName !== 'string') return undefined;
+  const tool = bareToolName(toolName);
+  if (!PROGRAM_TOOLS.has(tool)) return undefined;
+  const target = programDirectory(tool, input, cwd);
+  if (!autoCheckpointsOn(target)) return undefined;
+  // A Monitor call without a command runs no program.
+  if (tool === 'Monitor' && typeof command !== 'string') return undefined;
+  if ((tool === 'Bash' || tool === 'Monitor') && bashOnlyReads(command)) return undefined;
+  // The resolver refuses an id that starts with "_" or "-", which SESSION_ID takes: such an id is hashed.
+  const { writePath: path } = await resolveSessionStatePathsForHook(cwd, 'work-point', sessionId, {
+    fileName: 'work-point.json',
+    omcRoot: dirname(stateDir),
+    hashInvalidSessionId: true,
+  });
+  return withStateLock(path, async () => {
+    const states = readState(path) ?? {};
+    const repository = gitRoot(target) ?? target;
+    const state = states[repository] ?? {};
+    const remember = (change) => writeState(path, { ...states, [repository]: { ...state, ...change } });
+    if (state.pausedUntil > Date.now()) return undefined;
+    const checkpoint = await loadCheckpoints();
+    const deadline = Date.now() + timeoutMs;
+    try {
+      if (checkpoint.snapshotFilters(target, { shadowFallback: true, timeoutMs }).length > 0) {
+        if (state.filterNotified === true) return undefined;
+        remember({ filterNotified: true });
+        return AUTO_CHECKPOINT_FILTER_NOTICE;
+      }
+      // The label names the tool and not its command: a command can hold a secret, and `git push --mirror` sends the labels out.
+      checkpoint.recordWorkPoint(target, `work ${sessionId}/${agentLabel(agentId)}: before ${tool}`, { shadowFallback: true, timeoutMs: deadline - Date.now() });
+      return undefined;
+    } catch (error) {
+      remember({ pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
+      return `${WORK_POINT_FAILED_NOTICE} ${String(error?.message ?? error).split('\n')[0].slice(0, 300)}`;
+    }
   });
 }
 
