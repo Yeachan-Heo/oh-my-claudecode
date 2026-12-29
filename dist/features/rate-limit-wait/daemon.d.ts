@@ -22,7 +22,8 @@ export declare function createMinimalDaemonEnv(): NodeJS.ProcessEnv;
  */
 export declare function readDaemonState(config?: DaemonConfig): DaemonState | null;
 /**
- * Check if daemon is currently running
+ * Check if daemon is currently running.
+ * Read-only: a stale PID file is left in place; startDaemon overwrites it.
  */
 export declare function isDaemonRunning(config?: DaemonConfig): boolean;
 /**

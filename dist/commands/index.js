@@ -12,6 +12,7 @@ import { parseFrontmatter } from '../utils/frontmatter.js';
 const PACKAGED_COMMANDS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'commands');
 /**
  * Get the commands directory path
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function getCommandsDir() {
     return join(getClaudeConfigDir(), 'commands');
@@ -33,6 +34,7 @@ function getCommandFilePath(name) {
 }
 /**
  * Get a specific command by name
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function getCommand(name) {
     const filePath = getCommandFilePath(name);
@@ -56,6 +58,7 @@ export function getCommand(name) {
 }
 /**
  * Get all available commands
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function getAllCommands() {
     const commandNames = new Set();
@@ -78,6 +81,7 @@ export function getAllCommands() {
 }
 /**
  * List available command names
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function listCommands() {
     return getAllCommands().map(c => c.name);
@@ -96,6 +100,7 @@ export function listCommands() {
  * const prompt = expandCommand('ralph', 'Build a REST API');
  * // Returns the full ralph template with "Build a REST API" substituted
  * ```
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function expandCommand(name, args = '') {
     const command = getCommand(name);
@@ -127,6 +132,7 @@ export function expandCommand(name, args = '') {
  *   console.log(msg);
  * }
  * ```
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function expandCommandPrompt(name, args = '') {
     const expanded = expandCommand(name, args);
@@ -134,12 +140,14 @@ export function expandCommandPrompt(name, args = '') {
 }
 /**
  * Check if a command exists
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function commandExists(name) {
     return getCommand(name) !== null;
 }
 /**
  * Batch expand multiple commands
+ * @deprecated Commands module exports are deprecated. Removed in the next major; see docs/MIGRATION.md.
  */
 export function expandCommands(commands) {
     return commands

@@ -11,6 +11,7 @@
 import { type Server } from 'http';
 import { type ChainDirective, type RouteTable } from '../hooks/session-end/routing.js';
 import { type SpawnContext } from '../hooks/session-end/spawn-next.js';
+import type { WatchEvent } from '../features/event-watch/types.js';
 export declare const INTAKE_LABEL = "intake";
 export declare const INTAKE_ROUTE_TABLE: RouteTable;
 /** CI check-suite failures feed the diagnose stage of the same chain. */
@@ -44,7 +45,6 @@ export interface CheckRunEvent {
         full_name?: string;
     };
 }
-export declare function verifySignature(secret: string, rawBody: string, signatureHeader: string | undefined): boolean;
 export type RouteOutcome = {
     kind: 'routed';
     directive: ChainDirective;
@@ -80,6 +80,8 @@ export interface ListenerDeps {
     audit?: (record: Record<string, unknown>) => void;
     /** Test seam: overrides the one-shot stall check scheduling for spawned links. */
     scheduleStallCheck?: (session: string) => void;
+    /** Sink for event-watch events raised by verified GitHub deliveries; defaults to the real notification path. */
+    emitWatch?: (event: WatchEvent) => Promise<unknown>;
 }
 export interface EventResult {
     status: number;

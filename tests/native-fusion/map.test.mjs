@@ -11,13 +11,23 @@ const catalog = JSON.parse(readFileSync(new URL('playbooks/index.json', root))).
 const skill = readFileSync(new URL('SKILL.md', root), 'utf8');
 const selector = fileURLToPath(new URL('select.mjs', root));
 
-function registeredSkillName(owner) {
+function frontmatterFor(owner) {
   const source = readFileSync(new URL(`../${owner}/SKILL.md`, root), 'utf8');
   const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(source)?.[1];
   assert.ok(frontmatter, `missing frontmatter for ${owner}`);
-  const name = /^name:\s*([a-z0-9][a-z0-9-]*)\s*$/m.exec(frontmatter)?.[1];
+  return frontmatter;
+}
+
+function registeredSkillName(owner) {
+  const name = /^name:\s*([a-z0-9][a-z0-9-]*)\s*$/m.exec(frontmatterFor(owner))?.[1];
   assert.ok(name, `missing registered skill name for ${owner}`);
   return name;
+}
+
+function isOnDemand(owner) {
+  const frontmatter = frontmatterFor(owner);
+  return /^disable-model-invocation:\s*(?:true|"true"|'true')\s*$/m.test(frontmatter)
+    && /^omc-on-demand:\s*true\s*$/m.test(frontmatter);
 }
 
 function invoke(args, options = {}, error) {
@@ -46,8 +56,11 @@ for (const [id, recipe] of Object.entries(catalog)) {
   for (const selector of [`--playbook ${id}`, `--playbook=${id}`]) {
     test(`explicit map work dispatches ${id} with ${selector}`, () => {
       const args = `${selector} do this task`;
-      assert.deepEqual(invoke(args, { intent: 'work' }).dispatch,
-        { skill: `oh-my-claudecode:${registeredSkillName(recipe.owner)}`, args });
+      const owner = registeredSkillName(recipe.owner);
+      const expected = isOnDemand(recipe.owner)
+        ? { skill: 'oh-my-claudecode:skill-router', args: `--load ${owner} -- ${args}` }
+        : { skill: `oh-my-claudecode:${owner}`, args };
+      assert.deepEqual(invoke(args, { intent: 'work' }).dispatch, expected);
     });
   }
 }
@@ -376,5 +389,43 @@ test('manual-only owners select their recipe while returning no dispatch', (t) =
     owner: 'manual-owner',
     resource: 'skills/map/playbooks/manual-fixture.md',
     dispatch: null,
+  });
+});
+
+test('on-demand manual owners dispatch through the model-invoked router', (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), 'omc-map-on-demand-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const mapDir = join(workspace, 'skills', 'map');
+  const ownerDir = join(workspace, 'skills', 'manual-owner');
+  const routerDir = join(workspace, 'skills', 'skill-router');
+  mkdirSync(join(mapDir, 'playbooks'), { recursive: true });
+  mkdirSync(ownerDir, { recursive: true });
+  mkdirSync(routerDir, { recursive: true });
+  cpSync(selector, join(mapDir, 'select.mjs'));
+  writeFileSync(join(mapDir, 'playbooks', 'index.json'), JSON.stringify({
+    recipes: {
+      'on-demand-fixture': {
+        owner: 'manual-owner',
+        resource: 'skills/map/playbooks/on-demand-fixture.md',
+        source: 'skills/poteto-mode/playbooks/on-demand-fixture.md',
+      },
+    },
+  }));
+  writeFileSync(join(mapDir, 'playbooks', 'on-demand-fixture.md'),
+    'Native owner: [manual-owner](../../manual-owner/SKILL.md)\n');
+  writeFileSync(join(ownerDir, 'SKILL.md'),
+    '---\nname: manual-owner\ndescription: On-demand fixture owner.\ndisable-model-invocation: true\nomc-on-demand: true\n---\n');
+  writeFileSync(join(routerDir, 'SKILL.md'), '---\nname: skill-router\n---\n');
+  const args = '--playbook on-demand-fixture do this task';
+  const result = spawnSync(process.execPath, [join(mapDir, 'select.mjs')], {
+    input: JSON.stringify({ invocation: `/oh-my-claudecode:map ${args}`, intent: 'work' }),
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    id: 'on-demand-fixture',
+    owner: 'manual-owner',
+    resource: 'skills/map/playbooks/on-demand-fixture.md',
+    dispatch: { skill: 'oh-my-claudecode:skill-router', args: `--load manual-owner -- ${args}` },
   });
 });

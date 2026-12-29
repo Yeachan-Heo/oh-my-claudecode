@@ -89,6 +89,21 @@ function coordinatorHandshake(coordinator: string): CoordinatorHandshake {
   return JSON.parse(result.stdout) as CoordinatorHandshake;
 }
 
+// The committed coordinator is refreshed by release builds, so older tracked builds
+// render the bare canonical block while rebuilt builds record the content digest.
+// Accept only those two exact renderings and verify the digest whenever it is present.
+function expectInstalledManagedClaudeMd(installed: string, canonical: string): void {
+  const start = '<!-- OMC:START -->\n';
+  const end = '<!-- OMC:END -->\n';
+  expect(canonical.startsWith(start)).toBe(true);
+  expect(canonical.endsWith(end)).toBe(true);
+  const inner = canonical.slice(start.length, canonical.length - end.length);
+  const digest = createHash('sha256').update(inner, 'utf8').digest('hex');
+  const withDigest = `${start}<!-- OMC:DIGEST:${digest} -->\n${inner}${end}`;
+  if (installed === canonical) return;
+  expect(installed).toBe(withDigest);
+}
+
 // Fixture compilation exercises coordinator behavior with synthetic documents. It
 // does not prove that a clean plugin checkout ships a runnable coordinator; the
 // issue #3476 suite below tests that committed runtime surface.
@@ -185,8 +200,10 @@ describe('setup-claude-md.sh committed plugin shipping surface (issue #3476)', (
     });
 
     expect(result.status).toBe(0);
-    expect(readFileSync(join(fixture.projectRoot, '.claude', 'CLAUDE.md'), 'utf-8'))
-      .toBe(readFileSync(join(fixture.pluginRoot, 'docs', 'CLAUDE.md'), 'utf-8'));
+    expectInstalledManagedClaudeMd(
+      readFileSync(join(fixture.projectRoot, '.claude', 'CLAUDE.md'), 'utf-8'),
+      readFileSync(join(fixture.pluginRoot, 'docs', 'CLAUDE.md'), 'utf-8'),
+    );
     expect(readFileSync(join(fixture.projectRoot, '.claude', 'skills', 'wiki', 'SKILL.md'), 'utf-8'))
       .toBe(readFileSync(join(fixture.pluginRoot, 'skills', 'wiki', 'SKILL.md'), 'utf-8'));
   });
@@ -267,7 +284,7 @@ describe('setup-claude-md.sh committed plugin shipping surface (issue #3476)', (
     const activeHandshake = coordinatorHandshake(join(activeRoot, COMMITTED_COORDINATOR));
     expect(result.status).toBe(0);
     const installed = readFileSync(join(projectRoot, '.claude', 'CLAUDE.md'), 'utf-8');
-    expect(installed).toBe(activeDocs);
+    expectInstalledManagedClaudeMd(installed, activeDocs);
     expect(installed).toContain(`<!-- OMC:VERSION:${activeHandshake.engineVersion} -->`);
   });
 });

@@ -64,8 +64,15 @@ describe('nonempty skill entitlement fixture', () => {
 
         process.env.USER_TYPE = 'ant';
         clearSkillsCache();
-        expect(() => enforceModel({ description: 't', prompt: 'p', subagent_type: `oh-my-claudecode:${skill}` }))
-          .toThrow(`Skill(skill="oh-my-claudecode:${skill.toLowerCase()}")`);
+        if (skill === 'Remember') {
+          expect(() => enforceModel({ description: 't', prompt: 'p', subagent_type: `oh-my-claudecode:${skill}` }))
+            .toThrow('--load remember');
+          expect(() => enforceModel({ description: 't', prompt: 'p', subagent_type: `oh-my-claudecode:${skill}` }))
+            .not.toThrow(/Skill\(skill="oh-my-claudecode:remember"/);
+        } else {
+          expect(() => enforceModel({ description: 't', prompt: 'p', subagent_type: `oh-my-claudecode:${skill}` }))
+            .toThrow(`Skill(skill="oh-my-claudecode:${skill.toLowerCase()}")`);
+        }
       }
     });
   });

@@ -10,7 +10,7 @@
  * A notice that the state
  * directories both exist passes keyCheckedWarning before it is printed.
  */
-import { type JevCoreConfig } from '../../hooks/jev/config.js';
+import { type JevConfig, type JevCoreConfig } from '../../hooks/jev/config.js';
 import { type JevPointState, type JevSettingsFile } from '../../hooks/jev/live-state.js';
 import type { JevPointStatus as RegistryStatus } from '../../../scripts/lib/jev-points.mjs';
 /** The fields of the judgment-point registry this command reads; `JEV_POINTS` has them. */
@@ -54,6 +54,8 @@ export interface JevStatus {
     /** The directory of the Jev logs that this status reads (OMC_JEV_LOG_DIR, else state/jev under the OMC root). */
     logDir: string;
     points: JevPointStatus[];
+    /** The removed points that OMC_JEV still names (ignoredPointNames); the parser ignores them. */
+    ignoredPoints: string[];
     /** The OMC_JEV_PROFILE value, and whether it names a known profile; null when the variable is unset. */
     profile: {
         name: string;
@@ -83,6 +85,8 @@ export interface JevStatus {
 }
 /** Every judgment point: the declared ones, then the named-only points of OMC_JEV. */
 export declare function jevPointNames(): string[];
+/** The removed points that OMC_JEV names. Empty when Jev is switched off, since every entry is then ignored. */
+export declare function ignoredPointNames(env: NodeJS.ProcessEnv, masterOff: boolean): string[];
 export declare function jevPointStates(config: JevCoreConfig, registry?: JevRegistry): JevPointStatus[];
 /**
  * The endpoint for display: the URL without user information, query or fragment, or the withheld placeholder when the endpoint as
@@ -121,9 +125,20 @@ export declare function shownLine(line: string, apiKey: string | null): string;
  * printed as the withheld placeholder. The key is the one parseJevConfig reads from the same environment.
  */
 export declare function keyCheckedWarning(env: NodeJS.ProcessEnv): (message: string) => void;
+/**
+ * Whether a key is set in this environment: TYPESAFE_API_KEY, or the key of the endpoint profile, taken with the external LLM switch
+ * off. The switch withholds the key from a remote request, so it does not make the key unset. Only whether it is set is read.
+ */
+export declare function apiKeyIsSet(env: NodeJS.ProcessEnv): boolean;
 export declare function collectJevStatus(env?: NodeJS.ProcessEnv, now?: number, registry?: JevRegistry, settingsFile?: JevSettingsFile | null): JevStatus;
 /** The key the status and the doctor name when TYPESAFE_API_KEY is set to an empty value: the empty value stays, and it hides any key of the settings. */
 export declare const EMPTY_KEY_TEXT = "TYPESAFE_API_KEY is set but empty: the empty value hides any key of the settings";
+/**
+ * What the endpoint refusal is about. A refused profile is named as a profile. With no profile chosen, the refused address is the
+ * default one only when it equals JEV_DEFAULT_ENDPOINT; a value of OMC_JEV_ENDPOINT is named as that variable, never as the default.
+ * The address itself is not printed here: the status and the doctor print it through displayEndpoint, with the key withheld.
+ */
+export declare function endpointNotUsed(config: Pick<JevConfig, 'endpoint' | 'endpointProfile' | 'endpointProfileReason'>): string;
 /** The status as text. `apiKey` is the key the status was read with; each line is checked against it as printed. */
 export declare function renderJevStatus(status: JevStatus, apiKey?: string | null): string;
 /** `omc jev status`: prints the state; exit code 1 only when the state cannot be read at all. */

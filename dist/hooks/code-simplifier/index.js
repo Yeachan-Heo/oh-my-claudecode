@@ -44,12 +44,13 @@ export function isCodeSimplifierEnabled() {
     return config?.codeSimplifier?.enabled === true;
 }
 /**
- * Get list of recently modified source files via `git diff HEAD --name-only`.
+ * Get list of recently modified source files via `git diff HEAD --name-only`. Deleted files are left out
+ * (--diff-filter=d) and paths are printed unquoted (core.quotepath=false), so non-ASCII names match the extensions.
  * Returns an empty array if git is unavailable or no files are modified.
  */
 export function getModifiedFiles(cwd, extensions = DEFAULT_EXTENSIONS, maxFiles = DEFAULT_MAX_FILES) {
     try {
-        const output = execFileSync('git', ['diff', 'HEAD', '--name-only'], {
+        const output = execFileSync('git', ['-c', 'core.quotepath=false', 'diff', 'HEAD', '--name-only', '--diff-filter=d'], {
             cwd,
             encoding: 'utf-8',
             stdio: ['ignore', 'pipe', 'ignore'],

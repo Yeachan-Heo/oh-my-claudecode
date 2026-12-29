@@ -1,8 +1,17 @@
 export interface PlanAttestOptions {
+    file?: string;
     checkboxOnly?: boolean;
+    show?: boolean;
+    clear?: boolean;
+    target?: string;
+}
+export interface PlanAttestRun {
+    exitCode: number;
+    output: string;
 }
 /**
- * `omc plan attest <file> [--checkbox-only]`: records the file's current text as its attested version
- * in the project's plan attestation registry. A refusal or an unreadable registry prints one line and sets exit code 1.
+ * `omc plan attest [file] [--checkbox-only] [--show | --clear] [--target <selector>]`.
+ * Without a file or `--target` the plan is the only PRD under `.omc/plans/`. Usage and selector errors exit 2.
  */
-export declare function planAttestCommand(file: string, options: PlanAttestOptions): void;
+export declare function runPlanAttest(options: PlanAttestOptions, cwd: string): PlanAttestRun;
+export declare function planAttestCommand(options: PlanAttestOptions): void;

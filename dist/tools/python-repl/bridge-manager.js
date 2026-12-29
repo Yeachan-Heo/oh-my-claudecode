@@ -35,8 +35,10 @@ export function trackOwnedBridgeSession(sessionId) {
 // BRIDGE PATH RESOLUTION
 // =============================================================================
 /**
- * Resolve the path to gyoshu_bridge.py relative to this module.
- * The bridge script is at: <package-root>/bridge/gyoshu_bridge.py
+ * Resolve the path to gyoshu_bridge.py. The first match wins:
+ * 1. OMC_BRIDGE_SCRIPT, when set.
+ * 2. gyoshu_bridge.py beside this module (the source tree; the bundled CJS module sits in bridge/).
+ * 3. <package-root>/bridge/gyoshu_bridge.py, the copy an installed plugin ships.
  *
  * Handles both ESM and CJS contexts (for bundled MCP server).
  */
@@ -69,19 +71,15 @@ function getBridgeScriptPath() {
         // In CJS bundle, __dirname points to the bundle's directory
         moduleDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
     }
-    // From src/tools/python-repl/ -> ../../.. -> package root -> bridge/
-    // Or from bridge/ (CJS bundle) -> bridge/
-    const packageRoot = path.resolve(moduleDir, '..', '..', '..');
-    const bridgePath = path.join(packageRoot, 'bridge', 'gyoshu_bridge.py');
-    // If that doesn't exist, try relative to moduleDir (for bundled CJS)
-    if (!fs.existsSync(bridgePath)) {
-        // In bundled CJS, moduleDir is the bridge/ directory itself
-        const bundledBridgePath = path.join(moduleDir, 'gyoshu_bridge.py');
-        if (fs.existsSync(bundledBridgePath)) {
-            return bundledBridgePath;
-        }
+    // A file beside this module wins, so a bridge/ copy that was not rebuilt never runs in place of the source. The installed
+    // plugin has no file beside the module; in the bundled CJS the module sits in bridge/, so this is the same file.
+    const moduleBridgePath = path.join(moduleDir, 'gyoshu_bridge.py');
+    if (fs.existsSync(moduleBridgePath)) {
+        return moduleBridgePath;
     }
-    return bridgePath;
+    // From src/tools/python-repl/ -> ../../.. -> package root -> bridge/
+    const packageRoot = path.resolve(moduleDir, '..', '..', '..');
+    return path.join(packageRoot, 'bridge', 'gyoshu_bridge.py');
 }
 // =============================================================================
 // PYTHON ENVIRONMENT DETECTION
@@ -286,6 +284,21 @@ function killProcessGroup(pid, signal) {
 // SPAWN BRIDGE SERVER
 // =============================================================================
 /**
+ * Build platform-specific spawn options for the Python bridge process.
+ *
+ * On Windows, `detached: true` can show a console window when a launcher
+ * process (for example a venv `python.exe` or `cmd`) sits between Node and the
+ * real interpreter, even with `windowsHide: true`. A non-detached child with
+ * `windowsHide: true` stays hidden; the parent watchdog in the bridge shuts it
+ * down if this process exits.
+ */
+export function getBridgeSpawnOptions(platform = process.platform) {
+    return {
+        detached: platform !== 'win32',
+        windowsHide: true,
+    };
+}
+/**
  * Spawn a new bridge server process for the given session.
  *
  * @param sessionId - Unique session identifier
@@ -319,7 +332,12 @@ export async function spawnBridgeServer(sessionId, projectDir) {
             OMC_PARENT_PID: String(process.pid),
             ...(isPythonSandboxEnabled() ? { OMC_PYTHON_SANDBOX: '1' } : {}),
         },
-        detached: true,
+        ...getBridgeSpawnOptions(),
+    });
+    // A failed spawn (for example EACCES or ENOENT) is emitted as 'error'; without a listener it crashes Node
+    let spawnError = null;
+    proc.on('error', (err) => {
+        spawnError = err;
     });
     proc.unref();
     // Capture stderr for error reporting (capped at 64KB)
@@ -346,6 +364,10 @@ export async function spawnBridgeServer(sessionId, projectDir) {
     // Wait for socket (Unix) or port file (Windows) to appear
     const startTime = Date.now();
     while (!isBridgeReady(socketPath, sessionId)) {
+        // Short-circuit: the process never started, so no socket will appear
+        if (spawnError !== null) {
+            throw spawnError;
+        }
         // Short-circuit: process exited before creating the socket/port file
         if (procExitCode !== null) {
             // Clean up any non-socket file that might exist (poisoning attempt)
@@ -441,8 +463,9 @@ export async function ensureBridge(sessionId, projectDir) {
         if (stillOurs) {
             // Security validation 4: Socket/port check
             if (meta.socketPath.startsWith('tcp:')) {
-                // TCP mode - port file existence confirms bridge is ready
-                if (fs.existsSync(getBridgePortPath(sessionId))) {
+                // TCP mode - accept only on the TCP fallback, and only for the port the port file holds
+                const port = readTcpPort(sessionId);
+                if (USE_TCP_FALLBACK && port !== undefined && meta.socketPath === `tcp:${port}`) {
                     return meta;
                 }
             }
@@ -460,6 +483,26 @@ export async function ensureBridge(sessionId, projectDir) {
         await deleteBridgeMeta(sessionId);
     }
     return spawnBridgeServer(sessionId, projectDir);
+}
+/**
+ * Return the metadata of a live bridge for the session, or null.
+ *
+ * Read-only counterpart of ensureBridge: it applies the same identity and
+ * socket checks but never spawns a bridge and never deletes metadata.
+ */
+export async function findLiveBridge(sessionId) {
+    const meta = await safeReadJson(getBridgeMetaPath(sessionId));
+    if (!meta || !isValidBridgeMeta(meta) || meta.sessionId !== sessionId)
+        return null;
+    const isTcpMeta = meta.socketPath.startsWith('tcp:');
+    if (!isTcpMeta && meta.socketPath !== getBridgeSocketPath(sessionId))
+        return null;
+    if (!(await verifyProcessIdentity(meta)))
+        return null;
+    if (isTcpMeta) {
+        return fs.existsSync(getBridgePortPath(sessionId)) ? meta : null;
+    }
+    return isSocket(meta.socketPath) ? meta : null;
 }
 // =============================================================================
 // KILL BRIDGE WITH ESCALATION
@@ -530,13 +573,15 @@ export async function killBridgeWithEscalation(sessionId, options) {
     // Cleanup
     await deleteBridgeMeta(sessionId);
     ownedBridgeSessionIds.delete(sessionId);
-    const sessionDir = getSessionDir(sessionId);
-    const socketPath = meta.socketPath;
-    if (socketPath.startsWith('tcp:')) {
+    // Remove only this session's own socket, never a path taken from metadata
+    if (meta.socketPath.startsWith('tcp:')) {
         safeUnlinkPortFile(sessionId);
     }
-    else if (socketPath.startsWith(sessionDir)) {
-        safeUnlinkSocket(socketPath);
+    else {
+        const ownSocketPath = getBridgeSocketPath(sessionId);
+        if (isSocket(ownSocketPath)) {
+            safeUnlinkSocket(ownSocketPath);
+        }
     }
     return {
         terminated: true,

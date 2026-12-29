@@ -48,4 +48,4 @@ Report the helper's error and the operation that failed. Do not retry a failed c
 
 ## Saving
 
-A search only shows the answer. When the user asks to keep something, pass a short note to the `remember` skill: the facts, and the Screenpipe source type, id, and timestamp of each. Do not write a file into the user's checkout for this, and do not import a whole desktop history by default.
+A search only shows the answer. When the user asks to keep something, load the `remember` skill through `skill-router` and pass it a short note: the facts, and the Screenpipe source type, id, and timestamp of each. Do not write a file into the user's checkout for this, and do not import a whole desktop history by default.

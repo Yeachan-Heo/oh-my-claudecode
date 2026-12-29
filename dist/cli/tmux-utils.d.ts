@@ -85,7 +85,7 @@ export declare function sanitizeTmuxToken(value: string): string;
  * Build shell command string for tmux with proper quoting
  */
 export declare function buildTmuxShellCommand(command: string, args: string[]): string;
-export declare function buildTmuxShellCommandWithEnv(command: string, args: string[], envVars: Record<string, string>): string;
+export declare function buildTmuxShellCommandWithEnv(command: string, args: string[], envVars: Record<string, string>, unsetVars?: string[]): string;
 /**
  * Wrap a command string in the user's login shell with RC file sourcing.
  * Ensures PATH and other environment setup from .bashrc/.zshrc is available
@@ -94,8 +94,11 @@ export declare function buildTmuxShellCommandWithEnv(command: string, args: stri
  * tmux new-session / split-window run commands via a non-login, non-interactive
  * shell, so tools installed via nvm, pyenv, conda, etc. are invisible.
  * This wrapper starts a login shell (`-lc`) and explicitly sources the RC file.
+ *
+ * `unsetNames` are removed from the inherited environment before the shell starts,
+ * so values the RC files set under the same names survive. Windows callers pass none.
  */
-export declare function wrapWithLoginShell(command: string): string;
+export declare function wrapWithLoginShell(command: string, unsetNames?: string[]): string;
 /**
  * Quote shell argument for safe shell execution
  * Uses single quotes with proper escaping

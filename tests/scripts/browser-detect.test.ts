@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
-import { detectBrowser, findOnPath } from '../../scripts/lib/browser-detect.mjs';
+import { detectBrowser, findFirefox, findOnPath } from '../../scripts/lib/browser-detect.mjs';
 import { personalBrowserDirs, refusePersonalProfile, resolveNpx } from '../../scripts/lib/browser-profiles.mjs';
 
 const ORDER = 'Chrome, Brave, Edge, Chromium, Chrome Canary, Playwright Chromium, Opera';
@@ -35,6 +35,31 @@ function touch(path: string, executable = true): string {
   chmodSync(path, executable ? 0o755 : 0o644);
   return path;
 }
+
+describe('findFirefox', () => {
+  it('finds firefox on PATH on Linux, and Firefox.app in /Applications on macOS', () => {
+    const bin = sandbox();
+    const onPath = touch(join(bin, 'firefox'));
+    expect(findFirefox({ env: { PATH: bin }, platform: 'linux', fsRoot: sandbox(), home: join(bin, 'home') })).toBe(onPath);
+
+    const fsRoot = sandbox();
+    const app = touch(join(fsRoot, 'Applications', 'Firefox.app', 'Contents', 'MacOS', 'firefox'));
+    expect(findFirefox({ env: {}, platform: 'darwin', fsRoot, home: join(fsRoot, 'home') })).toBe(app);
+  });
+
+  it('finds Mozilla Firefox under Program Files on Windows', () => {
+    const fsRoot = sandbox();
+    const exe = touch(join(fsRoot, win32.join('C:\\Program Files', 'Mozilla Firefox', 'firefox.exe')));
+    expect(findFirefox({ env: { ProgramFiles: 'C:\\Program Files' }, platform: 'win32', fsRoot, home: join(fsRoot, 'home') })).toBe(exe);
+  });
+
+  it('checks only the executablePath of a profile that names one', () => {
+    const fsRoot = sandbox();
+    const exe = touch(join(fsRoot, 'opt', 'firefox'));
+    expect(findFirefox({ executablePath: exe, env: {}, platform: 'linux', fsRoot, home: join(fsRoot, 'home') })).toBe(exe);
+    expect(findFirefox({ executablePath: join(fsRoot, 'missing'), env: {}, platform: 'linux', fsRoot, home: join(fsRoot, 'home') })).toBeNull();
+  });
+});
 
 describe('detectBrowser on Linux', () => {
   it('picks a system chromium when it is the only browser', () => {
