@@ -36,7 +36,7 @@ import { providerForTeamTarget, sendToWorker } from '../team/tmux-session.js';
 import { readTeamConfig } from '../team/monitor.js';
 import { getWorkerProviderLiveness } from '../team/worker-provider-liveness.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock, } from '../team/team-instance.js';
-import { canonicalTeamCwd } from '../team/state-paths.js';
+import { teamIdentityCwd } from '../team/state-paths.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 hardenWindowsExeSearch();
 const OMC_JOBS_DIR = process.env.OMC_JOBS_DIR || getGlobalOmcStatePath('team-jobs');
@@ -91,7 +91,7 @@ function sameNudgeJobIdentity(job, expected) {
         return false;
     return job.instanceId === expected.instanceId
         && job.teamName === expected.teamName
-        && canonicalTeamCwd(job.cwd) === canonicalTeamCwd(expected.cwd)
+        && teamIdentityCwd(job.cwd) === teamIdentityCwd(expected.cwd)
         && job.status === 'running'
         && job.cleanedUpAt === undefined;
 }
@@ -170,7 +170,7 @@ async function resolveNudgeAuthorityUnderLock(jobId, expected, panes) {
     const config = await readTeamConfig(expected.teamName, expected.cwd);
     if (!config || config.name !== expected.teamName || config.instance_id !== expected.instanceId)
         return null;
-    if (config.leader_cwd !== undefined && canonicalTeamCwd(config.leader_cwd) !== canonicalTeamCwd(expected.cwd))
+    if (config.leader_cwd !== undefined && teamIdentityCwd(config.leader_cwd) !== teamIdentityCwd(expected.cwd))
         return null;
     const leaderPaneId = config.leader_pane_id;
     if (typeof leaderPaneId !== 'string' || leaderPaneId !== panes.leaderPaneId)

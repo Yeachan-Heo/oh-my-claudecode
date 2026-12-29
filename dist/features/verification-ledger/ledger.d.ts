@@ -56,5 +56,7 @@ export declare function renderLedgerRow(entry: LedgerEntry): string;
  * respect to other holders.
  */
 export declare function appendLedgerEntry(ledgerPath: string, entry: LedgerEntry): Promise<void>;
+/** Read raw data cells so strict consumers can inspect rows before tolerant parsing. */
+export declare function readLedgerRows(ledgerPath: string): Promise<string[][]>;
 /** Read every entry; malformed rows are skipped with their line number kept out. */
 export declare function readLedger(ledgerPath: string): Promise<LedgerEntry[]>;

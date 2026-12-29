@@ -7,7 +7,8 @@
  * Bundled to: dist/hooks/skill-bridge.cjs
  * Usage: const bridge = require('../dist/hooks/skill-bridge.cjs');
  */
-export declare const USER_SKILLS_DIR: string;
+import { USER_SKILLS_DIR } from "./constants.js";
+export { USER_SKILLS_DIR };
 export declare const GLOBAL_SKILLS_DIR: string;
 export declare const PROJECT_SKILLS_SUBDIR: ".omc/skills";
 export declare const PROJECT_AGENT_SKILLS_SUBDIR: string;

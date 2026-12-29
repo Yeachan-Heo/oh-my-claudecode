@@ -96,6 +96,7 @@ export declare function withWorktreePathRenderScope<T>(fn: () => T): T;
 export type GitShowToplevelProbe = (cwd: string) => string | Buffer;
 export declare function setGitShowToplevelProbeForTests(probe?: GitShowToplevelProbe): void;
 export declare function findGitMetadataDir(start: string): string | null;
+export declare function sameCanonicalPath(left: string, right: string): boolean;
 export declare function probeGitTopLevel(cwd: string): GitTopLevelProbe;
 /**
  * Resolve a literal Git top-level with positive, metadata-validated caching.
@@ -116,6 +117,12 @@ export declare function getGitTopLevel(cwd?: string): string | null;
  * probeGitTopLevel() for confinement.
  */
 export declare function getWorktreeRoot(cwd?: string): string | null;
+/**
+ * The directory that anchors project state for `directory`: its git worktree root, or the literal git toplevel under
+ * OMC_STATE_DIR (as resolveToWorktreeRoot picks it). A directory outside git is returned unchanged. Unlike
+ * resolveToWorktreeRoot it neither logs nor falls back to the process cwd.
+ */
+export declare function resolveSessionStateAnchor(directory: string, env?: NodeJS.ProcessEnv): string;
 /**
  * Validate that a path is safe (no traversal attacks).
  *
@@ -173,12 +180,17 @@ export declare function getProjectIdentifier(worktreeRoot?: string, env?: NodeJS
  */
 export declare function getOmcRoot(worktreeRoot?: string, env?: NodeJS.ProcessEnv, warn?: (message: string) => void): string;
 /**
+ * The .omc root of a project for the files a tool writes: getOmcRoot inside a git repository or a workspace root, and
+ * <project>/.omc outside them. getOmcRoot outside git is ~/.omc, which every such project would share, so it is not used there.
+ */
+export declare function projectOmcRoot(project: string, env?: NodeJS.ProcessEnv): string;
+/**
  * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
  *
  * For data that belongs to the project directory itself, such as cron scripts
- * the user writes into the project. Unlike getOmcRoot(), it never follows
- * OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never
- * falls back to the home directory for a non-git project.
+ * and the debug adapter file the user writes into the project. Unlike getOmcRoot(), it never
+ * follows OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never falls back
+ * to the home directory for a non-git project.
  */
 export declare function getProjectOmcDir(dir: string): string;
 /**
@@ -323,6 +335,14 @@ export interface ResolveSessionStatePathsOptions {
     migrate?: boolean;
     /** Exact JSON filename for transient state files outside the `*-state.json` naming scheme. */
     fileName?: string;
+    /**
+     * An explicit OMC root: one the caller already resolved, or the root of cwd-independent session state such as the session
+     * guard. The path layout is unchanged; only the root lookup is skipped, so a caller that resolved the root for other state
+     * does not resolve it twice (and stays inside its own time budget).
+     */
+    omcRoot?: string;
+    /** Hash a session ID that fails validation instead of throwing (the session guard accepts arbitrary session IDs). */
+    hashInvalidSessionId?: boolean;
 }
 /**
  * Canonical session-scoped state path resolver. Returns a branded struct so
@@ -421,6 +441,11 @@ export declare function getCanonicalWorkingDirectoryRoots(target: object): {
  */
 export declare function validateWorkingDirectory(workingDirectory?: string): string;
 /**
+ * The project of a tool: the directory its session is bound to (its git root, or the directory itself outside git), or the host's
+ * trusted project when no directory is given. A session in another repository reads and writes that repository.
+ */
+export declare function toolProjectRoot(workingDirectory?: string): string;
+/**
  * Resolve a state-tool workingDirectory with visible repository-boundary
  * failures. Git sessions may target the same repository or a linked worktree;
  * git-less sessions retain an explicit child directory while still rejecting
@@ -497,4 +522,10 @@ export declare function resolveWorkingDirectoryOrLinkedWorktree(workingDirectory
  * are rejected by throwing.
  */
 export declare function validateWorkingDirectoryOrLinkedWorktree(workingDirectory?: string): string;
+/**
+ * The omc root that `omc budget` and `omc graph run` use for `cwd`: the same root the budget hook resolves
+ * (resolveOmcStateRoot in scripts/lib/state-root.mjs). A subdirectory resolves to the project root, with the
+ * git toplevel as the anchor.
+ */
+export declare function budgetOmcRoot(cwd: string): string;
 export {};

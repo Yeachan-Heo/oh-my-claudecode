@@ -8,28 +8,22 @@
  * CI failure gate (check-suite webhooks), and routes through the shared
  * routing pure function (T1 seam). v1 processes events serially.
  */
-import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
+import { randomUUID } from 'crypto';
 import { createServer } from 'http';
 import { appendFileSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { decideNextStage } from '../hooks/session-end/routing.js';
+import { verifySignature } from '../lib/hmac-signature.js';
 import { acquireChainSlot, releaseChainSlot } from '../hooks/session-end/guardrails.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV, defaultSpawnFn, factoryLinkArgv } from '../hooks/session-end/spawn-next.js';
 import { DEFAULT_STALL_THRESHOLD_MS, detectStalledLinks, flagStall } from './watchdog.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { emitWatchEvent } from '../features/event-watch/emit.js';
+import { githubWebhookEvent } from '../features/event-watch/github.js';
 export const INTAKE_LABEL = 'intake';
 export const INTAKE_ROUTE_TABLE = { 'success:intake': { stage: 'intent', skill: 'intent' } };
 /** CI check-suite failures feed the diagnose stage of the same chain. */
 export const CI_ROUTE_TABLE = { 'failed:ci': { stage: 'diagnose', skill: 'debug' } };
-export function verifySignature(secret, rawBody, signatureHeader) {
-    if (!signatureHeader?.startsWith('sha256='))
-        return false;
-    const provided = signatureHeader.slice('sha256='.length);
-    const expected = createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
-    if (provided.length !== expected.length)
-        return false;
-    return timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(expected, 'utf8'));
-}
 /** Pure intake decision: whitelist -> label gate -> shared routing seam. */
 export function routeTrackerEvent(event, whitelist, table = INTAKE_ROUTE_TABLE) {
     const repo = event.repository?.full_name;
@@ -299,6 +293,27 @@ async function handleRequest(req, res, config, deps, startedAt) {
         : processEvent(event, config, deps);
     res.writeHead(result.status, { 'content-type': 'application/json' });
     res.end(JSON.stringify(result));
+    if (process.env.OMC_EVENT_WATCH === '1') {
+        // Answered first: a slow notification platform must not hold GitHub's delivery open.
+        void forwardWatchEvent(req.headers['x-github-event'], event, config, deps);
+    }
+}
+/**
+ * With OMC_EVENT_WATCH=1 a verified pull_request or workflow_run delivery for a
+ * whitelisted repository is also reported as an event-watch event. The event id
+ * matches the polling observer's, so the same change is sent once. Best-effort:
+ * a failure here never changes the answer to GitHub.
+ */
+async function forwardWatchEvent(header, body, config, deps) {
+    const watched = githubWebhookEvent(Array.isArray(header) ? header[0] : header, body);
+    if (watched === null || !config.whitelist.includes(watched.projectName))
+        return;
+    try {
+        await (deps.emitWatch ?? ((event) => emitWatchEvent(event)))(watched);
+    }
+    catch {
+        // reporting failures are not the caller's problem
+    }
 }
 function hasCheckSuite(event) {
     return event.check_suite !== undefined;

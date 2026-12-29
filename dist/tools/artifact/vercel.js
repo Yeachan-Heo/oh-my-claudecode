@@ -11,6 +11,7 @@
 import { createHash, randomBytes } from 'crypto';
 import { z } from 'zod';
 import { redactTokens } from '../../notifications/redact.js';
+import { cronPathname, } from './core.js';
 const DEPLOY_DEADLINE_MS = 10 * 60_000;
 const POLL_MS = 2000;
 const UPLOAD_PARALLEL = 16;
@@ -101,14 +102,16 @@ function launcher(cronPaths) {
         'import server from "./server.js";',
         '',
         '// Compared as the app\'s router might normalize them, so no spelling of a cron path skips the secret.',
-        'const normalize = (path) => decodeURIComponent(path).replace(/\\/+/g, "/").replace(/(.)\\/$/, "$1").toLowerCase();',
+        'const safeDecode = (path) => { try { return decodeURIComponent(path); } catch { return path; } };',
+        'const normalize = (path) => safeDecode(path).replace(/\\/+/g, "/").replace(/(.)\\/$/, "$1").toLowerCase();',
         `const crons = new Set(${JSON.stringify(cronPaths)}.map(normalize));`,
         '',
         'export default {',
         '  fetch(request) {',
         '    const routed = new URL(request.url);',
         '    const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host");',
-        '    const url = new URL(routed.pathname + routed.search, (request.headers.get("x-forwarded-proto") ?? "https") + "://" + host);',
+        // Built as an absolute URL: a path that starts with `//` would otherwise parse as a host.
+        '    const url = new URL((request.headers.get("x-forwarded-proto") ?? "https") + "://" + host + routed.pathname + routed.search);',
         '    let path;',
         '    try {',
         '      path = normalize(url.pathname);',
@@ -159,7 +162,7 @@ function buildOutput(request) {
             launcherType: 'Nodejs',
         });
         output['functions/__server.func/package.json'] = JSON.stringify({ type: 'module' });
-        output['functions/__server.func/index.js'] = launcher(manifest.crons.flatMap((cron) => (cron.path === undefined ? [] : [cron.path])));
+        output['functions/__server.func/index.js'] = launcher(manifest.crons.flatMap((cron) => (cron.path === undefined ? [] : [cronPathname(cron.path)])));
         output['functions/__server.func/server.js'] = server;
     }
     return output;
@@ -266,6 +269,7 @@ async function publishVercel(call, request) {
     const path = request.entry === 'index.html' ? '' : request.entry.split('/').map(encodeURIComponent).join('/');
     const state = { project: name, projectId, stores, cron };
     return {
+        status: 'published',
         url: `https://${domain}/${path}`,
         objects: request.files.map((file) => file.path),
         state,

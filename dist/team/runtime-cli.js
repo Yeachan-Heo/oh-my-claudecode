@@ -11,9 +11,10 @@ import { lstatSync, readdirSync, readFileSync, statSync } from 'fs';
 import { rename, unlink, writeFile } from 'fs/promises';
 import { basename, join } from 'path';
 import { appendTeamEvent } from './events.js';
-import { deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
+import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } from './leader-nudge-guidance.js';
 import { waitForSentinelReadiness } from './sentinel-gate.js';
-import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices } from './runtime-v2.js';
+import { sentinelLogPath } from '../hooks/factcheck/sentinel.js';
+import { isRuntimeV2Enabled, startTeamV2, monitorTeamV2, shutdownTeamV2, executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap, reconcileCommittedTeamServices, runAutoMergeServiceLoop } from './runtime-v2.js';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { parseRecoveryIntent, setRuntimeOwnerDispatch } from './runtime-owner-client.js';
 import { isValidTeamInstanceId, isValidTmuxServerIdentity, } from './types.js';
@@ -531,7 +532,9 @@ export async function runPersistentRecoveryOwnerLoop(input, options = {}) {
             const binding = runtimeInstanceBinding(input.teamName, input.cwd, expectedInstanceId);
             await withTeamInstanceLifecycleLock(binding.cwd, binding.team_name, async () => {
                 await assertTeamInstanceUnderLock(binding);
-                await reconcileServices(current.config, input.cwd);
+                // Re-read under the lock: execute() above may have committed a new config.
+                const latest = await readRevisionedTeamConfig(input.teamName, input.cwd);
+                await reconcileServices(latest?.config ?? current.config, input.cwd);
             });
         }
         catch (error) {
@@ -602,7 +605,7 @@ export async function runPersistentRecoveryOwnerLoop(input, options = {}) {
             process.stderr.write(`[runtime-cli/v2] recovery owner monitor maintenance failed: ${error}\n`);
         }
         if (snapshot) {
-            const outstanding = snapshot.tasks.pending + snapshot.tasks.in_progress > 0;
+            const outstanding = snapshot.tasks.pending + snapshot.tasks.blocked + snapshot.tasks.in_progress > 0;
             const evidence = classifyAllDeadRecoveryEvidence(refresh, snapshot.workers, outstanding);
             try {
                 const grace = await updateAllDeadRecoveryGrace(input.teamName, input.cwd, evidence, Date.now(), expectedInstanceId);
@@ -856,7 +859,7 @@ export function createRuntimeStartupShutdownBarrier() {
         isShutdownRequested: () => requested,
     };
 }
-async function main() {
+export async function main() {
     const startTime = Date.now();
     const logLeaderNudgeEventFailure = createSwallowedErrorLogger('team.runtime-cli main appendTeamEvent failed');
     // Read stdin
@@ -1063,21 +1066,7 @@ async function main() {
         }
         catch { /* best-effort panes file write */ }
         process.stderr.write(`[runtime-cli/v2] phase=${snap.phase} pending=${snap.tasks.pending} blocked=${snap.tasks.blocked} in_progress=${snap.tasks.in_progress} completed=${snap.tasks.completed} failed=${snap.tasks.failed} dead=${snap.deadWorkers.length} totalMs=${snap.performance.total_ms}\n`);
-        const leaderGuidance = deriveTeamLeaderGuidance({
-            tasks: {
-                pending: snap.tasks.pending,
-                blocked: snap.tasks.blocked,
-                inProgress: snap.tasks.in_progress,
-                completed: snap.tasks.completed,
-                failed: snap.tasks.failed,
-            },
-            workers: {
-                total: snap.workers.length,
-                alive: snap.workers.filter((worker) => worker.alive).length,
-                idle: snap.workers.filter((worker) => worker.alive && (worker.status.state === 'idle' || worker.status.state === 'done')).length,
-                nonReporting: snap.nonReportingWorkers.length,
-            },
-        });
+        const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snap));
         process.stderr.write(`[runtime-cli/v2] leader_next_action=${leaderGuidance.nextAction} reason=${leaderGuidance.reason}\n`);
         for (const recommendation of snap.recommendations) {
             process.stderr.write(`[runtime-cli/v2] recommendation=${recommendation}\n`);
@@ -1106,7 +1095,7 @@ async function main() {
             lastLeaderNudgeReason = leaderGuidance.reason;
         }
         // Terminal check via task counts
-        const v2Observed = snap.tasks.pending + snap.tasks.in_progress + snap.tasks.completed + snap.tasks.failed;
+        const v2Observed = snap.tasks.pending + snap.tasks.blocked + snap.tasks.in_progress + snap.tasks.completed + snap.tasks.failed;
         if (v2Observed !== expectedTaskCount) {
             mismatchStreak += 1;
             process.stderr.write(`[runtime-cli/v2] Task-count mismatch observed=${v2Observed} expected=${expectedTaskCount} streak=${mismatchStreak}\n`);
@@ -1118,10 +1107,6 @@ async function main() {
             continue;
         }
         mismatchStreak = 0;
-        if (snap.phase === 'completed') {
-            await exitWithoutShutdown('complete');
-            return;
-        }
         if (snap.phase === 'failed') {
             await exitWithoutShutdown('failed');
             return;
@@ -1130,10 +1115,9 @@ async function main() {
             const hasFailures = snap.tasks.failed > 0;
             if (!hasFailures) {
                 // Sentinel gate before declaring success
-                const sentinelLogPath = join(cwd, 'sentinel_stop.jsonl');
                 const gateResult = await waitForSentinelReadiness({
                     workspace: cwd,
-                    logPath: sentinelLogPath,
+                    logPath: sentinelLogPath(cwd),
                     timeoutMs: sentinelGateTimeoutMs,
                     pollIntervalMs: sentinelGatePollIntervalMs,
                 });
@@ -1152,7 +1136,7 @@ async function main() {
         }
         // An all-dead team can be resumed by a replacement owner. Keep the durable
         // state intact for the full recovery grace interval before terminal cleanup.
-        const hasOutstanding = (snap.tasks.pending + snap.tasks.in_progress) > 0;
+        const hasOutstanding = (snap.tasks.pending + snap.tasks.blocked + snap.tasks.in_progress) > 0;
         const evidence = classifyAllDeadRecoveryEvidence(paneRefresh, snap.workers, hasOutstanding);
         const grace = await updateAllDeadRecoveryGrace(teamName, cwd, evidence, Date.now(), instanceId);
         if (evidence === 'all_dead' && grace.expired && grace.deadlineAt !== null
@@ -1173,7 +1157,7 @@ async function runRecoveryGateFromEnvironment() {
     const gate = JSON.parse(raw);
     const result = await runWorkerActivationGate(gate);
     if (result.outcome !== 'ran')
-        throw new Error(`recovery_gate_${result.outcome}`);
+        throw new Error(result.outcome === 'binary_attestation_failed' ? result.error : `recovery_gate_${result.outcome}`);
     if (result.signal)
         process.kill(process.pid, result.signal);
     process.exit(result.exitCode ?? 0);
@@ -1198,7 +1182,15 @@ export async function runWorkerLaunchFromEnvironment() {
         throw new Error('worker_launch_descriptor_required');
     }
     const spec = await readAndConsumeWorkerLaunchDescriptor(descriptorPath);
+    // The descriptor file sits in the team state root; the digest after --worker-launch comes from the host that wrote it.
+    const flag = process.argv.indexOf('--worker-launch');
+    const expectedDigest = flag < 0 ? undefined : process.argv[flag + 1];
+    if (expectedDigest && spec.authority_digest !== expectedDigest) {
+        throw new Error('worker_launch_descriptor_replaced');
+    }
     const result = await runWorkerLaunchBootstrap(spec);
+    if (result.outcome === 'binary_attestation_failed')
+        throw new Error(result.error);
     if (result.outcome !== 'ran')
         throw new Error(`worker_launch_${result.outcome}`);
     if (result.signal)
@@ -1249,6 +1241,16 @@ export async function runRecoveryOwnerFromEnvironment() {
         instanceId: normalizeRuntimeInstanceId(input.instanceId),
         bootstrap,
     }, { expectedEpoch });
+}
+/** Detached auto-merge owner entry point. It never starts a team; it keeps one service generation until the durable state ends it. */
+export async function runAutoMergeServiceFromEnvironment() {
+    const raw = process.env.OMC_AUTO_MERGE_SERVICE_INPUT;
+    // Read once: the merges and hooks this process starts must not inherit the mode.
+    delete process.env.OMC_AUTO_MERGE_SERVICE_INPUT;
+    if (!raw)
+        throw new Error('OMC_AUTO_MERGE_SERVICE_INPUT is required');
+    await runAutoMergeServiceLoop(JSON.parse(raw));
+    process.exit(0);
 }
 function decodeCanonicalBase64UrlJson(value) {
     if (!/^[A-Za-z0-9_-]+$/.test(value))
@@ -1317,6 +1319,8 @@ export function selectRuntimeCliMode(argv = process.argv, env = process.env) {
         return 'recovery-gate';
     if (env.OMC_RECOVERY_OWNER_INPUT)
         return 'recovery-owner';
+    if (env.OMC_AUTO_MERGE_SERVICE_INPUT)
+        return 'auto-merge-service';
     return 'main';
 }
 if (require.main === module) {
@@ -1326,7 +1330,8 @@ if (require.main === module) {
         : mode === 'worker-launch' ? runWorkerLaunchFromEnvironment
             : mode === 'recovery-gate' ? runRecoveryGateFromEnvironment
                 : mode === 'recovery-owner' ? runRecoveryOwnerFromEnvironment
-                    : main;
+                    : mode === 'auto-merge-service' ? runAutoMergeServiceFromEnvironment
+                        : main;
     entry().catch(err => {
         process.stderr.write(`[runtime-cli] Fatal error: ${err}\n`);
         process.exit(1);
