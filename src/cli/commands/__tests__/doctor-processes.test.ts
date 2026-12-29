@@ -53,14 +53,18 @@ if (mode === 'detached' || mode === 'shielded') {
 writeFileSync(out, String(pid));
 `;
 
-// True when the pid no longer runs: gone, or a zombie on Linux.
+// True when the pid no longer runs: gone, or on Linux a dead (X) process or a zombie (Z) with no other thread left.
+// A zombie whose leader thread ended while another thread still runs (num_threads above 1) is still running.
 function endedNow(pid: number): boolean {
   if (process.platform === 'linux') {
     try {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
       const close = stat.lastIndexOf(')');
-      const state = close === -1 ? '' : stat.slice(close + 1).trimStart().charAt(0);
-      return state === 'Z' || state === 'X';
+      // The command name may contain ') '; the fields follow the closing ')' at the last such delimiter.
+      const fields = close === -1 ? [] : stat.slice(close + 1).trimStart().split(' ');
+      // num_threads is stat field 20: index 17 here, since the state is index 0.
+      if (fields[0] === 'X') return true;
+      return fields[0] === 'Z' && !(Number(fields[17]) > 1);
     } catch {
       return true;
     }
