@@ -79,6 +79,8 @@ async function lockProfile(lockPath, fn, signal) {
       // withLock throws this text only when the lock stays held; any other failure, or the end of the wait, is passed on.
       if (entered || Date.now() >= deadline || !error.message.startsWith('browser profile lock is held')) throw error;
     }
+    // Reading the lock's owner starts a program on macOS and Windows, so withLock gives up before its own pause: pause here, or no signal gets in.
+    await sleep(RETRY_MS);
   }
 }
 

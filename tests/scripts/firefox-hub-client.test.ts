@@ -724,6 +724,36 @@ describe('the start marker, the signal and the abort', () => {
     rmSync(lock, { recursive: true, force: true });
   }, 40000);
 
+  it('on macOS, where reading the lock owner starts ps, an aborted signal still ends the wait for the profile lock', async () => {
+    const psDir = join(work, 'fake-ps-lock');
+    mkdirSync(psDir, { recursive: true });
+    writeFileSync(join(psDir, 'ps'), FAKE_PS);
+    chmodSync(join(psDir, 'ps'), 0o755);
+    const saved = { platform: process.platform, path: process.env.PATH, epoch: process.env.FAKE_PS_EPOCH };
+    const lock = hubPaths(PROFILE).lock;
+    try {
+      Object.defineProperty(process, 'platform', { value: 'darwin' });
+      process.env.PATH = `${psDir}:${saved.path ?? ''}`;
+      process.env.FAKE_PS_EPOCH = String(Math.floor(Date.now() / 1000));
+      mkdirSync(lock, { recursive: true });
+      writeFileSync(join(lock, 'owner'), `${process.pid} ${startTimeOf(process.pid) ?? ''}`);
+      const controller = new AbortController();
+      const started = Date.now();
+      const opening = abortableOpen(controller.signal);
+      setTimeout(() => controller.abort(), 300);
+      const error = await opening;
+      expect(error?.name).toBe('AbortError');
+      expect(Date.now() - started < 5000).toBe(true);
+      expect(existsSync(join(lock, 'owner'))).toBe(true);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: saved.platform });
+      process.env.PATH = saved.path;
+      if (saved.epoch === undefined) delete process.env.FAKE_PS_EPOCH;
+      else process.env.FAKE_PS_EPOCH = saved.epoch;
+      rmSync(lock, { recursive: true, force: true });
+    }
+  }, 40000);
+
   it('an aborted signal ends the wait for another launcher start within a turn, and that start is left alone', async () => {
     const other = bystander();
     mkdirSync(join(home, '.omc', 'browser', '.state'), { recursive: true });
