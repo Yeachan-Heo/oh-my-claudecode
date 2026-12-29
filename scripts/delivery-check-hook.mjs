@@ -94,8 +94,8 @@ async function main() {
 
 try {
   await main();
-} catch {
+} catch (error) {
   // With the switch on, a failure of the hook must not let a push or merge through. With the switch off the hook does nothing.
-  if (process.env.OMC_DELIVERY_CHECK_COMMAND) refuse('the delivery check hook failed');
+  if (process.env.OMC_DELIVERY_CHECK_COMMAND) refuse(error instanceof RangeError ? `the command cannot be read: ${error.message}` : 'the delivery check hook failed');
   process.exit(0);
 }

@@ -686,11 +686,12 @@ const STDIN_SHELL = new Map([['iex', 'powershell'], ['invoke-expression', 'power
 // directory the call runs in (the directory the command sets with Set-Location, cd or Pop-Location before it), null when unknown.
 // A run is { kind: 'unread', why } only for -EncodedCommand. A text that is not literal (a variable, a group) is read as the Bash guard reads
 // bash -c "$X": it passes. The run has no text when the call takes its text from a group or from a pipe that is not a here-string.
-export function evaluatedTexts(command, cwd) {
+export function evaluatedTexts(command, cwd, checkTime = () => {}) {
   const runs = [];
   const state = { dir: cwd };
   let upstream = null;
   for (const { words, opener, depth, group } of readCommands(command, 0).commands) {
+    checkTime();
     evaluatedRuns(words, opener, group, state.dir, runs, opener === '|' ? upstream : null);
     readWords(words, opener, depth, state, [], group);
     upstream = words.map((word) => word.text).join(' ').replace(/^@['"]\s*|\s*['"]@$/g, '');
