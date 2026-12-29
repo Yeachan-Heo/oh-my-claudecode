@@ -6,6 +6,7 @@ import { writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { URL } from 'node:url';
 import { PLACEHOLDER_KEY, fakeKeyFile, makeTmp } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);

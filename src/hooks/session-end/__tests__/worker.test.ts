@@ -573,6 +573,14 @@ describe('SessionEnd durable worker', () => {
     expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
     expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
 
+    // The real runner arms the action before it runs; only an armed action may update the job.
+    actionRunner.runSessionEndAction.mockImplementation(async (context: unknown, execute: () => Promise<void>) => {
+      const run = context as { ownerNonce: string; actionName: Parameters<typeof markSessionEndActionRunner>[3]; runnerNonce: string };
+      for (const phase of ['started', 'armed'] as const) markSessionEndActionRunner(directory, sessionId, run.ownerNonce, run.actionName, run.runnerNonce, phase);
+      await execute();
+      return { code: 'completed', completed: true };
+    });
+
     await processSessionEndWorker({ directory, sessionId });
 
     expect(actions.prepareSessionEndWorkerInput).toHaveBeenCalled();

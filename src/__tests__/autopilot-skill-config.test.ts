@@ -99,7 +99,7 @@ describe('autopilot skill config keys', () => {
   });
 
   it('records skipped phases and ignored keys in the completion report', () => {
-    expect(SKILL).toContain('Every skipped phase and every ignored key goes into the completion report');
+    expect(SKILL).toContain('every skipped phase, pause and ignored key goes into the completion report');
     expect(SKILL).toContain('name the skip in the completion report');
   });
 
@@ -108,6 +108,6 @@ describe('autopilot skill config keys', () => {
   });
 
   it('says --workflow keys neither add nor remove stages', () => {
-    expect(SKILL).toContain('these keys do not add or remove stages.');
+    expect(SKILL).toContain('these keys do not add or remove stages;');
   });
 });
