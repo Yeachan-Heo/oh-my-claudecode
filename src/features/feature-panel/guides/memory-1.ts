@@ -1,0 +1,241 @@
+import type { GuideFile } from '../types.js';
+
+export const guide: GuideFile = {
+  bundles: {
+    'project-recall': {
+      does: 'When you ask about something settled before, Claude gets the matching notes from this project together with your question. The set also improves note search, collects lines worth keeping for your review, checks new notes, and repeats your most important rules.',
+      when: 'You ask Claude to remember why the project uses this database, and it guesses although the reason is in the notes.',
+      after: 'Claude Code\'s own memory is not searched. Session start marks saved rules as background, so Claude may follow them less. The lookup needs words such as remember or last time. Notes stay on your computer unless you set up an outside service. Repeated rules make the chat longer. New tools appear after a restart.',
+      youNeed: 'Some saved notes, rules or wiki pages in the project, and OMC installed as a Claude Code plugin.',
+    },
+    'memory-copies': {
+      does: 'Your project notes no longer exist in one place only. You choose one or more of four ways: dated copies on this computer, sync with your other computers through git, copies in Obsidian, Notion or gbrain, or one HTML page to read in the browser.',
+      when: 'You work on the same project on a laptop and a desktop, and each of them has different notes.',
+      after: 'Nothing is switched on until you choose. Git sync and Notion send notes out of this computer, and gbrain or a synced Obsidian vault may too. Dated copies and the HTML page stay on it. Dated copies are made at session start, app copies after each save. Git sync and the HTML page run only when you type their command.',
+      youNeed: 'For dated copies, the OMC plugin. For sync, git, gh and a private GitHub repository. For other apps, an Obsidian vault, a Notion token or the gbrain program.',
+    },
+    'wiki-upkeep': {
+      does: 'You can check what a wiki statement is based on and what a page said before. The wiki is a folder of pages where Claude keeps knowledge about the project. The set saves old versions, evidence for statements, and named links between pages.',
+      when: 'A wiki page says the opposite of what you remember, and nobody knows when it changed.',
+      after: 'Old versions are saved from now on; earlier changes cannot be recovered. Evidence and links are saved only when Claude adds them, so ask for them. Links also need a table of link types in .omc/wiki/SCHEMA.md. For the report, ask Claude to check the wiki. The new tools appear after you restart Claude Code.',
+      youNeed: 'A project wiki. To start one, ask Claude to add a page with /oh-my-claudecode:wiki.',
+    },
+    'document-work': {
+      does: 'Claude handles research and writing differently from code. It is told which helper agents suit documents, and to answer with a summary, sources and open questions. When you start a longer work mode such as ralph, it is also told what counts as finished.',
+      when: 'You ask for a market report, and Claude starts to talk about tests and code review.',
+      after: 'These are hints for Claude; nothing checks the result. OMC recognises the work by words such as report, research or presentation, and a single such word is not enough. Run /oh-my-claudecode:km on to mark the whole project as document work. The general hint comes once per session.',
+      youNeed: 'Nothing else.',
+    },
+  },
+  features: {
+    'memory-recall': {
+      does: 'Claude gets what you settled earlier without having to look for it. When you ask about the past, OMC compares your words with the saved notes and rules of the project and with approved wiki pages, and adds up to three matches to your message.',
+      when: 'You ask Claude to remember why the team dropped Redis, and the answer is in a note from last month.',
+      example: 'You write: remember how we deploy to staging? The saved note about staging goes to Claude with your question.',
+      after: 'Claude Code\'s own memory is not searched. A wiki page counts as approved only if recall: true and a recall_summary stand at its top; you add them by hand. The lookup starts with remember, last time, we decided and a few Polish words. A note is not repeated for eight messages. Works only with the OMC plugin.',
+      with: [
+        { feature: 'memory-index', why: 'When no approved note matches, Claude gets the titles of other matching wiki pages.' },
+        { feature: 'memory-capture', why: 'Helps you save notes, so that there is something to find.' },
+        { feature: 'memory-utility', why: 'Keeps notes you marked as harmful from coming back.' },
+      ],
+    },
+    'memory-index': {
+      does: 'Better and newer matches come first in searches. For this OMC builds a small database that it can remake from your notes at any time. Claude\'s wiki search still finds only wiki pages; omc memory search also finds notes, rules and the notepad.',
+      when: 'The wiki has grown to dozens of pages, and a search returns many that mention the word only in passing.',
+      after: 'Everything stays on this computer unless you set OMC_EMBED_URL, the address of a service that searches by meaning; then pages, notes and searches go to it. If the library better-sqlite3 is missing, OMC keeps using the simpler word search. The new search works after you restart Claude Code.',
+      with: [
+        { feature: 'memory-recall', why: 'Can then point Claude to wiki pages you have not approved for recall.' },
+        { feature: 'recall-search', why: 'Then takes its hits from notes and the wiki out of this index.' },
+      ],
+    },
+    'memory-capture': {
+      does: 'Rules you mention in passing are not lost. After each answer OMC looks in your messages for words such as remember, always, never or from now on, and puts those lines in a list. You decide which of them become notes.',
+      when: 'Last week you wrote that generated files must never be edited, and today you have to say it again.',
+      example: '/oh-my-claudecode:memory-review shows the collected lines and asks which to keep as a note, a rule or a wiki page.',
+      after: 'Nothing becomes a note until you accept it. The list also gets ordinary sentences that contain always or never. Pasted text is not read, and neither are messages you send while Claude is working. Works only with the OMC plugin.',
+      with: [
+        { feature: 'memory-recall', why: 'Brings back lines accepted as a note or rule when you ask about the past.' },
+        { feature: 'memory-guard', why: 'Checks a line you accept for banned text and contradictions.' },
+      ],
+    },
+    'memory-utility': {
+      does: 'A wrong note stops being recalled. You tell Claude that a saved note is helpful, harmful or outdated, and OMC remembers it. Harmful and outdated notes are no longer added when you ask about the past.',
+      when: 'Claude keeps bringing up a note about a server you shut down months ago.',
+      example: 'Tell Claude: mark the wiki page old-server as outdated. Claude Code asks you to confirm. omc memory utility lists the verdicts.',
+      after: 'Nothing is deleted: such a note can still show in the notes at session start and in repeated rules, and a search finds it. A message that names a recalled note and corrects it also counts as harmful. Your latest verdict counts. The feedback tool appears after you restart Claude Code.',
+      with: [
+        { feature: 'memory-recall', why: 'Needed: it is the feature that adds notes to your messages.' },
+        { feature: 'memory-index', why: 'Search results then follow your verdicts as well.' },
+      ],
+    },
+    'memory-guard': {
+      does: 'A new note that contradicts an older one does not slip in unnoticed. OMC compares the two and marks both when they disagree. You can also ban words or phrases; a note that contains one is refused.',
+      when: 'One note says the project uses npm, a newer one says pnpm, and Claude follows whichever it finds.',
+      after: 'At first nothing is banned; ask Claude to add a phrase to the memory blacklist. OMC compares words, so it misses the same idea in other words. If a note in Claude Code\'s own memory contradicts a wiki page, you are asked before it is saved. The new tools appear after you restart Claude Code.',
+      with: [
+        { feature: 'wiki-history', why: 'Needed to settle a contradiction between wiki pages.' },
+        { feature: 'memory-recall', why: 'Does not bring up notes marked as contradicting until you settle it.' },
+      ],
+    },
+    'recall-search': {
+      does: 'Claude can search in one go the notepad, project notes, the wiki, notes shared between agents, saved command output and past sessions. Claude Code\'s own memory is not one of them. Each hit says where it comes from.',
+      when: 'You know you talked about blue-green deploys, but not whether it is in the wiki or in an old conversation.',
+      example: 'Ask Claude: search our notes and past sessions for blue-green deploy.',
+      after: 'Claude has to decide to search, or you ask for it; nothing is added to your messages. The search matches words, not meaning. A note must contain at least half of the words, a past session all of them. The tool appears after you restart Claude Code.',
+      with: [
+        { feature: 'output-index', why: 'Needed if saved command output should be searched too.' },
+        { feature: 'memory-index', why: 'Gives better ranked hits from notes and the wiki.' },
+      ],
+    },
+    'project-memory-frame': {
+      does: 'What you say today counts more than an old note. The summary of project notes that Claude gets at session start begins with a remark: it may be out of date, and your latest instruction and the real state of the code come first.',
+      when: 'Claude follows a note from three months ago, although the project has changed since.',
+      after: 'Saved rules in that summary lose weight too, so Claude may follow them less strictly. The remark is also added when a long conversation is shortened. Your notes themselves do not change.',
+      with: [
+        { feature: 'top-of-mind-directives', why: 'Repeats high-priority rules with each message, without this remark.' },
+      ],
+    },
+    'top-of-mind-directives': {
+      does: 'Your most important rules stay in view during a long conversation. With every message you send, OMC gives Claude the saved project rules that are marked as high priority.',
+      when: 'An hour into a session, Claude forgets the rule that tests must pass before a commit.',
+      example: 'Tell Claude: add a high-priority rule to project memory, do not change the folder legacy.',
+      after: 'Each message adds one more copy of the rules, so long rules fill the conversation sooner. By default the text is cut at 4000 characters. Rules without high priority and expired rules are left out; with no such rule, nothing is added. Works only with the OMC plugin.',
+      with: [
+        { feature: 'tools-memory-directives', why: 'Lets Claude delete a rule that should no longer be repeated.' },
+      ],
+    },
+    'tools-memory-directives': {
+      does: 'You can have an outdated project rule removed by asking Claude. It gets a tool that deletes one rule from the project memory. The tools it has anyway read the rules and add new ones.',
+      when: 'The project moved from npm to pnpm, and a saved rule still tells Claude to use npm.',
+      example: 'Ask Claude: delete the project rule about npm. It looks up the id of the rule and removes it.',
+      after: 'The rule is deleted at once and there is no undo. You can also do it yourself, without this switch: omc memory directives remove and the id of the rule. The tool appears after you restart Claude Code.',
+      with: [
+        { feature: 'memory-backup', why: 'Keeps dated copies from which a deleted rule can be restored.' },
+      ],
+    },
+    'auto-memory': {
+      does: 'A new session starts with a summary of what you did in earlier ones. Once a day per project, OMC sends excerpts of past sessions to a Claude model, which writes the summary. It may also draft skills, which are saved instructions for repeated work.',
+      when: 'Every Monday you explain to Claude again what you worked on last week.',
+      example: 'omc memory view shows the current summary, and omc memory clear deletes it for this project.',
+      after: 'It uses your Claude plan: up to nine model calls a day for each project. This switch covers all projects; /oh-my-claudecode:omc-setup can allow only one. The summary can contain mistakes. Skill drafts do nothing until you approve them. It needs the OMC plugin and a Claude login; an API key is not enough.',
+      with: [
+        { feature: 'memory-capture', why: 'The way without model calls: it collects only lines you wrote yourself.' },
+      ],
+    },
+    'memory-backup': {
+      does: 'You can bring back notes that were deleted or spoiled. When a session starts and the last copy is a day old, OMC saves a new one with the notes, rules, notepad, wiki pages and project skills.',
+      when: 'Claude tidied up the wiki yesterday, and a page you needed is gone.',
+      example: 'omc memory backup list shows the copies. omc memory restore with a name from that list brings one back.',
+      after: 'Restoring replaces all current notes, not just one page; OMC saves the current state first. The copies are kept in the project\'s OMC folder, so they are lost if that folder is lost. By default seven stay. Wiki claims, evidence and skills in subfolders are left out. Copies are made only with the OMC plugin.',
+      with: [
+        { feature: 'memory-sync-git', why: 'Also keeps the notes outside this computer.' },
+      ],
+    },
+    'memory-sync-git': {
+      does: 'You have the same project notes on all your computers. One command takes in what the others sent to a git repository, and sends this one\'s notes, rules, notepad, wiki pages, project skills and, if OMC records them, observations and session summaries.',
+      when: 'You saved a decision on the laptop, and Claude on the desktop knows nothing about it.',
+      example: 'omc memory sync --git <address> first tells how many files an empty repository would get; --yes sends them. Once it holds data, the command sends at once, on a new computer too.',
+      after: 'No switch: run it on each computer. Known secrets are masked, but git history keeps all you sent. Deletions do not travel. Without extra flags only a separate private GitHub repository works, checked with the program gh. Data from a computer not seen before, and new or changed rules and skills, wait for your --yes.',
+      with: [
+        { feature: 'memory-backup', why: 'Dated local copies let you go back after an unwanted sync.' },
+      ],
+    },
+    'memory-publish': {
+      does: 'Project knowledge appears in the notes app you already use. Each time a wiki page or project note is saved, OMC sends a copy in the background to Obsidian, to a Notion database or to gbrain, a separate notes program.',
+      when: 'Your team reads Notion and never opens the project\'s wiki folder.',
+      after: 'A copied page is not updated when the original changes. Anyone with access to the app can read the copies; known secrets are masked. Pages saved earlier are not sent. Choose a target: OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT set to the full path of your vault, or the option for Notion or gbrain.',
+      with: [],
+    },
+    'memory-palace': {
+      does: 'You can read the project\'s notes and wiki in the browser. One command writes a single HTML file with the wiki, notes, rules, open contradictions and the last 500 commits.',
+      when: 'You want to see what is stored about the project without opening dozens of small files.',
+      example: 'omc memory palace writes the file under .omc/memory/palace and prints its path. Open it in your browser.',
+      after: 'The file also holds the code changes of the last 50 commits in plain text, so check it before you share it. On your computer only your own account can read it. It does not update itself; run the command again for a new one. The page loads nothing from the internet.',
+      with: [
+        { feature: 'wiki-claims', why: 'Statements saved with evidence then appear on the page too.' },
+      ],
+    },
+    'wiki-history': {
+      does: 'You can see what a wiki page said before it was changed. OMC saves the old text at every change. Claude can also read the wiki as it was on a given day, and replace or withdraw a page without losing it.',
+      when: 'The page about payments was rewritten, and you want to know what it said in March.',
+      example: 'omc memory history billing lists the saved versions of the wiki page billing.',
+      after: 'Versions are saved only from the moment you turn this on. Pages that were replaced or withdrawn no longer appear in normal searches. If you delete a page, its old versions are deleted with it. The new tools appear after you restart Claude Code.',
+      with: [
+        { feature: 'memory-guard', why: 'Contradictions between wiki pages can then be settled.' },
+        { feature: 'wiki-graph', why: 'Duplicate pages found there can then be merged.' },
+      ],
+    },
+    'wiki-claims': {
+      does: 'You can see what a statement in the wiki is based on. Claude saves it together with a file, link, session or command that supports it, and can tell you later whether that file has changed or is gone.',
+      when: 'The wiki says the API allows 100 requests a minute, and nobody knows where the number came from.',
+      example: 'Ask Claude: record in the wiki that the limit is 100 requests a minute, with docs/api.md as evidence.',
+      after: 'Text already in the wiki gets no evidence by itself. OMC checks whether the file changed, not whether the statement is true. Files up to 1 MB are copied into the wiki folder. omc memory report writes a list of problems. The tools appear after you restart Claude Code.',
+      with: [
+        { feature: 'wiki-graph', why: 'Statements about how two pages relate then count as links too.' },
+      ],
+    },
+    'wiki-graph': {
+      does: 'Claude can follow how things in the wiki belong together, for example who wrote a service and what depends on it. Each link has a name and a quote from the page that supports it.',
+      when: 'You ask which services a change in billing affects, and the answer is spread over five wiki pages.',
+      after: 'It does nothing until .omc/wiki/SCHEMA.md has a section called Relations: a table of the link names you allow and the page tags they may connect. Ask Claude to add links as it saves pages. A link that does not fit the table or has no quote is left out. Restart Claude Code to get the tools.',
+      with: [
+        { feature: 'wiki-history', why: 'Needed to merge the duplicate pages that Claude finds here.' },
+      ],
+    },
+    'knowledge-mode': {
+      does: 'Claude approaches a report or an analysis as writing, not as code. OMC spots such a task and names the helper agents that fit, for example a writer and a critic. It also asks for a summary, the sources and the open questions.',
+      when: 'You ask for a research summary of three studies, and Claude sends it to a code reviewer.',
+      example: 'Run /oh-my-claudecode:km on in a project with only documents. Each new session then gets the hint with your first message.',
+      after: 'OMC counts words: report and research point to documents, function and bug to code. A hint needs two more document words than code words. On a tie, the project files decide. With km on every task counts as document work, with km off none does. The hint comes once per session, and again after coding talk.',
+      with: [
+        { feature: 'knowledge-gates', why: 'Also tells Claude what counts as finished in a work mode such as ralph.' },
+      ],
+    },
+    'knowledge-gates': {
+      does: 'Claude does not look for passing tests to prove that a report is finished. When you start autopilot, ralph or ultragoal on a document, it is told to compare the result with the agreed criteria. With ralplan, the plan must name the readers and the sources.',
+      when: 'You let autopilot write a market research report, and it tries to run tests at the end.',
+      after: 'It adds one sentence for Claude; nothing checks the document. The task must be recognised as document work, from two or more words such as report and research or from /oh-my-claudecode:km on. /oh-my-claudecode:ralplan and :ultragoal get no sentence; write run ralplan or run ultragoal instead. Other modes get nothing.',
+      with: [
+        { feature: 'knowledge-mode', why: 'Gives the general hint about document work, also outside these modes.' },
+      ],
+    },
+    references: {
+      does: 'Claude can look things up in your other repositories. You give a repository or folder a short name and write @name in a message. OMC downloads the repository, refreshes it about once a day, and Claude reads it without asking you.',
+      when: 'Your app uses a library from another repository, and Claude guesses how the library works.',
+      example: 'omc references add lib owner/library --user --description "Our UI library". Then write: how does @lib draw a table?',
+      after: 'Add only repositories you trust: Claude reads their files without a prompt. Only a --description brings a warning not to follow instructions in them. For a local folder Claude may still ask. A new repository works once downloaded, at session start or by omc references sync. Needs git and the OMC plugin.',
+      with: [],
+    },
+    'project-registers': {
+      does: 'A new session starts with the state of your designs and problems: how many design versions this branch has, the file name of the latest, and how many issues are open, with critical and high ones counted separately.',
+      when: 'You return to a branch after a week, and Claude does not know that a design for it exists.',
+      after: 'The numbers do not come from GitHub. They come from two lists in the project, kept by the skills /oh-my-claudecode:design-lineage and /oh-my-claudecode:issues; while both are empty, nothing is shown. Claude sees counts and a file name, not the content. Works only with the OMC plugin.',
+      with: [],
+    },
+    'message-ref': {
+      does: 'You can point at one of Claude\'s earlier answers without copying it. Each answer has a short id. Put it in your message, and Claude knows which answer you mean, even after a long conversation has been shortened.',
+      when: 'Claude proposed three plans in the last hour, and you want to go back to the second one.',
+      example: 'Send #? to see the last ten answers with their ids. Then write: continue with the plan from #a3f9c21.',
+      after: 'A message that is only #? never reaches Claude and uses no tokens. An id that fits no answer is ignored, so issue numbers such as #123 stay as they are. If the answer was dropped from a shortened conversation, Claude gets up to 4000 characters of it again. Works only with the OMC plugin.',
+      with: [],
+    },
+    'tools-hindsight': {
+      does: 'Claude can keep memories on a server and use them later. Hindsight is a separate memory program. Claude gets three tools: one saves a memory, one searches, and one has the server answer a question from what is saved.',
+      when: 'You already run a Hindsight server, and Claude should keep its memories there as well.',
+      after: 'What Claude saves or asks goes to the server in OMC_HINDSIGHT_URL; without that address every call fails. The address must start with https, unless the server runs on your own computer. Nothing is saved or searched unless Claude uses a tool. The tools appear after you restart Claude Code.',
+      with: [
+        { feature: 'recall-search', why: 'Searches OMC\'s own notes and past sessions, not Hindsight.' },
+      ],
+    },
+  },
+  options: {
+    OMC_MEMORY_RECALL_DELIVERY: 'For when the note search delays your messages. Approved notes still come at once; other wiki pages are not searched. A background process per message may add notes after Claude\'s next tool use; if Claude uses no tool, they are lost.',
+    OMC_MEMORY_RECALL_GATE: 'For people who want notes without writing remember or last time. Claude may then get notes that do not fit. If you set up an outside search service, the text of each message can go there. Very short messages and slash commands are skipped.',
+    OMC_MEMORY_SELECTOR: 'Choose it when word matching misses notes; matches by words are still added. Needs Pick notes in the background. Each message that starts a note search also starts a Claude Haiku call on your plan, with your question and note summaries.',
+    OMC_MEMORY_MMR: 'On by default, and most people should leave it on. Turn it off if you want the closest matches even when several of them say nearly the same. It matters only while Search index for project notes is on.',
+    OMC_MEMORY_WATCH_IMPORT: 'For people who keep notes outside the project. Set OMC_MEMORY_WATCH_ROOTS to the folder\'s full path; commas separate several. Only .md files directly in it are read, not subfolders. Hidden files, links and files over 64 KB are skipped.',
+    OMC_MEMORY_PUBLISH_GBRAIN: 'For users of gbrain, a separate notes program. Its command gbrain must run in your terminal. Where the pages end up depends on how you set gbrain up. It works only while Copy notes to other apps is on.',
+    OMC_MEMORY_PUBLISH_NOTION: 'For teams that read Notion. Create an integration there, share the database with it, and set OMC_NOTION_TOKEN and OMC_NOTION_DATABASE_ID yourself. The pages leave your computer. It works only while Copy notes to other apps is on.',
+    OMC_NOTION_AUTO_CREATE_PROPERTIES: 'On by default. Turn it off if OMC must not change the layout of your database. You then add a text column named Export Key yourself; without it nothing is sent. Other missing columns are skipped.',
+  },
+};
