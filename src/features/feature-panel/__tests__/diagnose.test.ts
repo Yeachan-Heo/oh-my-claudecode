@@ -1052,7 +1052,7 @@ describe('diagnoseFeatureWith', () => {
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([feature({ id: 'broken' })]) }), 'broken', ctxWith());
     expect(findings).toHaveLength(1);
     expect(findings[0].status).toBe('problem');
-    expect(findings[0].nextStep).toContain('valid JSON');
+    expect(findings[0].nextStep).toContain('each hold a JSON object');
     expect(JSON.stringify(findings)).not.toContain('SECRET-BROKEN-9c1');
   });
 
@@ -1071,7 +1071,7 @@ describe('diagnoseFeatureWith', () => {
           message: '.claude/settings.json does not contain a settings object, so it sets no values.',
         }),
       );
-      expect(JSON.stringify(findings)).not.toContain('valid JSON');
+      expect(JSON.stringify(findings)).not.toContain('each hold a JSON object');
     }
   });
 
@@ -1085,12 +1085,12 @@ describe('diagnoseFeatureWith', () => {
     });
     const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([session]) }), 'cli-session-broken', ctxWith());
     expect(findings).toHaveLength(1);
-    expect(findings[0].nextStep).toContain('valid JSON');
+    expect(findings[0].nextStep).toContain('each hold a JSON object');
     expect(JSON.stringify(findings)).not.toContain('SECRET-BROKEN-4d2a');
 
     const plain = feature({ id: 'cli-plain-broken', surface: 'cli' });
     const plainFindings = await diagnoseFeatureWith(depsWith({ registry: registryOf([plain]) }), 'cli-plain-broken', ctxWith());
-    expect(JSON.stringify(plainFindings)).not.toContain('valid JSON');
+    expect(JSON.stringify(plainFindings)).not.toContain('each hold a JSON object');
   });
 
   it('never puts a planted secret value in a finding', async () => {
