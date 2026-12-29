@@ -1025,24 +1025,21 @@ export async function startMergeOrchestrator(
     const entries = readHeadReflog(worktreePath);
     if (!entries) return {};
     if (entries.length === 0) {
-      // Without a reflog, accept only the real onto this owner read from the active rebase
-      // state directory after an actual rewrite, validated against both tips. An aborted or
-      // quit rebase leaves originalSha in place and must not be accepted here.
-      const observed = evidence.observedOnto;
-      if (observed) {
-        if (workerSha === evidence.originalSha) return {};
-        if (!isAncestor(observed, workerSha) || !isAncestor(observed, leaderSha)) return {};
-        return { landedOnto: observed, base: observed };
+      // Without a reflog, an unchanged worker tip shows that the rebase was refused, aborted or quit and
+      // rewrote nothing. The retired base then still holds while it reaches both tips and the leader
+      // keeps the recorded onto.
+      if (workerSha === evidence.originalSha) {
+        if (!evidence.baseSha || !evidence.ontoSha
+            || !isAncestor(evidence.baseSha, workerSha)
+            || !isAncestor(evidence.baseSha, leaderSha)
+            || !isAncestor(evidence.ontoSha, leaderSha)) return {};
+        return { base: evidence.baseSha };
       }
-      // A refused rebase never started and wrote no state. Restore the retired base only
-      // while the worker tip is still the original commit, no rebase was observed, and
-      // the base and recorded onto still reach both tips.
-      if (evidence.rebaseStarted || !evidence.baseSha || !evidence.ontoSha
-          || workerSha !== evidence.originalSha) return {};
-      if (!isAncestor(evidence.baseSha, workerSha)
-          || !isAncestor(evidence.baseSha, leaderSha)
-          || !isAncestor(evidence.ontoSha, leaderSha)) return {};
-      return { base: evidence.baseSha };
+      // After an actual rewrite, accept only the real onto this owner read from the active rebase
+      // state directory, validated against both tips.
+      const observed = evidence.observedOnto;
+      if (!observed || !isAncestor(observed, workerSha) || !isAncestor(observed, leaderSha)) return {};
+      return { landedOnto: observed, base: observed };
     }
     const formerLeaderShas = [evidence.ontoSha, evidence.observedOnto].filter((sha) => sha !== undefined);
     const proof = provenRebaseTargets(entries, evidence.originalSha, workerSha, leaderSha, workerBranch, formerLeaderShas);
