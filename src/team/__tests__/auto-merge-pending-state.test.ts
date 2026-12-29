@@ -272,4 +272,41 @@ describe('auto-merge pending checkout confirmation', () => {
     expect(ancestryStatus(newer)).toBe(0);
     expect(readFileSync(join(repoRoot, 'newer.txt'), 'utf-8')).toBe('newer sender work\n');
   });
+
+  it.skipIf(process.platform === 'win32').each([
+    ['in the same service', false, false],
+    ['while the service is down', true, false],
+    ['while the service is down, and the restart fails its first ancestry read', true, true],
+  ])('publishes work that replaced an unconfirmed publication after the leader dropped it: %s', async (_name, restart, unreadable) => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    let handle = await start();
+    await handle.registerWorker(sender.name, base);
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    const dropped = await fixture.commitFile(sender.name, 'dropped.txt', 'dropped work\n');
+    await handle.pollOnce();
+    expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
+    rmSync(hook, { force: true });
+    if (restart) {
+      const crashed = readFileSync(persistedPath, 'utf-8');
+      await context.drain(handle);
+      writeFileSync(persistedPath, crashed);
+    }
+
+    git(repoRoot, 'checkout', leaderBranch);
+    git(repoRoot, 'reset', '--hard', base);
+    git(sender.worktreePath, 'reset', '--hard', base);
+    const replacement = await fixture.commitFile(sender.name, 'replacement.txt', 'replacement work\n');
+    if (restart) {
+      handle = await start();
+      const register = () => handle.registerWorker(sender.name, base);
+      if (unreadable) await withFailingGit(repoRoot, 'merge-base --is-ancestor', register, true);
+      else await register();
+    }
+    for (let poll = 0; poll < 5; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(replacement)).toBe(0);
+    expect(ancestryStatus(dropped)).toBe(1);
+  });
 });

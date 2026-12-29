@@ -91,15 +91,15 @@ export function useMergeFixture(options: { objectFormat?: 'sha1' | 'sha256'; wor
   };
 }
 
-/** Runs `action` while every Git command that starts with these arguments fails like an unreadable repository. */
-export async function withFailingGit(repoRoot: string, prefix: string, action: () => Promise<void>): Promise<void> {
+/** Runs `action` while every Git command (or only the first) that starts with these arguments fails like an unreadable repository. */
+export async function withFailingGit(repoRoot: string, prefix: string, action: () => Promise<void>, firstOnly = false): Promise<void> {
   const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
   const shimDir = join(repoRoot, '..', 'failing-git');
   const failed = join(shimDir, 'failed');
   mkdirSync(shimDir);
   writeFileSync(join(shimDir, 'git'), [
     '#!/bin/sh',
-    `case "$*" in ${prefix.replace(/ /g, '\\ ')}*) : > '${failed}'; echo 'simulated read failure' >&2; exit 128;; esac`,
+    `case "$*" in ${prefix.replace(/ /g, '\\ ')}*) ${firstOnly ? `[ ! -e '${failed}' ] || exec '${realGit}' "$@"; ` : ''}: > '${failed}'; echo 'simulated read failure' >&2; exit 128;; esac`,
     `exec '${realGit}' "$@"`,
     '',
   ].join('\n'), { mode: 0o755 });

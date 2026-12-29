@@ -232,7 +232,7 @@ describe('auto-merge leader command working directory', () => {
     const policy = leaderPolicy();
     git(repoRoot, 'config', '--file', policy, 'filter.shared.clean', 'cat');
     git(repoRoot, 'config', '--file', policy, 'filter.shared.smudge',
-      `cat; cat 0-marker.txt; ${printed.includes('{path}') ? printed.replace('{path}', '.git/local') : `${printed} .git/local`}`);
+      `cat; cat 0-marker.txt; ${printed.includes('{path}') ? printed.replaceAll('{path}', '.git/local') : `${printed} .git/local`}`);
     git(repoRoot, 'config', '--file', policy, 'filter.shared.required', 'true');
     if (exists) writeFileSync(join(repoRoot, '.git', 'local'), 'present\n');
     installGitHook('pre-merge-commit', 'grep -qx new 0-marker.txt && grep -qx new data.txt || exit 1');
@@ -279,6 +279,13 @@ describe('auto-merge leader command working directory', () => {
     ['echo --file={path} -f{path}', true],
     ["printf '%s\\n' if={path}", true],
     ['F={path}; export G={path}; : "$F$G"', true],
+    ["printf '%s|\\n'", true],
+    ['printf "%s>\\n"', true],
+    ["printf '%s\\n' '$(' '`' \"<(|\" a\\|b", true],
+    [`: "it's | >" {path}`, true],
+    ['echo {path} || exit 1', true],
+    ['echo {path} >&2', true],
+    ['echo {path} >/dev/null', true],
     ['test -n a -a -n {path}', true],
     ['test {path} -a a', true],
     ['test ! {path} = -f', true],
@@ -318,6 +325,8 @@ describe('auto-merge leader command working directory', () => {
     ['a path from a variable', 'cat; D=.git; F="$D/extra"; cat "$F"'],
     ['a path from an exported variable', `cat; export F="$PWD/.git/extra"; sh -c 'cat "$F"'`],
     ['a path after $PWD in a here-document', 'cat; xargs cat <<END\n$PWD/.git/extra\nEND'],
+    ['a path printed into a pipe after quoted operators', `cat; : "it's" '|' \\'; printf '%s\\n' .git/extra | xargs cat`],
+    ['a path printed in a quoted substitution', 'cat; cat "$(echo .git/extra)"'],
     ['a path after a line continuation', 'cat; echo private | grep -f \\\n.git/extra'],
     ['a path split by a line continuation', 'cat; echo private | grep -f .git/\\\nextra'],
     ['a quoted path split by a line continuation', 'cat; echo private | grep -f ".git/\\\nextra"'],

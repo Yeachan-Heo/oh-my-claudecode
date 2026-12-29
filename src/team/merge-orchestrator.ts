@@ -830,6 +830,25 @@ function shellExpansionValue(cwd: string, match: RegExpExecArray, variables: Map
 }
 
 /**
+ * Whether text that a command prints may reach something that opens it: through a pipe, a substitution or a file. Only
+ * operators the shell reads count, not quoted ones, `||`, `>&2` or `> /dev/null`. A known expansion prints only a path.
+ */
+function passesPrintedTextOn(command: string): boolean {
+  const token = new RegExp(`\\\\[\\s\\S]|${SHELL_EXPANSION}|\\$\\(|\`|'[^']*'|"|\\|\\||\\||<\\(|>\\s*/dev/null(?![^\\s;|&<>()])|>&[0-9-]|>`, 'g');
+  let doubleQuoted = false;
+  for (let match = token.exec(command); match; match = token.exec(command)) {
+    const text = match[0];
+    if (text === '"') doubleQuoted = !doubleQuoted;
+    else if (text === '$(' || text === '`') return true;
+    else if (doubleQuoted) {
+      // Only substitutions and escapes count inside double quotes, so go on after the first character of anything else.
+      if (!/^[\\$`]/.test(text)) token.lastIndex = match.index + 1;
+    } else if (text === '|' || text === '<(' || text === '>') return true;
+  }
+  return false;
+}
+
+/**
  * Whether a shell command mentions a relative path that exists only in the
  * leader checkout. This is only a yes/no trigger: the command itself is never
  * rewritten. A path that only appears as an operand to a command that treats
@@ -867,8 +886,7 @@ function commandMentionsLeaderPath(
   let shellOptions = false;
   let shellCommandNext = false;
   let optionArgumentNext = false;
-  const printedTextIsData = outputIsShown
-    && !/[|`>]|\$\(|<\(/.test(command.replace(new RegExp(SHELL_EXPANSION, 'g'), '.'));
+  const printedTextIsData = outputIsShown && !passesPrintedTextOn(command);
   const isShellCommandText = (): boolean => {
     if (inputRedirection) return false;
     if (program === 'eval') return true;
@@ -2834,7 +2852,7 @@ export async function startMergeOrchestrator(
     freshWorktreeBaseSha?: string,
   ): 'integrated' | 'inherited' | 'eligible' | 'unknown' | 'unreadable' {
     const pending = pendingPublicationStatus(entry);
-    if (pending === 'withdrawn') return 'unknown';
+    // A withdrawal made just now goes on to withdrawalDisposition(): the worker may already have replaced that work.
     if (pending === 'unreadable') return 'unreadable';
     const deliveries = settleLostDeliveries(entry);
     if (deliveries === 'unreadable') return 'unreadable';
