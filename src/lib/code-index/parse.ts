@@ -1,7 +1,7 @@
 /**
  * Parsing for the code index: the definitions, identifier references and text windows of a batch of project files.
- * It keeps no state. The refresh runs it in the tool worker (task code-index-parse), or in this process when the worker
- * bundle is missing. A file with a symbol language gets its definitions from extractSymbols (src/lib/symbol-extract.ts);
+ * It keeps no state. The refresh runs it in a child process of the tool worker bundle (task code-index-parse), or in this
+ * process when the bundle is missing. A file with a symbol language gets its definitions from extractSymbols (src/lib/symbol-extract.ts);
  * any other text file is cut into windows of WINDOW_LINES lines. Markdown files also yield the names written in
  * backticks, which the graph reads as documented_in edges.
  */

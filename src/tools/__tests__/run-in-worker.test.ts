@@ -111,6 +111,20 @@ describe('runInChildProcess', () => {
     expect(isGone(pid)).toBe(true);
   }, 30_000);
 
+  it('kills its child at the abort of its signal, and rejects at once when the signal is already aborted', async () => {
+    const pidFile = join(dir, 'aborted.pid');
+    const controller = new AbortController();
+    const outcome = expect(runInChildProcess('busy', { ms: 60_000, pidFile }, 30_000, controller.signal)).rejects.toThrow(
+      /was aborted/,
+    );
+    await waitForFile(pidFile);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    controller.abort();
+    await outcome;
+    expect(isGone(pid)).toBe(true);
+    await expect(runInChildProcess('echo', {}, 10_000, controller.signal)).rejects.toThrow(/was aborted/);
+  }, 40_000);
+
   it('rejects an unknown task', async () => {
     await expect(runInChildProcess('nosuchtask', {}, 10_000)).rejects.toThrow(/Unknown tool task/);
   }, 20_000);

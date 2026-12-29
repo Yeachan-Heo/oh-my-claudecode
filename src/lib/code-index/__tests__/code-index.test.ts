@@ -18,7 +18,7 @@ import {
 } from '../pointers.js';
 import { parseFileBatch } from '../parse.js';
 import { listCodeFiles } from '../files.js';
-import { codeIndexDbPath, nameWords } from '../store.js';
+import { codeIndexDbPath, fileStates, nameWords } from '../store.js';
 import { isTestPath } from '../test-paths.js';
 import { chunkSource } from '../../../features/semantic-index/chunker.js';
 import type { SemanticSearchResult } from '../../../features/semantic-index/search.js';
@@ -604,4 +604,59 @@ describe('parse batch', () => {
     const parsed = await parseFileBatch(root, ['uploads/missing.ts', 'uploads/client.ts']);
     expect(parsed.map((file) => file.path)).toEqual(['uploads/client.ts']);
   });
+});
+
+// A parse child that the native parser of a file can stop: the child kills itself on a file named CRASH, as a runtime
+// abort would. Every other file gets a valid parse result, so the test checks the isolation, not the parser.
+const CRASHING_CHILD = `
+const { createHash } = require('crypto');
+const { readFileSync, statSync } = require('fs');
+const { join } = require('path');
+let text = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => (text += chunk));
+process.stdin.on('end', () => {
+  const { payload } = JSON.parse(text);
+  if (payload.paths.some((path) => path.includes('CRASH'))) process.kill(process.pid, 'SIGKILL');
+  const value = payload.paths.map((path) => {
+    const bytes = readFileSync(join(payload.root, path));
+    const stats = statSync(join(payload.root, path));
+    return { path, sha256: createHash('sha256').update(bytes).digest('hex'), mtimeMs: stats.mtimeMs, size: stats.size, lang: null, binary: false, defs: [], refs: [], docRefs: [], windows: [] };
+  });
+  process.stdout.write(JSON.stringify({ ok: true, value }));
+});
+`;
+
+describe('a parse child that dies on one file', () => {
+  it('skips the file that kills its child, names it in the result, and indexes the other files', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-code-index-crash-'));
+    roots.push(repo);
+    const childDir = mkdtempSync(join(tmpdir(), 'omc-code-index-child-'));
+    roots.push(childDir);
+    const child = join(childDir, 'crashing-child.cjs');
+    writeFileSync(child, CRASHING_CHILD);
+    git(repo, ['init', '-q', '-b', 'main']);
+    for (let i = 0; i < 120; i += 1) write(repo, i === 37 ? 'CRASH-b.ts' : `file-${i}.ts`, `export const v${i} = ${i};\n`);
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'many files']);
+
+    vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', child);
+    let result;
+    try {
+      result = await refreshCodeIndex(repo);
+    } finally {
+      vi.stubEnv('OMC_TOOL_WORKER_SCRIPT', worker!.script);
+    }
+
+    expect(result.skipped).toEqual(['CRASH-b.ts']);
+    expect(result.parsed).toBe(119);
+    const stored = openCodeIndex(repo);
+    try {
+      const states = fileStates(stored);
+      expect(states.size).toBe(119);
+      expect(states.has('CRASH-b.ts')).toBe(false);
+    } finally {
+      stored.close();
+    }
+  }, 60_000);
 });
