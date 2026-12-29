@@ -312,6 +312,46 @@ describe('auto checkpoints from the keyword and pre-tool hooks', () => {
       expect(await savedIn(dir)).toEqual([]);
     });
 
+    it('is saved in the session that leads a team of `omc team`, which writes no team-state.json', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'team/a-other/config.json', { leader_session_id: 's2' });
+      writeState(dir, 'team/b-own/config.json', { leader_session_id: 's1' });
+      writeState(dir, 'ralph-state.json', { active: true, updated_at: { toString: null } });
+      expect(await savedIn(dir)).toEqual(['later work']);
+    });
+
+    it('is not saved for a team that another session leads, nor for one that stopped and kept its files', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'team/a-other/config.json', { leader_session_id: 's2' });
+      writeState(dir, 'team/b-stopped/config.json', { leader_session_id: 's1', lifecycle_state: 'stopped' });
+      expect(await savedIn(dir)).toEqual([]);
+    });
+
+    it('is saved after a cd to a repository whose team directory cannot be read', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'team', {});
+      expect(await savedIn(dir, { env: { CLAUDE_PROJECT_DIR: repoInRun() } })).toEqual(['later work']);
+    });
+
+    it('is saved in a fresh run that names no session, also after a run of the same mode ended in this session', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'sessions/s1/ralph-state.json', { active: false, session_id: 's1', started_at: hoursAgo(1) });
+      writeState(dir, 'ralph-state.json', { active: true, started_at: hoursAgo(0) });
+      expect(await savedIn(dir)).toEqual(['later work']);
+    });
+
+    it('is not saved after the run ended when an old copy in the shared state file still names this session', async () => {
+      const dir = dirtyRepo();
+      writeState(dir, 'sessions/s1/ralph-state.json', { active: false, session_id: 's1', started_at: hoursAgo(1) });
+      writeState(dir, 'ralph-state.json', { active: true, session_id: 's1', started_at: hoursAgo(1) });
+      expect(await savedIn(dir)).toEqual([]);
+    });
+
+    it('is saved without a run with OMC_PRESERVE_DIRTY=require, unless OMC_AUTO_CHECKPOINT=0', async () => {
+      expect(await savedIn(dirtyRepo(), { env: { OMC_PRESERVE_DIRTY: 'require' } })).toEqual(['later work']);
+      expect(await savedIn(dirtyRepo(), { env: { OMC_PRESERVE_DIRTY: 'require', OMC_AUTO_CHECKPOINT: '0' } })).toEqual([]);
+    });
+
     it('is not saved without a run', async () => {
       expect(await savedIn(dirtyRepo())).toEqual([]);
     });
