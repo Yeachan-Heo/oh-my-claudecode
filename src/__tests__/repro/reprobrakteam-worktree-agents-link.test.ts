@@ -2,6 +2,7 @@
 // to <worktree>/AGENTS.md. When AGENTS.md is a link to CLAUDE.md, that write changes the user's
 // CLAUDE.md. Expected correct behavior: CLAUDE.md keeps its content whatever the overlay path does.
 import { afterEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -21,6 +22,8 @@ describe('reprobrakteam D06085: worktree root AGENTS.md overlay', () => {
     roots.push(root);
     const repoRoot = join(root, 'repo');
     mkdirSync(repoRoot, { recursive: true });
+    // A git repository gives the fixture its own .omc root instead of the one shared by every non-git directory under HOME.
+    execFileSync('git', ['init', '-q'], { cwd: repoRoot, stdio: 'ignore' });
     const worktreePath = join(teamOmcRoot(repoRoot), 'worktrees', 'worker-1');
     mkdirSync(worktreePath, { recursive: true });
     const claudePath = join(worktreePath, 'CLAUDE.md');
