@@ -1882,7 +1882,7 @@ The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when 
 
 #### Alternative database: IP2Location LITE DB11
 
-The IP2Location LITE DB11 database is a city-level MMDB file that covers IPv4 and IPv6 and uses the same field names as other MaxMind-format city databases. It is published as a ZIP archive, and `ip_lookup` reads plain or gzip MMDB files but not ZIP archives, so download and extract it first, then point `OMC_GEOIP_DB` at the extracted file:
+The IP2Location LITE DB11 database is a city-level MMDB file that covers IPv4 and IPv6 and uses the same field names as other MaxMind-format city databases. It is published as a ZIP archive, and `OMC_GEOIP_DB` must name an uncompressed MMDB file, so download and extract it first, then point `OMC_GEOIP_DB` at the extracted file:
 
 ```bash
 curl -LO https://download.ip2location.com/lite/ip2location/db11/IP2LOCATION-LITE-DB11.MMDB.ZIP
