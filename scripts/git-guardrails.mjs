@@ -1274,8 +1274,8 @@ const DEFAULT_READ_NAMES = new Map([
 const DECLARE_BUILTINS = new Set(['declare', 'typeset', 'local']);
 // A name with the subscript that may follow it: p[0] writes p.
 const NAMED_WORD = /^([A-Za-z_]\w*)(?:\[[\s\S]*)?$/;
-// A read option word: a dash and letters, as read -rp or read -aarr.
-const READ_OPTION_WORD = /^-[A-Za-z]+$/;
+// A read option word: a dash and word characters (letters, digits, underscore), as read -rp, read -ap2 or read -n1.
+const READ_OPTION_WORD = /^-\w+$/;
 // The options of read that take a value in the next word (read -p PROMPT) or glued to them (read -pPROMPT): -d, -i, -n, -N, -p, -t, -u.
 const READ_VALUE_LETTERS = 'dinNptu';
 // The commands whose arguments are words to print: a read or for among them writes nothing.
