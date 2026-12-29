@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, useMergeFixture } from './helpers/merge-fixture.js';
 import { atomicWriteJson } from '../fs-utils.js';
@@ -413,6 +414,75 @@ describe('auto-merge reset after a receiver publication', () => {
     await restarted.registerWorker(receiver.name, base);
     await restarted.registerWorker(fixture.workers[0].name);
     for (let poll = 0; poll < 3; poll += 1) await restarted.pollOnce();
+
+    assertReplacementPublished(after, leader2, receiverSha);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+  });
+
+  /** Runs `action` while every Git command that starts with these arguments fails like an unreadable repository. */
+  async function withFailingGit(prefix: string, action: () => Promise<void>): Promise<void> {
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+    const shimDir = join(config.repoRoot, '..', 'failing-git');
+    const failed = join(shimDir, 'failed');
+    mkdirSync(shimDir);
+    writeFileSync(join(shimDir, 'git'), [
+      '#!/bin/sh',
+      `case "$*" in ${prefix.replace(/ /g, '\\ ')}*) : > '${failed}'; echo 'simulated read failure' >&2; exit 128;; esac`,
+      `exec '${realGit}' "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const originalPath = process.env.PATH ?? '';
+    vi.stubEnv('PATH', `${shimDir}:${originalPath}`);
+    try {
+      await action();
+    } finally {
+      vi.stubEnv('PATH', originalPath);
+    }
+    expect(existsSync(failed)).toBe(true);
+  }
+
+  it.skipIf(process.platform === 'win32').each([
+    'no command', 'merge-base --is-ancestor', 'rev-parse refs/heads/',
+  ])('publishes newer sender work after a restart with a pending publication when registration cannot run: %s', async (failing) => {
+    const [sender, receiver] = fixture.workers;
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(sender.name);
+    await handle.registerWorker(receiver.name);
+    await fixture.commitFile(receiver.name, 'receiver.txt', 'receiver work\n');
+    const hook = installGitHook('pre-rebase', [
+      `[ "$(git rev-parse --show-toplevel)" = ${JSON.stringify(realpathSync(receiver.worktreePath))} ] && exit 1`,
+    ].join('\n'));
+    const published = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    await handle.pollOnce();
+    expect(ancestryStatus(published)).toBe(0);
+    await drain(handle);
+    const newer = await fixture.commitFile(sender.name, 'newer.txt', 'newer sender work\n');
+
+    const restarted = await start();
+    const register = () => restarted.registerWorker(sender.name, base);
+    await (failing === 'no command' ? register() : withFailingGit(failing, register));
+    await restarted.registerWorker(receiver.name);
+    rmSync(hook, { force: true });
+    for (let poll = 0; poll < 5; poll += 1) await restarted.pollOnce();
+
+    expect(ancestryStatus(newer)).toBe(0);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+  });
+
+  it.skipIf(process.platform === 'win32')('retries replacement work after a transient withdrawal read failure during registration', async () => {
+    const { handle, receiver, receiverSha, leader, base } = await withdrawReceiverPublication();
+    await drain(handle);
+    git(receiver.worktreePath, 'reset', '--hard', leader);
+    const leader2 = advanceLeader('leader-2.txt', 'leader advanced\n');
+    const after = await fixture.commitFile(receiver.name, 'after-replacement.txt', 'replacement work\n');
+
+    const restarted = await start();
+    await withFailingGit(`merge-base -- ${after} ${leader2}`, async () => {
+      await restarted.registerWorker(receiver.name, base);
+      await restarted.registerWorker(fixture.workers[0].name);
+    });
+    for (let poll = 0; poll < 5; poll += 1) await restarted.pollOnce();
 
     assertReplacementPublished(after, leader2, receiverSha);
     expect(await drain(restarted)).toEqual({ unmerged: [] });

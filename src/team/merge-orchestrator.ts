@@ -2149,7 +2149,8 @@ export async function startMergeOrchestrator(
       return { status: 'moved' };
     }
     if (isHookPaused(entry.workerWorktreePath)) return { status: 'rebase-in-progress' };
-    if (withdrawalDisposition(entry, { workerSha: liveWorkerSha, leaderSha: tips.leaderSha }) === 'blocked') {
+    const withdrawal = withdrawalDisposition(entry, { workerSha: liveWorkerSha, leaderSha: tips.leaderSha });
+    if (withdrawal === 'blocked' || withdrawal === 'unreadable') {
       return { status: 'moved' };
     }
     return undefined;
@@ -2198,11 +2199,12 @@ export async function startMergeOrchestrator(
   // with a common base of worker and leader that is not older than the withdrawal.
   // A withdrawn tip that the leader later accepted ends the fence without claiming the leader tip as
   // the worker's base; the caller adopts the withdrawn tip when both branches still contain it.
-  // A pruned withdrawn object can no longer be in the worker history; a real Git failure still blocks.
+  // A pruned withdrawn object can no longer be in the worker history; an unreadable Git answer
+  // stays blocking but is retried by normal polling instead of looking like definitive ineligibility.
   function withdrawalDisposition(
     entry: WorkerEntry,
     tips: WorkerTips,
-  ): 'none' | 'blocked' | { accepted: string } | { recovered: string } {
+  ): 'none' | 'blocked' | 'unreadable' | { accepted: string } | { recovered: string } {
     const withdrawn = withdrawnTips.get(entry.workerName);
     if (!withdrawn) return 'none';
     try {
@@ -2212,13 +2214,13 @@ export async function startMergeOrchestrator(
         return { accepted: withdrawn.tip };
       }
     } catch {
-      if (!isMissingObject(withdrawn.tip)) return 'blocked';
+      if (!isMissingObject(withdrawn.tip)) return 'unreadable';
     }
     let commonBase: string;
     try {
       commonBase = gitOutput(config.repoRoot, 'merge-base', '--', tips.workerSha, tips.leaderSha);
-    } catch {
-      return 'blocked';
+    } catch (err) {
+      return (err as { status?: number }).status === 1 ? 'blocked' : 'unreadable';
     }
     if (!commonBase) return 'blocked';
     try {
@@ -2226,7 +2228,7 @@ export async function startMergeOrchestrator(
       if (commonBase !== tips.leaderSha
         && (!withdrawn.base || !isAncestor(withdrawn.base, commonBase))) return 'blocked';
     } catch {
-      return 'blocked';
+      return 'unreadable';
     }
     let withdrawnGone = true;
     try {
@@ -2238,11 +2240,11 @@ export async function startMergeOrchestrator(
             break;
           }
         } catch {
-          return 'blocked';
+          return 'unreadable';
         }
       }
     } catch (err) {
-      if ((err as { status?: number }).status !== 1 && !isMissingObject(withdrawn.tip)) return 'blocked';
+      if ((err as { status?: number }).status !== 1 && !isMissingObject(withdrawn.tip)) return 'unreadable';
     }
     if (!withdrawnGone) return 'blocked';
     withdrawnTips.delete(entry.workerName);
@@ -2303,9 +2305,10 @@ export async function startMergeOrchestrator(
     entry: WorkerEntry,
     tips: WorkerTips,
     freshWorktreeBaseSha?: string,
-  ): 'integrated' | 'inherited' | 'eligible' | 'unknown' {
+  ): 'integrated' | 'inherited' | 'eligible' | 'unknown' | 'unreadable' {
     const pending = pendingPublicationStatus(entry);
-    if (pending === 'withdrawn' || pending === 'unreadable') return 'unknown';
+    if (pending === 'withdrawn') return 'unknown';
+    if (pending === 'unreadable') return 'unreadable';
     const { workerSha, leaderSha } = tips;
     if (isAncestor(workerSha, leaderSha)) {
       if (withdrawnTips.delete(entry.workerName)) persistState();
@@ -2316,6 +2319,7 @@ export async function startMergeOrchestrator(
     }
     const withdrawal = withdrawalDisposition(entry, tips);
     if (withdrawal === 'blocked') return 'unknown';
+    if (withdrawal === 'unreadable') return 'unreadable';
     if (withdrawal !== 'none' && 'recovered' in withdrawal) {
       setWorkerBase(entry, withdrawal.recovered);
       return 'eligible';
@@ -2813,6 +2817,7 @@ export async function startMergeOrchestrator(
         }
 
         const status = workerStatus(entry, tips);
+        if (status === 'unreadable' && !draining) return 'worker-base-unknown';
         if (status === 'integrated' || status === 'inherited' || (status === 'unknown' && !draining)) {
           entry.lastCheckedLeaderSha = tips.leaderSha;
           return status === 'unknown' ? 'worker-base-unknown' : undefined;
@@ -2857,7 +2862,7 @@ export async function startMergeOrchestrator(
           await reportMergeConflict(entry, conflicts, mergeBaseSha || 'unknown');
           return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
         }
-        if (status === 'unknown') return 'worker-base-unknown';
+        if (status === 'unknown' || status === 'unreadable') return 'worker-base-unknown';
 
         fetchLeaderOnce(mergerPath, cycle, true);
         if (rebaseStateDir(wtPath)) return 'rebase-in-progress';
@@ -3093,7 +3098,8 @@ export async function startMergeOrchestrator(
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
         const pendingState = pendingPublicationStatus(entry);
-        if (pendingState === 'unreadable') entry.baseSha = undefined;
+        // Nothing merges while the publication is unreadable, and a withdrawal clears the base, so keep it for the retry.
+        if (pendingState === 'unreadable') entry.baseSha ??= freshWorktreeBaseSha;
         const allowsSavedBase = pendingState === 'none' || pendingState === 'confirmed';
         const acceptedKnownBase = allowsSavedBase ? workerBaseShas.get(workerName) : undefined;
         let rememberedBase = acceptedKnownBase;
@@ -3131,11 +3137,12 @@ export async function startMergeOrchestrator(
             { workerSha: entry.lastObservedSha, leaderSha },
             startupBase,
           );
-          // Leave any eligible work observed during registration for the first poll.
-          if (status !== 'eligible') entry.lastCheckedLeaderSha = leaderSha;
+          // Leave eligible or unreadable work for the first poll so transient Git failures are retried.
+          if (status !== 'eligible' && status !== 'unreadable') entry.lastCheckedLeaderSha = leaderSha;
         }
       } catch {
-        // A live tip can be reconciled on a later poll or drain when Git is readable.
+        // A live tip can be reconciled on a later poll or drain when Git is readable, which verifies this base first.
+        if (!withdrawnTips.has(workerName)) entry.baseSha ??= freshWorktreeBaseSha;
       }
       workers.set(workerName, entry);
       persistState();
