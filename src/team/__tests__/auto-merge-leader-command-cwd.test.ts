@@ -258,6 +258,9 @@ describe('auto-merge leader command working directory', () => {
     ["LABEL=1 printf '%s\\n'", true],
     ["env LABEL=1 printf '%s\\n'", true],
     ['command echo', true],
+    ["/usr/bin/printf '%s\\n'", true],
+    ["/usr/bin/env -i -u HOME LABEL=1 printf '%s\\n'", true],
+    ['basename', true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -272,6 +275,8 @@ describe('auto-merge leader command working directory', () => {
     ['a path read by redirection after printf', "cat; printf '%s\\n' private < .git/extra"],
     ['a log the filter creates', "tee -a .git/filter.log && echo private"],
     ['a path another program opens after an assignment', 'cat; LABEL=1 cat .git/extra'],
+    ['a path another program opens after env options', 'cat; env -u LABEL cat .git/extra'],
+    ['a path a program named like a text command opens', 'cat; .git/tools/printf .git/extra'],
     ['a path inside a shell command string', "sh -c 'cat; cat .git/extra'"],
     ['a path inside a command string after more shell options', "env sh -c -e -- \"cat; cat .git/extra\""],
     ['a path inside nested command strings', "sh -ec 'cat; sh -c \"cat .git/extra; :\"'"],
@@ -279,6 +284,8 @@ describe('auto-merge leader command working directory', () => {
   ])('runs a filter with %s from the leader checkout', async (_name, smudge) => {
     const { repoRoot, leaderBranch } = config;
     writeFileSync(join(repoRoot, '.git', 'extra'), 'private\n');
+    mkdirSync(join(repoRoot, '.git', 'tools'));
+    writeFileSync(join(repoRoot, '.git', 'tools', 'printf'), '#!/bin/sh\ncat "$1"\n', { mode: 0o755 });
     writeFileSync(join(repoRoot, '.gitattributes'), '*.txt filter=opened\n');
     writeFileSync(join(repoRoot, 'data.txt'), 'base\n');
     git(repoRoot, 'add', '.gitattributes', 'data.txt');

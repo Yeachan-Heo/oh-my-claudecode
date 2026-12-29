@@ -230,7 +230,10 @@ describe('auto-merge pending checkout confirmation', () => {
     if (unreadable) await withFailingGit(repoRoot, `merge-base --is-ancestor -- ${receiverSha} ${newer}`, () => handle.pollOnce());
     else await handle.pollOnce();
     expect(fixture.getBranchSha(receiver.branch)).toBe(newer);
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict', worker: receiver.name }));
+    // Newer work waits for a readable confirmation, so its conflict is reported only without the failed read.
+    const conflict = expect.objectContaining({ type: 'merge_conflict', worker: receiver.name });
+    if (unreadable) expect(events()).not.toContainEqual(conflict);
+    else expect(events()).toContainEqual(conflict);
 
     // Restoring the leader reset and cleaning the receiver must not replay the retired publication.
     git(repoRoot, 'reset', '--hard', base);
@@ -240,5 +243,28 @@ describe('auto-merge pending checkout confirmation', () => {
     expect(fixture.getBranchSha(leaderBranch)).toBe(base);
     expect(ancestryStatus(receiverSha)).toBe(1);
     expect(existsSync(join(repoRoot, 'receiver.txt'))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32').each([
+    ['at once', false],
+    ['after an unreadable confirmation', true],
+  ])('publishes work committed while the confirmation was pending: %s', async (_name, unreadable) => {
+    const { repoRoot, leaderBranch } = config;
+    const [sender] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(sender.name, fixture.getBranchSha(leaderBranch));
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    const published = await fixture.commitFile(sender.name, 'sender.txt', 'sender work\n');
+    await handle.pollOnce();
+    expect(git(repoRoot, 'branch', '--show-current')).toBe('parked');
+    rmSync(hook, { force: true });
+
+    const newer = await fixture.commitFile(sender.name, 'newer.txt', 'newer sender work\n');
+    git(repoRoot, 'checkout', leaderBranch);
+    if (unreadable) await withFailingGit(repoRoot, `merge-base --is-ancestor -- ${published} ${newer}`, () => handle.pollOnce());
+    for (let poll = 0; poll < 5; poll += 1) await handle.pollOnce();
+
+    expect(ancestryStatus(newer)).toBe(0);
+    expect(readFileSync(join(repoRoot, 'newer.txt'), 'utf-8')).toBe('newer sender work\n');
   });
 });

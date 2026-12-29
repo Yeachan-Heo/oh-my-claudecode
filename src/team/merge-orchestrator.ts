@@ -517,8 +517,19 @@ const TEST_FILE_OPERATORS = new Set([
 
 // Words that can stand before the program of a simple command.
 const SHELL_PREFIX_WORDS = new Set([
-  '!', '{', 'if', 'then', 'elif', 'else', 'while', 'until', 'do', 'command', 'builtin', 'exec', 'env',
+  '!', '{', 'if', 'then', 'elif', 'else', 'while', 'until', 'do',
 ]);
+/** Commands that run the command after them, with their options that take no argument and those that take the next word. */
+const COMMAND_RUNNERS: Record<string, { flags: RegExp; withArgument?: string }> = {
+  command: { flags: /^(?:-p|--)$/ },
+  builtin: { flags: /^--$/ },
+  exec: { flags: /^(?:-[cl]+|--)$/, withArgument: '-a' },
+  env: { flags: /^(?:-|-i|--|--ignore-environment|-u.+|--unset=.*)$/, withArgument: '-u' },
+};
+/** Commands that use their operands only as text. */
+const TEXT_COMMANDS = new Set(['printf', 'echo', 'expr', 'basename', 'dirname', ':', 'true', 'false']);
+/** Only system directories: a program of the same name elsewhere may open its operands. */
+const SYSTEM_BIN_PREFIX = /^\/(?:usr\/(?:local\/)?)?bin\/(?=[^/]+$)/;
 const SHELL_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 
 type LeaderPathKind = 'tree-path' | 'leader-path' | 'hooks-path' | 'program-path' | 'signing-key' | 'filter-command' | 'merge-driver' | 'default-key-command';
@@ -574,8 +585,8 @@ function shellQuotePath(value: string): string {
  * Whether a shell command mentions a relative path that exists only in the
  * leader checkout. This is only a yes/no trigger: the command itself is never
  * rewritten. A path that only appears as an operand to a command that treats
- * its operands as strings is data, so it does not count: printf, echo, expr,
- * :, true, false, and test/[ when its simple command has no file test
+ * its operands as strings is data, so it does not count: TEXT_COMMANDS, also
+ * with the path of a system directory or after env, and test/[ when its simple command has no file test
  * operator (-a as unary, -b -c -d -e -f -g -h -k -L -N -O -p -r -s -S -u -w -x
  * -G and the binary -nt -ot -ef). A command with a pipe, a substitution or an
  * output redirection may pass printed text on to something that opens it, so
@@ -587,6 +598,8 @@ function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: 
   let started = false;
   let quote = '';
   let program: string | undefined;
+  let runner: string | undefined;
+  let runnerArgumentNext = false;
   let mentionsPath = false;
   let testFileOperator = false;
   let inputRedirection = false;
@@ -615,8 +628,25 @@ function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: 
   };
   const stringOnlyCommand = (): boolean => {
     if (program === undefined) return false;
-    if (program === 'printf' || program === 'echo' || program === 'expr' || program === ':' || program === 'true' || program === 'false') return true;
+    if (TEXT_COMMANDS.has(program)) return true;
     return (program === 'test' || program === '[') && !testFileOperator;
+  };
+  /** The word is the program unless it is a shell keyword, an assignment, or belongs to a command that runs another. */
+  const readProgram = (): void => {
+    if (runnerArgumentNext) {
+      runnerArgumentNext = false;
+      return;
+    }
+    if (SHELL_PREFIX_WORDS.has(word) || SHELL_ASSIGNMENT.test(word)) return;
+    const options = runner === undefined ? undefined : COMMAND_RUNNERS[runner];
+    if (options?.withArgument === word) {
+      runnerArgumentNext = true;
+      return;
+    }
+    if (options?.flags.test(word)) return;
+    const name = word.replace(SYSTEM_BIN_PREFIX, '');
+    if (Object.hasOwn(COMMAND_RUNNERS, name)) runner = name;
+    else program = name;
   };
   const check = (): void => {
     if (!started) return;
@@ -630,7 +660,7 @@ function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: 
       if (leaderPath) opensPath = true;
       inputRedirection = false;
     } else if (program === undefined) {
-      if (!SHELL_PREFIX_WORDS.has(word) && !SHELL_ASSIGNMENT.test(word)) program = word;
+      readProgram();
     } else if ((program === 'test' || program === '[') && TEST_FILE_OPERATORS.has(word)) {
       testFileOperator = true;
     }
@@ -679,6 +709,8 @@ function commandMentionsLeaderPath(cwd: string, command: string, incomingTree?: 
       } else if (!isGitSpace(char) || char === '\n') {
         if (mentionsFile()) return true;
         program = undefined;
+        runner = undefined;
+        runnerArgumentNext = false;
         mentionsPath = false;
         testFileOperator = false;
         shellOptions = false;
@@ -2736,6 +2768,7 @@ export async function startMergeOrchestrator(
       try {
         const liveWorkerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
         const workerContainsTip = isAncestor(tips.workerSha, liveWorkerSha);
+        // Without a base, commits this process first saw after a restart may have been published and removed before.
         const baseIsOlder = entry.baseSha
           ? isAncestor(entry.baseSha, tips.workerSha)
           : entry.lastObservedSha === tips.workerSha;
@@ -2859,6 +2892,8 @@ export async function startMergeOrchestrator(
           }
           const result = await finishPublication(entry, pending, pending.candidate, undefined, cycle);
           if (workerSha === pending.workerSha || !canProcess(entry)) return result;
+          // The confirmation could not be read. Newer work waits, so the next one still sees the published tip as the last observed.
+          if (result === 'worker-base-unknown' && pendingFanOut.get(entry.workerName) === pending) return result;
           // A blocked receiver must not prevent publication of newer sender work.
           if (gitRevParseHead(config.repoRoot, entry.workerBranch) !== workerSha) return 'worker-base-unknown';
         }
