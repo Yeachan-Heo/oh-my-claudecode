@@ -187,7 +187,7 @@ describe.each([
   });
 
   it('starts a mode from a typed command with CRLF line endings', () => {
-    expect(contextOf(run('run ralph on the parser module\r\nkeep the tests green'))).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(contextOf(run('run ralph on src/parser.ts\r\nkeep the tests green'))).toContain('[MAGIC KEYWORD: RALPH]');
   });
 
   it('keeps the built-in trigger working when custom words are set', () => {
