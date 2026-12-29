@@ -15,7 +15,7 @@
 //   pausedUntil     a snapshot failed, and none is tried before this time
 //   filterNotified  the filter notice was already shown
 
-import { accessSync, constants, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { maskSecrets } from './jev-mask.mjs';
@@ -45,6 +45,8 @@ export const AUTO_CHECKPOINT_FILTER_NOTICE = 'OMC auto checkpoint skipped: this 
 // A failed snapshot can take SNAPSHOT_TIMEOUT_MS, so the calls after it do not each try again.
 const WORK_POINT_PAUSE_MS = 5 * 60 * 1000;
 export const WORK_POINT_FAILED_NOTICE = `OMC could not save your uncommitted work before this program ran, and does not try again for ${WORK_POINT_PAUSE_MS / 60_000} minutes. Work a program destroys until then cannot be restored from a checkpoint. Reason:`;
+// A failed snapshot with little time left in its call: no pause is set, so the next call tries again.
+export const WORK_POINT_FAILED_BRIEF_NOTICE = 'OMC could not save your uncommitted work before this program ran. Work a program destroys in that case cannot be restored from a checkpoint. Reason:';
 // Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
 // A lock older than LOCK_STALE_MS was left by a killed process.
 const LOCK_WAIT_MS = 20_000;
@@ -254,20 +256,31 @@ function programDirectory(tool, input, cwd) {
   return canEnter(directory) ? directory : project;
 }
 
+/** Whether two directories are the same one by real path. A path that cannot be resolved is compared as text. */
+function sameDirectory(a, b) {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return a === b;
+  }
+}
+
 /**
  * The directories a program call saves a work point in: the one the program runs in (programDirectory). For a tool of the OMC server also
- * the repository of `cwd` when it is another one, since the shell may have moved there with a cd. A shell tool runs in `cwd` alone.
+ * the repository of `cwd` when it is another one, since the shell may have moved there with a cd. Roots that name the same directory by
+ * real path (a link to a repository) count as one. A shell tool runs in `cwd` alone.
  */
 function workDirectories(tool, input, cwd) {
   const target = programDirectory(tool, input, cwd);
   if (SHELL_TOOLS.has(tool)) return [target];
   const shell = gitRoot(cwd);
-  return shell !== null && shell !== gitRoot(target) ? [target, cwd] : [target];
+  const root = gitRoot(target);
+  return shell !== null && (root === null || !sameDirectory(shell, root)) ? [target, cwd] : [target];
 }
 
 /**
- * The work point of one directory of a program call. The state of its repository (pausedUntil, filterNotified) is in `states` and is written
- * at once, so a change here never drops the change of another directory. Returns the notice for the user, if any.
+ * The work point of one directory of a program call. A pause (pausedUntil) is written at once, so it never drops the change of another
+ * directory. The notice comes with the state change it needs (filterNotified); saveWork saves that change only for the notice it returns.
  */
 async function workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause }) {
   const repository = gitRoot(directory) ?? directory;
@@ -280,15 +293,16 @@ async function workPointIn(directory, { sessionId, tool, agentId, states, path, 
   try {
     if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
       if (state.filterNotified === true) return undefined;
-      remember({ filterNotified: true });
-      return AUTO_CHECKPOINT_FILTER_NOTICE;
+      return { repository, notice: AUTO_CHECKPOINT_FILTER_NOTICE, change: { filterNotified: true } };
     }
     // The label names the tool and not its command: a command can hold a secret, and `git push --mirror` sends the labels out.
     checkpoint.recordWorkPoint(directory, `work ${sessionId}/${agentLabel(agentId)}: before ${tool}`, { shadowFallback: true, timeoutMs: deadline - Date.now() });
     return undefined;
   } catch (error) {
-    if (mayPause) remember({ pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
-    return `${WORK_POINT_FAILED_NOTICE} ${String(error?.message ?? error).split('\n')[0].slice(0, 300)}`;
+    const reason = String(error?.message ?? error).split('\n')[0].slice(0, 300);
+    if (!mayPause) return { repository, notice: `${WORK_POINT_FAILED_BRIEF_NOTICE} ${reason}` };
+    remember({ pausedUntil: Date.now() + WORK_POINT_PAUSE_MS });
+    return { repository, notice: `${WORK_POINT_FAILED_NOTICE} ${reason}` };
   }
 }
 
@@ -316,18 +330,22 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
     const states = readState(path) ?? {};
     const checkpoint = await loadCheckpoints();
     const deadline = Date.now() + timeoutMs;
-    let notice;
+    let told;
     for (const [index, directory] of directories.entries()) {
       const left = deadline - Date.now();
-      // The first directory may have taken the whole time limit. Then the second gets no attempt, and a failure with little time left
-      // is not its own: the first one already told the user, and the second sets no pause.
+      // The first directory may have taken the whole time limit. Then the second gets no attempt. A failure of the second with little time
+      // left sets no pause and gets the short notice.
       if (index > 0 && left <= 0) break;
       const mayPause = index === 0 || left > timeoutMs / 2;
-      // Every directory gets its point; the user hears only the first notice of the call.
+      // Every directory gets its point. The user hears only the first notice of the call, so only that notice's state change is saved.
       const found = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause });
-      notice ??= found;
+      told ??= found;
     }
-    return notice;
+    if (told?.change) {
+      states[told.repository] = { ...states[told.repository], ...told.change };
+      writeState(path, states);
+    }
+    return told?.notice;
   });
 }
 

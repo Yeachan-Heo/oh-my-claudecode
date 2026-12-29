@@ -263,7 +263,7 @@ function withProjectNote(surface: FeatureEntry['surface'], resolved: Resolved): 
   return { ...resolved, note: resolved.note === undefined ? PROJECT_NOTE : `${resolved.note} ${PROJECT_NOTE}` };
 }
 
-const PROJECT_PROBLEM_NOTE = 'A project settings file cannot be read, so its values are not seen.';
+const PROJECT_PROBLEM_NOTE = 'Project settings cannot be read, so the values there are not seen.';
 
 /** A session switch says so when a project file cannot be read: the file may hold the value that the switch shows. */
 function withProjectProblemNote(layers: Layers, resolved: Resolved): Resolved {
@@ -675,6 +675,8 @@ function isSetOf(sw: Switch, ctx: Ctx): boolean {
 function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[], layers: Layers): SwitchView {
   const view: SwitchView = { ...resolved, modes: modesOf(sw), whenUnset, effects, canReset: sw.kind !== 'command' };
   if (resolved.state === 'custom' || !storedCustom(sw, view, layers)) return view;
+  // A list in settings.json that is not text is never replaced from here: howTo says so, and the screen names it instead of asking.
+  if (sw.kind === 'list') return { ...view, storedCustom: true, howTo: 'Fix it by hand in settings.json.' };
   return { ...view, storedCustom: true };
 }
 

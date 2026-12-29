@@ -561,7 +561,13 @@ function proposals(state: ScreenState, control: Control, declined: readonly stri
         .map((text) => namedFeatures(state.model, text))
         .filter((named) => named.every((other) => stateAfterSave(state, other) !== 'on'));
   const open = needs.map((named) =>
-    named.filter((other) => other.canToggle && other.state !== 'custom' && !declined.includes(targetKey({ feature: other.id }))),
+    named.filter(
+      (other) =>
+        other.canToggle &&
+        other.state !== 'custom' &&
+        heldByHand(other) === undefined &&
+        !declined.includes(targetKey({ feature: other.id })),
+    ),
   );
   return open.find((named) => named.length > 0) ?? [];
 }
@@ -589,6 +595,11 @@ function propose(state: ScreenState, queue: Control[], declined: string[]): Scre
 // A value held in settings.json that the panel does not know is replaced too, even when another layer (the shell) shows a known state.
 function holdsUnknown(control: Control): boolean {
   return control.view.state === 'custom' || control.view.storedCustom === true;
+}
+
+// A stored list that is not text is replaced by hand only: the text says how, and the screen asks nothing.
+function heldByHand(view: SwitchView): string | undefined {
+  return view.storedCustom === true ? view.howTo : undefined;
 }
 
 /** Notes a change. A value the panel does not know is replaced only after its own confirmation. `queue` goes on once the change is noted. */
@@ -653,6 +664,8 @@ const READ_ONLY = 'Read only: nothing can be changed. Fix it, then run omc featu
 /** Why a switch cannot be changed here, or undefined when it can. */
 function blockedReason(state: ScreenState, control: Control): string | undefined {
   if (state.model.problem !== undefined) return READ_ONLY;
+  const held = heldByHand(control.view);
+  if (held !== undefined) return held;
   if (control.view.canToggle) return undefined;
   if (control.view.howTo === undefined) return control.view.note ?? 'This one cannot be switched from here.';
   return state.view.name === 'details' ? 'Set this one by hand; "By hand" says how.' : 'Set this one by hand; Enter shows how.';

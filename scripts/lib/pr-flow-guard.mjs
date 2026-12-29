@@ -185,7 +185,7 @@ function ansiText(text) {
   const escaped = text.replace(/\\([\s\S])/g, (escape, c) => (c === 'n' ? '\n' : c === 't' ? '\t' : escape));
   let value = '';
   // An escape (a backslash with its hex, octal or one-character form), a run of characters without a backslash, or a lone backslash.
-  for (const piece of escaped.match(/\\(?:x[0-9a-fA-F]{1,2}|[0-7]{1,3}|[\s\S])|[^\\]+|\\/g) ?? []) {
+  for (const piece of escaped.match(/\\(?:x[0-9a-fA-F]{1,2}|[0-7]{1,3}|[^\n\t])|[^\\]+|\\/g) ?? []) {
     if (!piece.startsWith('\\')) {
       value += piece;
       continue;

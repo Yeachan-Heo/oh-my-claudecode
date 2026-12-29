@@ -290,6 +290,20 @@ describe('own agent definitions in linked subdirectories of .claude/agents', () 
     expect(modelOf()).toBe('fable');
   });
 
+  it.skipIf(process.platform === 'win32')('a FIFO named <name>.md directly in the agents directory is skipped without blocking, and the alias applies', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    execFileSync('mkfifo', [join(agentsDir(), 'executor.md')]);
+    expect(modelOf()).toBe('fable');
+  });
+
+  it.skipIf(process.platform === 'win32')('a symlink to a FIFO named <name>.md directly in the agents directory is skipped without blocking, and the alias applies', () => {
+    mkdirSync(agentsDir(), { recursive: true });
+    const fifo = join(tmp.dir, 'fifo-target.md');
+    execFileSync('mkfifo', [fifo]);
+    symlinkSync(fifo, join(agentsDir(), 'executor.md'), 'file');
+    expect(modelOf()).toBe('fable');
+  });
+
   it('a link back to an agents directory already searched ends the search: the alias applies when nothing declares the name', () => {
     mkdirSync(agentsDir(), { recursive: true });
     symlinkSync(agentsDir(), join(agentsDir(), 'self'), linkType);

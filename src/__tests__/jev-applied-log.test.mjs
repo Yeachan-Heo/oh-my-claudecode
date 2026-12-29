@@ -568,6 +568,21 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     ]);
   }, 90_000);
 
+  it('model-routing: an agent file in a subdirectory of the project agents whose frontmatter name is another agent does not give the baseline effort, the session effort does', async () => {
+    const context = makeContext();
+    const agents = join(context.cwd, '.claude', 'agents', 'docs');
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, 'nested-agent.md'), '---\nname: other-agent\nmodel: sonnet\neffort: high\n---\nReview the change.\n');
+    const env = { CLAUDE_CODE_EFFORT_LEVEL: 'low' };
+    // The file is named nested-agent.md but declares other-agent, so it is not the definition of nested-agent: the baseline is the session's low.
+    stubAnswers = { effort: { type: 'score', score: 2 } };
+    const output = await runHook(context, 'pre-tool-enforcer.mjs', TASK_CALL(context.cwd, { subagent_type: 'nested-agent' }), 'model-routing', env);
+    expect(output.hookSpecificOutput.updatedInput).toMatchObject({ effort: 'high' });
+    expect(readLog(context, 'applied.jsonl')).toEqual([
+      expect.objectContaining({ applied: { subagent_type: 'nested-agent', effort: { from: 'low', to: 'high', score: 2, confidence: null } } }),
+    ]);
+  }, 90_000);
+
   it.each(['project', 'user'])('model-routing: %s agent effort overrides the session effort in the applied baseline', async (scope) => {
     const context = makeContext();
     const agents = join(scope === 'project' ? context.cwd : context.home, '.claude', 'agents');

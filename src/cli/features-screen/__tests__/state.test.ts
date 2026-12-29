@@ -343,6 +343,14 @@ describe('features screen: details', () => {
 // Shows a known state from the shell while settings.json holds a value the panel does not know.
 const STORED = feature('stored', 'Stored unknown value', { state: 'off', source: 'shell', storedCustom: true });
 const SHELL_KNOWN = feature('shellknown', 'Shell known value', { state: 'off', source: 'shell' });
+// A list that settings.json holds as not text: the shell shows a known state, and only a hand edit can replace the stored value.
+const LIST_STORED = feature('list-stored', 'Stored list value', {
+  state: 'off',
+  source: 'shell',
+  storedCustom: true,
+  howTo: 'Fix it by hand in settings.json.',
+});
+const NEEDS_LIST = feature('needs-list', 'Needs the stored list', { group: 'messages', missing: ['Turn on list-stored first.'] });
 const NEEDS_STORED = feature('needs-stored', 'Needs the stored value', { group: 'messages', missing: ['Turn on stored first.'] });
 const NEEDS_SHELL = feature('needs-shell', 'Needs the shell value', { group: 'messages', missing: ['Turn on shellknown first.'] });
 const NEEDS_THREE = feature('needs-three', 'Needs three features', {
@@ -391,6 +399,19 @@ describe('features screen: collecting changes', () => {
   it('keeps the agreed replacement waiting when it picks the state the shell shows', () => {
     const driver = new Driver(withFeatures(STORED)).find('stored').press('enter', 'enter', 'enter', 'down', 'enter');
     expect(driver.state.pending.get('feature:stored')).toMatchObject({ to: 'off', force: true });
+  });
+
+  it('says how to fix a list that settings.json holds as not text, and asks nothing', () => {
+    const driver = new Driver(withFeatures(LIST_STORED)).find('list-stored').press(' ');
+    expect(driver.text()).toContain('Fix it by hand in settings.json.');
+    expect(driver.text()).not.toContain('Replace the value of');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('does not offer to turn on a list that is fixed by hand', () => {
+    const driver = new Driver(withFeatures(LIST_STORED, NEEDS_LIST)).find('needs-list').press(' ');
+    expect(driver.text()).not.toContain('Also turn on');
+    expect([...driver.state.pending.keys()]).toEqual(['feature:needs-list']);
   });
 
   it('asks nothing when the value settings.json holds is known to the panel', () => {

@@ -161,6 +161,16 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard(command, PR_FLOW_WORKER)).toBe(0);
   });
 
+  it("reads a backslash before a real newline in $'...' as text, as bash does", () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard("bash -c $'echo a \\\nb'", PR_FLOW_WORKER)).toBe(0);
+  });
+
+  it.each(["bash -c $'echo a \\\nb'\ngit push origin main", "bash -c $'echo a \\\nb'; git push origin main"])('still blocks a push after %j', (command) => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard(command, PR_FLOW_WORKER)).toBe(2);
+  });
+
   it('keeps gh pr create and the worker push working', () => {
     setBranch(WORKER_BRANCH);
     expect(runGuard('gh pr create --fill --base main', PR_FLOW_WORKER)).toBe(0);

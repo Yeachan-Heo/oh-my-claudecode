@@ -50,16 +50,21 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** True when the pid no longer runs: gone, or a zombie on Linux (it has ended but nothing reaped it yet). */
+/**
+ * True when the pid no longer runs: gone, or on Linux a dead (X) process or a zombie (Z) with no other thread left.
+ * A zombie whose leader thread ended while another thread still runs (num_threads above 1) is still running.
+ */
 function hasEnded(pid: number): boolean {
   if (!isProcessAlive(pid)) return true;
   if (process.platform !== 'linux') return false;
   try {
-    // The command name may contain ') '; the state field follows the closing ')' at the last such delimiter.
+    // The command name may contain ') '; the fields follow the closing ')' at the last such delimiter.
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const close = stat.lastIndexOf(')');
-    const state = close === -1 ? '' : stat.slice(close + 1).trimStart().charAt(0);
-    return state === 'Z' || state === 'X';
+    const fields = close === -1 ? [] : stat.slice(close + 1).trimStart().split(' ');
+    // num_threads is stat field 20: index 17 here, since the state is index 0.
+    if (fields[0] === 'X') return true;
+    return fields[0] === 'Z' && !(Number(fields[17]) > 1);
   } catch {
     return true;
   }
@@ -93,7 +98,7 @@ async function stopRecord(text: string): Promise<StopResult> {
   if (record.state !== 'orphan') {
     return refusal(text, `the record is ${record.state}; only an orphan record is stopped`);
   }
-  // A leader that has ended but is not reaped (a zombie) is not signalled again: the record is dropped instead.
+  // A leader that has ended with no thread left (a zombie) is not signalled again: the record is dropped instead.
   if (hasEnded(pid)) {
     if (record.group && groupAlive(pid)) return refusal(text, GROUP_MEMBERS_KEPT);
     unregisterOwned({ id: record.id, pid, group: record.group });

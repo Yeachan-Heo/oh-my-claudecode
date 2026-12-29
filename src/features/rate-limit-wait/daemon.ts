@@ -266,7 +266,13 @@ function writePidFile(pid: number, config: Required<DaemonConfig>): void {
   ensureStateDir(config);
   writeSecureFile(config.pidFilePath, String(pid));
   const startIdentity = getProcessStartIdentitySync(pid);
-  if (startIdentity !== null) atomicWriteFileSync(config.pidFilePath, `${pid}\n${startIdentity}`);
+  if (startIdentity === null) return;
+  try {
+    atomicWriteFileSync(config.pidFilePath, `${pid}\n${startIdentity}`);
+  } catch (error) {
+    // The file keeps the PID alone, which is a valid record; the daemon still starts.
+    log(`Could not record the start identity of PID ${pid}: ${error instanceof Error ? error.message : String(error)}`, config);
+  }
 }
 
 /**

@@ -491,7 +491,7 @@ describe('a project settings file that cannot be read', () => {
     expect(view).toMatchObject({
       state: 'on',
       source: 'settings',
-      note: expect.stringContaining('A project settings file cannot be read'),
+      note: expect.stringContaining('Project settings cannot be read, so the values there are not seen.'),
     });
     const [result] = await applyChangesWith(deps, [
       { target: { feature: 'panel-switch' }, to: 'off', expected: view?.revision ?? '' },
