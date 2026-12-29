@@ -943,6 +943,7 @@ type TranscriptMessageOrigin = {
 
 type TranscriptApprovalEntry = {
   type?: string;
+  uuid?: string;
   timestamp?: string;
   message?: {
     content?: TranscriptContentBlock[] | string;
@@ -991,6 +992,10 @@ const BACKGROUND_BASH_TASK_ID = /(?:Command running in background with ID: |move
 const BACKGROUND_BASH_OUTPUT_PATH = /Output is being written to: (.+?)(?:\. You will be notified|$)/m;
 const TASK_NOTIFICATION_ID = /<task-id>([^<\n]+)<\/task-id>/;
 const TASK_NOTIFICATION_STATUS = /<status>([^<\n]+)<\/status>/;
+/** Statuses that end a background run in its task notification. Only a completed run has a reply to read. */
+const TASK_ENDED_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'killed', 'stopped']);
+/** A background run that started longer ago than this counts as dead: a stop no longer waits for it. The window of the running-subagent check in scripts/persistent-mode.mjs. */
+const RUNNING_SUBAGENT_STALE_MS = 30 * 60 * 1000;
 
 /**
  * The task id and the output file of a background Bash run; null when either is missing. The tool result's fields come first,
@@ -1339,7 +1344,6 @@ function readCodexRunReplies(toolResultText: string, artifacts: AskArtifactLocat
 const CODEX_REJECTION_WORDS: ReadonlySet<string> = new Set(['REJECTED', 'REJECT', 'ITERATE']);
 // Approval words. APPROVE is the critic template's word, APPROVED the word the Ralph verification prompt asks for.
 const CODEX_APPROVAL_WORDS: ReadonlySet<string> = new Set(['APPROVE', 'APPROVED']);
-const CODEX_VERDICT_WORDS: ReadonlySet<string> = new Set([...CODEX_REJECTION_WORDS, ...CODEX_APPROVAL_WORDS]);
 // The words the stop gate reads on a VERDICT line, as the message for a reply with another word names them.
 const CODEX_ACCEPTED_WORDS = 'APPROVE, APPROVED, REJECT, REJECTED, ITERATE';
 const CODEX_VERDICT_LABEL = /^VERDICT:/i;
@@ -1365,19 +1369,20 @@ function nextLineWord(lines: string[], index: number): string {
 }
 
 /**
- * Whether a line lists several verdict words with `/` or `|`, as the critic template does (`REJECT / ITERATE / APPROVE`). Such a
- * line is quoted from the prompt and gives no verdict. A leading `VERDICT:` label is not part of the list.
+ * Whether a line lists a rejecting and an approving word with `/` or `|`, as the critic template does (`REJECT / ITERATE / APPROVE`).
+ * Such a line is quoted from the prompt and gives no verdict. A list of rejecting words alone (`REJECT / ITERATE`) is a verdict. A
+ * leading `VERDICT:` label is not part of the list.
  */
 function isVerdictTemplate(text: string): boolean {
   const options = text.replace(/^\s*VERDICT:/i, '').replace(/[[\]]/g, '').split(/\s*[/|]\s*/).map((option) => option.trim().toUpperCase());
-  return options.length > 1 && options.filter((option) => CODEX_VERDICT_WORDS.has(option)).length > 1;
+  return options.some((option) => CODEX_REJECTION_WORDS.has(option)) && options.some((option) => CODEX_APPROVAL_WORDS.has(option));
 }
 
 /**
  * The verdict of a Codex reply. Every `*` and backtick is dropped, and `#`, `>`, `-` and spaces are trimmed from the ends of
  * each line. Each `VERDICT:` line gives a word: the word after the label, with or without brackets (`VERDICT: [APPROVE]`), or
- * for a bare label the first word of the next non-empty line. A line that lists several verdict words with `/` or `|`, as the
- * critic template does, gives none. A reply with both a rejecting and an approving word does not
+ * for a bare label the first word of the next non-empty line. A line that lists a rejecting and an approving word with `/` or `|`,
+ * as the critic template does, gives none. A reply with both a rejecting and an approving word does not
  * approve, and counts as rejected. Otherwise the last word decides: a rejecting word rejects, an approving word approves, and
  * any other word (or an empty line) does neither. Then the reply is still open, and `unrecognized` carries that word, so the
  * stop gate can say so. A reply without a VERDICT line keeps the rule for prose: a line that starts with a rejecting word and
@@ -1419,9 +1424,6 @@ function codexReplyVerdict(text: string): CodexVerdict {
   }
   return { rejected: false, approves: true, feedback: '', unrecognized: null };
 }
-
-/** The line the stop gate gives while a Codex run for the verification request is still in progress. */
-const CODEX_RUN_WAITING_NOTICE = '[CODEX RUN STILL RUNNING] A Codex critic run started for this verification has not completed. The verdict is awaited from that run: do not start another one.';
 
 /** The line the stop gate gives when the newest Codex reply has a VERDICT word it does not read. */
 function unrecognizedVerdictNotice(word: string): string {
@@ -1513,7 +1515,8 @@ function collectReviewerOutputs(
         verificationState?.request_id &&
         typeof text === 'string'
       ) {
-        outputs.push({ text, spawnedAt, key: `handback:${origin.senderTaskId ?? ''}` });
+        // The key names the report: the same report read on several stops is one attempt, and a second report of the same reviewer is another.
+        outputs.push({ text, spawnedAt, key: `handback:${origin.senderTaskId ?? ''}:${entry.uuid ?? entry.timestamp ?? ''}` });
       }
       continue;
     }
@@ -1525,12 +1528,15 @@ function collectReviewerOutputs(
       const taskId = TASK_NOTIFICATION_ID.exec(notice)?.[1]?.trim();
       const status = TASK_NOTIFICATION_STATUS.exec(notice)?.[1]?.trim();
       const run = codexMode && taskId ? backgroundCodexRuns.get(taskId) : undefined;
-      if (taskId && run && status === 'completed') {
+      if (taskId && run && TASK_ENDED_STATUSES.has(status ?? '')) {
+        // Every end closes the run, so a failed or killed one stops holding the stop. Only a completed run has a reply to read.
         backgroundCodexRuns.delete(taskId);
-        const output = readBackgroundOutput(run.outputPath);
-        const replies = output === null ? [] : readCodexRunReplies(output, artifacts, run.spawnedAt);
-        for (const reply of replies) {
-          outputs.push({ text: reply, spawnedAt: run.spawnedAt, key: taskId, codex: true });
+        if (status === 'completed') {
+          const output = readBackgroundOutput(run.outputPath);
+          const replies = output === null ? [] : readCodexRunReplies(output, artifacts, run.spawnedAt);
+          for (const reply of replies) {
+            outputs.push({ text: reply, spawnedAt: run.spawnedAt, key: taskId, codex: true });
+          }
         }
       }
       continue;
@@ -1599,10 +1605,13 @@ function collectReviewerOutputs(
     }
   }
 
-  // The newest background Codex run that has not completed, or null. Its reply is not in the transcript yet.
+  // The newest background Codex run that has not ended and started within RUNNING_SUBAGENT_STALE_MS, or null. Its reply is not in
+  // the transcript yet. An older run that never ended is taken for dead.
+  const now = Date.now();
   let openCodexRunAt: number | null = null;
   for (const run of backgroundCodexRuns.values()) {
-    if (run.spawnedAt !== null && (openCodexRunAt === null || run.spawnedAt > openCodexRunAt)) {
+    if (run.spawnedAt === null || now - run.spawnedAt > RUNNING_SUBAGENT_STALE_MS) continue;
+    if (openCodexRunAt === null || run.spawnedAt > openCodexRunAt) {
       openCodexRunAt = run.spawnedAt;
     }
   }
@@ -2174,17 +2183,14 @@ async function checkRalphLoop(
         : undefined;
 
       // Verification still pending - remind to run the selected reviewer
-      const verificationPrompt = getArchitectVerificationPrompt(verificationState, storyUnderReview);
       if (codexRunWaiting) {
-        // Each stop spent waiting for a run counts as an iteration, so a run that never returns ends at the hard limit.
-        const waited = incrementRalphIteration(workingDir, sessionId);
-        const limit = getHardMaxIterations();
-        if (waited && limit > 0 && waited.iteration >= limit) {
-          return ralphHardLimitStop(workingDir, waited, sessionId, ralphStatePath, limit);
-        }
+        // The verdict comes from a background Codex run that is still going. Its completion notice wakes the session, so this stop
+        // releases without a block. Ralph stays active and its iteration does not move. mode 'ralph' keeps the other modes from
+        // deciding this stop in the bridge.
+        return { shouldBlock: false, message: '', mode: 'ralph' };
       }
-      const notices = [codexVerdictNotice, codexRunWaiting ? CODEX_RUN_WAITING_NOTICE : null]
-        .filter((notice): notice is string => notice !== null);
+      const verificationPrompt = getArchitectVerificationPrompt(verificationState, storyUnderReview);
+      const notices = codexVerdictNotice !== null ? [codexVerdictNotice] : [];
       return {
         shouldBlock: true,
         message: [...notices, verificationPrompt].join('\n\n'),

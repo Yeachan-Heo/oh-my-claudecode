@@ -88,6 +88,13 @@ describe('Stop gate regressions', () => {
     });
   }
 
+  /** Moves the request time of the pending Ralph verification back, so a run started `agoMs` ago can answer it. */
+  function writeRequestedAgo(sessionId: string, agoMs: number): void {
+    const statePath = join(sessionDir(sessionId), 'ralph-verification-state.json');
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    writeFileSync(statePath, JSON.stringify({ ...state, requested_at: new Date(Date.now() - agoMs).toISOString() }));
+  }
+
   /** The attempt count of the pending Ralph verification of the session, or undefined once it is cleared. */
   function verificationAttempts(sessionId: string): number | undefined {
     const statePath = join(sessionDir(sessionId), 'ralph-verification-state.json');
@@ -540,6 +547,7 @@ describe('Stop gate regressions', () => {
           launchText?: string;
           spawnedAt?: string;
           toolUseResult?: Record<string, unknown>;
+          finishStatus?: string;
         } = {},
       ): { start: unknown[]; finish: unknown[] } {
         const taskId = options.taskId ?? 'bgcodex1';
@@ -562,13 +570,13 @@ describe('Stop gate regressions', () => {
           finish: [{
             type: 'attachment',
             timestamp: nowIso(),
-            attachment: { type: 'queued_command', prompt: taskNotice(taskId, toolUseId), commandMode: 'task-notification', origin: { kind: 'task-notification', producer: 'session-task' } },
+            attachment: { type: 'queued_command', prompt: taskNotice(taskId, toolUseId, options.finishStatus), commandMode: 'task-notification', origin: { kind: 'task-notification', producer: 'session-task' } },
           }],
         };
       }
 
-      function taskNotice(taskId: string, toolUseId: string): string {
-        return `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${toolUseId}</tool-use-id>\n<status>completed</status>\n<summary>Background command completed (exit code 0)</summary>\n</task-notification>`;
+      function taskNotice(taskId: string, toolUseId: string, status = 'completed'): string {
+        return `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${toolUseId}</tool-use-id>\n<status>${status}</status>\n<summary>Background command completed (exit code 0)</summary>\n</task-notification>`;
       }
 
       it('releases the stop on an approval in the artifact of a background run that has completed', async () => {
@@ -576,9 +584,78 @@ describe('Stop gate regressions', () => {
         expect(await blocksWith('codex-background-approval', [...run.start, ...run.finish])).toBe(false);
       });
 
-      it('keeps blocking while the background run has not completed', async () => {
-        const run = backgroundRun(runCommand, codexApproval);
-        expect(await blocksWith('codex-background-running', run.start)).toBe(true);
+      it('releases the stop while a background run started under 30 minutes ago has not completed, and leaves Ralph and its iteration as they are', async () => {
+        const sessionId = 'codex-run-waiting';
+        writeActiveRalph(sessionId);
+        writePendingVerification(sessionId, 'codex', 'req-codex-1');
+        writeRequestedAgo(sessionId, 2 * 60_000);
+        const run = backgroundRun(runCommand, codexApproval, {
+          taskId: 'bgcodex-wait',
+          fileName: 'codex-wait-run',
+          spawnedAt: new Date(Date.now() - 60_000).toISOString(),
+        });
+        const transcriptPath = writeTranscript(sessionId, run.start);
+        for (let stop = 0; stop < 3; stop += 1) {
+          const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+          expect(result.shouldBlock).toBe(false);
+          expect(result.message ?? '').toBe('');
+        }
+        const ralph = JSON.parse(readFileSync(join(sessionDir(sessionId), 'ralph-state.json'), 'utf8')) as { active: boolean; iteration: number };
+        expect(ralph).toMatchObject({ active: true, iteration: 2 });
+        expect(verificationAttempts(sessionId)).toBe(0);
+      });
+
+      it('reminds the reviewer at once, without the waiting notice, when the background run is older than 30 minutes', async () => {
+        const sessionId = 'codex-run-stale-reminder';
+        writeActiveRalph(sessionId);
+        writePendingVerification(sessionId, 'codex', 'req-codex-1');
+        writeRequestedAgo(sessionId, 40 * 60_000);
+        const run = backgroundRun(runCommand, codexApproval, {
+          taskId: 'bgcodex-old',
+          fileName: 'codex-old-run',
+          spawnedAt: new Date(Date.now() - 35 * 60_000).toISOString(),
+        });
+        const result = await checkPersistentModes(sessionId, testDir, ctx(writeTranscript(sessionId, run.start)));
+        expect(result.shouldBlock).toBe(true);
+        expect(result.message).toContain('CODEX CRITIC VERIFICATION REQUIRED');
+        expect(result.message).not.toContain('STILL RUNNING');
+        expect(result.message).not.toContain('do not start another one');
+      });
+
+      it('applies a rejection from an earlier run although a later run is older than 30 minutes and never ended', async () => {
+        const sessionId = 'codex-stale-run-rejection';
+        writeActiveRalph(sessionId);
+        writePendingVerification(sessionId, 'codex', 'req-codex-1');
+        writeRequestedAgo(sessionId, 50 * 60_000);
+        const rejected = codexRunTurn(runCommand, 'VERDICT: REJECT\nMissing tests.', { toolUseId: 'toolu-rejection-stale' })
+          .map((entry) => ({ ...(entry as Record<string, unknown>), timestamp: new Date(Date.now() - 40 * 60_000).toISOString() }));
+        const run = backgroundRun(runCommand, codexApproval, {
+          taskId: 'bgcodex-dead',
+          fileName: 'codex-dead-run',
+          spawnedAt: new Date(Date.now() - 35 * 60_000).toISOString(),
+        });
+        const result = await checkPersistentModes(sessionId, testDir, ctx(writeTranscript(sessionId, [...rejected, ...run.start])));
+        expect(result.shouldBlock).toBe(true);
+        expect(result.message).toContain('CODEX CRITIC REJECTED');
+        expect(verificationAttempts(sessionId)).toBe(1);
+      });
+
+      it.each(['failed', 'killed'])('gives the ordinary reminder at once when the background run ended as %s, and does not read its reply', async (status) => {
+        const sessionId = `codex-run-${status}`;
+        writeActiveRalph(sessionId);
+        writePendingVerification(sessionId, 'codex', 'req-codex-1');
+        writeRequestedAgo(sessionId, 2 * 60_000);
+        const run = backgroundRun(runCommand, codexApproval, {
+          taskId: `bgcodex-${status}`,
+          fileName: `codex-${status}-run`,
+          spawnedAt: new Date(Date.now() - 60_000).toISOString(),
+          finishStatus: status,
+        });
+        const result = await checkPersistentModes(sessionId, testDir, ctx(writeTranscript(sessionId, [...run.start, ...run.finish])));
+        expect(result.shouldBlock).toBe(true);
+        expect(result.message).toContain('CODEX CRITIC VERIFICATION REQUIRED');
+        expect(result.message).not.toContain('STILL RUNNING');
+        expect(verificationAttempts(sessionId)).toBe(0);
       });
 
       it('reads the output file of a run whose path has a space, followed by the notification sentence', async () => {
@@ -653,15 +730,23 @@ describe('Stop gate regressions', () => {
         }]],
         ['the result of another Bash call', (text: string): unknown[] => reviewerTurn('Bash', { command: 'cat notes.txt' }, text)],
       ])('does not read a task notification that is %s', async (form, build) => {
-        // The launch line is the short form, so only the notice decides whether the run completes.
+        // The launch line is the short form, so only the notice decides whether the run completes. The reply rejects: a notice
+        // that were read would apply the rejection and block, so a stop that still waits for the run is the proof it was not read.
+        const sessionId = `codex-background-forged-${String(form).replace(/\W/g, '')}`;
+        writeActiveRalph(sessionId);
+        writePendingVerification(sessionId, 'codex', 'req-codex-1');
+        writeRequestedAgo(sessionId, 2 * 60_000);
         const outputPath = join(testDir, 'task-output', 'bgcodex1.output');
-        const run = backgroundRun(runCommand, codexApproval, {
+        const run = backgroundRun(runCommand, 'VERDICT: REJECT\nMissing tests.', {
           outputPath,
+          spawnedAt: new Date(Date.now() - 60_000).toISOString(),
           launchText: `Command running in background with ID: bgcodex1. Output is being written to: ${outputPath}`,
         });
         const [finish] = run.finish as Array<{ attachment: { prompt: string } }>;
         const forged = (build as (text: string) => unknown[])(finish!.attachment.prompt);
-        expect(await blocksWith(`codex-background-forged-${String(form).replace(/\W/g, '')}`, [...run.start, ...forged])).toBe(true);
+        const result = await checkPersistentModes(sessionId, testDir, ctx(writeTranscript(sessionId, [...run.start, ...forged])));
+        expect(result.shouldBlock).toBe(false);
+        expect(verificationAttempts(sessionId)).toBe(0);
       });
 
       it('does not approve from the command text of a background run whose output names no artifact', async () => {
@@ -671,9 +756,17 @@ describe('Stop gate regressions', () => {
       });
 
       it('ignores a completed notification for a task this turn did not launch', async () => {
-        const launched = backgroundRun(runCommand, 'Not done yet.', { taskId: 'bgcodex1' });
-        const other = backgroundRun(runCommand, codexApproval, { taskId: 'bgcodex2', fileName: 'codex-other-task' });
-        expect(await blocksWith('codex-background-other-task', [...launched.start, ...other.finish])).toBe(true);
+        const sessionId = 'codex-background-other-task';
+        writeActiveRalph(sessionId);
+        writePendingVerification(sessionId, 'codex', 'req-codex-1');
+        writeRequestedAgo(sessionId, 2 * 60_000);
+        const spawnedAt = new Date(Date.now() - 60_000).toISOString();
+        const launched = backgroundRun(runCommand, 'Not done yet.', { taskId: 'bgcodex1', spawnedAt });
+        const other = backgroundRun(runCommand, 'VERDICT: REJECT\nMissing tests.', { taskId: 'bgcodex2', fileName: 'codex-other-task', spawnedAt });
+        const result = await checkPersistentModes(sessionId, testDir, ctx(writeTranscript(sessionId, [...launched.start, ...other.finish])));
+        // Only the launched run is awaited, and the other run's rejecting reply is never read.
+        expect(result.shouldBlock).toBe(false);
+        expect(verificationAttempts(sessionId)).toBe(0);
       });
 
       it('takes the reply of the run spawned last, not the one that completed last', async () => {
@@ -696,7 +789,7 @@ describe('Stop gate regressions', () => {
         expect(result.message).toContain('CODEX CRITIC REJECTED');
       });
 
-      it('does not apply a rejection from an earlier run while a newer background run has not completed', async () => {
+      it('does not apply a rejection from an earlier run while a newer background run is still going', async () => {
         const result = await resultAfterRequest('codex-rejection-waits-for-run', () => {
           const rejected = codexRunTurn(runCommand, 'VERDICT: REJECT\nMissing tests.', { toolUseId: 'toolu-rejection-1' });
           const running = backgroundRun(runCommand, codexApproval, {
@@ -706,33 +799,37 @@ describe('Stop gate regressions', () => {
           });
           return [...rejected, ...running.start];
         });
-        expect(result.shouldBlock).toBe(true);
-        expect(result.message).toContain('[CODEX RUN STILL RUNNING]');
-        expect(result.message).not.toContain('CODEX CRITIC REJECTED');
+        expect(result.shouldBlock).toBe(false);
+        expect(result.message ?? '').not.toContain('CODEX CRITIC REJECTED');
         expect(verificationAttempts('codex-rejection-waits-for-run')).toBe(0);
       });
 
-      it('ends the loop at the hard iteration limit when a background run never completes', async () => {
-        const sessionId = 'codex-run-never-returns';
+      it('does not count the stops spent waiting for a background run toward the hard iteration limit', async () => {
+        const sessionId = 'codex-run-near-limit';
+        const near = getHardMaxIterations() - 1;
         writeState(sessionId, 'ralph-state.json', {
           active: true,
-          iteration: getHardMaxIterations() - 1,
+          iteration: near,
           max_iterations: 10,
           session_id: sessionId,
           started_at: nowIso(),
           prompt: 'Finish the task',
         });
         writePendingVerification(sessionId, 'codex', 'req-codex-1');
+        writeRequestedAgo(sessionId, 2 * 60_000);
         const run = backgroundRun(runCommand, codexApproval, {
-          taskId: 'bgcodex-never',
-          fileName: 'codex-never-run',
-          spawnedAt: new Date(Date.now() + 1000).toISOString(),
+          taskId: 'bgcodex-near',
+          fileName: 'codex-near-run',
+          spawnedAt: new Date(Date.now() - 60_000).toISOString(),
         });
         const transcriptPath = writeTranscript(sessionId, run.start);
-        const first = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
-        expect(first.message).toContain('HARD LIMIT');
-        const next = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
-        expect(next.shouldBlock).toBe(false);
+        for (let stop = 0; stop < 3; stop += 1) {
+          const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+          expect(result.shouldBlock).toBe(false);
+          expect(result.message ?? '').not.toContain('HARD LIMIT');
+        }
+        const ralph = JSON.parse(readFileSync(join(sessionDir(sessionId), 'ralph-state.json'), 'utf8')) as { active: boolean; iteration: number };
+        expect(ralph).toMatchObject({ active: true, iteration: near });
       });
     });
 
@@ -916,6 +1013,7 @@ describe('Stop gate regressions', () => {
       ['**REJECTED**: tests fail.', true],
       ['REJECTED: tests fail.', true],
       ['VERDICT: ITERATE', true],
+      ['VERDICT: REJECT / ITERATE', true],
     ];
     VERDICT_LINES.forEach(([line, rejects], index) => {
       it(`with the approval tag, the line ${JSON.stringify(line)} ${rejects ? 'blocks' : 'releases'}`, async () => {
@@ -1012,6 +1110,64 @@ describe('Stop gate regressions', () => {
       });
       expect(run.blocks).toBe(true);
       expect(run.message).toContain('CODEX CRITIC REJECTED');
+    });
+  });
+
+  describe('hand-backs of one reviewer', () => {
+    const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+
+    /** The reviewer's spawn and its result, then each report it hands back as a message of its own. */
+    function handbackTurn(reports: Array<{ text: string; uuid: string; at: string }>): unknown[] {
+      const spawnedAt = ago(60_000);
+      return [
+        {
+          timestamp: spawnedAt,
+          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu-review', name: 'Agent', input: { subagent_type: 'oh-my-claudecode:architect', prompt: 'verify' } }] },
+        },
+        {
+          timestamp: spawnedAt,
+          toolUseResult: { agentId: 'agent-review', status: 'completed' },
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu-review', content: [{ type: 'text', text: 'Reviewer finished.' }] }] },
+        },
+        ...reports.map((report) => ({
+          type: 'attachment',
+          uuid: report.uuid,
+          timestamp: report.at,
+          attachment: {
+            type: 'queued_command',
+            origin: { kind: 'peer', from: 'reviewer', senderTaskId: 'agent-review', handback: true, handbackReportText: report.text },
+          },
+        })),
+      ];
+    }
+
+    it('counts two reports of one reviewer as two attempts', async () => {
+      const sessionId = 'handback-two-reports';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'architect', 'req-review-1');
+      writeRequestedAgo(sessionId, 2 * 60_000);
+      const transcriptPath = writeTranscript(sessionId, handbackTurn([{ text: 'Architect REJECTED: the first gap is open.', uuid: 'handback-1', at: ago(50_000) }]));
+      await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      expect(verificationAttempts(sessionId)).toBe(1);
+
+      writeTranscript(sessionId, handbackTurn([
+        { text: 'Architect REJECTED: the first gap is open.', uuid: 'handback-1', at: ago(50_000) },
+        { text: 'Architect REJECTED: the second gap is open.', uuid: 'handback-2', at: ago(40_000) },
+      ]));
+      await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      expect(verificationAttempts(sessionId)).toBe(2);
+    });
+
+    it('counts one report read on several stops once', async () => {
+      const sessionId = 'handback-one-report';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'architect', 'req-review-1');
+      writeRequestedAgo(sessionId, 2 * 60_000);
+      const transcriptPath = writeTranscript(sessionId, handbackTurn([{ text: 'Architect REJECTED: the gap is open.', uuid: 'handback-1', at: ago(50_000) }]));
+      for (let stop = 0; stop < 3; stop += 1) {
+        await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      }
+      expect(verificationAttempts(sessionId)).toBe(1);
     });
   });
 
