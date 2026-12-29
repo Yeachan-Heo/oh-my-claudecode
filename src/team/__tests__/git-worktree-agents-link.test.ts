@@ -31,6 +31,8 @@ describe.skipIf(process.platform === 'win32')('worktree root AGENTS.md overlay',
     roots.push(root);
     const repoRoot = join(root, 'repo');
     mkdirSync(repoRoot, { recursive: true });
+    // A git repository gives the fixture its own .omc root instead of the one shared by every non-git directory under HOME.
+    git(repoRoot, ['init', '-q']);
     const worktreePath = join(teamOmcRoot(repoRoot), 'worktrees', 'worker-1');
     mkdirSync(worktreePath, { recursive: true });
     const claudePath = join(worktreePath, 'CLAUDE.md');
