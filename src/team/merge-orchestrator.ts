@@ -840,12 +840,12 @@ export async function startMergeOrchestrator(
       incomplete = true;
     }
     const baseSha = entry.baseSha ?? entry.retiredBase?.baseSha;
-    const evidence: RetiredBaseEvidence | undefined = entry.baseSha
+    const evidence: RetiredBaseEvidence | undefined = baseSha
       ? {
-        baseSha: entry.baseSha,
+        baseSha,
         originalSha,
         // Without a target from the leader, the leader tip shows which commits were in the leader at this time.
-        ontoSha: onto ?? leaderSha ?? entry.baseSha,
+        ontoSha: onto ?? leaderSha ?? baseSha,
         kind: 'rebase',
         ...(onto ? { observed: true } : {}),
         ...(target ? { target } : {}),
@@ -857,6 +857,9 @@ export async function startMergeOrchestrator(
       ...(evidence ? { evidence } : {}),
       ...(incomplete ? { incomplete } : {}),
     };
+    // A base retired earlier (for example before a failed scratch merge) has no usable baseSha;
+    // replace that record so another owner validates the adopted rewrite instead of the old retirement.
+    if (evidence && !entry.baseSha) entry.retiredBase = evidence;
   }
 
   function isAncestor(ancestor: string, descendant: string): boolean {
