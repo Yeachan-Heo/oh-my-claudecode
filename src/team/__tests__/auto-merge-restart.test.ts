@@ -965,4 +965,86 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
+
+  it('merges new worker work when a persisted merged tip no longer exists', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    atomicWriteJson(persistedPath, {
+      lastShas: {},
+      mergedShas: { gone: 'a'.repeat(40) },
+    });
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    const sha = await fixture.commitFile(worker.name, 'worker.txt', 'worker work after the missing record\n');
+    await restarted.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(JSON.parse(readFileSync(persistedPath, 'utf-8'))).toMatchObject({
+      mergedShas: { [worker.name]: sha },
+    });
+  });
+
+  it('drops a merged tip pruned by Git garbage collection and keeps merging', async () => {
+    const worker = fixture.workers[0];
+    const { repoRoot, leaderBranch } = config;
+    const reset = fixture.getBranchSha(leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name);
+    const merged = await fixture.commitFile(worker.name, 'withdrawn.txt', 'withdrawn work\n');
+    await initial.pollOnce();
+    expect(ancestryStatus(merged)).toBe(0);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+    expect(JSON.parse(readFileSync(persistedPath, 'utf-8'))).toMatchObject({
+      mergedShas: { [worker.name]: merged },
+    });
+
+    git(repoRoot, 'reset', '--hard', reset);
+    git(worker.worktreePath, 'reset', '--hard', reset);
+    pruneSuperseded(repoRoot, reset);
+    expect(spawnSync('git', ['cat-file', '-e', merged], { cwd: repoRoot, stdio: 'pipe' }).status)
+      .toBeGreaterThan(0);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    const sha = await fixture.commitFile(worker.name, 'new.txt', 'new work after the prune\n');
+    await restarted.pollOnce();
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+    expect(JSON.parse(readFileSync(persistedPath, 'utf-8'))).toMatchObject({
+      mergedShas: { [worker.name]: sha },
+    });
+  });
+
+  it('keeps a worker withdrawn after it is rewound to an earlier merged tip', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first accepted work\n');
+    await initial.pollOnce();
+    expect(ancestryStatus(first)).toBe(0);
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'second accepted work\n');
+    await initial.pollOnce();
+    expect(ancestryStatus(second)).toBe(0);
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    // Rewind the leader past both merges, then move the worker back to the earlier
+    // merged tip and add new work on top.
+    git(config.repoRoot, 'reset', '--hard', reset);
+    git(worker.worktreePath, 'reset', '--hard', first);
+    const rewound = commit(worker.worktreePath, 'rewound.txt', 'new work on the earlier merged tip\n');
+    expect(git(config.repoRoot, 'merge-base', '--all', second, rewound)).toBe(first);
+
+    const restarted = await start();
+    await restarted.registerWorker(worker.name, reset);
+    await restarted.pollOnce();
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
+    expect(fixture.getBranchSha(worker.branch)).toBe(rewound);
+    expect(ancestryStatus(first)).toBe(1);
+    expect(ancestryStatus(rewound)).toBe(1);
+  });
 });

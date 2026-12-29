@@ -645,6 +645,16 @@ export async function startMergeOrchestrator(
     return true;
   }
 
+  function isMissingObject(sha: string): boolean {
+    return execFileSync('git', ['cat-file', '--batch-check'], {
+      cwd: config.repoRoot,
+      input: sha + '\n',
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    }).trim() === sha + ' missing';
+  }
+
   function isInheritedTip(entry: WorkerEntry, workerSha: string): boolean {
     const inheritedSha = entry.rebaseBaseSha;
     if (!inheritedSha) return false;
@@ -652,17 +662,22 @@ export async function startMergeOrchestrator(
       return isAncestor(workerSha, inheritedSha);
     } catch (err) {
       // A reset to a newly verified base can leave the previous rebase target unreachable.
-      const object = execFileSync('git', ['cat-file', '--batch-check'], {
-        cwd: config.repoRoot,
-        input: inheritedSha + '\n',
-        encoding: 'utf-8',
-        stdio: 'pipe',
-        windowsHide: true,
-      }).trim();
-      if (object !== inheritedSha + ' missing') throw err;
+      if (!isMissingObject(inheritedSha)) throw err;
       entry.rebaseBaseSha = undefined;
       if (entry.baseSha === inheritedSha) entry.baseSha = undefined;
       return false;
+    }
+  }
+
+  function mergeBases(tip: string, other: string): string[] {
+    try {
+      return gitOutput(config.repoRoot, 'merge-base', '--all', '--', tip, other)
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => OBJECT_SHA.test(line));
+    } catch (err) {
+      if ((err as { status?: number }).status === 1) return [];
+      throw err;
     }
   }
 
@@ -677,8 +692,23 @@ export async function startMergeOrchestrator(
       entry.consecutiveFailures = 0;
       return 'integrated';
     }
-    for (const mergedSha of mergedShas.values()) {
-      if (isAncestor(mergedSha, workerSha) && !isAncestor(mergedSha, leaderSha)) return 'withdrawn';
+    for (const [workerName, mergedSha] of mergedShas) {
+      let bases: string[];
+      try {
+        bases = mergeBases(mergedSha, workerSha);
+      } catch (err) {
+        // A rewritten branch and Git GC can remove a recorded tip; no live worker can carry it.
+        // Only delete the record when the object is really gone; other Git failures stop the check.
+        if (!isMissingObject(mergedSha)) throw err;
+        mergedShas.delete(workerName);
+        persistState();
+        continue;
+      }
+      // Every commit reachable from a recorded tip was merged, so a shared commit outside the
+      // leader means the worker still carries withdrawn work even if its branch was rewound.
+      for (const base of bases) {
+        if (!isAncestor(base, leaderSha)) return 'withdrawn';
+      }
     }
     if (isInheritedTip(entry, workerSha)) return 'inherited';
     const baseSha = freshWorktreeBaseSha ?? entry.baseSha;
