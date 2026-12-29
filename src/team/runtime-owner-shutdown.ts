@@ -67,7 +67,7 @@ function isFenceProcessStopped(record: { pid: number; process_started_at: string
   return isProcessIdentityDead(record);
 }
 
-type ScaleFenceRecord = Pick<NonNullable<TeamConfig['active_scale_up']>, 'process_started_at' | 'pid' | 'descendant_marker'>
+type ScaleFenceRecord = Pick<NonNullable<TeamConfig['active_scale_up']>, 'process_started_at' | 'pid' | 'descendant_marker' | 'process_groups'>
   & Pick<NonNullable<TeamConfig['active_scale_down']>, 'first_process_started_at'>;
 
 /** The earliest process start a child of this operation can follow. Children of an attempt before a reboot are gone. */
@@ -89,7 +89,7 @@ function inspectScaleFenceDescendants(
     if (startIdentityProvesReboot(record.process_started_at)) return { status: 'stopped' };
     return { status: 'unknown', reason: `${kind}_descendant_marker_missing` };
   }
-  return inspectScaleUpDescendants(record.descendant_marker, scaleOperationStart(record), record.pid, kind);
+  return inspectScaleUpDescendants(record.descendant_marker, scaleOperationStart(record), record.pid, kind, record.process_groups);
 }
 
 function scaleFenceDescendantDetail(

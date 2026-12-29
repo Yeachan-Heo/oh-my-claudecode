@@ -122,7 +122,7 @@ import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
 } from "./team-owner-epoch.js";
-import { SCALE_UP_DESCENDANT_ENV_KEY, withDescendantMarkerTurn } from "./scale-up-descendants.js";
+import { SCALE_UP_DESCENDANT_ENV_KEY, withCurrentProcessGroup, withDescendantMarkerTurn } from "./scale-up-descendants.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import {
   addToWorkerLaunchFencedCapture,
@@ -596,6 +596,7 @@ export async function scaleUpOwned(
                 pid: process.pid,
                 process_started_at: processStartedAt,
                 descendant_marker: operationId,
+                ...withCurrentProcessGroup(),
                 state_revision: nextRevision,
                 created_at: new Date().toISOString(),
                 updated_at: new Date().toISOString(),
@@ -2169,6 +2170,7 @@ export async function scaleDownOwned(
                   pid: process.pid,
                   process_started_at: processStartedAt,
                   first_process_started_at: resumeFailed.first_process_started_at ?? resumeFailed.process_started_at,
+                  ...withCurrentProcessGroup(resumeFailed.process_groups),
                   workers: resumeWorkers,
                   state_revision: nextRevision,
                   updated_at: now,
@@ -2226,6 +2228,7 @@ export async function scaleDownOwned(
                 instance_id: originalInstanceId,
                 process_started_at: processStartedAt,
                 descendant_marker: operationId,
+                ...withCurrentProcessGroup(),
                 workers: (selected as WorkerInfo[]).map(workerIdentity),
                 state_revision: nextRevision,
                 created_at: now,

@@ -52,9 +52,9 @@ describe('killed scale-up fence even with a surviving hook', () => {
     }
   });
 
-  it.skipIf(process.platform !== 'linux')(
-    'keeps the fence while a killed scaling process leaves a Git hook, then clears it',
-    async () => {
+  it.skipIf(process.platform !== 'linux').each(['keeps', 'clears'] as const)(
+    'keeps the fence while a killed scaling process leaves a Git hook that %s its environment, then clears it',
+    async (environment) => {
       previousStateDir = process.env.OMC_STATE_DIR;
       const repoDir = mkdtempSync(join(tmpdir(), 'omc-scale-killed-'));
       const binDir = mkdtempSync(join(homedir(), 'omc-scale-bin-'));
@@ -80,6 +80,7 @@ describe('killed scale-up fence even with a surviving hook', () => {
       const hook = join(repoDir, '.git', 'hooks', 'post-checkout');
       writeFileSync(hook, [
         '#!/bin/sh',
+        ...(environment === 'clears' ? [`[ -n "$CLEARED" ] || exec env -i CLEARED=1 "PATH=$PATH" "$0"`, "trap '' INT"] : []),
         `printf 'started\\n' > '${started}'`,
         `i=0; while [ ! -f '${release}' ] && [ "$i" -lt 300 ]; do sleep 0.05; i=$((i + 1)); done`,
         `printf 'finished\\n' > '${finished}'`,
@@ -172,6 +173,7 @@ describe('killed scale-up fence even with a surviving hook', () => {
           PATH: `${binDir}:${process.env.PATH ?? ''}`,
         },
         stdio: ['ignore', 'pipe', 'pipe'],
+        detached: environment === 'clears',
       });
       if (!scale.pid) throw new Error('scale process did not start');
       const scalePid = scale.pid;
@@ -197,18 +199,23 @@ describe('killed scale-up fence even with a surviving hook', () => {
         markerStartForCleanup = markerStart;
 
         const scaleExit = new Promise<void>(resolve => scale.once('exit', () => resolve()));
-        process.kill(scalePid, 'SIGKILL');
+        // Cancelling the group also ends Git, so only the hook is left.
+        if (environment === 'clears') process.kill(-scalePid, 'SIGINT');
+        else process.kill(scalePid, 'SIGKILL');
         await scaleExit;
         await new Promise(resolve => setTimeout(resolve, 50));
         expect(isProcessIdentityDead({ pid: scalePid, process_started_at: markerStart })).toBe(true);
-        expect(inspectScaleUpDescendants(marker, markerStart).status).toBe('alive');
+        const groups = environment === 'clears' ? [scalePid] : [];
+        const inspect = () => inspectScaleUpDescendants(marker, markerStart, scalePid, 'scale_up', groups);
+        await vi.waitFor(() => expect(inspect().status).toBe(environment === 'clears' ? 'unknown' : 'alive'), { timeout: 5_000 });
 
         const { shutdownTeamV2 } = await import('../runtime-v2.js');
+        const reason = environment === 'clears' ? 'unverified:proc_orphan_in_operation_group' : 'alive';
         await expect(shutdownTeamV2(teamName, repoDir, {
-          force: true,
+          force: environment === 'keeps',
           timeoutMs: 0,
           instanceId: INSTANCE_ID,
-        })).rejects.toThrow(new RegExp(`shutdown_blocked:active_scale_up:${operationId}:scale_up_descendants_alive:`));
+        })).rejects.toThrow(new RegExp(`shutdown_blocked:active_scale_up:${operationId}:scale_up_descendants_${reason}:`));
         const blockedState = JSON.parse(readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
         expect(blockedState.lifecycle_state).toBe('active');
         expect(blockedState.active_scale_up).toMatchObject({ operation_id: operationId, descendant_marker: marker });
@@ -219,7 +226,7 @@ describe('killed scale-up fence even with a surviving hook', () => {
           if (Date.now() >= releaseDeadline) throw new Error('hook did not finish after release');
           await new Promise(resolve => setTimeout(resolve, 25));
         }
-        while (inspectScaleUpDescendants(marker, markerStart).status !== 'stopped') {
+        while (inspect().status !== 'stopped') {
           if (Date.now() >= releaseDeadline) throw new Error('scale-up descendants did not stop');
           await new Promise(resolve => setTimeout(resolve, 25));
         }

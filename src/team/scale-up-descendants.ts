@@ -7,7 +7,7 @@ const PROCESS_EXITING_FLAG = 0x4;
 
 export function readLinuxProcStat(
   pid: number,
-): { state: string; pgid: number; session: number; startTicks: number; exiting: boolean } | null {
+): { state: string; ppid: number; pgid: number; session: number; startTicks: number; exiting: boolean } | null {
   const stat = (() => {
     try {
       return readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -22,14 +22,27 @@ export function readLinuxProcStat(
   if (close < 0) throw new Error('invalid_linux_proc_stat');
   const fields = stat.slice(close + 2).trim().split(/\s+/);
   const state = fields[0] ?? '';
+  const ppid = Number(fields[1]);
   const pgid = Number(fields[2]);
   const session = Number(fields[3]);
   const startTicks = Number(fields[19]);
-  if (!state || !Number.isInteger(pgid) || !Number.isInteger(session) || !Number.isFinite(startTicks)) {
+  if (!state || !Number.isInteger(ppid) || !Number.isInteger(pgid) || !Number.isInteger(session) || !Number.isFinite(startTicks)) {
     throw new Error('invalid_linux_proc_stat');
   }
   const exiting = state === 'Z' || state === 'X' || (Number(fields[6]) & PROCESS_EXITING_FLAG) !== 0;
-  return { state, pgid, session, startTicks, exiting };
+  return { state, ppid, pgid, session, startTicks, exiting };
+}
+
+/** The process groups of a scaling operation with that of this process, which its Git and hook children stay in. */
+export function withCurrentProcessGroup(groups: number[] = []): { process_groups?: number[] } {
+  if (process.platform !== 'linux') return groups.length > 0 ? { process_groups: groups } : {};
+  try {
+    const pgid = readLinuxProcStat(process.pid)?.pgid;
+    if (pgid !== undefined && pgid > 0) return { process_groups: uniquePids([...groups, pgid]) };
+  } catch {
+    // Without its group the operation is still recognized by the marker.
+  }
+  return groups.length > 0 ? { process_groups: groups } : {};
 }
 
 export function uniquePids(pids: number[]): number[] {
@@ -90,6 +103,10 @@ function linuxProcUser(pid: number): 'current' | 'other' | 'gone' | 'unknown' {
  * the only platform where /proc exposes another process's environment block; other
  * platforms return unknown (never a guessed kill on command-line evidence).
  *
+ * A hook can clear its environment (`env -i`) but stays in the process group of the operation. An orphan in one of
+ * `processGroups` without the marker is therefore unknown, not stopped. A process whose parent runs in the same
+ * session is no orphan: a script or shell that also ran the operation started it.
+ *
  * A process can fork a child after the PID list is read and exit before it is inspected, so the child is in
  * no list. A scan that meets such an exit is repeated. A repeat skips the processes that an earlier scan ruled
  * out: it then takes so little time that a busy machine, where some process always exits, still gets an answer.
@@ -99,6 +116,7 @@ export function inspectScaleUpDescendants(
   operationStartedAt?: string,
   operationPid?: number,
   kind: ScaleOperationKind = 'scale_up',
+  processGroups: readonly number[] = [],
 ): ScaleUpDescendantState {
   if (process.platform !== 'linux') {
     return { status: 'unknown', reason: `${kind}_descendants_unverifiable:${process.platform}` };
@@ -112,7 +130,7 @@ export function inspectScaleUpDescendants(
   const expected = `${SCALE_UP_DESCENDANT_ENV_KEY}=${marker}`;
   const unrelated = new Set<number>();
   for (let pass = 0; pass < PROC_SCAN_PASSES; pass += 1) {
-    const state = scanScaleUpDescendants(expected, minTicks, operationPid, unrelated);
+    const state = scanScaleUpDescendants(expected, minTicks, operationPid, unrelated, processGroups);
     if (state !== null) return state;
   }
   return { status: 'unknown', reason: 'proc_entries_changing' };
@@ -124,6 +142,7 @@ function scanScaleUpDescendants(
   minTicks: number | undefined,
   operationPid: number | undefined,
   unrelated: Set<number>,
+  processGroups: readonly number[],
 ): ScaleUpDescendantState | null {
   let entries: string[];
   try {
@@ -206,8 +225,22 @@ function scanScaleUpDescendants(
       unknown.push({ pid, reason: `proc_stat_recheck_unreadable:${pid}` });
       continue;
     }
-    if (!current || current.exiting || current.startTicks !== stat.startTicks) exited = true;
-    else unrelated.add(pid);
+    if (!current || current.exiting || current.startTicks !== stat.startTicks) {
+      exited = true;
+      continue;
+    }
+    if (olderThanOperation || !processGroups.includes(current.pgid)) {
+      unrelated.add(pid);
+      continue;
+    }
+    // It is read again in a repeated scan, because its parent may have exited by then.
+    try {
+      const parent = current.ppid > 1 ? readLinuxProcStat(current.ppid) : undefined;
+      if (parent === null || parent?.exiting) exited = true;
+      else if (parent?.session !== current.session) unknown.push({ pid, reason: `proc_orphan_in_operation_group:${pid}` });
+    } catch {
+      unknown.push({ pid, reason: `proc_parent_unreadable:${pid}` });
+    }
   }
   if (alive.length > 0) return { status: 'alive', pids: uniquePids(alive) };
   if (unknown.length > 0) {

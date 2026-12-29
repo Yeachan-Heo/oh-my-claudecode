@@ -305,6 +305,8 @@ export interface TeamScaleUpAttempt {
   process_started_at: string;
   /** Token inherited by this operation's child processes (Git/hooks) and read from their environment. */
   descendant_marker?: string;
+  /** Linux process groups this operation ran in. A hook that clears its environment is still in one of them. */
+  process_groups?: number[];
   state_revision: number;
   created_at: string;
   updated_at: string;
@@ -482,6 +484,8 @@ export interface TeamScaleDownAttempt {
   first_process_started_at?: string;
   /** Token inherited by this operation's child processes (Git/hooks) and read from their environment. */
   descendant_marker?: string;
+  /** Linux process groups this operation ran in. A hook that clears its environment is still in one of them. */
+  process_groups?: number[];
   workers: Array<{
     name: string;
     pane_id?: string;

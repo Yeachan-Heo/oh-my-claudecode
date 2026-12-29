@@ -222,6 +222,7 @@ function isScaleUpAttempt(value: unknown): boolean {
     && (value.instance_id === undefined || isValidTeamInstanceId(value.instance_id))
     && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.process_started_at) && isSafeCounter(value.state_revision)
     && (value.descendant_marker === undefined || (typeof value.descendant_marker === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value.descendant_marker)))
+    && (value.process_groups === undefined || (Array.isArray(value.process_groups) && value.process_groups.every(group => isSafeCounter(group) && group > 0)))
     && isTimestamp(value.created_at) && isTimestamp(value.updated_at)
     && (value.failure_reason === undefined || typeof value.failure_reason === 'string');
 }
@@ -232,6 +233,7 @@ function isScaleDownAttempt(value: unknown): boolean {
     && isSafeCounter(value.pid) && value.pid > 0 && isNonEmptyString(value.process_started_at)
     && (value.first_process_started_at === undefined || isNonEmptyString(value.first_process_started_at))
     && (value.descendant_marker === undefined || (typeof value.descendant_marker === 'string' && /^[A-Za-z0-9._-]{1,200}$/.test(value.descendant_marker)))
+    && (value.process_groups === undefined || (Array.isArray(value.process_groups) && value.process_groups.every(group => isSafeCounter(group) && group > 0)))
     && Array.isArray(value.workers)
     && value.workers.every(worker => isRecord(worker) && isNonEmptyString(worker.name)
       && (worker.pane_id === undefined || typeof worker.pane_id === 'string')

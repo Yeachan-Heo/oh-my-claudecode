@@ -272,6 +272,51 @@ describe('scale-up descendant inspection', () => {
   );
 
   it.skipIf(process.platform !== 'linux')(
+    'blocks a graceful shutdown while an orphan without the marker runs in the group of a dead operation',
+    async () => {
+      const start = testStartIdentity();
+      // The operation is the leader of its group. Its child clears the environment and outlives it.
+      const operation = spawn('sh', ['-c', 'env -i sleep 60 & echo $!; read line'], {
+        detached: true, stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      children.push(operation);
+      const group = operation.pid!;
+      const orphan = Number(await new Promise<string>(resolve => operation.stdout!.once('data', chunk => resolve(String(chunk)))));
+      try {
+        const marker = `scale-up-cleared-${process.pid}`;
+        const now = new Date().toISOString();
+        const decide = (process_groups: number[], force = false) => decideDeadOwnerActiveFences(
+          { active_scale_up: {
+            operation_id: 'cleared', phase: 'effects', pid: 2_147_483_647, process_started_at: start,
+            descendant_marker: marker, process_groups, state_revision: 1, created_at: now, updated_at: now,
+          } },
+          { epoch: 1, nonce: 'owner', pid: 2_147_483_647, process_started_at: start },
+          force,
+        );
+        // While its parent runs in the same session, the child belongs to that parent.
+        expect(inspectScaleUpDescendants(marker, start, undefined, 'scale_up', [group]))
+          .not.toMatchObject({ pids: expect.arrayContaining([orphan]) });
+
+        operation.kill('SIGKILL');
+        await new Promise(resolve => operation.once('exit', resolve));
+        const blocked = decide([group]);
+        expect(blocked.block.active_scale_up).toBe(true);
+        expect(blocked.detail?.active_scale_up).toContain(`proc_orphan_in_operation_group:${orphan}`);
+        expect(decide([group], true).release.active_scale_up).toBe(true);
+
+        process.kill(orphan, 'SIGKILL');
+        await vi.waitFor(() => expect(decide([group]).release.active_scale_up).toBe(true), { timeout: 5_000 });
+      } finally {
+        try {
+          process.kill(-group, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux')(
     'reports a live descendant although an earlier process cannot be read',
     async () => {
       const marker = `scale-up-hidden-${process.pid}`;
