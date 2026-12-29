@@ -8,7 +8,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, win32 } from 'node:path';
+import { dirname, join, relative, win32 } from 'node:path';
 import { detectBrowser, findFirefox, findOnPath } from '../../scripts/lib/browser-detect.mjs';
 import { personalBrowserDirs, refusePersonalProfile, resolveNpx } from '../../scripts/lib/browser-profiles.mjs';
 
@@ -51,6 +51,14 @@ describe('findFirefox', () => {
     const fsRoot = sandbox();
     const exe = touch(join(fsRoot, win32.join('C:\\Program Files', 'Mozilla Firefox', 'firefox.exe')));
     expect(findFirefox({ env: { ProgramFiles: 'C:\\Program Files' }, platform: 'win32', fsRoot, home: join(fsRoot, 'home') })).toBe(exe);
+  });
+
+  it('gives an absolute path for a relative executablePath and for a relative PATH entry', () => {
+    const fsRoot = sandbox();
+    const exe = touch(join(fsRoot, 'bin', 'firefox'));
+    const fromHere = relative(process.cwd(), exe);
+    expect(findFirefox({ executablePath: fromHere, env: {}, platform: 'linux', fsRoot, home: join(fsRoot, 'home') })).toBe(exe);
+    expect(findFirefox({ env: { PATH: relative(process.cwd(), dirname(exe)) }, platform: 'linux', fsRoot: sandbox(), home: join(fsRoot, 'home') })).toBe(exe);
   });
 
   it('checks only the executablePath of a profile that names one', () => {

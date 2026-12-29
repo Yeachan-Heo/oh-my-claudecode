@@ -216,6 +216,11 @@ describe('git guardrails: a trap action only adds targets and refusals', () => {
     expect(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label)).toContain('git alias to inspect');
   });
 
+  it('sees a function defined right after a case pattern', () => {
+    const command = `export X=status\ncase x in x)function f { . /dev/stdin; };; esac\ntrap 'f <<E\nX=reset\nE\n' EXIT\ngit --config-env=alias.x=X x`;
+    expect(destructiveCommandTargets(command, root).map((target: { label: string }) => target.label)).toContain('git alias to inspect');
+  });
+
   it.each([
     "trap 'eval source /dev/stdin <<E\nX=reset\nE\n' DEBUG",
     "trap 'eval . /dev/stdin <<E\nX=reset\nE\n' EXIT",

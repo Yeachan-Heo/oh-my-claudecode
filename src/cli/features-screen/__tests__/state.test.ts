@@ -1,23 +1,39 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   EFFECT_KINDS,
+  type Catalog,
   type ChangeResult,
   type FeatureView,
+  type Gap,
   type GroupId,
   type PanelModel,
   type SettingView,
   type SwitchView,
 } from '../../../features/feature-panel/types.js';
+import type { PlanLeft } from '../../../features/feature-panel/bundle-plan.js';
+import { defaultDeps, loadPanelWith } from '../../../features/feature-panel/panel.js';
 import { stringWidth, stripAnsi } from '../../../utils/string-width.js';
 import { closingLines, plainLines, render, type Size } from '../render.js';
+import { aboutOf, bundleRows, homeRows, isSelectableBundle, selectableAt, type HomeRow } from '../rows.js';
 import {
+  controlsOf,
   exitCodeOf,
+  featuresIn,
   initialState,
+  leftLine,
+  listItems,
   openConditions,
+  PROTECTION_HINT,
   searchFeatures,
   update,
+  withPending,
   type Command,
+  type Control,
   type KeyName,
+  type PendingChange,
   type ScreenEvent,
   type ScreenState,
 } from '../state.js';
@@ -35,19 +51,26 @@ function switchView(overrides: Partial<SwitchView> = {}): SwitchView {
     effects: [],
     canToggle: true,
     canReset: true,
+    offByUser: false,
     revision: SECRET,
     ...overrides,
   };
 }
 
+/** A need that names the switches which can meet it, as the panel reads it from the registry. */
+const switchGap = (text: string, ...anyOf: string[]): Gap => ({ kind: 'switch', text, anyOf });
+
 function feature(id: string, title: string, overrides: Partial<FeatureView> = {}): FeatureView {
+  const missing = overrides.missing ?? [];
   return {
     ...switchView(),
     id,
     title,
     summary: `What ${title} gives you.`,
     group: 'memory',
-    missing: [],
+    missing,
+    gaps: missing.map((text): Gap => ({ kind: 'missing', text })),
+    offeredByHand: false,
     requires: [],
     appliesAfter: 'restart',
     settings: [],
@@ -59,8 +82,8 @@ function feature(id: string, title: string, overrides: Partial<FeatureView> = {}
 
 const GROUPS: Array<{ id: GroupId; title: string }> = [
   { id: 'memory', title: 'Memory and knowledge' },
-  { id: 'messages', title: 'Messages and notifications' },
   { id: 'cost', title: 'Cost and context' },
+  { id: 'messages', title: 'Messages and notifications' },
 ];
 
 const settings: SettingView[] = [
@@ -105,6 +128,7 @@ const EMAIL = feature('email', 'Email channel', {
   group: 'messages',
   summary: 'Read letters from a mailbox.',
   missing: ['Turn on channel first.'],
+  gaps: [switchGap('Turn on channel first.', 'channel')],
   effects: [{ kind: 'sends-data', when: 'on', text: 'Mail goes to your provider.' }],
 });
 const CHANNEL = feature('channel', 'Channel server', { group: 'messages' });
@@ -125,6 +149,9 @@ function sample(overrides: Partial<PanelModel> = {}): PanelModel {
   return { groups: GROUPS, features: [RECALL, EVERYTHING, GUARD, CUSTOM, BY_HAND, EMAIL, CHANNEL, WATCH, ...MANY], ...overrides };
 }
 
+/** No bundles: the feature-level screens are tested without the bundle layer. */
+export const EMPTY_CATALOG: Catalog = { bundles: [], standalone: [], conflicts: [], guides: { bundles: {}, features: {}, options: {} } };
+
 const NORMAL: Size = { columns: 80, rows: 24 };
 const KEY_NAMES: readonly string[] = ['up', 'down', 'left', 'right', 'page-up', 'page-down', 'home', 'end', 'tab', 'back-tab', 'enter', 'escape', 'backspace', 'interrupt'];
 
@@ -135,8 +162,9 @@ class Driver {
   constructor(
     model: PanelModel = sample(),
     public size: Size = NORMAL,
+    catalog: Catalog = EMPTY_CATALOG,
   ) {
-    this.state = initialState(model);
+    this.state = initialState(model, catalog);
     this.measure();
   }
 
@@ -185,7 +213,7 @@ class Driver {
   /** The text of a view that scrolls, from its first to its last line. */
   wholeText(): string {
     const parts = [this.press('home').text()];
-    while (this.state.view.name !== 'groups' && this.state.view.name !== 'list' && this.state.view.scroll < this.state.layout.maxScroll) {
+    while (this.state.view.name !== 'groups' && this.state.view.name !== 'list' && 'scroll' in this.state.view && this.state.view.scroll < this.state.layout.maxScroll) {
       parts.push(this.press('page-down').text());
     }
     return parts.join('\n');
@@ -204,7 +232,8 @@ describe('features screen: the lists', () => {
   it('starts with the groups, their counters and the number of features to check', () => {
     const driver = new Driver();
     expect(rowOf(driver, 'Memory and knowledge')).toContain('1 of 5  on');
-    expect(rowOf(driver, 'Messages and notifications')).toMatch(/1 of 3 .*! 1 to check/);
+    expect(rowOf(driver, 'Messages and notifications')).toMatch(/1 of 3 +on +›/);
+    expect(rowOf(driver, 'On, but check the setup')).toContain('1');
     expect(rowOf(driver, 'Cost and context')).toContain('0 of 42');
   });
 
@@ -217,20 +246,20 @@ describe('features screen: the lists', () => {
   });
 
   it('shows a feature that is on but lacks a condition unlike one that works', () => {
-    const driver = new Driver().press('down', 'down', 'down', 'enter', 'end');
+    const driver = new Driver().press('down', 'down', 'down', 'down', 'enter', 'end');
     expect(rowOf(driver, 'Watch pull requests')).toContain('! check setup');
     expect(rowOf(driver, 'Watch pull requests')).not.toContain('●');
     expect(driver.text()).toContain('omc pr-watch daemon start');
   });
 
   it('keeps the cursor visible in a group of 42 features and moves to the next group with Tab', () => {
-    const driver = new Driver().press('end', 'enter');
+    const driver = new Driver().press('down', 'down', 'down', 'enter');
     for (let index = 0; index < 42; index += 1) {
-      expect(driver.lines().some((line) => line.startsWith('› ') && line.includes(`number ${String(index).padStart(2, '0')}`))).toBe(true);
+      expect(driver.lines().some((line) => line.startsWith(' › ') && line.includes(`number ${String(index).padStart(2, '0')}`))).toBe(true);
       driver.press('down');
     }
     expect(driver.text()).toContain('42 of 42');
-    expect(driver.press('tab').text()).toContain('OMC features › Memory and knowledge');
+    expect(driver.press('tab').text()).toContain('OMC features › Messages and notifications');
     expect(driver.press('back-tab').text()).toContain('OMC features › Cost and context');
   });
 
@@ -321,7 +350,7 @@ describe('features screen: details', () => {
 
   it('switches a setting of a feature', () => {
     const driver = new Driver().find('recall').press('enter');
-    for (let step = 0; step < 40 && !driver.lines().some((line) => line.startsWith('› ') && line.includes('Deep recall')); step += 1) driver.press('down');
+    for (let step = 0; step < 40 && !driver.lines().some((line) => line.startsWith(' › ') && line.includes('Deep recall')); step += 1) driver.press('down');
     driver.press(' ', 's');
     expect(driver.wholeText()).toContain('Deep recall calls a paid model.');
     expect(driver.press('y').saves()[0].changes).toEqual([{ target: { option: 'OMC_RECALL_DEEP' }, to: 'on', expected: SECRET }]);
@@ -350,14 +379,35 @@ const LIST_STORED = feature('list-stored', 'Stored list value', {
   storedCustom: true,
   howTo: 'Fix it by hand in settings.json.',
 });
-const NEEDS_LIST = feature('needs-list', 'Needs the stored list', { group: 'messages', missing: ['Turn on list-stored first.'] });
-const NEEDS_STORED = feature('needs-stored', 'Needs the stored value', { group: 'messages', missing: ['Turn on stored first.'] });
-const NEEDS_SHELL = feature('needs-shell', 'Needs the shell value', { group: 'messages', missing: ['Turn on shellknown first.'] });
+const NEEDS_LIST = feature('needs-list', 'Needs the stored list', {
+  group: 'messages',
+  missing: ['Turn on list-stored first.'],
+  gaps: [switchGap('Turn on list-stored first.', 'list-stored')],
+});
+const NEEDS_STORED = feature('needs-stored', 'Needs the stored value', {
+  group: 'messages',
+  missing: ['Turn on stored first.'],
+  gaps: [switchGap('Turn on stored first.', 'stored')],
+});
+const NEEDS_SHELL = feature('needs-shell', 'Needs the shell value', {
+  group: 'messages',
+  missing: ['Turn on shellknown first.'],
+  gaps: [switchGap('Turn on shellknown first.', 'shellknown')],
+});
 const NEEDS_THREE = feature('needs-three', 'Needs three features', {
   group: 'messages',
   missing: ['Turn on stored first.', 'Turn on shellknown first.', 'Turn on channel first.'],
+  gaps: [
+    switchGap('Turn on stored first.', 'stored'),
+    switchGap('Turn on shellknown first.', 'shellknown'),
+    switchGap('Turn on channel first.', 'channel'),
+  ],
 });
-const NEEDS_EARLIER = feature('needs-earlier', 'Needs the earlier value', { group: 'messages', missing: ['Turn on stored first.'] });
+const NEEDS_EARLIER = feature('needs-earlier', 'Needs the earlier value', {
+  group: 'messages',
+  missing: ['Turn on stored first.'],
+  gaps: [switchGap('Turn on stored first.', 'stored')],
+});
 const withFeatures = (...extra: FeatureView[]): PanelModel => sample({ features: [...sample().features, ...extra] });
 
 describe('features screen: collecting changes', () => {
@@ -498,13 +548,6 @@ describe('features screen: the confirmation', () => {
     const text = new Driver().find('recall').press(' ', 's').text();
     expect(text).toContain('removes protection');
     expect(text).toContain('Old notes are not checked any more.');
-  });
-
-  it('says when another source wins over what is saved', () => {
-    const model = sample({ features: [{ ...RECALL, source: 'shell' }] });
-    const text = flat(new Driver(model).find('recall').press(' ', 's').text());
-    expect(text).toContain('The shell sets this too');
-    expect(text).not.toContain('Still missing');
   });
 
   it('saves nothing before y, whatever else is pressed', () => {
@@ -739,7 +782,7 @@ describe('features screen: sizes and colour', () => {
   /** Every view, each on its own driver. */
   const views: Array<[name: string, open: (driver: Driver) => Driver]> = [
     ['groups', (driver) => driver],
-    ['group', (driver) => driver.press('end', 'enter', 'page-down')],
+    ['group', (driver) => driver.press('down', 'down', 'down', 'enter', 'page-down')],
     ['search', (driver) => driver.press('/', 'cost')],
     ['details', (driver) => driver.find('recall').press('enter')],
     ['effects', (driver) => driver.find('everything').press('enter', 'page-down')],
@@ -767,7 +810,7 @@ describe('features screen: sizes and colour', () => {
   });
 
   it('works at 50x20 with short words and without descriptions', () => {
-    const driver = new Driver(sample(), { columns: 50, rows: 20 }).press('end', 'enter');
+    const driver = new Driver(sample(), { columns: 50, rows: 20 }).press('down', 'down', 'down', 'enter');
     expect(rowOf(driver, 'Cost feature number 00')).toContain('○ off');
     expect(driver.text()).not.toContain('A long description');
     driver.press(' ');
@@ -797,3 +840,979 @@ describe('features screen: sizes and colour', () => {
     expect(driver.lines().join('')).not.toMatch(/\p{Cc}/u);
   });
 });
+
+// ---- the bundle layer: lists, bundles, picks, menus and the waiting changes
+
+import { fixtureCatalog, fixtureModel } from './bundle-fixture.js';
+
+const BUNDLE_CATALOG = fixtureCatalog();
+const bundleDriver = (size: Size = NORMAL): Driver => new Driver(fixtureModel(), size, BUNDLE_CATALOG);
+
+/** Moves the cursor of the home list to the row with this number among the rows that take the cursor. */
+function moveCursor(driver: Driver, target: number): Driver {
+  const cursor = (driver.state.view as { cursor: number }).cursor;
+  const key = target < cursor ? 'up' : 'down';
+  return driver.press(...Array.from({ length: Math.abs(target - cursor) }, () => key));
+}
+
+/** Moves the cursor of the home list to a bundle row (its starter row, or its area row) by pressing Down. */
+function cursorToBundle(driver: Driver, id: string, place: 'starter' | 'area' = 'starter'): Driver {
+  const rows: HomeRow[] = homeRows(driver.state);
+  let target = -1;
+  let seen = -1;
+  for (const row of rows) {
+    if (row.kind !== 'scope' && row.kind !== 'area' && row.kind !== 'bundle') continue;
+    seen += 1;
+    if (target < 0 && row.kind === 'bundle' && row.bundle.id === id && row.place === place) target = seen;
+  }
+  if (target < 0) throw new Error(`no row for ${id}`);
+  return moveCursor(driver, target);
+}
+
+/** Moves the cursor of the home list to an area row. */
+function cursorToArea(driver: Driver, group: GroupId): Driver {
+  const rows: HomeRow[] = homeRows(driver.state);
+  let target = -1;
+  let seen = -1;
+  for (const row of rows) {
+    if (row.kind !== 'scope' && row.kind !== 'area' && row.kind !== 'bundle') continue;
+    seen += 1;
+    if (row.kind === 'area' && row.id === group) target = seen;
+  }
+  return moveCursor(driver, target);
+}
+
+const viewName = (driver: Driver): string => driver.state.view.name;
+const pendingKeys = (driver: Driver): string[] => [...driver.state.pending.keys()].sort();
+
+/** The switch under the cursor of the open bundle, or undefined on a row that names none. */
+const cursorKey = (driver: Driver): string | undefined => {
+  const rows = bundleRows(driver.state);
+  const row = rows[selectableAt(rows, (driver.state.view as { cursor: number }).cursor, isSelectableBundle)];
+  return row?.kind === 'member' ? row.control.key : undefined;
+};
+
+/** The fixture with `route-dc` on in the files, so that a route can be turned off by hand. */
+function routeDcOn(): PanelModel {
+  return patchedModel({ 'route-dc': { state: 'on', source: 'settings' } });
+}
+
+/** The bundle fixture with some features changed: the patch is merged into each feature it names. */
+function patchedModel(patch: Record<string, Partial<FeatureView>>): PanelModel {
+  const model = fixtureModel();
+  return { ...model, features: model.features.map((feature) => (patch[feature.id] === undefined ? feature : { ...feature, ...patch[feature.id] })) };
+}
+
+describe('features screen: the home list', () => {
+  it('opens with the two shortcuts, the starter section, then the areas one after another', () => {
+    const driver = bundleDriver();
+    const lines = driver.lines();
+    expect(lines[2]).toContain('On now');
+    expect(lines[3]).toContain('On, but check the setup');
+    expect(lines[4]).toContain('Good to start with');
+    expect(lines[5]).toContain('Refuse risky file edits');
+    expect(lines.findIndex((line) => line.includes('Code and skills'))).toBeGreaterThan(lines.findIndex((line) => line.includes('Good to start with')));
+  });
+
+  it('Tab moves from section to section, thirteen presses in all, and the header of the section is the first line', () => {
+    const driver = bundleDriver();
+    driver.press('tab');
+    expect(driver.lines()[2]).toContain('Good to start with');
+    driver.press('tab');
+    expect(driver.lines()[2]).toContain('Code and skills');
+    driver.press('tab', 'tab', 'tab', 'tab', 'tab', 'tab', 'tab', 'tab', 'tab', 'tab', 'tab');
+    expect(driver.lines()[2]).toContain('Models and providers');
+    driver.press('tab');
+    expect(driver.lines()[2]).toContain('Good to start with');
+  });
+
+  it('back-tab goes to the previous section, and from the first one to the last', () => {
+    const driver = bundleDriver().press('tab', 'back-tab');
+    expect(driver.lines()[2]).toContain('Models and providers');
+    driver.press('back-tab');
+    expect(driver.lines()[2]).toContain('Browser, media and tools');
+  });
+
+  it('Down keeps the cursor row on the screen all through a long list', () => {
+    const driver = bundleDriver();
+    const rows = homeRows(driver.state).filter((row) => row.kind === 'bundle' || row.kind === 'area' || row.kind === 'scope');
+    for (let step = 0; step < rows.length - 1; step++) {
+      driver.press('down');
+      expect(driver.lines().some((line) => line.startsWith(' › '))).toBe(true);
+    }
+  });
+
+  it('Enter on an area opens its features, and Esc comes back to the same row', () => {
+    const driver = cursorToArea(bundleDriver(), 'cost');
+    const row = (driver.state.view as { cursor: number }).cursor;
+    driver.press('enter');
+    expect(viewName(driver)).toBe('list');
+    driver.press('escape');
+    expect(viewName(driver)).toBe('groups');
+    expect((driver.state.view as { cursor: number }).cursor).toBe(row);
+  });
+
+  it('Enter on a bundle opens it, and Esc comes back to the same row', () => {
+    const driver = cursorToBundle(bundleDriver(), 'chat');
+    const row = (driver.state.view as { cursor: number }).cursor;
+    driver.press('enter');
+    expect(viewName(driver)).toBe('bundle');
+    expect((driver.state.view as { id: string }).id).toBe('chat');
+    driver.press('escape');
+    expect((driver.state.view as { cursor: number }).cursor).toBe(row);
+  });
+
+  it('the On now count is the saved count, the same as the list it opens, and the bundle keeps its marker', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all');
+    expect(rowOf(driver, 'On now')).toContain(' 1');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:gen-guard', 'feature:sec-patterns']);
+    expect(driver.state.message).toBe('2 changes waiting for Refuse risky file edits. s saves them.');
+    expect(rowOf(driver, 'On now')).toContain(' 1');
+    expect(rowOf(driver, 'Refuse risky file edits')).toContain('*');
+    const count = homeRows(driver.state).find((row) => row.kind === 'scope' && row.scope === 'on');
+    expect(count).toMatchObject({ count: listItems(driver.state, { name: 'list', scope: { kind: 'on' }, cursor: 0 } as never).length });
+  });
+
+  it('Space on the same bundle takes back its changes, and a change made by hand stays', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:gen-guard', 'feature:sec-patterns']);
+    cursorToArea(driver, 'safety');
+    driver.press('enter', 'down', 'down', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:content-rules', 'feature:gen-guard', 'feature:sec-patterns']);
+    cursorToBundle(driver, 'checks-all');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:content-rules']);
+    expect(driver.state.message).toBe('Took back the changes of Refuse risky file edits. Changes made by hand stay.');
+  });
+
+  it('Space on a bundle that is on asks what to do, and "Leave it as it is" closes the question', () => {
+    const driver = cursorToBundle(bundleDriver(), 'solo-one', 'area');
+    driver.press(' ');
+    expect(viewName(driver)).toBe('menu');
+    const labels = driver.lines().join('\n');
+    expect(labels).toContain('Turn on the rest');
+    expect(labels).toContain('Turn the bundle off');
+    driver.press('down', 'down', 'enter');
+    expect(viewName(driver)).toBe('groups');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('Space on a bundle by hand opens the steps to set it, and changes nothing', () => {
+    const driver = cursorToBundle(bundleDriver(), 'session-hand', 'area');
+    driver.press(' ');
+    expect(viewName(driver)).toBe('bundle-details');
+    expect(driver.text()).toContain('Do this by hand');
+    expect(driver.text()).toContain('1. Hand core: Run `omc sample init` in your shell.');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('a search word of a bundle title finds the bundle before its features, each once', () => {
+    const driver = bundleDriver().press('/', 'chat', 'enter');
+    const lines = driver.lines();
+    const bundle = lines.findIndex((line) => line.includes('Chat notifications'));
+    const feature = lines.findIndex((line) => line.includes('Chat core'));
+    expect(bundle).toBe(2);
+    expect(feature).toBeGreaterThan(bundle);
+    // A feature's own row names its home, the bundle, in its right-hand column.
+    expect(lines[feature]).toContain('Chat notifications');
+  });
+
+  it('a word that only a guide text holds finds its feature, and a word of a bundle guide finds the bundle', () => {
+    expect(bundleDriver().press('/', 'marmalade').text()).toContain('Route dc');
+    expect(bundleDriver().press('/', 'rhubarb', 'enter').text()).toContain('Chat notifications');
+  });
+});
+
+describe('features screen: a bundle', () => {
+  it('shows the about row with what it is used with, the core, the routes and the add-ons', () => {
+    const driver = cursorToBundle(bundleDriver(), 'chat').press('enter');
+    expect(viewName(driver)).toBe('bundle');
+    const text = driver.text();
+    expect(text).toContain('About this bundle   Used with: /configure');
+    expect(text).toContain('Core');
+    expect(text).toContain('Pick at least one: Where the messages go');
+    expect(text).toContain('Add-ons');
+    expect(text).toContain('Chat ledger');
+  });
+
+  it('Enter on the about row opens the whole description of the bundle', () => {
+    const driver = cursorToBundle(bundleDriver(), 'chat').press('enter', 'enter');
+    expect(viewName(driver)).toBe('bundle-details');
+    expect(driver.text()).toContain('Sends messages to a chat, rhubarb style.');
+  });
+
+  it('Space on a member changes it by hand: the change is not the bundle\'s, so "a" keeps it', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press('enter', 'down', ' ');
+    expect(driver.state.pending.get('feature:sec-patterns')).toMatchObject({ to: 'on' });
+    expect(driver.state.pending.get('feature:sec-patterns')?.bundle).toBeUndefined();
+    driver.press('a');
+    expect(driver.state.pending.get('feature:sec-patterns')).toMatchObject({ to: 'on' });
+    expect(driver.state.pending.get('feature:sec-patterns')?.bundle).toBeUndefined();
+    expect(driver.state.message ?? '').not.toContain('Took back');
+  });
+
+  it('Space on a switch that depends turns it on, and the second press turns it off', () => {
+    const driver = new Driver(patchedModel({ 'sec-patterns': { state: 'depends', whenUnset: { state: 'depends', note: 'On in repositories.' } } }), NORMAL, BUNDLE_CATALOG);
+    cursorToBundle(driver, 'checks-all').press('enter', 'down', ' ');
+    expect(driver.state.pending.get('feature:sec-patterns')?.to).toBe('on');
+    driver.press(' ');
+    expect(driver.state.pending.get('feature:sec-patterns')?.to).toBe('off');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+  });
+
+  it('in a search, the second Space on a switch that depends goes on to off', () => {
+    const driver = new Driver(patchedModel({ 'sec-patterns': { state: 'depends', whenUnset: { state: 'depends', note: 'On in repositories.' } } }), NORMAL, BUNDLE_CATALOG);
+    driver.press('/', 'sec-patterns', 'enter', ' ');
+    expect(driver.state.pending.get('feature:sec-patterns')?.to).toBe('on');
+    driver.press(' ');
+    expect(driver.state.pending.get('feature:sec-patterns')?.to).toBe('off');
+  });
+
+  it('a route that waits from the list keeps its row when the bundle takes it back, and the cursor stays on it', () => {
+    const driver = bundleDriver().press('/', 'way-5', 'enter', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:way-5']);
+    cursorToBundle(driver, 'multi', 'area').press('enter', 'down', 'down', 'down', 'down');
+    expect(cursorKey(driver)).toBe('feature:way-5');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(cursorKey(driver)).toBe('feature:way-5');
+    expect(driver.text()).toContain('Way 4');
+  });
+
+  it('Space on a route of "one" refuses a second route while the first one is on', () => {
+    // The route that is on comes first, so Pr flow is the second row under the heading.
+    const driver = cursorToBundle(bundleDriver(), 'solo-one', 'area').press('enter', 'down', 'down', ' ');
+    expect(driver.state.message).toBe('Turn off Auto merge first; only one of these can be on.');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('shows "more" behind the routes, and Enter on it shows all of them', () => {
+    const driver = cursorToBundle(bundleDriver(), 'multi', 'area').press('enter');
+    expect(driver.text()).toContain('2 more');
+    expect(driver.text()).not.toContain('Way 5');
+    driver.press('down', 'down', 'down', 'down', 'enter');
+    expect(driver.text()).toContain('Way 5');
+    expect(driver.text()).not.toContain('more');
+  });
+
+  it('keeps the cursor row on a small terminal while moving through the bundle', () => {
+    const driver = cursorToBundle(bundleDriver({ columns: 40, rows: 10 }), 'multi', 'area').press('enter');
+    for (let step = 0; step < 8; step++) {
+      driver.press('down');
+      expect(driver.lines().some((line) => line.startsWith(' › '))).toBe(true);
+    }
+  });
+
+  it('two presses on a route in the middle leave nothing waiting, and the cursor stays on the same switch', () => {
+    const driver = cursorToBundle(bundleDriver(), 'multi', 'area').press('enter', 'down', 'down');
+    const before = cursorKey(driver);
+    expect(before).toBe('feature:way-2');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:way-2']);
+    expect(cursorKey(driver)).toBe(before);
+    driver.press(' ');
+    expect(driver.state.pending.size).toBe(0);
+    expect(cursorKey(driver)).toBe(before);
+  });
+});
+
+describe('features screen: picks and menus', () => {
+  it('Space picks a route, Enter goes on, and the picked route and its core wait for the save', () => {
+    const driver = cursorToBundle(bundleDriver(), 'chat').press(' ');
+    expect(viewName(driver)).toBe('pick');
+    driver.press('enter');
+    expect(driver.state.message).toBe('Pick at least one first.');
+    driver.press(' ', 'enter');
+    expect(viewName(driver)).toBe('groups');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'feature:route-dc']);
+  });
+
+  it('Esc in the pick leaves the bundle with nothing changed', () => {
+    const driver = cursorToBundle(bundleDriver(), 'chat').press(' ', 'escape');
+    expect(viewName(driver)).toBe('groups');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('for "one", a second pick replaces the first', () => {
+    const driver = cursorToBundle(bundleDriver(), 'deliver', 'area').press(' ');
+    expect(viewName(driver)).toBe('pick');
+    driver.press(' ', 'down', ' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:merge-later']);
+  });
+
+  it('a costs-money core asks first, and Enter on its default "Do not turn on" changes nothing', () => {
+    const driver = cursorToBundle(bundleDriver(), 'paid').press(' ');
+    expect(viewName(driver)).toBe('menu');
+    expect(driver.text()).toContain('Costs money in Paid summaries?');
+    expect(driver.text()).toContain('› Do not turn on this bundle');
+    driver.press('enter');
+    expect(viewName(driver)).toBe('groups');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('"Turn them on too" puts the core and the paid add-on into the waiting changes', () => {
+    const driver = cursorToBundle(bundleDriver(), 'paid').press(' ', 'down', 'down', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:paid-core', 'feature:paid-extra']);
+  });
+
+  it('when the core and an add-on both cost money, a third answer turns the bundle on without the add-on', () => {
+    const driver = cursorToBundle(bundleDriver(), 'paid').press(' ', 'down');
+    expect(driver.text()).toContain('› Turn it on without: Paid extra');
+    driver.press('enter');
+    expect(pendingKeys(driver)).toEqual(['feature:paid-core']);
+    const confirm = driver.press('s').wholeText();
+    expect(confirm).toContain('! Costs money');
+    expect(confirm).toContain('Paid extra: you left it out');
+  });
+
+  it('the filter of the pick takes letters, Backspace and Enter, and Ctrl+C still asks to quit', () => {
+    const driver = cursorToBundle(bundleDriver(), 'chat').press(' ', '/', 'tgx', 'backspace');
+    expect(driver.state.view).toMatchObject({ name: 'pick', query: 'tg', typing: true });
+    expect(driver.text()).toContain('Filter: tg_');
+    driver.press('enter', ' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'feature:route-tg']);
+    const other = cursorToBundle(bundleDriver(), 'chat').press(' ', '/', 'interrupt');
+    expect(other.commands).toEqual([{ kind: 'quit' }]);
+  });
+
+  it('an add-on that costs money is left out by "Leave these out", and the rest stays', () => {
+    const driver = cursorToBundle(bundleDriver(), 'extras', 'area').press(' ');
+    expect(driver.text()).toContain('› Leave these out');
+    driver.press('enter');
+    expect(pendingKeys(driver)).toEqual(['feature:extras-core']);
+  });
+
+  it('a removed protection asks in its own menu, and the default answer "Leave these out" keeps the switch', () => {
+    const driver = new Driver(patchedModel({ 'gen-guard': { effects: [{ kind: 'removes-protection', when: 'on', text: 'Lets it pass.' }] } }), NORMAL, BUNDLE_CATALOG);
+    cursorToBundle(driver, 'checks-all').press(' ');
+    expect(viewName(driver)).toBe('menu');
+    expect(driver.text()).toContain('Removes protection in Refuse risky file edits?');
+    expect(driver.text()).toContain('› Leave these out');
+    driver.press('enter');
+    expect(viewName(driver)).toBe('groups');
+    expect(pendingKeys(driver)).toEqual(['feature:sec-patterns']);
+  });
+
+  it('a costs-money consent and a protection consent come one after another, and each answer decides its own', () => {
+    const driver = new Driver(
+      patchedModel({
+        'gen-guard': { effects: [{ kind: 'costs-money', when: 'on', text: 'Costs.' }] },
+        'sec-patterns': { effects: [{ kind: 'removes-protection', when: 'on', text: 'Lets it pass.' }] },
+      }),
+      NORMAL,
+      BUNDLE_CATALOG,
+    );
+    cursorToBundle(driver, 'checks-all').press(' ');
+    expect(driver.text()).toContain('Costs money in Refuse risky file edits?');
+    driver.press('down', 'enter');
+    expect(driver.text()).toContain('Removes protection in Refuse risky file edits?');
+    expect(viewName(driver)).toBe('menu');
+    driver.press('enter');
+    expect(viewName(driver)).toBe('groups');
+    expect(pendingKeys(driver)).toEqual(['feature:gen-guard']);
+  });
+});
+
+describe('features screen: a bundle and the save', () => {
+  it('a save that fails for one switch says so, and after the results the bundle prepares that switch again', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press(' ', 's', 'y');
+    const saved = patchedModel({ 'sec-patterns': { state: 'on', source: 'settings' } });
+    driver.send({
+      type: 'saved',
+      results: [
+        { target: { feature: 'sec-patterns' }, status: 'changed', message: '' },
+        { target: { feature: 'gen-guard' }, status: 'failed', message: 'The file could not be written.' },
+      ],
+      model: saved,
+    });
+    expect(exitCodeOf(driver.state)).toBe(1);
+    expect(driver.text()).toContain('The file could not be written.');
+    driver.press('enter');
+    expect(driver.state.plans.size).toBe(0);
+    expect(viewName(driver)).toBe('groups');
+    // One part is on in the files, so Space asks first: "Turn on the rest" prepares the failed switch again.
+    cursorToBundle(driver, 'checks-all').press(' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:gen-guard']);
+  });
+
+  it('Space on an add-on the bundle adds leaves it out of the save, and the confirmation says so', () => {
+    const driver = cursorToBundle(bundleDriver(), 'paid').press(' ', 'down', 'down', 'enter');
+    driver.press('enter', 'down', 'down', ' ');
+    expect(pendingKeys(driver)).toEqual(['feature:paid-core']);
+    const confirm = driver.press('s').wholeText();
+    expect(confirm).toContain('Paid extra: you left it out');
+    driver.press('y');
+    expect(driver.saves()[0].changes.map((change) => change.target)).toEqual([{ feature: 'paid-core' }]);
+  });
+
+  it('when every switch of a bundle is kept, the menu says so and how to turn a protecting switch off', () => {
+    const both = patchedModel({
+      'sec-patterns': { state: 'on', source: 'settings', effects: [{ kind: 'removes-protection', when: 'off', text: 'Lets it pass.' }] },
+      'gen-guard': { state: 'on', source: 'settings', effects: [{ kind: 'removes-protection', when: 'off', text: 'Lets it pass when off.' }] },
+    });
+    const driver = cursorToBundle(new Driver(both, NORMAL, BUNDLE_CATALOG), 'checks-all').press(' ', 'down', 'enter');
+    expect(viewName(driver)).toBe('menu');
+    expect(driver.state.view).toMatchObject({ title: 'Nothing to turn off here' });
+    expect(flat(driver.text())).toContain(`Gen guard: kept: turning it off removes protection. ${PROTECTION_HINT}`);
+  });
+
+  it('turning a bundle off keeps a protecting part, says how to turn it off, and that takes its own confirmation', () => {
+    const protecting = patchedModel({
+      'sec-patterns': { state: 'on', source: 'settings' },
+      'gen-guard': { state: 'on', source: 'settings', effects: [{ kind: 'removes-protection', when: 'off', text: 'Lets it pass when off.' }] },
+    });
+    const off = cursorToBundle(new Driver(protecting, NORMAL, BUNDLE_CATALOG), 'checks-all').press(' ', 'down', 'enter');
+    expect(off.state.message).toBe('1 change waiting for Refuse risky file edits. s saves them.');
+    expect(flat(off.press('s').wholeText())).toContain(`Gen guard: kept: turning it off removes protection. ${PROTECTION_HINT}`);
+    const own = cursorToBundle(new Driver(protecting, NORMAL, BUNDLE_CATALOG), 'checks-all').press('enter', 'down', 'down', ' ', 's');
+    expect(pendingKeys(own)).toEqual(['feature:gen-guard']);
+    expect(own.wholeText()).toContain('! Removes protection');
+  });
+});
+
+describe('features screen: waiting changes and the confirmation', () => {
+  it('withPending applies the waiting switches to the model the bundles read', () => {
+    const model = fixtureModel();
+    const driver = bundleDriver();
+    const pending = new Map([
+      ['feature:route-dc', { control: { key: 'feature:route-dc' } as never, to: 'on' as const, force: false, bundle: 'chat' }],
+    ]);
+    expect(withPending(model, pending).features.find((feature) => feature.id === 'route-dc')?.state).toBe('on');
+    expect(model.features.find((feature) => feature.id === 'route-dc')?.state).toBe('off');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('the confirmation shows the conflict of a pair that a manual change turns on together', () => {
+    const driver = cursorToArea(bundleDriver(), 'teams').press('enter', ' ', 's');
+    expect(viewName(driver)).toBe('confirm');
+    const text = driver.wholeText();
+    expect(text).toContain("Get in each other's way");
+    expect(text).toContain('Both merge the same pull request.');
+  });
+});
+
+describe('features screen: a waiting change counts as saved in the needs, the plans and the counters', () => {
+  // extras-core is on and needs the switch of Sec patterns: the saved model has that gap open; with the switch on it has none.
+  const NEEDS_SEC = { state: 'on' as const, source: 'settings' as const, missing: ['Turn on Sec patterns first.'], gaps: [{ kind: 'switch' as const, text: 'Turn on Sec patterns first.', anyOf: ['sec-patterns'] }] };
+  const bundleState = (driver: Driver, id: string): string | undefined => {
+    const row = homeRows(driver.state).find((candidate) => candidate.kind === 'bundle' && candidate.bundle.id === id);
+    return row?.kind === 'bundle' ? row.bundle.state : undefined;
+  };
+
+  it('a need that a waiting switch meets is met for the bundle, the same as once that switch is saved on', () => {
+    const waiting = new Driver(patchedModel({ 'extras-core': NEEDS_SEC }), NORMAL, BUNDLE_CATALOG).find('sec-patterns').press(' ', 'escape');
+    expect(pendingKeys(waiting)).toEqual(['feature:sec-patterns']);
+    const saved = new Driver(patchedModel({ 'extras-core': { state: 'on', source: 'settings', missing: [], gaps: [] }, 'sec-patterns': { state: 'on', source: 'settings' } }), NORMAL, BUNDLE_CATALOG);
+    expect(bundleState(saved, 'extras')).toBe('on');
+    expect(bundleState(waiting, 'extras')).toBe('on');
+    expect(bundleState(new Driver(patchedModel({ 'extras-core': NEEDS_SEC }), NORMAL, BUNDLE_CATALOG), 'extras')).toBe('setup');
+  });
+
+  it('a plan of a bundle whose changes were taken back does not show in the confirmation', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:gen-guard', 'feature:sec-patterns']);
+    cursorToBundle(driver, 'checks-all').press('enter', 'down', ' ', 'down', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual([]);
+    const confirm = flat(driver.find('chat-core').press(' ', 's').wholeText());
+    expect(confirm).toContain('Chat core');
+    expect(confirm).not.toContain('Content rules');
+    expect(confirm).not.toContain('you left it out');
+  });
+
+  it('a bundle changes nothing while the files cannot be read', () => {
+    const driver = new Driver({ ...fixtureModel(), problem: 'The file cannot be read.' }, NORMAL, BUNDLE_CATALOG);
+    cursorToBundle(driver, 'checks-all').press(' ');
+    expect(driver.state.pending.size).toBe(0);
+    expect(driver.state.message).toBe('Read only: nothing can be changed. Fix it, then run omc features again.');
+  });
+
+  it('a conflict that waits from earlier is not the warning of a switch that has nothing to do with it', () => {
+    const driver = bundleDriver().find('pr-flow').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:pr-flow']);
+    cursorToBundle(driver, 'checks-all').press('enter', 'down', ' ');
+    expect(pendingKeys(driver)).toEqual(['feature:pr-flow', 'feature:sec-patterns']);
+    expect(driver.state.message ?? '').not.toContain('Both merge');
+  });
+
+  it('a need that a waiting option meets is met, and the confirmation names the feature that the option belongs to', () => {
+    const model = patchedModel({
+      'chat-core': { state: 'off', source: 'default', missing: ['Set OMC_X.'], gaps: [{ kind: 'switch', text: 'Set OMC_X.', anyOf: ['option:OMC_X'] }] },
+      'sec-patterns': {
+        state: 'on',
+        source: 'settings',
+        settings: [{ name: 'OMC_X', kind: 'option', isSet: false, title: 'Option X', summary: 'A setting.', control: switchView() }],
+      },
+    });
+    const driver = new Driver(model, NORMAL, BUNDLE_CATALOG).find('chat-core').press(' ');
+    expect(flat(driver.press('s').wholeText())).toContain('Still missing: Set OMC_X.');
+    driver.press('escape').find('sec-patterns').press('enter', 'down', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'option:OMC_X']);
+    const text = flat(driver.press('s').wholeText());
+    expect(text).not.toContain('Still missing');
+    expect(text).toContain('Needs Sec patterns: turned on in this save.');
+  });
+
+  it('a setting of a feature without a switch of its own does not warn that it does nothing without the feature', () => {
+    const model = patchedModel({
+      'hand-core': { settings: [{ name: 'OMC_HAND', kind: 'option', isSet: false, title: 'Hand option', summary: 'A setting.', control: switchView() }] },
+    });
+    const driver = new Driver(model, NORMAL, BUNDLE_CATALOG).find('hand-core').press('enter', 'down', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['option:OMC_HAND']);
+    expect(flat(driver.press('s').wholeText())).not.toContain('does nothing without it');
+  });
+
+  it('the counter of an area is the saved count, as the list it opens is', () => {
+    const driver = bundleDriver().find('sec-patterns').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:sec-patterns']);
+    expect(viewName(driver)).toBe('groups');
+    const saved = featuresIn(driver.state.model, { kind: 'group', id: 'safety' }).filter((feature) => feature.state === 'on').length;
+    const area = homeRows(driver.state).find((row) => row.kind === 'area' && row.id === 'safety');
+    expect(area).toMatchObject({ on: saved, total: 3 + 7 });
+    expect(saved).toBe(0);
+  });
+});
+
+describe('features screen: a change made by hand while a bundle is planned', () => {
+  it('a route turned off by hand is turned on again when the question picks it: the pick is the newer decision, and it counts as a change', () => {
+    const driver = new Driver(routeDcOn(), NORMAL, BUNDLE_CATALOG);
+    driver.find('route-dc').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:route-dc']);
+    cursorToBundle(driver, 'chat').press(' ', ' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'feature:route-dc']);
+    expect(driver.state.pending.get('feature:route-dc')).toMatchObject({ to: 'on', bundle: 'chat' });
+    expect(driver.state.message).toBe('2 changes waiting for Chat notifications. s saves them.');
+  });
+
+  it('a route that the question does not pick keeps its hand change, and a part turned off by hand stays off', () => {
+    const driver = new Driver(routeDcOn(), NORMAL, BUNDLE_CATALOG);
+    driver.find('route-dc').press(' ', 'escape');
+    cursorToBundle(driver, 'chat').press(' ', 'down', ' ', 'enter');
+    expect(driver.state.pending.get('feature:route-dc')).toMatchObject({ to: 'off' });
+    expect(driver.state.pending.get('feature:route-dc')?.bundle).toBeUndefined();
+    expect(driver.state.message).toBe('2 changes waiting for Chat notifications. s saves them.');
+  });
+
+  it('a core switch changed by hand is not counted as waiting for the bundle, and the message says it stays by hand', () => {
+    const driver = new Driver(patchedModel({ 'chat-core': { state: 'on', source: 'settings' }, 'route-dc': { state: 'on', source: 'settings' } }), NORMAL, BUNDLE_CATALOG);
+    driver.find('chat-core').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core']);
+    cursorToBundle(driver, 'chat').press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core']);
+    expect(driver.state.message).toBe('Nothing more to change for Chat notifications. Chat core stays as you set it by hand.');
+  });
+
+  it('a route turned on by hand is seen by its bundle, and does not block the bundle', () => {
+    const driver = cursorToArea(bundleDriver(), 'messages').press('enter', 'down', ' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:route-tg']);
+    cursorToBundle(driver, 'chat').press(' ');
+    expect(driver.state.message).toBe('1 change waiting for Chat notifications. s saves them.');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'feature:route-tg']);
+    expect(driver.state.pending.get('feature:route-tg')?.bundle).toBeUndefined();
+  });
+
+  it('a route turned off by hand stays off when its bundle is turned on with another route', () => {
+    const driver = new Driver(routeDcOn(), NORMAL, BUNDLE_CATALOG);
+    cursorToArea(driver, 'messages').press('enter', 'down', 'down', ' ', 'escape');
+    expect(driver.state.pending.get('feature:route-dc')?.to).toBe('off');
+    cursorToBundle(driver, 'chat').press(' ', 'down', ' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:chat-core', 'feature:route-dc', 'feature:route-tg']);
+    expect(driver.state.pending.get('feature:route-dc')?.to).toBe('off');
+    expect(driver.state.pending.get('feature:route-dc')?.bundle).toBeUndefined();
+  });
+
+  it('an add-on that is on and is turned off by hand stays off when its bundle is turned on, and is not the bundle\'s change', () => {
+    const driver = new Driver(patchedModel({ 'content-rules': { state: 'on', source: 'settings' } }), NORMAL, BUNDLE_CATALOG);
+    cursorToArea(driver, 'safety').press('enter', 'down', 'down', ' ', 'escape');
+    expect(driver.state.pending.get('feature:content-rules')).toMatchObject({ to: 'off' });
+    cursorToBundle(driver, 'checks-all').press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:content-rules', 'feature:gen-guard', 'feature:sec-patterns']);
+    expect(driver.state.pending.get('feature:content-rules')).toMatchObject({ to: 'off' });
+    expect(driver.state.pending.get('feature:content-rules')?.bundle).toBeUndefined();
+    expect(driver.state.pending.get('feature:sec-patterns')?.bundle).toBe('checks-all');
+  });
+});
+
+describe('features screen: the menu of a bundle that is on', () => {
+  it('"Turn the bundle off" waits for the save with the switch that is on, and tags it with the bundle', () => {
+    const driver = cursorToBundle(bundleDriver(), 'solo-one', 'area').press(' ', 'down', 'enter');
+    expect(viewName(driver)).toBe('groups');
+    expect(pendingKeys(driver)).toEqual(['feature:auto-merge']);
+    // Its default is off, so the plan goes back to the default (rule 11 of the disable plan), not to off.
+    expect(driver.state.pending.get('feature:auto-merge')).toMatchObject({ to: 'reset', bundle: 'solo-one' });
+  });
+
+  it('"Turn on the rest" says there is nothing left to turn on when every part is on', () => {
+    const driver = cursorToBundle(bundleDriver(), 'solo-one', 'area').press(' ', 'enter');
+    expect(driver.state.message).toBe('Nothing to turn on here.');
+    expect(driver.state.pending.size).toBe(0);
+  });
+});
+
+describe('features screen: keys inside a bundle', () => {
+  it('d on a member diagnoses that feature, and Esc comes back to the bundle', () => {
+    const driver = cursorToBundle(bundleDriver(), 'chat').press('enter', 'down', 'd');
+    expect(viewName(driver)).toBe('diagnosis');
+    expect(driver.commands).toContainEqual({ kind: 'diagnose', id: 'chat-core', ticket: 1 });
+    driver.press('escape');
+    expect(viewName(driver)).toBe('bundle');
+  });
+});
+
+describe('features screen: the rest of the keys inside a bundle', () => {
+  it('a does what Space does on the bundle: the routes of a bundle that needs a pick open the pick', () => {
+    const driver = cursorToBundle(bundleDriver(), 'chat').press('enter', 'a');
+    expect(viewName(driver)).toBe('pick');
+  });
+
+  it('Enter on a member opens the details of its feature, and Esc comes back to the bundle', () => {
+    const driver = cursorToBundle(bundleDriver(), 'chat').press('enter', 'down', 'enter');
+    expect(viewName(driver)).toBe('details');
+    expect((driver.state.view as { id: string }).id).toBe('chat-core');
+    driver.press('escape');
+    expect(viewName(driver)).toBe('bundle');
+  });
+});
+
+describe('features screen: a bundle that is on only by hand, and not saved yet', () => {
+  it('a bundle that the files hold partly, and that waiting changes turn on, says so neutrally and offers no "Take back"', () => {
+    const model = patchedModel({ 'chat-core': { state: 'on', source: 'settings' } });
+    const driver = cursorToBundle(new Driver(model, NORMAL, BUNDLE_CATALOG), 'chat').press('enter', 'down', 'down', 'down', ' ', 'a');
+    expect(viewName(driver)).toBe('menu');
+    const text = flat(driver.text());
+    expect(text).toContain('Its state comes from changes that wait for a save; s saves them.');
+    expect(text).not.toContain('Set by hand');
+    expect(text).not.toContain('Take back');
+    expect(text).not.toContain('This bundle is on.');
+    expect(text).toContain('Turn the bundle off');
+    expect(text).not.toContain('Turn on the rest');
+  });
+
+  it('"Turn the bundle off" on such a bundle turns off the part the files hold on, and nothing else', () => {
+    const model = patchedModel({ 'chat-core': { state: 'on', source: 'settings' } });
+    const driver = cursorToBundle(new Driver(model, NORMAL, BUNDLE_CATALOG), 'chat').press('enter', 'down', 'down', 'down', ' ', 'a');
+    // With no part on in the files there is no "Turn the bundle off" to choose; here it is the first option of the menu.
+    driver.press('enter');
+    expect(driver.state.pending.get('feature:chat-core')?.to).toBe('reset');
+    expect(pendingKeys(driver)).not.toContain('feature:chat-ledger');
+  });
+
+  it('a bundle with no part on in the files offers no "Turn the bundle off"', () => {
+    const driver = cursorToBundle(bundleDriver(), 'checks-all').press('enter', 'down', ' ', 'down', ' ', 'down', ' ', 'a');
+    expect(viewName(driver)).toBe('menu');
+    const text = flat(driver.text());
+    expect(text).toContain('Its state comes from changes that wait for a save; s saves them.');
+    expect(text).not.toContain('Turn the bundle off');
+    expect(text).not.toContain('Take back');
+  });
+
+  it('"Turn the bundle off" is offered when an add-on that the files hold on is on, though no core or part is', () => {
+    const model = patchedModel({ 'content-rules': { state: 'on', source: 'settings' } });
+    const driver = cursorToBundle(new Driver(model, NORMAL, BUNDLE_CATALOG), 'checks-all').press('enter', 'down', ' ', 'down', ' ', 'a');
+    expect(viewName(driver)).toBe('menu');
+    expect(flat(driver.text())).toContain('Turn the bundle off');
+  });
+
+  it('still says the bundle is on when the files hold it on, and offers the rest', () => {
+    const driver = cursorToBundle(bundleDriver(), 'solo-one', 'area').press(' ');
+    expect(flat(driver.text())).toContain('This bundle is on.');
+    expect(driver.text()).toContain('Turn on the rest');
+  });
+});
+
+describe('features screen: the line of a plan that leaves a switch on', () => {
+  const left: PlanLeft = { id: 'recall', title: 'Recall notes', role: 'core', text: 'you left it out' };
+
+  it('names the protection only when the plan turns the bundle off', () => {
+    expect(leftLine(sample(), left, 'off')).toBe(`Recall notes: you left it out. ${PROTECTION_HINT}`);
+    expect(leftLine(sample(), left, 'on')).toBe('Recall notes: you left it out');
+  });
+
+  it('puts a full stop before the hint, and does not add a second one to a sentence that has one', () => {
+    expect(leftLine(sample(), { ...left, text: 'Left off: a check is missing.' }, 'off')).toBe(`Recall notes: Left off: a check is missing. ${PROTECTION_HINT}`);
+    expect(leftLine(sample(), { ...left, text: 'you left it out.' }, 'off')).toBe(`Recall notes: you left it out. ${PROTECTION_HINT}`);
+  });
+});
+
+describe('features screen: the cursor after a question over a bundle', () => {
+  const rowUnderCursor = (driver: Driver) => {
+    const rows = bundleRows(driver.state);
+    return rows[selectableAt(rows, (driver.state.view as { cursor: number }).cursor, isSelectableBundle)];
+  };
+
+  it('is on the row it was on when the question of a route opened, when the answer adds a row above the "more" row', () => {
+    const driver = cursorToBundle(bundleDriver(), 'multi', 'area').press('enter', 'down', 'down', 'down', 'down', 'a', 'down', 'down', 'down', 'down', ' ', 'enter');
+    expect(pendingKeys(driver)).toEqual(['feature:way-5']);
+    expect(rowUnderCursor(driver)).toMatchObject({ kind: 'more', choice: 'ways' });
+  });
+
+  it('is on the same row after the question is left with Esc', () => {
+    const driver = cursorToBundle(bundleDriver(), 'multi', 'area').press('enter', 'down', 'down', 'down', 'down', 'a', 'escape');
+    expect(viewName(driver)).toBe('bundle');
+    expect(rowUnderCursor(driver)).toMatchObject({ kind: 'more', choice: 'ways' });
+  });
+});
+
+describe('features screen: a route that a bundle took over a change made by hand', () => {
+  it('gets its change by hand back when the bundle is taken back', () => {
+    const driver = new Driver(routeDcOn(), NORMAL, BUNDLE_CATALOG);
+    driver.find('route-dc').press(' ', 'escape');
+    cursorToBundle(driver, 'chat').press(' ', ' ', 'enter');
+    expect(driver.state.pending.get('feature:route-dc')).toMatchObject({ to: 'on', bundle: 'chat' });
+    cursorToBundle(driver, 'chat').press(' ');
+    expect(pendingKeys(driver)).toEqual(['feature:route-dc']);
+    expect(driver.state.pending.get('feature:route-dc')).toMatchObject({ to: 'off' });
+    expect(driver.state.pending.get('feature:route-dc')?.bundle).toBeUndefined();
+  });
+});
+
+describe('features screen: the question about money for a switch that a change by hand keeps', () => {
+  // Paid summaries without its add-on: the one part left is the one that a change by hand keeps.
+  const noAddon: Catalog = { ...BUNDLE_CATALOG, bundles: BUNDLE_CATALOG.bundles.map((bundle) => (bundle.id === 'paid' ? { ...bundle, addons: [] } : bundle)) };
+
+  it('is not asked about a core part that was set on in the files and is kept off by hand', () => {
+    const driver = new Driver(patchedModel({ 'paid-core': { state: 'on', source: 'settings' } }), NORMAL, noAddon).find('paid-core').press(' ', 'escape');
+    expect(pendingKeys(driver)).toEqual(['feature:paid-core']);
+    cursorToBundle(driver, 'paid').press(' ');
+    expect(driver.text()).not.toContain('Costs money in');
+    expect(driver.state.message).toBe('Nothing more to change for Paid summaries. Paid core stays as you set it by hand.');
+    expect(pendingKeys(driver)).toEqual(['feature:paid-core']);
+  });
+
+  it('is still asked about the money of a part that the bundle will save', () => {
+    const driver = cursorToBundle(new Driver(fixtureModel(), NORMAL, BUNDLE_CATALOG), 'paid').press(' ');
+    expect(driver.text()).toContain('Costs money in Paid summaries?');
+    expect(flat(driver.text())).toContain('Paid core: Each call is billed.');
+  });
+});
+
+describe('features screen: what a waiting switch meets', () => {
+  const waiting = (feature: FeatureView, to: 'on' | 'off' = 'on'): ReadonlyMap<string, PendingChange> =>
+    new Map([[`feature:${feature.id}`, { control: controlsOf(feature)[0] as Control, to, force: false }]]);
+  const gapsOfEmail = (model: PanelModel, pending: ReadonlyMap<string, PendingChange>): number =>
+    withPending(model, pending).features.find((feature) => feature.id === 'email')?.gaps.length ?? -1;
+  // A model whose `gapsAfter` reads the planned changes: the need of email is met only when channel is planned on.
+  const planning: PanelModel = {
+    ...sample(),
+    gapsAfter: (feature, changes) =>
+      feature === 'email' && !changes.some((change) => change.id === 'channel' && change.to === 'on') ? [switchGap('Turn on channel first.', 'channel')] : [],
+  };
+
+  it('a switch that waits meets the need of another feature', () => {
+    expect(gapsOfEmail(sample(), waiting(CHANNEL))).toBe(0);
+  });
+
+  it('a need that gapsAfter reads with the planned change is met only when the change is planned on', () => {
+    expect(gapsOfEmail(planning, waiting(CHANNEL))).toBe(0);
+    expect(gapsOfEmail(planning, waiting(CHANNEL, 'off'))).toBe(1);
+  });
+});
+
+describe('features screen: a need that the planned values decide, in the real panel', () => {
+  const LIMIT = 'Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.';
+  const home = join(tmpdir(), 'omc-features-screen-budget-no-such-home');
+  const panelWith = (env: Record<string, string>): PanelModel =>
+    loadPanelWith({ ...defaultDeps(), env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...env }, home, cwd: home });
+
+  it('turning on "Stop a run at its budget" without a limit shows the missing limit, in the description and in the confirmation', () => {
+    const driver = new Driver(panelWith({}), NORMAL).find('budget-enforce').press(' ', 'enter');
+    expect(driver.state.pending.get('feature:budget-enforce')?.to).toBe('on');
+    expect(aboutOf(driver.state)?.note).toContain(LIMIT);
+    expect(flat(driver.press('s').wholeText())).toContain(LIMIT);
+  });
+
+  it('with a limit in the shell, turning it on shows no missing limit', () => {
+    const driver = new Driver(panelWith({ OMC_RUN_BUDGET_USD: '5' }), NORMAL).find('budget-enforce').press(' ', 'enter');
+    expect(driver.state.pending.get('feature:budget-enforce')?.to).toBe('on');
+    expect(aboutOf(driver.state)?.note ?? '').not.toContain(LIMIT);
+    expect(flat(driver.press('s').wholeText())).not.toContain(LIMIT);
+  });
+});
+
+describe('features screen: a switch that another place decides', () => {
+  const home = join(tmpdir(), 'omc-features-screen-held-no-such-home');
+  const panelWith = (env: Record<string, string>): PanelModel =>
+    loadPanelWith({ ...defaultDeps(), env: { HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...env }, home, cwd: home });
+  const SHELL_DECIDES = 'The shell sets it; change it there. A change here would do nothing.';
+
+  it('Space on a switch that the shell holds changes nothing, and says who decides it', () => {
+    const driver = new Driver(panelWith({ OMC_TASK_LIST: '0' }), NORMAL).find('task-list').press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(driver.state.message).toBe(SHELL_DECIDES);
+  });
+
+  it('Space on a switch with modes that the shell holds does not open the modes, and Enter in its details does not either', () => {
+    const list = new Driver(panelWith({ OMC_BUDGET_ENFORCE: 'hard' }), NORMAL).find('budget-enforce').press(' ');
+    expect(viewName(list)).toBe('list');
+    expect(pendingKeys(list)).toEqual([]);
+    expect(list.state.message).toBe(SHELL_DECIDES);
+    const details = new Driver(panelWith({ OMC_BUDGET_ENFORCE: 'hard' }), NORMAL).find('budget-enforce').press('enter', 'enter');
+    expect(viewName(details)).toBe('details');
+    expect(pendingKeys(details)).toEqual([]);
+    expect(details.state.message).toBe(SHELL_DECIDES);
+  });
+
+  it('Space on a setting that the shell holds changes nothing, and says who decides it', () => {
+    const model = sample({
+      features: sample().features.map((feature) =>
+        feature.id !== 'recall'
+          ? feature
+          : {
+              ...feature,
+              settings: feature.settings.map((setting) =>
+                setting.name !== 'OMC_RECALL_DEEP' || setting.control === undefined
+                  ? setting
+                  : { ...setting, control: { ...setting.control, source: 'shell' as const, held: 'The shell sets it; change it there.' } },
+              ),
+            },
+      ),
+    });
+    const driver = new Driver(model).find('recall').press('enter');
+    for (let step = 0; step < 40 && !driver.lines().some((line) => line.startsWith(' › ') && line.includes('Deep recall')); step += 1) driver.press('down');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(driver.state.message).toBe(SHELL_DECIDES);
+  });
+
+  it('a switch that the project file holds says so, and names the command that writes the own setting', () => {
+    const project = mkdtempSync(join(tmpdir(), 'omc-features-screen-project-'));
+    try {
+      mkdirSync(join(project, '.claude'));
+      writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_TASK_LIST: '0' } }));
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: project, CLAUDE_CONFIG_DIR: join(project, 'user-claude') }, home: project, cwd: project });
+      const driver = new Driver(model, NORMAL).find('task-list').press(' ');
+      expect(pendingKeys(driver)).toEqual([]);
+      expect(driver.state.message).toContain('sets it; change it there.');
+      expect(driver.state.message).toContain('A change here would do nothing in this project.');
+      expect(driver.state.message).toContain('omc features enable task-list or omc features disable task-list; the project file still wins here.');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('a need that the shell holds is not proposed, and stays in the confirmation as still missing', () => {
+    const driver = new Driver(panelWith({ OMC_TASK_LIST: '0' }), NORMAL).find('task-journal').press(' ');
+    expect(viewName(driver)).toBe('list');
+    expect(pendingKeys(driver)).toEqual(['feature:task-journal']);
+    const text = flat(driver.press('s').wholeText());
+    expect(text).toContain('Still missing:');
+    expect(text).not.toContain('turned on in this save');
+  });
+
+  it('a switch that the shell holds on counts as on for a conflict, so the pair warns when its partner turns on', () => {
+    const model = patchedModel({
+      'pr-flow': { state: 'on', source: 'shell', held: 'The shell sets it; change it there.' },
+      'auto-merge': { state: 'off', source: 'default' },
+    });
+    const driver = new Driver(model, NORMAL, BUNDLE_CATALOG).find('auto-merge').press(' ', 's');
+    expect(viewName(driver)).toBe('confirm');
+    expect(driver.wholeText()).toContain("Get in each other's way");
+    expect(driver.wholeText()).toContain('Both merge the same pull request.');
+  });
+
+  it('a bundle plan leaves a core switch that the shell holds to the steps by hand, and adds no change for it', () => {
+    const model = patchedModel({ 'chat-core': { state: 'off', source: 'shell', held: 'The shell sets it; change it there.' } });
+    const driver = cursorToBundle(new Driver(model, NORMAL, BUNDLE_CATALOG), 'chat').press(' ', ' ', 'enter', 's');
+    expect(pendingKeys(driver)).not.toContain('feature:chat-core');
+    expect(flat(driver.wholeText())).toContain('Chat core: The shell sets it; change it there.');
+  });
+
+  it('a switch that the shell and settings.json set to the same value takes the change, and says the shell may win', () => {
+    const config = mkdtempSync(join(tmpdir(), 'omc-features-screen-config-'));
+    const saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = config;
+    try {
+      writeFileSync(join(config, 'settings.json'), JSON.stringify({ env: { OMC_TASK_LIST: '1' } }));
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: home, CLAUDE_CONFIG_DIR: config, OMC_TASK_LIST: '1' }, home, cwd: home });
+      const driver = new Driver(model, NORMAL).find('task-list').press(' ', 's');
+      expect(viewName(driver)).toBe('confirm');
+      expect(flat(driver.wholeText())).toContain('If your shell profile exports this value, it wins over what is saved here.');
+      expect(pendingKeys(driver)).toEqual(['feature:task-list']);
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = saved;
+      rmSync(config, { recursive: true, force: true });
+    }
+  });
+
+  it('a manual switch that the project file holds names the instruction for it, not an omc command that cannot write it', () => {
+    const project = mkdtempSync(join(tmpdir(), 'omc-features-screen-manual-'));
+    try {
+      mkdirSync(join(project, '.claude'));
+      writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_BASH_INTERCEPT: 'cat' } }));
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: project, CLAUDE_CONFIG_DIR: join(project, 'user-claude') }, home: project, cwd: project });
+      const driver = new Driver(model, NORMAL).find('bash-intercept').press(' ');
+      expect(pendingKeys(driver)).toEqual([]);
+      expect(driver.state.message).toContain('.claude/settings.json sets it; change it there.');
+      expect(driver.state.message).toContain('Set OMC_BASH_INTERCEPT to a comma list of rules');
+      expect(driver.state.message).not.toContain('omc features');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('a security switch that the shell forces on by OMC_SECURITY=strict takes no change, and names OMC_SECURITY', () => {
+    const driver = new Driver(panelWith({ OMC_SECURITY: 'strict' }), NORMAL).find('security-restrict-tool-paths').press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(driver.state.message).toBe('OMC_SECURITY=strict in the shell forces this on; change OMC_SECURITY there. A change here would do nothing.');
+  });
+
+  it('a security switch that a project file forces on by OMC_SECURITY=strict takes no change, and no omc command is offered for it', () => {
+    const project = mkdtempSync(join(tmpdir(), 'omc-features-screen-strict-'));
+    try {
+      mkdirSync(join(project, '.claude'));
+      writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: project, CLAUDE_CONFIG_DIR: join(project, 'user-claude') }, home: project, cwd: project });
+      const driver = new Driver(model, NORMAL).find('security-restrict-tool-paths').press(' ');
+      expect(pendingKeys(driver)).toEqual([]);
+      expect(driver.state.message).toBe('OMC_SECURITY=strict in .claude/settings.json forces this on; change OMC_SECURITY there. A change here would do nothing.');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('a route that another route holds on names who holds it, when the choice refuses the change', () => {
+    const model = patchedModel({
+      'pr-flow': { state: 'on', source: 'shell', held: 'The shell sets it; change it there.' },
+      'auto-merge': { state: 'off', source: 'default' },
+    });
+    const rival = model.features.find((feature) => feature.id === 'pr-flow')?.title;
+    const driver = cursorToBundle(new Driver(model, NORMAL, BUNDLE_CATALOG), 'solo-one', 'area').press('enter');
+    for (let step = 0; step < 40 && !driver.lines().some((line) => line.startsWith(' › ') && /auto[- ]merge/i.test(line)); step += 1) driver.press('down');
+    driver.press(' ');
+    expect(pendingKeys(driver)).toEqual([]);
+    expect(driver.state.message).toBe(`Turn off ${rival} first; only one of these can be on. The shell sets it; change it there.`);
+  });
+
+  it('a strict mode that settings.json sets, and a waiting change that turns security off: the save comes first', () => {
+    const config = mkdtempSync(join(tmpdir(), 'omc-features-screen-strict-user-'));
+    try {
+      writeFileSync(join(config, 'settings.json'), JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+      process.env.CLAUDE_CONFIG_DIR = config;
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: config, CLAUDE_CONFIG_DIR: config }, home: config, cwd: config });
+      const driver = new Driver(model, NORMAL).find('security').press(' ').find('security-restrict-tool-paths').press(' ');
+      expect(pendingKeys(driver)).toEqual(['feature:security']);
+      expect(driver.state.message).toBe('Save the change that turns security off first, then change this switch.');
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+      rmSync(config, { recursive: true, force: true });
+    }
+  });
+
+  it('the same strict mode without a waiting change still says that settings.json decides it, and names OMC_SECURITY', () => {
+    const config = mkdtempSync(join(tmpdir(), 'omc-features-screen-strict-plain-'));
+    try {
+      writeFileSync(join(config, 'settings.json'), JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+      process.env.CLAUDE_CONFIG_DIR = config;
+      const model = loadPanelWith({ ...defaultDeps(), env: { HOME: config, CLAUDE_CONFIG_DIR: config }, home: config, cwd: config });
+      const driver = new Driver(model, NORMAL).find('security-restrict-tool-paths').press(' ');
+      expect(pendingKeys(driver)).toEqual([]);
+      expect(driver.state.message).toBe('OMC_SECURITY=strict in settings.json forces this on; change OMC_SECURITY there. A change here would do nothing.');
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+      rmSync(config, { recursive: true, force: true });
+    }
+  });
+});
+

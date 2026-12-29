@@ -280,11 +280,14 @@ export function detectBrowser({
 
 /**
  * The Firefox that the native driver starts: `executablePath` when the profile names one (null when it is not an executable
- * file), otherwise the firefox on PATH or in a usual install folder. Null when none is found.
+ * file), otherwise the firefox on PATH or in a usual install folder. Null when none is found. The path is absolute: the hub starts
+ * Firefox from another folder than the one a relative path was checked in.
  */
 export function findFirefox({ executablePath, env = process.env, platform = process.platform, fsRoot = '', home = homedir() } = {}) {
-  if (executablePath !== undefined) return isExecutableFile(executablePath) ? executablePath : null;
-  return findBrowserIn(['Firefox'], { env, platform, fsRoot, home })?.path ?? null;
+  const absolute = (path) => ((platform === 'win32' ? win32 : posix).isAbsolute(path) ? path : resolve(path));
+  if (executablePath !== undefined) return isExecutableFile(executablePath) ? absolute(executablePath) : null;
+  const found = findBrowserIn(['Firefox'], { env, platform, fsRoot, home });
+  return found ? absolute(found.path) : null;
 }
 
 // Links followed when a chain is read: the same bound the kernel puts on symbolic link resolution.

@@ -2960,7 +2960,7 @@ ciEvidenceCmd
  */
 const ledgerCmd = program
   .command('ledger')
-  .description('Notification event ledger: status, query, verify');
+  .description('Log of sent notifications: status, query, verify');
 
 ledgerCmd
   .command('status')
@@ -4201,7 +4201,7 @@ operateCmd
  */
 const crashCmd = program
   .command('crash')
-  .description('Crash journal of hooks, the MCP server and the CLI (written with OMC_CRASH_LOG=1)');
+  .description('Log of OMC failures of hooks, the MCP server and the CLI (written with OMC_CRASH_LOG=1)');
 
 crashCmd
   .command('list')

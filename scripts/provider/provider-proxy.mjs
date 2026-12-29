@@ -65,6 +65,7 @@ import zlib from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
 const { ProfileError, accountsOf, isKeyless, isPrivateNetworkHost, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
 const vision = require('./lib/vision.cjs');
@@ -2957,6 +2958,8 @@ function isMain() {
 }
 
 if (isMain()) {
+  // The switches of the user's settings.json go into the environment before main reads it (see lib/user-switches.cjs).
+  loadUserSwitches(process.env);
   main(process.argv.slice(2), process.env).then((code) => {
     if (code !== null && code !== undefined) process.exitCode = code;
   });

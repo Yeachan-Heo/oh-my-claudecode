@@ -21,6 +21,11 @@
 // Exit codes: 2 bad configuration or usage, 3 no key or no slot, 4 quota gate refusal, 6 the local model service of the profile is not
 // ready (its last stderr lines follow the message), 127 `claude`
 // cannot be started, otherwise the exit code of `claude` (128 + signal number after a signal).
+const { loadUserSwitches } = require('./lib/user-switches.cjs');
+
+// The switches of the user's settings.json go into the environment before the first read of process.env.
+loadUserSwitches(process.env);
+
 const { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } = require('node:fs');
 const { spawn } = require('node:child_process');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;

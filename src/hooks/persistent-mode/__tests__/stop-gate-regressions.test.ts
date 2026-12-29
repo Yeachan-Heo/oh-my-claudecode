@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execSync, spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { delimiter, dirname, join, win32 } from 'path';
+import { delimiter, dirname, isAbsolute, join, win32 } from 'path';
 import { fileURLToPath } from 'url';
 import { checkPersistentModes } from '../index.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import type { StopContext } from '../../todo-continuation/index.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
@@ -406,6 +407,59 @@ describe('Stop gate regressions', () => {
 
     it('releases the stop when the reply in the printed artifact approves', async () => {
       expect(await blocksWith('codex-artifact-approval', codexRunTurn(runCommand, codexApproval))).toBe(false);
+    });
+
+    it('resolves a relative artifact path printed under a relative OMC_STATE_DIR', async () => {
+      const sessionId = 'codex-relative-state-dir';
+      const previousStateDir = process.env.OMC_STATE_DIR;
+      const previousCwd = process.cwd();
+      process.env.OMC_STATE_DIR = '.state';
+      process.chdir(testDir);
+      try {
+        const omcRoot = getOmcRoot(testDir);
+        const stateDir = join(omcRoot, 'state', 'sessions', sessionId);
+        mkdirSync(stateDir, { recursive: true });
+        writeFileSync(join(stateDir, 'ralph-state.json'), JSON.stringify({
+          active: true,
+          iteration: 2,
+          max_iterations: 10,
+          session_id: sessionId,
+          started_at: nowIso(),
+          prompt: 'Finish the task',
+        }));
+        writeFileSync(join(stateDir, 'ralph-verification-state.json'), JSON.stringify({
+          pending: true,
+          completion_claim: 'Task is complete',
+          verification_attempts: 0,
+          max_verification_attempts: 3,
+          requested_at: nowIso(),
+          original_task: 'Finish the task',
+          critic_mode: 'codex',
+          request_id: 'req-codex-1',
+        }));
+        const artifactDir = join(omcRoot, 'artifacts', 'ask');
+        const artifactPath = join(artifactDir, 'codex-verify-the-task.md');
+        mkdirSync(artifactDir, { recursive: true });
+        writeFileSync(artifactPath, askArtifact('verify the task', codexApproval));
+        writeFileSync(artifactPath.replace(/\.md$/, '.reply.json'), JSON.stringify({ exitCode: 0, stdout: codexApproval }));
+        expect(isAbsolute(artifactPath)).toBe(false);
+        const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+          'Bash',
+          { command: runCommand },
+          `${artifactPath}\n`,
+        ));
+
+        const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+        expect(result.shouldBlock).toBe(false);
+      } finally {
+        process.chdir(previousCwd);
+        if (previousStateDir === undefined) {
+          delete process.env.OMC_STATE_DIR;
+        } else {
+          process.env.OMC_STATE_DIR = previousStateDir;
+        }
+      }
     });
 
     it('keeps blocking when the reply refuses', async () => {
@@ -1058,8 +1112,8 @@ describe('Stop gate regressions', () => {
       expect(run.blocks).toBe(false);
     });
 
-    it('carries the reasons of a rejecting reply into the continuation message, cut to the echo limit', async () => {
-      const reasons = `Missing tests for the stop gate ${'and more detail '.repeat(30)}`;
+    it('carries the reasons of a rejecting reply into the continuation message, cut to the feedback limit', async () => {
+      const reasons = `Missing tests for the stop gate ${'and more detail '.repeat(200)}`;
       const run = await codexRun('codex-reject-reasons', { stdout: `VERDICT: REJECT\n${reasons}\n${APPROVAL}\n` });
       expect(run.blocks).toBe(true);
       expect(run.message).toContain('Missing tests for the stop gate');
@@ -1073,6 +1127,45 @@ describe('Stop gate regressions', () => {
       });
       expect(run.blocks).toBe(true);
       expect(run.message).toContain('CODEX CRITIC REJECTED');
+    });
+
+    it('keeps the findings of a multi-line Codex rejection in the persisted feedback and continuation prompt', async () => {
+      const sessionId = 'codex-run-reject-findings';
+      const run = await codexRun(sessionId, {
+        stdout: `**VERDICT: REJECT**\nCritical: the guard has no regression test.\nFix: add a test for the caller path.\n`,
+      });
+      expect(run.blocks).toBe(true);
+      expect(run.message).toContain('Critical: the guard has no regression test.');
+      expect(run.message).toContain('Fix: add a test for the caller path.');
+      const state = JSON.parse(
+        readFileSync(join(sessionDir(sessionId), 'ralph-verification-state.json'), 'utf8'),
+      ) as { architect_feedback?: string };
+      expect(state.architect_feedback).toContain('**VERDICT: REJECT**');
+      expect(state.architect_feedback).toContain('Critical: the guard has no regression test.');
+      expect(state.architect_feedback).toContain('Fix: add a test for the caller path.');
+    });
+
+    it('keeps the findings of a Codex rejection that ends with its verdict', async () => {
+      const run = await codexRun('codex-run-reject-last', {
+        stdout: `Critical: the guard has no regression test.\n\n**VERDICT: REJECT**\n`,
+      });
+      expect(run.blocks).toBe(true);
+      expect(run.message).toContain('**VERDICT: REJECT**');
+      expect(run.message).toContain('Critical: the guard has no regression test.');
+    });
+
+    it('bounds long Codex rejection feedback', async () => {
+      const sessionId = 'codex-run-reject-long';
+      const run = await codexRun(sessionId, {
+        stdout: `**VERDICT: REJECT**\n${'a'.repeat(10_000)}END\n`,
+      });
+      expect(run.blocks).toBe(true);
+      const state = JSON.parse(
+        readFileSync(join(sessionDir(sessionId), 'ralph-verification-state.json'), 'utf8'),
+      ) as { architect_feedback?: string };
+      expect(state.architect_feedback).toContain('**VERDICT: REJECT**');
+      expect(state.architect_feedback).not.toContain('END');
+      expect(state.architect_feedback?.length).toBeLessThanOrEqual(2000);
     });
   });
 

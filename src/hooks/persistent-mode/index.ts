@@ -13,7 +13,7 @@ import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { constants, existsSync, readFileSync, unlinkSync, statSync, fstatSync, openSync, readSync, closeSync, mkdirSync } from 'fs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { basename, dirname, isAbsolute, join, normalize, sep } from 'path';
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'path';
 import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
@@ -1240,7 +1240,7 @@ function askArtifactDirOf(locator: AskArtifactLocator, path: string): string {
   const root = containing[0] ?? locator.workingDir;
   let dir = locator.artifactDirs.get(root);
   if (dir === undefined) {
-    dir = join(getOmcRoot(root), 'artifacts', 'ask');
+    dir = resolve(root, getOmcRoot(root), 'artifacts', 'ask');
     locator.artifactDirs.set(root, dir);
   }
   return dir;
@@ -1312,6 +1312,7 @@ function readCodexReply(artifactPath: string, spawnedAt: number): string | null 
 /**
  * Codex replies of one Bash run. `omc ask` prints only the path of its artifact, so the path is read from the output:
  * it must be a `codex-*.md` directly inside the artifact directory of its worktree, and its reply comes from readCodexReply.
+ * A relative path (when OMC_STATE_DIR is relative) is resolved against the root of this working tree.
  */
 function readCodexRunReplies(toolResultText: string, artifacts: AskArtifactLocator, spawnedAt: number | null): string[] {
   if (spawnedAt === null) {
@@ -1321,10 +1322,10 @@ function readCodexRunReplies(toolResultText: string, artifacts: AskArtifactLocat
   const replies: string[] = [];
   for (const line of toolResultText.split('\n')) {
     const candidate = line.trim();
-    if (!isAbsolute(candidate) || !candidate.endsWith('.md')) {
+    if (!candidate.endsWith('.md')) {
       continue;
     }
-    const path = normalize(candidate);
+    const path = resolve(artifacts.workingDir, candidate);
     if (!basename(path).startsWith('codex-') || normalizeWorktreePath(dirname(path)) !== normalizeWorktreePath(askArtifactDirOf(artifacts, path))) {
       continue;
     }
@@ -1343,6 +1344,7 @@ const CODEX_REJECTION_WORDS: ReadonlySet<string> = new Set(['REJECTED', 'REJECT'
 const CODEX_APPROVAL_WORDS: ReadonlySet<string> = new Set(['APPROVE', 'APPROVED']);
 // The words the stop gate reads on a VERDICT line, as the message for a reply with another word names them.
 const CODEX_ACCEPTED_WORDS = 'APPROVE, APPROVED, REJECT, REJECTED, ITERATE';
+const MAX_CODEX_REJECTION_FEEDBACK_CHARS = 2000;
 const CODEX_VERDICT_LABEL = /^VERDICT:/i;
 const CODEX_VERDICT_WORD = /^VERDICT:\s*\[?\s*([A-Za-z_]+)/i;
 const CODEX_NEXT_LINE_WORD = /^\[?\s*([A-Za-z_]+)/;
@@ -1384,8 +1386,8 @@ function isVerdictTemplate(text: string): boolean {
  * any other word (or an empty line) does neither. Then the reply is still open, and `unrecognized` carries that word, so the
  * stop gate can say so. A reply without a VERDICT line keeps the rule for prose: a line that starts with a rejecting word and
  * ends it, or continues with `:`, `.`, `,`, `;` or ` - `, rejects, and otherwise the reply approves. Prose such as "No critical
- * issues found." or "Rejected inputs are handled correctly." does not reject. A rejection carries the reply's text, cut to the
- * echo limit.
+ * issues found." or "Rejected inputs are handled correctly." does not reject. A rejection carries the reply's text with its
+ * findings, cut to MAX_CODEX_REJECTION_FEEDBACK_CHARS so that a long reply cannot bloat the state or the continuation message.
  */
 function codexReplyVerdict(text: string): CodexVerdict {
   const lines = text.split('\n').map((raw) => raw.replace(/[*`]/g, '').replace(/^[\s#>-]+|[\s#>-]+$/g, ''));
@@ -1403,7 +1405,7 @@ function codexReplyVerdict(text: string): CodexVerdict {
 
   if (words.length > 0) {
     const last = words[words.length - 1] ?? '';
-    const rejected = (): CodexVerdict => ({ rejected: true, approves: false, feedback: truncatePromptForEcho(text.trim()), unrecognized: null });
+    const rejected = (): CodexVerdict => ({ rejected: true, approves: false, feedback: truncatePromptForEcho(text, MAX_CODEX_REJECTION_FEEDBACK_CHARS - 1), unrecognized: null });
     if (words.some((word) => CODEX_REJECTION_WORDS.has(word)) && words.some((word) => CODEX_APPROVAL_WORDS.has(word))) {
       return rejected();
     }
@@ -1417,7 +1419,7 @@ function codexReplyVerdict(text: string): CodexVerdict {
   }
 
   if (lines.some((line) => CODEX_REJECTION_START_LINE.test(line))) {
-    return { rejected: true, approves: false, feedback: truncatePromptForEcho(text.trim()), unrecognized: null };
+    return { rejected: true, approves: false, feedback: truncatePromptForEcho(text, MAX_CODEX_REJECTION_FEEDBACK_CHARS - 1), unrecognized: null };
   }
   return { rejected: false, approves: true, feedback: '', unrecognized: null };
 }
