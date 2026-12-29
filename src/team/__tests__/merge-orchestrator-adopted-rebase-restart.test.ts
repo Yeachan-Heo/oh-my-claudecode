@@ -246,6 +246,29 @@ describe('a worker-started rebase that finishes between two owners', () => {
     expect(inLeader(resolved)).toBe(true);
   }, 30_000);
 
+  it.each(['same owner', 'successor'] as const)(
+    'keeps adopted rebase evidence across a malformed HEAD reflog (%s)',
+    async (next) => {
+      const { owner, worker, finish, startSuccessor, inLeader } = await stopOwnerDuringRebase('on', 'leader', true);
+      const resolved = finish();
+      const reported = git(worker.worktreePath, 'rev-parse', '--git-path', 'logs/HEAD');
+      const reflogPath = isAbsolute(reported) ? reported : join(worker.worktreePath, reported);
+      const saved = readFileSync(reflogPath, 'utf-8');
+      writeFileSync(reflogPath, 'malformed reflog entry\n');
+      await owner.pollOnce();
+      writeFileSync(reflogPath, saved);
+
+      if (next === 'successor') {
+        await owner.drainAndStop({ handOff: true });
+        await startSuccessor();
+      } else {
+        for (let poll = 0; poll < 5; poll += 1) await owner.pollOnce();
+      }
+      expect(inLeader(resolved)).toBe(true);
+    },
+    30_000,
+  );
+
   it.each(unreadableFiles)('publishes nothing from another branch after one failed read of %s with reflogs %s', async (name, reflogs) => {
     const { base, owner, finish } = await stopOwnerDuringRebase(reflogs, 'foreign', true, name);
     await owner.pollOnce();
