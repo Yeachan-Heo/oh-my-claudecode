@@ -4,8 +4,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { execFileSync, execSync } from 'child_process';
-import { isAbsolute, join } from 'path';
+import { execFileSync, execSync, spawn } from 'child_process';
+import { delimiter, isAbsolute, join } from 'path';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, cpSync } from 'fs';
 import { tmpdir } from 'os';
 import process from 'process';
@@ -190,32 +190,33 @@ describe('PostToolUse reminders and statistics: delegation notes, session withou
       }));
       expect(edit()).toContain('Code modified');
       expect(edit()).toContain('Code modified');
-      const saved = JSON.parse(readFileSync(statsPathOf(tempDir), 'utf8'));
-      expect(saved.sessions.unknown?.advisory_emitted).toBeUndefined();
     });
   });
 
-  it('shows a reminder without recording it while another process holds the statistics lock, and still counts the call', () => {
+  it('shows the reminder once while another process holds the statistics lock, because the marks need no lock', () => {
     withTempDir((tempDir) => {
       mkdirSync(join(tempDir, '.claude'), { recursive: true });
       const lock = acquireStateFileLockAtPathSync(`${statsPathOf(tempDir)}.lock`, 50, true);
       expect(lock).toBeTruthy();
-      let output;
+      const edit = () => callHook(tempDir, {
+        session_id: 'session-busy-lock',
+        tool_name: 'Edit',
+        tool_input: { file_path: join(tempDir, 'a.ts'), old_string: 'a', new_string: 'b' },
+        tool_response: 'The file has been updated successfully.',
+      });
+      let first;
+      let second;
       try {
-        output = callHook(tempDir, {
-          session_id: 'session-busy-lock',
-          tool_name: 'Edit',
-          tool_input: { file_path: join(tempDir, 'a.ts'), old_string: 'a', new_string: 'b' },
-          tool_response: 'The file has been updated successfully.',
-        });
+        first = edit();
+        second = edit();
       } finally {
         releaseStateFileLockSync(lock);
       }
-      expect(output.continue).toBe(true);
-      expect(contextOf(output)).toContain('Code modified');
+      expect(first.continue).toBe(true);
+      expect(contextOf(first)).toContain('Code modified');
+      expect(contextOf(second)).not.toContain('Code modified');
       const saved = JSON.parse(readFileSync(statsPathOf(tempDir), 'utf8'));
-      expect(saved.sessions['session-busy-lock'].total_calls).toBe(1);
-      expect(saved.sessions['session-busy-lock'].advisory_emitted).toBeUndefined();
+      expect(saved.sessions['session-busy-lock'].total_calls).toBe(2);
     });
   });
 });
@@ -2244,6 +2245,80 @@ describe('agent reminder for wider searches (OMC_AGENT_REMINDER)', () => {
       });
       const texts = Array.from({ length: 11 }, () => contextOf(search(tempDir, sessionId, 'Grep')));
       expect(texts.filter((text) => text.includes(REMINDER)).length).toBe(1);
+    });
+  });
+
+  it('is not shown without a session id, however many searches run', () => {
+    withTempDir((tempDir) => {
+      const texts = Array.from({ length: 15 }, () => contextOf(runPostToolVerifier(
+        { cwd: tempDir, tool_name: 'Grep', tool_input: SEARCH_INPUTS.Grep, tool_response: SEARCH_RESPONSES.Grep },
+        { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: join(tempDir, '.claude'), OMC_AGENT_REMINDER: '1' },
+      )));
+      expect(texts.some((text) => text.includes(REMINDER))).toBe(false);
+    });
+  });
+});
+
+describe('advisory marks (once-per-session advisories shown by hook processes)', () => {
+  const contextOf = (output) => output.hookSpecificOutput?.additionalContext ?? '';
+  const editInput = (tempDir, sessionId) => ({
+    cwd: tempDir,
+    session_id: sessionId,
+    tool_name: 'Edit',
+    tool_input: { file_path: join(tempDir, 'a.ts'), old_string: 'a', new_string: 'b' },
+    tool_response: 'The file has been updated successfully.',
+  });
+  const hookEnv = (tempDir, extra = {}) => ({ HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: join(tempDir, '.claude'), ...extra });
+
+  // One hook process, started without waiting for the others, so that several of them claim the same mark at the same time.
+  const runHookAsync = (input, env) => new Promise((resolveRun, rejectRun) => {
+    const fixture = scopedHookEnvironment(input.cwd, env);
+    const child = spawn(process.execPath, [SCRIPT_PATH], { cwd: input.cwd, env: fixture.childEnv });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (error) => { fixture.cleanup(); rejectRun(error); });
+    child.on('close', (code) => {
+      fixture.cleanup();
+      if (code !== 0) rejectRun(new Error(`hook exited ${code}: ${stderr}`));
+      else resolveRun(JSON.parse(stdout.trim()));
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+
+  // 'held': another process holds the statistics lock for the whole race, as a slow lock start would make the hooks wait for it.
+  it.each(['free', 'held'])('shows the reminder once when twenty hook processes claim it at the same moment (statistics lock %s)', async (state) => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'post-tool-marks-'));
+    let lock;
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: tempDir, stdio: 'pipe' });
+      mkdirSync(join(tempDir, '.claude'), { recursive: true });
+      if (state === 'held') lock = acquireStateFileLockAtPathSync(`${join(tempDir, '.claude', '.session-stats.json')}.lock`, 50, true);
+      const input = editInput(tempDir, 'marks-parallel');
+      const outputs = await Promise.all(Array.from({ length: 20 }, () => runHookAsync(input, hookEnv(tempDir))));
+      expect(outputs.filter((output) => contextOf(output).includes('Code modified')).length).toBe(1);
+    } finally {
+      if (lock) releaseStateFileLockSync(lock);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it('writes the mark without starting a child process', () => {
+    withTempDir((tempDir) => {
+      // Stand-ins that record a call: a claim that starts a process to read a start time would leave a line here.
+      const bin = join(tempDir, 'bin');
+      const record = join(tempDir, 'started.txt');
+      mkdirSync(bin);
+      for (const name of ['powershell', 'pwsh', 'ps', 'wmic']) {
+        writeFileSync(join(bin, name), `#!/bin/sh\necho ${name} >> "${record}"\n`, { mode: 0o755 });
+      }
+      const output = runPostToolVerifier(
+        editInput(tempDir, 'marks-no-child'),
+        hookEnv(tempDir, { PATH: `${bin}${delimiter}${process.env.PATH}` }),
+      );
+      expect(contextOf(output)).toContain('Code modified');
+      expect(existsSync(record)).toBe(false);
     });
   });
 });

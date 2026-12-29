@@ -15,6 +15,7 @@ import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getOmcConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
+import { clearMainSessionMarks } from './lib/advisory-marks.mjs';
 import { emitUpdateTelemetry, flushUpdateTelemetry } from './lib/update-telemetry.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
@@ -2529,32 +2530,12 @@ function exitIfHandoverAbandoned() {
   if (handoverAbandoned) process.stdout.write('', () => process.exit(0));
 }
 
-// The advisories the PostToolUse verifier showed once per session (post-tool-verifier.mjs, advisory_emitted in its session stats) are
-// shown again after a compact or clear, since the host dropped the text they were in. Only the main session's keys (no ':') are removed:
-// a subagent's keys ('<agent_id>:<key>') stay, and so do the other fields and sessions. A missing, unreadable or unwritten file leaves
-// the session start as it is.
-function clearSessionAdvisories(statsFile, sessionId) {
+// The advisories the PostToolUse verifier showed once per session are shown again after a compact or clear, since the host dropped
+// the text they were in. Only the main session's marks are removed (scripts/lib/advisory-marks.mjs keeps the agent reminder's mark):
+// a subagent's marks and the session flags stay. A failure leaves the session start as it is.
+function clearSessionAdvisories(configDir, sessionId) {
   try {
-    if (!existsSync(statsFile)) return;
-    const stats = JSON.parse(readFileSync(statsFile, 'utf-8'));
-    const sessions = stats?.sessions;
-    if (typeof sessions !== 'object' || sessions === null || Array.isArray(sessions)) return;
-    if (!Object.hasOwn(sessions, sessionId)) return;
-    const session = sessions[sessionId];
-    if (typeof session !== 'object' || session === null || Array.isArray(session) || !Object.hasOwn(session, 'advisory_emitted')) return;
-    const advisories = session.advisory_emitted;
-    const isRecord = typeof advisories === 'object' && advisories !== null && !Array.isArray(advisories);
-    if (isRecord) for (const key of Object.keys(advisories)) if (!key.includes(':')) delete advisories[key];
-    // The field goes once no subagent key is left, as it did when the whole record was removed.
-    if (!isRecord || Object.keys(advisories).length === 0) delete session.advisory_emitted;
-    // Same write as saveStats in post-tool-verifier.mjs: a temporary file, then rename.
-    const tmpFile = `${statsFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
-    try {
-      writeFileSync(tmpFile, JSON.stringify(stats, null, 2));
-      renameSync(tmpFile, statsFile);
-    } catch {
-      try { unlinkSync(tmpFile); } catch {}
-    }
+    clearMainSessionMarks(configDir, sessionId);
   } catch {
     // never breaks the session start
   }
@@ -2594,7 +2575,7 @@ async function main() {
       }
     }
     if ((data.source === 'compact' || data.source === 'clear') && deltaSessionId) {
-      clearSessionAdvisories(join(configDir, '.session-stats.json'), deltaSessionId);
+      clearSessionAdvisories(configDir, deltaSessionId);
     }
     const directory = validateCwd(rawDirectory);
     // A /clear or /resume hands the teams of this host to the new session. It also runs outside git and outside a workspace: the

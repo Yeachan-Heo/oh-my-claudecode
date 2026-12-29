@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -228,8 +229,30 @@ function readSessionStats(home: string): { sessions: Record<string, Record<strin
   return JSON.parse(readFileSync(join(home, '.claude', '.session-stats.json'), 'utf-8')) as { sessions: Record<string, Record<string, any>> };
 }
 
+/**
+ * The advisory marks a session holds, read from the mark files the hook writes (scripts/lib/advisory-marks.mjs): 'key' for the main
+ * session, 'agentId:key' for a subagent, sorted. Session flags are not advisories and are left out.
+ */
+function advisoryMarks(home: string, sessionId: string): string[] {
+  const sessionDir = join(home, '.claude', '.session-advisories', createHash('sha256').update(sessionId).digest('hex'));
+  let entries: string[];
+  try {
+    entries = readdirSync(sessionDir, { recursive: true }) as string[];
+  } catch {
+    return [];
+  }
+  const marks: string[] = [];
+  for (const entry of entries) {
+    if (!entry.endsWith('.json') || entry.startsWith('flags')) continue;
+    const body = JSON.parse(readFileSync(join(sessionDir, entry), 'utf-8')) as { agent: string | null; key: string };
+    marks.push(body.agent ? `${body.agent}:${body.key}` : body.key);
+  }
+  return marks.sort();
+}
+
 function replay(calls: HookCall[], event: string, input: Record<string, unknown>, home: string, toolName?: string): void {
-  const env = hookEnv(home);
+  // OMC_DEBUG_HOOKS=1 makes run.cjs write its timeout line for a UserPromptSubmit hook as well, where assertNotTimedOut looks for it.
+  const env = { ...hookEnv(home), OMC_DEBUG_HOOKS: '1' };
   for (const group of HOOKS[event] ?? []) {
     if (!matcherMatches(group.matcher, toolName)) continue;
     for (const hook of group.hooks) {
@@ -245,7 +268,7 @@ function replay(calls: HookCall[], event: string, input: Record<string, unknown>
         encoding: 'utf-8',
         timeout: Math.max(30_000, Math.min((hook.timeout ?? 10) * 1000, 60_000)),
       });
-      assertNotTimedOut(`${event} ${script}`, result.stderr);
+      assertNotTimedOut(`${event} ${script}`, result);
       if (result.status !== 0) {
         throw new Error(`${event} ${script} exited ${result.status}: ${result.stderr}`);
       }
@@ -500,7 +523,7 @@ describe('default hook context budget', () => {
     expect(post('agent-a')).toContain('Code modified.');
     runSessionStart(home, project, sessionId, 'compact');
 
-    expect(Object.keys(readSessionStats(home).sessions[sessionId].advisory_emitted)).toEqual(['agent-a:edit-verify']);
+    expect(advisoryMarks(home, sessionId)).toEqual(['agent-a:edit-verify']);
     expect(post()).toContain('Code modified.');
     expect(post('agent-a')).not.toContain('Code modified.');
   }, 120_000);
@@ -540,7 +563,8 @@ describe('default hook context budget', () => {
 
     expect(after[sessionA]).toEqual(before[sessionA]);
     expect(after[sessionB].tool_counts).toEqual(before[sessionB].tool_counts);
-    expect(after[sessionB]).not.toHaveProperty('advisory_emitted');
+    expect(advisoryMarks(home, sessionB)).toEqual([]);
+    expect(advisoryMarks(home, sessionA)).toEqual(['edit-verify']);
     expect(post(sessionA)).not.toContain('Code modified.');
     expect(post(sessionB)).toContain('Code modified.');
   }, 120_000);
@@ -562,8 +586,7 @@ describe('default hook context budget', () => {
     expect(post('agent-b')).toContain('Code modified.');
     expect(post('agent-b')).not.toContain('Code modified.');
     expect(post()).not.toContain('Code modified.');
-    expect(Object.keys(readSessionStats(home).sessions[sessionId].advisory_emitted).sort())
-      .toEqual(['agent-a:edit-verify', 'agent-b:edit-verify', 'edit-verify']);
+    expect(advisoryMarks(home, sessionId)).toEqual(['agent-a:edit-verify', 'agent-b:edit-verify', 'edit-verify']);
   }, 120_000);
 
   it('adds the subagent summary to an Agent result and repeats it while the agents run', () => {
@@ -587,25 +610,51 @@ describe('default hook context budget', () => {
     expect(post()).toContain('Running: 1 [explore] | Completed: 2');
   }, 120_000);
 
-  it('keeps at most 200 advisory keys per session and drops the oldest', () => {
+  it('drops the marks of a session that leaves the statistics', () => {
     const home = tempDir('omc-hook-budget-home-');
     mkdirSync(join(home, '.claude'), { recursive: true });
     const project = makeProject();
     const transcript = join(project, 'session.jsonl');
     writeFileSync(transcript, '');
-    const sessionId = 'hook-budget-advisory-cap';
-    const emitted: Record<string, number> = {};
-    for (let i = 0; i < 200; i += 1) emitted[`agent-${i}:edit-verify`] = 1_000 + i;
-    writeFileSync(join(home, '.claude', '.session-stats.json'), JSON.stringify({
-      sessions: { [sessionId]: { tool_counts: {}, last_tool: '', total_calls: 0, started_at: 1, advisory_emitted: emitted } },
-    }));
-    const edit = editFixture(project, 'return a + b; // cap');
+    const edit = editFixture(project, 'return a + b; // evict');
+    const post = (sessionId: string) => runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response);
 
-    expect(runPostToolVerifier(home, project, transcript, sessionId, 'Edit', edit.input, edit.response, 'agent-new')).toContain('Code modified.');
-    const kept = readSessionStats(home).sessions[sessionId].advisory_emitted as Record<string, number>;
-    expect(Object.keys(kept)).toHaveLength(200);
-    expect(kept).not.toHaveProperty('agent-0:edit-verify');
-    expect(kept).toHaveProperty('agent-1:edit-verify');
-    expect(kept).toHaveProperty('agent-new:edit-verify');
+    expect(post('hook-budget-evicted')).toContain('Code modified.');
+    expect(advisoryMarks(home, 'hook-budget-evicted')).toEqual(['edit-verify']);
+
+    // The evicted session becomes the oldest of 101 sessions, so the next call drops it from the statistics and its marks with it.
+    const stats = readSessionStats(home);
+    stats.sessions['hook-budget-evicted'].updated_at = 1;
+    for (let i = 0; i < 99; i += 1) {
+      stats.sessions[`hook-budget-filler-${i}`] = { tool_counts: {}, last_tool: '', total_calls: 0, started_at: 1, updated_at: 1_900_000_000 };
+    }
+    writeFileSync(join(home, '.claude', '.session-stats.json'), JSON.stringify(stats));
+
+    expect(post('hook-budget-newest')).toContain('Code modified.');
+    expect(readSessionStats(home).sessions['hook-budget-evicted']).toBeUndefined();
+    expect(advisoryMarks(home, 'hook-budget-evicted')).toEqual([]);
+  }, 120_000);
+
+  it('keeps the agent reminder once per session across a compact start', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-reminder-compact';
+    const search = () => runPostToolVerifier(home, project, transcript, sessionId, 'Grep', { pattern: 'x' }, 'src/a.ts:1: x');
+    const reminder = 'can be delegated to an agent';
+    const previous = process.env.OMC_AGENT_REMINDER;
+    process.env.OMC_AGENT_REMINDER = '1';
+    try {
+      const before = Array.from({ length: 11 }, () => search());
+      expect(before.filter(text => text.includes(reminder)).length).toBe(1);
+      runSessionStart(home, project, sessionId, 'compact');
+      const after = Array.from({ length: 12 }, () => search());
+      expect(after.some(text => text.includes(reminder))).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_AGENT_REMINDER;
+      else process.env.OMC_AGENT_REMINDER = previous;
+    }
   }, 120_000);
 });
