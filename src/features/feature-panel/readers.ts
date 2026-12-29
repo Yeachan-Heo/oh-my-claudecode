@@ -13,6 +13,7 @@ import { autoMemoryEnabled } from '../../../scripts/lib/auto-memory-store.mjs';
 // @ts-expect-error the discipline counts are a standalone hook-safe JavaScript module
 import { disciplineOn as disciplineOnScript } from '../../../scripts/lib/discipline.mjs';
 import { homeassistantSwitchOn } from '../../notifications/channel-actions.js';
+import { presenceProfilesConfigured } from '../../lib/presence.js';
 import { notificationsFileEnabled, replyEnabledFromConfig } from '../../notifications/config.js';
 import type { ReaderName, Source } from './types.js';
 
@@ -55,10 +56,14 @@ export const READERS: Partial<Record<ReaderName, Reader>> = {
   AUTO_CHECK: () => fileOutcome(hasAutoCheckEntries(), 'config-file'),
   AUTO_CHECKPOINT: ({ env, cwd }) => ({ on: autoCheckpointsOn(cwd, env), source: 'default' }),
   REPLY_ENABLED: ({ env }) => fileOutcome(replyEnabledFromConfig(env), 'config-file'),
-  // notifications.enabled in the config file: true gives on, false gives off, and no section gives no answer, so whenUnset decides.
-  // OMC_NOTIFY is read by the switch itself, not here.
-  NOTIFY: () => {
-    const enabled = notificationsFileEnabled();
+  // notifications.enabled of the profile that OMC_NOTIFY_PROFILE names, or of the notifications section, in the order of
+  // getNotificationConfig. With no profile named and presence profiles set, notify() picks the profile when it sends, so the file
+  // gives no answer. No section gives no answer either: whenUnset decides. OMC_NOTIFY is read by the switch itself, not here.
+  NOTIFY: ({ env, lookup }) => {
+    const named = lookup('OMC_NOTIFY_PROFILE')?.value;
+    const profile = typeof named === 'string' && named !== '' ? named : undefined;
+    if (profile === undefined && presenceProfilesConfigured(env)) return null;
+    const enabled = notificationsFileEnabled(profile);
     return enabled === undefined ? null : { on: enabled, source: 'config-file' };
   },
   // The channel is on through a list that names it. Each list is checked alone, by the function the channel uses, so the

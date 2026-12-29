@@ -297,6 +297,18 @@ export interface PanelModel {
   problem?: string;
   /** The project settings files that cannot be read, by their names in the project, for example `.claude/settings.json`, joined with ` and `. Their values are not seen. */
   projectProblemFile?: string;
+  /**
+   * The gaps a feature has once the given changes are saved, read with the values the changes give (`when` conditions see them). Set by
+   * loadPanelWith; a function, so JSON drops it. A model built by hand has none, and its gaps are the ones it holds.
+   */
+  gapsAfter?: (feature: string, changes: readonly PlannedChange[]) => Gap[];
+}
+
+/** A change that is planned or waiting, for `gapsAfter`: a feature id, or `option:<name>` for a setting. */
+export interface PlannedChange {
+  id: SwitchId;
+  to: 'on' | 'off' | 'reset';
+  mode?: string;
 }
 
 export interface Change {

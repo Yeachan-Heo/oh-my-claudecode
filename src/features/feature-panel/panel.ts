@@ -42,10 +42,12 @@ import type {
   FeatureAdapter,
   FeatureEntry,
   FeatureView,
+  Gap,
   Mode,
   Need,
   OnOff,
   PanelModel,
+  PlannedChange,
   ReaderName,
   Registry,
   SecondSource,
@@ -53,6 +55,7 @@ import type {
   SettingView,
   Source,
   Switch,
+  SwitchId,
   SwitchView,
   ViewState,
   WhenUnset,
@@ -385,8 +388,8 @@ const ALSO_ON_START = 'Also on through another variable';
  * when its own switch is 0 or the variable is not set. Each note names the variables to turn off.
  */
 const ALSO_ON = {
-  HOMEASSISTANT: `${ALSO_ON_START}: homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this bundle off again. Its own switch, OMC_HOMEASSISTANT, is set off too.`,
-  HOMEASSISTANT_TOOLS: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1. Turn it off, then turn this bundle off again. Its own switch is the homeassistant item in OMC_ENABLE_TOOLS.`,
+  HOMEASSISTANT: `${ALSO_ON_START}: homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this off again; turning it off also sets OMC_HOMEASSISTANT to 0.`,
+  HOMEASSISTANT_TOOLS: `${ALSO_ON_START}: OMC_HOMEASSISTANT=1. Set OMC_HOMEASSISTANT to 0 or remove it, then turn this off again. This feature's own switch is the homeassistant item in OMC_ENABLE_TOOLS.`,
 } as const;
 
 type AlsoOnReader = keyof typeof ALSO_ON;
@@ -807,6 +810,46 @@ interface Built {
   ctx: Ctx;
 }
 
+/** The switch of a planned change: a feature's, or a setting's (`option:<name>`). */
+function switchOfPlanned(id: SwitchId, registry: Registry): Switch | undefined {
+  if (id.startsWith('option:')) {
+    const name = id.slice('option:'.length);
+    const setting = registry.settings.find((candidate) => candidate.kind === 'option' && candidate.name === name);
+    return setting?.kind === 'option' ? setting.switch : undefined;
+  }
+  return registry.features.find((feature) => feature.id === id)?.switch;
+}
+
+/**
+ * The values that planned changes give the variables and the features, so the needs that read them see the saved state. An env switch
+ * takes its on value (its mode when the change names one), its off value, or no value after a reset; a list takes the item in or out.
+ * A config or manual switch gives no value here, so the needs that read it keep what they read now.
+ */
+function plannedOverlay(
+  changes: readonly PlannedChange[],
+  registry: Registry,
+  base: NeedContext,
+): { env: Map<string, string | undefined>; features: Map<string, boolean> } {
+  const env = new Map<string, string | undefined>();
+  const features = new Map<string, boolean>();
+  for (const change of changes) {
+    const sw = switchOfPlanned(change.id, registry);
+    if (sw === undefined) continue;
+    if (!change.id.startsWith('option:') && change.to !== 'reset') features.set(change.id, change.to === 'on');
+    const written = sw.kind === 'env' ? { name: sw.env, on: sw } : sw.kind === 'command' && sw.env !== undefined ? { name: sw.env.env, on: sw.env } : undefined;
+    if (written !== undefined) {
+      const value = change.to === 'on' ? (change.mode ?? written.on.on) : change.to === 'off' ? written.on.off : undefined;
+      env.set(written.name, value);
+    } else if (sw.kind === 'list') {
+      const current = env.has(sw.env) ? (env.get(sw.env) ?? '') : (base.envValue(sw.env) ?? '');
+      const kept = listItemsOf(sw.env, current).filter((item) => item !== sw.item);
+      const on = change.to === 'on' || (change.to === 'reset' && (sw.unsetItems ?? []).includes(sw.item));
+      env.set(sw.env, (on ? [...kept, sw.item] : kept).join(','));
+    }
+  }
+  return { env, features };
+}
+
 /** Reads every switch of the registry. It starts no program: a program is only looked for on PATH. */
 function buildPanel(deps: PanelDeps): Built {
   const ctx = contextOf(deps);
@@ -864,6 +907,18 @@ function buildPanel(deps: PanelDeps): Built {
     features,
     ...(ctx.layers.problem === undefined ? {} : { problem: ctx.layers.problem }),
     ...(ctx.layers.projectProblemFile === undefined ? {} : { projectProblemFile: ctx.layers.projectProblemFile }),
+    gapsAfter: (feature: string, changes: readonly PlannedChange[]): Gap[] => {
+      const pair = pairs.find((candidate) => candidate.feature.id === feature);
+      if (pair === undefined) return [];
+      const base = needsOf(pair.feature, pair.ctx);
+      const planned = plannedOverlay(changes, deps.registry, base);
+      const next: NeedContext = {
+        ...base,
+        envValue: (name) => (planned.env.has(name) ? planned.env.get(name) : base.envValue(name)),
+        featureOn: (id) => (planned.features.has(id) ? planned.features.get(id) === true : base.featureOn(id)),
+      };
+      return missingGaps(pair.feature.needs, next, deps.registry);
+    },
   };
   return { model, ctx };
 }
@@ -897,10 +952,10 @@ const SESSION_PROBE = 'OMC_PANEL_PROBE';
 /**
  * In a Claude Code session, drops the shell values of switches that differ from settings.json, also when settings.json lacks them. The
  * session keeps the environment it started with, so a shell value there is an earlier value, not the one the file holds. Outside a
- * Claude Code session, or when settings.json cannot be read, nothing changes. `old` names the variables that were dropped.
+ * Claude Code session, or when settings.json cannot be read, nothing changes. `old` maps the variables that were dropped to their shell values.
  */
-export function withoutOldSessionValues(deps: PanelDeps): { deps: PanelDeps; old: ReadonlySet<string> } {
-  const unchanged = { deps, old: new Set<string>() };
+export function withoutOldSessionValues(deps: PanelDeps): { deps: PanelDeps; old: ReadonlyMap<string, string> } {
+  const unchanged = { deps, old: new Map<string, string>() };
   if (deps.env.CLAUDECODE !== '1') return unchanged;
   try {
     readUserSettingsEnv(SESSION_PROBE);
@@ -908,23 +963,30 @@ export function withoutOldSessionValues(deps: PanelDeps): { deps: PanelDeps; old
     return unchanged;
   }
   const env: NodeJS.ProcessEnv = { ...deps.env };
-  const old = new Set<string>();
+  const old = new Map<string, string>();
   for (const name of sessionNamesOf(deps.registry)) {
     if (!Object.hasOwn(deps.env, name)) continue;
     if (readUserSettingsEnv(name) === deps.env[name]) continue;
+    old.set(name, deps.env[name]);
     delete env[name];
-    old.add(name);
   }
   return { deps: { ...deps, env }, old };
 }
 
 const SESSION_OLD_NOTE = 'This session still holds an earlier value; start a new session. If your shell sets it, change it there.';
 
-/** The view with `oldInSession` and its note, when its variable was dropped by `withoutOldSessionValues`. */
-function markOld<T extends SwitchView>(view: T, sw: Switch | undefined, old: ReadonlySet<string>): T {
+/**
+ * The view with `oldInSession` and its note, when its variable was dropped by `withoutOldSessionValues`. A tool group is also decided by
+ * OMC_DISABLE_TOOLS, so it is marked when the dropped value or the value in settings.json names it (`namedByDisable`).
+ */
+function markOld<T extends SwitchView>(
+  view: T,
+  sw: Switch | undefined,
+  old: ReadonlyMap<string, string>,
+  namedByDisable: (item: string) => boolean,
+): T {
   const name = sw === undefined ? undefined : sessionVariableOf(sw);
-  // A tool group also depends on OMC_DISABLE_TOOLS, which the session may hold from an earlier value.
-  const disabledOld = sw?.kind === 'list' && sw.env === 'OMC_ENABLE_TOOLS' && old.has('OMC_DISABLE_TOOLS');
+  const disabledOld = sw?.kind === 'list' && sw.env === 'OMC_ENABLE_TOOLS' && old.has('OMC_DISABLE_TOOLS') && namedByDisable(sw.item);
   if (!disabledOld && (name === undefined || !old.has(name))) return view;
   const note = view.note === undefined ? SESSION_OLD_NOTE : `${view.note} ${SESSION_OLD_NOTE}`;
   return { ...view, oldInSession: true, note };
@@ -938,6 +1000,11 @@ export function loadBundlePanelWith(deps: PanelDeps): PanelModel {
   const { deps: current, old } = withoutOldSessionValues(deps);
   const model = loadPanelWith(current);
   if (old.size === 0) return model;
+  // The groups named by the dropped OMC_DISABLE_TOOLS value or by the one in settings.json, the value that now holds.
+  const droppedDisable = old.get('OMC_DISABLE_TOOLS');
+  const settingsDisable = readUserSettingsEnv('OMC_DISABLE_TOOLS');
+  const namedByDisable = (item: string): boolean =>
+    listedIn('OMC_DISABLE_TOOLS', item, droppedDisable) || listedIn('OMC_DISABLE_TOOLS', item, settingsDisable);
   const featureSwitch = new Map(deps.registry.features.map((feature) => [feature.id, feature.switch] as const));
   const optionSwitch = new Map(
     deps.registry.settings.flatMap((setting) => (setting.kind === 'option' ? [[setting.name, setting.switch] as const] : [])),
@@ -945,11 +1012,11 @@ export function loadBundlePanelWith(deps: PanelDeps): PanelModel {
   return {
     ...model,
     features: model.features.map((feature) => ({
-      ...markOld(feature, featureSwitch.get(feature.id), old),
+      ...markOld(feature, featureSwitch.get(feature.id), old, namedByDisable),
       settings: feature.settings.map((setting) =>
         setting.control === undefined
           ? setting
-          : { ...setting, control: markOld(setting.control, optionSwitch.get(setting.name), old) },
+          : { ...setting, control: markOld(setting.control, optionSwitch.get(setting.name), old, namedByDisable) },
       ),
     })),
   };

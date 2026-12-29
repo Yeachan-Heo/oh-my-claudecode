@@ -897,6 +897,26 @@ describe('consent', () => {
   });
 });
 
+describe('a core member and a use that the user set off', () => {
+  it('a core member the user turned off is turned on by the bundle, and its row says so', () => {
+    const cat = catalogOf([bundleOf('core-off', { core: [{ feature: 'budget-enforce' }] })]);
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_BUDGET_ENFORCE: 'off' })), cat, 'core-off', 'on');
+    expect(plan.rows).toContainEqual(expect.objectContaining({ id: 'budget-enforce', to: 'on', note: 'off, set by you; the bundle turns it on' }));
+  });
+
+  it('an add-on the user turned off, that the bundle takes with `with`, is turned on, and its row says so', () => {
+    const cat = POSITION({ feature: 'budget-enforce', without: 'w' });
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_BUDGET_ENFORCE: 'off' })), cat, 'pos', 'on', { with: ['budget-enforce'] });
+    expect(plan.rows).toContainEqual(expect.objectContaining({ id: 'budget-enforce', to: 'on', note: 'off, set by you; the bundle turns it on' }));
+  });
+
+  it('a use the user turned off is turned on by the bundle, and its row says so', () => {
+    const cat = catalogOf([bundleOf('uses-off', { uses: [{ anyOf: ['budget-enforce'] }] })]);
+    const plan = planBundle(loadPanelWith(depsWith({}, { OMC_BUDGET_ENFORCE: 'off' })), cat, 'uses-off', 'on');
+    expect(plan.rows).toContainEqual(expect.objectContaining({ id: 'budget-enforce', to: 'on', note: 'off, set by you; the bundle turns it on' }));
+  });
+});
+
 describe('a core member and an option the user set', () => {
   it('a core member on in another mode than the bundle uses is left as it is, and the row says so', () => {
     const cat = catalogOf([bundleOf('core-mode', { core: [{ feature: 'budget-enforce', mode: 'hard' }] })]);
@@ -905,10 +925,57 @@ describe('a core member and an option the user set', () => {
     expect(plan.left).toContainEqual(expect.objectContaining({ id: 'budget-enforce', text: 'on, shadow; the bundle uses hard' }));
   });
 
+  it('the Home Assistant tool group names the variable to turn off, and not this bundle', () => {
+    const model = loadPanelWith(depsWith({}, { OMC_ENABLE_TOOLS: 'homeassistant', OMC_HOMEASSISTANT: '1' }));
+    expect(viewOf(model, 'tools-homeassistant').note).toContain(HOME_ASSISTANT_TOOLS_HELD);
+    expect(viewOf(model, 'tools-homeassistant').note).not.toContain('this bundle');
+  });
+
   it('an option the user turned off is turned on by the bundle, and its row says it was set off by the user', () => {
     const cat = catalogOf([bundleOf('guard', { addons: [{ feature: 'team-read-guard', without: 'w', options: [{ name: 'OMC_TEAM_WORKER_PERMISSIONS', mode: 'guarded' }] }] })]);
     const plan = planBundle(loadPanelWith(depsWith({}, { OMC_TEAM_WORKER_PERMISSIONS: 'bypass' })), cat, 'guard', 'on');
     expect(plan.rows).toContainEqual(expect.objectContaining({ id: 'option:OMC_TEAM_WORKER_PERMISSIONS', note: 'off, set by you; the bundle turns it on' }));
+  });
+});
+
+describe('a need whose `when` reads the value the plan sets', () => {
+  const LIMIT_MISSING = 'Set OMC_RUN_BUDGET_USD or OMC_RUN_BUDGET_TOKENS.';
+
+  it('spending-limits without any limit: the plan lists the missing limit for budget-enforce, before the write', () => {
+    const plan = planBundle(loadPanelWith(depsWith({}, {})), CHAT, 'spending-limits', 'on');
+    expect(plan.rows.find((row) => row.id === 'budget-enforce')?.missing.join(' ')).toContain(LIMIT_MISSING);
+  });
+
+  it('spending-limits with a limit in the shell: the plan lists no missing limit', () => {
+    const plan = planBundle(loadPanelWith(depsWith({ OMC_RUN_BUDGET_USD: '5' }, {})), CHAT, 'spending-limits', 'on');
+    expect(plan.rows.find((row) => row.id === 'budget-enforce')?.missing.join(' ')).not.toContain(LIMIT_MISSING);
+  });
+
+  it('off in settings.json: the plan of spending-limits still lists the missing limit, and the view of budget-enforce stays silent', () => {
+    const d = depsWith({}, { OMC_BUDGET_ENFORCE: 'off' });
+    const plan = planBundle(loadPanelWith(d), CHAT, 'spending-limits', 'on');
+    expect(plan.rows.find((row) => row.id === 'budget-enforce')?.missing.join(' ')).toContain(LIMIT_MISSING);
+    expect(viewOf(loadPanelWith(d), 'budget-enforce').missing.join(' ')).not.toContain(LIMIT_MISSING);
+  });
+
+  it('shadow in settings.json: the view of budget-enforce stays silent about the limit', () => {
+    const d = depsWith({}, { OMC_BUDGET_ENFORCE: 'shadow' });
+    expect(viewOf(loadPanelWith(d), 'budget-enforce').missing.join(' ')).not.toContain(LIMIT_MISSING);
+  });
+
+  it('gapsAfter with a waiting change gives the gap the plan gives, so a screen that applies waiting changes sees the same', () => {
+    const model = loadPanelWith(depsWith({}, {}));
+    const waiting = [{ id: 'budget-enforce', to: 'on' as const, mode: 'hard' }];
+    expect(model.gapsAfter?.('budget-enforce', waiting).map((gap) => gap.text).join(' ')).toContain(LIMIT_MISSING);
+    expect(model.gapsAfter?.('budget-enforce', []).map((gap) => gap.text).join(' ')).not.toContain(LIMIT_MISSING);
+  });
+
+  it('a bundle that sets a `when` on another mode (active): the plan lists the token limit it needs, and not once it is set', () => {
+    const cat = catalogOf([bundleOf('active-budget', { core: [{ feature: 'budget-enforce', mode: 'active' }] })]);
+    const missing = planBundle(loadPanelWith(depsWith({}, {})), cat, 'active-budget', 'on').rows.find((row) => row.id === 'budget-enforce')?.missing;
+    expect(missing).toEqual(['Set OMC_RUN_BUDGET_TOKENS.']);
+    const set = planBundle(loadPanelWith(depsWith({ OMC_RUN_BUDGET_TOKENS: '100' }, {})), cat, 'active-budget', 'on').rows.find((row) => row.id === 'budget-enforce')?.missing;
+    expect(set).toEqual([]);
   });
 });
 
@@ -926,6 +993,27 @@ describe('notify and notifications.enabled in the config file', () => {
   it('without a notifications section the file gives no answer: the state stays depends', () => {
     writeOmcConfig({ notifyOther: true });
     expect(viewOf(loadPanelWith(depsWith()), 'notify').state).toBe('depends');
+  });
+
+  it('the named profile decides, not the section: a profile on while the section is off gives on', () => {
+    writeOmcConfig({ notifications: { enabled: false }, notificationProfiles: { work: { enabled: true } } });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY_PROFILE: 'work' })), 'notify')).toMatchObject({ state: 'on', source: 'config-file' });
+  });
+
+  it('the named profile decides, not the section: a profile off while the section is on gives off', () => {
+    writeOmcConfig({ notifications: { enabled: true }, notificationProfiles: { work: { enabled: false } } });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY_PROFILE: 'work' })), 'notify')).toMatchObject({ state: 'off', source: 'config-file' });
+  });
+
+  it('a profile name the file lacks falls back to the section, as getNotificationConfig does', () => {
+    writeOmcConfig({ notifications: { enabled: true } });
+    expect(viewOf(loadPanelWith(depsWith({ OMC_NOTIFY_PROFILE: 'missing' })), 'notify')).toMatchObject({ state: 'on', source: 'config-file' });
+  });
+
+  it('with presence profiles set and no profile named, notify() picks the profile at send time: the file gives no answer', () => {
+    writeOmcConfig({ notifications: { enabled: true } });
+    const shell = { OMC_PRESENCE_PROFILE_ACTIVE: 'desk', OMC_PRESENCE_PROFILE_AWAY: 'phone' };
+    expect(viewOf(loadPanelWith(depsWith(shell)), 'notify').state).toBe('depends');
   });
 
   it('a notifications section without a boolean enabled gives no config to OMC, so it counts as off', () => {
@@ -1052,7 +1140,9 @@ const GIT_ADDON = bundleOf('git-check', { addons: [{ feature: 'auto-checkpoint',
 
 const AUTO_CHECK_REPOS = { autoCheck: { repos: { '/work/repo': { lint: { '.ts': { argv: ['true'] } } } } } };
 const HOME_ASSISTANT_HELD =
-  'Also on through another variable: homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this bundle off again. Its own switch, OMC_HOMEASSISTANT, is set off too.';
+  'Also on through another variable: homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES. Remove it from both lists, then turn this off again; turning it off also sets OMC_HOMEASSISTANT to 0.';
+const HOME_ASSISTANT_TOOLS_HELD =
+  "Also on through another variable: OMC_HOMEASSISTANT=1. Set OMC_HOMEASSISTANT to 0 or remove it, then turn this off again. This feature's own switch is the homeassistant item in OMC_ENABLE_TOOLS.";
 
 function writeOmcConfig(value: unknown): void {
   writeFileSync(join(config, '.omc-config.json'), JSON.stringify(value));

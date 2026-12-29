@@ -19,6 +19,7 @@ import type {
   Gap,
   OptionalTexts,
   PanelModel,
+  PlannedChange,
   SwitchId,
   SwitchView,
 } from './types.js';
@@ -99,7 +100,12 @@ const NOT_REMEMBERED = 'does not remember that you turned it off';
 const LIST_NOTE = 'a list does not remember who turned it off';
 const SET_BY_YOU_NOTE = 'on, set by you -> on by default';
 const DEPENDS_NOTE = 'back to its default';
-const OPTION_OFF_BY_YOU_NOTE = 'off, set by you; the bundle turns it on';
+/** The row of a switch that the user set off by hand, which the bundle turns on. */
+const OFF_BY_YOU_NOTE = 'off, set by you; the bundle turns it on';
+
+function offByYouNoteOf(view: SwitchView): string | undefined {
+  return view.offByUser ? OFF_BY_YOU_NOTE : undefined;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Lookups
@@ -552,7 +558,7 @@ function optionPieces(
           mode: option.mode,
           gaps: [],
         }),
-        view.offByUser ? OPTION_OFF_BY_YOU_NOTE : undefined,
+        offByYouNoteOf(view),
       ),
     );
   }
@@ -575,7 +581,7 @@ function freeUnit(model: PanelModel, m: Member, order: number): Unit {
     // Without its own switch a member's options decide it; they are processed below.
     if (!view.canToggle && optionsOf(m).length === 0) unit.byHand.push({ id: m.feature, title: view.title, howTo: view.howTo ?? '' });
     else if (view.held !== undefined) unit.byHand.push({ id: m.feature, title: view.title, howTo: view.held });
-    else if (view.canToggle) return withOptions(model, unit, m, order, memberDraft(model, m, 'on', order));
+    else if (view.canToggle) return withOptions(model, unit, m, order, memberDraft(model, m, 'on', order, offByYouNoteOf(view)));
   }
   return withOptions(model, unit, m, order);
 }
@@ -623,7 +629,7 @@ function positionUnit(model: PanelModel, m: Member, withs: ReadonlySet<string>, 
     unit.left.push(leftOf(model, m, `left off: ${missing.join(' ')}`));
     return unit;
   }
-  return withOptions(model, unit, m, order, memberDraft(model, m, 'on', order));
+  return withOptions(model, unit, m, order, memberDraft(model, m, 'on', order, offByYouNoteOf(view)));
 }
 
 /** Adds the options of a member to its unit, then the member's own draft when it has one. A blocked option sends the member to `byHand`. */
@@ -1027,9 +1033,20 @@ function assemble(input: {
   const changed = new Map<SwitchId, 'on' | 'off'>();
   for (const draft of drafts) changed.set(draft.id, draft.change.to === 'on' ? 'on' : 'off');
   const metByPlan = (id: SwitchId): boolean => changed.get(id) === 'on' || (changed.get(id) === undefined && isOnNow(input.model, id));
+  // A turned-on feature's gaps are read with the values the whole plan gives, so a `when` on a value the plan sets is seen before the write.
+  const planned: PlannedChange[] = drafts.map((draft) => ({
+    id: draft.id,
+    to: draft.change.to,
+    ...(draft.change.mode === undefined ? {} : { mode: draft.change.mode }),
+  }));
+  const gapsOfDraft = (draft: Draft): Gap[] => {
+    const { target } = draft.change;
+    if (draft.change.to !== 'on' || !('feature' in target) || input.model.gapsAfter === undefined) return draft.gaps;
+    return input.model.gapsAfter(target.feature, planned);
+  };
   const rows = drafts.map((draft) => ({
     ...draft.row,
-    missing: draft.gaps
+    missing: gapsOfDraft(draft)
       .filter((gap) => !(gap.kind === 'switch' && (gap.anyOf ?? []).some(metByPlan)))
       .map((gap) => gap.text),
   }));

@@ -53,14 +53,31 @@ function readRawConfig(): Record<string, unknown> | null {
 }
 
 /**
- * The `enabled` of the notifications section of the config file, read as getNotificationConfig reads it. Undefined when there is no
- * section: then the file gives no answer. A section without a boolean `enabled` gives no config there, so it counts as false.
+ * The section of the config file that the notification config comes from, in the order getNotificationConfig reads them: the named
+ * profile when the file has it, else the `notifications` section. `missingProfile` is set when a profile is named and the file lacks it.
  */
-export function notificationsFileEnabled(): boolean | undefined {
-  const raw = readRawConfig();
-  if (!raw || !raw.notifications) return undefined;
-  const enabled = (raw.notifications as { enabled?: unknown }).enabled;
-  return typeof enabled === "boolean" ? enabled : false;
+export function fileNotificationSection(
+  raw: Record<string, unknown> | null,
+  profileName: string | undefined,
+): { section?: NotificationConfig; missingProfile?: string } {
+  if (!raw) return {};
+  if (profileName) {
+    const profiles = raw.notificationProfiles as Record<string, NotificationConfig> | undefined;
+    if (profiles && profiles[profileName]) return { section: profiles[profileName] };
+  }
+  const notifications = raw.notifications as NotificationConfig | undefined;
+  return profileName ? { section: notifications, missingProfile: profileName } : { section: notifications };
+}
+
+/**
+ * The `enabled` that the config file gives for a profile name, as getNotificationConfig reads it: true or false when the file has the
+ * section; undefined when it has neither the profile nor the section, so the file gives no answer. A section without a boolean
+ * `enabled` gives no config to OMC, so it is off.
+ */
+export function notificationsFileEnabled(profileName: string | undefined): boolean | undefined {
+  const { section } = fileNotificationSection(readRawConfig(), profileName);
+  if (section === undefined) return undefined;
+  return section.enabled === true;
 }
 
 /** The legacy tagList of a stopHookCallbacks block, kept on the migrated platform config so the send still tags it. */
@@ -724,33 +741,17 @@ export function getNotificationConfig(
   // Platform secrets come from the process environment, plus the secrets helper when OMC_SECRETS_HELPER=1. The helper
   // runs only once a path below needs the environment, so an invalid config returns before it.
 
-  // Priority 0: Named profile from notificationProfiles
-  if (effectiveProfile && raw) {
-    const profiles = raw.notificationProfiles as Record<string, NotificationConfig> | undefined;
-    if (profiles && profiles[effectiveProfile]) {
-      const profileConfig = profiles[effectiveProfile];
-      if (typeof profileConfig.enabled !== "boolean") {
-        return null;
-      }
-      return applyHookAndEnvMerge(profileConfig, environment());
-    }
+  // Priority 0: Named profile from notificationProfiles, else Priority 2: the notifications section of .omc-config.json
+  const { section, missingProfile } = fileNotificationSection(raw, effectiveProfile);
+  if (missingProfile !== undefined && !options.quiet) {
     // Profile requested but not found — warn and fall through to default
-    if (!options.quiet) {
-      console.warn(
-        `[notifications] Profile "${effectiveProfile}" not found, using default`,
-      );
-    }
+    console.warn(`[notifications] Profile "${missingProfile}" not found, using default`);
   }
-
-  // Priority 2: Explicit notifications config in .omc-config.json
-  if (raw) {
-    const notifications = raw.notifications as NotificationConfig | undefined;
-    if (notifications) {
-      if (typeof notifications.enabled !== "boolean") {
-        return null;
-      }
-      return applyHookAndEnvMerge(notifications, environment());
+  if (section) {
+    if (typeof section.enabled !== "boolean") {
+      return null;
     }
+    return applyHookAndEnvMerge(section, environment());
   }
 
   // Priority 2: Environment variables (zero-config)
