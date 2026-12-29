@@ -707,17 +707,17 @@ describe('disable rules', () => {
 });
 
 describe('disable examples', () => {
-  it('any state: four resets and no variable left in settings after the write', async () => {
+  it('any state: three resets, and notify is written off, since the config file could still send after a reset', async () => {
     const d = depsWith({}, { OMC_TELEGRAM: '1', OMC_NOTIFY: '1', OMC_NOTIFY_COMPACTION: '1', OMC_EVENT_LEDGER: '1' });
     const plan = planBundle(loadPanelWith(d), CHAT, 'chat-notifications', 'off');
     expect(plan.rows.map((row) => [row.id, row.to])).toEqual([
       ['telegram', 'reset'],
-      ['notify', 'reset'],
+      ['notify', 'off'],
       ['notify-compaction', 'reset'],
       ['event-ledger', 'reset'],
     ]);
     await applyChangesWith(d, plan.changes);
-    expect(userEnv()).toEqual({});
+    expect(userEnv()).toEqual({ OMC_NOTIFY: '0' });
   });
 
   it('with event-watch on: Telegram stays with "<title> uses it", the other three go', () => {
@@ -732,7 +732,7 @@ describe('disable examples', () => {
     const plan = planBundle(loadPanelWith(d), CHAT, 'chat-notifications', 'off');
     expect(plan.rows.map((row) => row.id)).not.toContain('notify-compaction');
     await applyChangesWith(d, plan.changes);
-    expect(userEnv()).toEqual({ OMC_NOTIFY_COMPACTION: '0' });
+    expect(userEnv()).toEqual({ OMC_NOTIFY_COMPACTION: '0', OMC_NOTIFY: '0' });
   });
 
   it('a value saved by hand as 0 survives enable, disable and enable again', async () => {
@@ -747,7 +747,7 @@ describe('disable examples', () => {
     const disable = planBundle(loadPanelWith(d), CHAT, 'chat-notifications', 'off');
     expect(disable.rows.map((row) => row.id)).not.toContain('notify-compaction');
     await applyChangesWith(d, disable.changes);
-    expect(userEnv()).toEqual({ OMC_NOTIFY_COMPACTION: '0' });
+    expect(userEnv()).toEqual({ OMC_NOTIFY_COMPACTION: '0', OMC_NOTIFY: '0' });
 
     const again = planBundle(loadPanelWith(d), CHAT, 'chat-notifications', 'on', { picks: ['telegram'] });
     expect(changeIds(again)).not.toContain('notify-compaction');
@@ -1140,7 +1140,7 @@ describe('a need whose `when` reads the value the plan sets', () => {
 
 describe('notify and notifications.enabled in the config file', () => {
   const KEY_MISSING = 'Set notifications.enabled to true in the config file.';
-  const READER_OFF = 'OMC_NOTIFY is not set, so the config file may still send notices; this sets it off.';
+  const READER_OFF = 'Without OMC_NOTIFY=0 the config file may still send notices, so it is set off.';
   const NOTES = catalogOf([bundleOf('notes', { addons: [{ feature: 'notify', without: 'w' }] })]);
   const keyMissing = (missing: string[]): boolean => missing.some((text) => text.startsWith('Set notifications.enabled'));
 

@@ -21,7 +21,7 @@ const CODE_TELEGRAM = 'e709497f3319';
 const CODE_TWO_ROUTES = '76d349052b8a';
 const CODE_WITH_NOTIFY_SEND = 'ebb1ff6dd29e';
 const CODE_WITHOUT_COMPACTION = '7fde1dd95133';
-const CODE_DISABLE_BOTH = '61dce5e8b9ca';
+const CODE_DISABLE_BOTH = 'b2ce5f3688e5';
 const CODE_SHELL_TELEGRAM = '9777bf99a869';
 
 let home: string;
@@ -379,7 +379,7 @@ describe('omc features bundle enable', () => {
 });
 
 describe('omc features bundle disable', () => {
-  it('a preview of a bundle that is on says what it resets, and saves nothing', async () => {
+  it('a preview of a bundle that is on says what it turns off, and saves nothing', async () => {
     writeSettings({ OMC_TELEGRAM: '1', OMC_NOTIFY: '1' });
     await run('bundle', 'disable', 'chat-notifications');
     expect(exitCodeNow()).toBe(0);
@@ -387,13 +387,13 @@ describe('omc features bundle disable', () => {
     expect(savedSettings()?.env).toEqual({ OMC_TELEGRAM: '1', OMC_NOTIFY: '1' });
   });
 
-  it('--yes resets both switches and reports the undo commands', async () => {
+  it('--yes resets the route, writes notify off and reports the undo commands', async () => {
     writeSettings({ OMC_TELEGRAM: '1', OMC_NOTIFY: '1' });
     await run('bundle', 'disable', 'chat-notifications', '--yes');
     expect(exitCodeNow()).toBe(0);
     expect(output()).toContain('Saved 2 of 2 changes.');
     expect(output()).toContain('omc features enable telegram');
-    expect(savedSettings()?.env).toEqual({});
+    expect(savedSettings()?.env).toEqual({ OMC_NOTIFY: '0' });
   });
 
   it('--also of a feature that is not in the bundle exits 2', async () => {

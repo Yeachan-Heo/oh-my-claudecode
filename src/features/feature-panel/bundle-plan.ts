@@ -94,7 +94,7 @@ export interface BundlePlan {
 
 const SESSION_OLD_NOTE = 'This session still holds an earlier value; start a new session. If your shell sets it, change it there.';
 const SECOND_SOURCE_OFF_NOTE = 'Reset would leave it on through another place, so it is set off.';
-const READER_DEPENDS_OFF_NOTE = 'OMC_NOTIFY is not set, so the config file may still send notices; this sets it off.';
+const READER_DEPENDS_OFF_NOTE = 'Without OMC_NOTIFY=0 the config file may still send notices, so it is set off.';
 const STRICT_RERUN_NOTE = 'Saving security off lifts this limit unless a config file keeps it on; run this command again to see what is left.';
 const CUSTOM_TEXT = 'holds a value the panel does not know';
 const ON_BY_DEFAULT = 'on by default';
@@ -190,9 +190,13 @@ function manualWithOptions(m: Member): boolean {
   return entryOf(m.feature)?.switch.kind === 'manual' && optionsOf(m).length > 0;
 }
 
-/** A switch with a reader that cannot tell (depends) is not off for the feature: another source may still send, so it is written off. */
+/**
+ * The NOTIFY reader never answers: with the variable unset, the config file may still send. So a notify that is on or depends is written
+ * off; a reset would leave it sending.
+ */
 function readerCannotTell(model: PanelModel, m: Member): boolean {
-  return viewOf(model, m.feature).state === 'depends' && entryOf(m.feature)?.reader !== undefined;
+  const { state } = viewOf(model, m.feature);
+  return entryOf(m.feature)?.reader === 'NOTIFY' && (state === 'on' || state === 'depends');
 }
 
 /** A manual feature with options is never `hand` by its own switch: its options are the switches. */
