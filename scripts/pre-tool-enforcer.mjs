@@ -331,15 +331,9 @@ function readAgentDefinitionEffort(subagentType) {
 
 // The `effort:` declared in an agent definition file's frontmatter, or null when there is none or the file cannot be read.
 function readAgentFileEffort(agentFile) {
-  try {
-    const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
-    // Only the frontmatter block counts, like readAgentDefinitionModel: the file starts with
-    // `---`, and a body line that mentions `effort:` is not a declaration.
-    const fmMatch = content.match(/^---[\r\n]+([\s\S]*?)[\r\n]+---/);
-    if (!fmMatch) return null;
-    const effortMatch = fmMatch[1].match(/^effort:\s*(\S+)/m);
-    return effortMatch ? effortMatch[1].trim().replace(/^["']|["']$/g, '') : null;
-  } catch { return null; }
+  // Only the frontmatter block counts: a body line that mentions `effort:` is not a declaration.
+  const effortMatch = readAgentFrontmatter(agentFile)?.match(/^effort:\s*(\S+)/m);
+  return effortMatch ? effortMatch[1].trim().replace(/^["']|["']$/g, '') : null;
 }
 
 /**
@@ -383,20 +377,12 @@ function readAgentDefinitionModel(subagentType) {
 
 // The `model:` declared in an agent definition file's frontmatter, or null when there is none or the file cannot be read.
 function readAgentFileModel(agentFile) {
-  try {
-    const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
-    // Extract the YAML frontmatter block (content between the opening and closing ---).
-    // Searching the whole file would match `model:` lines in the body/prompt text, causing
-    // false denies for agents whose prompt happens to contain that word.
-    const fmMatch = content.match(/^---[\r\n]+([\s\S]*?)[\r\n]+---/);
-    if (!fmMatch) return null;
-    // Strip surrounding quotes so `model: "global.anthropic.claude-sonnet-4-6"` and
-    // `model: global.anthropic.claude-sonnet-4-6` are treated identically.
-    const modelMatch = fmMatch[1].match(/^model:\s*(\S+)/m);
-    return modelMatch ? modelMatch[1].trim().replace(/^["']|["']$/g, '') : null;
-  } catch {
-    return null;
-  }
+  // Only the frontmatter block is searched: a `model:` line in the body or prompt text is not a declaration, which would cause
+  // false denies for agents whose prompt happens to contain that word.
+  // Strip surrounding quotes so `model: "global.anthropic.claude-sonnet-4-6"` and
+  // `model: global.anthropic.claude-sonnet-4-6` are treated identically.
+  const modelMatch = readAgentFrontmatter(agentFile)?.match(/^model:\s*(\S+)/m);
+  return modelMatch ? modelMatch[1].trim().replace(/^["']|["']$/g, '') : null;
 }
 // ---------------------------------------------------------------------------
 // Skill vs agent namespace guard (issue #3667)
@@ -1059,10 +1045,18 @@ function hasOwnAgentDefinition(subagentType, directory) {
 // file-name rule. The model and effort lookups set frontmatterNameOnly, so they read a subdirectory file only when its frontmatter name is the name.
 function findOwnAgentDefinitionFile(subagentType, directory, { frontmatterNameOnly = false } = {}) {
   if (typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return null;
+  const memoKey = JSON.stringify([subagentType, directory ?? null, frontmatterNameOnly]);
+  if (ownAgentDefinitionMemo.has(memoKey)) return ownAgentDefinitionMemo.get(memoKey);
+  const found = searchOwnAgentDefinitionFile(subagentType, directory, frontmatterNameOnly);
+  ownAgentDefinitionMemo.set(memoKey, found);
+  return found;
+}
+
+function searchOwnAgentDefinitionFile(subagentType, directory, frontmatterNameOnly) {
   const walk = { seen: new Set(), entriesLeft: AGENT_DEFINITION_ENTRY_LIMIT, home: realHomeDirectory(), top: null, frontmatterNameOnly };
   for (const agentsDir of agentDirsOwnDefinitionScope(directory)) {
     const direct = join(agentsDir, `${subagentType}.md`);
-    if (existsSync(direct)) return direct;
+    if (isRegularFile(direct)) return direct;
     const declaring = agentDeclaringFile(agentsDir, subagentType, walk);
     if (declaring !== null) return declaring;
   }
@@ -1098,6 +1092,9 @@ const AGENT_DEFINITION_ENTRY_LIMIT = 2000;
 
 // Bytes read from the start of an agent definition file to find its frontmatter; the rest of the file is not read.
 const FRONTMATTER_READ_LIMIT = 64 * 1024;
+
+// The findOwnAgentDefinitionFile results of this hook process, by name, directory and frontmatterNameOnly: one call can ask for the same name up to four times.
+const ownAgentDefinitionMemo = new Map();
 
 // The first file in agentsDir, or in a subdirectory of it, that declares <name>: an .md file whose frontmatter
 // `name:` is <name>, or a file <name>.md unless walk.frontmatterNameOnly is set; null when there is none. A subdirectory is searched when it is a directory, or a symlink or junction that leads to
@@ -1135,7 +1132,7 @@ function searchAgentsDir(agentsDir, real, name, walk) {
         const found = target === null ? null : searchAgentsDir(path, target, name, walk);
         if (found !== null) return found;
       } else if (entry.name.endsWith('.md')) {
-        const byFileName = !walk.frontmatterNameOnly && entry.name === `${name}.md` && existsSync(path);
+        const byFileName = !walk.frontmatterNameOnly && entry.name === `${name}.md` && isRegularFile(path);
         if (byFileName || frontmatterDeclares(path, name)) return path;
       }
     }
@@ -1147,22 +1144,39 @@ function searchAgentsDir(agentsDir, real, name, walk) {
   }
 }
 
-// Whether an .md file has the frontmatter `name:` <name>; a file that is not a regular file (a FIFO or device would block the read) or cannot be read does not.
-function frontmatterDeclares(path, name) {
-  let fd;
+// Whether path is a regular file (following a symlink); a FIFO or device would block a read.
+function isRegularFile(path) {
   try {
-    if (!statSync(path).isFile()) return false;
-    fd = openSync(path, 'r');
-    const buffer = Buffer.alloc(FRONTMATTER_READ_LIMIT);
-    const bytes = readSync(fd, buffer, 0, FRONTMATTER_READ_LIMIT, 0);
-    return frontmatterNameOf(stripLeadingUtf8Bom(buffer.toString('utf-8', 0, bytes))) === name;
+    return statSync(path).isFile();
   } catch {
     return false;
+  }
+}
+
+// The frontmatter block of an agent definition file, `---` lines included, read from its first FRONTMATTER_READ_LIMIT bytes without
+// a BOM; null when the file is not a regular file (a FIFO or device would block the read), cannot be read, or has no frontmatter block.
+function readAgentFrontmatter(agentFile) {
+  if (!isRegularFile(agentFile)) return null;
+  let fd;
+  try {
+    fd = openSync(agentFile, 'r');
+    const buffer = Buffer.alloc(FRONTMATTER_READ_LIMIT);
+    const bytes = readSync(fd, buffer, 0, FRONTMATTER_READ_LIMIT, 0);
+    const content = stripLeadingUtf8Bom(buffer.toString('utf-8', 0, bytes));
+    return content.match(/^---[\r\n]+[\s\S]*?[\r\n]+---/)?.[0] ?? null;
+  } catch {
+    return null;
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* ignore */ }
     }
   }
+}
+
+// Whether an .md file has the frontmatter `name:` <name>; a file without a readable frontmatter block does not.
+function frontmatterDeclares(path, name) {
+  const frontmatter = readAgentFrontmatter(path);
+  return frontmatter !== null && frontmatterNameOf(frontmatter) === name;
 }
 
 // The real path of a directory entry the search enters, or null when it is not entered. A plain directory is always entered. A link or
