@@ -306,6 +306,58 @@ describe('auto-merge leader hooksPath', () => {
     expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
   });
 
+  describe.skipIf(process.platform === 'win32')('with a tracked symlink into the Git directory', () => {
+    type Side = 'link' | 'directory';
+    const setSide = (root: string, side: Side, log: string, exitCode: number): void => {
+      rmSync(join(root, '.hooks'), { recursive: true, force: true });
+      if (side === 'link') {
+        symlinkSync('.git/hooks', join(root, '.hooks'));
+      } else {
+        mkdirSync(join(root, '.hooks'));
+        writeFileSync(join(root, '.hooks', 'pre-merge-commit'),
+          `#!/bin/sh\necho versioned >> ${JSON.stringify(log)}\nexit ${exitCode}\n`, { mode: 0o755 });
+      }
+      git(root, 'add', '-A', '--', '.hooks');
+      git(root, 'commit', '-m', `hooks ${side}`);
+    };
+
+    it.each([
+      ['the worker replaces the symlink with a directory', 'link', undefined, 'directory', 'versioned'],
+      ['the worker replaces the directory with a symlink', 'directory', undefined, 'link', 'shared'],
+      ['the leader replaced the directory with a symlink', 'directory', 'link', undefined, 'shared'],
+      ['the leader replaced the symlink with a directory', 'link', 'directory', undefined, 'versioned'],
+      ['nobody changes the symlink', 'link', undefined, undefined, 'shared'],
+    ].flatMap(row => [[...row, false], [...row, true]]) as Array<[string, Side, Side | undefined, Side | undefined, string, boolean]>)(
+      'runs the hook of the merged checkout when %s (%s, %s, %s: %s, absolute: %s)',
+      async (_label, before, leader, incoming, expected, absolute) => {
+        const { repoRoot, leaderBranch } = config;
+        const worker = fixture.workers[0];
+        const log = join(repoRoot, '..', 'merged-hook.log');
+        writeHook(repoRoot, 'pre-merge-commit', [
+          `echo shared >> ${JSON.stringify(log)}`,
+          `exit ${expected === 'shared' ? 1 : 0}`,
+        ]);
+        const versionedExit = expected === 'versioned' ? 1 : 0;
+        setSide(repoRoot, before, log, versionedExit);
+        git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+        if (leader) setSide(repoRoot, leader, log, versionedExit);
+        if (incoming) setSide(worker.worktreePath, incoming, log, versionedExit);
+        git(repoRoot, 'config', '--file', leaderPolicy(), 'core.hooksPath', absolute ? `${repoRoot}/.hooks` : '.hooks');
+        const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker');
+        const base = fixture.getBranchSha(leaderBranch);
+        const handle = await start();
+        await handle.registerWorker(worker.name, git(repoRoot, 'merge-base', leaderBranch, sha));
+
+        await handle.pollOnce();
+
+        expect(existsSync(log) && readFileSync(log, 'utf8')).toBe(`${expected}\n`);
+        expect(ancestryStatus(sha)).toBe(1);
+        expect(fixture.getBranchSha(leaderBranch)).toBe(base);
+        expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
+      },
+    );
+  });
+
   it.each([
     ['a dot', () => '.'],
     ['a dot and a slash', () => './'],

@@ -498,6 +498,61 @@ function treeResolvesPath(cwd: string, tree: string | undefined, path: string | 
   }
 }
 
+/**
+ * Where a checkout of `tree` finds the path: 'tree' for a versioned file or directory, or the absolute path in the
+ * leader's Git directory that the symlinks of the tree lead to. Undefined when it finds neither.
+ */
+function treePathLocation(cwd: string, tree: string | undefined, path: string | undefined): string | undefined {
+  if (!tree || !path) return undefined;
+  if (treeResolvesPath(cwd, tree, path)) return 'tree';
+  const rest = path.split('/');
+  const followed: string[] = [];
+  let links = 0;
+  while (rest.length > 0) {
+    const part = rest.shift()!;
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (followed.pop() === undefined) return undefined;
+      continue;
+    }
+    if (followed.length === 0 && part === '.git') return absoluteLeaderPrivatePath(cwd, ['.git', ...rest].join('/'));
+    followed.push(part);
+    const name = followed.join('/');
+    try {
+      if (!gitOutput(cwd, '--literal-pathspecs', 'ls-tree', '--full-tree', tree, '--', name).startsWith('120000 ')) continue;
+      const target = gitOutput(cwd, 'cat-file', 'blob', `${tree}:${name}`);
+      links += 1;
+      if (isAbsolute(target) || links > 40) return undefined;
+      followed.pop();
+      rest.unshift(...target.split('/'));
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The hooks path when the merge decides whether it is versioned or a symlink into the leader's Git directory. Hooks run
+ * after the merge updated the files, so the worker's version counts if the worker changed it, and the leader's otherwise.
+ */
+function mergedHooksPath(cwd: string, path: string, incomingTree: string | undefined): string | undefined {
+  const unresolved = unresolvedCheckoutPath(cwd, path);
+  const incoming = treePathLocation(cwd, incomingTree, unresolved);
+  let base: string | undefined;
+  if (incoming !== undefined) {
+    try {
+      base = gitOutput(cwd, 'merge-base', '--', 'HEAD', incomingTree!);
+    } catch {
+      // Without a common commit, everything in the incoming tree is new.
+    }
+  }
+  const changed = incoming !== undefined && incoming !== treePathLocation(cwd, base, unresolved);
+  if (changed && incoming === 'tree') return unresolved;
+  const location = changed ? incoming : treePathLocation(cwd, 'HEAD', unresolved);
+  return location === 'tree' ? undefined : location;
+}
+
 function treeTracksPath(cwd: string, tree: string | undefined, path: string): boolean {
   if (!tree) return false;
   if (treeResolvesPath(cwd, tree, unresolvedCheckoutPath(cwd, path))) return true;
@@ -643,15 +698,6 @@ function attachedOperands(word: string): string[] {
     if (hasPathSeparator(operand) || operand.includes('.')) operands.push(operand);
   }
   return operands;
-}
-
-/** False too for text that cannot name a file, such as an inline script longer than a file name may be. */
-function isExistingFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
 }
 
 function shellQuotePath(value: string): string {
@@ -943,10 +989,11 @@ function commandMentionsLeaderPath(
   const check = (): void => {
     if (!started) return;
     if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData, variables)) opensPath = true;
-    // A bare word is a file only as an operand or a redirection (`python3 filter.py`): as the program it is looked up in PATH.
+    // A bare word is a file or directory only as an operand or a redirection (`python3 filter.py`, `cd .git`): as the
+    // program it is looked up in PATH.
     const isOperand = inputRedirection || program !== undefined;
     const namesLeaderPath = (name: string): boolean => isLeaderCommandPath(name)
-      && (hasPathSeparator(name) || (isOperand && isExistingFile(join(cwd, name))))
+      && (hasPathSeparator(name) || (isOperand && existsSync(join(cwd, name))))
       && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined;
     const leaderPath = namesLeaderPath(word);
     // The shell itself uses an assignment, and test takes each argument as a whole.
@@ -968,7 +1015,7 @@ function commandMentionsLeaderPath(
     started = false;
   };
   const documentNamesPath = (body: string): boolean => body.split(/[\s'"`$(){};|&<>=,]+/).some(name => isLeaderCommandPath(name)
-    && (hasPathSeparator(name) || isExistingFile(join(cwd, name)))
+    && (hasPathSeparator(name) || existsSync(join(cwd, name)))
     && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined);
   const documentMentionsPath = ({ body: text, quoted }: HereDocument): boolean => {
     const body = quoted ? text : text.replace(new RegExp(`\\\\[\\s\\S]|${SHELL_EXPANSION}`, 'g'), (...match) => (
@@ -1274,6 +1321,8 @@ function leaderConfigPath(cwd: string, kind: LeaderPathKind, value: string, merg
   const path = value.slice(optional.length);
   if (!path || gitExpandsConfigPath(path)) return undefined;
   if (kind === 'hooks-path' || kind === 'tree-path') {
+    const merged = kind === 'hooks-path' ? mergedHooksPath(cwd, path, incomingTree) : undefined;
+    if (merged !== undefined) return `${optional}${merged}`;
     const privatePath = absoluteLeaderPrivatePath(cwd, path);
     if (privatePath !== undefined) return `${optional}${privatePath}`;
     // The merge can retarget a versioned symlink, so a path that needs no untracked directory is left for the candidate.
