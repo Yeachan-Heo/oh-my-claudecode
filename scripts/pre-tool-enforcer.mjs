@@ -4618,9 +4618,9 @@ function effectivePlanOutputDirectory(cwd) {
 // rejects (absolute, `~`, or with `..`) gives no root. The root is the real path of the directory, and it is a root only when
 // it lies strictly inside the project: a link that leads out of the project, or the project itself, gives none.
 function planOutputRoots(cwd) {
-  const raw = effectivePlanOutputDirectory(cwd);
-  if (typeof raw !== 'string') return [];
-  const value = raw.trim();
+  const directory = effectivePlanOutputDirectory(cwd);
+  if (typeof directory !== 'string') return [];
+  const value = directory.trim();
   if (value === '' || value.includes('..') || value.startsWith('~') || isAbsolute(value)) return [];
   const project = walkKernelPath(cwd, cwd);
   const real = walkKernelPath(resolve(cwd, value), cwd);
