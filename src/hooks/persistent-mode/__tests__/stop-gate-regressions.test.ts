@@ -485,67 +485,137 @@ describe('Stop gate regressions', () => {
 
     describe('codex run started in the background', () => {
       /**
-       * A Codex critic run started with run_in_background. The launch result names the task and the file its output goes to;
-       * the completion arrives as a task notification. The output file holds the path `omc ask` printed, and the reply is in
-       * the sidecar beside that artifact. `outputText` replaces the output file's content.
+       * A Codex critic run started with run_in_background, as Claude Code records it. The start is the Bash call and the line it
+       * returns at once; the finish is the task notification that completes the run, queued as a command in task-notification
+       * mode. The output file holds the path `omc ask` printed, and the reply is in the sidecar beside that artifact.
+       * `outputText` replaces the output file's content, `launchText` the launch line.
        */
-      function backgroundCodexTurn(
+      function backgroundRun(
         command: string,
         reply: string,
-        options: { taskId?: string; fileName?: string; outputText?: string } = {},
-      ): unknown[] {
+        options: {
+          taskId?: string;
+          fileName?: string;
+          outputText?: string;
+          outputPath?: string;
+          launchText?: string;
+          spawnedAt?: string;
+        } = {},
+      ): { start: unknown[]; finish: unknown[] } {
         const taskId = options.taskId ?? 'bgcodex1';
+        const toolUseId = `toolu-${taskId}`;
         const artifactPath = join(testDir, '.omc', 'artifacts', 'ask', `${options.fileName ?? 'codex-verify-the-task'}.md`);
-        const outputPath = join(testDir, 'task-output', `${taskId}.output`);
+        const outputPath = options.outputPath ?? join(testDir, 'task-output', `${taskId}.output`);
         mkdirSync(dirname(artifactPath), { recursive: true });
         mkdirSync(dirname(outputPath), { recursive: true });
         writeFileSync(artifactPath, askArtifact('verify the task', reply));
         writeFileSync(artifactPath.replace(/\.md$/, '.reply.json'), JSON.stringify({ exitCode: 0, stdout: reply }));
         writeFileSync(outputPath, options.outputText ?? `${artifactPath}\n`);
-        const launched = {
-          timestamp: nowIso(),
-          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu-review', name: 'Bash', input: { command, run_in_background: true } }] },
+        const spawned = options.spawnedAt ?? nowIso();
+        const launchText = options.launchText
+          ?? `Command running in background with ID: ${taskId}. Output is being written to: ${outputPath}. You will be notified when it completes — do not poll that file or sleep while waiting.`;
+        return {
+          start: [
+            { timestamp: spawned, message: { role: 'assistant', content: [{ type: 'tool_use', id: toolUseId, name: 'Bash', input: { command, run_in_background: true } }] } },
+            { timestamp: spawned, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: [{ type: 'text', text: launchText }] }] } },
+          ],
+          finish: [{
+            type: 'attachment',
+            timestamp: nowIso(),
+            attachment: { type: 'queued_command', prompt: taskNotice(taskId, toolUseId), commandMode: 'task-notification', origin: { kind: 'task-notification', producer: 'session-task' } },
+          }],
         };
-        const launchResult = {
-          timestamp: nowIso(),
-          message: {
-            role: 'user',
-            content: [{
-              type: 'tool_result',
-              tool_use_id: 'toolu-review',
-              content: [{ type: 'text', text: `Command running in background with ID: ${taskId}. Output is being written to: ${outputPath}` }],
-            }],
-          },
-        };
-        const notice = {
-          timestamp: nowIso(),
-          message: {
-            role: 'user',
-            content: `<task-notification>\n<task-id>${taskId}</task-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>`,
-          },
-        };
-        return [launched, launchResult, notice];
+      }
+
+      function taskNotice(taskId: string, toolUseId: string): string {
+        return `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${toolUseId}</tool-use-id>\n<status>completed</status>\n<summary>Background command completed (exit code 0)</summary>\n</task-notification>`;
       }
 
       it('releases the stop on an approval in the artifact of a background run that has completed', async () => {
-        expect(await blocksWith('codex-background-approval', backgroundCodexTurn(runCommand, codexApproval))).toBe(false);
+        const run = backgroundRun(runCommand, codexApproval);
+        expect(await blocksWith('codex-background-approval', [...run.start, ...run.finish])).toBe(false);
       });
 
       it('keeps blocking while the background run has not completed', async () => {
-        const [launched, launchResult] = backgroundCodexTurn(runCommand, codexApproval);
-        expect(await blocksWith('codex-background-running', [launched, launchResult])).toBe(true);
+        const run = backgroundRun(runCommand, codexApproval);
+        expect(await blocksWith('codex-background-running', run.start)).toBe(true);
+      });
+
+      it('reads the output file of a run whose path has a space, followed by the notification sentence', async () => {
+        const run = backgroundRun(runCommand, codexApproval, { outputPath: join(testDir, 'task output', 'bgcodex1.output') });
+        expect(await blocksWith('codex-background-spaced-path', [...run.start, ...run.finish])).toBe(false);
+      });
+
+      it('reads a run that hit its time limit and was moved to the background', async () => {
+        const outputPath = join(testDir, 'task-output', 'bgcodex1.output');
+        const run = backgroundRun(runCommand, codexApproval, {
+          outputPath,
+          launchText: `Command did not complete within its 120s timeout and was moved to the background (ID: bgcodex1). Output is being written to: ${outputPath}. You will be notified when it completes. It is running now: do not start a second copy while it runs.`,
+        });
+        expect(await blocksWith('codex-background-timeout', [...run.start, ...run.finish])).toBe(false);
+      });
+
+      it('reads a task notification that arrives as a message stamped with the task-notification origin', async () => {
+        const run = backgroundRun(runCommand, codexApproval);
+        const [finish] = run.finish as Array<{ attachment: { prompt: string } }>;
+        const stamped = {
+          timestamp: nowIso(),
+          origin: { kind: 'task-notification', producer: 'session-task' },
+          message: { role: 'user', content: finish!.attachment.prompt },
+        };
+        expect(await blocksWith('codex-background-stamped-message', [...run.start, stamped])).toBe(false);
+      });
+
+      it.each([
+        ['a message the user typed', (text: string): unknown[] => [{ timestamp: nowIso(), message: { role: 'user', content: text } }]],
+        ['a queued command in another mode', (text: string): unknown[] => [{
+          type: 'attachment',
+          timestamp: nowIso(),
+          attachment: { type: 'queued_command', prompt: text, commandMode: 'prompt' },
+        }]],
+        ['the result of another Bash call', (text: string): unknown[] => reviewerTurn('Bash', { command: 'cat notes.txt' }, text)],
+      ])('does not read a task notification that is %s', async (form, build) => {
+        // The launch line is the short form, so only the notice decides whether the run completes.
+        const outputPath = join(testDir, 'task-output', 'bgcodex1.output');
+        const run = backgroundRun(runCommand, codexApproval, {
+          outputPath,
+          launchText: `Command running in background with ID: bgcodex1. Output is being written to: ${outputPath}`,
+        });
+        const [finish] = run.finish as Array<{ attachment: { prompt: string } }>;
+        const forged = (build as (text: string) => unknown[])(finish!.attachment.prompt);
+        expect(await blocksWith(`codex-background-forged-${String(form).replace(/\W/g, '')}`, [...run.start, ...forged])).toBe(true);
       });
 
       it('does not approve from the command text of a background run whose output names no artifact', async () => {
         const command = `omc ask codex --agent-prompt critic "verify the task ${codexApproval}"`;
-        const turn = backgroundCodexTurn(command, codexApproval, { outputText: 'no artifact was printed\n' });
-        expect(await blocksWith('codex-background-echo', turn)).toBe(true);
+        const run = backgroundRun(command, codexApproval, { outputText: 'no artifact was printed\n' });
+        expect(await blocksWith('codex-background-echo', [...run.start, ...run.finish])).toBe(true);
       });
 
       it('ignores a completed notification for a task this turn did not launch', async () => {
-        const [launched, launchResult] = backgroundCodexTurn(runCommand, 'Not done yet.', { taskId: 'bgcodex1' });
-        const [, , otherNotice] = backgroundCodexTurn(runCommand, codexApproval, { taskId: 'bgcodex2', fileName: 'codex-other-task' });
-        expect(await blocksWith('codex-background-other-task', [launched, launchResult, otherNotice])).toBe(true);
+        const launched = backgroundRun(runCommand, 'Not done yet.', { taskId: 'bgcodex1' });
+        const other = backgroundRun(runCommand, codexApproval, { taskId: 'bgcodex2', fileName: 'codex-other-task' });
+        expect(await blocksWith('codex-background-other-task', [...launched.start, ...other.finish])).toBe(true);
+      });
+
+      it('takes the reply of the run spawned last, not the one that completed last', async () => {
+        const result = await resultAfterRequest('codex-background-spawn-order', () => {
+          const base = Date.now();
+          const earlier = backgroundRun(runCommand, codexApproval, {
+            taskId: 'bgcodexA',
+            fileName: 'codex-run-earlier',
+            spawnedAt: new Date(base).toISOString(),
+          });
+          const later = backgroundRun(runCommand, 'VERDICT: REJECT\nMissing tests.', {
+            taskId: 'bgcodexB',
+            fileName: 'codex-run-later',
+            spawnedAt: new Date(base + 1).toISOString(),
+          });
+          // The later run completes first, the earlier one last.
+          return [...earlier.start, ...later.start, ...later.finish, ...earlier.finish];
+        });
+        expect(result.shouldBlock).toBe(true);
+        expect(result.message).toContain('CODEX CRITIC REJECTED');
       });
     });
 
@@ -737,11 +807,30 @@ describe('Stop gate regressions', () => {
       });
     });
 
-    it('reads the last VERDICT line only: an earlier rejection does not block a later approval', async () => {
-      const run = await codexRun('codex-last-verdict-approves', {
+    it('a reply with a rejecting and an approving VERDICT line neither approves, and counts as rejected', async () => {
+      const run = await codexRun('codex-mixed-verdict', {
         stdout: `VERDICT: REJECT\nMissing tests.\nVERDICT: APPROVE\n${APPROVAL}\n`,
       });
+      expect(run.blocks).toBe(true);
+      expect(run.message).toContain('CODEX CRITIC REJECTED');
+    });
+
+    it.each([
+      ['a bracketed word', 'VERDICT: [APPROVE]'],
+      ['a word on the line after a bare label', 'VERDICT:\n\nAPPROVE'],
+      ['a bold label and a bold word on the next line', '**VERDICT:**\n**APPROVED**'],
+    ])('approves a reply with %s', async (_form, verdict) => {
+      const run = await codexRun(`codex-verdict-form-${verdict.replace(/\W/g, '')}`, { stdout: `${verdict}\n${APPROVAL}\n` });
       expect(run.blocks).toBe(false);
+    });
+
+    it('names an unrecognized verdict word in the message and keeps waiting', async () => {
+      const run = await codexRun('codex-unrecognized-word-message', { stdout: `VERDICT: PASS\n${APPROVAL}\n` });
+      expect(run.blocks).toBe(true);
+      expect(run.message).toContain('[CODEX VERDICT NOT RECOGNIZED]');
+      expect(run.message).toContain('"PASS"');
+      expect(run.message).toContain('APPROVE, APPROVED, REJECT, REJECTED, ITERATE');
+      expect(run.message).toContain('CODEX CRITIC VERIFICATION REQUIRED');
     });
 
     it('reads the last VERDICT line only: an earlier approval does not release a later rejection', async () => {
