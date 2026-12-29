@@ -1080,8 +1080,15 @@ export async function startMergeOrchestrator(
     worktreePath: string,
     workerBranch: string,
   ): { base?: string; landedOnto?: string } {
-    // Work published by the merge that was retired before this rebase must not come back through its rewrite.
-    if (evidence.mergeRetired && workerWasPublishedAndRemoved(evidence.mergeRetired, leaderSha)) return {};
+    const merged = evidence.mergeRetired;
+    if (merged && isAncestor(merged.originalSha, leaderSha)) {
+      // The merge retired before this rebase is still in the leader, so an unchanged worker continues from its tip:
+      // the older base could bring that work back after a later leader reset.
+      if (isAncestor(merged.originalSha, workerSha)) evidence = { ...evidence, baseSha: merged.originalSha };
+    } else if (merged && workerWasPublishedAndRemoved(merged, leaderSha)) {
+      // Work that merge published and the leader then removed must not come back through this rewrite.
+      return {};
+    }
     const entries = readHeadReflog(worktreePath);
     if (!entries) return {};
     if (entries.length === 0) {
