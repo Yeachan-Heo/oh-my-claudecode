@@ -672,6 +672,88 @@ const COMMAND_RUNNERS: Record<string, { flags: RegExp; withArgument?: string }> 
 };
 /** Commands that use their operands only as text. */
 const TEXT_COMMANDS = new Set(['printf', 'echo', 'expr', 'basename', 'dirname', ':', 'true', 'false']);
+/**
+ * What the value of an option is. An 'expression' or an 'expressionFile' replaces the expression operand. The value of
+ * an 'optional' one is never the next word.
+ */
+type ExpressionOption = 'expression' | 'expressionFile' | 'file' | 'text' | 'optional';
+interface ExpressionCommand {
+  short: Record<string, ExpressionOption>;
+  long: Record<string, ExpressionOption>;
+}
+const GREP_COMMAND: ExpressionCommand = {
+  short: { e: 'expression', f: 'expressionFile', A: 'text', B: 'text', C: 'text', m: 'text', D: 'text', d: 'text' },
+  long: {
+    regexp: 'expression', file: 'expressionFile', 'exclude-from': 'file', 'after-context': 'text', 'before-context': 'text',
+    context: 'optional', 'max-count': 'text', 'binary-files': 'text', devices: 'text', directories: 'text', label: 'text',
+    include: 'text', exclude: 'text', 'exclude-dir': 'text', color: 'optional', colour: 'optional',
+  },
+};
+const AWK_COMMAND: ExpressionCommand = {
+  // A variable can hold the name of a file that the program reads.
+  short: { e: 'expression', f: 'expressionFile', E: 'expressionFile', v: 'file', i: 'file', F: 'text' },
+  long: { source: 'expression', file: 'expressionFile', exec: 'expressionFile', assign: 'file', include: 'file', 'field-separator': 'text' },
+};
+/** Commands whose first operand is a pattern or a script, unless an option gives it. The other operands are files. */
+const EXPRESSION_COMMANDS: Record<string, ExpressionCommand> = {
+  grep: GREP_COMMAND,
+  egrep: GREP_COMMAND,
+  fgrep: GREP_COMMAND,
+  sed: {
+    short: { e: 'expression', f: 'expressionFile', l: 'optional', i: 'optional', I: 'optional' },
+    long: { expression: 'expression', file: 'expressionFile', 'line-length': 'text', 'in-place': 'optional' },
+  },
+  awk: AWK_COMMAND,
+  gawk: AWK_COMMAND,
+  mawk: AWK_COMMAND,
+};
+
+/** The arguments of an EXPRESSION_COMMANDS program that may name files. An unknown option may carry one too. */
+function expressionFileOperands({ short, long }: ExpressionCommand, args: string[]): string[] {
+  const files: string[] = [];
+  const operands: string[] = [];
+  let hasExpression = false;
+  for (let at = 0; at < args.length; at += 1) {
+    const arg = args[at]!;
+    if (arg === '--') {
+      operands.push(...args.slice(at + 1));
+      break;
+    }
+    if (!/^-[\s\S]/.test(arg)) {
+      operands.push(arg);
+      continue;
+    }
+    let option: ExpressionOption | undefined;
+    let value: string | undefined;
+    if (arg.startsWith('--')) {
+      const equals = arg.indexOf('=');
+      const name = arg.slice(2, equals < 0 ? undefined : equals);
+      if (equals >= 0) value = arg.slice(equals + 1);
+      // A long option can be shortened.
+      const known = Object.hasOwn(long, name) ? name : Object.keys(long).find(key => key.startsWith(name));
+      option = known !== undefined ? long[known] : value !== undefined ? 'file' : undefined;
+    } else {
+      for (let end = 1; end < arg.length && option === undefined; end += 1) {
+        const letter = arg[end]!;
+        if (Object.hasOwn(short, letter)) {
+          option = short[letter];
+          value = arg.slice(end + 1) || undefined;
+        } else if (!/[A-Za-z0-9]/.test(letter)) {
+          option = 'file';
+          value = arg.slice(end);
+        }
+      }
+    }
+    if (option === undefined || option === 'optional') continue;
+    if (value === undefined) {
+      at += 1;
+      value = args[at];
+    }
+    if (option === 'expression' || option === 'expressionFile') hasExpression = true;
+    if ((option === 'file' || option === 'expressionFile') && value !== undefined) files.push(value);
+  }
+  return [...files, ...operands.slice(hasExpression ? 0 : 1)];
+}
 /** Only system directories: a program of the same name elsewhere may open its operands. */
 const SYSTEM_BIN_PREFIX = /^\/(?:usr\/(?:local\/)?)?bin\/(?=[^/]+$)/;
 const SHELL_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
@@ -1162,7 +1244,8 @@ function shellFlow(command: string): ShellFlow {
  * rewritten. A path that only appears as an operand to a command that treats
  * its operands as strings is data, so it does not count: TEXT_COMMANDS, also
  * with the path of a system directory or after env, and the arguments of test/[
- * that it does not look up as files (testFileOperands). A command whose output goes
+ * that it does not look up as files (testFileOperands). The pattern of grep and the script of sed or awk are no
+ * files either (expressionFileOperands). A command whose output goes
  * into a pipe or a file may pass printed text on to something that opens it, so
  * there every path counts (shellFlow). The command string of `sh -c` and of `eval` and the
  * commands of a command substitution are read the same way. A here-document is a script for a shell, text for `cat` and
@@ -1217,6 +1300,7 @@ function shellRunMentionsLeaderPath(
   let runnerArgumentNext = false;
   let mentionsPath = false;
   let testArguments: Array<{ word: string; leaderPath: boolean }> = [];
+  let expressionArguments: string[] = [];
   let inputRedirection = false;
   let opensPath = false;
   let shellOptions = false;
@@ -1361,19 +1445,19 @@ function shellRunMentionsLeaderPath(
     replacedValues.clear();
   };
   const startedShellVariables = (): ReadonlyMap<string, string> => new Map([...variables, ...commandEnvironment]);
+  const namesLeaderPath = (name: string, isOperand = true): boolean => isLeaderCommandPath(name)
+    && (hasPathSeparator(name) || (isOperand && existsSync(join(cwd, name))))
+    && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined;
   const check = (): void => {
     if (!started) return;
     if (isShellCommandText() && commandMentionsLeaderPath(cwd, word, incomingTree, printedTextIsData(), startedShellVariables())) opensPath = true;
     // A bare word is a file or directory only as an operand or a redirection (`python3 filter.py`, `cd .git`): as the
     // program it is looked up in PATH.
-    const isOperand = inputRedirection || program !== undefined;
-    const namesLeaderPath = (name: string): boolean => isLeaderCommandPath(name)
-      && (hasPathSeparator(name) || (isOperand && existsSync(join(cwd, name))))
-      && absoluteLeaderTreePath(cwd, name, incomingTree) !== undefined;
-    const leaderPath = namesLeaderPath(word);
+    const leaderPath = namesLeaderPath(word, inputRedirection || program !== undefined);
+    const takesExpression = !inputRedirection && program !== undefined && Object.hasOwn(EXPRESSION_COMMANDS, program);
     // The shell itself uses an assignment, and test takes each argument as a whole.
     const attachedPath = !inputRedirection && program !== undefined && !['export', 'readonly', 'test', '['].includes(program)
-      && attachedOperands(word).some(namesLeaderPath);
+      && attachedOperands(word).some(name => namesLeaderPath(name));
     if (inputRedirection) {
       // The shell opens an input redirection, whatever the program is.
       if (leaderPath) opensPath = true;
@@ -1384,8 +1468,10 @@ function shellRunMentionsLeaderPath(
       rememberAssignment();
     } else if (program === 'test' || program === '[') {
       testArguments.push({ word, leaderPath });
+    } else if (takesExpression) {
+      expressionArguments.push(word);
     }
-    if (leaderPath || attachedPath) mentionsPath = true;
+    if (!takesExpression && (leaderPath || attachedPath)) mentionsPath = true;
     word = '';
     started = false;
   };
@@ -1403,8 +1489,12 @@ function shellRunMentionsLeaderPath(
     if (program === 'cat' && printedTextIsData()) return false;
     return documentNamesPath(body);
   };
+  const expressionCommandOpensPath = (): boolean => program !== undefined && Object.hasOwn(EXPRESSION_COMMANDS, program)
+    && expressionFileOperands(EXPRESSION_COMMANDS[program]!, expressionArguments)
+      .some(file => [file, ...attachedOperands(file)].some(name => namesLeaderPath(name)));
   const mentionsFile = (): boolean => !scopes.some(({ skipped }) => skipped)
-    && (opensPath || (mentionsPath && !(printedTextIsData() && stringOnlyCommand())) || commandDocuments.some(documentMentionsPath));
+    && (opensPath || (mentionsPath && !(printedTextIsData() && stringOnlyCommand())) || expressionCommandOpensPath()
+      || commandDocuments.some(documentMentionsPath));
   const expansion = new RegExp(SHELL_EXPANSION, 'y');
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index]!;
@@ -1493,6 +1583,7 @@ function shellRunMentionsLeaderPath(
         runnerArgumentNext = false;
         mentionsPath = false;
         testArguments = [];
+        expressionArguments = [];
         shellOptions = false;
         shellCommandNext = false;
         optionArgumentNext = false;
@@ -3295,6 +3386,9 @@ export async function startMergeOrchestrator(
   function withdrawPublication(entry: WorkerEntry, workerSha: string, published: string): void {
     const pending = pendingFanOut.get(entry.workerName);
     let changed = pendingFanOut.delete(entry.workerName);
+    // The fence below ends once the leader has what the worker kept of this tip. The worker may also hold the leader side
+    // of the publication, so both sides are remembered on their own.
+    if (pending) rememberLostParts(entry.workerName, [pending.leaderSha, pending.workerSha], published);
     // The worker may have received other lost work after this publication, which the fence on this tip does not cover.
     const settled = settleLostDeliveries(entry) !== 'unreadable';
     const unverified: Record<string, string> = {};

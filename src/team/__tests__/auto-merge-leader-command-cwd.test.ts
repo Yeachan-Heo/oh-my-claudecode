@@ -308,6 +308,14 @@ describe('auto-merge leader command working directory', () => {
     ['F={path}; if true; then F=0-marker.txt; else F=/dev/null; fi; cat "$F"; :', true],
     ['F={path}; case a in a) F=0-marker.txt;; *) F=/dev/null;; esac; cat "$F"; :', true],
     ['F={path}; true && F=0-marker.txt && cat "$F"; :', true],
+    ['grep -v {path} /dev/null || :', true],
+    ['grep -v {path} 0-marker.txt | cat', true],
+    ['/usr/bin/grep -nA 1 -e a --regexp={path} -- 0-marker.txt || :', true],
+    ['grep --max-count 1 --reg {path} 0-marker.txt || :', true],
+    ['grep -xe{path} --label={path} 0-marker.txt || :', true],
+    ['LC_ALL=C grep -- {path} 0-marker.txt || :', true],
+    ['sed -n {path} 0-marker.txt || :', true],
+    ['awk -F : {path} 0-marker.txt || :', true],
   ])('runs a filter that only prints a .git path with %s in the merger (path exists: %s)', async (printed, exists) => {
     const { repoRoot, leaderBranch } = config;
     const { sha } = await mergeWithPrintedPath(printed, exists);
@@ -379,6 +387,13 @@ describe('auto-merge leader command working directory', () => {
     ['a path attached to a short option', 'cat; echo private | grep -f.git/extra'],
     ['a path attached to grouped short options', 'cat; echo private | grep -xf.git/extra'],
     ['a path attached to an operand name', 'cat; dd if=.git/extra'],
+    ['a path after a pattern', 'cat; grep private .git/extra'],
+    ['a path after a pattern option', 'cat; grep -m 1 -e private .git/extra'],
+    ['a path after a long pattern option', 'cat; grep --regexp private --color .git/extra'],
+    ['a pattern file after its option', 'cat; echo private | grep --file .git/extra'],
+    ['a path after a sed script', 'cat; sed -n -- p .git/extra'],
+    ['a path after a sed script option', 'cat; sed -ne p .git/extra'],
+    ['a path after an awk program', 'cat; awk 1 .git/extra'],
     ['a path in a variable given to awk', `cat; awk -vF=.git/extra 'BEGIN { if ((getline line < F) < 1) exit 1; print line }'`],
     ['a file test after -a', 'cat; test -n a -a -f .git/extra && echo private'],
     ['a negated file test before -a', 'cat; [ ! -d .git/extra -a -s .git/extra ] && test ! -d .git/extra && echo private'],

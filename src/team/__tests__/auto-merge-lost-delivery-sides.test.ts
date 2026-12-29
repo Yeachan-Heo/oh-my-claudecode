@@ -304,6 +304,48 @@ describe('auto-merge of a receiver that holds both sides of a removed delivery',
   }, 30_000);
 
   it.each(
+    (['first', 'every'] as const).flatMap(kept => [false, true].map(restart => [kept, restart] as const)),
+  )('does not replay leader work a worker took over when the leader keeps only the %s commit of an unconfirmed publication (restart: %s)', async (kept, restart) => {
+    const { repoRoot, leaderBranch } = config;
+    const [worker] = fixture.workers;
+    const base = fixture.getBranchSha(leaderBranch);
+    let handle = await start();
+    await handle.registerWorker(worker.name, base);
+    const first = await fixture.commitFile(worker.name, 'first.txt', 'first\n');
+    const second = await fixture.commitFile(worker.name, 'second.txt', 'second\n');
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-m', 'leader work');
+    const leaderSha = fixture.getBranchSha(leaderBranch);
+    const hook = installGitHook('post-merge', 'git symbolic-ref -q HEAD && git checkout -b parked');
+    await handle.pollOnce();
+    expect(ancestryStatus(second)).toBe(0);
+    rmSync(hook, { force: true });
+
+    // The worker takes the leader work over and the leader drops it, both before the checkout is confirmed.
+    const back = kept === 'first' ? first : second;
+    git(worker.worktreePath, 'reset', '--hard', back);
+    git(worker.worktreePath, 'merge', '--no-edit', leaderSha);
+    git(repoRoot, 'checkout', leaderBranch);
+    git(repoRoot, 'reset', '--hard', back);
+    if (restart) {
+      await drain(handle);
+      handle = await start();
+      await handle.registerWorker(worker.name, base);
+    }
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(fixture.getBranchSha(leaderBranch)).toBe(back);
+    expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
+
+    // Without the leader work its commits are published.
+    git(worker.worktreePath, 'reset', '--hard', back);
+    const fresh = await fixture.commitFile(worker.name, 'fresh.txt', 'fresh\n');
+    for (let poll = 0; poll < 6; poll += 1) await handle.pollOnce();
+    expect(ancestryStatus(fresh)).toBe(0);
+    expect(existsSync(join(repoRoot, 'leader.txt'))).toBe(false);
+  }, 30_000);
+
+  it.each(
     (['before', 'after'] as const).flatMap(when => [false, true].map(restart => [when, restart] as const)),
   )('does not replay a delivery whose sender is unregistered %s the leader drops it (restart: %s)', async (when, restart) => {
     const { repoRoot, leaderBranch } = config;
