@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execSync } from 'child_process';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { checkPersistentModes } from '../index.js';
 import type { StopContext } from '../../todo-continuation/index.js';
 
@@ -111,6 +111,60 @@ describe('Stop gate regressions', () => {
     return new Date().toISOString();
   }
 
+  /** An `omc ask` artifact as omc ask writes it: the prompt, then the reply under "## Raw output". */
+  function askArtifact(prompt: string, reply: string): string {
+    return [
+      '# codex advisor artifact',
+      '',
+      '- Provider: codex',
+      '- Exit code: 0',
+      `- Created at: ${nowIso()}`,
+      '',
+      '## Original task',
+      '',
+      'verify the task',
+      '',
+      '## Final prompt',
+      '',
+      prompt,
+      '',
+      '## Raw output',
+      '',
+      '```text',
+      reply,
+      '```',
+      '',
+      '## Concise summary',
+      '',
+      'Provider completed successfully. Review the raw output for details.',
+      '',
+      '## Action items',
+      '',
+      '- Review the response and extract decisions you want to apply.',
+      '',
+    ].join('\n');
+  }
+
+  /**
+   * One Codex critic run: the Bash call, and the tool result that is the path `omc ask` printed. The reply is in that
+   * artifact, which the run wrote after it was spawned. `mtimeAgoMs` ages the artifact to a time before the run.
+   */
+  function codexRunTurn(
+    command: string,
+    reply: string,
+    options: { prompt?: string; fileName?: string; mtimeAgoMs?: number } = {},
+  ): unknown[] {
+    const artifactPath = join(testDir, '.omc', 'artifacts', 'ask', `${options.fileName ?? 'codex-verify-the-task'}.md`);
+    const turn = reviewerTurn('Bash', { command }, `${artifactPath}\n`);
+    mkdirSync(dirname(artifactPath), { recursive: true });
+    writeFileSync(artifactPath, askArtifact(options.prompt ?? 'verify the task', reply));
+    if (options.mtimeAgoMs !== undefined) {
+      const past = new Date(Date.now() - options.mtimeAgoMs);
+      utimesSync(artifactPath, past, past);
+    }
+    return turn;
+  }
+
   describe('reviewer attribution of codex critic runs', () => {
     const codexApproval = '<ralph-approved critic="codex" request-id="req-codex-1">VERIFIED_COMPLETE</ralph-approved>';
     let originalStrictCriticMatch: string | undefined;
@@ -148,9 +202,8 @@ describe('Stop gate regressions', () => {
       const sessionId = 'codex-equals-form';
       writeActiveRalph(sessionId);
       writePendingVerification(sessionId, 'codex', 'req-codex-1');
-      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
-        'Bash',
-        { command: 'omc ask codex --agent-prompt=critic "verify the task"' },
+      const transcriptPath = writeTranscript(sessionId, codexRunTurn(
+        'omc ask codex --agent-prompt=critic "verify the task"',
         codexApproval,
       ));
 
@@ -172,11 +225,7 @@ describe('Stop gate regressions', () => {
       const sessionId = 'codex-form';
       writeActiveRalph(sessionId);
       writePendingVerification(sessionId, 'codex', 'req-codex-1');
-      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
-        'Bash',
-        { command },
-        codexApproval,
-      ));
+      const transcriptPath = writeTranscript(sessionId, codexRunTurn(command, codexApproval));
 
       const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
 
@@ -269,15 +318,96 @@ describe('Stop gate regressions', () => {
       const sessionId = 'codex-loose-compound';
       writeActiveRalph(sessionId);
       writePendingVerification(sessionId, 'codex', 'req-codex-1');
-      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
-        'Bash',
-        { command: 'cd repo && omc ask codex --agent-prompt critic "verify the task"' },
+      const transcriptPath = writeTranscript(sessionId, codexRunTurn(
+        'cd repo && omc ask codex --agent-prompt critic "verify the task"',
         codexApproval,
       ));
 
       const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
 
       expect(result.shouldBlock).toBe(false);
+    });
+  });
+
+  describe('codex reply read from the artifact the run printed', () => {
+    const codexApproval = '<ralph-approved critic="codex" request-id="req-codex-1">VERIFIED_COMPLETE</ralph-approved>';
+    const runCommand = 'omc ask codex --agent-prompt critic "verify the task"';
+    let originalStrictCriticMatch: string | undefined;
+
+    beforeEach(() => {
+      originalStrictCriticMatch = process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      delete process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+    });
+
+    afterEach(() => {
+      if (originalStrictCriticMatch === undefined) {
+        delete process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH;
+      } else {
+        process.env.OMC_STOP_GATE_STRICT_CRITIC_MATCH = originalStrictCriticMatch;
+      }
+    });
+
+    /** Whether the Stop gate still blocks while a codex verification is pending and the transcript holds `turn`. */
+    async function blocksWith(sessionId: string, turn: unknown[]): Promise<boolean> {
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, turn);
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      return result.shouldBlock;
+    }
+
+    it('releases the stop when the reply in the printed artifact approves', async () => {
+      expect(await blocksWith('codex-artifact-approval', codexRunTurn(runCommand, codexApproval))).toBe(false);
+    });
+
+    it('keeps blocking when the reply refuses', async () => {
+      expect(await blocksWith('codex-refusal', codexRunTurn(runCommand, 'REJECTED: the stop gate tests are missing.'))).toBe(true);
+    });
+
+    it('ignores an approval tag quoted only in the question sent to codex', async () => {
+      const turn = codexRunTurn(runCommand, 'Not done yet: the suite still fails.', {
+        prompt: `Reply with ${codexApproval} only when the task is complete.`,
+      });
+      expect(await blocksWith('codex-quoted-question', turn)).toBe(true);
+    });
+
+    it('ignores an artifact outside the artifact directory', async () => {
+      const outside = join(testDir, 'outside', 'codex-verify-the-task.md');
+      mkdirSync(dirname(outside), { recursive: true });
+      writeFileSync(outside, askArtifact('verify the task', codexApproval));
+      const turn = reviewerTurn('Bash', { command: runCommand }, `${outside}\n`);
+      expect(await blocksWith('codex-outside-dir', turn)).toBe(true);
+    });
+
+    it('ignores an artifact reached through a symbolic link, even one inside the directory', async () => {
+      const artifactDir = join(testDir, '.omc', 'artifacts', 'ask');
+      mkdirSync(artifactDir, { recursive: true });
+      const target = join(artifactDir, 'codex-real.md');
+      writeFileSync(target, askArtifact('verify the task', codexApproval));
+      const link = join(artifactDir, 'codex-link.md');
+      symlinkSync(target, link);
+      const turn = reviewerTurn('Bash', { command: runCommand }, `${link}\n`);
+      expect(await blocksWith('codex-symlink', turn)).toBe(true);
+    });
+
+    it('ignores an artifact written before the run was spawned', async () => {
+      const turn = codexRunTurn(runCommand, codexApproval, { mtimeAgoMs: 60 * 60 * 1000 });
+      expect(await blocksWith('codex-stale-artifact', turn)).toBe(true);
+    });
+
+    it('ignores an approval for an older request', async () => {
+      const olderApproval = '<ralph-approved critic="codex" request-id="req-codex-old">VERIFIED_COMPLETE</ralph-approved>';
+      expect(await blocksWith('codex-older-request', codexRunTurn(runCommand, olderApproval))).toBe(true);
+    });
+
+    it('ignores an artifact whose name is not a codex run', async () => {
+      const turn = codexRunTurn(runCommand, codexApproval, { fileName: 'claude-verify-the-task' });
+      expect(await blocksWith('codex-wrong-provider-file', turn)).toBe(true);
+    });
+
+    it('ignores an artifact over the size limit', async () => {
+      const turn = codexRunTurn(runCommand, `${codexApproval}\n${'x'.repeat(4 * 1024 * 1024)}`);
+      expect(await blocksWith('codex-oversized-artifact', turn)).toBe(true);
     });
   });
 

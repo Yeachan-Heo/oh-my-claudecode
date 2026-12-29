@@ -10,9 +10,9 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, unlinkSync, statSync, openSync, readSync, closeSync, mkdirSync } from 'fs';
+import { constants, existsSync, readFileSync, unlinkSync, statSync, fstatSync, openSync, readSync, closeSync, mkdirSync } from 'fs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { join } from 'path';
+import { basename, dirname, isAbsolute, join, normalize } from 'path';
 import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
@@ -1113,6 +1113,87 @@ function matchesVerificationReviewerPath(
   return reviewerPath === expected;
 }
 
+// Top of the "## Raw output" section that `omc ask` writes into an artifact, and the line that closes it.
+const ASK_RAW_OUTPUT_OPEN = '\n## Raw output\n\n```text\n';
+const ASK_RAW_OUTPUT_CLOSE = '\n```\n\n## Concise summary\n';
+// The largest `omc ask` artifact read for a Codex reply. The file also holds the prompt and the summary.
+const ASK_ARTIFACT_MAX_BYTES = 4 * 1024 * 1024;
+// File mtimes come from a coarser clock than the transcript timestamps (a kernel tick, and 2 s on FAT).
+const ASK_ARTIFACT_CLOCK_SLACK_MS = 2000;
+
+/** The directory where `omc ask` writes its artifacts for a working tree. */
+function askArtifactDir(workingDir: string): string {
+  return join(getOmcRoot(workingDir), 'artifacts', 'ask');
+}
+
+/**
+ * The reply in an artifact's "## Raw output" section, or null. The prompt above that section is
+ * never returned, so an approval tag quoted in the question does not count.
+ */
+function askRawOutput(artifact: string): string | null {
+  // omc ask writes its opener after the prompt, so the last one found is that opener or one quoted inside the reply.
+  // The prompt above it is never returned, even when it quotes an opener.
+  const open = artifact.lastIndexOf(ASK_RAW_OUTPUT_OPEN);
+  if (open < 0) {
+    return null;
+  }
+  const start = open + ASK_RAW_OUTPUT_OPEN.length;
+  const close = artifact.indexOf(ASK_RAW_OUTPUT_CLOSE, start);
+  return close < 0 ? null : artifact.slice(start, close);
+}
+
+/**
+ * Reads one artifact that a Codex critic run printed. A regular file only: O_NOFOLLOW refuses a symbolic link, and O_NONBLOCK
+ * keeps a FIFO from stalling the hook. It must be no larger than ASK_ARTIFACT_MAX_BYTES and written at or after the run was
+ * spawned (within ASK_ARTIFACT_CLOCK_SLACK_MS), so an artifact left by an earlier run does not count.
+ */
+function readAskArtifact(path: string, spawnedAt: number): string | null {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > ASK_ARTIFACT_MAX_BYTES || stat.mtimeMs + ASK_ARTIFACT_CLOCK_SLACK_MS < spawnedAt) {
+      return null;
+    }
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Codex replies of one Bash run. `omc ask` prints only the path of its artifact, so the reply is read from
+ * that file: it must be a `codex-*.md` directly inside the artifact directory, then passes readAskArtifact.
+ */
+function readCodexRunReplies(toolResultText: string, artifactDir: string, spawnedAt: number | null): string[] {
+  if (spawnedAt === null) {
+    return [];
+  }
+
+  const replies: string[] = [];
+  for (const line of toolResultText.split('\n')) {
+    const candidate = line.trim();
+    if (!isAbsolute(candidate) || !candidate.endsWith('.md')) {
+      continue;
+    }
+    const path = normalize(candidate);
+    if (dirname(path) !== artifactDir || !basename(path).startsWith('codex-')) {
+      continue;
+    }
+
+    let artifact: string | null;
+    try {
+      artifact = readAskArtifact(path, spawnedAt);
+    } catch {
+      continue;
+    }
+    const reply = artifact === null ? null : askRawOutput(artifact);
+    if (reply !== null) {
+      replies.push(reply);
+    }
+  }
+  return replies;
+}
+
 /**
  * Reviewer-authored tool results and hand-backs in the scanned window, in
  * transcript order. Each output carries the time its reviewer was spawned, so a
@@ -1124,6 +1205,7 @@ function collectReviewerOutputs(
   transcriptPath: string,
   verificationState: Pick<VerificationState, 'request_id' | 'story_id' | 'critic_mode'> | undefined,
   maxBytes: number,
+  artifactDir: string,
   prefilter?: (content: string) => boolean
 ): ReviewerOutput[] {
   let content: string;
@@ -1132,12 +1214,15 @@ function collectReviewerOutputs(
   } catch {
     return [];
   }
-  if (prefilter && !prefilter(content)) {
+  // A Codex reply is not in the transcript, only the path its run printed, so a Codex run's command line is a signal too.
+  if (prefilter && !prefilter(content) && !content.includes('--agent-prompt')) {
     return [];
   }
 
   // tool_use id -> spawn time of the reviewer it started (null when untimed).
   const reviewerToolUses = new Map<string, number | null>();
+  // tool_use ids of the Codex critic runs among them: their output names an artifact instead of holding the reply.
+  const codexRunToolUses = new Set<string>();
   // reviewer agent id -> spawn time of that reviewer.
   const reviewerAgentIds = new Map<string, number | null>();
   const outputs: ReviewerOutput[] = [];
@@ -1196,6 +1281,7 @@ function collectReviewerOutputs(
           const command = (block.input as Record<string, unknown> | undefined)?.command;
           if (isCodexReviewerCommand(command) && matchesVerificationReviewerPath('codex', verificationState)) {
             reviewerToolUses.set(block.id, at);
+            codexRunToolUses.add(block.id);
           }
         }
 
@@ -1208,6 +1294,13 @@ function collectReviewerOutputs(
 
       const spawnedAt = reviewerToolUses.get(block.tool_use_id);
       if (spawnedAt === undefined) {
+        continue;
+      }
+
+      if (codexRunToolUses.has(block.tool_use_id)) {
+        for (const reply of readCodexRunReplies(extractTranscriptText(block.content), artifactDir, spawnedAt)) {
+          outputs.push({ text: reply, spawnedAt });
+        }
         continue;
       }
 
@@ -1231,7 +1324,8 @@ function collectReviewerOutputs(
 
 function checkReviewerAuthoredApprovalInMessages(
   transcriptPath: string,
-  verificationState?: Pick<VerificationState, 'request_id' | 'story_id' | 'critic_mode'>,
+  verificationState: Pick<VerificationState, 'request_id' | 'story_id' | 'critic_mode'> | undefined,
+  artifactDir: string,
   maxBytes = TRANSCRIPT_TAIL_BYTES
 ): boolean {
   // Cheap prefilter: the approval tag has to appear in the scanned window.
@@ -1242,6 +1336,7 @@ function checkReviewerAuthoredApprovalInMessages(
     transcriptPath,
     verificationState,
     maxBytes,
+    artifactDir,
     (content) => /verified_complete/i.test(content),
   );
   return outputs.some((output) => detectArchitectApproval(output.text, verificationState));
@@ -1350,7 +1445,8 @@ function isAwaitingConfirmation(state: unknown): boolean {
  */
 function checkArchitectApprovalInTranscript(
   sessionId: string,
-  verificationState?: Pick<VerificationState, 'request_id' | 'story_id' | 'critic_mode'>,
+  verificationState: Pick<VerificationState, 'request_id' | 'story_id' | 'critic_mode'> | undefined,
+  artifactDir: string,
   transcriptPath?: string
 ): boolean {
   const claudeDir = getClaudeConfigDir();
@@ -1370,7 +1466,7 @@ function checkArchitectApprovalInTranscript(
     }
 
     try {
-      if (checkReviewerAuthoredApprovalInMessages(candidate, verificationState, TRANSCRIPT_APPROVAL_SCAN_BYTES)) {
+      if (checkReviewerAuthoredApprovalInMessages(candidate, verificationState, artifactDir, TRANSCRIPT_APPROVAL_SCAN_BYTES)) {
         return true;
       }
     } catch {
@@ -1393,7 +1489,8 @@ function checkArchitectApprovalInTranscript(
  */
 function checkArchitectRejectionInTranscript(
   sessionId: string,
-  verificationState?: Pick<VerificationState, 'story_id' | 'critic_mode' | 'requested_at'>,
+  verificationState: Pick<VerificationState, 'story_id' | 'critic_mode' | 'requested_at'> | undefined,
+  artifactDir: string,
   transcriptPath?: string
 ): { rejected: boolean; feedback: string } {
   const claudeDir = getClaudeConfigDir();
@@ -1430,6 +1527,7 @@ function checkArchitectRejectionInTranscript(
         candidate,
         verificationState,
         TRANSCRIPT_APPROVAL_SCAN_BYTES,
+        artifactDir,
         // Same pattern set the detector uses, so the prefilter cannot reject
         // wording that detectArchitectRejection() would have accepted.
         (content) => hasRejectionSignal(content),
@@ -1464,6 +1562,7 @@ async function checkRalphLoop(
   transcriptPath?: string
 ): Promise<PersistentModeResult | null> {
   const workingDir = resolveToWorktreeRoot(directory);
+  const artifactDir = askArtifactDir(workingDir);
   const state = readRalphState(workingDir, sessionId);
   const ralphStatePath = sessionId
     ? resolveSessionStatePaths('ralph', sessionId, workingDir).sessionScoped
@@ -1570,7 +1669,7 @@ async function checkRalphLoop(
     // Verification is in progress - check for architect's response
     if (sessionId) {
       // Check for architect approval
-      if (checkArchitectApprovalInTranscript(sessionId, verificationState, transcriptPath)) {
+      if (checkArchitectApprovalInTranscript(sessionId, verificationState, artifactDir, transcriptPath)) {
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
           const consumed = consumeStoryArchitectApproval(
             workingDir,
@@ -1674,7 +1773,7 @@ async function checkRalphLoop(
       // Check for architect rejection. Without a pending request there is no
       // verdict to apply, so skip the scan entirely.
       const rejection = verificationState
-        ? checkArchitectRejectionInTranscript(sessionId, verificationState, transcriptPath)
+        ? checkArchitectRejectionInTranscript(sessionId, verificationState, artifactDir, transcriptPath)
         : { rejected: false, feedback: '' };
       if (verificationState && rejection.rejected) {
         if (verificationState.verification_scope === 'story' && verificationState.story_id) {
