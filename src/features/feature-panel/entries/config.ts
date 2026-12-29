@@ -12,8 +12,8 @@ const file: GroupFile = {
     {
       id: 'coordinator',
       group: 'teams',
-      title: 'Coordinate sessions',
-      summary: 'Let the session coordinator register existing sessions and record their turns and events.',
+      title: 'Add sessions you started yourself',
+      summary: 'Let the coordinator follow a session that you opened by hand and record when its turns end.',
       switch: { kind: 'config', file: 'omc-config', path: 'coordinator.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -34,8 +34,8 @@ const file: GroupFile = {
     {
       id: 'deck',
       group: 'messages',
-      title: 'Stream Deck pending actions',
-      summary: 'Show what a session waits for on a Stream Deck, and reply to it with a key.',
+      title: 'Answer Claude from a Stream Deck',
+      summary: 'List what each session waits for and answer with one key, for Stream Deck keys you set up.',
       switch: { kind: 'config', file: 'omc-config', path: 'deck.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -53,7 +53,7 @@ const file: GroupFile = {
       id: 'stop-callback-file',
       group: 'messages',
       title: 'Save session summary to a file',
-      summary: 'Write a summary of each finished session to the file set in the legacy stop callback settings.',
+      summary: 'Write a short record of each finished session to a file in a place you choose.',
       switch: { kind: 'config', file: 'omc-config', path: 'stopHookCallbacks.file.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -71,7 +71,7 @@ const file: GroupFile = {
       id: 'stop-callback-telegram',
       group: 'messages',
       title: 'Send session summary to Telegram',
-      summary: 'Posts each session summary to Telegram; token and chatId must both be under stopHookCallbacks.telegram.',
+      summary: 'Get one Telegram message with a few facts about each session that has ended.',
       switch: { kind: 'config', file: 'omc-config', path: 'stopHookCallbacks.telegram.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -97,7 +97,7 @@ const file: GroupFile = {
       id: 'stop-callback-discord',
       group: 'messages',
       title: 'Send session summary to Discord',
-      summary: 'Post a summary of each finished session to a Discord webhook, from the legacy stop callback settings.',
+      summary: 'Post a few facts about each finished session in a Discord channel, through a webhook link.',
       switch: { kind: 'config', file: 'omc-config', path: 'stopHookCallbacks.discord.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -115,7 +115,7 @@ const file: GroupFile = {
       id: 'stop-callback-slack',
       group: 'messages',
       title: 'Send session summary to Slack',
-      summary: 'Post a summary of each finished session to a Slack webhook, from the legacy stop callback settings.',
+      summary: 'Post a few facts about each finished session in a Slack channel, through a webhook link.',
       switch: { kind: 'config', file: 'omc-config', path: 'stopHookCallbacks.slack.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -132,8 +132,8 @@ const file: GroupFile = {
     {
       id: 'auto-upgrade-prompt',
       group: 'sessions',
-      title: 'Update notice wording (standalone)',
-      summary: 'Standalone only: off, the update notice says omc update, not /update. Marketplace installs ignore it.',
+      title: 'Wording of the update notice',
+      summary: 'On, the notice of a new OMC version says to update now; off, it says how to do it later.',
       switch: { kind: 'config', file: 'omc-config', path: 'autoUpgradePrompt', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [],
@@ -144,8 +144,8 @@ const file: GroupFile = {
     {
       id: 'claude-md-management',
       group: 'sessions',
-      title: 'Manage the OMC block in CLAUDE.md',
-      summary: 'Setup and updates write the OMC block to global CLAUDE.md; the plugin warns when it is stale. Off skips both.',
+      title: 'OMC text in your global CLAUDE.md',
+      summary: 'Let OMC setup and updates write OMC\'s instructions into the CLAUDE.md for all your projects.',
       switch: { kind: 'config', file: 'omc-config', path: 'claudeMdEnabled', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
@@ -167,8 +167,8 @@ const file: GroupFile = {
     {
       id: 'bash-history',
       group: 'sessions',
-      title: 'Record agent commands in shell history',
-      summary: 'Appends each Bash command that succeeds to ~/.bash_history. Plugin only, not on Windows.',
+      title: 'Claude\'s commands in shell history',
+      summary: 'Add each shell command that Claude runs successfully to ~/.bash_history, so you can recall it.',
       switch: { kind: 'config', file: 'omc-config', path: 'bashHistory', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
@@ -185,8 +185,8 @@ const file: GroupFile = {
     {
       id: 'code-simplifier',
       group: 'code',
-      title: 'Simplify uncommitted files at Stop',
-      summary: 'While tracked source files differ from HEAD, Stop asks the agent to simplify and edit them.',
+      title: 'Tidy changed code at the end of a turn',
+      summary: 'When a turn ends with uncommitted code changes, ask Claude to simplify those files.',
       switch: { kind: 'config', file: 'global', path: 'codeSimplifier.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -218,8 +218,8 @@ const file: GroupFile = {
     {
       id: 'routing-force-inherit',
       group: 'models',
-      title: 'Agent models under force-inherit',
-      summary: 'Plugin: agents keep their model. Hooks skip this key; OMC_ROUTING_FORCE_INHERIT=true refuses some Agent calls',
+      title: 'One model for agents in your editor',
+      summary: 'Run agents on one model in an editor that uses OMC through ACP. Normal Claude Code sessions change little.',
       switch: {
         kind: 'config',
         file: 'omc-jsonc',
@@ -249,7 +249,7 @@ const file: GroupFile = {
       id: 'autopilot-workflows',
       group: 'planning',
       title: 'Named autopilot workflows',
-      summary: 'Run /autopilot --workflow <name> <task> to use a stage profile from autopilot.workflows.',
+      summary: 'Save a list of autopilot stages under a name and run it with /autopilot --workflow <name> <task>.',
       switch: {
         kind: 'manual',
         howTo:
@@ -284,8 +284,8 @@ const file: GroupFile = {
     {
       id: 'bash-intercept',
       group: 'code',
-      title: 'Steer Bash to dedicated tools',
-      summary: 'Refuse or rewrite Bash commands that a dedicated tool does better, such as cat, sed and grep.',
+      title: 'Use Claude\'s tools, not the shell',
+      summary: 'Refuse or change shell commands such as cat and sed -i when Claude has its own tool for the job.',
       switch: {
         kind: 'manual',
         env: 'OMC_BASH_INTERCEPT',
@@ -314,7 +314,7 @@ const file: GroupFile = {
       id: 'guards-sentinel',
       group: 'safety',
       title: 'Check readiness after a team run',
-      summary: 'The team skill has the model run omc factcheck readiness and report a failure; no hook holds the run.',
+      summary: 'At the end of a team run Claude tests its list of changed files and commands and says what failed.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'guards.sentinel.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -332,7 +332,7 @@ const file: GroupFile = {
       id: 'security-disable-remote-mcp',
       group: 'safety',
       title: 'Block remote MCP servers',
-      summary: 'Refuse remote MCP: omc mcp add, Exa, Context7, http or sse skill servers. Project-file true sets it.',
+      summary: 'OMC does not connect to tool servers over the network, such as Exa and Context7.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableRemoteMcp', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -359,8 +359,8 @@ const file: GroupFile = {
     {
       id: 'security-disable-external-llm',
       group: 'safety',
-      title: 'Block external LLM providers',
-      summary: 'Refuse external LLMs: non-Claude workers, omc ask, media, vision, external memory. Project-file true sets it.',
+      title: 'Block AI services other than Claude',
+      summary: 'Refuse workers, media tools and most memory services that use an AI service other than Claude.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableExternalLLM', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -387,8 +387,8 @@ const file: GroupFile = {
     {
       id: 'teleport-symlink-node-modules',
       group: 'git',
-      title: 'Link node_modules in new worktrees',
-      summary: 'Link the parent repo node_modules into a new worktree when package.json matches; otherwise install.',
+      title: 'Reuse node_modules in new worktrees',
+      summary: 'Let a new copy of the project use the packages already installed instead of installing them again.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'teleport.symlinkNodeModules', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [
@@ -420,8 +420,8 @@ const file: GroupFile = {
     {
       id: 'telemetry',
       group: 'sessions',
-      title: 'Anonymous update telemetry',
-      summary: 'Send anonymous update events with a random install ID. Off by default; OMC_DISABLE_TELEMETRY=1 wins.',
+      title: 'Anonymous update reports',
+      summary: 'Send a short message to an address you set when OMC checks for or installs an update.',
       switch: { kind: 'command', adapter: 'telemetry' },
       whenUnset: { state: 'off' },
       effects: [
@@ -447,7 +447,7 @@ const file: GroupFile = {
       id: 'hud',
       group: 'sessions',
       title: 'OMC status line (HUD)',
-      summary: 'Shows the OMC HUD as status line. By default it reads your Claude login token to query usage limits.',
+      summary: 'A line below the prompt with your limits, conversation space, model and running agents.',
       switch: { kind: 'command', adapter: 'hud' },
       whenUnset: { state: 'off' },
       effects: [
@@ -474,8 +474,8 @@ const file: GroupFile = {
     {
       id: 'security-restrict-tool-paths',
       group: 'safety',
-      title: 'Keep tool paths in the project',
-      summary: 'AST and most OMC file tools refuse outside-project paths. Project-file true or OMC_SECURITY=strict sets it.',
+      title: 'Keep OMC tools inside the project',
+      summary: 'Most OMC tools that open files refuse a path outside the project. Read and Bash are not limited.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.restrictToolPaths', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -497,8 +497,8 @@ const file: GroupFile = {
     {
       id: 'security-python-sandbox',
       group: 'safety',
-      title: 'Refuse research_exec',
-      summary: 'Refuses research_exec (Python outside the sandbox); python_repl is not affected. OMC_SECURITY=strict sets it.',
+      title: 'No Python in research runs',
+      summary: 'Refuse research_exec, which runs Python without limits. The limited tool python_repl keeps working.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.pythonSandbox', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -515,8 +515,8 @@ const file: GroupFile = {
     {
       id: 'security-disable-project-skills',
       group: 'safety',
-      title: 'Block project skills',
-      summary: 'Stops project skills and their MCP servers from loading. Project-file true or OMC_SECURITY=strict sets it.',
+      title: 'OMC ignores skills kept in the project',
+      summary: 'OMC does not load skills that come with a repository. Claude Code itself still loads .claude/skills.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableProjectSkills', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -539,7 +539,7 @@ const file: GroupFile = {
       id: 'security-disable-auto-update',
       group: 'safety',
       title: 'Block silent auto-update',
-      summary: 'Stops the silent update a standalone install runs at start. Project-file true or OMC_SECURITY=strict sets it.',
+      summary: 'Stop the background update that an OMC installed without the plugin can run when a session starts.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'security.disableAutoUpdate', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -556,8 +556,8 @@ const file: GroupFile = {
     {
       id: 'auto-update-silent',
       group: 'sessions',
-      title: 'Update OMC silently at session start',
-      summary: 'Standalone installs update OMC in the background at most once a day. Plugin installs ignore it.',
+      title: 'Automatic OMC updates (npm install)',
+      summary: 'Let an OMC installed with npm look for a new version once a day and install it by itself.',
       switch: { kind: 'config', file: 'omc-config', path: 'silentAutoUpdate', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -579,8 +579,8 @@ const file: GroupFile = {
     {
       id: 'guards-factcheck',
       group: 'safety',
-      title: 'Check claims before Ralph closes',
-      summary: 'The Ralph skill has the model run omc factcheck --claims before closeout; no hook enforces it.',
+      title: 'Check Ralph\'s claims before it ends',
+      summary: 'Before Ralph reports that it is done, check that the files it names exist. No hook enforces it.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'guards.factcheck.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -603,7 +603,7 @@ const file: GroupFile = {
       id: 'task-size',
       group: 'planning',
       title: 'Keep heavy modes off for small tasks',
-      summary: 'Plugin only: holds back heavy modes for small plain prompts; short ralph goes to ralplan unless approved.',
+      summary: 'Do not start autopilot, ralph or ralplan from their name in a message about a small task.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -620,8 +620,8 @@ const file: GroupFile = {
     {
       id: 'prompt-prerequisites',
       group: 'planning',
-      title: 'Track files a run must read first',
-      summary: 'Tracks files and tools under MEMORY, SKILLS, VERIFY-FIRST or CONTEXT headings; by default advice only.',
+      title: 'Remind Claude to read named files first',
+      summary: 'When ralph or autopilot starts, keep a list of the files your prompt says to read first.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'promptPrerequisites.enabled', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [
@@ -644,7 +644,7 @@ const file: GroupFile = {
       id: 'autopilot-settings',
       group: 'planning',
       title: 'Autopilot run settings',
-      summary: 'Caps, phase skips and pauses that the autopilot skill and the Stop hook read for each run.',
+      summary: 'Limit, shorten or pause autopilot, the mode that takes an idea to working code by itself.',
       switch: {
         kind: 'manual',
         howTo: 'Set the autopilot block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"autopilot": {"maxIterations": 5}}. The keys are listed in skills/autopilot/SKILL.md (Config keys). maxIterations takes effect from 1 to 19; 20 or more keeps the built-in cap of 20.',
@@ -672,7 +672,7 @@ const file: GroupFile = {
       name: 'policy:block-sudo',
       feature: 'tool-policies',
       title: 'Refuse sudo',
-      summary: 'Plugin only: refuse sudo commands, also behind env, timeout or bash -c.',
+      summary: 'Refuse commands that use sudo to run with administrator rights.',
       switch: { kind: 'command', adapter: 'policy', item: 'block-sudo' },
       whenUnset: { state: 'off' },
       effects: [
@@ -686,7 +686,7 @@ const file: GroupFile = {
       name: 'policy:block-rm-rf',
       feature: 'tool-policies',
       title: 'Refuse recursive rm',
-      summary: 'Plugin only: refuse a recursive rm, except node_modules, dist and similar folders in the working directory.',
+      summary: 'Refuse deleting whole folders with rm -r, except build folders such as node_modules and dist.',
       switch: { kind: 'command', adapter: 'policy', item: 'block-rm-rf' },
       whenUnset: { state: 'off' },
       effects: [
@@ -704,7 +704,7 @@ const file: GroupFile = {
       name: 'policy:block-sql-destructive',
       feature: 'tool-policies',
       title: 'Refuse destructive SQL in a command',
-      summary: 'Plugin only: refuse destructive SQL typed into psql, mysql, mariadb or sqlite3; SQL files are not read.',
+      summary: 'Refuse SQL in psql, mysql, mariadb or sqlite3 that drops or empties a table, or deletes without WHERE.',
       switch: { kind: 'command', adapter: 'policy', item: 'block-sql-destructive' },
       whenUnset: { state: 'off' },
       effects: [
@@ -722,7 +722,7 @@ const file: GroupFile = {
       name: 'policy:block-curl-pipe-sh',
       feature: 'tool-policies',
       title: 'Refuse pipes into shells and scripts',
-      summary: 'Plugin only: refuse pipes into a shell or interpreter, not only downloads (echo x | python3 too).',
+      summary: 'Refuse running text straight from a pipe, such as curl ... | sh, before anyone has read it.',
       switch: { kind: 'command', adapter: 'policy', item: 'block-curl-pipe-sh' },
       whenUnset: { state: 'off' },
       effects: [
@@ -736,7 +736,7 @@ const file: GroupFile = {
       name: 'policy:block-var-exec',
       feature: 'tool-policies',
       title: 'Refuse commands named by a variable',
-      summary: 'Plugin only: refuse a Bash command whose name comes from a variable or a substitution.',
+      summary: 'Refuse a command whose program name is hidden in a variable, such as $CMD file.txt.',
       switch: { kind: 'command', adapter: 'policy', item: 'block-var-exec' },
       whenUnset: { state: 'off' },
       effects: [
@@ -750,7 +750,7 @@ const file: GroupFile = {
       name: 'policy:block-chmod-777',
       feature: 'tool-policies',
       title: 'Refuse world-writable chmod',
-      summary: 'Plugin only: refuse a Bash chmod that makes a file writable by everyone.',
+      summary: 'Refuse chmod that lets every user of the computer change a file, such as 777 or a+w.',
       switch: { kind: 'command', adapter: 'policy', item: 'block-chmod-777' },
       whenUnset: { state: 'off' },
       effects: [
@@ -764,7 +764,7 @@ const file: GroupFile = {
       name: 'policy:infra-kubectl-delete',
       feature: 'tool-policies',
       title: 'Refuse kubectl delete',
-      summary: 'Plugin only: refuse kubectl delete, which removes cluster objects.',
+      summary: 'Refuse kubectl delete, which removes running parts of a Kubernetes cluster.',
       switch: { kind: 'command', adapter: 'policy', item: 'infra-kubectl-delete' },
       whenUnset: { state: 'off' },
       effects: [
@@ -782,7 +782,7 @@ const file: GroupFile = {
       name: 'policy:infra-terraform-destroy',
       feature: 'tool-policies',
       title: 'Refuse terraform destroy',
-      summary: 'Plugin only: refuse terraform destroy and -destroy, including the read-only plan -destroy.',
+      summary: 'Refuse terraform destroy, which removes the servers and other resources that Terraform manages.',
       switch: { kind: 'command', adapter: 'policy', item: 'infra-terraform-destroy' },
       whenUnset: { state: 'off' },
       effects: [
@@ -799,8 +799,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'policy:infra-docker-destroy',
       feature: 'tool-policies',
-      title: 'Refuse docker rm -f and prune',
-      summary: 'Plugin only: refuse docker rm -f (also volume, image, network rm -f) and system prune; rmi -f passes.',
+      title: 'Refuse docker rm -f and system prune',
+      summary: 'Refuse docker rm -f and docker system prune, which remove containers, images or volumes.',
       switch: { kind: 'command', adapter: 'policy', item: 'infra-docker-destroy' },
       whenUnset: { state: 'off' },
       effects: [
@@ -818,7 +818,7 @@ const file: GroupFile = {
       name: 'policy:infra-cloud-delete',
       feature: 'tool-policies',
       title: 'Refuse cloud delete calls',
-      summary: 'Plugin only: refuse aws, gcloud and az delete, delete-*, rm and terminate-instances; remove and s3 rb pass.',
+      summary: 'Refuse aws, gcloud and az commands that delete something in your cloud account, such as aws s3 rm.',
       switch: { kind: 'command', adapter: 'policy', item: 'infra-cloud-delete' },
       whenUnset: { state: 'off' },
       effects: [
@@ -836,7 +836,7 @@ const file: GroupFile = {
       name: 'policy:protect-env-files',
       feature: 'tool-policies',
       title: 'Protect .env files',
-      summary: 'Plugin only: refuse calls naming a .env file (not .env.example); cat .env* and folder searches still read it.',
+      summary: 'Refuse reading and editing .env files, where projects keep passwords and keys.',
       switch: { kind: 'command', adapter: 'policy', item: 'protect-env-files' },
       whenUnset: { state: 'off' },
       effects: [
@@ -850,7 +850,7 @@ const file: GroupFile = {
       name: 'policy:block-outside-project',
       feature: 'tool-policies',
       title: 'Refuse file edits outside the project',
-      summary: 'Plugin only: refuse Write, Edit, MultiEdit and NotebookEdit outside the project; Bash writes are not checked.',
+      summary: 'Refuse Claude\'s file edits outside the project folder. Shell commands can still write there.',
       switch: { kind: 'command', adapter: 'policy', item: 'block-outside-project' },
       whenUnset: { state: 'off' },
       effects: [
@@ -864,7 +864,7 @@ const file: GroupFile = {
       name: 'policy:warn-package-manager',
       feature: 'tool-policies',
       title: 'Advise pnpm over npm',
-      summary: 'Plugin only: tell the agent to use pnpm when npm install runs in a project with pnpm-lock.yaml.',
+      summary: 'Tell Claude to use pnpm when it runs npm install in a project that uses pnpm.',
       switch: { kind: 'command', adapter: 'policy', item: 'warn-package-manager' },
       whenUnset: { state: 'off' },
       effects: [
@@ -889,8 +889,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'omc-jsonc:autopilot.skipQa',
       feature: 'autopilot-settings',
-      title: 'Skip the QA phase',
-      summary: 'The autopilot skill tells Claude to skip Phase 3 and name the skip in its report; no hook enforces it.',
+      title: 'Skip the test step',
+      summary: 'Autopilot leaves out the step that builds, checks and tests the whole project, and says so in its report.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.skipQa', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'removes-protection', when: 'on', text: 'No build, lint or test check runs in Phase 3 before validation.' }],
@@ -899,8 +899,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'omc-jsonc:autopilot.skipValidation',
       feature: 'autopilot-settings',
-      title: 'Skip the validation phase',
-      summary: 'The autopilot skill tells Claude to skip Phase 4 and name the skip in its report; no hook enforces it.',
+      title: 'Skip the final review',
+      summary: 'Autopilot finishes without the three reviews of its result, and says so in its report.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.skipValidation', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'removes-protection', when: 'on', text: 'No reviewer approval runs before the run is reported complete.' }],
@@ -909,8 +909,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'omc-jsonc:autopilot.pauseAfterExpansion',
       feature: 'autopilot-settings',
-      title: 'Pause after expansion',
-      summary: 'Autopilot is told to stop after Expansion and ask you; no hook enforces the pause.',
+      title: 'Pause after the description',
+      summary: 'Autopilot describes in detail what it will build, then waits for your yes before it plans.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.pauseAfterExpansion', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
@@ -919,8 +919,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'omc-jsonc:autopilot.pauseAfterPlanning',
       feature: 'autopilot-settings',
-      title: 'Pause after planning',
-      summary: 'Autopilot is told to stop after Planning and ask you; no hook enforces the pause.',
+      title: 'Pause after the plan',
+      summary: 'Autopilot makes a plan, then waits for your yes before it writes code.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.pauseAfterPlanning', on: true, off: false },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it.' }],
@@ -930,7 +930,7 @@ const file: GroupFile = {
       name: 'OMC_SLASH_SEED_AFTER_FILTERS',
       feature: 'task-size',
       title: 'Size-check explicit /ralph, /autopilot',
-      summary: 'With 1, /ralph and /autopilot are size-checked too; unset, slash prompts skip the check.',
+      summary: 'Apply the small-task check to the commands /ralph and /autopilot, not only to words.',
       switch: { kind: 'env', env: 'OMC_SLASH_SEED_AFTER_FILTERS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -945,8 +945,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'omc-jsonc:taskSizeDetection.suppressHeavyModesForSmallTasks',
       feature: 'task-size',
-      title: 'Hold heavy modes for small plain prompts',
-      summary: 'false turns off the size filter for small plain prompts, even with taskSizeDetection.enabled true.',
+      title: 'Hold back heavy modes',
+      summary: 'The action of the small-task check. With false, the check holds nothing back.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'taskSizeDetection.suppressHeavyModesForSmallTasks', on: true, off: false },
       whenUnset: { state: 'on' },
       effects: [{ kind: 'blocks', when: 'on', text: 'ralph, autopilot and ralplan are held back for small plain prompts while the size filter is on.' }],
@@ -955,8 +955,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_PROMPT_PREREQUISITES_SKIP_FENCES',
       feature: 'prompt-prerequisites',
-      title: 'Ignore headings in code fences',
-      summary: 'With 1, headings inside fenced code blocks do not count as required sections.',
+      title: 'Ignore headings in code blocks',
+      summary: 'A heading inside a code block of your prompt does not start a list of files to read.',
       switch: { kind: 'env', env: 'OMC_PROMPT_PREREQUISITES_SKIP_FENCES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'less-context', when: 'on', text: 'Fewer sections are required from a prompt, so fewer files are asked for.' }],
@@ -965,8 +965,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS',
       feature: 'prompt-prerequisites',
-      title: 'Ignore root files named like /command',
-      summary: 'Almost no effect: a /word with no file at the filesystem root is already dropped without this switch.',
+      title: 'Never take /word for a file',
+      summary: 'A single word after a slash, such as /ralph, is never treated as a file to read.',
       switch: { kind: 'env', env: 'OMC_PROMPT_PREREQUISITES_SLASH_COMMANDS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'less-context', when: 'on', text: 'Only a readable file at the filesystem root with no extension stops being required.' }],
@@ -1006,8 +1006,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_HUD_DISABLE_NPM_FALLBACK',
       feature: 'hud',
-      title: 'Stop the npm HUD fallback',
-      summary: 'Stops the HUD wrapper from loading the npm HUD package when the other HUD paths fail.',
+      title: 'Ignore the npm copy of the status line',
+      summary: 'If the OMC plugin has no usable status line, do not look for a copy installed with npm.',
       switch: { kind: 'env', env: 'OMC_HUD_DISABLE_NPM_FALLBACK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],

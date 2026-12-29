@@ -263,27 +263,26 @@ describe('panel entries: WhatsApp Cloud variables, internal reasons and effect t
     expect(reason).toContain('no command reads that file');
   });
 
-  it('describes the autopilot skip options as skipped by the skill and not enforced by a hook', () => {
+  it('describes the autopilot skip options as skipped and named in the report', () => {
     for (const name of ['omc-jsonc:autopilot.skipQa', 'omc-jsonc:autopilot.skipValidation']) {
       expect(REGISTRY.settings.find((setting) => setting.name === name), name).toMatchObject({
-        summary: expect.stringContaining('no hook enforces it'),
+        summary: expect.stringContaining('and says so in its report'),
       });
     }
   });
 
-  it('says a short run ralph starts ralph after an approved plan, in the summary within 110 characters and in the effects', () => {
+  it('says a short run ralph starts ralph after an approved plan in the effects, and the summary fits within 110 characters', () => {
     const feature = REGISTRY.features.find((entry) => entry.id === 'task-size');
-    expect(feature?.summary).toContain('unless approved');
     expect(feature?.summary.length).toBeLessThanOrEqual(110);
     const text = JSON.stringify(feature?.effects ?? []);
     expect(text).toContain('After an approved plan');
     expect(text).toContain('starts ralph directly');
   });
 
-  it('names small plain prompts in the heavy-modes option', () => {
+  it('says in the heavy-modes option that false holds nothing back', () => {
     expect(
       REGISTRY.settings.find((setting) => setting.name === 'omc-jsonc:taskSizeDetection.suppressHeavyModesForSmallTasks'),
-    ).toMatchObject({ summary: expect.stringContaining('small plain prompts') });
+    ).toMatchObject({ summary: expect.stringContaining('With false, the check holds nothing back.') });
   });
 
   it('says which directory counts for strict patterns and when a working-directory mismatch fails', () => {

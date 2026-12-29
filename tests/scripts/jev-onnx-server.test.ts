@@ -1,4 +1,4 @@
-// Local Jev decision server (`omc jev-onnx serve`): answers, the HTTP contract, the model catalog and the probe.
+// A local server that answers Jev questions (`omc jev-onnx serve`): answers, the HTTP contract, the model catalog and the probe.
 // The classifier is a fake in every test: no model file, no native runtime and no network is touched.
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { createHash } from 'node:crypto';

@@ -11,8 +11,8 @@ const file: GroupFile = {
     {
       id: 'budget-enforce',
       group: 'cost',
-      title: 'Stop tool calls at the run budget',
-      summary: 'Deny new tool calls once the run reaches its cost limit set with omc budget usd.',
+      title: 'Stop a run at its budget',
+      summary: 'When an unattended run reaches your limit in dollars or tokens, refuse further work.',
       switch: {
         kind: 'env',
         env: 'OMC_BUDGET_ENFORCE',
@@ -74,8 +74,8 @@ const file: GroupFile = {
     {
       id: 'cost-forecast',
       group: 'cost',
-      title: 'Forecast the cost of the run',
-      summary: 'Show the forecast cost of the whole run in the status line; showCostForecast: true shows it even when off.',
+      title: 'Cost forecast for the task list',
+      summary: 'Show in the status line what the current task list will probably cost when it is done.',
       switch: { kind: 'env', env: 'OMC_COST_FORECAST', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'Off unless showCostForecast is true in the HUD elements.' },
       effects: [
@@ -94,7 +94,7 @@ const file: GroupFile = {
       id: 'model-cost',
       group: 'cost',
       title: 'Cost per model from CodexBar',
-      summary: 'Print the cost of the current model from the CodexBar cost report; --mode all lists every model.',
+      summary: 'Print what one model has cost, or each with --mode all, from the report of the separate CodexBar program.',
       switch: { kind: 'env', env: 'OMC_MODEL_COST', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -111,8 +111,8 @@ const file: GroupFile = {
     {
       id: 'compact-state',
       group: 'cost',
-      title: 'Session journal for compaction',
-      summary: 'Keep your prompts, edited files, failed commands, tasks and git commands in a journal used after compaction.',
+      title: 'Session journal for shortened chats',
+      summary: 'Write down your prompts, edits, failed commands and tasks, and remind Claude after a long chat is shortened.',
       switch: { kind: 'env', env: 'OMC_COMPACT_STATE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -129,8 +129,8 @@ const file: GroupFile = {
     {
       id: 'precompact-modes',
       group: 'cost',
-      title: 'Plan and ultragoal in checkpoints',
-      summary: 'Add the ralplan phase and the active ultragoal to the checkpoint made at compaction.',
+      title: 'Plan stage after a chat is shortened',
+      summary: 'After a long chat is shortened, tell Claude which ralplan stage or ultragoal story it was working on.',
       switch: { kind: 'env', env: 'OMC_PRECOMPACT_MODES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -142,7 +142,7 @@ const file: GroupFile = {
       id: 'compress-output',
       group: 'cost',
       title: 'Shorten long command output',
-      summary: 'Plugin only: cut long output of known commands; unset: go test, trusted rules. The model loses cut lines.',
+      summary: 'Give Claude a shorter version of long output from tests, builds, git and other known commands.',
       switch: {
         kind: 'env',
         env: 'OMC_COMPRESS_OUTPUT',
@@ -173,8 +173,8 @@ const file: GroupFile = {
     {
       id: 'compress-pointers',
       group: 'cost',
-      title: 'Saved-output pointers after compaction',
-      summary: 'After compaction, list the session outputs saved earlier, each with a call to fetch it.',
+      title: 'List saved outputs after compaction',
+      summary: 'After Claude\'s history is shortened, remind it which saved outputs it can still open.',
       switch: { kind: 'env', env: 'OMC_COMPRESS_POINTERS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -187,8 +187,8 @@ const file: GroupFile = {
     {
       id: 'pressure-output',
       group: 'cost',
-      title: 'Cut results as the window fills',
-      summary: 'Cut Bash output to the room left in the window; the model loses the cut part, the full output stays on disk.',
+      title: 'Cut output when space runs out',
+      summary: 'Cut long command output to the space left when the conversation is nearly full.',
       switch: { kind: 'env', env: 'OMC_PRESSURE_OUTPUT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -214,7 +214,7 @@ const file: GroupFile = {
       id: 'grouped-output',
       group: 'cost',
       title: 'Group search results by file',
-      summary: 'Show MCP search, replace and LSP results under one heading per file.',
+      summary: 'Write each file name once in structure search and language server results, not with every match.',
       switch: { kind: 'env', env: 'OMC_GROUPED_OUTPUT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -231,8 +231,8 @@ const file: GroupFile = {
     {
       id: 'mcp-payload-filter',
       group: 'cost',
-      title: 'Encode filter terms in MCP replies',
-      summary: 'Replace filter terms in MCP replies with hex tokens; the model sees the tokens, not the words.',
+      title: 'Hide chosen words in MCP replies',
+      summary: 'Replace words from your list with a code before Claude reads them in an MCP reply.',
       switch: { kind: 'env', env: 'OMC_MCP_PAYLOAD_FILTER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -252,8 +252,8 @@ const file: GroupFile = {
     {
       id: 'rtk',
       group: 'cost',
-      title: 'Run Bash through rtk',
-      summary: 'Rewrite Bash commands through rtk, so the output the model reads is shorter.',
+      title: 'Run commands through rtk',
+      summary: 'Pass Claude\'s commands through the separate rtk program, which shortens their output.',
       switch: { kind: 'env', env: 'OMC_RTK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -275,8 +275,8 @@ const file: GroupFile = {
     {
       id: 'rtk-check',
       group: 'cost',
-      title: 'Dry-run check of rtk rewrites',
-      summary: 'Let omc rtk-check show how rtk would rewrite a command, without running the command.',
+      title: 'Preview what rtk would change',
+      summary: 'Show in a terminal how rtk would rewrite a command, without running that command.',
       switch: { kind: 'env', env: 'OMC_RTK_CHECK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -298,8 +298,8 @@ const file: GroupFile = {
     {
       id: 'headroom',
       group: 'cost',
-      title: 'Route API calls through headroom',
-      summary: 'Let omc --headroom send Anthropic API calls through the proxy you start first with omc headroom start.',
+      title: 'Route API calls through Headroom',
+      summary: 'Start Claude Code sessions behind Headroom, a separate proxy program on your computer.',
       switch: { kind: 'env', env: 'OMC_HEADROOM', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -330,8 +330,8 @@ const file: GroupFile = {
     {
       id: 'context-delta',
       group: 'cost',
-      title: 'Shorten repeated Stop instructions',
-      summary: 'Plugin only: shorten the repeated ralph exit sentence and autopilot workflow stage prompt to a reminder.',
+      title: 'Shorter reminders in long runs',
+      summary: 'In ralph and autopilot --workflow runs, send a repeated instruction as a short note with its file path.',
       switch: { kind: 'env', env: 'OMC_CONTEXT_DELTA', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -353,8 +353,8 @@ const file: GroupFile = {
     {
       id: 'time-envelope',
       group: 'cost',
-      title: 'Time and gap on each prompt',
-      summary: 'Add the current time and the time since your last prompt to what the model sees.',
+      title: 'Tell Claude the time',
+      summary: 'Add the current time and the time since your last message to each message you send.',
       switch: { kind: 'env', env: 'OMC_TIME_ENVELOPE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -371,8 +371,8 @@ const file: GroupFile = {
     {
       id: 'toolprune',
       group: 'cost',
-      title: 'Deny a few tools no recent session used',
-      summary: 'Plugin only: deny unused NotebookEdit and some OMC MCP tools; off keeps the rules: run omc toolprune restore.',
+      title: 'Remove tools the project does not use',
+      summary: 'Hide a few rarely needed tools from Claude when no recent session of the project used them.',
       switch: {
         kind: 'env',
         env: 'OMC_TOOLPRUNE',
@@ -405,8 +405,8 @@ const file: GroupFile = {
     {
       id: 'panel-quota-wait',
       group: 'cost',
-      title: 'Wait out quota in team panels',
-      summary: 'Send continue to a team pane after quota reset. Export OMC_PANEL_QUOTA_* in the shell that starts omc wait.',
+      title: 'Wait for quota in team workers',
+      summary: 'After a provider\'s quota resets, type continue to the stopped team worker. Needs omc wait running.',
       switch: { kind: 'env', env: 'OMC_PANEL_QUOTA_WAIT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -444,8 +444,8 @@ const file: GroupFile = {
     {
       id: 'quota-horizon',
       group: 'cost',
-      title: 'Plan a short packet when quota is tight',
-      summary: 'When quota is tight, give the agent a short packet: the core goal, next goals and the quota state.',
+      title: 'Focus reminder near the usage limit',
+      summary: 'When little usage is left, tell Claude to keep to the main goal and start nothing new.',
       switch: { kind: 'env', env: 'OMC_QUOTA_HORIZON', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -473,8 +473,8 @@ const file: GroupFile = {
     {
       id: 'five-hour-guard',
       group: 'cost',
-      title: 'Five-hour subscription limit guard',
-      summary: 'Hold tool calls before the five-hour limit; needs both the hook and a running guard process.',
+      title: 'Pause sessions before the 5-hour limit',
+      summary: 'Shortly before the five-hour limit, make sessions wait until it resets. You set it up by hand.',
       switch: {
         kind: 'manual',
         howTo: 'Nothing is registered by default. Follow tools/five-hour-guard/README.md (not in the npm package): add the hook with five-hour-guard-settings.py add, then start five-hour-guard.py. This panel shows it as off either way.',
@@ -507,8 +507,8 @@ const file: GroupFile = {
     {
       id: 'context-dedup',
       group: 'cost',
-      title: 'Skip context already in the history',
-      summary: 'Skip repeated keyword, skill and rule text already in the transcript; other hook context is added as before.',
+      title: 'Do not repeat the same instructions',
+      summary: 'Skip OMC text for a prompt or rule when the same text is already in the conversation.',
       switch: { kind: 'env', env: 'OMC_CONTEXT_DEDUP', on: '1', off: '0', onAlso: ['true'] },
       whenUnset: { state: 'off' },
       effects: [
@@ -525,8 +525,8 @@ const file: GroupFile = {
     {
       id: 'context-text-sanitize',
       group: 'cost',
-      title: 'Clean hook text before it is added',
-      summary: 'Remove invisible and control characters from hook text and cut very long texts, so the model may see less.',
+      title: 'Clean up text that OMC adds',
+      summary: 'Remove hidden characters from text OMC takes from files, and cut very long texts.',
       switch: { kind: 'env', env: 'OMC_CONTEXT_TEXT_SANITIZE', on: '1', off: '0', onAlso: ['true'] },
       whenUnset: { state: 'off' },
       effects: [
@@ -543,8 +543,8 @@ const file: GroupFile = {
     {
       id: 'worker-binary-attest',
       group: 'teams',
-      title: 'Check the worker binary before launch',
-      summary: 'Refuse a team worker whose CLI binary fails attestation; nothing is attested on native Windows.',
+      title: 'Check worker programs before start',
+      summary: 'Refuse a team worker when another user of the computer could have changed its program.',
       switch: { kind: 'env', env: 'OMC_WORKER_BINARY_ATTEST', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -562,7 +562,7 @@ const file: GroupFile = {
       id: 'worker-descriptor-trust-check',
       group: 'teams',
       title: 'Refuse workers from temp folders',
-      summary: 'Refuse a saved worker launch whose binary is in /tmp, /var/tmp, /private/tmp, /private/var/tmp or /dev/shm.',
+      summary: 'Do not start a worker again when its saved start command points to a program in a temporary folder.',
       switch: { kind: 'env', env: 'OMC_WORKER_DESCRIPTOR_TRUST_CHECK', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -592,8 +592,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_COMPRESS_STATS',
       feature: 'tools-compress',
-      title: 'Context stats tool',
-      summary: 'Offer ctx_stats, which sums ctx_compress calls only, not the automatic cuts of tool output.',
+      title: 'Savings counter for shortened text',
+      summary: 'Let Claude tell you how much its tool for shortening text has saved.',
       switch: { kind: 'env', env: 'OMC_COMPRESS_STATS', on: '1', off: 'off', onAlso: ['0', 'true', 'on'] },
       whenUnset: { state: 'on' },
       effects: [],
@@ -617,8 +617,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_HEADROOM_BEACON',
       feature: 'headroom',
-      title: 'Headroom beacon',
-      summary: 'Let the headroom proxy keep its own beacon on. Off by default.',
+      title: 'Leave Headroom\'s beacon on',
+      summary: 'Start Headroom without switching off its beacon, a signal of its own that OMC does not check.',
       switch: { kind: 'env', env: 'OMC_HEADROOM_BEACON', on: 'on', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [

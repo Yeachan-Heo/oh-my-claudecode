@@ -1,6 +1,6 @@
 /* global Buffer, URL */
 /**
- * Local Jev decision server. It answers the Jev System One request (POST {state, questions, model} -> {answers}) on a
+ * A local server that answers Jev questions. It answers the Jev System One request (POST {state, questions, model} -> {answers}) on a
  * loopback address, with a classifier that runs on this machine. Set OMC_JEV_ENDPOINT to
  * http://127.0.0.1:<port>/v1/systemone and the judgment points send their requests here: a loopback endpoint takes no
  * key, and a request that fails degrades to the heuristic twin as with any other endpoint.

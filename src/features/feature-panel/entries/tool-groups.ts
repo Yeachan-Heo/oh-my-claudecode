@@ -13,7 +13,7 @@ const file: GroupFile = {
       id: 'tools-hindsight',
       group: 'memory',
       title: 'Hindsight memory server',
-      summary: 'Recall, store and reflect on memories kept on a Hindsight server.',
+      summary: 'Let Claude save and look up memories on a Hindsight server whose address you set.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'hindsight' },
       whenUnset: { state: 'off' },
       effects: [
@@ -30,8 +30,8 @@ const file: GroupFile = {
     {
       id: 'tools-memory-directives',
       group: 'memory',
-      title: 'Remove a memory directive',
-      summary: 'Lets the agent delete one project memory directive it no longer needs.',
+      title: 'Let Claude delete an old rule',
+      summary: 'Give Claude a tool that deletes one saved project rule you no longer want.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'memory-directives' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'writes-files', when: 'on', text: 'The directive is removed from the project memory file.' }],
@@ -43,7 +43,7 @@ const file: GroupFile = {
       id: 'tools-mem',
       group: 'memory',
       title: 'Search earlier session transcripts',
-      summary: 'Searches earlier session transcripts in three steps and reads only the rows it picks.',
+      summary: 'Give Claude three tools that search the earlier sessions of this project and open only the parts it needs.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'mem' },
       whenUnset: { state: 'off' },
       effects: [
@@ -63,7 +63,7 @@ const file: GroupFile = {
       id: 'tools-telegram',
       group: 'messages',
       title: 'Send files to Telegram',
-      summary: 'Sends a project file to the Telegram chat from the notification config; needs a bot token and a chat id.',
+      summary: 'Give Claude a tool that sends a file from the project to your Telegram chat.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'telegram' },
       whenUnset: { state: 'off' },
       effects: [
@@ -80,8 +80,8 @@ const file: GroupFile = {
     {
       id: 'tools-channels',
       group: 'messages',
-      title: 'Notification rooms',
-      summary: 'Reads and posts in rooms; needs reply listening, chat routes, OMC_REPLY_ROUTES=1 and OMC_ROOM_EVENTS=1.',
+      title: 'Chat rooms for Claude',
+      summary: 'Let Claude read what people write in the chat rooms you list, and post there itself.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'channels' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'sends-data', when: 'on', text: 'room_send posts text to the chat of the room.' }],
@@ -100,7 +100,7 @@ const file: GroupFile = {
       id: 'tools-x',
       group: 'messages',
       title: 'Read and search X posts',
-      summary: 'Reads X posts and threads and searches X through xAI.',
+      summary: 'Let Claude read and search posts on X, formerly Twitter, through the company xAI. Needs an xAI key.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'x' },
       whenUnset: { state: 'off' },
       effects: [
@@ -118,8 +118,8 @@ const file: GroupFile = {
     {
       id: 'tools-homeassistant',
       group: 'messages',
-      title: 'Home Assistant entities and services',
-      summary: 'Lists and reads Home Assistant entities and calls their services.',
+      title: 'Home Assistant in the tool list',
+      summary: 'A second way to turn on the same Home Assistant tools, through the list of extra tool groups.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'homeassistant' },
       whenUnset: { state: 'depends', note: 'Also on when OMC_HOMEASSISTANT=1 is set.' },
       reader: 'HOMEASSISTANT_TOOLS',
@@ -137,8 +137,8 @@ const file: GroupFile = {
     {
       id: 'channel-inbox',
       group: 'messages',
-      title: 'Comments from the inbox',
-      summary: 'Delivers the comments that omc watch queues in the inbox to the session.',
+      title: 'Code comments as events',
+      summary: 'Pass comments that you write for Claude in the code to a session started with omc channel launch.',
       switch: {
         kind: 'manual',
         howTo:
@@ -167,8 +167,8 @@ const file: GroupFile = {
     {
       id: 'channel-email',
       group: 'messages',
-      title: 'Mail from the agent mailbox',
-      summary: 'Delivers mail that arrives in the agent mailbox to the session.',
+      title: 'Mail in the open session',
+      summary: 'Pass new mail from Claude\'s mailbox to a session that you start with omc channel launch.',
       switch: {
         kind: 'manual',
         howTo:
@@ -210,7 +210,7 @@ const file: GroupFile = {
       id: 'channel-homeassistant',
       group: 'messages',
       title: 'Home Assistant state changes',
-      summary: 'Sends Home Assistant state changes to the session, filtered and with a cooldown.',
+      summary: 'Tell an open session when a device in your home changes state, for example when a light goes on.',
       switch: {
         kind: 'manual',
         howTo:
@@ -236,8 +236,8 @@ const file: GroupFile = {
     {
       id: 'channel-msgraph',
       group: 'messages',
-      title: 'Microsoft Graph notifications',
-      summary: 'Receives Microsoft Graph change notifications on a local port and passes them to the session.',
+      title: 'Microsoft 365 events',
+      summary: 'Tell an open session about changes in Microsoft 365, for example a new transcript of a Teams meeting.',
       switch: {
         kind: 'manual',
         howTo:
@@ -274,7 +274,7 @@ const file: GroupFile = {
       id: 'tools-sqlite',
       group: 'browser',
       title: 'Read SQLite databases',
-      summary: 'Runs read-only queries on SQLite files, also outside the project unless security.restrictToolPaths is on.',
+      summary: 'Let Claude look up data in SQLite database files. It cannot change them with this tool.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'sqlite' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -286,7 +286,7 @@ const file: GroupFile = {
       id: 'tools-mermaid',
       group: 'browser',
       title: 'Render Mermaid diagrams',
-      summary: 'Renders a Mermaid diagram as plain text for the terminal.',
+      summary: 'Let Claude draw a Mermaid diagram as plain text that a terminal can show.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'mermaid' },
       whenUnset: { state: 'off' },
       effects: [
@@ -304,7 +304,7 @@ const file: GroupFile = {
       id: 'tools-archive',
       group: 'browser',
       title: 'Read files inside archives',
-      summary: 'Lists and reads zip and tar archives without unpacking them to disk.',
+      summary: 'Let Claude list and read text files inside zip, tar and tar.gz archives without unpacking them.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'archive' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -316,7 +316,7 @@ const file: GroupFile = {
       id: 'tools-research',
       group: 'browser',
       title: 'Research runs with a notebook',
-      summary: 'Starts a research run and runs Python cells in a notebook kept in the project.',
+      summary: 'Give Claude tools that run Python, record each step in a notebook and write a report.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'research' },
       whenUnset: { state: 'off' },
       effects: [
@@ -338,8 +338,8 @@ const file: GroupFile = {
     {
       id: 'tools-ssh',
       group: 'browser',
-      title: 'Run commands on SSH hosts',
-      summary: 'Runs one command on a host from your SSH host registry.',
+      title: 'Run commands on other computers',
+      summary: 'Let Claude run a command on a computer from your SSH list and read the result.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'ssh' },
       whenUnset: { state: 'off' },
       effects: [
@@ -357,7 +357,7 @@ const file: GroupFile = {
       id: 'tools-ssh-files',
       group: 'browser',
       title: 'Read and edit files over SSH',
-      summary: 'Reads, writes, edits and searches files under --root on an SSH host; the host needs python3 and POSIX sh.',
+      summary: 'Let Claude read, change and search files in one folder of a computer from your SSH list.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'ssh-files' },
       whenUnset: { state: 'off' },
       effects: [
@@ -374,8 +374,8 @@ const file: GroupFile = {
     {
       id: 'tools-remote',
       group: 'browser',
-      title: 'Run tasks on another OMC host',
-      summary: 'Runs a task on another host that runs OMC, reached over SSH.',
+      title: 'Hand tasks to another computer',
+      summary: 'Let Claude send a whole task to a computer that runs OMC. A Claude there does it and reports back.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'remote' },
       whenUnset: { state: 'off' },
       effects: [
@@ -394,8 +394,8 @@ const file: GroupFile = {
     {
       id: 'tools-image',
       group: 'browser',
-      title: 'Generate and edit images',
-      summary: 'Creates or edits images with OMC_IMAGE_PROVIDER; make_gif and gif_frames also replace files in the project.',
+      title: 'Create and edit images',
+      summary: 'Let Claude make or change pictures with OpenAI, Gemini, OpenRouter or Alibaba and save them.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'image' },
       whenUnset: { state: 'off' },
       effects: [
@@ -422,7 +422,7 @@ const file: GroupFile = {
       id: 'tools-path',
       group: 'browser',
       title: 'Read and set values in config files',
-      summary: 'Finds, sets and checks one value in a JSON, YAML or Markdown file by its address.',
+      summary: 'Let Claude find or change one value in a JSON, YAML or Markdown file by its address in the file.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'path' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'writes-files', when: 'on', text: 'A set action changes the file, unless dryRun is used.' }],
@@ -434,7 +434,7 @@ const file: GroupFile = {
       id: 'tools-geoip',
       group: 'browser',
       title: 'Look up IP address locations',
-      summary: 'Gives city, region and country for IP addresses from a local database.',
+      summary: 'Let Claude look up the city and country of IP addresses in a database on this computer.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'geoip' },
       whenUnset: { state: 'off' },
       effects: [
@@ -457,7 +457,7 @@ const file: GroupFile = {
       id: 'tools-encoding',
       group: 'browser',
       title: 'Edit text in its own encoding',
-      summary: 'Reads and edits text files in their own encoding and line endings, for files Edit refuses.',
+      summary: 'Let Claude edit text files saved in older encodings, such as Windows-1251, and keep that encoding.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'encoding' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'writes-files', when: 'on', text: 'text_edit writes the file back in its original encoding.' }],
@@ -468,8 +468,8 @@ const file: GroupFile = {
     {
       id: 'tools-artifact',
       group: 'browser',
-      title: 'Publish folders to public URLs',
-      summary: 'Publishes a folder to S3, Vercel or Cloudflare and lists or deletes the published copies.',
+      title: 'Publish a folder as a web page',
+      summary: 'Let Claude upload a folder to S3 storage, Vercel or Cloudflare and give you a public link.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'artifact' },
       whenUnset: { state: 'off' },
       effects: [
@@ -497,7 +497,7 @@ const file: GroupFile = {
       id: 'tools-jq',
       group: 'browser',
       title: 'Query JSON with jq',
-      summary: 'Runs a jq filter on a JSON file, with jq built in so no jq program is needed.',
+      summary: 'Let Claude pick values out of a JSON file with the query language jq, which comes with OMC.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'jq' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -508,8 +508,8 @@ const file: GroupFile = {
     {
       id: 'tools-voice',
       group: 'browser',
-      title: 'Billed phone calls for the owner',
-      summary: 'Places billed phone calls through the calls.json provider; without that file no real call is made.',
+      title: 'Phone call tool for Claude',
+      summary: 'Let Claude place real, billed phone calls and steer them. Without calls.json no real call is made.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'voice' },
       whenUnset: { state: 'off' },
       effects: [
@@ -528,7 +528,7 @@ const file: GroupFile = {
       id: 'tools-custom',
       group: 'browser',
       title: 'Your own custom tools',
-      summary: 'Deprecated: loads global tools/, OMC_CUSTOM_TOOLS_PATHS, and .omc/tools if OMC_TRUST_PROJECT_TOOLS=1.',
+      summary: 'Deprecated. Let Claude use tools that you wrote as files in a folder on your computer.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'custom' },
       whenUnset: { state: 'off' },
       effects: [
@@ -546,7 +546,7 @@ const file: GroupFile = {
       id: 'tools-web',
       group: 'browser',
       title: 'Web search through a provider',
-      summary: 'Searches the web with your providers, trying the next on failure; OMC_WEB_SEARCH_PROVIDER pins one.',
+      summary: 'Let Claude search the web with your own access to Brave, Perplexity, Exa, Tavily or a SearXNG server.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'web' },
       whenUnset: { state: 'off' },
       effects: [
@@ -565,8 +565,8 @@ const file: GroupFile = {
     {
       id: 'tools-vision',
       group: 'browser',
-      title: 'Describe images and PDF pages',
-      summary: 'Describes images and PDF pages with a vision model from your provider profile.',
+      title: 'Ask a model about images and PDFs',
+      summary: 'Let Claude send an image or PDF pages to a model that sees pictures and get a description.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'vision' },
       whenUnset: { state: 'off' },
       effects: [
@@ -580,8 +580,8 @@ const file: GroupFile = {
     {
       id: 'tools-info',
       group: 'browser',
-      title: 'OMC status report',
-      summary: 'Shows the OMC version, state paths, switches and tool groups to the model.',
+      title: 'OMC status report for Claude',
+      summary: 'Give Claude a tool that shows OMC\'s version, folders, settings, tools and running modes.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'info' },
       whenUnset: { state: 'off' },
       effects: [
@@ -598,8 +598,8 @@ const file: GroupFile = {
     {
       id: 'tools-media',
       group: 'browser',
-      title: 'Video and music generation jobs',
-      summary: 'Starts video or music generation as a background job and reports its result.',
+      title: 'Create video and music',
+      summary: 'Let Claude order a video or a piece of music as a background job and collect the finished file.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'media' },
       whenUnset: { state: 'off' },
       effects: [
@@ -615,8 +615,8 @@ const file: GroupFile = {
     {
       id: 'tools-meetings',
       group: 'browser',
-      title: 'Meeting transcript notes',
-      summary: 'Adds lines to a meeting transcript; only a running `omc meet transcript start <id>` writes notes.',
+      title: 'Meeting tool for Claude',
+      summary: 'Let Claude add lines to a meeting transcript, read its notes and end the meeting.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'meetings' },
       whenUnset: { state: 'off' },
       effects: [
@@ -633,8 +633,8 @@ const file: GroupFile = {
     {
       id: 'tools-tts',
       group: 'browser',
-      title: 'Text to speech files',
-      summary: 'Turns text into a speech audio file in the project with a speech endpoint.',
+      title: 'Turn text into speech files',
+      summary: 'Let Claude have a text read aloud and saved as an MP3 or WAV file, through OpenAI or xAI.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'tts' },
       whenUnset: { state: 'off' },
       effects: [
@@ -652,8 +652,8 @@ const file: GroupFile = {
     {
       id: 'tools-music',
       group: 'browser',
-      title: 'Generate songs',
-      summary: "Generates an MP3 song in the project with Letta Cloud; each song spends your organization's credits.",
+      title: 'Create songs with Letta Cloud',
+      summary: "Let Claude make a song of up to 10 minutes as an MP3 in the project. Each song uses paid credits.",
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'music' },
       whenUnset: { state: 'off' },
       effects: [
@@ -670,8 +670,8 @@ const file: GroupFile = {
     {
       id: 'tools-acp',
       group: 'teams',
-      title: 'External coding agents (ACP)',
-      summary: 'Sends one prompt to an external coding agent (ACP); the run is billed to its account and may edit files.',
+      title: 'Tool for other coding agents (ACP)',
+      summary: 'Give Claude the tool acp_run, which sends one task to another coding agent and returns its answer.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'acp' },
       whenUnset: { state: 'off' },
       effects: [
@@ -693,8 +693,8 @@ const file: GroupFile = {
     {
       id: 'tools-a2a',
       group: 'teams',
-      title: 'Messages to other agents',
-      summary: 'Sends messages to accepted peer agents and checks or cancels their tasks.',
+      title: 'Tools for messages to A2A agents',
+      summary: 'Give Claude three tools: send a message to an agent you added, check its task, and cancel it.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'a2a' },
       whenUnset: { state: 'off' },
       effects: [
@@ -710,8 +710,8 @@ const file: GroupFile = {
     {
       id: 'tools-sandbox',
       group: 'safety',
-      title: 'Isolated git worktrees',
-      summary: 'Snapshots the working tree and forks isolated git worktrees from the snapshot.',
+      title: 'Trial copies of the project for Claude',
+      summary: 'Claude gets tools that copy the project into a separate folder, where it can try a change.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'sandbox' },
       whenUnset: { state: 'off' },
       effects: [
@@ -728,8 +728,8 @@ const file: GroupFile = {
     {
       id: 'tools-sandbox-run',
       group: 'safety',
-      title: 'Run code in a child process',
-      summary: 'Runs Python, Node or bash code in a child process with your own file and network access.',
+      title: 'Run short scripts outside the chat',
+      summary: 'Let Claude run Python, Node or bash code and read only the useful part of the output.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'sandbox-run' },
       whenUnset: { state: 'off' },
       effects: [
@@ -751,8 +751,8 @@ const file: GroupFile = {
     {
       id: 'tools-effect',
       group: 'safety',
-      title: 'Protected external effects',
-      summary: 'Sends one protected external action to the provider command, which decides whether it runs.',
+      title: 'Tool that sends actions to your approver',
+      summary: 'Claude gets effect_commit, a tool that hands one action to your approval program.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'effect' },
       whenUnset: { state: 'off' },
       effects: [
@@ -770,8 +770,8 @@ const file: GroupFile = {
     {
       id: 'tools-secrets',
       group: 'safety',
-      title: 'Stored secrets for Bash commands',
-      summary: 'Stores secrets outside the chat; fills them into Bash commands you approve; failed output is not masked.',
+      title: 'Fill stored secrets into commands',
+      summary: 'Claude uses a stored secret by name; you approve the command, and OMC fills in the value.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'secrets' },
       whenUnset: { state: 'off' },
       effects: [
@@ -800,8 +800,8 @@ const file: GroupFile = {
     {
       id: 'tools-codegraph',
       group: 'code',
-      title: 'Code graph questions',
-      summary: 'Answers code structure questions from the CodeGraph CLI, read-only; run `codegraph init` in the project first.',
+      title: 'Ask the CodeGraph program',
+      summary: 'Let Claude ask CodeGraph, a separate program, what calls a function and what a change affects.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'codegraph' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -813,7 +813,7 @@ const file: GroupFile = {
       id: 'tools-binary',
       group: 'code',
       title: 'Analyze binaries with Ghidra',
-      summary: 'Analyzes binaries in Ghidra (needs JDK 17+ and pyghidra); binary_script runs any Python in its worker.',
+      summary: 'Let Claude read compiled programs with Ghidra, a separate program that you install.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'binary' },
       whenUnset: { state: 'off' },
       effects: [
@@ -838,8 +838,8 @@ const file: GroupFile = {
     {
       id: 'tools-edit',
       group: 'code',
-      title: 'Edit project files',
-      summary: 'Edits, deletes and moves project files in one call; hashline edits need tags from OMC_HASHLINE=1.',
+      title: 'Edit several files in one call',
+      summary: 'Give Claude the tool edit_file, which changes, deletes or moves several project files at once.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'edit' },
       whenUnset: { state: 'off' },
       effects: [
@@ -856,8 +856,8 @@ const file: GroupFile = {
     {
       id: 'debug',
       group: 'sessions',
-      title: 'Debug messages on stderr',
-      summary: 'Debug messages on stderr from hooks and the status line; some print even for 0. An area name limits only some.',
+      title: 'Detailed messages from OMC',
+      summary: 'Print extra technical messages from some OMC scripts and the status line as error output.',
       switch: { kind: 'env', env: 'OMC_DEBUG', on: '1', off: '0', onAlso: ['true'] },
       whenUnset: { state: 'off' },
       effects: [],
@@ -869,7 +869,7 @@ const file: GroupFile = {
       id: 'tools-debug',
       group: 'code',
       title: 'Step through a program in a debugger',
-      summary: 'Launch, breakpoints and stepping. A debug adapter must be installed: gdb, lldb-dap, codelldb, debugpy, dlv.',
+      summary: 'Let Claude start a program, stop it at a line and look at the values of its variables.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'debug' },
       whenUnset: { state: 'off' },
       effects: [
@@ -887,7 +887,7 @@ const file: GroupFile = {
       id: 'tools-patch',
       group: 'code',
       title: 'Apply multi-file patches',
-      summary: 'Applies one patch to several project files in one call and can undo it.',
+      summary: 'Let Claude change several files with one patch and take the whole patch back.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'patch' },
       whenUnset: { state: 'off' },
       effects: [
@@ -905,7 +905,7 @@ const file: GroupFile = {
       id: 'tools-code',
       group: 'code',
       title: 'Code search and structure',
-      summary: 'Searches project code and answers structure questions from a code index.',
+      summary: 'Give Claude tools that find functions, what calls them and which tests cover them.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'code' },
       whenUnset: { state: 'off' },
       effects: [
@@ -922,8 +922,8 @@ const file: GroupFile = {
     {
       id: 'tools-testreport',
       group: 'code',
-      title: 'Test report explorer',
-      summary: 'Stores a Vitest JSON report as a snapshot and reads it back in pages.',
+      title: 'Read large Vitest reports in parts',
+      summary: 'Let Claude search a saved Vitest report instead of reading the whole file.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'testreport' },
       whenUnset: { state: 'off' },
       effects: [
@@ -942,7 +942,7 @@ const file: GroupFile = {
       id: 'tools-conflict',
       group: 'git',
       title: 'Resolve merge conflicts',
-      summary: 'Lists the conflict blocks of a file and resolves one block at a time.',
+      summary: 'Let Claude see each conflict in a file separately and settle them one at a time.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'conflict' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'writes-files', when: 'on', text: 'conflict_resolve rewrites the conflicted file.' }],
@@ -954,7 +954,7 @@ const file: GroupFile = {
       id: 'tools-github',
       group: 'git',
       title: 'Read GitHub issues and pull requests',
-      summary: 'Reads issues, pull requests and diffs through the gh CLI, with a local view cache.',
+      summary: 'Give Claude a tool that reads issues, pull requests and their changes, and keeps a copy for a while.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'github' },
       whenUnset: { state: 'off' },
       effects: [
@@ -967,8 +967,8 @@ const file: GroupFile = {
     {
       id: 'tools-github-write',
       group: 'git',
-      title: 'Write to GitHub as the bot',
-      summary: 'Creates issues and comments, edits, merges, closes; needs an oauth profile or pat with OMC_GITHUB_BOT_TOKEN.',
+      title: 'Write to GitHub as a bot',
+      summary: 'Let Claude create issues, comment, merge and close on GitHub from a separate bot account.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'github-write' },
       whenUnset: { state: 'off' },
       effects: [
@@ -989,7 +989,7 @@ const file: GroupFile = {
       id: 'tools-gitlab',
       group: 'git',
       title: 'GitLab merge requests and issues',
-      summary: 'Reads GitLab through glab; writes merge requests and notes, retries jobs and makes merge request worktrees.',
+      summary: 'Let Claude read GitLab and change merge requests, through the GitLab program glab.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'gitlab' },
       whenUnset: { state: 'off' },
       effects: [
@@ -1012,7 +1012,7 @@ const file: GroupFile = {
       id: 'tools-review',
       group: 'git',
       title: 'Record review findings',
-      summary: "Saves code review findings as typed data in the session's review file.",
+      summary: "Keep the findings of a code review as a list with severity, file and line, and a verdict.",
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'review' },
       whenUnset: { state: 'off' },
       effects: [
@@ -1031,8 +1031,8 @@ const file: GroupFile = {
     {
       id: 'tools-compress',
       group: 'cost',
-      title: 'Shorten long text',
-      summary: 'Cuts a long file or text to a shorter version and keeps the original for output_fetch.',
+      title: 'Shorten a file or text on request',
+      summary: 'Give Claude a tool that returns a short version of a long file and keeps the original.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'compress' },
       whenUnset: { state: 'off' },
       effects: [
@@ -1054,8 +1054,8 @@ const file: GroupFile = {
     {
       id: 'tools-offload',
       group: 'cost',
-      title: 'Offload tasks to a cheaper model',
-      summary: 'Runs a summary or log digest on a cheaper model, so file text stays out of context; needs providers.jsonc.',
+      title: 'Hand reading jobs to a cheaper model',
+      summary: 'Let a cheaper provider model read long files or logs and give Claude only the answer.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'offload' },
       whenUnset: { state: 'off' },
       effects: [
@@ -1072,8 +1072,8 @@ const file: GroupFile = {
     {
       id: 'magic-keywords',
       group: 'planning',
-      title: 'Mode trigger words',
-      summary: 'Adds your words as triggers for search, analyze and ultrathink; ultrathink has no built-in word in the hook.',
+      title: 'Your own trigger words',
+      summary: 'Add your own words that turn on deep search, analysis or ultrathink for a message.',
       switch: {
         kind: 'manual',
         howTo:
@@ -1088,8 +1088,8 @@ const file: GroupFile = {
     {
       id: 'quality-gates',
       group: 'planning',
-      title: 'Skill reviews before a stage ends',
-      summary: 'The model runs your listed skills as reviews of the deep-interview, ralplan and omc-review stages.',
+      title: 'Extra reviews by your own skills',
+      summary: 'Have skills you choose review the result of deep-interview, ralplan or omc-review.',
       switch: {
         kind: 'manual',
         howTo:
@@ -1120,8 +1120,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_DEBUG_HOOKS',
       feature: 'debug',
-      title: 'Timeout messages of prompt hooks',
-      summary: 'Prints prompt-hook timeouts on stderr (other hooks always do); OMC_DEBUG=1 or true turns this on too.',
+      title: 'Show timeouts of message scripts',
+      summary: 'Print a line when an OMC script that reads your message runs out of time.',
       switch: { kind: 'env', env: 'OMC_DEBUG_HOOKS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -1131,7 +1131,7 @@ const file: GroupFile = {
       name: 'OMC_GEOIP_DOWNLOAD',
       feature: 'tools-geoip',
       title: 'Download the city database',
-      summary: 'Download the IP city database when missing and refresh it after 30 days. Set 0 to turn both off.',
+      summary: 'Download the city database for IP addresses when it is missing or older than 30 days.',
       switch: { kind: 'env', env: 'OMC_GEOIP_DOWNLOAD', on: '1', off: '0' },
       whenUnset: { state: 'on' },
       effects: [
@@ -1151,8 +1151,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_MSGRAPH_TRANSCRIPT_RETRY',
       feature: 'channel-msgraph',
-      title: 'Retry transcript jobs',
-      summary: 'Up to three retries of a transcript job on 429, 5xx, network errors, missing text or a refused event.',
+      title: 'Retry failed meeting transcripts',
+      summary: 'Try up to three more times when a meeting transcript could not be fetched from Microsoft.',
       switch: { kind: 'env', env: 'OMC_MSGRAPH_TRANSCRIPT_RETRY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -1162,7 +1162,7 @@ const file: GroupFile = {
       name: 'OMC_WEB_SEARCH_ALLOW_PRIVATE',
       feature: 'tools-web',
       title: 'Allow a private SearXNG address',
-      summary: 'Lets web search reach a SearXNG server on a private network address.',
+      summary: 'Let web search use a SearXNG server on this computer or in your own network.',
       switch: { kind: 'env', env: 'OMC_WEB_SEARCH_ALLOW_PRIVATE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [

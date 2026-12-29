@@ -11,8 +11,8 @@ const file: GroupFile = {
     {
       id: 'psm-pr-consent',
       group: 'git',
-      title: 'Consent for a foreign pull request',
-      summary: 'psm.sh review reads a foreign or flagged PR read-only until you approve its exact commit and author.',
+      title: 'Ask before a stranger\'s code runs',
+      summary: 'A review session can only read a stranger\'s pull request until you approve that exact commit.',
       switch: { kind: 'env', env: 'OMC_PSM_PR_CONSENT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -29,8 +29,8 @@ const file: GroupFile = {
     {
       id: 'review-suggest-units',
       group: 'git',
-      title: 'Suggest review units in the review plan',
-      summary: 'omc review plan also says if a large change should be reviewed by unit, and counts extra passes.',
+      title: 'Suggest splitting a large review',
+      summary: 'Ask whether to split a review when the change is too large to read in one go.',
       switch: { kind: 'env', env: 'OMC_REVIEW_SUGGEST_UNITS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -42,7 +42,7 @@ const file: GroupFile = {
       id: 'auto-commit',
       group: 'git',
       title: "Commit each turn's changes",
-      summary: 'Commit the files each turn changed to the current branch when the turn stops.',
+      summary: 'When a turn ends, commit the files Claude changed to your current branch.',
       switch: { kind: 'env', env: 'OMC_AUTO_COMMIT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -59,8 +59,8 @@ const file: GroupFile = {
     {
       id: 'ci-evidence',
       group: 'git',
-      title: 'Signed CI evidence for finalize',
-      summary: 'Accept a signed CI evidence record for HEAD in omc finalize.',
+      title: 'Use GitHub results in omc finalize',
+      summary: 'Let omc finalize run accept jobs that passed on GitHub instead of running the same commands here.',
       switch: { kind: 'env', env: 'OMC_CI_EVIDENCE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -77,8 +77,8 @@ const file: GroupFile = {
     {
       id: 'enable-review-submit',
       group: 'git',
-      title: 'Publish reviews from omc review',
-      summary: 'Let omc review submit publish a saved review on the pull request.',
+      title: 'Publish saved reviews on GitHub',
+      summary: 'Let omc review submit post a saved review on the pull request from your GitHub account.',
       switch: { kind: 'env', env: 'OMC_ENABLE_REVIEW_SUBMIT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -95,8 +95,8 @@ const file: GroupFile = {
     {
       id: 'enable-verify-pr',
       group: 'git',
-      title: 'Verify a pull request',
-      summary: 'Check a PR in a container or microVM, or in vm or host mode here; only publish posts the report.',
+      title: 'Test a pull request in a container',
+      summary: 'Run a pull request\'s code apart from your files, compare it with the old version and write a report.',
       switch: { kind: 'env', env: 'OMC_ENABLE_VERIFY_PR', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -128,8 +128,8 @@ const file: GroupFile = {
     {
       id: 'integration-branch',
       group: 'git',
-      title: 'Integration branch command',
-      summary: 'Merge chosen source branches into one integration branch with omc integration-branch.',
+      title: 'Combine branches into one',
+      summary: 'Rebuild one local branch from several others, so that you can test them together.',
       switch: { kind: 'env', env: 'OMC_INTEGRATION_BRANCH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -146,8 +146,8 @@ const file: GroupFile = {
     {
       id: 'pr-authority-gate',
       group: 'safety',
-      title: 'Check PRs that change settings',
-      summary: 'Plugin only: refuses gh pr create when a branch widens Claude settings; OMC_PR_AUTHORITY_ACK=1 passes it.',
+      title: 'Stop PRs that widen Claude\'s permissions',
+      summary: 'Refuse gh pr create when the branch gives Claude Code more rights in the project\'s .claude settings.',
       switch: { kind: 'env', env: 'OMC_PR_AUTHORITY_GATE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -170,7 +170,7 @@ const file: GroupFile = {
       id: 'pr-evidence-upload',
       group: 'git',
       title: 'Upload files to a pull request',
-      summary: 'Uploads files as GitHub attachments and prints URLs. In a plain shell, set OMC_PR_EVIDENCE_UPLOAD=1.',
+      summary: 'Upload screenshots and logs to GitHub and get links for the pull request. Experimental.',
       switch: { kind: 'env', env: 'OMC_PR_EVIDENCE_UPLOAD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -188,7 +188,7 @@ const file: GroupFile = {
       id: 'pr-reviewers',
       group: 'git',
       title: 'Suggest reviewers for a pull request',
-      summary: 'Suggest reviewers for a pull request from its history; request --execute asks one of them.',
+      summary: 'Rank who should review your pull request, and ask one person on GitHub once you agree.',
       switch: { kind: 'env', env: 'OMC_PR_REVIEWERS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -205,8 +205,8 @@ const file: GroupFile = {
     {
       id: 'pr-watch',
       group: 'git',
-      title: 'Wake the session on PR comments',
-      summary: "Plugin only: wakes the session on a watched PR's review, comment, CI failure, conflict, head or state change.",
+      title: 'Wake Claude when a pull request changes',
+      summary: "Watch chosen pull requests and tell Claude about comments, failed checks, conflicts and merges.",
       switch: { kind: 'env', env: 'OMC_PR_WATCH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -236,8 +236,8 @@ const file: GroupFile = {
     {
       id: 'session-pr',
       group: 'git',
-      title: 'Bind sessions to pull requests',
-      summary: 'Bind a session to a pull request with omc pr, and find sessions by pull request.',
+      title: 'Link sessions to pull requests',
+      summary: 'Note which session worked on a pull request, so that you can find that conversation again.',
       switch: { kind: 'env', env: 'OMC_SESSION_PR', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -260,7 +260,7 @@ const file: GroupFile = {
       id: 'publish',
       group: 'git',
       title: 'Publish a session as a web page',
-      summary: "Publish a session to Cloudflare Pages; --yes makes it public and replaces the project's whole site.",
+      summary: "Turn one conversation into a web page on Cloudflare that anyone with the link can read.",
       switch: { kind: 'env', env: 'OMC_PUBLISH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -281,8 +281,8 @@ const file: GroupFile = {
     {
       id: 'review-notify',
       group: 'messages',
-      title: 'Notify a reviewer in Lark or Feishu',
-      summary: 'Send a Lark or Feishu mention to the reviewer that GitHub has just asked.',
+      title: 'Message a reviewer in Lark or Feishu',
+      summary: 'After a review request on GitHub, mention that person in your team\'s Lark or Feishu chat.',
       switch: { kind: 'env', env: 'OMC_REVIEW_NOTIFY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -312,8 +312,8 @@ const file: GroupFile = {
     {
       id: 'review-rounds',
       group: 'git',
-      title: 'Review rounds and their commands',
-      summary: 'Numbers review rounds: headSha is required; a critical floor defers some findings.',
+      title: 'Number repeated reviews',
+      summary: 'Count the reviews of one pull request and, in later ones, publish only serious findings.',
       switch: { kind: 'env', env: 'OMC_REVIEW_ROUNDS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -335,8 +335,8 @@ const file: GroupFile = {
     {
       id: 'todo-stop-reason-fields',
       group: 'long-running',
-      title: 'Normalised stop-reason matching',
-      summary: 'Matches rate-limit, auth, cancel and user-abort stop reasons in more spellings and fields.',
+      title: 'Recognize more reasons to stop',
+      summary: 'Recognize a cancel, a usage limit or a login error in more spellings, so that Claude may stop.',
       switch: { kind: 'env', env: 'OMC_TODO_STOP_REASON_FIELDS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -353,8 +353,8 @@ const file: GroupFile = {
     {
       id: 'trace-events',
       group: 'sessions',
-      title: 'Record tool events for replay',
-      summary: 'Record every tool call, failed or not, in the session replay, and time every hook run.',
+      title: 'Record tool calls in the trace',
+      summary: 'Add every tool call and every run of OMC\'s own scripts, with their times, to the timeline of the session.',
       switch: { kind: 'env', env: 'OMC_TRACE_EVENTS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -372,7 +372,7 @@ const file: GroupFile = {
       id: 'tracker',
       group: 'git',
       title: 'Find duplicate issues',
-      summary: 'Check a draft issue against the repository issues for duplicates, read with gh.',
+      summary: 'Before you open a GitHub issue, check whether the same problem has already been reported.',
       switch: { kind: 'env', env: 'OMC_TRACKER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -395,7 +395,7 @@ const file: GroupFile = {
       id: 'trust-project-skills',
       group: 'safety',
       title: 'Use skills kept in the project',
-      summary: 'Use the skills kept in the project, so a cloned repository can add skills to matching.',
+      summary: 'Let OMC add learned skills from the project\'s own folders when your message fits them.',
       switch: {
         kind: 'env',
         env: 'OMC_TRUST_PROJECT_SKILLS',
@@ -420,7 +420,7 @@ const file: GroupFile = {
       id: 'trust-project-tools',
       group: 'teams',
       title: 'Run programs named by the project',
-      summary: 'Lets project ACP aliases, custom tools and skill MCP servers run code or connect out; off: refused.',
+      summary: 'Let files in a project choose agents, tools and skill servers that run on your computer.',
       switch: { kind: 'env', env: 'OMC_TRUST_PROJECT_TOOLS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -442,8 +442,8 @@ const file: GroupFile = {
     {
       id: 'tuner',
       group: 'cost',
-      title: 'Offline skill and preference tuners',
-      summary: 'Tune learned skills and your saved preferences from past sessions, once a day, with a call limit.',
+      title: 'Improve skills from past sessions',
+      summary: 'Once a day, a model rewrites project skills and suggests changes to instructions you saved.',
       switch: {
         kind: 'manual',
         howTo: 'Run `omc tune on`; `omc tune off` stops the scheduled run.',
@@ -478,8 +478,8 @@ const file: GroupFile = {
     {
       id: 'video-provider',
       group: 'models',
-      title: 'Video generation provider',
-      summary: 'Use Letta Cloud for video_generate (needs the media tool group); each job is paid and sends the prompt.',
+      title: 'Video through Letta Cloud',
+      summary: 'Use the paid service Letta Cloud for videos. You set its variables by hand.',
       switch: {
         kind: 'manual',
         env: 'OMC_VIDEO_PROVIDER',
@@ -510,7 +510,7 @@ const file: GroupFile = {
       id: 'watch',
       group: 'git',
       title: 'Send AI comments to a session',
-      summary: 'Send AI!, AI? and AI comments from changed lines to a tmux pane or a channel session.',
+      summary: 'Write a code comment such as // fix this AI! and OMC sends it to a Claude session as a task.',
       switch: { kind: 'env', env: 'OMC_WATCH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -530,8 +530,8 @@ const file: GroupFile = {
     {
       id: 'tools-http',
       group: 'safety',
-      title: 'Tools over HTTP with a token',
-      summary: 'Serve the agent tools over HTTP to clients that hold the bearer token.',
+      title: 'OMC tools over HTTP for other programs',
+      summary: 'Run a small server on this computer through which other programs can use OMC tools with a token.',
       switch: {
         kind: 'manual',
         howTo: 'Set OMC_TOOLS_HTTP_TOKEN (at least 24 characters) and start the tools HTTP server.',
@@ -559,8 +559,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_AUTO_COMMIT_DIRTY',
       feature: 'auto-commit',
-      title: 'Save uncommitted changes first',
-      summary: "Commit your own uncommitted changes in a separate commit before the agent's first write of a turn.",
+      title: 'Commit your own changes first',
+      summary: "Before Claude's first change of a turn, commit your own changes to tracked files separately.",
       switch: { kind: 'env', env: 'OMC_AUTO_COMMIT_DIRTY', on: 'on', off: 'off' },
       whenUnset: { state: 'on' },
       effects: [
@@ -580,8 +580,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_PR_REVIEWERS_DEEP_HISTORY',
       feature: 'pr-reviewers',
-      title: 'Deeper domain history',
-      summary: 'Count up to 50 domain commits per author for reviewer suggestions, instead of 10.',
+      title: 'Count more commits per person',
+      summary: 'Count up to 50 commits per person, not 10, when ranking who knows the changed area.',
       switch: { kind: 'env', env: 'OMC_PR_REVIEWERS_DEEP_HISTORY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -605,8 +605,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_PUBLISH_CREATE_PROJECT',
       feature: 'publish',
-      title: 'Create the Pages project',
-      summary: 'Create the Cloudflare Pages project when it does not exist yet.',
+      title: 'Create the missing Cloudflare project',
+      summary: 'Let omc publish create the Cloudflare Pages project you named when it does not exist yet.',
       switch: { kind: 'env', env: 'OMC_PUBLISH_CREATE_PROJECT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [

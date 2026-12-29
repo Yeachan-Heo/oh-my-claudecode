@@ -80,7 +80,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | `OMC_PROVIDER_TOOL_SHIM` | off | Profile loader: only `1` keeps `models.<tier>.toolShim` on; any other value turns every tier's shim off. |
 | `OMC_PROVIDER_PROFILE` | `defaultProfile`, else the only profile | All tools: name of the profile. |
 | `OMC_PROVIDER_IMPORT` | unset (off) | `provider-import` only: `1` turns the import command on. See "Importing a provider". |
-| `OMC_COPILOT_GATEWAY` | unset (off) | `provider-copilot.mjs` only: `1` turns the GitHub Copilot gateway on. See "GitHub Copilot account". |
+| `OMC_COPILOT_GATEWAY` | unset (off) | `provider-copilot.mjs` only: `1` turns the GitHub Copilot models for workers on. See "GitHub Copilot account". |
 | `OMC_COPILOT_PYTHON` | `python3` | `provider-copilot.mjs` only: the interpreter that has `microsoft-copilot-sdk`. |
 | `OMC_MOA` | unset (off) | Provider proxy and `omc moa list`: `1` serves the `claude-moa-<preset>` models (see "Mixture of agents"). Read when the proxy starts. Also read from the user's `settings.json`; see the note above. |
 | `OMC_PROVIDER` | unset | Set by the session settings: marker that holds the profile name. It enables the guard and the refusals inside a provider process. |

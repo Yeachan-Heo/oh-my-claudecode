@@ -9,8 +9,8 @@ const memory: GroupFile = {
     {
       id: 'memory-backup',
       group: 'memory',
-      title: 'Automatic memory snapshots',
-      summary: 'Keep dated snapshots of the project memory, taken at session start.',
+      title: 'Daily copies of project memory',
+      summary: 'Save a copy of the project\'s notes, rules and wiki at session start, by default once a day.',
       switch: { kind: 'env', env: 'OMC_MEMORY_BACKUP', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -32,8 +32,8 @@ const memory: GroupFile = {
     {
       id: 'memory-capture',
       group: 'memory',
-      title: 'Capture memory from conversations',
-      summary: 'Save candidate memory notes from finished turns, for you to review.',
+      title: 'Collect notes from your messages',
+      summary: 'Put lines such as \'remember this\' in a list, and save only the ones you accept.',
       switch: { kind: 'env', env: 'OMC_MEMORY_CAPTURE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'writes-files', when: 'on', text: 'Writes candidate notes to a memory inbox in the project state.' }],
@@ -44,8 +44,8 @@ const memory: GroupFile = {
     {
       id: 'memory-guard',
       group: 'memory',
-      title: 'Guard memory file writes',
-      summary: 'Check memory tool and native memory file writes; refuse blacklisted text and flag or resolve conflicts.',
+      title: 'Check notes before saving',
+      summary: 'Refuse notes with text you banned, and point out notes that contradict each other.',
       switch: { kind: 'env', env: 'OMC_MEMORY_GUARD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -67,8 +67,8 @@ const memory: GroupFile = {
     {
       id: 'memory-index',
       group: 'memory',
-      title: 'Search index for wiki notes',
-      summary: 'Build a search index of wiki pages, project notes and the notepad, and rank them for search.',
+      title: 'Search index for project notes',
+      summary: 'Index wiki pages, project notes and the notepad, so that a search puts the best matches first.',
       switch: { kind: 'env', env: 'OMC_MEMORY_INDEX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -86,8 +86,8 @@ const memory: GroupFile = {
     {
       id: 'memory-palace',
       group: 'memory',
-      title: 'Memory palace HTML page',
-      summary: 'Let omc memory palace write your memory, recent commits and git patches as one local HTML page.',
+      title: 'Project memory as one web page',
+      summary: 'Write notes, wiki pages and recent commits into one HTML file with omc memory palace.',
       switch: { kind: 'env', env: 'OMC_MEMORY_PALACE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -104,8 +104,8 @@ const memory: GroupFile = {
     {
       id: 'memory-publish',
       group: 'memory',
-      title: 'Publish wiki pages to other tools',
-      summary: 'Copy stored wiki pages and project notes to the publish targets you switch on.',
+      title: 'Copy notes to other apps',
+      summary: 'Copy new wiki pages and project notes to Obsidian, Notion or gbrain, whichever you set up.',
       switch: { kind: 'env', env: 'OMC_MEMORY_PUBLISH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -133,8 +133,8 @@ const memory: GroupFile = {
     {
       id: 'memory-utility',
       group: 'memory',
-      title: 'Learn which recalled notes help',
-      summary: 'Record which recalled notes helped and what you corrected, to rank them later.',
+      title: 'Learn which notes help',
+      summary: 'Remember your verdict on a saved note, and stop recalling notes you marked as harmful or outdated.',
       switch: { kind: 'env', env: 'OMC_MEMORY_UTILITY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -156,8 +156,8 @@ const memory: GroupFile = {
     {
       id: 'memory-recall',
       group: 'memory',
-      title: 'Recall past notes into prompts',
-      summary: 'Plugin only. Add approved notes about past decisions to a prompt that asks about them.',
+      title: 'Remind Claude of saved notes',
+      summary: 'When you ask about something decided before, add the matching saved notes to your message.',
       switch: {
         kind: 'env',
         env: 'OMC_MEMORY_RECALL',
@@ -200,8 +200,8 @@ const memory: GroupFile = {
     {
       id: 'auto-memory',
       group: 'memory',
-      title: 'Autonomous memory from past sessions',
-      summary: 'Build memory from past sessions; turning it on covers every project, not only those you allowed.',
+      title: 'Automatic notes from past sessions',
+      summary: 'A Claude model sums up your past sessions for the next one. Turning it on covers every project.',
       switch: { kind: 'env', env: 'OMC_AUTO_MEMORY', on: '1', off: '0', offAlso: ['false'] },
       whenUnset: { state: 'depends', note: 'On only in a project you said yes to. Setting 0 turns it off everywhere.' },
       reader: 'AUTO_MEMORY',
@@ -234,8 +234,8 @@ const memory: GroupFile = {
     {
       id: 'media-memory',
       group: 'memory',
-      title: 'Remember media files you read',
-      summary: 'Record the images and other media you read, so the model can recall them later.',
+      title: 'Remember media files Claude opened',
+      summary: 'Keep the text found in images and sound files, so that Claude can look it up later.',
       switch: { kind: 'env', env: 'OMC_MEDIA_MEMORY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -262,8 +262,8 @@ const memory: GroupFile = {
     {
       id: 'recall-search',
       group: 'memory',
-      title: 'Search tool for notes and history',
-      summary: 'Register recall_search over notes, project memory, wiki, shared memory, tool outputs and session history.',
+      title: 'One search for notes and history',
+      summary: 'Give Claude one tool that searches notes, the wiki, saved output and past sessions.',
       switch: { kind: 'env', env: 'OMC_RECALL_SEARCH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -274,8 +274,8 @@ const memory: GroupFile = {
     {
       id: 'dream',
       group: 'memory',
-      title: 'Dream proposals from recent work',
-      summary: 'Turn recent commits and blockers into proposals with omc dream; keeping one also needs OMC_WISHLIST=1.',
+      title: 'Suggestions from recent commits',
+      summary: 'With omc dream dry-run, get suggestions from recent commits, repeated problems and old plans.',
       switch: { kind: 'env', env: 'OMC_DREAM', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -295,8 +295,8 @@ const memory: GroupFile = {
     {
       id: 'wiki-claims',
       group: 'memory',
-      title: 'Claims with evidence in the wiki',
-      summary: 'Keep statements about wiki pages, each with the evidence it rests on.',
+      title: 'Wiki statements with evidence',
+      summary: 'Save a statement in the wiki together with the file, link or command that supports it.',
       switch: { kind: 'env', env: 'OMC_WIKI_CLAIMS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'writes-files', when: 'on', text: 'The claim tools write one file per claim under the wiki folder.' }],
@@ -307,8 +307,8 @@ const memory: GroupFile = {
     {
       id: 'wiki-graph',
       group: 'memory',
-      title: 'Links between wiki pages',
-      summary: 'Store links between wiki pages, checked against the Relations section of SCHEMA.md.',
+      title: 'Named links between wiki pages',
+      summary: 'Save how wiki pages relate, for example who wrote what, and let Claude follow those links.',
       switch: { kind: 'env', env: 'OMC_WIKI_GRAPH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -326,7 +326,7 @@ const memory: GroupFile = {
       id: 'wiki-history',
       group: 'memory',
       title: 'Earlier versions of wiki pages',
-      summary: 'Keep up to 50 earlier versions of each wiki page and read the wiki as of a date.',
+      summary: 'Keep up to 50 earlier versions of each wiki page, and read the wiki as it was on a given date.',
       switch: { kind: 'env', env: 'OMC_WIKI_HISTORY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'writes-files', when: 'on', text: 'Writes a snapshot of each page version to a history folder.' }],
@@ -337,8 +337,8 @@ const memory: GroupFile = {
     {
       id: 'knowledge-mode',
       group: 'memory',
-      title: 'Knowledge work context notes',
-      summary: 'Add a note about document work when a prompt looks like document work.',
+      title: 'Notice work on documents',
+      summary: 'Tell Claude when a task is research or writing, not code, and which helper agents fit it.',
       switch: { kind: 'env', env: 'OMC_KNOWLEDGE_MODE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -355,8 +355,8 @@ const memory: GroupFile = {
     {
       id: 'knowledge-gates',
       group: 'memory',
-      title: 'Completion criteria for document work',
-      summary: 'Name completion criteria when a workflow starts on document work.',
+      title: 'When a document counts as finished',
+      summary: 'When a work mode such as ralph starts on a document, tell Claude what counts as finished.',
       switch: { kind: 'env', env: 'OMC_KNOWLEDGE_GATES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -367,8 +367,8 @@ const memory: GroupFile = {
     {
       id: 'output-index',
       group: 'memory',
-      title: 'Search and fetch cut tool output',
-      summary: 'Index the originals of cut tool output, so output_search and output_fetch can read them later.',
+      title: 'Look up output that was cut',
+      summary: 'Let Claude search the full text of shortened output and open the part it is missing.',
       switch: { kind: 'env', env: 'OMC_OUTPUT_INDEX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -385,8 +385,8 @@ const memory: GroupFile = {
     {
       id: 'stored-source',
       group: 'memory',
-      title: 'Sandbox runs on stored output',
-      summary: 'Let sandbox_run read a saved result; needs sandbox-run, and OMC_OUTPUT_INDEX=1 for compressed tool output.',
+      title: 'Use saved output in scripts',
+      summary: 'Let Claude\'s short scripts read an output saved earlier, without printing it again.',
       switch: { kind: 'env', env: 'OMC_STORED_SOURCE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -403,8 +403,8 @@ const memory: GroupFile = {
     {
       id: 'semantic-index',
       group: 'memory',
-      title: 'Meaning-based search of the project',
-      summary: 'Build an embedding index of the project, for search by meaning.',
+      title: 'Search code by meaning',
+      summary: 'Let Claude find code from a description, even when the code uses other words.',
       switch: { kind: 'env', env: 'OMC_SEMANTIC_INDEX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -419,8 +419,8 @@ const memory: GroupFile = {
     {
       id: 'references',
       group: 'memory',
-      title: 'Reference other repositories',
-      summary: 'Name repositories as @aliases that OMC fetches with git; Read, Grep and Glob in them need no prompt.',
+      title: 'Short names for other repositories',
+      summary: 'Let Claude read other repositories under names such as @lib. OMC downloads them with git.',
       switch: { kind: 'env', env: 'OMC_REFERENCES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -443,8 +443,8 @@ const memory: GroupFile = {
     {
       id: 'project-registers',
       group: 'memory',
-      title: 'Design revisions at session start',
-      summary: 'Show the design revisions of this branch and the open issue counts at session start.',
+      title: 'Designs and open issues at start',
+      summary: 'Show Claude the branch\'s latest design and the number of open issues when a session starts.',
       switch: { kind: 'env', env: 'OMC_PROJECT_REGISTERS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -455,8 +455,8 @@ const memory: GroupFile = {
     {
       id: 'project-memory-frame',
       group: 'memory',
-      title: 'Frame project memory as reference',
-      summary: 'Mark the project memory shown at session start as reference only; the block is added either way.',
+      title: 'Treat project notes as background',
+      summary: 'Tell Claude that the project notes shown at session start may be out of date and are not orders.',
       switch: { kind: 'env', env: 'OMC_PROJECT_MEMORY_FRAME', on: '1', off: '0', onAlso: ['true'] },
       whenUnset: { state: 'off' },
       effects: [
@@ -473,8 +473,8 @@ const memory: GroupFile = {
     {
       id: 'top-of-mind-directives',
       group: 'memory',
-      title: 'Standing directives in each prompt',
-      summary: 'Add the high-priority directives of the project memory to the context of each turn.',
+      title: 'Repeat key rules with each message',
+      summary: 'Show Claude the project\'s high-priority rules again with every message you send.',
       switch: { kind: 'env', env: 'OMC_TOP_OF_MIND_DIRECTIVES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -496,8 +496,8 @@ const memory: GroupFile = {
     {
       id: 'message-ref',
       group: 'memory',
-      title: 'Reply references by ID',
-      summary: 'Point a prompt at an earlier assistant reply as #<id>; a prompt of #? lists the recent reply IDs.',
+      title: 'Point at an earlier answer by its id',
+      summary: 'Write #a3f9c21 to refer to an earlier answer instead of pasting it. #? lists the recent answers.',
       // scripts/skill-injector.mjs: OMC_MESSAGE_REF === "1", unless the hook token message-ref is skipped
       switch: { kind: 'env', env: 'OMC_MESSAGE_REF', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -512,8 +512,8 @@ const memory: GroupFile = {
     {
       id: 'account-pool',
       group: 'models',
-      title: 'Route sessions through the account pool',
-      summary: 'Send session requests through the local gateway of the account pool.',
+      title: 'Claude Code on several accounts',
+      summary: 'Start a session that moves to your next Claude account when one reaches its limit.',
       switch: {
         kind: 'manual',
         env: 'OMC_ACCOUNT_POOL',
@@ -546,8 +546,8 @@ const memory: GroupFile = {
     {
       id: 'memory-remote-ingest',
       group: 'memory',
-      title: 'Send tool-call notes to a remote service',
-      summary: 'Send each captured tool call to a remote memory service, after private text and secrets are masked.',
+      title: 'Send tool calls to a memory service',
+      summary: 'Send each successful tool call, with its input and result, to an outside memory service that you choose.',
       switch: { kind: 'env', env: 'OMC_MEMORY_REMOTE_INGEST', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -572,8 +572,8 @@ const memory: GroupFile = {
     {
       id: 'memory-sync-git',
       group: 'memory',
-      title: 'Sync memory through a git remote',
-      summary: 'Exchange memory bundles with your other devices through a git remote, using omc memory sync --git.',
+      title: 'Sync memory through git',
+      summary: 'Share project notes between your computers through a git repository with omc memory sync --git.',
       switch: {
         kind: 'manual',
         howTo:
@@ -600,7 +600,7 @@ const memory: GroupFile = {
       id: 'alias-resolver',
       group: 'code',
       title: 'Count workflow slash command uses',
-      summary: 'Count alias and workflow slash command uses. No alias warns today. OMC_WORKFLOW_REGISTRY=1 turns it on too.',
+      summary: 'Count on your computer which workflow commands of OMC you type, such as ralplan or verify.',
       switch: { kind: 'env', env: 'OMC_ALIAS_RESOLVER_ENABLED', on: '1', off: '0', onAlso: ['true', 'on', 'enabled'], offAlso: ['false', 'off', 'disabled'] },
       whenUnset: { state: 'off' },
       effects: [
@@ -618,7 +618,7 @@ const memory: GroupFile = {
       id: 'annotate',
       group: 'code',
       title: 'Annotate files and replies',
-      summary: 'Turn notes on a file or on your last reply into feedback text with omc annotate.',
+      summary: 'Turn your notes on a file or on the last reply into numbered feedback for Claude.',
       switch: { kind: 'env', env: 'OMC_ANNOTATE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -629,8 +629,8 @@ const memory: GroupFile = {
     {
       id: 'ask-contract',
       group: 'planning',
-      title: 'Question contract for asking you',
-      summary: 'Refuse questions to you that do not follow the question contract.',
+      title: 'Check the questions Claude asks you',
+      summary: 'Refuse a question with no text, with repeated choices or with its own "Other" choice.',
       switch: { kind: 'env', env: 'OMC_ASK_CONTRACT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [{ kind: 'blocks', when: 'on', text: 'A question that breaks the contract is refused before it reaches you.' }],
@@ -641,8 +641,8 @@ const memory: GroupFile = {
     {
       id: 'afk-user-settings',
       group: 'long-running',
-      title: 'Your settings in unattended chains',
-      summary: 'Load your user settings and hooks in sessions that a chain starts unattended.',
+      title: 'Your settings in unattended runs',
+      summary: 'Load your own Claude settings and hooks in sessions that OMC starts with nobody watching.',
       switch: { kind: 'env', env: 'OMC_AFK_INCLUDE_USER_SETTINGS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -662,8 +662,8 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_MEMORY_RECALL_DELIVERY',
       feature: 'memory-recall',
-      title: 'Pick recall notes in the background',
-      summary: 'Answer at once from approved notes: no wiki search, judge, reranker or hints. A worker may add notes later.',
+      title: 'Pick notes in the background',
+      summary: 'Do not wait for the wiki search. Only approved notes are used, and some may arrive a step later.',
       switch: { kind: 'env', env: 'OMC_MEMORY_RECALL_DELIVERY', on: 'async', off: 'sync' },
       whenUnset: { state: 'off' },
       effects: [
@@ -678,8 +678,8 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_MEMORY_RECALL_GATE',
       feature: 'memory-recall',
-      title: 'Search every prompt, not only questions',
-      summary: 'Search the notes for prompts you type, not only for questions about the past.',
+      title: 'Look for notes with every message',
+      summary: 'Look for saved notes with every message, not only when you ask about the past.',
       switch: { kind: 'env', env: 'OMC_MEMORY_RECALL_GATE', on: 'always', off: 'escalate' },
       whenUnset: { state: 'off' },
       effects: [
@@ -699,8 +699,8 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_MEMORY_SELECTOR',
       feature: 'memory-recall',
-      title: 'Let a model pick the notes',
-      summary: 'With async recall delivery on, ask a model to pick the notes instead of the scored ranking.',
+      title: 'Let a model pick more notes',
+      summary: 'With Pick notes in the background on, a Claude model also picks notes, on top of word matching.',
       switch: { kind: 'env', env: 'OMC_MEMORY_SELECTOR', on: 'model', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
@@ -740,7 +740,7 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_MEMORY_MMR',
       feature: 'memory-index',
-      title: 'Varied results in memory search',
+      title: 'Varied search results',
       summary: 'Spread search results across different notes instead of near duplicates.',
       switch: { kind: 'env', env: 'OMC_MEMORY_MMR', on: '1', off: '0' },
       whenUnset: { state: 'on' },
@@ -750,8 +750,8 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_MEMORY_WATCH_IMPORT',
       feature: 'memory-index',
-      title: 'Import watched folders into the wiki',
-      summary: 'At session start, import the folders in OMC_MEMORY_WATCH_ROOTS into the project wiki.',
+      title: 'Import folders into the wiki',
+      summary: 'At each session start, copy Markdown files from folders you name into the project wiki.',
       switch: { kind: 'env', env: 'OMC_MEMORY_WATCH_IMPORT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -777,7 +777,7 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_PUBLISH_GBRAIN',
       feature: 'memory-publish',
       title: 'Publish to gbrain',
-      summary: 'Send stored pages to the gbrain command on your PATH, which decides where they are kept.',
+      summary: 'Pass new pages and notes to the gbrain program on this computer, which decides where they go.',
       switch: { kind: 'env', env: 'OMC_MEMORY_PUBLISH_GBRAIN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -794,7 +794,7 @@ const memory: GroupFile = {
       name: 'OMC_MEMORY_PUBLISH_NOTION',
       feature: 'memory-publish',
       title: 'Publish to Notion',
-      summary: 'Send stored pages to Notion. Needs OMC_NOTION_TOKEN and OMC_NOTION_DATABASE_ID.',
+      summary: 'Send new pages and notes to a Notion database. Needs a Notion token and the database id.',
       switch: { kind: 'env', env: 'OMC_MEMORY_PUBLISH_NOTION', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -813,8 +813,8 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_MEDIA_RECALL',
       feature: 'media-memory',
-      title: 'List related media handles',
-      summary: 'For a new file version, a Claude model picks matching stored entries of other files and lists their handles.',
+      title: 'Point to related media files',
+      summary: 'For each new media file, a small Claude model picks saved files that may match it, judging by its name.',
       switch: { kind: 'env', env: 'OMC_MEDIA_RECALL', on: 'side', off: 'off' },
       whenUnset: { state: 'off' },
       effects: [
@@ -845,8 +845,8 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_ALIAS_WARNINGS_DISABLED',
       feature: 'alias-resolver',
-      title: 'Hide alias warnings',
-      summary: 'Hides alias warnings; no old alias shows one today, so nothing changes.',
+      title: 'Hide notices about old command names',
+      summary: 'Hide notices about old names of commands. No old name shows one today, so nothing changes.',
       switch: {
         kind: 'manual',
         env: 'OMC_ALIAS_WARNINGS_DISABLED',
@@ -859,8 +859,8 @@ const memory: GroupFile = {
       kind: 'option',
       name: 'OMC_ALIAS_WARNINGS',
       feature: 'alias-resolver',
-      title: 'Show alias warnings',
-      summary: 'Notice for an old workflow alias: 0 hides it, 1 shows it even with OMC_QUIET; no alias gives one today.',
+      title: 'Show notices about old command names',
+      summary: 'Show or hide a notice when you type an old name of a command. No old name has one today.',
       switch: {
         kind: 'env',
         env: 'OMC_ALIAS_WARNINGS',

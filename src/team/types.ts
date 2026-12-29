@@ -411,7 +411,7 @@ export interface TeamManifestV2 {
   pr_flow_base_branch?: string;
   /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
   track_record_enabled?: boolean;
-  /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
+  /** A task that starts from another task's work (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
   stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;
@@ -533,7 +533,7 @@ export interface TeamConfig {
   pr_flow_base_branch?: string;
   /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
   track_record_enabled?: boolean;
-  /** Stacked task bases (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
+  /** A task that starts from another task's work (OMC_TEAM_STACK_BASE=1 at team start). Absent when the switch was off. Read by the process that completes a task. */
   stack_base?: true;
   lifecycle_profile?: 'default' | 'linked_ralph';
   leader_pane_id: string | null;

@@ -10,7 +10,7 @@ const file: GroupFile = {
       id: 'browser',
       group: 'browser',
       title: 'Controlled browser for Claude',
-      summary: 'Lets Claude drive a Chrome-based or Firefox browser through a profile you choose.',
+      summary: 'Let Claude open, read and click web pages in Chrome or Firefox, with a separate browser profile.',
       // scripts/browser-mcp.mjs: enable adds the server with claude mcp add; run starts Chrome with a debugging port.
       switch: { kind: 'command', adapter: 'browser' },
       whenUnset: { state: 'off' },
@@ -50,7 +50,7 @@ const file: GroupFile = {
       id: 'mobile',
       group: 'browser',
       title: 'Mobile device testing',
-      summary: 'Lets Claude test Android or iOS apps; what it sees on the device screen goes into the model context.',
+      summary: 'Let Claude tap through an app on an Android device or iPhone simulator and look at the result.',
       // src/cli/index.ts registers `omc mobile` only when OMC_MOBILE=1; src/cli/commands/mobile.ts enables the server.
       switch: { kind: 'command', adapter: 'mobile', env: { env: 'OMC_MOBILE', on: '1', off: '0' } },
       whenUnset: { state: 'off' },
@@ -82,7 +82,7 @@ const file: GroupFile = {
       id: 'computer',
       group: 'browser',
       title: 'Computer use: screen and keyboard',
-      summary: 'Claude sees and controls the screen. Turning it off keeps the driver; in the plugin it also drops the guard.',
+      summary: 'Let Claude see your screen and use mouse and keyboard, through a separate program that you install.',
       // scripts/lib/computer-use.mjs reads OMC_COMPUTER === '1'; the gui command installs the driver entry.
       switch: { kind: 'command', adapter: 'gui', env: { env: 'OMC_COMPUTER', on: '1', off: '0' } },
       whenUnset: { state: 'off' },
@@ -134,7 +134,7 @@ const file: GroupFile = {
       id: 'desktop',
       group: 'browser',
       title: 'Desktop windows on Linux',
-      summary: 'Lets Claude read and act on desktop windows through the Linux accessibility tree.',
+      summary: 'Let Claude read windows on a Linux desktop and press their buttons, through data made for screen readers.',
       // src/tools/desktop/index.ts reads OMC_DESKTOP === '1' when the server loads; atspi-backend.ts starts python3.
       switch: { kind: 'env', env: 'OMC_DESKTOP', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -161,8 +161,8 @@ const file: GroupFile = {
     {
       id: 'cookie-export',
       group: 'browser',
-      title: 'Export browser cookies to a file',
-      summary: "Copies one site's login cookies to a file; Chromium on Linux only. In a plain shell, set OMC_COOKIE_EXPORT=1.",
+      title: 'Save one site\'s login to a file',
+      summary: "Copy the cookies of one site from a separate browser profile to a file that Claude's browser can load.",
       // scripts/cookie-export.mjs refuses to run unless OMC_COOKIE_EXPORT === '1'.
       switch: { kind: 'env', env: 'OMC_COOKIE_EXPORT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -185,8 +185,8 @@ const file: GroupFile = {
     {
       id: 'page-recovery',
       group: 'browser',
-      title: 'Recover blocked pages',
-      summary: 'Plugin only: on a blocked page, points Claude to a script that sends the page address to archive sites.',
+      title: 'Find copies of blocked pages',
+      summary: 'When a site refuses a page, tell Claude how to find an archived copy. Works only with the OMC plugin.',
       // scripts/post-tool-use-failure.mjs and scripts/recover-page.mjs read OMC_PAGE_RECOVERY === '1'.
       switch: { kind: 'env', env: 'OMC_PAGE_RECOVERY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -204,8 +204,8 @@ const file: GroupFile = {
     {
       id: 'connectors',
       group: 'browser',
-      title: 'GitHub source routing and evidence',
-      summary: 'Reads public GitHub issues and PRs with your gh login; source-map keeps cards from repository search.',
+      title: 'Read public GitHub from a command',
+      summary: 'Read public issues, new replies to them and repository search results from the terminal.',
       // src/cli/commands/connectors.ts refuses every command unless OMC_CONNECTORS === '1'.
       switch: { kind: 'env', env: 'OMC_CONNECTORS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -233,8 +233,8 @@ const file: GroupFile = {
     {
       id: 'mcp-call',
       group: 'browser',
-      title: 'Call MCP servers from the shell',
-      summary: 'Lets omc mcp tools and omc mcp call reach MCP servers from a terminal; omc mcp servers needs no switch.',
+      title: 'Call MCP servers from the terminal',
+      summary: 'Use the tools of an MCP server from the terminal or a script with omc mcp, without a Claude session.',
       // src/cli/commands/mcp-call.ts refuses every omc mcp tool or call unless OMC_MCP_CALL === '1'.
       switch: { kind: 'env', env: 'OMC_MCP_CALL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -268,7 +268,7 @@ const file: GroupFile = {
       id: 'mcp-health',
       group: 'browser',
       title: 'Check MCP servers at session start',
-      summary: 'Plugin only: warns about disconnected MCP servers listed in mcp.required; others only with tool search off.',
+      summary: 'Tell Claude at session start when an MCP server you listed as required is not connected. Plugin only.',
       // scripts/session-start.mjs reads OMC_MCP_HEALTH === '1'.
       switch: { kind: 'env', env: 'OMC_MCP_HEALTH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -291,8 +291,8 @@ const file: GroupFile = {
     {
       id: 'ext-manager',
       group: 'browser',
-      title: 'Extension manager for dormant servers',
-      summary: 'Lets Claude start stdio servers you marked "dormant": true in the MCP registry, on request.',
+      title: 'Start rarely used servers on request',
+      summary: 'Let Claude start MCP servers that you marked as dormant only when a task needs them.',
       // src/mcp/ext-manager.ts starts a stdio server from the registry on ext_enable; it writes no file.
       switch: { kind: 'env', env: 'OMC_EXT_MANAGER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -320,8 +320,8 @@ const file: GroupFile = {
     {
       id: 'sparkshell',
       group: 'browser',
-      title: 'Short summaries of command output',
-      summary: 'Runs one command and prints a short summary of its output, made by a model.',
+      title: 'Command output summed up by a model',
+      summary: 'Run a command and get a short summary of its output, written by a small Claude model.',
       // src/cli/commands/sparkshell.ts refuses to run unless OMC_SPARKSHELL === '1'.
       switch: { kind: 'env', env: 'OMC_SPARKSHELL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -349,8 +349,8 @@ const file: GroupFile = {
     {
       id: 'voice-call',
       group: 'browser',
-      title: 'Voice calls for the owner',
-      summary: 'Phone calls through a voice provider; for Claude to place them, turn on the voice tool group too.',
+      title: 'Phone call service',
+      summary: 'Connect OMC to a phone provider that places calls. For Claude to call, turn on the phone tool too.',
       // src/voice/calls/config.ts reads OMC_VOICE_CALL === '1'; the provider comes from calls.json.
       switch: { kind: 'env', env: 'OMC_VOICE_CALL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -385,7 +385,7 @@ const file: GroupFile = {
       id: 'voice-telegram',
       group: 'browser',
       title: 'Voice notes in Telegram',
-      summary: 'Turns Telegram voice notes into text for Claude; needs reply listening and a configured speech recognizer.',
+      summary: 'Answer a Telegram notice by voice: the recording is turned into text and typed into the session.',
       // src/notifications/reply-listener.ts reads OMC_VOICE_TELEGRAM === '1'.
       switch: { kind: 'env', env: 'OMC_VOICE_TELEGRAM', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -409,8 +409,8 @@ const file: GroupFile = {
     {
       id: 'discord-voice',
       group: 'browser',
-      title: 'Discord voice channels',
-      summary: 'Lets the bot follow voices in Discord channels and write them into meeting transcripts.',
+      title: 'Transcribe Discord voice channels',
+      summary: 'A Discord bot joins a voice channel and writes what chosen people say into a meeting transcript.',
       // src/meetings/discord-voice.ts: discordVoiceEnabled needs OMC_MEETINGS and OMC_DISCORD_VOICE both '1'.
       switch: { kind: 'env', env: 'OMC_DISCORD_VOICE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -437,8 +437,8 @@ const file: GroupFile = {
     {
       id: 'media-understanding',
       group: 'browser',
-      title: 'Read media named in a prompt',
-      summary: 'Adds the text of audio named in your prompt, and frames of video, to the context.',
+      title: 'Use audio and video from your message',
+      summary: 'Name a sound or video file in your message. Claude gets the spoken text, or pictures from the video.',
       // scripts/lib/media-understanding.mjs (called from scripts/skill-injector.mjs) reads OMC_MEDIA_UNDERSTANDING === '1'.
       switch: { kind: 'env', env: 'OMC_MEDIA_UNDERSTANDING', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -468,7 +468,7 @@ const file: GroupFile = {
       id: 'meetings',
       group: 'browser',
       title: 'Meeting transcripts and notes',
-      summary: "meet transcript start writes notes from lines you add or Discord voice adds; joining a call records nothing.",
+      summary: "Keep the lines of a meeting in a file and let Claude write notes from them. Sound is not recorded.",
       // src/cli/commands/meet.ts requireEnabled reads OMC_MEETINGS === '1'.
       switch: { kind: 'env', env: 'OMC_MEETINGS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -502,7 +502,7 @@ const file: GroupFile = {
       id: 'image-downscale',
       group: 'browser',
       title: 'Smaller copies of large PNG files',
-      summary: 'Smaller copy of a large project PNG; none in auto mode, WSL, or with Read deny/ask rules or org policy.',
+      summary: 'Claude opens a smaller copy of a large PNG from the project, so the picture takes up less context.',
       // scripts/pre-tool-enforcer.mjs and scripts/lib/png-resize.mjs read OMC_IMAGE_DOWNSCALE === '1'.
       switch: { kind: 'env', env: 'OMC_IMAGE_DOWNSCALE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -526,7 +526,7 @@ const file: GroupFile = {
       id: 'vision-bridge',
       group: 'browser',
       title: 'Image descriptions for text models',
-      summary: 'Describes images and PDF pages with a vision model when the session model cannot read them.',
+      summary: 'Describe images and PDF pages with a vision model when the session\'s model cannot see them.',
       // scripts/vision-bridge.mjs reads OMC_VISION_BRIDGE === '1'; the vision model is set in providers.jsonc.
       switch: { kind: 'env', env: 'OMC_VISION_BRIDGE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -556,7 +556,7 @@ const file: GroupFile = {
       id: 'webchat',
       group: 'browser',
       title: 'Code context for a web chat',
-      summary: 'Copies project files to the clipboard for a web chat and applies the answer you paste back.',
+      summary: 'Copy project files for a chat in your browser with omc webchat and apply the answer from the clipboard.',
       // src/cli/commands/webchat.ts webchatEnabled reads OMC_WEBCHAT === '1'.
       switch: { kind: 'env', env: 'OMC_WEBCHAT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -584,8 +584,8 @@ const file: GroupFile = {
     {
       id: 'enable-legacy-office',
       group: 'browser',
-      title: 'Legacy Office files (.doc, .xls)',
-      summary: 'Opens old Word, Excel and PowerPoint files with LibreOffice installed on this computer.',
+      title: 'Old Office files (.doc, .xls, .ppt)',
+      summary: 'Let Claude read old Word, Excel and PowerPoint files. Needs LibreOffice on this computer.',
       // src/tools/document/legacy.ts converts the file in a temporary directory that is removed afterwards.
       switch: { kind: 'env', env: 'OMC_ENABLE_LEGACY_OFFICE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -604,8 +604,8 @@ const file: GroupFile = {
     {
       id: 'mcp-sdk2',
       group: 'browser',
-      title: 'Standalone MCP server on SDK 2.x',
-      summary: 'Serves the standalone MCP tools on the newer MCP SDK 2.x; the default stays on SDK 1.x.',
+      title: 'OMC tool server on the newer MCP library',
+      summary: 'Run the OMC tool server on version 2 of its MCP library. For developers; version 1 is the default.',
       // src/mcp/standalone-server.ts selects the SDK 2.x path when OMC_MCP_SDK is 2.
       switch: { kind: 'env', env: 'OMC_MCP_SDK', on: '2', off: '1' },
       whenUnset: { state: 'off' },
@@ -623,8 +623,8 @@ const file: GroupFile = {
     {
       id: 'exa',
       group: 'browser',
-      title: 'Exa web search',
-      summary: 'Exa web search; it works only in SDK sessions (createOmcSession), not in Claude Code.',
+      title: 'Exa web search in SDK sessions',
+      summary: 'Let SDK sessions search the web through Exa with your own key. Claude Code ignores this switch.',
       // src/index.ts (createOmcSession) reads config.mcpServers.exa.enabled; the loader defaults it on (src/config/loader.ts).
       switch: { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.exa.enabled', on: true, off: false },
       whenUnset: { state: 'on' },
@@ -647,8 +647,8 @@ const file: GroupFile = {
     {
       id: 'context7',
       group: 'browser',
-      title: 'Context7 library documentation',
-      summary: 'Context7 library docs; it works only in SDK sessions (createOmcSession), not in Claude Code.',
+      title: 'Context7 library docs in SDK sessions',
+      summary: 'Let SDK sessions look up library documentation through Context7. Claude Code ignores this switch.',
       // src/index.ts (createOmcSession) reads config.mcpServers.context7.enabled; the loader defaults it on (src/config/loader.ts).
       switch: { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.context7.enabled', on: true, off: false },
       whenUnset: { state: 'on' },
@@ -675,7 +675,7 @@ const file: GroupFile = {
       name: 'voice-calls:defaultMode',
       feature: 'voice-call',
       title: 'Fast phone calls',
-      summary: 'Calls use Twilio Conversation Relay; works only with Twilio, other providers keep the classic mode.',
+      summary: 'Twilio only: Claude\'s answer is spoken while it is still being written, for an extra fee per minute.',
       // The voice_call tool uses defaultMode from the voice calls file when a call gives no mode.
       switch: { kind: 'config', file: 'voice-calls', path: 'defaultMode', on: 'fast', off: 'classic' },
       whenUnset: { state: 'off' },
@@ -721,8 +721,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_MEDIA_ASK_REMOTE',
       feature: 'media-understanding',
-      title: 'Hold back remote speech for media',
-      summary: 'Holds a remote speech URL back from the media hook and media_read only; other audio still goes there.',
+      title: 'Hold back audio from a remote service',
+      summary: 'Do not send sound from files named in your messages to a remote speech address unless you allow it.',
       switch: { kind: 'env', env: 'OMC_MEDIA_ASK_REMOTE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -737,8 +737,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_MEDIA_REMOTE',
       feature: 'media-understanding',
-      title: 'Allow audio to a remote speech URL',
-      summary: 'With OMC_MEDIA_ASK_REMOTE=1, lets audio go to a remote OMC_VOICE_STT_URL.',
+      title: 'Allow audio to a remote speech service',
+      summary: 'Send sound to the remote speech address again while the option that holds it back is on.',
       switch: { kind: 'env', env: 'OMC_MEDIA_REMOTE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -753,8 +753,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_MEDIA_VIDEO_SPEECH',
       feature: 'media-understanding',
-      title: 'Transcribe the audio of videos',
-      summary: "Adds a video's transcript below its contact sheet; its audio may go to OMC_VOICE_STT_URL.",
+      title: 'Text of the speech in videos',
+      summary: "Also turn what is said in a video into text, shown below its pictures.",
       switch: { kind: 'env', env: 'OMC_MEDIA_VIDEO_SPEECH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -775,7 +775,7 @@ const file: GroupFile = {
       name: 'OMC_DISCORD_VOICE_AUTOJOIN',
       feature: 'discord-voice',
       title: 'Join channels by itself',
-      summary: 'Bot joins an allowed voice channel when a user in OMC_DISCORD_VOICE_FOLLOW enters it.',
+      summary: 'The bot enters an allowed voice channel as soon as a person you follow enters it.',
       // src/meetings/discord-voice.ts reads OMC_DISCORD_VOICE_AUTOJOIN === '1'.
       switch: { kind: 'env', env: 'OMC_DISCORD_VOICE_AUTOJOIN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -791,8 +791,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_HA_WATCH_ALL',
       feature: 'homeassistant',
-      title: 'Watch every Home Assistant entity',
-      summary: 'Sends state changes of all non-ignored entities to the model; needs the homeassistant channel source.',
+      title: 'Watch every Home Assistant device',
+      summary: 'Send Claude the state changes of all devices, except those you exclude.',
       // src/mcp/sources/homeassistant.ts reads OMC_HA_WATCH_ALL === '1'.
       switch: { kind: 'env', env: 'OMC_HA_WATCH_ALL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -813,8 +813,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_VOICE_REWRITE',
       feature: 'voice-telegram',
-      title: 'Speech text rewritten by a model',
-      summary: 'Telegram voice replies only: a model rewrites the text before it is spoken. Off uses the plain rules.',
+      title: 'Natural wording in voice answers',
+      summary: 'Let a small Claude model reword an answer before it is read aloud in a Telegram voice note.',
       // src/voice/speech-text.ts reads OMC_VOICE_REWRITE === 'model'.
       switch: { kind: 'env', env: 'OMC_VOICE_REWRITE', on: 'model', off: 'rules' },
       whenUnset: { state: 'off' },
@@ -835,8 +835,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_VOICE_TELEGRAM_REPLY',
       feature: 'voice-telegram',
-      title: 'Voice note after a reply',
-      summary: 'For 10 min after a Telegram voice message, sends the reply as a voice note; needs OMC_NOTIFY_LAST_REPLY=1.',
+      title: 'Answers as voice notes',
+      summary: 'Get Claude\'s answer as a voice note in Telegram after you have sent one yourself.',
       // src/notifications/index.ts reads OMC_VOICE_TELEGRAM_REPLY === '1' on session-idle.
       switch: { kind: 'env', env: 'OMC_VOICE_TELEGRAM_REPLY', on: '1', off: '0' },
       whenUnset: { state: 'off' },

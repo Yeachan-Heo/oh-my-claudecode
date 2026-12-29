@@ -165,11 +165,15 @@ describe('a settings.json that is not a regular file', () => {
   });
 });
 
-/** The variable and on/off values of a registry feature whose switch is an env variable. The name is read from the registry. */
+/**
+ * The variable and on/off values of a registry feature whose switch is an env variable, or a command with `env` (such as computer).
+ * The name is read from the registry.
+ */
 function envSwitchOf(id: string): { env: string; on: string; off: string } {
   const sw = REGISTRY.features.find((feature) => feature.id === id)?.switch;
-  if (sw?.kind !== 'env') throw new Error(`${id} has no env switch`);
-  return { env: sw.env, on: sw.on, off: sw.off };
+  if (sw?.kind === 'env') return { env: sw.env, on: sw.on, off: sw.off };
+  if (sw?.kind === 'command' && sw.env !== undefined) return { env: sw.env.env, on: sw.env.on, off: sw.env.off };
+  throw new Error(`${id} has no env switch`);
 }
 
 describe('registry switches that omc loads at start', () => {

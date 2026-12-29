@@ -9,8 +9,8 @@ const features: FeatureEntry[] = [
   {
     id: 'continuation-enforcement',
     group: 'long-running',
-    title: 'Keep working until the task is done',
-    summary: 'Adds continuation rules to the system prompt in createOmcSession() SDK sessions only; Claude Code ignores it.',
+    title: 'Keep SDK sessions working to the end',
+    summary: 'Tell SDK sessions to finish all open tasks before they stop. Claude Code ignores this switch.',
     switch: {
       kind: 'config',
       file: 'omc-jsonc',
@@ -33,8 +33,8 @@ const features: FeatureEntry[] = [
   {
     id: 'process-registry',
     group: 'long-running',
-    title: 'Record the child processes OMC starts',
-    summary: 'Records the LSP servers and council seats OMC starts, for omc doctor processes to list.',
+    title: 'List of programs OMC started',
+    summary: 'Note the language servers and council helpers OMC starts, so that you can find leftover ones.',
     switch: { kind: 'env', env: 'OMC_PROCESS_REGISTRY', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -51,8 +51,8 @@ const features: FeatureEntry[] = [
   {
     id: 'autoresearch-loop',
     group: 'long-running',
-    title: 'Keep an autoresearch mission going',
-    summary: 'A Stop during a live autoresearch mission returns the mission again, up to three times per iteration.',
+    title: 'Keep an autoresearch run going',
+    summary: 'When Claude stops during an autoresearch run, send it back up to three more times per round.',
     switch: { kind: 'env', env: 'OMC_AUTORESEARCH_LOOP', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -69,8 +69,8 @@ const features: FeatureEntry[] = [
   {
     id: 'stall-warning',
     group: 'long-running',
-    title: 'Warn when tool results repeat',
-    summary: 'Plugin only: notes a streak of different tool calls that keep returning results already seen.',
+    title: 'Notice results that bring nothing new',
+    summary: 'Plugin only: warn Claude and you after six results in a row that were already seen.',
     switch: {
       kind: 'env',
       env: 'OMC_STALL_WARNING',
@@ -96,8 +96,8 @@ const features: FeatureEntry[] = [
   {
     id: 'ralph-loop',
     group: 'long-running',
-    title: 'Iterated ralph loop',
-    summary: 'Run worker and reviewer sessions until a verified SHIP; needs feedbackCommands in the PRD.',
+    title: 'Ralph loop with a reviewer',
+    summary: 'Repeat paid worker and reviewer sessions until your checks pass. Needs feedbackCommands in prd.json.',
     switch: { kind: 'env', env: 'OMC_RALPH_LOOP', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -117,8 +117,8 @@ const features: FeatureEntry[] = [
   {
     id: 'ralph-verify-reuse',
     group: 'long-running',
-    title: 'Reuse ralph verify results',
-    summary: 'Skip a verify command when its last result matches the same commit and working tree.',
+    title: 'Skip repeated Ralph checks',
+    summary: 'Do not run a check command again while the commit and the files are the same as last time.',
     switch: { kind: 'env', env: 'OMC_RALPH_VERIFY_REUSE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -140,8 +140,8 @@ const features: FeatureEntry[] = [
   {
     id: 'finalize',
     group: 'long-running',
-    title: 'Finalize gate for armed sessions',
-    summary: 'Stop gate for sessions armed by omc finalize require or ultragoal; releases after 3 blocks per commit.',
+    title: 'Final commands before a task is done',
+    summary: 'In sessions you choose, hold a done claim until your final commands have passed on the current commit.',
     switch: { kind: 'env', env: 'OMC_FINALIZE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -176,8 +176,8 @@ const features: FeatureEntry[] = [
   {
     id: 'change-window',
     group: 'long-running',
-    title: 'Change window status at start',
-    summary: 'Plugin only: show change window status at start while it blocks or changes wait; git hooks do the blocking.',
+    title: 'Show blocked commit times at start',
+    summary: 'Plugin only: tell Claude at session start when commits and pushes are blocked or changes are waiting.',
     switch: { kind: 'env', env: 'OMC_CHANGE_WINDOW', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -188,8 +188,8 @@ const features: FeatureEntry[] = [
   {
     id: 'cron',
     group: 'long-running',
-    title: 'Scheduled scripts, optional model wake',
-    summary: 'Run a script on a schedule and send its output to your notification channel.',
+    title: 'Scripts on a schedule',
+    summary: 'Add omc cron: run your own script at set times and send what it prints to your chat or to a file.',
     switch: { kind: 'env', env: 'OMC_CRON', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -235,7 +235,7 @@ const features: FeatureEntry[] = [
     id: 'keep-awake',
     group: 'long-running',
     title: 'Keep the computer awake',
-    summary: 'Plugin only: stop the computer from sleeping while an OMC session is busy.',
+    summary: 'Plugin only: stop the computer from going to sleep while a Claude session is working.',
     switch: { kind: 'env', env: 'OMC_KEEP_AWAKE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -257,8 +257,8 @@ const features: FeatureEntry[] = [
   {
     id: 'report-stuck',
     group: 'long-running',
-    title: 'Report a stuck agent',
-    summary: 'Offer the report_stuck tool, and point to it when a failure series or a loop is refused.',
+    title: 'Let an agent report that it is stuck',
+    summary: 'Give agents a tool to say that they are stuck. You hear of it only if you turn on that notice.',
     switch: { kind: 'env', env: 'OMC_REPORT_STUCK', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -281,7 +281,7 @@ const features: FeatureEntry[] = [
     id: 'bg-task-limit',
     group: 'long-running',
     title: 'Limit background tasks',
-    summary: 'Plugin only: refuse a background call once the session runs as many background tasks as the limit allows.',
+    summary: 'Plugin only: refuse a new background command or agent once as many are running as you allow.',
     switch: { kind: 'manual', env: 'OMC_MAX_BACKGROUND_TASKS', howTo: 'Set permissions.maxBackgroundTasks to an integer from 1 to 50 in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"permissions": {"maxBackgroundTasks": 4}}, or set OMC_MAX_BACKGROUND_TASKS to the same integer. The variable wins over the files. Unset, nothing is limited.' },
     whenUnset: { state: 'depends', note: 'Off unless permissions.maxBackgroundTasks is set in a config file.' },
     effects: [
@@ -298,8 +298,8 @@ const features: FeatureEntry[] = [
   {
     id: 'report-metric',
     group: 'long-running',
-    title: 'Charts from report_metric',
-    summary: 'Register the report_metric tool and save its charts; the HUD shows them with its metrics element on.',
+    title: 'Small charts from Claude',
+    summary: 'Plugin only: let Claude show numbers as small charts. You must also turn on metrics in the status line.',
     switch: { kind: 'env', env: 'OMC_REPORT_METRIC', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -316,8 +316,8 @@ const features: FeatureEntry[] = [
   {
     id: 'bg-jobs-gate',
     group: 'long-running',
-    title: 'Background jobs at stop',
-    summary: 'Subagent job hold needs OMC_SUBAGENT_STOP_GATE=1. The main Stop passes while host jobs run. Plugin only.',
+    title: 'Wait for an agent\'s background jobs',
+    summary: 'With the missing-report check on, an agent waits for jobs it started. The main session may stop meanwhile.',
     switch: { kind: 'env', env: 'OMC_BG_JOBS_GATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -344,8 +344,8 @@ const features: FeatureEntry[] = [
   {
     id: 'ultragoal-boundary-review',
     group: 'long-running',
-    title: 'Review each ultragoal checkpoint',
-    summary: 'Refuses a complete checkpoint without reviewer records; only the plugin writes and guards those records.',
+    title: 'Review after every ultragoal goal',
+    summary: 'Plugin only: refuse to complete any goal until review agents have approved the current code.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_BOUNDARY_REVIEW', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -382,8 +382,8 @@ const features: FeatureEntry[] = [
   {
     id: 'ultragoal-inspect',
     group: 'long-running',
-    title: 'Ultragoal inspect command',
-    summary: 'Enable omc ultragoal inspect, which lists plan and ledger findings without changing them.',
+    title: 'Check an ultragoal plan for errors',
+    summary: 'Add omc ultragoal inspect, which compares a plan with its log and changes nothing.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_INSPECT', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -394,8 +394,8 @@ const features: FeatureEntry[] = [
   {
     id: 'ultragoal-strict-gate',
     group: 'long-running',
-    title: 'Strict ultragoal review gate',
-    summary: 'Require reviewer records at the final ultragoal checkpoint; only the plugin writes and guards those records.',
+    title: 'Reviews before an ultragoal run ends',
+    summary: 'Plugin only: refuse to close an ultragoal run until review agents have approved the current code.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_STRICT_GATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -422,8 +422,8 @@ const features: FeatureEntry[] = [
   {
     id: 'ultragoal-ask-guard',
     group: 'long-running',
-    title: 'Ultragoal question guard',
-    summary: 'Plugin only: in an ultragoal run, refuse unblocked questions with OMC_JEV_STOP_PROGRESS=1; else only log them.',
+    title: 'Watch questions in an ultragoal run',
+    summary: 'Plugin only: log Claude\'s questions during an ultragoal run. OMC_JEV_STOP_PROGRESS=1 refuses them.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_ASK_GUARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -440,8 +440,8 @@ const features: FeatureEntry[] = [
   {
     id: 'ultragoal-append-guard',
     group: 'long-running',
-    title: 'Refuse goals after a complete plan',
-    summary: 'Refuse adding a goal to a plan that aggregate reconciliation already marked complete.',
+    title: 'Keep a closed ultragoal plan closed',
+    summary: 'Refuse new goals in an ultragoal plan that one /goal closed all at once.',
     switch: { kind: 'env', env: 'OMC_ULTRAGOAL_REFUSE_APPEND_AFTER_AGGREGATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -458,8 +458,8 @@ const features: FeatureEntry[] = [
   {
     id: 'stop-primary',
     group: 'long-running',
-    title: 'One dispatcher for the Stop hooks',
-    summary: 'Plugin only: run five Stop hooks through one dispatcher that joins their answers, highest priority first.',
+    title: 'One reply from five end-of-turn checks',
+    summary: 'Plugin only: join the answers of five checks that run when Claude wants to stop into one.',
     switch: { kind: 'env', env: 'OMC_STOP_PRIMARY', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -476,8 +476,8 @@ const features: FeatureEntry[] = [
   {
     id: 'stop-gate-fallthrough',
     group: 'long-running',
-    title: 'Fall through finished modes at Stop',
-    summary: 'Let a finished autoresearch state pass the Stop while lower-priority modes can still block it.',
+    title: 'Let go of finished autoresearch runs',
+    summary: 'A finished autoresearch run no longer holds Claude, and OMC still checks for unfinished team work.',
     switch: { kind: 'env', env: 'OMC_STOP_GATE_INACTIVE_FALLTHROUGH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -494,8 +494,8 @@ const features: FeatureEntry[] = [
   {
     id: 'stop-gate-strict-critic',
     group: 'long-running',
-    title: 'Strict critic match at Stop',
-    summary: 'Count a Codex critic run as the review only when the command is a single plain call.',
+    title: 'Count only a plain Codex review',
+    summary: 'In ralph runs reviewed by Codex, count the review only if Claude ran it as one plain command.',
     switch: { kind: 'env', env: 'OMC_STOP_GATE_STRICT_CRITIC_MATCH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -512,8 +512,8 @@ const features: FeatureEntry[] = [
   {
     id: 'reward-guard',
     group: 'long-running',
-    title: 'Guard the human reward record',
-    summary: 'Refuses common writes to decisions.jsonl and reward apply by text match; a script gets past it. Plugin only.',
+    title: 'Protect your ratings of goals',
+    summary: 'Plugin only: refuse Claude\'s attempts to write your rating of a goal. A script can get past it.',
     switch: { kind: 'env', env: 'OMC_REWARD_GUARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -540,8 +540,8 @@ const features: FeatureEntry[] = [
   {
     id: 'loop-guard',
     group: 'long-running',
-    title: 'Repeated tool call guard',
-    summary: 'Plugin only: warn about, or stop, an agent that repeats the same tool call again and again.',
+    title: 'Notice repeated calls',
+    summary: 'Plugin only: add a note, or end the turn, when an agent makes the same tool call again and again.',
     switch: {
       kind: 'env',
       env: 'OMC_LOOP_GUARD',
@@ -578,8 +578,8 @@ const features: FeatureEntry[] = [
   {
     id: 'session-replay-cycles',
     group: 'sessions',
-    title: 'Agent cycles in the trace',
-    summary: 'Search the newest 200 agent starts for cycles that begin anywhere, not only at the first start.',
+    title: 'Find repeating agents in the trace',
+    summary: 'Look for agents that repeat in the same order anywhere in the last 200 starts, not only from the first one.',
     switch: { kind: 'env', env: 'OMC_REPLAY_CYCLE_RECENT_200', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -590,8 +590,8 @@ const features: FeatureEntry[] = [
   {
     id: 'graph-when',
     group: 'long-running',
-    title: 'Conditional graph nodes',
-    summary: 'Allow when conditions and skip routes on graph nodes; without it such graphs are refused.',
+    title: 'Skip graph steps by condition',
+    summary: 'Let a graph step carry a condition, and skip the step when the condition is false.',
     switch: { kind: 'env', env: 'OMC_GRAPH_WHEN', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -608,8 +608,8 @@ const features: FeatureEntry[] = [
   {
     id: 'graph-waits',
     group: 'long-running',
-    title: 'Waiting graph gates and questions',
-    summary: 'Graph nodes wait on a timer, GitHub or a person; human questions go to your notification channels.',
+    title: 'Graph steps that wait',
+    summary: 'Let a graph step wait for a time, a GitHub run, a pull request or your answer.',
     switch: { kind: 'env', env: 'OMC_GRAPH_WAITS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -637,7 +637,7 @@ const features: FeatureEntry[] = [
     id: 'graph-targets',
     group: 'long-running',
     title: 'Graph steps in containers',
-    summary: 'Run graph command steps in Docker, Podman or Kubernetes targets, from a clean git tree.',
+    summary: 'Run the command steps of a graph in Docker, Podman or Kubernetes, on your last commit.',
     switch: { kind: 'env', env: 'OMC_GRAPH_TARGETS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -662,8 +662,8 @@ const features: FeatureEntry[] = [
   {
     id: 'graph-gc',
     group: 'long-running',
-    title: 'Remove expired graph runs',
-    summary: 'Delete finished graph runs past the retention days; without the switch it only reports them.',
+    title: 'Delete old graph runs',
+    summary: 'Let omc graph gc delete finished runs older than 7 days. Without this it only reports them.',
     switch: { kind: 'env', env: 'OMC_GRAPH_GC', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -680,8 +680,8 @@ const features: FeatureEntry[] = [
   {
     id: 'graph-output-route',
     group: 'long-running',
-    title: 'Route from the first output line',
-    summary: 'Route a succeeded node whose first non-empty output line is ROUTE: or SCORE:, if the named edge exists.',
+    title: 'Choose the next step from the output',
+    summary: 'Let a graph step pick the next step with a first output line such as ROUTE: fix.',
     switch: { kind: 'env', env: 'OMC_GRAPH_OUTPUT_ROUTE', on: 'on', off: 'off' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -692,8 +692,8 @@ const features: FeatureEntry[] = [
   {
     id: 'graph-signal-cleanup',
     group: 'long-running',
-    title: 'Clean up graph runs on interrupt',
-    summary: 'Interrupting a graph run stops its command-node processes and removes their containers and pods.',
+    title: 'Stop graph steps on interrupt',
+    summary: 'When you interrupt a graph run, also stop the commands, containers and pods it started.',
     switch: { kind: 'env', env: 'OMC_GRAPH_SIGNAL_CLEANUP', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -704,8 +704,8 @@ const features: FeatureEntry[] = [
   {
     id: 'standing-consents',
     group: 'long-running',
-    title: 'Advance approvals without a prompt',
-    summary: 'Allows requests you granted in advance without a prompt; the log guard is name checks only. Plugin only.',
+    title: 'Approve exact requests in advance',
+    summary: 'Plugin only: allow a command, file or website that you approved earlier without asking again.',
     switch: { kind: 'env', env: 'OMC_STANDING_CONSENTS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -737,8 +737,8 @@ const features: FeatureEntry[] = [
   {
     id: 'escalation',
     group: 'long-running',
-    title: 'Escalations at session start',
-    summary: 'Show open escalations at session start, and send unacknowledged ones to the chat again.',
+    title: 'Repeat problems nobody confirmed',
+    summary: 'List open omc escalate problems at session start and send unconfirmed ones to your chat.',
     switch: { kind: 'env', env: 'OMC_ESCALATION', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -766,7 +766,7 @@ const features: FeatureEntry[] = [
     id: 'rules-injector',
     group: 'code',
     title: 'Skip rules Claude Code already loaded',
-    summary: 'Plugin only: do not inject a rule file again when Claude Code already loaded it natively.',
+    summary: 'Do not add a rule file to the conversation when Claude Code has already loaded it by itself.',
     switch: { kind: 'env', env: 'OMC_RULES_NATIVE_DEDUPE', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [
@@ -783,8 +783,8 @@ const features: FeatureEntry[] = [
   {
     id: 'event-watch',
     group: 'long-running',
-    title: 'Watch git, GitHub and tmux events',
-    summary: 'Notify on git changes, stale or keyword tmux panes, and GitHub, status page or websocket events you set.',
+    title: 'Watch git, GitHub and terminals',
+    summary: 'Run a watcher that reports commits, quiet terminals and, if you ask, GitHub changes to your chat.',
     switch: { kind: 'env', env: 'OMC_EVENT_WATCH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -816,8 +816,8 @@ const features: FeatureEntry[] = [
   {
     id: 'runtime-v2',
     group: 'teams',
-    title: 'Team runtime v2',
-    summary: 'Run teams on runtime v2. Turned off, every team start is refused; runtime v1 cannot start a team.',
+    title: 'Allow omc team to start (runtime v2)',
+    summary: 'On by default. This part of OMC starts and closes the workers of omc team; without it no team starts.',
     switch: { kind: 'env', env: 'OMC_RUNTIME_V2', on: '1', off: '0', offAlso: ['false', 'no', 'off'] },
     whenUnset: { state: 'on' },
     effects: [
@@ -834,8 +834,8 @@ const features: FeatureEntry[] = [
   {
     id: 'role-bash-guard',
     group: 'safety',
-    title: 'Bash guard for read-only roles',
-    summary: 'Logs shell writes of read-only roles; deny refuses most Bash writes. Not a sandbox. Plugin only.',
+    title: 'Guard for read-only helper agents',
+    summary: 'Log or refuse file changes by helper agents that should only read, such as the code reviewer.',
     switch: {
       kind: 'env',
       env: 'OMC_ROLE_BASH_GUARD',
@@ -877,8 +877,8 @@ const features: FeatureEntry[] = [
   {
     id: 'restricted-surface',
     group: 'safety',
-    title: 'Restricted surface for side runs',
-    summary: 'Cuts MCP in read-only Claude/Codex runs (Codex: also web, subagents); team workers only when guarded.',
+    title: 'Fewer tools in read-only runs',
+    summary: 'Read-only questions to Claude or Codex run without MCP servers; Codex also loses web search.',
     switch: { kind: 'env', env: 'OMC_RESTRICTED_SURFACE', on: '1', off: '0' },
     whenUnset: { state: 'depends', note: 'Off for omc ask --read-only; on only for guarded read-only team workers.' },
     effects: [
@@ -900,8 +900,8 @@ const features: FeatureEntry[] = [
   {
     id: 'wait',
     group: 'long-running',
-    title: 'Rate limit auto-resume',
-    summary: 'Resume rate-limited tmux sessions. The daemon does not survive a computer restart.',
+    title: 'Resume after a usage limit',
+    summary: 'A background program continues paused Claude sessions in tmux once your usage limit resets.',
     switch: { kind: 'command', adapter: 'wait' },
     whenUnset: { state: 'off' },
     effects: [
@@ -927,8 +927,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS',
     feature: 'ralph-loop',
-    title: 'Limit each ralph loop session',
-    summary: 'Caps the seconds of one ralph loop or board run session; a session over the cap is killed.',
+    title: 'Time limit for one session',
+    summary: 'End a session of omc ralph loop or omc board run that takes longer than this many seconds.',
     switch: {
       kind: 'manual',
       env: 'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS',
@@ -948,8 +948,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_LOOP_ACTION',
     feature: 'loop-guard',
-    title: 'Answer for a repeated call',
-    summary: 'What to do with a call that repeats the last one once the repeat count is reached.',
+    title: 'Ask or refuse at a repeated call',
+    summary: 'Ask you, or refuse, when Claude repeats a call that gave the same result three times.',
     switch: {
       kind: 'env',
       env: 'OMC_LOOP_ACTION',
@@ -981,8 +981,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_GRAPH_REPAIR_TORN_WAL',
     feature: 'graph-gc',
-    title: 'Repair torn run logs',
-    summary: 'Repair a run whose write-ahead log was cut short, so the cleanup can read it.',
+    title: 'Repair cut-off run logs',
+    summary: 'Let omc graph gc repair a run whose log ends in the middle of a line.',
     switch: { kind: 'env', env: 'OMC_GRAPH_REPAIR_TORN_WAL', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -995,8 +995,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_ROOM_EVENTS',
     feature: 'reply-enabled',
-    title: 'Chat rooms',
-    summary: 'With chat routes on, record chat rooms; the channels tool group lets the agent read and post in them.',
+    title: 'Record chat rooms',
+    summary: 'Record the messages of the chat rooms you list instead of typing them into a session.',
     switch: { kind: 'env', env: 'OMC_ROOM_EVENTS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1022,7 +1022,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_RULES_FOLLOW_SYMLINKS',
     feature: 'rules-injector',
     title: 'Follow symlinks in rule folders',
-    summary: 'Load symlinked rule files whose target stays inside the project or your user rules folder.',
+    summary: 'Also load rule files that are symbolic links, if they stay in the project or your rules folder.',
     switch: { kind: 'env', env: 'OMC_RULES_FOLLOW_SYMLINKS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],

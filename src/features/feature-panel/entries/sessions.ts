@@ -9,8 +9,8 @@ const features: FeatureEntry[] = [
   {
     id: 'native-first',
     group: 'sessions',
-    title: 'Prefer native commands',
-    summary: 'Adds one reminder to a top-level session to use the native commands for plain requests.',
+    title: 'Prefer Claude Code\'s own commands',
+    summary: 'Remind Claude to use /init, /code-review or /security-review for plain requests.',
     switch: { kind: 'env', env: 'OMC_NATIVE_FIRST', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -21,8 +21,8 @@ const features: FeatureEntry[] = [
   {
     id: 'auto-checkpoint',
     group: 'sessions',
-    title: 'Automatic checkpoints',
-    summary: 'Save restore points of the working tree during each turn.',
+    title: 'Automatic restore points',
+    summary: 'Once per turn, before Claude first changes files, save a state you can go back to.',
     switch: { kind: 'env', env: 'OMC_AUTO_CHECKPOINT', on: '1', off: '0' },
     whenUnset: {
       state: 'depends',
@@ -53,8 +53,8 @@ const features: FeatureEntry[] = [
   {
     id: 'recover',
     group: 'sessions',
-    title: 'Interrupted session recovery',
-    summary: 'Plugin only: record sessions so omc recover can resume the interrupted ones; resumed ones cost tokens.',
+    title: 'Reopen long runs after a restart',
+    summary: 'Plugin only: remember long OMC runs so that omc recover can resume them; resumed ones cost tokens.',
     switch: { kind: 'env', env: 'OMC_RECOVER', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -81,8 +81,8 @@ const features: FeatureEntry[] = [
   {
     id: 'session-archive',
     group: 'sessions',
-    title: 'Archive session transcripts',
-    summary: 'Copy session transcripts to the OMC archive before the host cleans them up.',
+    title: 'Keep copies of old sessions',
+    summary: 'Copy session transcripts to the OMC archive about a week before Claude Code deletes them.',
     switch: { kind: 'env', env: 'OMC_SESSION_ARCHIVE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -99,8 +99,8 @@ const features: FeatureEntry[] = [
   {
     id: 'session-resources',
     group: 'sessions',
-    title: 'Session transcripts as resources',
-    summary: 'Expose the recent session transcripts of this project as MCP resources.',
+    title: 'Attach an earlier session with @',
+    summary: 'List the recent sessions of this project after @, so that you can attach one to a message.',
     switch: { kind: 'env', env: 'OMC_SESSION_RESOURCES', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -111,8 +111,8 @@ const features: FeatureEntry[] = [
   {
     id: 'event-ledger',
     group: 'sessions',
-    title: 'Notification event ledger',
-    summary: 'Record each delivered notification, so a retry does not send it a second time.',
+    title: 'Log of sent notifications',
+    summary: 'Keep a local list of delivered notices, without their text. Read it with omc ledger query.',
     switch: { kind: 'env', env: 'OMC_EVENT_LEDGER', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -129,8 +129,8 @@ const features: FeatureEntry[] = [
   {
     id: 'crash-log',
     group: 'sessions',
-    title: 'Crash journal',
-    summary: 'Record hook, MCP and CLI failures in a local journal that omc crash reads.',
+    title: 'Log of OMC failures',
+    summary: 'Write down when OMC\'s own scripts, tool server or commands crash, so that you can see why.',
     switch: { kind: 'env', env: 'OMC_CRASH_LOG', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -157,8 +157,8 @@ const features: FeatureEntry[] = [
   {
     id: 'tool-error-trace',
     group: 'sessions',
-    title: 'Tool error class in the trace',
-    summary: 'Record the class of each failed tool call in the session trace.',
+    title: 'Kind of error in the trace',
+    summary: 'Add the kind of error, such as timeout or missing file, and a short extract to the session timeline.',
     switch: { kind: 'env', env: 'OMC_TOOL_ERROR_TRACE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -175,8 +175,8 @@ const features: FeatureEntry[] = [
   {
     id: 'hook-timing',
     group: 'sessions',
-    title: 'Hook timing log',
-    summary: 'Log how long each hook process runs, to find the slow hooks.',
+    title: 'How long OMC scripts take',
+    summary: 'Write down the running time of each OMC script, to find the one that slows Claude down.',
     switch: { kind: 'env', env: 'OMC_HOOK_TIMING', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -193,8 +193,8 @@ const features: FeatureEntry[] = [
   {
     id: 'obs-remote',
     group: 'sessions',
-    title: 'Forward observations to a relay',
-    summary: 'Send captured session observations to a relay URL, with the secret read from a variable.',
+    title: 'Send observations to your server',
+    summary: 'Send a copy of each recorded tool call to a web address that you set.',
     switch: { kind: 'env', env: 'OMC_OBS_REMOTE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -225,8 +225,8 @@ const features: FeatureEntry[] = [
   {
     id: 'onboarding',
     group: 'sessions',
-    title: 'Setup checklist at session start',
-    summary: 'Show the open setup items at session start until every item is marked.',
+    title: 'Guided tour of OMC',
+    summary: 'At session start, give Claude a list of ten OMC features to try with you, until all are done.',
     switch: { kind: 'env', env: 'OMC_ONBOARDING', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -243,8 +243,8 @@ const features: FeatureEntry[] = [
   {
     id: 'hook-integrity',
     group: 'safety',
-    title: 'Hook integrity check',
-    summary: 'Warn about, or refuse, a hook file that differs from its saved baseline.',
+    title: 'Check OMC\'s hook files for changes',
+    summary: 'Compare OMC\'s hook files with saved fingerprints, and warn about or block a changed one.',
     switch: {
       kind: 'env',
       env: 'OMC_HOOK_INTEGRITY',
@@ -286,8 +286,8 @@ const features: FeatureEntry[] = [
   {
     id: 'sdk-ast-tools',
     group: 'sessions',
-    title: 'Pre-approve AST tools in SDK sessions',
-    summary: 'Pre-approve ast-grep tools in createOmcSession; off only stops pre-approval. Claude Code does not read it.',
+    title: 'Pre-approve ast-grep in SDK sessions',
+    summary: 'Let SDK sessions search and replace code by its structure without asking. Claude Code ignores this switch.',
     switch: { kind: 'config', file: 'omc-jsonc', path: 'features.astTools', on: true, off: false },
     whenUnset: { state: 'on' },
     effects: [],
@@ -299,7 +299,7 @@ const features: FeatureEntry[] = [
     id: 'sdk-project-context',
     group: 'sessions',
     title: 'Project files in SDK sessions',
-    summary: 'Add project context files to the system prompt of SDK sessions (createOmcSession) only.',
+    summary: 'Add AGENTS.md and CLAUDE.md to the instructions of SDK sessions. Claude Code ignores this switch.',
     switch: { kind: 'config', file: 'omc-jsonc', path: 'features.autoContextInjection', on: true, off: false },
     whenUnset: { state: 'on' },
     effects: [

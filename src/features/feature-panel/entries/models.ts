@@ -59,8 +59,8 @@ const features: FeatureEntry[] = [
   {
     id: 'advisor',
     group: 'models',
-    title: 'Advisor model check',
-    summary: 'Ask a second model to review the work at set intervals or after a number of tool calls.',
+    title: 'Review by a second Claude',
+    summary: 'About every 20 minutes, a second, paid Claude reads the new part of the session and warns of mistakes.',
     switch: flag('OMC_ADVISOR'),
     whenUnset: OFF,
     effects: [
@@ -77,8 +77,8 @@ const features: FeatureEntry[] = [
   {
     id: 'copilot-cli',
     group: 'models',
-    title: 'GitHub Copilot provider',
-    summary: 'Lets omc ask send questions to GitHub Copilot through its command-line tool.',
+    title: 'Ask GitHub Copilot',
+    summary: 'Send a question to GitHub Copilot with omc ask copilot. Each one uses a premium request of your plan.',
     switch: flag('OMC_COPILOT_CLI'),
     whenUnset: OFF,
     effects: [
@@ -95,8 +95,8 @@ const features: FeatureEntry[] = [
   {
     id: 'copilot-gateway',
     group: 'models',
-    title: 'GitHub Copilot gateway',
-    summary: 'Serves GitHub Copilot models to provider sessions. In a plain shell, set OMC_COPILOT_GATEWAY=1 per command.',
+    title: 'GitHub Copilot models for workers',
+    summary: 'Run provider workers on the models of your GitHub Copilot subscription.',
     switch: flag('OMC_COPILOT_GATEWAY'),
     whenUnset: OFF,
     effects: [
@@ -118,8 +118,8 @@ const features: FeatureEntry[] = [
   {
     id: 'codex-discovery',
     group: 'models',
-    title: 'Codex model discovery',
-    summary: 'Asks Codex for its model list during provider checks and omc config --validate.',
+    title: 'Check the Codex model name',
+    summary: 'When you run an OMC check, compare your Codex model with the list from the Codex program.',
     switch: flag('OMC_CODEX_DISCOVERY'),
     whenUnset: OFF,
     effects: [runs('on', 'Provider checks and omc config --validate start codex app-server, read its model list and stop it.')],
@@ -130,8 +130,8 @@ const features: FeatureEntry[] = [
   {
     id: 'kiro',
     group: 'models',
-    title: 'Kiro provider models',
-    summary: 'Allows Kiro models in provider profiles; session content then goes to Kiro as the Kiro CLI.',
+    title: 'Kiro models in provider profiles',
+    summary: 'Let provider sessions and workers use Kiro models. Your conversation then goes to Kiro.',
     switch: flag('OMC_KIRO'),
     whenUnset: OFF,
     effects: [
@@ -145,8 +145,8 @@ const features: FeatureEntry[] = [
   {
     id: 'model-overlay',
     group: 'models',
-    title: 'Model overlay (deprecated)',
-    summary: 'Model-specific instructions at session start and for subagents. Deprecated.',
+    title: 'Extra rules for Claude (deprecated)',
+    summary: 'Give Claude and its agents a few extra working rules at the start. To be removed in the next major version.',
     switch: flag('OMC_MODEL_OVERLAY'),
     whenUnset: OFF,
     effects: [less('on', 'A model-specific block of up to 1000 characters is added to the session start context and to the start context of subagents, so Claude reads text that is not there otherwise.')],
@@ -157,8 +157,8 @@ const features: FeatureEntry[] = [
   {
     id: 'infer',
     group: 'models',
-    title: 'Local inference command',
-    summary: 'Turns on the omc infer command for model, image, speech, embedding, video and music calls.',
+    title: 'Single AI calls from the terminal',
+    summary: 'Add omc infer: ask a model or make images, speech, video or music with one command. Calls can cost money.',
     switch: flag('OMC_INFER'),
     whenUnset: OFF,
     effects: [
@@ -174,8 +174,8 @@ const features: FeatureEntry[] = [
   {
     id: 'interop-tools-enabled',
     group: 'models',
-    title: 'Interop tools (Agent SDK only)',
-    summary: 'Adds the OMX interop tools to the Agent SDK server only; plugin sessions do not get them.',
+    title: 'OMX tools for Agent SDK programs',
+    summary: 'Give programs built on the Agent SDK tools to work with OMX. Not used by the plugin.',
     switch: flag('OMC_INTEROP_TOOLS_ENABLED'),
     whenUnset: OFF,
     effects: [writes('on', 'Tasks and messages sent through the bridge are saved as shared files in the interop folder.')],
@@ -186,8 +186,8 @@ const features: FeatureEntry[] = [
   {
     id: 'interop-direct',
     group: 'models',
-    title: 'Direct writes to OMX (SDK only)',
-    summary: 'Lets Agent SDK interop tools write to OMX mailboxes; plugin sessions have no such tools.',
+    title: 'Direct messages to OMX workers',
+    summary: 'Let Agent SDK programs write into the mailboxes of an OMX team. Not used by the plugin.',
     switch: {
       kind: 'manual',
       howTo:
@@ -202,8 +202,8 @@ const features: FeatureEntry[] = [
   {
     id: JEV_FEATURE,
     group: 'models',
-    title: 'Jev judgment API',
-    summary: 'Sends parts of your session to the Jev API for a second judgment on a few decisions.',
+    title: 'Judgments from the Jev service',
+    summary: 'Sends parts of your session to Jev, an outside service, for a second judgment on a few decisions.',
     switch: {
       kind: 'manual',
       env: 'OMC_JEV',
@@ -227,8 +227,8 @@ const features: FeatureEntry[] = [
   {
     id: 'jev-onnx',
     group: 'models',
-    title: 'Local Jev decision server',
-    summary: 'Runs a local server that answers Jev decisions on this machine.',
+    title: 'Answer Jev questions on this computer',
+    summary: 'Runs a small server here that answers Jev\'s questions with a downloaded model.',
     switch: flag('OMC_JEV_ONNX'),
     whenUnset: OFF,
     effects: [runs('on', 'omc jev-onnx serve listens on a loopback address and keeps the ONNX models loaded until it is stopped.')],
@@ -244,8 +244,8 @@ const features: FeatureEntry[] = [
   {
     id: 'provider-agent-roles',
     group: 'models',
-    title: 'Agent roles on provider accounts',
-    summary: 'Records the account role of each subagent when the account pool uses roles.',
+    title: 'Separate accounts for helper agents',
+    summary: 'Send requests of chosen helper agents, for example executor, to an account kept for them.',
     switch: {
       kind: 'manual',
       howTo:
@@ -261,8 +261,8 @@ const features: FeatureEntry[] = [
   {
     id: 'provider-outage-fallback',
     group: 'models',
-    title: 'Fallback profile on provider outage',
-    summary: 'On provider outage or exhausted account pool, requests without thinking blocks go to the fallback profile.',
+    title: 'Second provider when the first fails',
+    summary: 'Send requests to another provider profile when all accounts are used up or the provider is down.',
     switch: {
       kind: 'manual',
       howTo:
@@ -284,8 +284,8 @@ const features: FeatureEntry[] = [
   {
     id: 'provider-import',
     group: 'models',
-    title: 'Import a provider',
-    summary: 'Adds a provider from a link. In a plain shell, set OMC_PROVIDER_IMPORT=1 on the import command.',
+    title: 'Add a provider from a link or file',
+    summary: 'Turn on the command that writes a provider profile from a link or a JSON file.',
     switch: flag('OMC_PROVIDER_IMPORT'),
     whenUnset: OFF,
     effects: [writes('on', 'The import writes the new provider profile into the provider settings.')],
@@ -296,8 +296,8 @@ const features: FeatureEntry[] = [
   {
     id: 'provider-model-catalog',
     group: 'models',
-    title: 'Provider model catalog',
-    summary: 'Uses the provider model catalog to choose the context window of provider sessions.',
+    title: 'Size limits of provider models',
+    summary: 'Look up how much text a provider\'s models can hold, so long sessions are shortened in time.',
     switch: flag('OMC_PROVIDER_MODEL_CATALOG'),
     whenUnset: OFF,
     effects: [less('on', 'A session compacts at the smallest context window of its models, which can be below the profile default.')],
@@ -309,8 +309,8 @@ const features: FeatureEntry[] = [
   {
     id: 'provider-translated-main',
     group: 'models',
-    title: 'Translated main session',
-    summary: 'Allows the main session to run a model whose wire format is not Anthropic.',
+    title: 'Main session on translated models',
+    summary: 'Let your own session, not only workers, use a model that does not speak the Anthropic format.',
     switch: flag('OMC_PROVIDER_TRANSLATED_MAIN'),
     whenUnset: OFF,
     effects: [removes('on', 'The main session may run a model with a wire format other than Anthropic, which the launcher refuses by default.')],
@@ -322,8 +322,8 @@ const features: FeatureEntry[] = [
   {
     id: 'provider-advisor-input',
     group: 'models',
-    title: 'Provider advisor input',
-    summary: 'Lets the provider advisor read named files, the task diff and untracked files, within size caps.',
+    title: 'Show code to the workers\' advisor',
+    summary: 'When a provider worker asks Claude for advice, also send its changes and the files it names.',
     switch: flag('OMC_PROVIDER_ADVISOR_INPUT'),
     whenUnset: OFF,
     effects: [
@@ -338,8 +338,8 @@ const features: FeatureEntry[] = [
   {
     id: 'provider-rescue',
     group: 'models',
-    title: 'Provider rescue on repeated failures',
-    summary: 'Active: denies looping checks until advice, a pass or 3 denials; past advisor limit, for good unless released.',
+    title: 'Advice for workers that are stuck',
+    summary: 'Make a provider worker ask Claude for advice when the same check keeps failing.',
     switch: {
       kind: 'env',
       env: 'OMC_PROVIDER_RESCUE',
@@ -364,8 +364,8 @@ const features: FeatureEntry[] = [
   {
     id: 'provider-proxy',
     group: 'models',
-    title: 'Provider proxy server',
-    summary: 'Runs a local proxy that forwards provider requests and limits how many run at once.',
+    title: 'Local proxy for provider requests',
+    summary: 'Pass provider requests through a small local server that queues, retries and translates them.',
     switch: {
       kind: 'manual',
       howTo: 'Start it with node scripts/provider/provider-proxy.mjs start; only the account and Copilot launchers start it for you.',
@@ -382,8 +382,8 @@ const features: FeatureEntry[] = [
   {
     id: 'provider-workers',
     group: 'models',
-    title: 'Provider workers and sessions',
-    summary: 'Runs provider-launch sessions and provider-team workers on a configured provider account.',
+    title: 'Sessions and workers on a provider',
+    summary: 'Start sessions and team workers on a model provider you set up in a provider profile.',
     switch: {
       kind: 'manual',
       howTo: 'Set up a provider profile, then run scripts/provider/provider-launch.cjs or provider-team.cjs, not plain omc team.',
@@ -400,8 +400,8 @@ const features: FeatureEntry[] = [
   {
     id: 'external-models',
     group: 'models',
-    title: 'External model providers',
-    summary: 'Chooses the default model of Codex, Gemini, Antigravity, Grok, Cursor and opencode workers in omc.jsonc.',
+    title: 'Default models of outside workers',
+    summary: 'Choose the default model for Codex, Gemini, Grok, Cursor and similar workers in an OMC team.',
     switch: {
       kind: 'manual',
       howTo: 'Set externalModels.defaults in omc.jsonc, or the OMC_EXTERNAL_MODELS_DEFAULT_<PROVIDER>_MODEL variables.',
@@ -418,8 +418,8 @@ const features: FeatureEntry[] = [
   {
     id: 'agent-models',
     group: 'models',
-    title: 'Model per agent',
-    summary: 'Chooses a model for each named agent, such as the planner or the executor, in the config file.',
+    title: 'Model for each agent',
+    summary: 'Choose which Claude model each helper agent uses, such as the planner or the executor.',
     switch: {
       kind: 'manual',
       howTo: 'Set agents.<name>.model in omc.jsonc. The panel shows the value; it does not write it.',
@@ -433,8 +433,8 @@ const features: FeatureEntry[] = [
   {
     id: 'company-context',
     group: 'models',
-    title: 'Company context tool',
-    summary: 'Sends a task summary to a company MCP tool, which adds context to the skills that call it.',
+    title: 'Ask your company\'s knowledge tool',
+    summary: 'Let four planning and long-run skills send a task summary to a tool of your company and use its answer.',
     switch: {
       kind: 'manual',
       howTo: 'Set companyContext.tool and companyContext.onError in omc.jsonc.',
@@ -455,8 +455,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_ADVISOR_STOP',
     feature: 'advisor',
-    title: 'Show advisor blocker at next Stop',
-    summary: 'With note, an advisor blocker is shown in the next allowed Stop and holds nothing.',
+    title: 'Show serious problems, hold nothing',
+    summary: 'A serious problem found by a review is shown when Claude stops, and Claude is not held back.',
     switch: { kind: 'env', env: 'OMC_ADVISOR_STOP', on: 'note', off: 'block' },
     whenUnset: { state: 'off' },
     effects: [
@@ -472,7 +472,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_PROVIDER_DENIAL_NOTICE',
     feature: 'provider-workers',
     title: 'Name refused tools in provider results',
-    summary: 'Names the tools a provider worker was refused in its result warnings and task header.',
+    summary: 'Show in a provider job\'s result which tools the worker may have been refused.',
     switch: { kind: 'env', env: 'OMC_PROVIDER_DENIAL_NOTICE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -486,8 +486,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_ADVISOR_SESSION_MAX_USD',
     feature: 'advisor',
-    title: 'Spending cap for advisor reviews',
-    summary: 'Caps what the advisor may spend in one session, in USD.',
+    title: 'Spending limit for the reviews',
+    summary: 'Start no review that could take a session\'s review costs over the US dollar amount you set.',
     switch: {
       kind: 'manual',
       env: 'OMC_ADVISOR_SESSION_MAX_USD',
@@ -504,7 +504,7 @@ const settings: SettingEntry[] = [
   },
   val('OMC_ADVISOR_CLAUDE_BIN', 'advisor'),
 
-  // GitHub Copilot gateway (feature copilot-gateway).
+  // GitHub Copilot models for workers (feature copilot-gateway).
   val('OMC_COPILOT_PYTHON', 'copilot-gateway'),
 
   // Codex discovery and the external model defaults.
@@ -516,8 +516,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_OFFLOAD_PROFILE',
     feature: 'tools-offload',
-    title: 'Profile for offload tasks',
-    summary: 'Names the providers.jsonc profile that offload tasks use; unset, the provider tools choose it.',
+    title: 'Provider profile for these jobs',
+    summary: 'Name the provider profile whose cheaper model does the reading jobs.',
     switch: {
       kind: 'manual',
       env: 'OMC_OFFLOAD_PROFILE',
@@ -581,7 +581,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_JEV_PLAN_MODE',
     feature: JEV_FEATURE,
     title: 'Jev in plan mode',
-    summary: 'Limits Jev in plan mode; unset, opted-in points run as usual and active ones still decide.',
+    summary: 'Limits Jev while Claude Code is in plan mode. Unset, Jev works there as everywhere else.',
     switch: {
       kind: 'env',
       env: 'OMC_JEV_PLAN_MODE',
@@ -595,22 +595,22 @@ const settings: SettingEntry[] = [
     whenUnset: { state: 'depends', note: 'Unset, plan mode changes nothing; points follow OMC_JEV.' },
     effects: [sends('on', 'In plan mode the opted-in points still send their state to Jev, in shadow.', 'shadow')],
   },
-  opt('OMC_JEV_LOG_CONTEXT', JEV_FEATURE, 'Add call ids to Jev logs', 'Adds the ids of each hook call to the Jev log lines.'),
-  opt('OMC_JEV_STATE_OMIT_IDS', JEV_FEATURE, 'Leave session ids out of Jev state', 'Leaves the session id and the working directory out of the state sent to Jev.', [
+  opt('OMC_JEV_LOG_CONTEXT', JEV_FEATURE, 'Add call ids to Jev logs', 'Adds the ids of the session, tool call and request to each Jev log line.'),
+  opt('OMC_JEV_STATE_OMIT_IDS', JEV_FEATURE, 'Send less session data to Jev', 'Drops the session id from the loop question and the folder from the code-simplifying one.', [
     less('on', 'The session id and the working directory are left out of the loop and simplifier states that Jev reads.'),
   ]),
-  opt('OMC_JEV_ROW_TELEMETRY', JEV_FEATURE, 'Add telemetry to Jev log rows', 'Adds size, model and usage fields to each Jev log row.'),
-  opt('OMC_JEV_BREAKER', JEV_FEATURE, 'Shared Jev circuit breaker', 'Shares a breaker between all processes, so failing calls stop for every hook.', [
+  opt('OMC_JEV_ROW_TELEMETRY', JEV_FEATURE, 'Add sizes and tokens to Jev logs', 'Adds text sizes and token counts to each Jev log line.'),
+  opt('OMC_JEV_BREAKER', JEV_FEATURE, 'Pause Jev everywhere when it fails', 'When Jev fails, all sessions on this computer stop asking it for a while and use OMC\'s rules.', [
     writes('on', 'Writes the shared breaker state into the Jev state directory.'),
   ]),
-  opt('OMC_JEV_BREAKER_TIMEOUT_LOW', JEV_FEATURE, 'Separate breaker for missing replies', 'Needs OMC_JEV_BREAKER=1. Missing low-priority replies then hold back only low-priority points.', [
+  opt('OMC_JEV_BREAKER_TIMEOUT_LOW', JEV_FEATURE, 'Pause only the minor Jev questions', 'Needs OMC_JEV_BREAKER=1. Missing replies to minor questions no longer pause the important ones.', [
     writes('on', 'With OMC_JEV_BREAKER=1, each opening of the breaker is logged as a file under the breaker directory.'),
   ]),
-  opt('OMC_JEV_DIAG', JEV_FEATURE, 'Jev diagnostic rows', 'Writes one diagnostic row per Jev call for troubleshooting.', [
+  opt('OMC_JEV_DIAG', JEV_FEATURE, 'Log each Jev request separately', 'Writes one line per Jev request to a separate file: sent, held back or failed.', [
     writes('on', 'Writes a diagnostic row for each Jev call to diag.jsonl in the Jev log directory.'),
   ]),
-  opt('OMC_JEV_SESSION_STRICT', JEV_FEATURE, 'Strict Jev session reading', 'Strict OMC_JEV reading: off in any case switches off, last entry of a name wins, unknown suffixes ignored.'),
-  opt('OMC_JEV_MASK_PROSE', JEV_FEATURE, 'Mask secrets written in prose', 'Hides passwords and secrets written in plain sentences before the state goes to Jev.', [
+  opt('OMC_JEV_SESSION_STRICT', JEV_FEATURE, 'Read the OMC_JEV list strictly', 'Strict OMC_JEV reading: off in any case switches off, last entry of a name wins, unknown suffixes ignored.'),
+  opt('OMC_JEV_MASK_PROSE', JEV_FEATURE, 'Mask secrets written in prose', 'Hides passwords, tokens and PINs with a digit in them, written in plain sentences, before Jev gets text.', [
     removes('off', 'Off, a password or PIN written in prose reaches Jev unmasked.'),
   ]),
   opt('OMC_JEV_APPLIED_LOG', JEV_FEATURE, 'Log what Jev changed', 'Records each decision that an active Jev answer changed.', [
@@ -620,8 +620,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_JEV_CHECKPOINT',
     feature: JEV_FEATURE,
-    title: 'Larger current-work restore',
-    summary: 'Save the last request, action and files at compaction and restore them; limit grows from 1200 to 2000.',
+    title: 'Remind Claude of its current work',
+    summary: 'Saves the last request, action and files when a conversation is shortened, and restores them after.',
     switch: { kind: 'env', env: 'OMC_JEV_CHECKPOINT', on: 'active', off: 'off' },
     whenUnset: OFF,
     effects: [less('off', 'Without active, no current-work block is saved, and the restore stays at 1200 characters.'), writes('on', 'Writes the last user message, last tool call and recent file paths, masked, into the compaction checkpoint.')],
@@ -629,8 +629,8 @@ const settings: SettingEntry[] = [
   opt('OMC_JEV_LEARNER_HINT', JEV_FEATURE, 'Hint to save what was learned', 'Needs learner-extraction:active in OMC_JEV; suggests saving a lesson if Jev scores it 0.8+, once per session.', [
     writes('on', 'With learner-extraction active, the hint is recorded as a marker in the session state, so it shows once per session.'),
   ]),
-  opt('OMC_JEV_LOOP_RELEASE_ONLY', JEV_FEATURE, 'Release one Stop only', 'Lets a Jev "task complete" answer end only the stop it was asked about.'),
-  opt('OMC_JEV_STOP_PROGRESS', JEV_FEATURE, 'Ultragoal stop progress rule', 'Releases an ultragoal Stop at the 7th one without progress (not in provider workers) or on a declared blocker.', [
+  opt('OMC_JEV_LOOP_RELEASE_ONLY', JEV_FEATURE, 'Jev allows one stop, not the end', 'Jev\'s "task complete" lets Claude stop once and does not end the Ralph or autopilot mode.'),
+  opt('OMC_JEV_STOP_PROGRESS', JEV_FEATURE, 'Let a stuck ultragoal stop', 'Releases an ultragoal Stop at the 7th one without progress (not in provider workers) or on a declared blocker.', [
     removes('on', 'The ultragoal Stop is released on a BLOCKED declaration, on a human-blocked classification, and after blocks without progress.'),
     blocks('on', 'With OMC_ULTRAGOAL_ASK_GUARD=1, the guard refuses questions to you from the main session during an ultragoal run unless a recorded blocker allows one.'),
   ]),
@@ -638,7 +638,7 @@ const settings: SettingEntry[] = [
     removes('on', 'With OMC_JEV_STOP_PROGRESS, an ultragoal Stop while the session waits on background work is released and not counted as a block.'),
   ]),
   opt('OMC_JEV_STOP_CONTEXT_OUTPUT', JEV_FEATURE, 'Ultragoal stop text as context', 'Puts the ultragoal stop text into additional context instead of the reason field.'),
-  opt('OMC_JEV_STOP_FAILURE', JEV_FEATURE, 'Record API errors that end a turn', 'Records API errors that end a turn (StopFailure), with the start of details and end of the last reply.', [
+  opt('OMC_JEV_STOP_FAILURE', JEV_FEATURE, 'Record API errors that end a turn', 'Records the API error that ended Claude\'s turn, with the end of the last reply.', [
     writes('on', 'Writes error.json with the error, details and end of the last reply (300 characters each), and a row in errors.jsonl.'),
   ]),
   {
@@ -656,22 +656,22 @@ const settings: SettingEntry[] = [
     writes('on', 'Keeps the delivery state under .omc in the Claude config directory, not in the project.'),
   ]),
   opt('OMC_JEV_GUARD_EFFORT', JEV_FEATURE, 'Delivery guard: effort check', 'Checks that the effort set for a call matches what Jev chose.'),
-  opt('OMC_JEV_GUARD_TIMEOUTS_ALARM', JEV_FEATURE, 'Delivery guard: timeout alarm', 'Alarm on frequent Jev timeouts; needs OMC_JEV_GUARD, OMC_JEV_BREAKER and OMC_JEV_BREAKER_TIMEOUT_LOW.'),
-  opt('OMC_JEV_GUARD_BLIND_ALARM', JEV_FEATURE, 'Delivery guard: blind alarm', 'Raises an alarm when the guard cannot see the agents it checks.'),
+  opt('OMC_JEV_GUARD_TIMEOUTS_ALARM', JEV_FEATURE, 'Delivery guard: slow Jev alarm', 'Alarm on frequent Jev timeouts; needs OMC_JEV_GUARD, OMC_JEV_BREAKER and OMC_JEV_BREAKER_TIMEOUT_LOW.'),
+  opt('OMC_JEV_GUARD_BLIND_ALARM', JEV_FEATURE, 'Delivery guard: no agents found', 'Raises an alarm when the guard cannot see the agents it checks.'),
   opt('OMC_JEV_GUARD_USE_MARKER', JEV_FEATURE, 'Delivery guard: skip use markers', 'Skips use-marker calls in the guard; needs the marker, applied log and log context switches on.', [
     writes('on', 'With OMC_JEV_APPLIED_LOG=1, each applied use marker is logged to applied.jsonl.'),
   ]),
   opt('OMC_JEV_MAX_EFFORT_ALWAYS', JEV_FEATURE, 'Cap explicit effort on agent calls', 'Lowers an explicit agent-call effort to OMC_JEV_MAX_EFFORT; no change while that cap is max (default).'),
-  opt('OMC_JEV_DENIAL_COUNTER', JEV_FEATURE, 'Count repeated guard denials', 'Counts the repeated denials of each guard, so the same refusal escalates.', [
+  opt('OMC_JEV_DENIAL_COUNTER', JEV_FEATURE, 'Count repeated refusals', 'Counts the repeated denials of each guard, so the same refusal escalates.', [
     writes('on', 'Keeps denial counts in the session state folder and logs fired actions to denials.jsonl in the Jev log directory.'),
   ]),
-  opt('OMC_JEV_DENIAL_RELEASE', JEV_FEATURE, 'Release a repeated /goal denial', 'With OMC_JEV_DENIAL_COUNTER on, the ultragoal /goal refusal passes from the 20th denial in the main session.', [
+  opt('OMC_JEV_DENIAL_RELEASE', JEV_FEATURE, 'Give way after 20 /goal refusals', 'Needs OMC_JEV_DENIAL_COUNTER. From the 20th refusal over a different /goal, the main session\'s tools pass.', [
     removes('on', 'From the session ceiling (default 20 denials), the ultragoal /goal refusal stays released for the rest of the session.'),
   ]),
   opt('OMC_JEV_DENIAL_TEXTS', JEV_FEATURE, 'Ending text for a refused call', 'Adds a BLOCKED way out to /goal and agent-type refusals; the /goal one drops the activate step.', [
     less('on', 'The agent-type refusal adds a BLOCKED instruction after choose another agent type; the /goal refusal ends with it instead of the activate and bypass steps.'),
   ]),
-  opt('OMC_JEV_POOL', JEV_FEATURE, 'Session pool', 'Counts running agents and sessions in a shared pool; with no limit set (default 0), nothing is refused.', [
+  opt('OMC_JEV_POOL', JEV_FEATURE, 'Limit on agents running at once', 'Counts running agents. Refuses new ones only above the limit you set; without a limit it just logs.', [
     blocks('on', 'With OMC_JEV_POOL_MAX_AGENTS set, a new agent call over that limit is refused; the session limit is enforced only by the session launcher.'),
     writes('on', 'Writes its reservations and pool.jsonl, with a row per agent call, into the Jev log directory.'),
   ]),
@@ -684,8 +684,8 @@ const settings: SettingEntry[] = [
   opt('OMC_JEV_MODEL_ROUTING_NAMED_MODELS', JEV_FEATURE, 'Routing asks for named models', 'Asks Jev about calls naming a model besides haiku, sonnet, opus; in active mode Jev\'s answer replaces it.', [
     sends('on', 'Calls whose model, from the call or the agent definition, is not haiku, sonnet or opus are sent to Jev.'),
   ]),
-  opt('OMC_JEV_MODEL_ROUTING_HINTS', JEV_FEATURE, 'Routing hints', 'Adds routing hints to the questions Jev is asked for model routing.'),
-  opt('OMC_JEV_MODEL_ROUTING_DATA_NOTE', JEV_FEATURE, 'Routing data note', 'Adds a note to the effort question about the data it is judged on.'),
+  opt('OMC_JEV_MODEL_ROUTING_HINTS', JEV_FEATURE, 'Routing hints for long simple work', 'Tells Jev how to rate long mechanical tasks when it picks a model and effort.'),
+  opt('OMC_JEV_MODEL_ROUTING_DATA_NOTE', JEV_FEATURE, 'Ignore orders inside the task text', 'Tells Jev that phrases such as "use opus" inside a task are not orders when it rates effort.'),
   opt('OMC_JEV_MODEL_ROUTING_FABLE', JEV_FEATURE, 'Allow the fable model', 'Lets Jev choose the fable model for agent calls.', [
     costs('on', 'Jev may choose fable, which the bundled price table lists above Opus: 8 to 10 USD input and 40 to 50 USD output per million tokens, against 4 and 20 for Opus 5-6.'),
   ]),
@@ -697,16 +697,16 @@ const settings: SettingEntry[] = [
   opt('OMC_JEV_POINTER_EXPAND', JEV_FEATURE, 'Send referenced Markdown to Jev', 'With model-routing on, sends Jev the head of a .md file named in a short agent prompt, from folders you allow.', [
     sends('on', 'The head (up to 8000 characters) of a .md file that a prompt under 600 characters names by absolute path is sent to Jev, only from folders in OMC_JEV_POINTER_EXPAND_DIRS (none by default) or the working folder with OMC_JEV_POINTER_EXPAND_CWD=1.'),
   ]),
-  opt('OMC_JEV_POINTER_EXPAND_CWD', JEV_FEATURE, 'Include the working folder', 'Lets the working folder count as a folder that pointers may expand from.', [
+  opt('OMC_JEV_POINTER_EXPAND_CWD', JEV_FEATURE, 'Include the working folder', 'Lets Markdown files from the session\'s working folder go to Jev, without listing the folder.', [
     sends('on', 'Markdown files under the working folder that a task names may be read and sent to Jev.'),
   ]),
-  opt('OMC_JEV_CRITICAL_THRESHOLD_ONLY', JEV_FEATURE, 'Critical only at the critical limit', 'Treats the critical context level as reached only at the critical threshold.', [
+  opt('OMC_JEV_CRITICAL_THRESHOLD_ONLY', JEV_FEATURE, 'Strongest warning only at the limit', 'Below the critical limit, Jev can cause only the milder warning about a full conversation.', [
     less('on', 'A Jev stale answer below the critical threshold stays a warning, so Claude gets the softer message instead of the compact prompt.'),
   ]),
   opt('OMC_JEV_LOOP_WARNING', JEV_FEATURE, 'Warn on repeated tool calls', 'Warns when the same tool call repeats in a loop, and records each warning.', [
     writes('on', 'Writes loop warnings and their state into the tool-loop state directory.'),
   ]),
-  opt('OMC_JEV_SIMPLIFIER_APPLY', JEV_FEATURE, 'Apply the simplifier answer', 'With codeSimplifier.enabled and simplifier-trigger:active, skips the reminder when Jev doubts it helps.', [
+  opt('OMC_JEV_SIMPLIFIER_APPLY', JEV_FEATURE, 'Let Jev skip the simplify reminder', 'With codeSimplifier.enabled and simplifier-trigger:active, skips the reminder when Jev doubts it helps.', [
     less('on', 'With codeSimplifier.enabled and an active simplifier-trigger point, a change Jev scores below 0.5 gets no simplify reminder.'),
   ]),
   {
@@ -744,8 +744,8 @@ const settings: SettingEntry[] = [
   val('OMC_JEV_ONNX_MAX_LOADED', 'jev-onnx'),
   val('OMC_JEV_ONNX_MAX_CHARS', 'jev-onnx'),
 
-  // Provider advisor input (feature provider-advisor-input).
-  opt('OMC_PROVIDER_ADVISOR_JOURNAL', 'provider-advisor-input', 'Advisor journal with advice text', 'Journals advice text, purged after 30 days on a later call; an advisor call without an event is refused.', [
+  // Show code to the workers' advisor (feature provider-advisor-input).
+  opt('OMC_PROVIDER_ADVISOR_JOURNAL', 'provider-advisor-input', 'Keep a log of the advice', 'Save the advisor\'s answers and their cost for 30 days. Calls without a reason are refused.', [
     writes('on', 'Writes the advice text of each advisor call into the advisor journal; text older than 30 days is removed at a later call or by purge.'),
     blocks('on', 'An advisor call without an event exits with code 2 and gives no advice.'),
   ]),
@@ -774,8 +774,8 @@ const settings: SettingEntry[] = [
   val('OMC_PROVIDER_ROLES', 'provider-agent-roles'),
   val('OMC_PROVIDER_POOL_DIR', 'provider-agent-roles'),
 
-  // Provider model catalog (feature provider-model-catalog).
-  opt('OMC_PROVIDER_MODEL_CATALOG_REFRESH', 'provider-model-catalog', 'Refresh the model catalog', 'Downloads the newest model list in the background when the catalog is used.', [
+  // Size limits of provider models (feature provider-model-catalog).
+  opt('OMC_PROVIDER_MODEL_CATALOG_REFRESH', 'provider-model-catalog', 'Refresh the list of model sizes', 'Download the current model list from models.dev in the background.', [
     runs('on', 'A detached process downloads the model list from the registry address.'),
     writes('on', 'Stores the downloaded model list in the provider state directory.'),
   ]),
@@ -798,8 +798,8 @@ const settings: SettingEntry[] = [
   val('OMC_PROVIDER_PROXY_DIR', 'provider-proxy'),
   val('OMC_PROVIDER_PROXY_UPSTREAM', 'provider-proxy'),
 
-  // Provider workers and sessions (feature provider-workers).
-  opt('OMC_PROVIDER_CATALOG_AUTO_UPDATE', 'provider-workers', 'Update the provider catalog', 'Refreshes the provider catalog in the background from its address.', [
+  // Sessions and workers on a provider (feature provider-workers).
+  opt('OMC_PROVIDER_CATALOG_AUTO_UPDATE', 'provider-workers', 'Update the provider catalog', 'Download your shared list of providers in the background from the address you set.', [
     runs('on', 'A detached process downloads the provider catalog from its address.'),
     writes('on', 'Stores the downloaded provider catalog in the provider state directory.'),
   ]),

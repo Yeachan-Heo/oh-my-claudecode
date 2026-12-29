@@ -28,9 +28,9 @@ import {
   type RuleInput,
 } from './bundle-rules.js';
 
-// The repo has one bundle (chat-notifications), so rules 1 and 13 check only the sets that are in the repo.
-// Set this to true once every area is in: then they also demand a home for every feature and all eight starters.
-const ALL_SETS_IN_REPO = false;
+// All the bundle sets of the catalog are in the repo, so rules 1 and 13 also demand a home for every feature and all eight starters.
+// Set this to false while a set is missing: then they check only the sets that are in the repo.
+const ALL_SETS_IN_REPO = true;
 
 const SKILLS = fileURLToPath(new URL('../../../../skills', import.meta.url));
 const repo = ruleInput(REGISTRY, catalog, (name) => existsSync(join(SKILLS, name, 'SKILL.md')), ALL_SETS_IN_REPO);

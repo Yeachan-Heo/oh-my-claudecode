@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { catalog } from '../../features/feature-panel/catalog.js';
 import { diagnoseFeature } from '../../features/feature-panel/diagnose.js';
 import { applyChangesWith } from '../../features/feature-panel/panel.js';
 import { conflictsOfFeature, placesOfFeature } from '../commands/features-bundle.js';
@@ -90,16 +91,30 @@ describe('omc features bundle list', () => {
   it('prints the bundles to start with first, then each group with its count', async () => {
     await run('bundle', 'list');
     expect(exitCodeNow()).toBe(0);
-    expect(output()).toMatch(/^Good to start with\n {2}chat-notifications {2}Chat notifications {2}off {13}0 of 9 add-ons/m);
-    expect(output()).toContain('Messages and notifications  0 of 1 on');
+    // The starter rows come first, in the order of their `starter` numbers; each row begins with the bundle id.
+    const starters = catalog.bundles
+      .filter((bundle) => bundle.starter !== undefined)
+      .sort((a, b) => (a.starter ?? 0) - (b.starter ?? 0));
+    const lines = output().split('\n');
+    expect(lines[0]).toBe('Good to start with');
+    const rows = lines.filter((line) => /^  \S/.test(line));
+    expect(rows.slice(0, starters.length).map((line) => line.trim().split(/\s+/)[0])).toEqual(starters.map((bundle) => bundle.id));
+    // Each group heading names its bundles: the count of the messages group comes from the catalog.
+    const messages = catalog.bundles.filter((bundle) => bundle.group === 'messages').length;
+    expect(lines).toContainEqual(expect.stringMatching(new RegExp(`^Messages and notifications  \\d+ of ${messages} on$`)));
     expect(existsSync(settings)).toBe(false);
   });
 
   it('--json gives each bundle once, with its state and counter and no revision or value', async () => {
     await run('bundle', 'list', '--json');
     const parsed = JSON.parse(output()) as { bundles: Array<{ id: string; state: string; counter: unknown }> };
-    expect(parsed.bundles.map((bundle) => bundle.id)).toEqual(['chat-notifications']);
-    expect(parsed.bundles[0]).toMatchObject({ state: 'off', counter: { kind: 'add-ons', on: 0, total: 9 } });
+    const ids = parsed.bundles.map((bundle) => bundle.id);
+    expect(ids).toEqual(catalog.bundles.map((bundle) => bundle.id));
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(parsed.bundles.find((bundle) => bundle.id === 'chat-notifications')).toMatchObject({
+      state: 'off',
+      counter: { kind: 'add-ons', on: 0, total: 9 },
+    });
     expect(output()).not.toContain('revision');
   });
 
@@ -155,7 +170,7 @@ describe('omc features bundle enable', () => {
     await run('bundle', 'enable', 'chat-notifications', '--pick', 'telegram');
     expect(exitCodeNow()).toBe(0);
     expect(output()).toContain('Chat notifications: 4 changes. Nothing is saved yet.');
-    expect(output()).toContain('Sends data: Telegram notifications, Session notifications, Compaction notices');
+    expect(output()).toContain('Sends data: Telegram notifications, Session notifications, Notice of a shortened conversation');
     expect(output()).toContain(`Plan: ${CODE_TELEGRAM}`);
     expect(output()).toContain(
       `To save: omc features bundle enable chat-notifications --pick telegram --plan ${CODE_TELEGRAM} --yes`,

@@ -27,7 +27,7 @@ import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { EXT_TO_LANG, getSgModule, toLangEnum } from './ast-tools.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
-const EDIT_FILE_DESCRIPTION = `Edit project files in one call. A section starts with [PATH#TAG] (hashline) or @@:open PATH (find). TAG is the 4-character tag of the latest read of that file (a Read shows it only with OMC_HASHLINE=1).
+const EDIT_FILE_DESCRIPTION = `Edit several files in one call. A section starts with [PATH#TAG] (hashline) or @@:open PATH (find). TAG is the 4-character tag of the latest read of that file (a Read shows it only with OMC_HASHLINE=1).
 
 Hashline operations (line numbers are the lines of that read; every number refers to the original file):
   PUT N.=M:  replace lines N..M with the + rows that follow

@@ -269,7 +269,7 @@ function sessionIdOf(text) {
   return match ? match[1] : undefined;
 }
 
-// Crash journal (opt-in, OMC_CRASH_LOG=1). The module is loaded only when the switch is on; a failure to record never changes
+// Log of OMC failures (opt-in, OMC_CRASH_LOG=1). The module is loaded only when the switch is on; a failure to record never changes
 // the hook outcome. A run.cjs exit with code 2 is the legal block of the hook protocol and is not a crash.
 function recordHookCrash(entry) {
   if (process.env.OMC_CRASH_LOG !== '1') return;

@@ -3248,7 +3248,7 @@ async function main() {
       prompt = recordSwitch.rest;
     }
 
-    // Automatic checkpoints (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and turn commits (OMC_AUTO_COMMIT=1): start the turn. Fail-open.
+    // Automatic restore points (on in a git repository unless OMC_AUTO_CHECKPOINT=0) and turn commits (OMC_AUTO_COMMIT=1): start the turn. Fail-open.
     const { autoCheckpointsOn } = await import('./lib/auto-checkpoint-switch.mjs');
     if (autoCheckpointsOn(directory) || process.env.OMC_AUTO_COMMIT === '1') {
       try {

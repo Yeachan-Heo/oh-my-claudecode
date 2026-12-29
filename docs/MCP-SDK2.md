@@ -1,4 +1,4 @@
-# Standalone MCP server on SDK 2.x (`OMC_MCP_SDK=2`)
+# OMC tool server on the newer MCP library (`OMC_MCP_SDK=2`)
 
 `OMC_MCP_SDK=2` serves the standalone MCP server (`src/mcp/standalone-server.ts`) on `@modelcontextprotocol/server`
 2.x. The switch is off by default; without it the server runs on `@modelcontextprotocol/sdk` 1.x as before.

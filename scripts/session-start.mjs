@@ -2954,7 +2954,7 @@ async function main() {
     const updateNotice = offRecord || leanStart ? null : await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
 
-    // Crash journal (opt-in, OMC_CRASH_LOG=1). Loaded only with the switch on; a failure here never drops the SessionStart output.
+    // Log of OMC failures (opt-in, OMC_CRASH_LOG=1). Loaded only with the switch on; a failure here never drops the SessionStart output.
     if (process.env.OMC_CRASH_LOG === '1') {
       try {
         // One line for the user when a signature has no issue, at most once a day.

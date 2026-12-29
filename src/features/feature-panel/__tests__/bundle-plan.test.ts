@@ -722,7 +722,7 @@ describe('disable examples', () => {
   it('with event-watch on: Telegram stays with "<title> uses it", the other three go', () => {
     const plan = planBundle(loadPanelWith(depsWith({}, { OMC_TELEGRAM: '1', OMC_NOTIFY: '1', OMC_NOTIFY_COMPACTION: '1', OMC_EVENT_LEDGER: '1', OMC_EVENT_WATCH: '1' })), CHAT, 'chat-notifications', 'off');
     expect(plan.rows.map((row) => row.id)).toEqual(['notify', 'notify-compaction', 'event-ledger']);
-    expect(plan.left.map((item) => item.text)).toContain('Watch git, GitHub and tmux events uses it');
+    expect(plan.left.map((item) => item.text)).toContain('Watch git, GitHub and terminals uses it');
   });
 
   it('a value saved by hand as 0 stays: no row for it, and the write keeps 0', async () => {

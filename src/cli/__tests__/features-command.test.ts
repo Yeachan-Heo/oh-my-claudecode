@@ -321,13 +321,9 @@ describe('omc features', () => {
       stdout = [];
       await run('show', 'telegram', '--json');
       const parsed = JSON.parse(stdout.join('\n')) as Record<string, unknown>;
-      expect(parsed).toMatchObject({
-        id: 'telegram',
-        state: 'not set',
-        guide,
-        bundle: [{ id: 'chat-notifications', title: 'Chat notifications', role: 'route', choice: 'Where the messages go' }],
-        conflicts: [],
-      });
+      expect(parsed).toMatchObject({ id: 'telegram', state: 'not set', guide, conflicts: [] });
+      // Telegram is also a place of two other bundles (uses), so only its route in chat-notifications is named here.
+      expect(parsed.bundle).toContainEqual({ id: 'chat-notifications', title: 'Chat notifications', role: 'route', choice: 'Where the messages go' });
     });
 
     it('show --json gives each setting the description of the guides, when it has one', async () => {

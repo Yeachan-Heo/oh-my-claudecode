@@ -10,8 +10,8 @@ const file: GroupFile = {
     {
       id: 'auto-check',
       group: 'code',
-      title: 'Lint after edits, tests at stop',
-      summary: 'Run the lint of an edited file after each edit and send failures back to the agent.',
+      title: 'Check files after each edit',
+      summary: 'Run your lint after each edit and your tests at the end of a turn, and give the errors to Claude.',
       switch: { kind: 'env', env: 'OMC_AUTO_CHECK', on: '1', off: '0' },
       whenUnset: { state: 'depends', note: 'Runs only in repositories with an autoCheck entry.' },
       reader: 'AUTO_CHECK',
@@ -35,7 +35,7 @@ const file: GroupFile = {
       id: 'formatter',
       group: 'code',
       title: 'Format files after each edit',
-      summary: 'Plugin only: after each edit, run the formatter that fits the file, if one is installed.',
+      summary: 'After each edit, run a formatter that fits the file, such as prettier or gofmt, if one is installed.',
       switch: { kind: 'env', env: 'OMC_FORMATTER', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -58,7 +58,7 @@ const file: GroupFile = {
       id: 'discipline',
       group: 'code',
       title: 'Verify before saying done',
-      summary: "Plugin only: adds 7 work rules at start; stops a 'done' claim after an edit with no passing check.",
+      summary: "When Claude says the work is done but no check has passed since its last edit, send it back to run one.",
       switch: { kind: 'env', env: 'OMC_DISCIPLINE', on: '1', off: '0' },
       whenUnset: {
         state: 'depends',
@@ -89,8 +89,8 @@ const file: GroupFile = {
     {
       id: 'fresh-test',
       group: 'code',
-      title: 'Remind to rerun stale tests',
-      summary: 'Remind the agent to rerun the tests when it claims done after an edit no test run covers.',
+      title: 'Note when a result is not tested',
+      summary: 'Tell you when Claude says it is done although code changed after the last passing check.',
       switch: {
         kind: 'env',
         env: 'OMC_FRESH_TEST',
@@ -116,8 +116,8 @@ const file: GroupFile = {
     {
       id: 'code-pointers',
       group: 'code',
-      title: 'Code index pointers in prompts',
-      summary: 'In a git repo, adds code index pointers to prompts with an English action word (fix, add, ...).',
+      title: 'Point Claude to the matching code',
+      summary: 'Add to your request up to three places in the code that it most likely means.',
       switch: { kind: 'env', env: 'OMC_CODE_POINTERS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -139,8 +139,8 @@ const file: GroupFile = {
     {
       id: 'repo-map',
       group: 'code',
-      title: 'Repository map tool',
-      summary: 'Register the repo_map tool that gives the agent a map of the repository.',
+      title: 'Map of the project for Claude',
+      summary: 'Give Claude a tool that lists the most used functions and classes of a folder.',
       switch: { kind: 'env', env: 'OMC_REPO_MAP', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -157,8 +157,8 @@ const file: GroupFile = {
     {
       id: 'grep-context',
       group: 'code',
-      title: 'Function context for grep results',
-      summary: 'Add the enclosing function or class to each grep result line the agent reads.',
+      title: 'Function names in search results',
+      summary: 'Tell Claude which function or class each line found by a text search belongs to.',
       switch: { kind: 'env', env: 'OMC_GREP_CONTEXT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -175,8 +175,8 @@ const file: GroupFile = {
     {
       id: 'hashline',
       group: 'code',
-      title: 'Path and tag line on file reads',
-      summary: 'Puts a path and tag line before each Read result; the edit_file tool refuses a stale tag.',
+      title: 'File tags for edits by line',
+      summary: 'Tag each file Claude reads, so that edit_file can refuse a file that has changed since then.',
       switch: { kind: 'env', env: 'OMC_HASHLINE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -188,7 +188,7 @@ const file: GroupFile = {
       id: 'instructions',
       group: 'code',
       title: 'Project rules as a pull request',
-      summary: 'Turn project memory into rules for AGENTS.md or CLAUDE.md, proposed as a reviewed pull request.',
+      summary: 'Propose rules from OMC\'s project memory for AGENTS.md or CLAUDE.md in a pull request.',
       switch: { kind: 'env', env: 'OMC_INSTRUCTIONS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -213,8 +213,8 @@ const file: GroupFile = {
     {
       id: 'lsp-tools',
       group: 'code',
-      title: 'Language server tools',
-      summary: 'Pre-approves language server tools in SDK sessions only; features.lspTools and OMC_LSP_TOOLS set it.',
+      title: 'Language server tools in SDK sessions',
+      summary: 'Let SDK sessions use language server tools without an approval. Claude Code ignores this switch.',
       switch: { kind: 'env', env: 'OMC_LSP_TOOLS', on: 'true', off: 'false' },
       whenUnset: { state: 'depends', note: 'On unless features.lspTools is false in omc.jsonc.' },
       effects: [
@@ -231,8 +231,8 @@ const file: GroupFile = {
     {
       id: 'lsp-daemon',
       group: 'code',
-      title: 'Shared language server daemon',
-      summary: 'Share one language server daemon per user, so each server starts once for all sessions.',
+      title: 'Share language servers across sessions',
+      summary: 'Start each language server once and use it in all your Claude Code sessions.',
       switch: { kind: 'env', env: 'OMC_LSP_DAEMON', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -249,8 +249,8 @@ const file: GroupFile = {
     {
       id: 'skill-curator',
       group: 'code',
-      title: 'Learned skill curator and locks',
-      summary: 'Plugin only for the archive pass. Locks stop Write, Edit and MultiEdit, not Bash or MCP write tools.',
+      title: 'Archive unused skills and lock others',
+      summary: 'Move learned skills unused for 30 days to an archive, and refuse edits of skills you lock.',
       switch: { kind: 'env', env: 'OMC_SKILL_CURATOR', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -287,8 +287,8 @@ const file: GroupFile = {
     {
       id: 'skill-mcp',
       group: 'code',
-      title: 'Skill tools on the MCP server',
-      summary: 'Add the skill MCP tools: they start a skill stdio server, or call its http or sse server.',
+      title: 'Use the servers that skills name',
+      summary: 'Give Claude two tools that list and call the tools of an MCP server named in a skill.',
       switch: { kind: 'env', env: 'OMC_SKILL_MCP', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -321,7 +321,7 @@ const file: GroupFile = {
       id: 'skill-states',
       group: 'code',
       title: 'Turn bundled skills on and off',
-      summary: 'Honour the skill lists that turn bundled skills off; a Skill call for an off skill is refused.',
+      summary: 'Keep skills that come with OMC off when you put them on a list, for you or for one project.',
       switch: { kind: 'env', env: 'OMC_SKILL_STATES', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -338,8 +338,8 @@ const file: GroupFile = {
     {
       id: 'skill-strict-fuzzy',
       group: 'code',
-      title: 'Strict fuzzy skill matching',
-      summary: 'Stricter trigger matching for learned skills with matching: fuzzy; other skills match as before.',
+      title: 'Stricter trigger words for skills',
+      summary: 'Stop short words such as a or the from starting learned skills that use fuzzy matching.',
       switch: { kind: 'env', env: 'OMC_SKILL_STRICT_FUZZY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -350,8 +350,8 @@ const file: GroupFile = {
     {
       id: 'state-migrate-refuse-symlink-ancestors',
       group: 'safety',
-      title: 'Stricter state migration symlink check',
-      summary: 'Only the state_migrate_non_git tool refuses a root reached through a symlink under your home folder.',
+      title: 'No state copy through linked folders',
+      summary: 'state_migrate_non_git, which copies old session files, refuses a target that is reached through a link.',
       switch: { kind: 'env', env: 'OMC_STATE_MIGRATE_REFUSE_SYMLINK_ANCESTORS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -368,8 +368,8 @@ const file: GroupFile = {
     {
       id: 'state-tmp-roots-sensitive',
       group: 'safety',
-      title: 'Treat /tmp folders as sensitive',
-      summary: 'Refuse non-git OMC state in /tmp subfolders; it changes nothing when TMPDIR is /tmp.',
+      title: 'Skip workspaces marked under /tmp',
+      summary: 'Ignore a workspace marked under /tmp, so OMC keeps its files elsewhere. It matters mainly on a Mac.',
       switch: { kind: 'env', env: 'OMC_STATE_TMP_ROOTS_SENSITIVE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -386,8 +386,8 @@ const file: GroupFile = {
     {
       id: 'tdd-guard',
       group: 'code',
-      title: 'Failing test before source edits',
-      summary: 'Refuse source edits until the test step comes first; modes 1 and strict start after the tdd skill runs.',
+      title: 'Test before source edits',
+      summary: 'Refuse edits of source files until a test was written first. Two of the modes wait for the tdd skill.',
       switch: {
         kind: 'env',
         env: 'OMC_TDD_GUARD',
@@ -420,8 +420,8 @@ const file: GroupFile = {
     {
       id: 'term-prompt',
       group: 'sessions',
-      title: 'Terminal prompt and omc term',
-      summary: 'Send text to a named Claude Code session from the shell and show its usage in the prompt.',
+      title: 'Ask Claude from the shell prompt',
+      summary: 'Type @omc and a question in your terminal; a named Claude session answers and remembers.',
       switch: {
         kind: 'manual',
         howTo: 'Run `omc term init` and load its output from your shell startup file.',
@@ -446,8 +446,8 @@ const file: GroupFile = {
     {
       id: 'adapt',
       group: 'code',
-      title: 'Adapter capability reports',
-      summary: 'omc adapt shows the herdr and openclaw adapters: a fixed capability list and their local setup.',
+      title: 'Check the Herdr and OpenClaw links',
+      summary: 'Print what OMC knows about its connection to Herdr or OpenClaw. The command only reads.',
       switch: { kind: 'env', env: 'OMC_ADAPT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -459,7 +459,7 @@ const file: GroupFile = {
       id: 'temp-cleanup',
       group: 'code',
       title: 'Track and clean temp files',
-      summary: 'Track test and temp files the agent creates under the system temp folder; clean mode also deletes them.',
+      summary: 'Keep a list of temporary files that Claude creates, and delete them in the mode clean.',
       switch: {
         kind: 'env',
         env: 'OMC_TEMP_CLEANUP',
@@ -491,8 +491,8 @@ const file: GroupFile = {
     {
       id: 'friction-hygiene',
       group: 'sessions',
-      title: 'Hygiene checks in friction reports',
-      summary: 'Adds hygiene counts to friction reports; the report shows the start of repeated tool commands.',
+      title: 'Extra counts in the friction report',
+      summary: 'Add repeated actions and the share of text from hooks to omc session friction report.',
       switch: { kind: 'env', env: 'OMC_FRICTION_HYGIENE', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
@@ -506,8 +506,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_CODE_POINTERS_AGENTS',
       feature: 'code-pointers',
-      title: 'Pointers in subagent prompts',
-      summary: 'Also adds the pointers to subagent prompts; does nothing in the auto permission mode.',
+      title: 'Hints for helper agents too',
+      summary: 'Add matching places in the code to the tasks Claude gives to helper agents.',
       switch: { kind: 'env', env: 'OMC_CODE_POINTERS_AGENTS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -527,8 +527,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_GREP_GRAPH',
       feature: 'grep-context',
-      title: 'Callers and callees in grep context',
-      summary: 'Adds callers and callees for up to 3 of those functions; needs the codegraph CLI and its index.',
+      title: 'Add callers to search results',
+      summary: 'Also name what calls the found functions and what they call, for up to three functions.',
       switch: { kind: 'env', env: 'OMC_GREP_GRAPH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -543,8 +543,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_REPO_MAP_START',
       feature: 'repo-map',
-      title: 'Repo map at session start',
-      summary: 'Plugin only: adds the cached repo map at session start; refreshing it needs @ast-grep/napi.',
+      title: 'Show the map at session start',
+      summary: 'Start each session with a short map of the project, so Claude need not ask for it.',
       switch: { kind: 'env', env: 'OMC_REPO_MAP_START', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -569,7 +569,7 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_LSP_APPLY',
       feature: 'lsp-tools',
-      title: 'Let LSP tools write files',
+      title: 'Let language server tools write files',
       summary: 'Let lsp_rename and lsp_replace_symbol change files on disk, not only report the edit.',
       switch: { kind: 'env', env: 'OMC_LSP_APPLY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
@@ -590,8 +590,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_TDD_GUARD_MODEL',
       feature: 'tdd-guard',
-      title: 'Model check of guarded writes',
-      summary: 'Plugin only: after Claude calls the tdd skill (not /tdd), Claude judges guarded writes; failures pass.',
+      title: 'Second opinion from Claude on TDD edits',
+      summary: 'A separate Claude call checks each source edit after Claude calls the tdd skill, and can refuse it.',
       switch: { kind: 'env', env: 'OMC_TDD_GUARD_MODEL', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [
@@ -616,8 +616,8 @@ const file: GroupFile = {
       kind: 'option',
       name: 'OMC_TDD_GUARD_HARDEN',
       feature: 'tdd-guard',
-      title: 'Protect the TDD state',
-      summary: 'Refuse writes to the TDD guard state and rules, which only the hooks and tdd-guard may change.',
+      title: 'Protect the TDD guard from edits',
+      summary: 'Refuse edits of the files in which the TDD guard keeps its rules and test results.',
       switch: { kind: 'env', env: 'OMC_TDD_GUARD_HARDEN', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [

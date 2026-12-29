@@ -1,5 +1,5 @@
 /**
- * Notification event ledger (opt-in: OMC_EVENT_LEDGER=1).
+ * Log of sent notifications (opt-in: OMC_EVENT_LEDGER=1).
  *
  * Append-only log of public notification metadata, written after the
  * dispatcher accepts the notification, so a failed delivery leaves no record and

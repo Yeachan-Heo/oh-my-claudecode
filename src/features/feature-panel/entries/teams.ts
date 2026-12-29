@@ -39,8 +39,8 @@ const features: FeatureEntry[] = [
   {
     id: 'worker-lean-start',
     group: 'teams',
-    title: 'Lean start for team workers',
-    summary: 'Plugin only: team workers skip start notices, auto memory, wiki index, ralph restore, pending tasks, code map.',
+    title: 'Lighter start for team workers',
+    summary: 'Claude workers of omc team start without the OMC notices, auto memory and code map meant for you.',
     switch: { kind: 'env', env: 'OMC_WORKER_LEAN_START', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -57,8 +57,8 @@ const features: FeatureEntry[] = [
   {
     id: 'board',
     group: 'teams',
-    title: 'Task board for named workers',
-    summary: 'Adds omc board; omc board run starts paid headless Claude sessions that edit the project.',
+    title: 'Task list that Claude works through',
+    summary: 'Adds omc board: a task list that Claude sessions work through one by one within a budget you set.',
     switch: { kind: 'env', env: 'OMC_BOARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -100,8 +100,8 @@ const features: FeatureEntry[] = [
   {
     id: 'a2a',
     group: 'teams',
-    title: 'Agent-to-agent messages',
-    summary: 'Send tasks to A2A agents you add; omc a2a serve answers peers with paid claude -p runs.',
+    title: 'Work with agents elsewhere (A2A)',
+    summary: 'Add agents that run elsewhere and send them tasks. A2A is a common protocol between agents.',
     switch: { kind: 'env', env: 'OMC_A2A', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -129,7 +129,7 @@ const features: FeatureEntry[] = [
     id: 'acp',
     group: 'teams',
     title: 'Run other coding agents',
-    summary: 'Hand a task to another coding agent; it bills your provider and its transcript is saved in .omc.',
+    summary: 'Hand a task to Codex, Gemini, OpenCode or another coding agent. Its provider bills you for the run.',
     switch: { kind: 'env', env: 'OMC_ACP', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -162,7 +162,7 @@ const features: FeatureEntry[] = [
     id: 'agent-result',
     group: 'teams',
     title: 'Keep full agent results',
-    summary: 'Save the full result of each agent so it can be read later with the agent_result tool.',
+    summary: 'Save the full final report of each agent, so Claude can open it again later.',
     switch: { kind: 'env', env: 'OMC_AGENT_RESULT', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -180,7 +180,7 @@ const features: FeatureEntry[] = [
     id: 'agent-yield',
     group: 'teams',
     title: 'Structured agent results',
-    summary: 'Plugin only: add each foreground agent\'s agent_yield result to the caller context, cut to 4 KB if longer.',
+    summary: 'Let an agent return its result as data with agreed fields, which Claude gets next to the report.',
     switch: { kind: 'env', env: 'OMC_AGENT_YIELD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -202,8 +202,8 @@ const features: FeatureEntry[] = [
   {
     id: 'delegate',
     group: 'teams',
-    title: 'Delegate account guard',
-    summary: 'Plugin only: limit MCP calls of a delegate service account by the levels in .omc/delegate.jsonc.',
+    title: 'Limits for an agent\'s own account',
+    summary: 'Decide whether an agent with its own mail or calendar account may only read and draft, or also send.',
     switch: { kind: 'env', env: 'OMC_DELEGATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -225,8 +225,8 @@ const features: FeatureEntry[] = [
   {
     id: 'fleet',
     group: 'teams',
-    title: 'Pull request fleet',
-    summary: 'Record PR fix-loop rounds, label the PR on GitHub, and hand a stuck one to a person with a comment.',
+    title: 'Hand stuck pull requests to a person',
+    summary: 'Count Claude\'s attempts to fix a pull request and label it for a person when they keep failing.',
     switch: { kind: 'env', env: 'OMC_FLEET', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -243,8 +243,8 @@ const features: FeatureEntry[] = [
   {
     id: 'council',
     group: 'teams',
-    title: 'Council of model seats',
-    summary: 'Ask several model providers the same question and collect their answers for a decision.',
+    title: 'Council of AI models',
+    summary: 'Let Codex, Gemini and Claude answer one question, criticize each other and sum up. Every call is paid.',
     switch: { kind: 'env', env: 'OMC_COUNCIL', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -276,8 +276,8 @@ const features: FeatureEntry[] = [
   {
     id: 'moa',
     group: 'teams',
-    title: 'Mixture of agents model',
-    summary: 'Ask reference models first; they receive the chat text, tool calls and tool results (capped).',
+    title: 'One answer from several models',
+    summary: 'Ask several models for advice first, then let one model write the answer.',
     switch: { kind: 'env', env: 'OMC_MOA', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -303,7 +303,7 @@ const features: FeatureEntry[] = [
     id: 'batch',
     group: 'teams',
     title: 'Background batch tasks',
-    summary: 'Send source files to a paid batch API and write the answers into new files in your project.',
+    summary: 'Send many files to a paid batch service in one go and save each answer as a new file in the project.',
     switch: { kind: 'env', env: 'OMC_BATCH', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -339,7 +339,7 @@ const features: FeatureEntry[] = [
     id: 'team-report',
     group: 'teams',
     title: 'Team activity reports',
-    summary: 'Report GitHub activity, also counting a Discord channel you name. Nothing is posted to Discord.',
+    summary: 'Count who committed and who opened pull requests and issues on GitHub in a day, week or month.',
     switch: { kind: 'env', env: 'OMC_TEAM_REPORT', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -371,8 +371,8 @@ const features: FeatureEntry[] = [
   {
     id: 'team-pr-flow',
     group: 'teams',
-    title: 'Team workers deliver by pull request',
-    summary: 'Workers open PRs. Only Claude workers are blocked from gh pr merge; other CLIs can still run it.',
+    title: 'Workers open pull requests',
+    summary: 'Each worker of omc team hands in its work as a pull request. You review and merge it yourself.',
     switch: { kind: 'env', env: 'OMC_TEAM_PR_FLOW', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -397,8 +397,8 @@ const features: FeatureEntry[] = [
   {
     id: 'team-phase-guard',
     group: 'teams',
-    title: 'Team phase guard',
-    summary: 'Refuse an early team-verify; more than max_fix_loops (default 3) fix loops moves the run to failed.',
+    title: 'Keep team steps in order',
+    summary: 'The team skill cannot begin its final check with open tasks or go on fixing without end.',
     switch: { kind: 'env', env: 'OMC_TEAM_PHASE_GUARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -416,7 +416,7 @@ const features: FeatureEntry[] = [
     id: 'team-read-guard',
     group: 'teams',
     title: 'Read-only team roles',
-    summary: 'Plugin only: under omc team, guards shell and edits of Claude read-only workers; Codex workers can edit.',
+    summary: 'Claude workers in reading roles, such as critic, cannot edit your files or run commands that change them.',
     switch: {
       kind: 'manual',
       howTo: 'Set OMC_TEAM_WORKER_PERMISSIONS to guarded or probe in your shell or in settings.json before omc team starts. The launcher then sets OMC_TEAM_READ_GUARD=1 for Claude read-only workers.',
@@ -436,8 +436,8 @@ const features: FeatureEntry[] = [
   {
     id: 'team-track-record',
     group: 'teams',
-    title: 'Team task track record',
-    summary: 'Record the result of each team task per CLI and role. omc team still assigns tasks as you launch them.',
+    title: 'Count finished and failed team tasks',
+    summary: 'Count how many tasks each AI program finished or failed in each role, for example Codex as critic.',
     switch: { kind: 'env', env: 'OMC_TEAM_TRACK_RECORD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -454,8 +454,8 @@ const features: FeatureEntry[] = [
   {
     id: 'team-custom-providers',
     group: 'teams',
-    title: 'Custom team providers',
-    summary: 'Let team workers run custom providers that you define in your user config.',
+    title: 'Use other AI programs in teams',
+    summary: 'Let omc team start an AI program that OMC does not know and that you describe in your config file.',
     switch: { kind: 'env', env: 'OMC_TEAM_CUSTOM_PROVIDERS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -472,8 +472,8 @@ const features: FeatureEntry[] = [
   {
     id: 'teams-auto-merge',
     group: 'teams',
-    title: 'Merge worker commits as they land',
-    summary: 'Merge every worker commit into your current branch while the team runs, and rebase other workers.',
+    title: 'Merge worker changes automatically',
+    summary: 'While a team runs, OMC merges the changes of every worker into your current branch.',
     switch: { kind: 'env', env: 'OMC_TEAMS_AUTO_MERGE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -490,8 +490,8 @@ const features: FeatureEntry[] = [
   {
     id: 'team-stack-base',
     group: 'teams',
-    title: 'Stacked task bases',
-    summary: 'Let a task name base_task_id, so its worker fast-forwards to the commit of that task before it starts.',
+    title: 'Start a task from another task\'s work',
+    summary: 'A task can name an earlier task, and its worker then starts from that finished work.',
     switch: { kind: 'env', env: 'OMC_TEAM_STACK_BASE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -508,8 +508,8 @@ const features: FeatureEntry[] = [
   {
     id: 'file-locks',
     group: 'teams',
-    title: 'Warn about shared file edits',
-    summary: 'Warn an agent when another agent already holds an edit claim on the same file.',
+    title: 'Warn when two agents edit one file',
+    summary: 'Claude gets a warning when another agent or session has just changed the same file.',
     switch: { kind: 'env', env: 'OMC_FILE_LOCKS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -527,7 +527,7 @@ const features: FeatureEntry[] = [
     id: 'subagent-questions',
     group: 'teams',
     title: 'Questions from subagents',
-    summary: 'Remind the main session to ask you when a subagent needs an answer.',
+    summary: 'When an agent needs a decision from you, Claude is reminded to ask you and pass the answer on.',
     switch: { kind: 'env', env: 'OMC_SUBAGENT_QUESTIONS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -544,8 +544,8 @@ const features: FeatureEntry[] = [
   {
     id: 'subagent-stop-gate',
     group: 'teams',
-    title: 'Subagent report before stop',
-    summary: 'Send a subagent back to write its report before it is allowed to stop.',
+    title: 'Send agents back for a missing report',
+    summary: 'An OMC agent that stops with no report, or an incomplete one, is sent back to write it, up to three times.',
     switch: { kind: 'env', env: 'OMC_SUBAGENT_STOP_GATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -563,7 +563,7 @@ const features: FeatureEntry[] = [
     id: 'subagent-report-strict',
     group: 'teams',
     title: 'Strict reading of final reports',
-    summary: 'Critic verdict is read from the first VERDICT line; the stop gate exempts only a whole-word SUCCESS.',
+    summary: 'Record a critic\'s first VERDICT line, not a later quote; SUCCESSFULLY no longer skips the report check.',
     switch: { kind: 'env', env: 'OMC_SUBAGENT_REPORT_STRICT', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -574,8 +574,8 @@ const features: FeatureEntry[] = [
   {
     id: 'herdr-bridge',
     group: 'teams',
-    title: 'Herdr status bridge',
-    summary: 'Report the state of this session to the Herdr window that runs it.',
+    title: 'Show session status in Herdr',
+    summary: 'Show in Herdr whether this Claude session works, waits for you or is blocked by a permission request.',
     switch: { kind: 'env', env: 'OMC_HERDR_BRIDGE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -600,8 +600,8 @@ const features: FeatureEntry[] = [
   {
     id: 'mission-board-serve',
     group: 'teams',
-    title: 'Serve the mission board',
-    summary: 'Serve the mission board over HTTP, on this machine only unless you give another host.',
+    title: 'Mission board in the browser',
+    summary: 'Show on a web page which agents and teams are working, and on what, while they run.',
     switch: { kind: 'env', env: 'OMC_MISSION_BOARD_SERVE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -618,8 +618,8 @@ const features: FeatureEntry[] = [
   {
     id: 'conflict-hint',
     group: 'teams',
-    title: 'Hint for git conflict markers',
-    summary: 'Tell the agent how many conflict blocks a file has when it reads that file.',
+    title: 'Point out conflicts in a file',
+    summary: 'When Claude opens a file with unresolved merge conflicts, tell it how many there are and where.',
     switch: { kind: 'env', env: 'OMC_CONFLICT_HINT', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -630,8 +630,8 @@ const features: FeatureEntry[] = [
   {
     id: 'handoff',
     group: 'teams',
-    title: 'Session handoff and branch note',
-    summary: 'Plugin only: HANDOFF.md carries over after /clear. Set to 1, each turn is also saved as a branch note.',
+    title: 'Continue from HANDOFF.md after /clear',
+    summary: 'Load HANDOFF.md once after /clear. With OMC_HANDOFF=1, also keep a short note for each git branch.',
     switch: { kind: 'env', env: 'OMC_HANDOFF', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [
@@ -653,8 +653,8 @@ const features: FeatureEntry[] = [
   {
     id: 'coordinator-mcp-mutations',
     group: 'teams',
-    title: 'Coordinator tools that change state',
-    summary: 'Let the coordinator start, stop and message sessions, and answer their requests.',
+    title: 'Start and steer other Claude sessions',
+    summary: 'Give Claude tools to start, message and stop other sessions, and to answer what they ask.',
     switch: { kind: 'env', env: 'OMC_COORDINATOR_MCP_MUTATIONS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -689,8 +689,8 @@ const features: FeatureEntry[] = [
   {
     id: 'verdict-gate',
     group: 'teams',
-    title: 'Require a VERDICT line before stop',
-    summary: 'Send a listed agent back once when its final report has no VERDICT line.',
+    title: 'Require a verdict from chosen agents',
+    summary: 'Send an agent type you list back once when its report has no clear VERDICT line, such as APPROVE.',
     switch: { kind: 'env', env: 'OMC_VERDICT_GATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -708,7 +708,7 @@ const features: FeatureEntry[] = [
     id: 'team-container',
     group: 'teams',
     title: 'Run team workers in containers',
-    summary: 'Run each team worker in a local Docker or Podman container; the git folder stays writable unless masked.',
+    summary: 'Each team worker runs in a Docker or Podman container and cannot reach the rest of your files.',
     switch: {
       kind: 'env',
       env: 'OMC_TEAM_EXECUTION_BACKEND',
@@ -742,8 +742,8 @@ const features: FeatureEntry[] = [
   {
     id: 'team-routing',
     group: 'teams',
-    title: 'Team roles, providers and accounts',
-    summary: 'Choose the agent, model, provider and account that each team role uses.',
+    title: 'Program, model and account per role',
+    summary: 'Decide which AI program and model does each kind of team work, for example Codex for all reviews.',
     switch: {
       kind: 'manual',
       howTo: 'Open omc.jsonc and set team.roleRouting to pick the model for each team role. An entry of team.accounts (user config only) is used only when a role names it in account. team.providerBilling marks each provider CLI as included or paid.',
@@ -763,11 +763,11 @@ const features: FeatureEntry[] = [
   {
     id: 'team-runtime',
     group: 'teams',
-    title: 'Team runtime settings',
-    summary: 'Tune how team workers start, stop and recover. Each option below says what you get from it.',
+    title: 'Settings for teams that get stuck',
+    summary: 'Options and waiting times for teams whose workers start slowly, hang or leave programs running.',
     switch: {
       kind: 'manual',
-      howTo: 'Set the OMC_TEAM_* variable in your shell before you start a team. The timeouts, the task lease, the container, the worktree mode and the multiplexer also count in settings.json. The option below says what it changes.',
+      howTo: 'Set the OMC_TEAM_* variable in your shell before you start a team. The timeouts, the task lease, the container and the worktree mode also count in settings.json. OMC_TEAM_MULTIPLEXER is set in your shell only. The option below says what it changes.',
     },
     whenUnset: { state: 'depends', note: 'The built-in runtime settings apply until a variable is set.' },
     effects: [],
@@ -778,8 +778,8 @@ const features: FeatureEntry[] = [
   {
     id: 'injection-scan',
     group: 'safety',
-    title: 'Scan tool calls for injection',
-    summary: 'Score each tool call for prompt-injection patterns and ask about the risky ones.',
+    title: 'Ask before suspicious commands',
+    summary: 'Ask you before Claude makes a call that looks planted, such as a download piped into a shell.',
     switch: { kind: 'env', env: 'OMC_INJECTION_SCAN', on: 'on', off: 'off' },
     whenUnset: { state: 'off' },
     effects: [
@@ -807,7 +807,7 @@ const features: FeatureEntry[] = [
     id: 'observations',
     group: 'memory',
     title: 'Observations of tool calls',
-    summary: 'Keep a compact record of each tool call, and let a background observer summarise it.',
+    summary: 'Record each tool call in short form and have a small Claude model write notes from it for later sessions.',
     switch: { kind: 'env', env: 'OMC_OBSERVATIONS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -839,8 +839,8 @@ const features: FeatureEntry[] = [
   {
     id: 'team-ops',
     group: 'teams',
-    title: 'Team runtime limits',
-    summary: 'Worker cap, default agent, worktrees and multiplexer for omc team; cost mode and timings are model hints.',
+    title: 'Team size, program and folders',
+    summary: 'Set how many workers a team may have, which AI program they use and whether each gets its own folder.',
     switch: {
       kind: 'manual',
       howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "defaultAgentType": "codex", "worktreeMode": "detached", "multiplexer": "herdr", "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Only the keys you change are needed. maxAgents: an integer from 1 to 20 (default 20); omc team reads it. defaultAgentType: a built-in provider or a custom provider name (default claude); omc team uses it when the spec names no agent type (no spec, N or N:role). The project file cannot set it under OMC_TEAM_WORKER_PERMISSIONS=guarded or probe. worktreeMode: disabled or off (default: all workers share the leader checkout), detached (a detached worktree per worker) or branch or named (a branch omc-team/<team>/<worker> per worker); the leader checkout must be clean. OMC_TEAM_PR_FLOW=1 and auto-merge force branch mode. OMC_TEAM_WORKTREE_MODE overrides the config when it is set, even to an empty value. multiplexer: tmux (default) or herdr, which runs the worker panes and the leader session in Herdr; herdr needs the herdr binary, at HERDR_BIN_PATH when that is an absolute path to an existing file, else on PATH. OMC_TEAM_MULTIPLEXER overrides the config when it is tmux or herdr; other values are ignored. costMode, monitorIntervalMs and shutdownTimeoutMs are instructions to the model in skills/team/SKILL.md; omc team does not read them.',
@@ -865,8 +865,8 @@ const features: FeatureEntry[] = [
   {
     id: 'host-load-gate',
     group: 'teams',
-    title: 'Host load gate for team starts',
-    summary: 'Warn or refuse a team start on a busy host. A set limit warns unless OMC_HOST_LOAD_GATE is 0 or off.',
+    title: 'Check for a busy computer first',
+    summary: 'Before a team starts, warn you or refuse when the processor or memory is already under heavy load.',
     switch: {
       kind: 'env',
       env: 'OMC_HOST_LOAD_GATE',
@@ -900,8 +900,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_HOST_LOAD_GATE_DISABLED',
     feature: 'host-load-gate',
-    title: 'Turn the host load gate off',
-    summary: 'Any value turns the gate off, whatever the gate switch and the thresholds say.',
+    title: 'Turn the load check off',
+    summary: 'Any value turns the check of a busy computer off, whatever the other settings say.',
     switch: {
       kind: 'manual',
       env: 'OMC_HOST_LOAD_GATE_DISABLED',
@@ -922,7 +922,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_A2A_GUARD',
     feature: 'a2a',
     title: 'Guard peer messages both ways',
-    summary: 'Scan messages both ways, seal them, and block or hold those a secret scan or claude -p does not pass.',
+    summary: 'Check each message to and from a connected OMC for secrets and misuse, and send it encrypted.',
     switch: { kind: 'env', env: 'OMC_A2A_GUARD', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -935,8 +935,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_A2A_PEERS',
     feature: 'a2a',
-    title: 'Peer commands',
-    summary: 'Allow the peer commands: show your card, add and accept peers, knock, and serve messages from accepted peers.',
+    title: 'Connect with other OMC installations',
+    summary: 'Add and accept other OMC installations, and answer their messages with omc a2a serve.',
     switch: { kind: 'env', env: 'OMC_A2A_PEERS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -951,7 +951,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_A2A_REQUIRE_CARD_SIGNATURE',
     feature: 'a2a',
     title: 'Require a signed agent card',
-    summary: 'Refuse an A2A agent card that has no signature when trusted signers are set.',
+    summary: 'Refuse an agent added by web address when its card is not signed by someone you trust.',
     switch: { kind: 'env', env: 'OMC_A2A_REQUIRE_CARD_SIGNATURE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -972,8 +972,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_ACP_AGENT',
     feature: 'acp',
-    title: 'Run as an ACP agent for an editor',
-    summary: 'Let an editor or omc serve run Claude sessions here; they use model tokens and can run tools.',
+    title: 'Use Claude with OMC from your editor',
+    summary: 'Let an editor such as Zed, or a program on this computer, run Claude sessions with OMC.',
     switch: { kind: 'env', env: 'OMC_ACP_AGENT', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1010,7 +1010,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_AGENT_TYPE_DENY_MODE',
     feature: 'delegate',
     title: 'Refuse listed agent types',
-    summary: 'Log or refuse calls of the agent types on the deny list.',
+    summary: 'Stop Claude from starting the agent types on your list, or only log each start.',
     switch: {
       kind: 'env',
       env: 'OMC_AGENT_TYPE_DENY_MODE',
@@ -1039,7 +1039,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_BATCH_AUTOCOLLECT',
     feature: 'batch',
     title: 'Collect batch results at start',
-    summary: 'At session start, write the answers of finished batches into project files; nothing new is submitted.',
+    summary: 'When a session starts, write the answers of finished batches into the project and show a line about them.',
     switch: { kind: 'env', env: 'OMC_BATCH_AUTOCOLLECT', on: '1', off: '0' },
     whenUnset: { state: 'depends', note: 'On while OMC_BATCH=1. Only 0 turns it off.' },
     effects: [
@@ -1101,8 +1101,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_COUNCIL_PROVIDER_PROBE',
     feature: 'council',
-    title: 'Check provider CLIs before a call',
-    summary: 'Check each --providers name is installed before any call. It does not check roster names.',
+    title: 'Check that the programs are installed',
+    summary: 'Refuse a council before any paid call if a program you named with --providers is missing.',
     switch: { kind: 'env', env: 'OMC_COUNCIL_PROVIDER_PROBE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1117,8 +1117,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_COUNCIL_QUOTE_VERIFY',
     feature: 'council',
-    title: 'Verify code quotes in answers',
-    summary: 'Check code-like backtick quotes (4-200 characters) against the context; prose quotes are not checked.',
+    title: 'Check quoted code',
+    summary: 'Compare code that a council model quotes with the files and changes it was given. On by default.',
     switch: { kind: 'env', env: 'OMC_COUNCIL_QUOTE_VERIFY', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [
@@ -1133,8 +1133,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_COUNCIL_REQUIRE_CONTEXT',
     feature: 'council',
-    title: 'Require context for artifact paths',
-    summary: 'Refuse a council task that names an artifact path without a context file.',
+    title: 'Require the file you ask about',
+    summary: 'Refuse a council question that names a path starting with /, ./, ../ or ~/ when no file is attached.',
     switch: { kind: 'env', env: 'OMC_COUNCIL_REQUIRE_CONTEXT', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1149,8 +1149,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_COUNCIL_REQUIRE_GROUNDED_APPROVE',
     feature: 'council',
-    title: 'Require grounded approvals',
-    summary: 'An APPROVE needs a verified code quote, not from docs. Does nothing with OMC_COUNCIL_QUOTE_VERIFY=0.',
+    title: 'Approval needs a real code quote',
+    summary: 'Drop a council model\'s whole answer when it approves without quoting code from the material it was given.',
     switch: { kind: 'env', env: 'OMC_COUNCIL_REQUIRE_GROUNDED_APPROVE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1200,7 +1200,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_IRC_TLS',
     feature: 'irc',
     title: 'IRC over TLS',
-    summary: 'Connect to the IRC server with TLS. Set 0 only if the server cannot use TLS.',
+    summary: 'Encrypt the connection to the IRC server (TLS). On by default.',
     switch: { kind: 'env', env: 'OMC_IRC_TLS', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [
@@ -1226,7 +1226,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_NTFY_MARKDOWN',
     feature: 'ntfy',
     title: 'ntfy messages as Markdown',
-    summary: 'Send ntfy notifications with Markdown formatting.',
+    summary: 'Send ntfy notices as Markdown, so that bold text and lists are shown as such.',
     switch: { kind: 'env', env: 'OMC_NTFY_MARKDOWN', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -1236,7 +1236,7 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_MIGRATE_LEGACY_STATE',
     feature: 'session-archive',
-    title: 'Migrate the mission board state',
+    title: 'Move over the old mission board file',
     summary: 'Copy only the old mission board file (mission-state.json) into the session folder; other state stays.',
     switch: { kind: 'env', env: 'OMC_MIGRATE_LEGACY_STATE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
@@ -1254,7 +1254,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_NOTION_AUTO_CREATE_PROPERTIES',
     feature: 'memory-publish',
     title: 'Create missing Notion properties',
-    summary: 'Add whichever of Export Key, Type, Project, Concepts, Sources and Created the database lacks.',
+    summary: 'Add the columns OMC fills in, such as Export Key and Type, when your Notion database lacks them.',
     switch: { kind: 'env', env: 'OMC_NOTION_AUTO_CREATE_PROPERTIES', on: 'true', off: 'false' },
     whenUnset: { state: 'on' },
     effects: [
@@ -1306,7 +1306,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAMS_REQUIRE_MENTION',
     feature: 'teams',
     title: 'Require a mention in Teams groups',
-    summary: 'Only senders in OMC_TEAMS_ALLOWED_USERS or the pairing file get in; groups need a mention unless 0 or false.',
+    summary: 'In Teams groups and channels, read only the messages that mention the bot.',
     // notifications/platforms/teams.ts teamsSettings: unset, or any value but 0 and false, requires the mention
     switch: { kind: 'env', env: 'OMC_TEAMS_REQUIRE_MENTION', on: '1', off: '0', onAlso: ['true'], offAlso: ['false'] },
     whenUnset: { state: 'on' },
@@ -1336,7 +1336,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAM_CONTAINER_MASK_GIT',
     feature: 'team-container',
     title: 'Hide git from container workers',
-    summary: 'Hide the shared git folder from container workers, so they cannot change hooks the leader runs.',
+    summary: 'Workers in containers cannot see or change the git data of the project, so they cannot commit.',
     switch: { kind: 'env', env: 'OMC_TEAM_CONTAINER_MASK_GIT', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1370,7 +1370,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAM_ALLOW_KILL_CURRENT_SESSION',
     feature: 'team-runtime',
     title: 'Let cleanup end your own session',
-    summary: 'For a team in its own tmux session: let cleanup end it even when you are in it. Off, it refuses.',
+    summary: 'Let the cleanup of a team close its tmux session even while you are working in it.',
     switch: { kind: 'env', env: 'OMC_TEAM_ALLOW_KILL_CURRENT_SESSION', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1386,7 +1386,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAM_AUTO_INTERRUPT_RETRY',
     feature: 'team-runtime',
     title: 'Resend a stuck prompt (cmux only)',
-    summary: 'In cmux only: resend once a message that stayed unsent after a busy pane became ready.',
+    summary: 'In cmux only: send a message once more when a worker was busy and did not take it.',
     switch: { kind: 'env', env: 'OMC_TEAM_AUTO_INTERRUPT_RETRY', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [],
@@ -1405,8 +1405,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_TEAM_KILL_PANE_TREE',
     feature: 'team-runtime',
-    title: 'Stop processes of a worker pane',
-    summary: 'tmux only: before a worker pane is cleaned up, stop every process under it, not only the worker.',
+    title: 'Stop everything a worker started',
+    summary: 'tmux only: when a worker is closed, also end the programs it started, such as a test server.',
     switch: { kind: 'env', env: 'OMC_TEAM_KILL_PANE_TREE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1421,8 +1421,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_TEAM_NO_RC',
     feature: 'team-runtime',
-    title: 'Skip the shell rc file in panes',
-    summary: 'Do not source your shell rc file in worker panes. Login profile files still run and may load it.',
+    title: 'Do not reload the shell start file',
+    summary: 'Do not load .bashrc or .zshrc again when a worker starts. The pane\'s own shell may still read it.',
     switch: { kind: 'env', env: 'OMC_TEAM_NO_RC', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -1437,8 +1437,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS',
     feature: 'team-runtime',
-    title: 'Leader hint: skip dead providers',
-    summary: 'In the leader\'s hint, a worker with a dead provider is not alive, even when its pane is open.',
+    title: 'Do not count dead workers as alive',
+    summary: 'In the advice of omc team status, a worker whose program has ended no longer counts as alive.',
     switch: { kind: 'env', env: 'OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -1453,8 +1453,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_TEAM_SERVER_DISABLE_AUTOSTART',
     feature: 'team-runtime',
-    title: 'Disable the team MCP server',
-    summary: 'Stop a hand-registered team MCP server (deprecated) from connecting, so its tools are unavailable.',
+    title: 'Keep the old team server off',
+    summary: 'Stop the old team MCP server, if you added it by hand, from starting. Its tools then disappear.',
     switch: { kind: 'env', env: 'OMC_TEAM_SERVER_DISABLE_AUTOSTART', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1493,8 +1493,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_TEAM_PHASE_STRICT_FAILURES',
     feature: 'team-runtime',
-    title: 'Strict failure rules for team phase',
-    summary: 'Fail the team once no task is pending, blocked or running and no failed task has retries left.',
+    title: 'Report a team as failed sooner',
+    summary: 'Call the team failed when all work has stopped and a failed task has no tries left.',
     switch: { kind: 'env', env: 'OMC_TEAM_PHASE_STRICT_FAILURES', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -1503,8 +1503,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_TEAM_STRICT_MANIFEST_READ',
     feature: 'team-runtime',
-    title: 'Stop on a broken team manifest',
-    summary: 'A team manifest that cannot be read stops the read with an error, instead of being skipped.',
+    title: 'Stop on a damaged team file',
+    summary: 'Report an error when manifest.json of a team cannot be read, instead of using its other file.',
     switch: { kind: 'env', env: 'OMC_TEAM_STRICT_MANIFEST_READ', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1535,8 +1535,8 @@ const settings: SettingEntry[] = [
     kind: 'option',
     name: 'OMC_TEAM_WORKER_PERMISSIONS',
     feature: 'team-read-guard',
-    title: 'Permission profile of team workers',
-    summary: 'Claude and Codex workers drop the approval bypass: guarded always, probe only with a policy. Default: keep.',
+    title: 'Permissions of team workers',
+    summary: 'Take full rights away from Claude and Codex workers. What their rules do not allow is refused.',
     switch: {
       kind: 'env',
       env: 'OMC_TEAM_WORKER_PERMISSIONS',
