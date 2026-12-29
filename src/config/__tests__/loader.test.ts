@@ -1523,3 +1523,45 @@ describe("team.customProviders validation in loadConfig", () => {
     }))).not.toThrow();
   });
 });
+
+describe("loadConfig() — EXA_API_KEY does not override an explicit exa switch", () => {
+  const originalCwd = process.cwd();
+  const originalConfigHome = process.env.XDG_CONFIG_HOME;
+  let tempDir: string;
+  let configHome: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "omc-exa-key-config-"));
+    configHome = join(tempDir, "config");
+    process.env.XDG_CONFIG_HOME = configHome;
+    process.chdir(tempDir);
+    vi.stubEnv("EXA_API_KEY", "test-exa-key");
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfigHome;
+    rmSync(tempDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  });
+
+  const writeUserConfig = (body: unknown) => {
+    mkdirSync(join(configHome, "claude-omc"), { recursive: true });
+    writeFileSync(join(configHome, "claude-omc", "config.jsonc"), JSON.stringify(body));
+  };
+
+  it("keeps exa off when the user config disables it, and still passes the key", () => {
+    writeUserConfig({ mcpServers: { exa: { enabled: false } } });
+
+    const exa = loadConfig().mcpServers?.exa;
+    expect(exa?.enabled).toBe(false);
+    expect(exa?.apiKey).toBe("test-exa-key");
+  });
+
+  it("keeps exa on by default when the user config has no exa entry", () => {
+    writeUserConfig({ mcpServers: { context7: { enabled: false } } });
+
+    expect(loadConfig().mcpServers?.exa).toEqual({ enabled: true, apiKey: "test-exa-key" });
+  });
+});

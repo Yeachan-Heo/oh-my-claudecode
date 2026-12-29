@@ -20,7 +20,7 @@ import type { InboundHandler, PlatformAdapter } from "./registry.js";
 export const RAFT_TOKEN_HEADER = "x-raft-bridge-token";
 export const RAFT_WAKE_PATH = "/wake";
 /** The notice injected for every accepted wake; the agent reads the messages through the raft CLI. */
-export const RAFT_WAKE_NOTICE = "Raft: nowe wiadomości, uruchom raft message check";
+export const RAFT_WAKE_NOTICE = "Raft: new messages, run raft message check";
 const RAFT_CHAT = "wake";
 const RAFT_SENDER_ID = "raft-bridge";
 const MAX_BODY_BYTES = 16_384;

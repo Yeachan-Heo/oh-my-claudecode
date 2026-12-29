@@ -113,7 +113,7 @@ describe('grep context hook', () => {
     const cwd = project();
     const run = runHook(bash('grep -rn needle .', './a.ts:3:  return needle(x);'), { cwd });
     expect(run.status).toBe(0);
-    expect(run.context).toContain('a.ts:3 w funkcji alpha');
+    expect(run.context).toContain('a.ts:3 in function alpha');
     expect(run.updated).toBe(false);
   });
 
@@ -146,7 +146,7 @@ describe('grep context hook', () => {
   it('adds the same block for a Grep tool result in content mode', () => {
     const cwd = project();
     const run = runHook(grepTool('a.ts:3:  return needle(x);'), { cwd });
-    expect(run.context).toContain('a.ts:3 w funkcji alpha');
+    expect(run.context).toContain('a.ts:3 in function alpha');
     expect(run.updated).toBe(false);
   });
 
@@ -180,7 +180,7 @@ describe('grep context hook', () => {
     it('reads the hit from the directory the search ran in, not from the session directory', () => {
       const cwd = nested();
       const run = runHook(bash('cd src && rg -n needle .', './a.ts:2:  return needle(1);'), { cwd });
-      expect(run.context).toContain('a.ts:2 w funkcji nestedFn');
+      expect(run.context).toContain('a.ts:2 in function nestedFn');
       expect(run.context).not.toContain('rootFn');
     });
 
@@ -190,8 +190,8 @@ describe('grep context hook', () => {
         bash('cd src && rg -n needle ..', '../src/a.ts:2:  return needle(1);\n../a.ts:2:  return needle(0);'),
         { cwd },
       );
-      expect(run.context).toContain('../src/a.ts:2 w funkcji nestedFn');
-      expect(run.context).toContain('../a.ts:2 w funkcji rootFn');
+      expect(run.context).toContain('../src/a.ts:2 in function nestedFn');
+      expect(run.context).toContain('../a.ts:2 in function rootFn');
       expect(run.context).not.toContain('outsideFn');
     });
 
@@ -210,9 +210,9 @@ describe('grep context hook', () => {
 
     it('keeps the session directory for a search without a cd, and for a cd that is only a pipeline stage', () => {
       const cwd = nested();
-      expect(runHook(bash('rg -n needle .', './a.ts:2:  return needle(0);'), { cwd }).context).toContain('a.ts:2 w funkcji rootFn');
+      expect(runHook(bash('rg -n needle .', './a.ts:2:  return needle(0);'), { cwd }).context).toContain('a.ts:2 in function rootFn');
       const piped = runHook(bash('cd src | rg -n needle .', './a.ts:2:  return needle(0);'), { cwd });
-      expect(piped.context).toContain('a.ts:2 w funkcji rootFn');
+      expect(piped.context).toContain('a.ts:2 in function rootFn');
     });
 
     // The expected name is the function in src/a.ts; null means the directory cannot be told, so no block and status skipped-cwd.
@@ -252,14 +252,14 @@ describe('grep context hook', () => {
         expect(run.context).toBe('');
         expect(lastStatus(tmp)).toBe('skipped-cwd');
       } else {
-        expect(run.context).toContain(`a.ts:2 w funkcji ${expected}`);
+        expect(run.context).toContain(`a.ts:2 in function ${expected}`);
       }
     });
 
     it('reads a Grep tool result from the session directory', () => {
       const cwd = nested();
       const run = runHook(grepTool('./a.ts:2:  return needle(0);'), { cwd });
-      expect(run.context).toContain('a.ts:2 w funkcji rootFn');
+      expect(run.context).toContain('a.ts:2 in function rootFn');
     });
   });
 
@@ -267,7 +267,7 @@ describe('grep context hook', () => {
     const cwd = project();
     const tmp = tempDir('omc-grep-repeat-');
     const payload = bash('grep -rn needle .', './a.ts:3:  return needle(x);');
-    expect(runHook(payload, { cwd, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+    expect(runHook(payload, { cwd, tmp }).context).toContain('a.ts:3 in function alpha');
     const second = runHook(payload, { cwd, tmp });
     expect(second.context).toBe('');
     expect(lastStatus(tmp)).toBe('skipped-repeat');
@@ -277,17 +277,17 @@ describe('grep context hook', () => {
     const cwd = project();
     const tmp = tempDir('omc-grep-dir-key-');
     const command = 'grep -rn needle .';
-    expect(runHook(bash(command, './a.ts:3:  return needle(x);'), { cwd, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+    expect(runHook(bash(command, './a.ts:3:  return needle(x);'), { cwd, tmp }).context).toContain('a.ts:3 in function alpha');
     const other = project();
-    expect(runHook(bash(command, './a.ts:3:  return needle(x);'), { cwd: other, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+    expect(runHook(bash(command, './a.ts:3:  return needle(x);'), { cwd: other, tmp }).context).toContain('a.ts:3 in function alpha');
   });
 
   it('annotates a Grep search that repeats the first one with another option', () => {
     const cwd = project();
     const tmp = tempDir('omc-grep-input-key-');
-    expect(runHook(grepTool('a.ts:3:  return needle(x);'), { cwd, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+    expect(runHook(grepTool('a.ts:3:  return needle(x);'), { cwd, tmp }).context).toContain('a.ts:3 in function alpha');
     const insensitive = grepTool('a.ts:3:  return needle(x);', { pattern: 'needle', '-i': true });
-    expect(runHook(insensitive, { cwd, tmp }).context).toContain('a.ts:3 w funkcji alpha');
+    expect(runHook(insensitive, { cwd, tmp }).context).toContain('a.ts:3 in function alpha');
   });
 
   it('skips a hit in a file type it does not read (README.md) and records skipped-unsupported', () => {
@@ -352,7 +352,7 @@ exit ${exitCode}
         cwd,
         env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
       });
-      expect(run.context).toContain('[Powiązane z grafu CodeGraph]');
+      expect(run.context).toContain('[Related from the CodeGraph graph]');
       expect(run.context).toContain('bar');
     });
 
@@ -365,8 +365,8 @@ exit ${exitCode}
         env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
       });
       expect(run.status).toBe(0);
-      expect(run.context).toContain('a.ts:3 w funkcji alpha');
-      expect(run.context).not.toContain('[Powiązane z grafu CodeGraph]');
+      expect(run.context).toContain('a.ts:3 in function alpha');
+      expect(run.context).not.toContain('[Related from the CodeGraph graph]');
     });
 
     it.skipIf(!posix)('adds no graph for a file newer than the index, and keeps the block', () => {
@@ -380,8 +380,8 @@ exit ${exitCode}
         cwd,
         env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
       });
-      expect(run.context).toContain('a.ts:3 w funkcji alpha');
-      expect(run.context).not.toContain('[Powiązane z grafu CodeGraph]');
+      expect(run.context).toContain('a.ts:3 in function alpha');
+      expect(run.context).not.toContain('[Related from the CodeGraph graph]');
     });
 
     it('adds the plain block, and no graph, when there is no index', () => {
@@ -392,8 +392,8 @@ exit ${exitCode}
         env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
       });
       expect(run.status).toBe(0);
-      expect(run.context).toContain('a.ts:3 w funkcji alpha');
-      expect(run.context).not.toContain('[Powiązane z grafu CodeGraph]');
+      expect(run.context).toContain('a.ts:3 in function alpha');
+      expect(run.context).not.toContain('[Related from the CodeGraph graph]');
     });
 
     it('adds no graph when the graph switch is on but the context switch is off', () => {
@@ -419,8 +419,8 @@ exit ${exitCode}
         cwd,
         env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
       });
-      expect(run.context).toContain('a.ts:2 w funkcji nestedFn');
-      expect(run.context).toContain('[Powiązane z grafu CodeGraph]');
+      expect(run.context).toContain('a.ts:2 in function nestedFn');
+      expect(run.context).toContain('[Related from the CodeGraph graph]');
       expect(run.context).toContain('bar');
     });
 
@@ -437,8 +437,8 @@ exit ${exitCode}
         cwd,
         env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
       });
-      expect(run.context).toContain('a.ts:2 w funkcji nestedFn');
-      expect(run.context).not.toContain('[Powiązane z grafu CodeGraph]');
+      expect(run.context).toContain('a.ts:2 in function nestedFn');
+      expect(run.context).not.toContain('[Related from the CodeGraph graph]');
     });
 
     it.skipIf(!posix)('adds no graph for a search made after a cd out of the project, and keeps the block', () => {
@@ -451,8 +451,8 @@ exit ${exitCode}
         cwd,
         env: { OMC_GREP_GRAPH: '1', OMC_CODEGRAPH_BIN: bin },
       });
-      expect(run.context).toContain('a.ts:2 w funkcji outsideFn');
-      expect(run.context).not.toContain('[Powiązane z grafu CodeGraph]');
+      expect(run.context).toContain('a.ts:2 in function outsideFn');
+      expect(run.context).not.toContain('[Related from the CodeGraph graph]');
     });
   });
 });

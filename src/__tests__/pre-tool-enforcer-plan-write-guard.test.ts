@@ -1048,6 +1048,37 @@ describe('plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1)', () => {
     }
   });
 
+  it('allows any file in the planOutput.directory copy target inside the project, and nothing else', () => {
+    writeModeState(omcRoot, 'ralplan', liveState());
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    mkdirSync(join(repo, 'docs', 'plans'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ planOutput: { directory: 'docs/plans' } }));
+    try {
+      expect(verdictOf(phaseCall('Write', 'docs/plans/plan.md')), 'planOutput copy').toBe('allow');
+      expect(verdictOf(phaseCall('Write', 'docs/other.txt')), 'other file under docs').toBe('deny');
+      expect(verdictOf(phaseCall('Write', 'src/a.ts')), 'source file').toBe('deny');
+    } finally {
+      rmSync(join(repo, '.claude'), { recursive: true, force: true });
+      rmSync(join(repo, 'docs'), { recursive: true, force: true });
+    }
+  });
+
+  it('gives no root to a planOutput.directory that is absolute or links out of the project', () => {
+    writeModeState(omcRoot, 'ralplan', liveState());
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    try {
+      writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ planOutput: { directory: outside } }));
+      expect(verdictOf(phaseCall('Write', join(outside, 'x.md'))), 'absolute directory').toBe('deny');
+
+      writeFileSync(join(repo, '.claude', 'omc.jsonc'), JSON.stringify({ planOutput: { directory: 'docs/plans' } }));
+      symlinkSync(outside, join(repo, 'docs'), 'dir');
+      expect(verdictOf(phaseCall('Write', 'docs/plans/x.md')), 'directory that links out of the project').toBe('deny');
+    } finally {
+      rmSync(join(repo, '.claude'), { recursive: true, force: true });
+      rmSync(join(repo, 'docs'), { recursive: true, force: true });
+    }
+  });
+
   it('allows any file in the plans directories: the configured plansDirectory and the shared Claude plans directory', () => {
     writeModeState(omcRoot, 'ralplan', liveState());
     mkdirSync(join(repo, '.claude'), { recursive: true });

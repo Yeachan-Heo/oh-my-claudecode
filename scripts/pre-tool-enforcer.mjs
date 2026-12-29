@@ -1221,13 +1221,17 @@ function frontmatterNameOf(text) {
   return value.replace(/^(['"])(.*)\1$/, '$2');
 }
 
-// routing.forceInherit as omc.jsonc sets it: the project file first, then the user file (config.jsonc), and the first file
-// that sets it wins, as for the model aliases. Read once per Agent/Task call, by resolveGroupAliasModel.
-function omcJsoncForceInherit(directory) {
+// The omc config files in lookup order: the project file first, then the user file (config.jsonc).
+function omcJsoncFiles(directory) {
   const userFile = join(process.platform === 'win32'
     ? (process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'))
     : (process.env.XDG_CONFIG_HOME || join(homedir(), '.config')), 'claude-omc', 'config.jsonc');
-  for (const path of [join(directory || process.cwd(), '.claude', 'omc.jsonc'), userFile]) {
+  return [join(directory || process.cwd(), '.claude', 'omc.jsonc'), userFile];
+}
+
+// routing.forceInherit as omc.jsonc sets it: the first file that sets it wins, as for the model aliases. Read once per Agent/Task call, by resolveGroupAliasModel.
+function omcJsoncForceInherit(directory) {
+  for (const path of omcJsoncFiles(directory)) {
     const value = readJsoncObject(path)?.routing?.forceInherit;
     if (typeof value === 'boolean') return value;
   }
@@ -4533,7 +4537,7 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
 
 // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1). While ralplan, or deep-interview in its deep-interview phase,
 // is live for the session, a call without agent_type (the main session) may write only inside the OMC state root, the plan
-// directories of planDirectories and the project memory directories under the Claude config directory. Live means active,
+// directories of planDirectories, the planOutput.directory copy target inside the project (planOutputRoots) and the project memory directories under the Claude config directory. Live means active,
 // not stale (see isStaleModeState) and not awaiting confirmation. A live state of any other mode in MODE_STATE_FILES or of
 // autoresearch silences the guard: that mode is the work the planning hands to. Only the write tools (isWriteTool) are checked.
 const PLAN_PHASE_MODES = [
@@ -4594,10 +4598,23 @@ function agentDisallowedTools(subagentType) {
   return line.split(',').map((name) => name.trim()).filter(Boolean);
 }
 
+// The planOutput.directory copy target (src/config/plan-output.ts): the first omc config file that sets a non-blank value wins. A value
+// that getPlanOutputDirectory rejects (absolute, `~`, or with `..`) gives no root. The root is the real path of the directory, and it is a
+// root only when it lies strictly inside the project: a link that leads out of the project, or the project itself, gives none.
+function planOutputRoots(cwd) {
+  const value = omcJsoncFiles(cwd).map((path) => readJsoncObject(path)?.planOutput?.directory)
+    .find((candidate) => typeof candidate === 'string' && candidate.trim() !== '')?.trim();
+  if (value === undefined || value.includes('..') || value.startsWith('~') || isAbsolute(value)) return [];
+  const project = walkKernelPath(cwd, cwd);
+  const real = walkKernelPath(resolve(cwd, value), cwd);
+  return project !== null && real !== null && insideRoot(real, project) ? [real] : [];
+}
+
 function planPhaseWriteRoots(stateDir, cwd) {
-  return [dirname(stateDir), ...planDirectories(cwd).map((entry) => entry.path), ...claudeMemoryDirectories()]
+  const roots = [dirname(stateDir), ...planDirectories(cwd).map((entry) => entry.path), ...claudeMemoryDirectories()]
     .map((root) => walkKernelPath(root, cwd))
     .filter((root) => root !== null);
+  return [...roots, ...planOutputRoots(cwd)];
 }
 
 function insideRoot(path, root) {

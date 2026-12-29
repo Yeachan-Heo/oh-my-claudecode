@@ -110,6 +110,18 @@ describe.each(detectors)('keyword detector quality gate for knowledge work (OMC_
     expect(context).not.toContain(EXECUTION_GATE);
   });
 
+  it('adds the planning gate once for the /oh-my-claudecode:ralplan slash form, as for the bare word', () => {
+    const context = run(
+      fixtureProject(),
+      '/oh-my-claudecode:ralplan przygotuj raport o rynku i strategię dla interesariuszy',
+      'session-gate-slash-plan',
+      ON,
+    );
+
+    expect(context.split(GATE_START).length - 1).toBe(1);
+    expect(context).toContain(PLANNING_GATE);
+  });
+
   it('gives no gate line when the stored mode is dev, even for a knowledge prompt', () => {
     const cwd = fixtureProject();
     writeWorkContextMode(join(cwd, '.omc'), 'dev');

@@ -306,11 +306,11 @@ function parseBackgroundTaskLimit(value: string | undefined): number | null {
 export function loadEnvConfig(): Partial<PluginConfig> {
   const config: Partial<PluginConfig> = {};
 
-  // MCP API keys
+  // MCP API keys. The key sets only apiKey: enabled stays with the file layers (or the default), so an explicit off in the config wins.
   if (process.env.EXA_API_KEY) {
     config.mcpServers = {
       ...config.mcpServers,
-      exa: { enabled: true, apiKey: process.env.EXA_API_KEY },
+      exa: { apiKey: process.env.EXA_API_KEY },
     };
   }
 
