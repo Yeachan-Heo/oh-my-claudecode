@@ -1,0 +1,353 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, describe, expect, it } from 'vitest';
+
+// Replays the default hook sequence for a realistic coding turn and bounds the characters that reach the model.
+// The verifier used to repeat the same success advisories on every Edit and on every Read after the tenth, so the
+// accumulated context grew linearly with the session. This replay catches that regression without depending on
+// any opt-in switch.
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const HOOKS = (JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as {
+  hooks: Record<string, Array<{ matcher?: string; hooks: Array<{ type?: string; command?: string; args?: string[]; timeout?: number; if?: string; async?: boolean }> }>>;
+}).hooks;
+
+const VERIFIER_ARGS = (HOOKS.PostToolUse ?? [])
+  .flatMap(group => group.hooks)
+  .find(hook => hook.command === 'node' && (hook.args ?? []).some(arg => arg.endsWith('post-tool-verifier.mjs')))?.args ?? [];
+
+const TEMP_DIRS: string[] = [];
+afterAll(() => {
+  for (const dir of TEMP_DIRS) rmSync(dir, { recursive: true, force: true });
+});
+
+interface HookCall {
+  event: string;
+  script: string;
+  text: string;
+  chars: number;
+}
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  TEMP_DIRS.push(dir);
+  return dir;
+}
+
+function makeProject(): string {
+  const root = tempDir('omc-hook-budget-');
+  mkdirSync(join(root, 'src'), { recursive: true });
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'demo', version: '1.0.0', scripts: { test: 'node --test' } }));
+  writeFileSync(join(root, 'README.md'), '# Demo project\n\nA small demo service used to replay the default OMC hooks.\n');
+  writeFileSync(join(root, 'AGENTS.md'), '# Agent notes\n\nWork in small patches and run the tests after each change.\n');
+  writeFileSync(join(root, 'src', 'app.js'), 'export function add(a, b) {\n  return a + b;\n}\n');
+  writeFileSync(join(root, 'src', 'app.test.js'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './app.js';\ntest('add', () => assert.equal(add(1, 2), 3));\n");
+  execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'pipe' });
+  return root;
+}
+
+function matcherMatches(matcher: string | undefined, toolName: string | undefined): boolean {
+  if (!matcher || matcher === '*') return true;
+  if (!toolName) return false;
+  try {
+    return new RegExp(matcher).test(toolName);
+  } catch {
+    return matcher === toolName;
+  }
+}
+
+function ifMatches(condition: string | undefined, toolName: string | undefined, toolInput: Record<string, unknown>): boolean {
+  if (!condition) return true;
+  const match = /^([A-Za-z0-9_]+)\((.*)\)$/.exec(condition);
+  if (!match) return true;
+  const [, name, pattern] = match;
+  if (name !== toolName) return false;
+  const target = name === 'Bash' ? String(toolInput.command ?? '') : JSON.stringify(toolInput);
+  const regex = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+  return regex.test(target);
+}
+
+function modelFacingText(stdout: string): string {
+  const trimmed = stdout.trim();
+  if (!trimmed) return '';
+  let parsed: Record<string, any>;
+  try {
+    parsed = JSON.parse(trimmed) as Record<string, any>;
+  } catch {
+    return trimmed;
+  }
+  const parts: string[] = [];
+  const specific = parsed.hookSpecificOutput;
+  if (specific && typeof specific === 'object') {
+    if (typeof specific.additionalContext === 'string') parts.push(specific.additionalContext);
+    if (typeof specific.permissionDecisionReason === 'string') parts.push(specific.permissionDecisionReason);
+    if (specific.updatedToolOutput !== undefined) parts.push(JSON.stringify(specific.updatedToolOutput));
+  }
+  if (parsed.decision === 'block' && typeof parsed.reason === 'string') parts.push(parsed.reason);
+  return parts.join('\n');
+}
+
+function hookEnv(home: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    NODE_ENV: 'test',
+    DISABLE_OMC: '',
+    OMC_SKIP_HOOKS: '',
+    OMC_QUIET: '0',
+    OMC_CONTEXT_DEDUP: '',
+    OMC_STATE_DIR: '',
+    CLAUDE_PLUGIN_ROOT: REPO_ROOT,
+    HOME: home,
+    USERPROFILE: home,
+    CLAUDE_CONFIG_DIR: join(home, '.claude'),
+  };
+}
+
+let verifierRunSequence = 0;
+
+/** Runs only the default PostToolUse verifier, so repeated calls can share one config directory without other hooks. */
+function runPostToolVerifier(
+  home: string,
+  project: string,
+  transcript: string,
+  sessionId: string,
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  toolResponse: unknown,
+): string {
+  if (VERIFIER_ARGS.length === 0) throw new Error('post-tool-verifier.mjs is not registered in hooks.json');
+  const args = VERIFIER_ARGS.map(arg => arg.replaceAll('${CLAUDE_PLUGIN_ROOT}', REPO_ROOT));
+  const result = spawnSync('node', args, {
+    cwd: project,
+    env: hookEnv(home),
+    input: JSON.stringify({
+      session_id: sessionId,
+      transcript_path: transcript,
+      cwd: project,
+      hook_event_name: 'PostToolUse',
+      tool_name: toolName,
+      tool_input: toolInput,
+      tool_response: toolResponse,
+      tool_use_id: `toolu_budget_${verifierRunSequence++}`,
+    }),
+    encoding: 'utf-8',
+    timeout: 30_000,
+  });
+  if (result.status !== 0) {
+    throw new Error(`PostToolUse post-tool-verifier.mjs exited ${result.status}: ${result.stderr}`);
+  }
+  return modelFacingText(String(result.stdout ?? ''));
+}
+
+function replay(calls: HookCall[], event: string, input: Record<string, unknown>, home: string, toolName?: string): void {
+  const env = hookEnv(home);
+  for (const group of HOOKS[event] ?? []) {
+    if (!matcherMatches(group.matcher, toolName)) continue;
+    for (const hook of group.hooks) {
+      if (hook.type !== 'command' || hook.command !== 'node') continue;
+      if (!ifMatches(hook.if, toolName, (input.tool_input as Record<string, unknown>) ?? {})) continue;
+      const args = (hook.args ?? []).map(arg => arg.replaceAll('${CLAUDE_PLUGIN_ROOT}', REPO_ROOT));
+      if (args.length === 0) continue;
+      const script = basename(args[args.length - 1]);
+      const result = spawnSync('node', args, {
+        cwd: String(input.cwd),
+        env,
+        input: JSON.stringify(input),
+        encoding: 'utf-8',
+        timeout: Math.max(30_000, Math.min((hook.timeout ?? 10) * 1000, 60_000)),
+      });
+      if (result.status !== 0) {
+        throw new Error(`${event} ${script} exited ${result.status}: ${result.stderr}`);
+      }
+      const text = modelFacingText(String(result.stdout ?? ''));
+      calls.push({ event, script, text, chars: text.length });
+    }
+  }
+}
+
+describe('default hook context budget', () => {
+  it('bounds the characters injected over the replayed tool sequence and repeats no verifier advisory', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-replay';
+    const base = (event: string) => ({
+      session_id: sessionId,
+      transcript_path: transcript,
+      cwd: project,
+      hook_event_name: event,
+    });
+    const calls: HookCall[] = [];
+
+    replay(calls, 'SessionStart', { ...base('SessionStart'), source: 'startup', model: 'claude-sonnet-4-5' }, home);
+
+    replay(calls, 'UserPromptSubmit', {
+      ...base('UserPromptSubmit'),
+      prompt: 'Please fix the failing assertion in src/app.test.js and run the tests.',
+    }, home);
+
+    const readInput = { file_path: join(project, 'src', 'app.js') };
+    const readResponse = {
+      type: 'text',
+      file: { filePath: readInput.file_path, content: readFileSync(readInput.file_path, 'utf-8'), numLines: 3, startLine: 1, totalLines: 3 },
+    };
+    const editInput = { file_path: join(project, 'src', 'app.js'), old_string: 'return a + b;', new_string: 'return a + b; // validated' };
+    const editResponse = {
+      filePath: editInput.file_path,
+      oldString: editInput.old_string,
+      newString: editInput.new_string,
+      originalFile: readFileSync(editInput.file_path, 'utf-8'),
+      structuredPatch: [],
+      userModified: false,
+    };
+    const bashInput = { command: 'npm test', description: 'Run tests' };
+    const bashResponse = { stdout: 'ok 1 - add\n', stderr: '', interrupted: false, isImage: false };
+    const agentInput = { description: 'Inspect tests', prompt: 'Review src/app.test.js.', subagent_type: 'explore' };
+    const agentResponse = 'Agent completed: one missing edge case found.';
+
+    const runTool = (toolName: string, toolInput: Record<string, unknown>, toolResponse: unknown) => {
+      const toolUseId = `toolu_${toolName}_${calls.length}`;
+      replay(calls, 'PreToolUse', {
+        ...base('PreToolUse'), tool_name: toolName, tool_input: toolInput, tool_use_id: toolUseId,
+      }, home, toolName);
+      replay(calls, 'PostToolUse', {
+        ...base('PostToolUse'), tool_name: toolName, tool_input: toolInput, tool_response: toolResponse, tool_use_id: toolUseId,
+      }, home, toolName);
+    };
+
+    for (let i = 0; i < 12; i += 1) runTool('Read', readInput, readResponse);
+    for (let i = 0; i < 4; i += 1) runTool('Edit', editInput, editResponse);
+    runTool('Bash', bashInput, bashResponse);
+    runTool('Agent', agentInput, agentResponse);
+
+    replay(calls, 'Stop', { ...base('Stop'), stop_hook_active: false, last_assistant_message: 'Done.' }, home);
+
+    const total = calls.reduce((sum, call) => sum + call.chars, 0);
+    const verifier = calls.filter(call => call.script === 'post-tool-verifier.mjs').map(call => call.text);
+    expect(verifier.filter(text => text.includes('Code modified.')).length).toBe(1);
+    expect(verifier.filter(text => text.includes('Extensive reading')).length).toBe(1);
+    expect(total).toBeLessThanOrEqual(1350);
+  }, 60_000);
+
+  it('suppresses repeated Write, TodoWrite, background Bash/Agent, Grep, and Glob advisories once per session', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-advisory-paths';
+    const post = (toolName: string, toolInput: Record<string, unknown>, toolResponse: unknown) =>
+      runPostToolVerifier(home, project, transcript, sessionId, toolName, toolInput, toolResponse);
+    const count = (texts: string[], marker: string) => texts.filter(text => text.includes(marker)).length;
+
+    const writeInput = { file_path: join(project, 'src', 'created.js'), content: 'export const created = true;\n' };
+    const writeResponse = { type: 'create', filePath: writeInput.file_path, content: writeInput.content, structuredPatch: [] };
+    expect(count([
+      post('Write', writeInput, writeResponse),
+      post('Write', writeInput, writeResponse),
+    ], 'File written. Test the changes')).toBe(1);
+
+    const todoCases: ReadonlyArray<readonly [string, string]> = [
+      ['Todos have been created.', 'Todo list updated. Proceed with next task'],
+      ['Todo list completed.', 'Task marked complete. Continue with remaining todos'],
+      ['Todo item marked in_progress.', 'Task marked in progress. Focus on completing this task'],
+    ];
+    for (const [response, marker] of todoCases) {
+      expect(count([
+        post('TodoWrite', { todos: [] }, response),
+        post('TodoWrite', { todos: [] }, response),
+      ], marker)).toBe(1);
+    }
+
+    const bashInput = { command: 'sleep 30', run_in_background: true };
+    const bashResponse = 'Command running in background with ID: b1.';
+    expect(count([
+      post('Bash', bashInput, bashResponse),
+      post('Bash', bashInput, bashResponse),
+    ], 'Background operation detected.')).toBe(1);
+
+    const backgroundAgentInput = { description: 'Inspect tests', prompt: 'Review the test file.', subagent_type: 'explore', run_in_background: true };
+    const backgroundAgentResponse = 'Async agent launched';
+    expect(count([
+      post('Agent', backgroundAgentInput, backgroundAgentResponse),
+      post('Agent', backgroundAgentInput, backgroundAgentResponse),
+    ], 'Background task launched.')).toBe(1);
+
+    const foregroundAgentInput = { description: 'Inspect tests', prompt: 'Review the test file.', subagent_type: 'explore' };
+    const foregroundTexts: string[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      foregroundTexts.push(post('Agent', foregroundAgentInput, 'Agent completed: no issues found.'));
+    }
+    expect(count(foregroundTexts, 'Multiple tasks delegated')).toBe(1);
+
+    const grepInput = { pattern: 'missing_symbol' };
+    const grepResponse = 'No matches found.';
+    expect(count([
+      post('Grep', grepInput, grepResponse),
+      post('Grep', grepInput, grepResponse),
+    ], 'Verify pattern syntax')).toBe(1);
+
+    const globInput = { pattern: 'missing-*.js' };
+    const globResponse = 'No files found.';
+    expect(count([
+      post('Glob', globInput, globResponse),
+      post('Glob', globInput, globResponse),
+    ], 'No files matched pattern')).toBe(1);
+  }, 60_000);
+
+  it('keeps advisory suppression per session in one shared config directory', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const editInput = { file_path: join(project, 'src', 'app.js'), old_string: 'return a + b;', new_string: 'return a + b + 0;' };
+    const editResponse = {
+      filePath: editInput.file_path,
+      oldString: editInput.old_string,
+      newString: editInput.new_string,
+      originalFile: readFileSync(editInput.file_path, 'utf-8'),
+      structuredPatch: [],
+      userModified: false,
+    };
+    const post = (sessionId: string) =>
+      runPostToolVerifier(home, project, transcript, sessionId, 'Edit', editInput, editResponse);
+
+    const firstSession = [post('hook-budget-session-a'), post('hook-budget-session-a')];
+    const secondSession = [post('hook-budget-session-b'), post('hook-budget-session-b')];
+    expect(firstSession[0]).toContain('Code modified.');
+    expect(firstSession[1]).not.toContain('Code modified.');
+    expect(secondSession[0]).toContain('Code modified.');
+    expect(secondSession[1]).not.toContain('Code modified.');
+  }, 30_000);
+
+  it('repeats failure and dynamic verifier messages instead of suppressing them', () => {
+    const home = tempDir('omc-hook-budget-home-');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    const project = makeProject();
+    const transcript = join(project, 'session.jsonl');
+    writeFileSync(transcript, '');
+    const sessionId = 'hook-budget-dynamic';
+    const post = (toolName: string, toolInput: Record<string, unknown>, toolResponse: unknown) =>
+      runPostToolVerifier(home, project, transcript, sessionId, toolName, toolInput, toolResponse);
+
+    const bashInput = { command: 'npm test' };
+    const bashFailure = 'Error: Exit code 1';
+    const failures = [post('Bash', bashInput, bashFailure), post('Bash', bashInput, bashFailure)];
+    expect(failures.filter(text => text.includes('Command failed. Please investigate')).length).toBe(2);
+
+    const agentInput = { description: 'Large result', prompt: 'Summarize the log.', subagent_type: 'explore', run_in_background: true };
+    const truncatedResponse = 'x'.repeat(20_001);
+    const dynamic = [post('Agent', agentInput, truncatedResponse), post('Agent', agentInput, truncatedResponse)];
+    expect(dynamic.filter(text => text.includes('Agent result stream clipped for context safety')).length).toBe(2);
+
+    // The dynamic answer cleared its advisory key, so the repeatable background advisory is still unclaimed.
+    const laterBackground = [post('Agent', agentInput, 'Async agent launched'), post('Agent', agentInput, 'Async agent launched')];
+    expect(laterBackground.filter(text => text.includes('Background task launched.')).length).toBe(1);
+  }, 30_000);
+});

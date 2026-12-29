@@ -109,6 +109,37 @@ describe('stalled waiters', () => {
     expect(stalledWaitersNotice([])).toBe('');
   });
 
+  it('treats boolean delivered: true and empty-string alias fallbacks as delivered', () => {
+    writeFileSync(
+      join(mailbox, 'leader-fixed.json'),
+      JSON.stringify({
+        messages: [
+          { message_id: 'b1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered: true },
+          { message_id: 'b2', from_worker: 'worker-2', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered_at: '', deliveredAt: MINUTES_AGO },
+          { message_id: 'b3', from_worker: 'worker-3', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered_at: '   ', delivered: true },
+          { message_id: 'u1', from_worker: 'worker-4', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered: false },
+        ],
+      }),
+    );
+
+    const waiters = stalledWaiters(omcRoot, SESSION, NOW);
+    expect(waiters).toEqual([expect.objectContaining({ id: 'worker-4', messageIds: ['u1'] })]);
+  });
+
+  it('keeps only the last legacy jsonl row per message id', () => {
+    const lines = [
+      JSON.stringify({ message_id: 'j1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO }),
+      JSON.stringify({ message_id: 'j1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered_at: new Date(NOW).toISOString() }),
+      JSON.stringify({ id: 'j2', from: 'worker-2', to: 'leader-fixed', created_at: MINUTES_AGO }),
+      JSON.stringify({ id: 'j2', from: 'worker-2', to: 'leader-fixed', created_at: MINUTES_AGO, delivered: true }),
+      JSON.stringify({ message_id: 'j3', from_worker: 'worker-3', to_worker: 'leader-fixed', created_at: MINUTES_AGO }),
+    ];
+    writeFileSync(join(mailbox, 'leader-fixed.jsonl'), `${lines.join('\n')}\n`);
+
+    const waiters = stalledWaiters(omcRoot, SESSION, NOW);
+    expect(waiters).toEqual([expect.objectContaining({ id: 'worker-3', messageIds: ['j3'] })]);
+  });
+
   it('reads an undelivered message in the bare-array and the legacy jsonl mailbox shapes', () => {
     writeFileSync(
       join(mailbox, 'leader-fixed.json'),
