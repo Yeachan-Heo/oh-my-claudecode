@@ -2,7 +2,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -29,8 +29,25 @@ describe('a worker-started rebase that finishes between two owners', () => {
     }).trim();
   }
 
-  /** An owner sees the worker's paused rebase onto `target` and stops, unless it is kept. */
-  async function stopOwnerDuringRebase(reflogs: 'on' | 'off', target: 'leader' | 'foreign', keepOwner = false) {
+  /** Makes one of Git's rebase files unreadable: a directory takes its place until the returned call. */
+  function hideRebaseFile(cwd: string, name: string): () => void {
+    const found = git(cwd, 'rev-parse', '--git-path', `rebase-merge/${name}`);
+    const path = isAbsolute(found) ? found : join(cwd, found);
+    renameSync(path, `${path}.hidden`);
+    mkdirSync(path);
+    return () => {
+      rmdirSync(path);
+      renameSync(`${path}.hidden`, path);
+    };
+  }
+
+  /**
+   * An owner sees the worker's paused rebase onto `target` and stops, unless it is kept.
+   * With `unreadable`, its first look cannot read that file of the rebase.
+   */
+  async function stopOwnerDuringRebase(
+    reflogs: 'on' | 'off', target: 'leader' | 'foreign', keepOwner = false, unreadable?: string,
+  ) {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -64,7 +81,9 @@ describe('a worker-started rebase that finishes between two owners', () => {
     git(repoRoot, 'commit', '-q', '-m', 'other work');
     if (target === 'foreign') git(repoRoot, 'checkout', '-q', leaderBranch);
     expect(() => git(worker.worktreePath, 'rebase', target === 'foreign' ? 'foreign' : leaderBranch)).toThrow();
+    const restore = unreadable ? hideRebaseFile(worker.worktreePath, unreadable) : undefined;
     await owner.pollOnce();
+    restore?.();
     expect(git(worker.worktreePath, 'status')).toContain('rebase in progress');
     if (!keepOwner) {
       await owner.drainAndStop({ handOff: true });
@@ -201,6 +220,52 @@ describe('a worker-started rebase that finishes between two owners', () => {
 
       await startSuccessor();
       expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+    },
+    30_000,
+  );
+
+  const unreadableFiles = (['head-name', 'orig-head', 'onto'] as const)
+    .flatMap(name => (['on', 'off'] as const).map(reflogs => [name, reflogs] as const));
+
+  it.each(unreadableFiles)('merges the result after one failed read of %s with reflogs %s', async (name, reflogs) => {
+    const { owner, finish, inLeader } = await stopOwnerDuringRebase(reflogs, 'leader', true, name);
+    await owner.pollOnce();
+    const resolved = finish();
+
+    for (let poll = 0; poll < 3; poll += 1) await owner.pollOnce();
+    expect(inLeader(resolved)).toBe(true);
+  }, 30_000);
+
+  it.each(unreadableFiles)('lets the next owner merge the result after one failed read of %s with reflogs %s', async (name, reflogs) => {
+    const { owner, finish, startSuccessor, inLeader } = await stopOwnerDuringRebase(reflogs, 'leader', true, name);
+    await owner.pollOnce();
+    await owner.drainAndStop({ handOff: true });
+    const resolved = finish();
+
+    await startSuccessor();
+    expect(inLeader(resolved)).toBe(true);
+  }, 30_000);
+
+  it.each(unreadableFiles)('publishes nothing from another branch after one failed read of %s with reflogs %s', async (name, reflogs) => {
+    const { base, owner, finish } = await stopOwnerDuringRebase(reflogs, 'foreign', true, name);
+    await owner.pollOnce();
+    finish();
+
+    for (let poll = 0; poll < 3; poll += 1) await owner.pollOnce();
+    expect(fixture.getBranchSha(fixture.leaderBranch)).toBe(base);
+  }, 30_000);
+
+  it.each(unreadableFiles.flatMap(row => (['finish', 'abort'] as const).map(how => [...row, how] as const)))(
+    'does not bring back commits the leader removed between a failed read of %s and the next with reflogs %s (%s)',
+    async (name, reflogs, how) => {
+      const { repoRoot, worker, base, owner, finish } = await stopOwnerDuringRebase(reflogs, 'leader', true, name);
+      git(repoRoot, 'reset', '-q', '--hard', base);
+      await owner.pollOnce();
+      if (how === 'finish') finish();
+      else git(worker.worktreePath, 'rebase', '--abort');
+
+      for (let poll = 0; poll < 3; poll += 1) await owner.pollOnce();
+      expect(existsSync(join(repoRoot, 'other.txt'))).toBe(false);
     },
     30_000,
   );

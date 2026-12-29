@@ -244,6 +244,10 @@ interface WorkerEntry {
     baseSha?: string;
     /** For an adopted rebase: saved in place of `baseSha` while it runs, so another owner checks the rewrite first. */
     evidence?: RetiredBaseEvidence;
+    /** For an adopted rebase: the leader tip when it was first seen. */
+    leaderSha?: string;
+    /** Git's files could not all be read, so the next look at the running rebase reads them again. */
+    incomplete?: boolean;
   };
   /** `${leaderSha}:${workerSha}` of the last leader-sync refusal reported to the leader inbox. */
   leaderBlockedKey?: string;
@@ -805,23 +809,35 @@ export async function startMergeOrchestrator(
    * hand-off, or one the worker started itself. Its resolution then sets the base as for a rebase this process
    * started. `onto` counts only when it is an ancestor of the leader, because the worker's Git state is not trusted.
    * A rebase of another branch leaves the worker branch where it is, so its own tip is then the original one.
+   * A failed read is repeated on every look while the rebase runs; until one succeeds, the first record stays.
    */
   function adoptRebase(entry: WorkerEntry, rebaseDir: string): void {
-    if (entry.rebase) return;
+    const earlier = entry.rebase;
+    if (earlier && !earlier.incomplete) return;
     let originalSha = entry.lastObservedSha;
     let onto: string | undefined;
     let target: string | undefined;
-    let leaderSha: string | undefined;
+    let leaderSha = earlier?.leaderSha;
+    let incomplete = false;
+    const read = (name: string): string => {
+      const text = readFileSync(join(rebaseDir, name), 'utf-8').trim();
+      if (!text) throw new Error(`rebase_state_empty:${name}`);
+      return text;
+    };
     try {
-      leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
-      if (readFileSync(join(rebaseDir, 'head-name'), 'utf-8').trim() === `refs/heads/${entry.workerBranch}`) {
-        originalSha = readFileSync(join(rebaseDir, 'orig-head'), 'utf-8').trim() || originalSha;
-      }
-      const candidate = readFileSync(join(rebaseDir, 'onto'), 'utf-8').trim();
+      const currentLeaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+      leaderSha ??= currentLeaderSha;
+      if (read('head-name') === `refs/heads/${entry.workerBranch}`) originalSha = read('orig-head');
+      const candidate = read('onto');
       if (OBJECT_SHA.test(candidate)) target = candidate;
-      if (candidate && isAncestor(candidate, leaderSha)) onto = candidate;
+      if (isAncestor(candidate, currentLeaderSha)) onto = candidate;
     } catch {
       // Without Git's files the rebase still resolves; its base stays unknown.
+      if (earlier) {
+        earlier.leaderSha = leaderSha;
+        return;
+      }
+      incomplete = true;
     }
     const baseSha = entry.baseSha ?? entry.retiredBase?.baseSha;
     const evidence: RetiredBaseEvidence | undefined = entry.baseSha
@@ -835,7 +851,12 @@ export async function startMergeOrchestrator(
         ...(target ? { target } : {}),
       }
       : undefined;
-    entry.rebase = { originalSha, onto, ...(baseSha ? { baseSha } : {}), ...(evidence ? { evidence } : {}) };
+    entry.rebase = {
+      originalSha, onto, leaderSha,
+      ...(baseSha ? { baseSha } : {}),
+      ...(evidence ? { evidence } : {}),
+      ...(incomplete ? { incomplete } : {}),
+    };
   }
 
   function isAncestor(ancestor: string, descendant: string): boolean {
