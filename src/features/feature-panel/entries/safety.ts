@@ -114,7 +114,7 @@ const group: GroupFile = {
           { value: 'require', label: 'Refuse the command when its snapshot is incomplete' },
         ],
       },
-      whenUnset: { state: 'off' },
+      whenUnset: { state: 'depends', note: 'On only in an unattended run or a team worker, and only the save before each program. 0 turns it off.' },
       effects: [
         {
           kind: 'git-or-github',
@@ -135,7 +135,7 @@ const group: GroupFile = {
         {
           kind: 'removes-protection',
           when: 'off',
-          text: 'Destructive git commands run without a copy of the uncommitted work.',
+          text: 'Programs and destructive git commands run without a copy of the uncommitted work, also in an unattended run.',
         },
       ],
       surface: 'session',

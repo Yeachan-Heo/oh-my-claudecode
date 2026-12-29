@@ -137,6 +137,28 @@ export function clearToolActivity(stateRoot, sessionId) {
  */
 export function unattendedRuns(stateRoot, sessionId, now = Date.now()) {
   const activity = activityOf(stateRoot, sessionId);
+  return activeRuns(stateRoot, sessionId, (state, mode) => isLive(state, mode, sessionId, now, activity));
+}
+
+/**
+ * Whether the session is in an unattended run, for a guard that must not end before the run does. A state that names the
+ * session counts however old it is, because a long turn does not touch it. A state that names no session would count in every
+ * session, so it counts for STALE_STATE_THRESHOLD_MS after its last known time, and not at all without one. For autopilot and
+ * team, state_write names the session and the time in `_meta` only (see getStateSessionOwner in src/lib/mode-state-io.ts).
+ */
+export function inUnattendedRun(stateRoot, sessionId, now = Date.now()) {
+  return activeRuns(stateRoot, sessionId, (state) => {
+    const owner = state._meta?.sessionId || state.session_id;
+    if (owner) return owner === sessionId;
+    const times = [state.last_checked_at, state.updated_at, state.started_at, state._meta?.updatedAt, state._meta?.written_at]
+      .map((value) => Date.parse(value))
+      .filter(Number.isFinite);
+    return times.length > 0 && now - Math.max(...times) <= STALE_STATE_THRESHOLD_MS;
+  }).length > 0;
+}
+
+/** The active runs one session can count, earliest start first. `live(state, mode)` judges the age of a state file; a graph run has a pid instead. */
+function activeRuns(stateRoot, sessionId, live) {
   const runs = [];
   for (const mode of GUARDED_MODES) {
     try {
@@ -152,7 +174,7 @@ export function unattendedRuns(stateRoot, sessionId, now = Date.now()) {
       const state = readJson(modeStatePath(stateRoot, mode, sessionId));
       if (!state || state.active !== true) continue;
       if (typeof state.session_id === 'string' && sessionId && state.session_id !== sessionId) continue;
-      if (!isLive(state, mode, sessionId, now, activity)) continue;
+      if (!live(state, mode)) continue;
       runs.push({ mode, startedAt: startedOf(state) });
     } catch {
       // unreadable state files never trigger the guard
