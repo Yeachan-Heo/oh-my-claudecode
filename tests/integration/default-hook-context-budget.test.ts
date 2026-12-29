@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -94,10 +94,46 @@ function modelFacingText(stdout: string): string {
   return parts.join('\n');
 }
 
-/** A hook that runs past its limit prints "timed out"; the run fails here instead of as a missing advisory later. */
-function assertNotTimedOut(label: string, stderr: string | null | undefined): void {
-  if (String(stderr ?? '').includes('timed out')) throw new Error(`${label} timed out: ${stderr}`);
+/**
+ * A hook that runs past its limit fails the run here instead of as a missing advisory later. Two signals: spawnSync's own
+ * ETIMEDOUT, and the "timed out" line that run.cjs writes to stderr. run.cjs writes that line for a UserPromptSubmit hook only
+ * with OMC_DEBUG_HOOKS=1 (or OMC_DEBUG=1 or true); without it such a timeout is silent and fails open.
+ */
+function assertNotTimedOut(label: string, result: SpawnSyncReturns<string>): void {
+  const timedOut = result.error?.code === 'ETIMEDOUT' || String(result.stderr ?? '').includes('timed out');
+  if (timedOut) throw new Error(`${label} timed out: ${result.stderr ?? ''} ${result.error?.message ?? ''}`);
 }
+
+/** The default run.cjs path for a UserPromptSubmit hook, with a hook that sleeps past its 1 s manifest limit. */
+function slowPromptHookRun(debug: boolean): SpawnSyncReturns<string> {
+  const root = tempDir('omc-hook-timeout-');
+  mkdirSync(join(root, 'hooks'), { recursive: true });
+  mkdirSync(join(root, 'scripts'), { recursive: true });
+  writeFileSync(join(root, 'hooks', 'hooks.json'), JSON.stringify({
+    hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}"/scripts/slow-prompt.mjs', timeout: 1 }] }] },
+  }));
+  writeFileSync(join(root, 'scripts', 'slow-prompt.mjs'), 'setTimeout(() => console.log("{}"), 8000);\n');
+  return spawnSync('node', [join(REPO_ROOT, 'scripts', 'run.cjs'), join(root, 'scripts', 'slow-prompt.mjs')], {
+    cwd: root,
+    env: { ...hookEnv(root), CLAUDE_PLUGIN_ROOT: root, OMC_DEBUG: '', OMC_DEBUG_HOOKS: debug ? '1' : '' },
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'x', session_id: 'budget-timeout', cwd: root }),
+    encoding: 'utf-8',
+    timeout: 30_000,
+  });
+}
+
+describe('assertNotTimedOut on a UserPromptSubmit hook', () => {
+  it('fails the run when the hook times out and OMC_DEBUG_HOOKS=1 is set', () => {
+    const result = slowPromptHookRun(true);
+    expect(() => assertNotTimedOut('UserPromptSubmit slow-prompt.mjs', result)).toThrow('timed out');
+  }, 60_000);
+
+  it('sees no timeout without the debug switch: run.cjs stays silent for a UserPromptSubmit hook', () => {
+    const result = slowPromptHookRun(false);
+    expect(result.status).toBe(0);
+    expect(() => assertNotTimedOut('UserPromptSubmit slow-prompt.mjs', result)).not.toThrow();
+  }, 60_000);
+});
 
 function hookEnv(home: string): NodeJS.ProcessEnv {
   return {
@@ -148,7 +184,7 @@ function runPostToolVerifier(
     encoding: 'utf-8',
     timeout: 30_000,
   });
-  assertNotTimedOut('PostToolUse post-tool-verifier.mjs', result.stderr);
+  assertNotTimedOut('PostToolUse post-tool-verifier.mjs', result);
   if (result.status !== 0) {
     throw new Error(`PostToolUse post-tool-verifier.mjs exited ${result.status}: ${result.stderr}`);
   }
@@ -173,7 +209,7 @@ function runSessionStart(home: string, project: string, sessionId: string, sourc
     encoding: 'utf-8',
     timeout: 60_000,
   });
-  assertNotTimedOut('SessionStart session-start.mjs', result.stderr);
+  assertNotTimedOut('SessionStart session-start.mjs', result);
   if (result.status !== 0) {
     throw new Error(`SessionStart session-start.mjs exited ${result.status}: ${result.stderr}`);
   }

@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { analyzeLog, comparePair, defaultLogPath, formatReport } from '../../scripts/jev-eval.mjs';
+import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
@@ -64,9 +65,9 @@ describe('comparePair commensurability', () => {
     expect(comparePair(true, { type: 'noul', noul: 0.92 })).toBe(true);
     expect(comparePair(true, { type: 'noul', noul: 0.5 })).toBe(true);
     expect(comparePair(true, { type: 'noul', noul: 0.08 })).toBe(false);
-    // loop-continuation reads 0.33 or more as yes (its own threshold); other points keep 0.5.
-    expect(comparePair(true, { type: 'noul', noul: 0.4 }, 'loop-continuation')).toBe(true);
-    expect(comparePair(true, { type: 'noul', noul: 0.4 }, 'learner-extraction')).toBe(false);
+    // The threshold is passed in: 0.33 reads 0.4 as yes; the default 0.5 reads it as no.
+    expect(comparePair(true, { type: 'noul', noul: 0.4 }, LOOP_CONTINUATION_NOUL_YES_THRESHOLD)).toBe(true);
+    expect(comparePair(true, { type: 'noul', noul: 0.4 })).toBe(false);
     expect(comparePair(false, { type: 'noul', noul: 0.08 })).toBe(true);
     expect(comparePair(false, { type: 'noul', noul: Number.NaN })).toBeNull();
     expect(comparePair(false, { type: 'noul' })).toBeNull();
@@ -146,6 +147,25 @@ describe('analyzeLog per-point stats', () => {
     expect(text).toContain('== intent ==');
     expect(text).toContain('agreement: 75.0%');
     expect(text).toContain('malformed: 2');
+  });
+});
+
+describe('analyzeLog reads loop-continuation at the threshold of its state', () => {
+  // A 0.4 Noul answer with a release-free twin decision (heuristic false): the script state (last_assistant_message) reads it
+  // as yes at 0.33, so it disagrees with a block; the TypeScript state (continuation_excerpt) reads it as no at 0.5, so it agrees.
+  const line = (state) => JSON.stringify({ point: 'loop-continuation', mode: 'active', heuristic: false, jev: { type: 'noul', noul: 0.4 }, state });
+  const scriptState = { mode_name: 'ralph', iteration: 1, should_block: true, last_assistant_message: 'Still working.' };
+  const tsState = { mode_name: 'ralph', iteration: 1, should_block: true, continuation_excerpt: 'Still working.', tool_error_tool: null };
+
+  it('counts a script-state row as disagreeing and a TypeScript-state row as agreeing at 0.4', () => {
+    const report = analyzeLog([line(scriptState)].join('\n') + '\n', 'script.jsonl');
+    const point = report.points.find((p) => p.point === 'loop-continuation');
+    expect(point.disagree).toBe(1);
+    expect(point.agree).toBe(0);
+    const tsReport = analyzeLog([line(tsState)].join('\n') + '\n', 'ts.jsonl');
+    const tsPoint = tsReport.points.find((p) => p.point === 'loop-continuation');
+    expect(tsPoint.agree).toBe(1);
+    expect(tsPoint.disagree).toBe(0);
   });
 });
 

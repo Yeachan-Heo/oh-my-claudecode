@@ -26,7 +26,7 @@ import { pathToFileURL } from 'node:url';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { readRegularFile } from './lib/regular-file.mjs';
 import { choiceOf, noulProbability, scoreOf } from './lib/jev-answers.mjs';
-import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD, NOUL_YES_THRESHOLD } from './lib/jev-points.mjs';
+import { noulYesThresholdOf, NOUL_YES_THRESHOLD } from './lib/jev-points.mjs';
 
 const MODES = ['shadow', 'active', 'degraded', 'off', 'cap', 'circuit-open'];
 // Calls held back by the request cap or an open breaker were never sent: they
@@ -64,11 +64,6 @@ function gitTopLevel(cwd) {
 }
 
 
-/** The yes threshold of a Noul answer for a point: loop-continuation has its own, every other point the shared one. */
-function noulYesThresholdOf(point) {
-  return point === 'loop-continuation' ? LOOP_CONTINUATION_NOUL_YES_THRESHOLD : NOUL_YES_THRESHOLD;
-}
-
 /**
  * Compare one twin answer against one Jev answer.
  * Returns true/false when the pair is comparable, null when incommensurable
@@ -77,16 +72,15 @@ function noulYesThresholdOf(point) {
  * choice.choice; twin number <-> Jev score.score. The choice is read in lower
  * case (the wire literals are lower case). The score is any finite number: the
  * eval does not know the scale of a point. The API returns noul as the
- * probability of "yes" (0-1); the point's yes threshold makes it yes (0.5 or
- * more; 0.33 or more for loop-continuation), as in the hooks. A noul value
- * outside 0-1 is unreadable, so the pair is null. `point` is the row's point;
- * without it the shared 0.5 applies.
+ * probability of "yes" (0-1); the threshold makes it yes (0.5 by default; a row
+ * takes its point's threshold from noulYesThresholdOf), as in the hooks. A noul
+ * value outside 0-1 is unreadable, so the pair is null.
  */
-export function comparePair(heuristic, jev, point) {
+export function comparePair(heuristic, jev, threshold = NOUL_YES_THRESHOLD) {
   if (jev === null || typeof jev !== 'object') return null;
   if (jev.type === 'noul' && typeof heuristic === 'boolean') {
     const probability = noulProbability(jev);
-    return probability === undefined ? null : heuristic === (probability >= noulYesThresholdOf(point));
+    return probability === undefined ? null : heuristic === (probability >= threshold);
   }
   if (jev.type === 'choice' && typeof heuristic === 'string') {
     const choice = choiceOf(jev);
@@ -171,7 +165,7 @@ export function analyzeLog(text, logPath) {
     // Skip rows have zero duration and do not contribute to latency statistics
     if (!isSkipRow && !HELD_BACK_MODES.has(entry.mode)) stats._durations.push(duration);
 
-    const verdict = comparePair(entry.heuristic, entry.jev, entry.point);
+    const verdict = comparePair(entry.heuristic, entry.jev, noulYesThresholdOf(entry.point, entry.state));
     if (verdict === null) {
       stats.nonComparable += 1;
     } else if (verdict) {

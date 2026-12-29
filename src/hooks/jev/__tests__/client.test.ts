@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, describe, expect, it } from 'vitest';
-import { JEV_MODEL, JevClientError, LOOP_CONTINUATION_NOUL_YES_THRESHOLD, noulAnswerIsYes, queryJev } from '../client.js';
+import { JEV_MODEL, JevClientError, noulAnswerIsYes, queryJev } from '../client.js';
 import type { JevQuestions } from '../types.js';
 
 const QUESTIONS: JevQuestions = {
@@ -204,10 +204,7 @@ describe('noulAnswerIsYes', () => {
     expect(noulAnswerIsYes({ type: 'noul', noul: false })).toBe(false);
   });
 
-  it('takes the yes threshold of the point: loop-continuation reads 0.33 or more as yes, the default stays 0.5', () => {
-    expect(LOOP_CONTINUATION_NOUL_YES_THRESHOLD).toBe(0.33);
-    expect(noulAnswerIsYes({ type: 'noul', noul: 0.33 }, LOOP_CONTINUATION_NOUL_YES_THRESHOLD)).toBe(true);
-    expect(noulAnswerIsYes({ type: 'noul', noul: 0.32 }, LOOP_CONTINUATION_NOUL_YES_THRESHOLD)).toBe(false);
+  it('reads 0.4 as no: the TypeScript side keeps the shared 0.5 threshold', () => {
     expect(noulAnswerIsYes({ type: 'noul', noul: 0.4 })).toBe(false);
   });
 

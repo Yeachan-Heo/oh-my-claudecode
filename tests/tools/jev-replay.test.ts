@@ -6,7 +6,8 @@ import { linkSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, sy
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decisionOf, endpointProblem, identityOf, isSameFile, outAliasProblem, parseArgs, requestHeaders, wireQuestions } from '../../tools/diagnostics/jev_replay.mjs';
+import { decisionOf, endpointProblem, identityOf, isSameFile, outAliasProblem, parseArgs, requestHeaders, wireQuestions } from '../../tools/diagnostics/jev_replay.mjs'
+import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
 
 // Tests for tools/diagnostics/jev_replay.mjs. Two stub endpoints run on 127.0.0.1 in this process; the tool runs as a CLI in a
 // child process started with an async spawn (spawnSync would block the stubs). Synthetic log rows and a temp directory only.
@@ -859,9 +860,9 @@ describe('jev_replay.mjs helpers', () => {
   it('decides a noul answer by the probability of yes, and compares choices and scores', () => {
     expect(decisionOf({ type: 'noul', noul: 0.5 })).toBe('yes');
     expect(decisionOf({ type: 'noul', noul: 0.49 })).toBe('no');
-    // loop-continuation reads 0.33 or more as yes (its own threshold); other points keep 0.5.
-    expect(decisionOf({ type: 'noul', noul: 0.4 }, undefined, 'loop-continuation')).toBe('yes');
-    expect(decisionOf({ type: 'noul', noul: 0.4 }, undefined, 'learner-extraction')).toBe('no');
+    // The threshold is passed in: 0.33 reads 0.4 as yes; the default 0.5 reads it as no.
+    expect(decisionOf({ type: 'noul', noul: 0.4 }, undefined, LOOP_CONTINUATION_NOUL_YES_THRESHOLD)).toBe('yes');
+    expect(decisionOf({ type: 'noul', noul: 0.4 })).toBe('no');
     expect(decisionOf({ type: 'noul', noul: true })).toBe('yes');
     expect(decisionOf({ type: 'noul' })).toBeNull();
     expect(decisionOf({ type: 'choice', choice: 'opus' })).toBe('choice:opus');

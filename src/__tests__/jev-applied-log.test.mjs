@@ -837,7 +837,10 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     stubAnswers = { task_complete: { type: 'noul', noul: 0.32 } };
     const context = makeContext();
     ralphState(context, 'jev-session');
-    await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'Work continues.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1' });
+    const output = await runHook(context, 'persistent-mode.mjs', { cwd: context.cwd, session_id: 'jev-session', last_assistant_message: 'Work continues.' }, 'loop-continuation', { OMC_JEV_LOOP_RELEASE_ONLY: '1' });
+    // The hook asked Jev (its answer is in the shadow log) and the Stop stayed blocked.
+    expect(readLog(context, 'shadow.jsonl').filter((line) => line.point === 'loop-continuation').map((line) => line.answers?.task_complete?.noul)).toContain(0.32);
+    expect(output.decision).toBe('block');
     expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 60_000);
 

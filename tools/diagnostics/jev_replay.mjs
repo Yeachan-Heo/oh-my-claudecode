@@ -31,7 +31,7 @@
 // Output: TSV, UTF-8, a header and one line per replayed row, in log order. It is the input of wilson_threshold.mjs:
 //   result      1 when B gives the same decision as A for the first question, 0 when it gives another one; empty when one of
 //               the endpoints failed or an answer has no decision. A decision of a noul answer is yes or no (a probability at or
-//               above 0.5 is yes; 0.33 for loop-continuation); otherwise it is the choice (a string) or the score (0 to the last criterion of the question).
+//               above 0.5 is yes; 0.33 for loop-continuation on the script state); otherwise it is the choice (a string) or the score (0 to the last criterion of the question).
 //   confidence  the confidence B gives for the first question, 0-1 with six decimals; empty when it gives none
 //   point       the point of the row
 //   jev_model   the model B names in its answer (letters, digits and . _ : / -, at most 128 characters); empty when none fits
@@ -51,7 +51,7 @@ import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isLoopbackJevEndpoint } from '../../scripts/lib/jev-endpoint.mjs';
-import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD, NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
+import { noulYesThresholdOf, NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
 
 export const DEFAULT_MODEL = 'jev-latest';
 export const DEFAULT_CONCURRENCY = 1;
@@ -87,26 +87,21 @@ const isModelName = (value) => nonEmpty(value) && value.length <= 128;
 /**
  * The decision of an answer, comparable across endpoints: yes or no for a noul answer, else the choice or the score; null when
  * none. A noul answer with no boolean or finite number has no decision here; the hook reads it as no, the replay leaves it out.
- * The yes threshold is the point's: loop-continuation 0.33, every other point 0.5 (the default when no point is given).
+ * The yes threshold is passed in: 0.5 by default; a row takes its point's threshold from noulYesThresholdOf.
  * A choice that is not a string, and a score outside [0, scoreMax] (the scale of its question: its criteria count minus one), have
  * no decision either, so the row is left undetermined and two equal unreadable answers are not agreement.
  */
-export function decisionOf(answer, scoreMax, point) {
+export function decisionOf(answer, scoreMax, threshold = NOUL_YES_THRESHOLD) {
   if (!isPlainObject(answer)) return null;
   if (typeof answer.noul === 'boolean') return answer.noul ? 'yes' : 'no';
   if (typeof answer.noul === 'number' && Number.isFinite(answer.noul)) {
-    return answer.noul >= noulYesThresholdOf(point) ? 'yes' : 'no';
+    return answer.noul >= threshold ? 'yes' : 'no';
   }
   if (typeof answer.choice === 'string') return `choice:${answer.choice}`;
   if (typeof answer.score === 'number' && Number.isFinite(answer.score) && answer.score >= 0 && answer.score <= scoreMax) {
     return `score:${answer.score}`;
   }
   return null;
-}
-
-/** The yes threshold of a Noul answer for a point: loop-continuation has its own, every other point the shared one. */
-function noulYesThresholdOf(point) {
-  return point === 'loop-continuation' ? LOOP_CONTINUATION_NOUL_YES_THRESHOLD : NOUL_YES_THRESHOLD;
 }
 
 /** The questions as the hooks send them: the criteria of a score question go out as the ordered list of their descriptions. */
@@ -327,9 +322,9 @@ export async function mapLimit(items, limit, fn) {
  * name to the scale of its score question. Two answers to different questions (a reply that omits the first answer is read as its
  * first answer) are not compared: the row is left undetermined.
  */
-export function outcomeOf(replyA, replyB, scoreMaxes, point) {
-  const decisionA = decisionOf(replyA.answer, scoreMaxes.get(replyA.question), point);
-  const decisionB = decisionOf(replyB.answer, scoreMaxes.get(replyB.question), point);
+export function outcomeOf(replyA, replyB, scoreMaxes, threshold) {
+  const decisionA = decisionOf(replyA.answer, scoreMaxes.get(replyA.question), threshold);
+  const decisionB = decisionOf(replyB.answer, scoreMaxes.get(replyB.question), threshold);
   let result = '';
   if (decisionA !== null && decisionB !== null && replyA.question === replyB.question) result = decisionA === decisionB ? '1' : '0';
   return { result, confidence: confidenceText(replyB.answer?.confidence), model: replyB.model };
@@ -503,7 +498,7 @@ async function main() {
 
   const lines = [HEADER];
   rows.forEach((row, index) => {
-    const cells = outcomeOf(repliesA[index], repliesB[index], scoreMaxes, row.point);
+    const cells = outcomeOf(repliesA[index], repliesB[index], scoreMaxes, noulYesThresholdOf(row.point, row.state));
     lines.push([cells.result, cells.confidence, row.point, cells.model].join('\t'));
   });
   const text = `${lines.join('\n')}\n`;

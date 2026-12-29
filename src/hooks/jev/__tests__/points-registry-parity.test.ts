@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 
-import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD as TS_LOOP_NOUL_YES_THRESHOLD, NOUL_YES_THRESHOLD as TS_NOUL_YES_THRESHOLD } from '../client.js';
+import { NOUL_YES_THRESHOLD as TS_NOUL_YES_THRESHOLD } from '../client.js';
 import {
   NAMED_ONLY_POINTS as TS_NAMED_ONLY_POINTS,
   POINT_DEFAULT_EXCERPT_CHARS as TS_POINT_EXCERPT_CHARS,
@@ -34,7 +34,6 @@ import {
   JEV_POINT_NAMES,
   NAMED_ONLY_POINTS,
   NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS,
-  LOOP_CONTINUATION_NOUL_YES_THRESHOLD,
   NOUL_YES_THRESHOLD,
   POINT_DEFAULT_EXCERPT_CHARS,
   POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS,
@@ -230,7 +229,6 @@ describe('TypeScript runtime parity', () => {
   it('matches the excerpt defaults and the shared constants of the TS config and client', () => {
     expect(POINT_DEFAULT_EXCERPT_CHARS).toEqual(TS_POINT_EXCERPT_CHARS);
     expect(NOUL_YES_THRESHOLD).toBe(TS_NOUL_YES_THRESHOLD);
-    expect(LOOP_CONTINUATION_NOUL_YES_THRESHOLD).toBe(TS_LOOP_NOUL_YES_THRESHOLD);
   });
 });
 

@@ -620,9 +620,18 @@ describe('SessionEnd durable worker', () => {
     expect(actionRunner.runSessionEndAction).toHaveBeenCalledTimes(3);
   });
 
-  it('forwards OMC_STATE_TMP_ROOTS_SENSITIVE into the worker environment', () => {
+  it('forwards OMC_STATE_TMP_ROOTS_SENSITIVE from the worker to every action runner, so all of them resolve the same state root', () => {
     vi.stubEnv('OMC_STATE_TMP_ROOTS_SENSITIVE', '1');
     expect(workerEnvironment()).toHaveProperty('OMC_STATE_TMP_ROOTS_SENSITIVE', '1');
+    const saved = process.env;
+    try {
+      process.env = workerEnvironment();
+      for (const actionName of ['foreground-cleanup', 'team-cleanup', 'python-cleanup', 'reply-cleanup', 'callback', 'notification', 'spawn-next', 'openclaw']) {
+        expect(runnerEnvironment({ actionName, action: { payload: {} } } as unknown as Parameters<typeof runnerEnvironment>[0])).toHaveProperty('OMC_STATE_TMP_ROOTS_SENSITIVE', '1');
+      }
+    } finally {
+      process.env = saved;
+    }
   });
 
   it('retries a claim refused by a still-bounded orphaned runner once the runner deadline passes', async () => {

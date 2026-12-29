@@ -82,11 +82,22 @@ export const BREAKER_MAX_SECONDS = 1800;
 export const NOUL_YES_THRESHOLD = 0.5;
 
 /**
- * The "yes" threshold of loop-continuation's "task complete" question, lower than
- * NOUL_YES_THRESHOLD. Measured on 80 labelled cases (see docs/JEV.md, loop-continuation).
- * Used by persistent-mode.mjs and the TypeScript persistent-mode Jev point; no other point uses it.
+ * The "yes" threshold of loop-continuation's "task complete" question on the script
+ * state (persistent-mode.mjs, the state that carries last_assistant_message). Lower than
+ * NOUL_YES_THRESHOLD; measured on 80 labelled cases of that state (see docs/JEV.md).
+ * The TypeScript state was not measured and keeps NOUL_YES_THRESHOLD: see noulYesThresholdOf.
  */
 export const LOOP_CONTINUATION_NOUL_YES_THRESHOLD = 0.33;
+
+/**
+ * The yes threshold of a Noul answer for a point and for the state it was asked with.
+ * loop-continuation has its own threshold only on the script state; its TypeScript state
+ * and every other point use NOUL_YES_THRESHOLD.
+ */
+export function noulYesThresholdOf(point, state) {
+  const scriptState = state !== null && typeof state === 'object' && Object.hasOwn(state, 'last_assistant_message');
+  return point === 'loop-continuation' && scriptState ? LOOP_CONTINUATION_NOUL_YES_THRESHOLD : NOUL_YES_THRESHOLD;
+}
 
 // --- question sets, one literal per distinct definition ---
 
@@ -241,7 +252,7 @@ export const JEV_POINTS = {
   },
   'loop-continuation': {
     status: 'experimental',
-    calibrationModel: 'not recorded',
+    calibrationModel: 'jev-1.14.0',
     blocking: true,
     event: 'Stop',
     hook: 'persistent-mode',

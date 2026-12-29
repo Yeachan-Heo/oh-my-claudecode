@@ -14,7 +14,7 @@
  * share the same twin decision and iteration state.
  */
 
-import { isJevStateOmitIdsEnabled, LOOP_CONTINUATION_NOUL_YES_THRESHOLD, noulAnswerIsYes, recordJudgment } from '../jev/index.js';
+import { isJevStateOmitIdsEnabled, noulAnswerIsYes, recordJudgment } from '../jev/index.js';
 import type { JevAnswer } from '../jev/index.js';
 import type { PersistentModeResult } from './index.js';
 
@@ -67,14 +67,14 @@ export async function applyLoopContinuationShadow(args: LoopContinuationShadowAr
   // For active mode, map Jev's Noul answer (task complete?) to the continuation decision
   const mapTaskCompletionAnswer = (answer: JevAnswer): PersistentModeResult => {
     // Jev Noul answer: noul is the probability of "yes" (0-1); "yes" means the task is complete
-    const taskComplete = noulAnswerIsYes(answer, LOOP_CONTINUATION_NOUL_YES_THRESHOLD);
+    const taskComplete = noulAnswerIsYes(answer);
     if (!taskComplete) return result;
+    // A twin that already released the Stop keeps its own message (circuit breaker, max runtime notices), with or without the text switch.
+    if (!result.shouldBlock) return result;
     // Off by default (OMC_JEV_LOOP_RELEASE_TEXT unset): the released Stop reads "exiting loop", as before.
     if (process.env.OMC_JEV_LOOP_RELEASE_TEXT !== '1') {
       return { ...result, shouldBlock: false, message: '[jev-completion] task complete; exiting loop' };
     }
-    // A twin that already released the Stop keeps its own message (circuit breaker, max runtime notices).
-    if (!result.shouldBlock) return result;
     // This Stop is released once; the mode is not completed here, so it stays active until /cancel.
     return { ...result, shouldBlock: false, message: `[jev-completion] task complete; this Stop is released and ${result.mode} mode stays active. Run /oh-my-claudecode:cancel to end it.` };
   };

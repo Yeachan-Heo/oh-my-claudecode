@@ -14,8 +14,8 @@ import { describe, expect, it } from 'vitest';
 import { comparePair } from '../../scripts/jev-eval.mjs';
 import { NOUL_YES_THRESHOLD, choiceOf, isYesProbability, noulAsBoolean, noulIsYes, noulProbability, scoreOf } from '../../scripts/lib/jev-answers.mjs';
 import { jevNoulOf } from '../../scripts/lib/jev-shadow.mjs';
-import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD as REGISTRY_LOOP_NOUL_YES_THRESHOLD, NOUL_YES_THRESHOLD as REGISTRY_NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
-import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD as TS_LOOP_NOUL_YES_THRESHOLD, noulAnswerIsYes } from '../hooks/jev/client.ts';
+import { LOOP_CONTINUATION_NOUL_YES_THRESHOLD as REGISTRY_LOOP_NOUL_YES_THRESHOLD, noulYesThresholdOf, NOUL_YES_THRESHOLD as REGISTRY_NOUL_YES_THRESHOLD } from '../../scripts/lib/jev-points.mjs';
+import { noulAnswerIsYes } from '../hooks/jev/client.ts';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -37,18 +37,20 @@ describe('Noul threshold', () => {
     expect(isYesProbability(undefined, REGISTRY_LOOP_NOUL_YES_THRESHOLD)).toBe(false);
   });
 
-  it('gives the loop-continuation threshold to the script reader and the TypeScript client in the same value', () => {
-    expect(REGISTRY_LOOP_NOUL_YES_THRESHOLD).toBe(TS_LOOP_NOUL_YES_THRESHOLD);
+  it('gives loop-continuation its own threshold only on the script state; the TypeScript state and the other points keep 0.5', () => {
+    const scriptState = { mode_name: 'ralph', last_assistant_message: 'x' };
+    const tsState = { mode_name: 'ralph', continuation_excerpt: 'x', tool_error_tool: null };
     expect(REGISTRY_LOOP_NOUL_YES_THRESHOLD).toBeLessThan(REGISTRY_NOUL_YES_THRESHOLD);
+    expect(noulYesThresholdOf('loop-continuation', scriptState)).toBe(REGISTRY_LOOP_NOUL_YES_THRESHOLD);
+    expect(noulYesThresholdOf('loop-continuation', tsState)).toBe(REGISTRY_NOUL_YES_THRESHOLD);
+    expect(noulYesThresholdOf('loop-continuation', null)).toBe(REGISTRY_NOUL_YES_THRESHOLD);
+    expect(noulYesThresholdOf('learner-extraction', scriptState)).toBe(REGISTRY_NOUL_YES_THRESHOLD);
   });
 
-  it('reads a probability at or above the loop-continuation threshold as yes only for that point', () => {
+  it('reads 0.33 as yes and 0.32 as no at the script reader; 0.4 stays no at the TypeScript client', () => {
     expect(isYesProbability(0.33, REGISTRY_LOOP_NOUL_YES_THRESHOLD)).toBe(true);
     expect(isYesProbability(0.32, REGISTRY_LOOP_NOUL_YES_THRESHOLD)).toBe(false);
-    expect(isYesProbability(0.4)).toBe(false);
     expect(noulIsYes(noulAnswer(0.4), REGISTRY_LOOP_NOUL_YES_THRESHOLD)).toBe(true);
-    expect(noulIsYes(noulAnswer(0.4))).toBe(false);
-    expect(noulAnswerIsYes(noulAnswer(0.4), TS_LOOP_NOUL_YES_THRESHOLD)).toBe(true);
     expect(noulAnswerIsYes(noulAnswer(0.4))).toBe(false);
   });
 });
