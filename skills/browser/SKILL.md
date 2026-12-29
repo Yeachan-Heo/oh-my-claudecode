@@ -20,7 +20,7 @@ The launcher needs Node.js 22 or newer and no npm package: its dialog guard uses
 
 Profiles live under `browser.profiles`, in the user config or in the project file `.claude/omc.jsonc`. A cloned repository controls the project file, so it may only add managed profiles. Both config files and every option are in [reference.md](reference.md).
 
-The profile `omc` always exists: managed, headless, Chrome, data in `~/.omc/browser/omc`. `dialogPolicy` is `must_respond` by default, `auto_dismiss` or `auto_accept`; `auto_accept` is refused for an attached browser and for the project file.
+The profile `omc` always exists: managed, headless, Chrome, data in `~/.omc/browser/omc`. `dialogPolicy` is `must_respond` by default, `auto_dismiss` or `auto_accept`; `auto_accept` is refused for an attached browser and for the project file. A Firefox profile accepts only `must_respond`.
 
 Select a profile with `OMC_BROWSER_PROFILE=<name>` or `--profile <name>`.
 

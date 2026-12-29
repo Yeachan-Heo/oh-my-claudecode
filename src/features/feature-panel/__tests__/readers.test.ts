@@ -337,6 +337,8 @@ describe('checks: met, not met, and not checked', () => {
     const missing = checkResult('browser-found', checkCtx({ XDG_CONFIG_HOME: xdg }));
     expect(missing.met).toBe(false);
     expect(missing.text).toContain('Install Firefox');
+    // The native driver starts an installed Firefox: the Playwright install command is not its advice.
+    expect(missing.text).not.toContain('install-browser');
   });
 
   it('browser-found for an attach profile needs no program, so no browser is looked for', () => {

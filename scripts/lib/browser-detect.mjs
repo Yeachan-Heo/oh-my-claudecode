@@ -6,9 +6,9 @@
  * directories (/usr/bin, /Applications, ...) so tests can search a temporary tree. Every other
  * path (home, environment values) is used as given.
  */
-import { accessSync, constants, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, posix, win32 } from 'node:path';
+import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 
 // Order of the search. The error message lists these names in this order.
 const BROWSERS = ['Chrome', 'Brave', 'Edge', 'Chromium', 'Chrome Canary'];
@@ -287,13 +287,45 @@ export function findFirefox({ executablePath, env = process.env, platform = proc
   return findBrowserIn(['Firefox'], { env, platform, fsRoot, home })?.path ?? null;
 }
 
+// Links followed when a chain is read: the same bound the kernel puts on symbolic link resolution.
+const MAX_LINK_HOPS = 40;
+
 /**
- * Whether the Firefox at `file` is a Snap package: a path under /snap/, a link into it, or a shell script that starts it (the
+ * Whether a chain of symbolic links from `file` reaches /snap/. Each link is read on its own and its target is resolved against
+ * the folder of the link, so a link to a link into /snap is found. A path that is not a link ends the chain.
+ */
+function linkChainReachesSnap(file) {
+  let current = file;
+  for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
+    let target;
+    try {
+      target = readlinkSync(current);
+    } catch {
+      return false;
+    }
+    current = resolve(dirname(current), target);
+    if (current.startsWith('/snap/')) return true;
+  }
+  return false;
+}
+
+/**
+ * The text of a script with its comments removed: a whole line that starts with `#`, or the part of a line from a `#` that follows a
+ * space. The first line (the shebang) is kept.
+ */
+function scriptCode(text) {
+  const [first, ...rest] = text.split('\n');
+  return [first, ...rest.map((line) => line.replace(/(^|\s)#.*$/, ''))].join('\n');
+}
+
+/**
+ * Whether the Firefox at `file` is a Snap package: a path under /snap/, a link chain into it, or a shell script that starts it (the
  * /usr/bin/firefox of Ubuntu). A Snap Firefox cannot read a profile dir under a dot folder in HOME, so the launcher refuses it.
  */
 export function isSnapFirefox(file) {
-  if (file.startsWith('/snap/')) return true;
+  if (file.startsWith('/snap/') || linkChainReachesSnap(file)) return true;
   try {
+    // A directory on the path may be a link into /snap/, which the chain above does not see.
     if (realpathSync(file).startsWith('/snap/')) return true;
   } catch {
     return false;
@@ -302,7 +334,7 @@ export function isSnapFirefox(file) {
     // A real Firefox is a binary of many megabytes; only a short script can be the wrapper.
     if (statSync(file).size > 4096) return false;
     const text = readFileSync(file, 'utf8');
-    return text.startsWith('#!') && /\/snap\/bin\/firefox|snap run firefox/.test(text);
+    return text.startsWith('#!') && /\/snap\/bin\/firefox|snap run firefox/.test(scriptCode(text));
   } catch {
     return false;
   }

@@ -11,7 +11,7 @@ The launcher looks for Chrome, Brave, Edge, Chromium or Chrome Canary on PATH an
 Profiles live under `browser.profiles`. There are two config files:
 
 - The user config `claude-omc/config.jsonc` under the user config directory (`$XDG_CONFIG_HOME`, else `~/.config`; `%APPDATA%` on Windows). Every option is allowed here.
-- The project file `.claude/omc.jsonc`. A cloned repository controls this file, so it may only add managed profiles and set `browser`, `driver`, `headless` and `allowedOrigins`. It cannot declare `mode: "attach"`, a `cdpUrl`, or `dialogPolicy: "auto_accept"`. A profile of the user config with the same name replaces the project one.
+- The project file `.claude/omc.jsonc`. A cloned repository controls this file, so it may only add managed profiles and set `browser`, `driver`, `headless`, `allowedOrigins` and `dialogPolicy` (not `auto_accept`). It cannot declare `mode: "attach"`, a `cdpUrl`, `storageState`, `executablePath`, or `dialogPolicy: "auto_accept"`. A profile of the user config with the same name replaces the project one.
 
 Profile options:
 
@@ -20,6 +20,7 @@ Profile options:
 - `mode: "managed"` (default, Chrome only): the launcher starts Chrome with its own data directory and a DevTools port from 18800 to 18899. Chrome stops when the last Claude Code session using it ends.
 - `mode: "attach"` with `cdpUrl` (user config only): connect to a browser that is already running. `cdpUrl` may be an `http://host:port` base, a `ws://host:port/devtools/browser/...` WebSocket, or a bare `ws://host:port` root.
 - `headless`, `allowedOrigins`, `storageState`, `dialogPolicy` (`must_respond` by default, `auto_dismiss`, `auto_accept`). `auto_accept` is refused for `mode: "attach"`.
+- `executablePath` (user config only): the browser this profile starts, in place of the one the search finds; it replaces `CHROME_PATH` for this profile. Not allowed with `browser: "firefox"` and `driver: "playwright"`: Playwright MCP runs its own Firefox build.
 
 ## Firefox
 

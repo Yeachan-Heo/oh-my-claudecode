@@ -6,9 +6,9 @@
  * while it is in use. The copy carries the logins of the profile, and it is removed when its session ends.
  *
  * Claims are taken under the profile's state lock, so two launchers cannot both take the dir. An owner whose process is gone, or
- * whose pid was reused, is taken over; copies of such owners are removed at the next start.
+ * whose pid was reused, is taken over unless a Firefox still runs on the dir; copies of such owners are removed at the next start.
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { browserDataDir, browserStateDir, refusePersonalProfile } from './browser-profiles.mjs';
@@ -52,17 +52,44 @@ function pidAlive(pid) {
   }
 }
 
-// A running Firefox holds its profile through the `lock` link in MCP_PROFILE_DIR, which names `host:+pid` of that Firefox. The link
-// can stay after that process has exited, so what counts is whether the pid is still alive. A link with a dead pid is not running.
-function firefoxRunning(dataDir) {
+// Whether a link in MCP_PROFILE_DIR names a pid that is alive. Firefox writes `host:+pid` of itself into the link while it runs, and a
+// clean exit removes the link; a link left by a crash names a pid that is dead, so that is not running.
+function pidLinkAlive(path) {
   let target;
   try {
-    target = readlinkSync(join(dataDir, MCP_PROFILE_DIR, 'lock'));
+    target = readlinkSync(path);
   } catch {
     return false;
   }
   const pid = Number.parseInt(target.slice(target.lastIndexOf(':') + 1).replace(/^\+/, ''), 10);
   return Number.isSafeInteger(pid) && pidAlive(pid);
+}
+
+// Whether a file can be opened by this process. Firefox creates parent.lock with no sharing and keeps it open while it runs, so an
+// open that fails for any reason but a missing file means it is held. A file that opens is not held, though it stays after the exit.
+function heldOpen(path) {
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+  } catch (error) {
+    return error.code !== 'ENOENT';
+  }
+  closeSync(fd);
+  return false;
+}
+
+/**
+ * Whether a Firefox runs on `dataDir`. Mozilla's nsProfileLock.cpp leaves a different lock file per platform, and a file that exists
+ * proves nothing on its own, because it stays after the exit:
+ * - Linux: `lock`, a link to `host:+pid`, removed on a clean exit.
+ * - macOS: `.parentlock`, held with an fcntl lock that Node cannot query. Only the link fallback of nsProfileLock names a pid, so a
+ *   plain `.parentlock` file is not read as running: a macOS Firefox holding its fcntl lock is not seen here.
+ * - Windows: `parent.lock`, created with no sharing and never deleted; a running Firefox holds it open, so it cannot be opened.
+ */
+export function firefoxRunning(dataDir, platform = process.platform) {
+  const profile = join(dataDir, MCP_PROFILE_DIR);
+  if (platform === 'win32') return heldOpen(join(profile, 'parent.lock'));
+  return pidLinkAlive(join(profile, platform === 'darwin' ? '.parentlock' : 'lock'));
 }
 
 // Waits, up to CLOSE_WAIT_MS, until the Firefox of `dataDir` has exited.
@@ -176,8 +203,9 @@ export async function openFirefoxSession({ profile, env, pid = process.pid }) {
   const claimed = await withLock(join(browserStateDir(), `${profile.name}.firefox.lock`), async () => {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     removeDeadCopies(sessions);
-    if (ownerLive(readOwner(dataDir))) {
-      // The profile dir is in use: this session gets its own copy. The owner goes in before the copy, so no sweep removes it.
+    // A dir is in use while its owner lives, or while a Firefox runs on it after its owner is gone (an orphan): this session gets its
+    // own copy then. The owner goes in before the copy, so no sweep removes it.
+    if (ownerLive(readOwner(dataDir)) || firefoxRunning(dataDir)) {
       removeQuietly(copy);
       mkdirSync(copy, { recursive: true, mode: 0o700 });
       claimDir(copy, pid);
