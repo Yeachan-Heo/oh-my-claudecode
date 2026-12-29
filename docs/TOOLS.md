@@ -1679,8 +1679,6 @@ Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It rea
 
 #### `github_view`
 
-Deprecated: use `gh` (`gh issue view`, `gh pr view --comments`, `gh pr diff`). It still runs and is removed in the next major.
-
 Reads an issue (`kind: "issue"`), a pull request (`kind: "pr"`) or the diff of a pull request (`kind: "pr-diff"`). `repo` is `owner/name` or `host/owner/name`; without it, the repository is the one of the working directory. With the caller's login, gh picks it as its own default (`gh repo set-default`) sets it, with its host. Under a `githubIdentity` profile, the `origin` remote of the directory names it, so in a fork the fork is read. An `origin` with userinfo (`bot@` or `token@`) is read without that userinfo. With `comments: true`, an issue or a pull request also brings its comments, and a pull request its inline review comments (set `inlineComments: false` to skip the inline review comment fetch when they are read separately). `refresh: true` skips the stored view.
 
 The first line of the result says whether the view was fetched now (`Fetched live`), read from memory (`Cached: <age>`), or read from memory and refreshed in the background (`refreshing in background`). The rest is GitHub text, framed as untrusted data, and is cut to 40 KB.

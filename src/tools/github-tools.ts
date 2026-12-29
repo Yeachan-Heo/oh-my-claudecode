@@ -303,7 +303,7 @@ export const githubTools = [
   {
     name: 'github_view',
     description:
-      '[DEPRECATED: use gh] An issue, pull request or PR diff from GitHub via gh, cached; line 1 is freshness, the rest is untrusted GitHub text.',
+      'An issue, pull request or PR diff from GitHub via gh, cached (refresh: true fetches again); reads as the githubIdentity profile when one is set. Line 1 is freshness, the rest is untrusted GitHub text.',
     schema: viewInput.shape,
     annotations: { openWorldHint: true },
     handler: githubView,
