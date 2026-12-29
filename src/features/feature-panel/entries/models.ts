@@ -111,6 +111,7 @@ const features: FeatureEntry[] = [
       { kind: 'command', run: 'python3 -m pip install microsoft-copilot-sdk==2.0.6' },
       { kind: 'command', run: 'node scripts/provider/provider-copilot.mjs login' },
       { kind: 'command', run: 'node scripts/provider/provider-copilot.mjs start' },
+      { kind: 'feature', anyOf: ['provider-workers'] },
     ],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
@@ -253,7 +254,8 @@ const features: FeatureEntry[] = [
     whenUnset: OFF,
     effects: [writes('on', 'Writes the role of each subagent into the account state directory.')],
     surface: 'session',
-    needs: [],
+    // scripts/provider/lib/settings.cjs: roles are written only while accountPool.enabled is true.
+    needs: [{ kind: 'feature', anyOf: ['account-pool'] }],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
@@ -275,7 +277,8 @@ const features: FeatureEntry[] = [
       costs('on', "The fallback profile's provider bills the requests it takes."),
     ],
     surface: 'session',
-    needs: [],
+    // scripts/provider/lib/profile.cjs: the fallback profile is checked only while accountPool.enabled is true.
+    needs: [{ kind: 'feature', anyOf: ['account-pool'] }],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
@@ -299,7 +302,8 @@ const features: FeatureEntry[] = [
     whenUnset: OFF,
     effects: [less('on', 'A session compacts at the smallest context window of its models, which can be below the profile default.')],
     surface: 'both',
-    needs: [],
+    // scripts/provider/provider-launch.cjs starts the catalog refresh of each provider-launch session.
+    needs: [{ kind: 'feature', anyOf: ['provider-workers'] }],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
@@ -311,7 +315,8 @@ const features: FeatureEntry[] = [
     whenUnset: OFF,
     effects: [removes('on', 'The main session may run a model with a wire format other than Anthropic, which the launcher refuses by default.')],
     surface: 'session',
-    needs: [],
+    // scripts/provider/provider-launch.cjs: a translated model starts only through the proxy, in a provider-launch session.
+    needs: [{ kind: 'feature', anyOf: ['provider-workers'] }, { kind: 'feature', anyOf: ['provider-proxy'] }],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
@@ -326,7 +331,8 @@ const features: FeatureEntry[] = [
       less('on', 'The advisor reads files and the diff only up to the size caps; the rest is left out of its answer.'),
     ],
     surface: 'session',
-    needs: [],
+    // scripts/provider/provider-advisor.cjs reads the task state of the provider team.
+    needs: [{ kind: 'feature', anyOf: ['provider-workers'] }],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {
@@ -351,7 +357,8 @@ const features: FeatureEntry[] = [
       costs('on', 'Each consultation is a claude call on your own login, with opus by default.', 'active'),
     ],
     surface: 'session',
-    needs: [],
+    // scripts/provider/provider-worker.cjs registers the rescue hooks in the settings of each worker.
+    needs: [{ kind: 'feature', anyOf: ['provider-workers'] }],
     docs: 'docs/PROVIDER-WORKERS.md',
   },
   {

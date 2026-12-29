@@ -548,7 +548,8 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'check', name: 'vision-model' }],
+      // scripts/vision-bridge.mjs replaces a Read only in a session that runs the default model of a provider profile.
+      needs: [{ kind: 'check', name: 'vision-model' }, { kind: 'feature', anyOf: ['provider-workers'] }],
       docs: 'docs/TOOLS.md#vision',
     },
     {

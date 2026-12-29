@@ -466,7 +466,8 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [],
+      // scripts/lib/quota-horizon.mjs reads the usage snapshot that the HUD or omc wait keeps fresh.
+      needs: [{ kind: 'feature', anyOf: ['hud', 'wait'] }],
       docs: 'docs/HOOKS.md',
     },
     {
