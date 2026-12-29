@@ -1064,8 +1064,8 @@ export async function startMergeOrchestrator(
    * history or was the worker's own; it never falls back to a stale snapshot. A target that never was in
    * the leader is not reported as landed: it can be the worker's unmerged work. The retired base is restored
    * only when the worker tip still contains the original commit and ancestry confirms it.
-   * Throws when Git's data cannot be read, including a malformed HEAD reflog; the caller then keeps the
-   * evidence and tries again on a later poll.
+   * Throws when Git's data cannot be read; the caller then keeps the evidence. A malformed HEAD reflog is
+   * reported as `malformedReflog`, because a rebase this process just ran can still be verified without it.
    */
   function resolveRewrittenBase(
     evidence: {
@@ -1080,7 +1080,7 @@ export async function startMergeOrchestrator(
     leaderSha: string,
     worktreePath: string,
     workerBranch: string,
-  ): { base?: string; landedOnto?: string } {
+  ): { base?: string; landedOnto?: string; malformedReflog?: true } {
     const merged = evidence.mergeRetired;
     if (merged && isAncestor(merged.originalSha, leaderSha)) {
       // The merge retired before this rebase is still in the leader, so an unchanged worker continues from its tip:
@@ -1091,7 +1091,7 @@ export async function startMergeOrchestrator(
       return {};
     }
     const entries = readHeadReflog(worktreePath);
-    if (!entries) throw new Error('HEAD reflog is malformed');
+    if (!entries) return { malformedReflog: true };
     if (entries.length === 0) {
       // Without a reflog, a worker tip that still contains the original commit, but nothing the rebase target
       // would have added, shows that the rebase was refused, aborted or quit and rewrote nothing. The worker may
@@ -1455,7 +1455,7 @@ export async function startMergeOrchestrator(
         // Within this process we just rebased and re-read the tips: accept the snapshot only when the leader
         // did not move and its tip is an ancestor of the rebased branch. Recovery after a restart stays unknown.
         const headReflog = resolved.base ? undefined : readHeadReflog(wtPath);
-        if (!resolved.base && headReflog?.length === 0
+        if (!resolved.base && (!headReflog || headReflog.length === 0)
             && rebased.leaderSha === tips.leaderSha
             && isAncestor(tips.leaderSha, rebased.workerSha)) {
           other.baseSha = tips.leaderSha;
@@ -1841,6 +1841,8 @@ export async function startMergeOrchestrator(
         entry.workerWorktreePath,
         entry.workerBranch,
       );
+      // The reflog may be readable again on a later poll, so keep the evidence as after a failed read.
+      if (resolved.malformedReflog) throw new Error('HEAD reflog is malformed');
       if (resolved.landedOnto) entry.rebaseBaseSha = resolved.landedOnto;
       if (resolved.base) entry.baseSha = resolved.base;
     } catch {
