@@ -159,6 +159,10 @@ describe('npm trusted publishing contract', () => {
       'node scripts/release-boundary.mjs verify-registry --package oh-my-claude-sisyphus --version "$VERSION" --tag "$GITHUB_REF_NAME" --sha "$GITHUB_SHA" --evidence "$EVIDENCE_JSON" --tarball "$FINAL_TARBALL" --provenance required --audit "$AUDIT_JSON"',
     );
     expect(releaseJob).toContain('body_path: ${{ runner.temp }}/release-notes.md');
+    expect(releaseJob).toContain([
+      "grep -Eq '^<!-- OMC:DIGEST:[0-9a-f]{64} -->$' \"$SMOKE_PROJECT/.claude/CLAUDE.md\"",
+      "sed -E '/^<!-- OMC:DIGEST:[0-9a-f]{64} -->$/d' \"$SMOKE_PROJECT/.claude/CLAUDE.md\" | cmp \"$SMOKE_PACKAGE_ROOT/docs/CLAUDE.md\" -",
+    ].join('\n          '));
     expect(releaseJob).toContain('Assert clean deterministic tracked tree before archive');
     expect(releaseJob).toContain('git restore --worktree dist bridge hooks/hooks.json');
     expect(releaseJob).toContain('GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}');
