@@ -71,8 +71,6 @@ function feature(id: string, title: string, overrides: Partial<FeatureView> = {}
     title,
     summary: `What ${title} gives you.`,
     group: 'memory',
-    missing: [],
-    gaps: [],
     offeredByHand: false,
     requires: [],
     appliesAfter: 'restart',
@@ -80,6 +78,8 @@ function feature(id: string, title: string, overrides: Partial<FeatureView> = {}
     searchNames: [id],
     docs: 'docs/FEATURES.md',
     ...overrides,
+    missing: overrides.missing ?? [],
+    gaps: (overrides.missing ?? []).map((text) => ({ kind: 'missing' as const, text })),
   };
 }
 
@@ -123,6 +123,7 @@ function start(
   const applied: Change[][] = [];
   const all: ScreenDeps = {
     model: MODEL,
+    catalog: { bundles: [], standalone: [], conflicts: [], guides: { bundles: {}, features: {}, options: {} } },
     reload: () => MODEL,
     apply: async (changes, onResult) => {
       applied.push(changes);
@@ -390,7 +391,7 @@ describe('runFeaturesScreen and the terminal', () => {
     const coloured = start({ env: { NO_COLOR: '' } });
     expect(plain.output.written).not.toMatch(/\u001b\[\d+m/);
     expect(coloured.output.written).toMatch(/\u001b\[\d+m/);
-    expect(plain.output.screen().join('\n')).toContain('● on');
+    expect(plain.output.screen().join('\n')).toContain('● On now');
     await plain.type('q');
     await coloured.type('q');
   });

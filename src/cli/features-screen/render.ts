@@ -6,24 +6,41 @@
  */
 
 import { Chalk } from 'chalk';
+import { conflictsAfter } from '../../features/feature-panel/bundle-plan.js';
 import type { ChangeResult, Effect, EffectKind, FeatureView, Finding, PanelModel, SwitchView } from '../../features/feature-panel/types.js';
 import { padToWidth, sliceByWidth, stringWidth, stripAnsi, truncateToWidth } from '../../utils/string-width.js';
+import {
+  aboutOfBundle,
+  boardOf,
+  bundleRowsOf,
+  homeRows,
+  isSelectableBundle,
+  isSelectableHome,
+  pickRows,
+  selectableAt,
+  waitingOf,
+  type About,
+  type BundleRow,
+} from './rows.js';
 import {
   changeText,
   controlsOf,
   EFFECT_ORDER,
+  EFFECT_TEXT,
   effectsOf,
   effectsWhen,
   featureById,
   featuresIn,
+  listItems,
   modeText,
+  modelNow,
   needsCheck,
   openConditions,
-  overviewScopes,
   pendingChanges,
   plural,
   SOURCE_TEXT,
   stateWord,
+  pendingAsChanges,
   type Control,
   type Layout,
   type LogEntry,
@@ -218,17 +235,6 @@ function stateCell(state: ScreenState, control: Control, wide: boolean): Span {
   return [padToWidth(text, width), ...look.tones];
 }
 
-const EFFECT_TEXT: Record<EffectKind, string> = {
-  'costs-money': 'costs money',
-  'sends-data': 'sends data',
-  'removes-protection': 'removes protection',
-  blocks: 'blocks actions',
-  'git-or-github': 'uses git or GitHub',
-  'writes-files': 'writes files',
-  'runs-program': 'runs a program',
-  'less-context': 'shortens text',
-};
-
 const EFFECT_TONES: Record<EffectKind, Tone[]> = {
   'costs-money': ['warn'],
   'sends-data': ['warn'],
@@ -291,42 +297,143 @@ function scopeTitle(model: PanelModel, scope: Scope): string {
 const TITLE_WIDTH = 40;
 const NAME_WIDTH = 27;
 
-function groupsBody(state: ScreenState, cursor: number, width: number, height: number): Body {
-  const { model } = state;
+/** The state word of a bundle: the same signs as the switches, with `partly` and `by hand` for the bundle's own states. */
+const BUNDLE_LOOKS: Record<BundleView['state'], Look> = {
+  on: { sign: '●', word: 'on', short: 'on', tones: ['good'] },
+  setup: { sign: '!', word: 'check setup', short: 'check', tones: ['warn'] },
+  partly: { sign: '◑', word: 'partly', short: 'partly', tones: [] },
+  off: { sign: '○', word: 'off', short: 'off', tones: ['dim'] },
+  hand: { sign: '□', word: 'by hand', short: 'hand', tones: ['dim'] },
+};
+
+/** One line of a bundle in a list: its state (or `*` while its changes wait), its title, and its counter. */
+function bundleLine(state: ScreenState, view: BundleView, selected: boolean, width: number): Line {
   const wide = width >= WIDE - 1;
-  const rows: Line[] = [];
-  let cursorLine = 0;
-  overviewScopes(model).forEach((scope, index) => {
-    const features = featuresIn(model, scope);
-    if (scope.kind === 'group' && index === 2) rows.push([]);
-    if (index === cursor) cursorLine = rows.length;
-    const selected = index === cursor;
-    const title = scopeTitle(model, scope);
-    if (scope.kind !== 'group') {
-      const look = scope.kind === 'on' ? LOOKS.on : LOOKS.check;
-      const tones: Tone[] = features.length === 0 ? ['dim'] : look.tones;
-      const count = String(features.length).padStart(3);
-      rows.push([pointer(selected), [`${look.sign} `, ...tones], titleSpan(padToWidth(title, NAME_WIDTH - 2), selected), [count, ...tones]]);
-      return;
+  const look = BUNDLE_LOOKS[view.state];
+  const waiting = waitingOf(state, view.id);
+  const sign = waiting === undefined ? look.sign : '*';
+  const word = view.state === 'partly' ? `partly ${view.places.on} of ${view.places.total}` : look.word;
+  const counter =
+    view.counter === undefined ? '' : `${view.counter.on} of ${view.counter.total} ${view.counter.kind === 'parts' ? 'parts' : 'add-ons'}`;
+  const title = padToWidth(view.title, wide ? TITLE_WIDTH + 2 : NAME_WIDTH);
+  return [
+    pointer(selected),
+    [padToWidth(`${sign} ${wide ? word : look.short}`, wide ? STATE_WIDTH : SHORT_STATE_WIDTH), ...look.tones],
+    titleSpan(title, selected),
+    ...(wide ? [[counter, 'dim' as const]] : []),
+  ];
+}
+
+/** The home list: the two shortcuts, the starter section, then each area with its bundles. `top` is the first row on the screen. */
+function homeBody(state: ScreenState, view: Extract<View, { name: 'groups' }>, width: number, height: number): Body {
+  const rows = homeRows(state);
+  const at = selectableAt(rows, view.cursor, isSelectableHome);
+  const lines = rows.map((row, index): Line => homeLine(state, row, index === at, width));
+  return { lines: lines.slice(view.top, view.top + height), layout: { page: height, maxScroll: Math.max(0, lines.length - height), anchors: [] }, position: '' };
+}
+
+function homeLine(state: ScreenState, row: HomeRow, selected: boolean, width: number): Line {
+  const wide = width >= WIDE - 1;
+  switch (row.kind) {
+    case 'gap':
+      return [];
+    case 'scope': {
+      const look = row.scope === 'on' ? LOOKS.on : LOOKS.check;
+      const tones: Tone[] = row.count === 0 ? ['dim'] : look.tones;
+      return [pointer(selected), [`${look.sign} `, ...tones], titleSpan(padToWidth(row.title, NAME_WIDTH - 2), selected), [String(row.count).padStart(3), ...tones]];
     }
-    const on = features.filter((feature) => feature.state === 'on').length;
-    const check = features.filter(needsCheck).length;
-    const count = wide ? `${String(on).padStart(3)} of ${String(features.length).padEnd(2)} on` : `${String(on).padStart(3)}/${features.length}`;
-    const tail: Span[] = check === 0 ? [] : [[wide ? `   ! ${check} to check` : ` !${check}`, 'warn']];
-    rows.push([pointer(selected), titleSpan(padToWidth(title, NAME_WIDTH), selected), [count, ...(on === 0 ? (['dim'] as const) : [])], ...tail]);
-  });
-  // A legend, when there is room for it.
-  if (wide && rows.length + 2 <= height) {
-    const legend = Object.values(LOOKS).map((look) => `${look.sign} ${look.word}`);
-    rows.push([], ['  ', [legend.join('   '), 'dim']]);
+    case 'starter':
+      return ['  ', [row.title, 'strong']];
+    case 'area': {
+      const count = wide ? `${String(row.on).padStart(3)} of ${String(row.total).padEnd(2)} on  ›` : `${String(row.on).padStart(3)}/${row.total}`;
+      return [pointer(selected), titleSpan(padToWidth(row.title, NAME_WIDTH), selected), [count, ...(row.on === 0 ? (['dim'] as const) : [])]];
+    }
+    case 'bundle':
+      return bundleLine(state, row.bundle, selected, width);
   }
-  return listBody(rows, cursorLine, height, plural(model.features.length, 'feature'));
+}
+
+/** The bundle view: a line for the about row, the headings, each switch of the bundle and each `more`. */
+function bundleBody(state: ScreenState, view: Extract<View, { name: 'bundle' }>, width: number, height: number): Body {
+  const rows = bundleRowsOf(state, view.id, view.expanded);
+  const at = selectableAt(rows, view.cursor, isSelectableBundle);
+  const lines = rows.map((row, index): Line => bundleRowLine(state, row, index === at, width));
+  return {
+    lines: lines.slice(view.top, view.top + height),
+    layout: { page: height, maxScroll: Math.max(0, lines.length - height), anchors: [] },
+    position: '',
+  };
+}
+
+function bundleRowLine(state: ScreenState, row: BundleRow, selected: boolean, width: number): Line {
+  switch (row.kind) {
+    case 'about':
+      return ['  ', [`About this bundle${row.skills.length === 0 ? '' : `   Used with: ${row.skills.map((skill) => `/${skill}`).join(', ')}`}`, selected ? 'strong' : 'dim']];
+    case 'heading':
+      return ['  ', [row.text, 'strong']];
+    case 'member': {
+      const { control } = row;
+      const wide = width >= WIDE - 1;
+      return [pointer(selected), stateCell(state, control, wide), titleSpan(control.title, selected)];
+    }
+    case 'more':
+      return [pointer(selected), [`    ${row.hidden} more`, ...(selected ? (['strong'] as const) : (['dim'] as const))]];
+  }
+}
+
+/** The pick view: the routes that a question offers, ready ones first, then the ones that need setup. */
+function pickBody(state: ScreenState, view: Extract<View, { name: 'pick' }>, height: number): Body {
+  const rows = pickRows(state);
+  const lines: Line[] = [];
+  lines.push(['  ', [view.question.pick === 'one' ? 'Pick one.' : 'Pick at least one.', 'dim']], []);
+  let cursorLine = 0;
+  let heading = '';
+  rows.forEach((row, index) => {
+    const next = row.ready ? 'Ready to use' : 'Needs setup first';
+    if (next !== heading) {
+      heading = next;
+      lines.push([], ['  ', [next, 'strong']]);
+    }
+    if (index === view.cursor) cursorLine = lines.length;
+    const mark = view.question.pick === 'one' ? (row.picked ? '(x)' : '( )') : row.picked ? '[x]' : '[ ]';
+    const missing = row.missing === undefined ? '' : `  ${row.missing}`;
+    lines.push([pointer(index === view.cursor), [`${mark} ${row.title}`, ...(row.picked ? (['strong'] as const) : [])], ['  ' + missing, 'dim']]);
+  });
+  return listBody(lines, cursorLine, height, `${view.picked.length} picked`);
+}
+
+/** The description of a bundle, read like a page: what it does, when it helps, what it needs and what is still open. */
+function bundleDetailsPage(page: Page, state: ScreenState, id: string): void {
+  const bundle = boardOf(state).views.get(id);
+  const about: About | undefined = aboutOfBundle(state, id);
+  if (bundle === undefined || about === undefined) {
+    page.text('This bundle is not in the list any more.', 2);
+    return;
+  }
+  page.text(about.body, 2);
+  for (const [label, text] of [
+    ['When it helps', about.when],
+    ['After it is on', about.after],
+    ['You need', about.need],
+  ] as const) {
+    if (text === undefined) continue;
+    page.blank();
+    page.line('  ', [label, 'strong']);
+    page.text(text, 4);
+  }
+  page.blank();
+  page.line('  ', [bundle.state === 'on' ? 'Now' : 'State', 'strong']);
+  page.text(`${BUNDLE_LOOKS[bundle.state].word}${bundle.notes.length === 0 ? '' : `; ${bundle.notes.join('; ')}`}`, 4);
+  if (about.last !== '') {
+    page.blank();
+    page.text(about.last, 2, [], about.lastTone);
+  }
 }
 
 function featuresBody(state: ScreenState, view: Extract<View, { name: 'list' }>, width: number, height: number): Body {
-  const features = featuresIn(state.model, view.scope);
+  const items = listItems(state, view);
   const wide = width >= WIDE - 1;
-  if (features.length === 0) {
+  if (items.length === 0) {
     const empty =
       view.scope.kind === 'search' && view.scope.query.trim() === ''
         ? 'Type a word: a name, a variable or what it does.'
@@ -336,15 +443,23 @@ function featuresBody(state: ScreenState, view: Extract<View, { name: 'list' }>,
     return listBody(wrap(empty, width - 2).map((text): Line => ['  ', [text, 'dim']]), 0, height, '');
   }
   const groupTitle = new Map(state.model.groups.map((group) => [group.id, group.title]));
-  const rows = features.map((feature, index): Line => {
+  const { views, homes } = boardOf(state);
+  const rows = items.map((item, index): Line => {
     const selected = index === view.cursor;
+    if (item.kind === 'bundle') {
+      const bundle = views.get(item.id);
+      return bundle === undefined ? [] : [...bundleLine(state, bundle, selected, width), ['  bundle', 'dim']];
+    }
+    const { feature } = item;
     const [control] = controlsOf(feature);
     const row: Span[] = [pointer(selected), stateCell(state, control, wide)];
     const room = width - 2 - STATE_WIDTH - TITLE_WIDTH - 2;
     if (view.scope.kind === 'group' || room < 12) return [...row, titleSpan(feature.title, selected)];
-    return [...row, titleSpan(padToWidth(feature.title, TITLE_WIDTH + 2), selected), [groupTitle.get(feature.group) ?? '', 'dim']];
+    // In a search the column says where the feature lives: the bundle that lists it, or 'single feature'.
+    const where = view.scope.kind === 'search' ? (homes.get(feature.id) ?? 'single feature') : (groupTitle.get(feature.group) ?? '');
+    return [...row, titleSpan(padToWidth(feature.title, TITLE_WIDTH + 2), selected), [where, 'dim']];
   });
-  return listBody(rows, view.cursor, height, `${view.cursor + 1} of ${features.length}`);
+  return listBody(rows, view.cursor, height, `${view.cursor + 1} of ${items.length}`);
 }
 
 /** Two lines of description and one line about what matters next: what is missing, or what a change would do. */
@@ -443,6 +558,29 @@ function detailsPage(page: Page, state: ScreenState, view: Extract<View, { name:
   page.text(feature.docs, indent, field('Docs'));
 }
 
+/** What the bundle plans leave to the user: the conflicts after the save, what to do by hand, and what stays as it is. */
+function planSections(page: Page, state: ScreenState): void {
+  const warnings = conflictsAfter(state.model, state.catalog, pendingAsChanges(state));
+  if (warnings.length > 0) {
+    page.blank();
+    page.line('  ', ['Get in each other\'s way', 'strong']);
+    for (const warning of warnings) page.text(warning.text, 4, ['  ', ['!', 'warn']]);
+  }
+  const plans = [...state.plans.values()];
+  const byHand = plans.flatMap((plan) => plan.byHand);
+  if (byHand.length > 0) {
+    page.blank();
+    page.line('  ', ['Do this by hand', 'strong']);
+    for (const item of byHand) page.text(`${item.title}: ${item.howTo}`, 4);
+  }
+  const left = plans.flatMap((plan) => plan.left);
+  if (left.length > 0) {
+    page.blank();
+    page.line('  ', ['Left as they are', 'strong']);
+    for (const item of left) page.text(`${item.title}: ${item.text}`, 4, [], 'dim');
+  }
+}
+
 function confirmPage(page: Page, state: ScreenState): void {
   const changes = pendingChanges(state);
   page.text(kindsText(changes.flatMap(effectsOf)), 12, ['  ', ['Together', 'dim']]);
@@ -466,6 +604,7 @@ function confirmPage(page: Page, state: ScreenState): void {
     if (control.view.note !== undefined) page.text(`Note: ${control.view.note}`, 4, [], 'dim');
     page.text(`Works ${APPLIES_TEXT[control.feature.appliesAfter]}.`, 4, [], 'dim');
   }
+  planSections(page, state);
 }
 
 const RESULT_LOOKS: Record<ChangeResult['status'], { sign: string; word: string; tone: Tone }> = {
@@ -600,6 +739,10 @@ function readingBody(state: ScreenState, view: ReadingView, width: number, heigh
       break;
     case 'results':
       resultLines(page, view.entries);
+      planSections(page, state);
+      break;
+    case 'bundle-details':
+      bundleDetailsPage(page, state, view.id);
       break;
     case 'diagnosis':
       diagnosisPage(page, view);
@@ -623,6 +766,12 @@ function titleOf(state: ScreenState, wide: boolean): Line {
   switch (view.name) {
     case 'groups':
       return [' ', ['OMC features', 'strong']];
+    case 'bundle':
+      return under('OMC features', boardOf(state).views.get(view.id)?.title ?? view.id);
+    case 'bundle-details':
+      return under('OMC features', boardOf(state).views.get(view.id)?.title ?? view.id);
+    case 'pick':
+      return under(boardOf(state).views.get(view.bundle)?.title ?? view.bundle, view.question.title);
     case 'list':
       return view.typing ? [' ', [scopeTitle(model, view.scope), 'strong'], ['_', 'accent']] : under('OMC features', scopeTitle(model, view.scope));
     case 'details': {
@@ -654,7 +803,13 @@ function hintsOf(state: ScreenState): Hint[] {
   const save: Hint[] = state.pending.size === 0 ? [] : [['s', `save (${state.pending.size})`]];
   switch (view.name) {
     case 'groups':
-      return [['Enter', 'open'], ...save, ['/', 'search'], ['q', 'quit'], HELP_HINT];
+      return [['Enter', 'open'], ['Space', 'change'], ...save, ['Tab', 'next area'], ['/', 'search'], ['q', 'quit'], HELP_HINT];
+    case 'bundle':
+      return [['Space', 'change'], ['a', 'whole bundle'], ...save, ['Enter', 'details'], ['Esc', 'back'], HELP_HINT];
+    case 'bundle-details':
+      return [['Esc', 'back'], ['q', 'quit'], HELP_HINT];
+    case 'pick':
+      return [['Space', 'pick'], ['Enter', 'go on'], ['/', 'filter'], ['Esc', 'back'], HELP_HINT];
     case 'list':
       if (view.typing) return [['Enter', 'done'], ['↑↓', 'move'], ['Esc', 'back']];
       return [['Space', 'change'], ...save, ['Enter', 'details'],['/', 'search'], ['Esc', 'back'], ...(view.scope.kind === 'group' ? [TAB_HINT] : []), HELP_HINT];
@@ -729,17 +884,21 @@ export function render(state: ScreenState, size: Size, options: { color: boolean
   }
   let about: Line[] = [];
   if (view.name === 'list' && size.columns >= WIDE && size.rows >= ABOUT_ROWS) {
-    const feature = featuresIn(model, view.scope)[view.cursor];
-    about = [rule, ...(feature === undefined ? [[], [], []] : aboutLines(state, feature, width))];
+    const item = listItems(state, view)[view.cursor];
+    about = [rule, ...(item?.kind !== 'feature' ? [[], [], []] : aboutLines(state, item.feature, width))];
   }
   // One line each for the title, the status and the keys.
   const height = size.rows - 3 - head.length - about.length;
   const body =
     view.name === 'groups'
-      ? groupsBody(state, view.cursor, width, height)
+      ? homeBody(state, view, width, height)
       : view.name === 'list'
         ? featuresBody(state, view, width, height)
-        : readingBody(state, view, width, height);
+        : view.name === 'bundle'
+          ? bundleBody(state, view, width, height)
+          : view.name === 'pick'
+            ? pickBody(state, view, height)
+            : readingBody(state, view, width, height);
   const lines = [
     bar(titleOf(state, size.columns >= WIDE), body.position === '' ? [] : [[body.position, 'dim']], width),
     ...head,
